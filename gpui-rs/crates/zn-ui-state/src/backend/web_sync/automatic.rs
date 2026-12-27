@@ -1,0 +1,360 @@
+//! "Sync automatically": when Zinc starts, shortly after a change made here, and every few minutes.
+//!
+//! The main window calls [`AppState::poll_automatic_sync`] from the poll it runs anyway, so waiting
+//! for the next sync never wakes the processor by itself. Automatic syncs report no toasts: a
+//! failure shows in the status bar, and the next try comes later after each failure in a row.
+
+use std::time::{Duration, Instant};
+
+use gpui::Context;
+use zn_base::traits::{SqlBackend, SqlValue};
+use zn_sync::websync::state::{SyncModeName, get_state, sync_mode};
+
+use super::super::AppState;
+use super::{WebSyncError, WebSyncErrorKind, precheck};
+use crate::types::SyncState;
+
+/// Lets the window and the list appear first.
+const START_DELAY: Duration = Duration::from_secs(5);
+/// How often the library is checked for local changes.
+const CHECK_INTERVAL: Duration = Duration::from_secs(2);
+/// How long nothing may change before the changes are sent, so typing does not start a sync.
+const CHANGE_DELAY: Duration = Duration::from_secs(10);
+const PERIOD: Duration = Duration::from_secs(5 * 60);
+/// The wait after the first failed sync; it doubles with each further one, up to the longest.
+const FIRST_RETRY: Duration = Duration::from_secs(60);
+const LONGEST_RETRY: Duration = Duration::from_secs(30 * 60);
+/// A longer wait than this in an answer from zotero.org is taken for a mistake.
+const LONGEST_SERVER_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How a sync ended, as far as the next automatic one is concerned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Ending {
+    Synced,
+    Stopped,
+    Failed,
+}
+
+impl From<WebSyncErrorKind> for Ending {
+    fn from(kind: WebSyncErrorKind) -> Self {
+        match kind {
+            WebSyncErrorKind::Cancelled => Self::Stopped,
+            _ => Self::Failed,
+        }
+    }
+}
+
+/// When the next automatic sync is due.
+#[derive(Debug, Default)]
+pub(super) struct Schedule {
+    checked_at: Option<Instant>,
+    /// The next sync that does not depend on a change. `None` until the first check.
+    next_at: Option<Instant>,
+    /// When the latest local change has been left alone for long enough.
+    change_at: Option<Instant>,
+    /// The newest entry in the queue of unsent changes at the last check.
+    last_change: i64,
+    /// Failed syncs in a row.
+    failures: u32,
+    /// zotero.org asked for no requests before this time.
+    server_wait_until: Option<Instant>,
+    /// The library's clock when the running sync started.
+    sync_started: Option<String>,
+    /// Syncs in a row during which something changed.
+    changed_meanwhile: u32,
+}
+
+impl Schedule {
+    /// Whether it is time to look at the library again.
+    fn check_due(&mut self, now: Instant) -> bool {
+        self.next_at.get_or_insert(now + START_DELAY);
+        let due = self
+            .checked_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= CHECK_INTERVAL);
+        if due {
+            self.checked_at = Some(now);
+        }
+        due
+    }
+
+    fn note_changes(&mut self, newest: i64, now: Instant) {
+        // Sent changes leave the queue, and numbering starts again when it is empty.
+        if newest > self.last_change {
+            self.change_at = Some(now + CHANGE_DELAY);
+        }
+        self.last_change = newest;
+    }
+
+    fn sync_due(&self, now: Instant) -> bool {
+        let reached = |at: Option<Instant>| at.is_some_and(|at| at <= now);
+        if self.server_wait_until.is_some_and(|until| until > now) {
+            return false;
+        }
+        // While syncs fail, a change waits for the next try.
+        reached(self.next_at) || (self.failures == 0 && reached(self.change_at))
+    }
+
+    /// The person pressed Sync Now, connected an account or turned automatic sync on.
+    pub(super) fn reset(&mut self) {
+        self.failures = 0;
+        self.next_at = None;
+    }
+
+    pub(super) fn wait_for_server(&mut self, wait: Duration, now: Instant) {
+        let until = now + wait.min(LONGEST_SERVER_WAIT);
+        self.server_wait_until = self.server_wait_until.max(Some(until));
+    }
+
+    fn started(&mut self, clock: Option<String>) {
+        self.change_at = None;
+        self.sync_started = clock;
+    }
+
+    /// `newest` is the newest unsent change, and `changed` says whether one was made during the sync.
+    fn finished(&mut self, ending: Ending, newest: i64, changed: bool, now: Instant) {
+        self.last_change = newest;
+        self.change_at = None;
+        if !changed {
+            self.changed_meanwhile = 0;
+        } else if ending != Ending::Stopped {
+            // The wait doubles, so a sync that itself leaves a change behind cannot go on without end.
+            let wait = CHANGE_DELAY.saturating_mul(2_u32.saturating_pow(self.changed_meanwhile));
+            self.changed_meanwhile = self.changed_meanwhile.saturating_add(1);
+            self.change_at = Some(now + wait.min(PERIOD));
+        }
+        let wait = match ending {
+            Ending::Synced => {
+                self.failures = 0;
+                PERIOD
+            }
+            Ending::Stopped => PERIOD,
+            Ending::Failed => {
+                let doubled = FIRST_RETRY.saturating_mul(2_u32.saturating_pow(self.failures));
+                self.failures = self.failures.saturating_add(1);
+                doubled.min(LONGEST_RETRY)
+            }
+        };
+        self.next_at = Some(now + wait);
+    }
+}
+
+/// The newest change of My Library that is waiting to be sent, 0 for none, and whether one was made
+/// at or after `since`. Groups are left out, because this sync does not send their changes.
+fn unsent_changes(db: &dyn SqlBackend, since: Option<&str>) -> (i64, bool) {
+    let since = since.map_or(SqlValue::Null, |at| SqlValue::Text(at.to_owned()));
+    let rows = db.query_rows(
+        "SELECT coalesce(max(seq), 0) AS newest, coalesce(max(at >= ?), 0) AS changed
+         FROM sync_outbox WHERE library_id = 1",
+        &[since],
+    );
+    let Ok(rows) = rows else {
+        return (0, false);
+    };
+    rows.first().map_or((0, false), |row| {
+        (
+            row.get_i64("newest").unwrap_or(0),
+            row.get_i64("changed").unwrap_or(0) != 0,
+        )
+    })
+}
+
+/// The time in the form the queue of unsent changes uses.
+fn library_clock(db: &dyn SqlBackend) -> Option<String> {
+    let rows = db
+        .query_rows("SELECT strftime('%Y-%m-%dT%H:%M:%SZ', 'now') AS at", &[])
+        .ok()?;
+    rows.first()?.get_str("at").map(str::to_owned)
+}
+
+impl AppState {
+    /// Start an automatic sync if one is due. Call it every second or so while the main window's
+    /// library is open; it does nothing unless "Sync automatically" is on.
+    pub fn poll_automatic_sync(&mut self, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        if self.web_sync.running
+            || !self.web_sync.schedule.check_due(now)
+            || !self.syncs_automatically()
+        {
+            return;
+        }
+        let account = self.zotero_sync_account();
+        if account.settings.push && account.can_write {
+            let (newest, _) = unsent_changes(&*self.db, None);
+            self.web_sync.schedule.note_changes(newest, now);
+        }
+        if !self.web_sync.schedule.sync_due(now) {
+            return;
+        }
+        let problem = match self.zotero_api_key() {
+            // The account is linked, so the key was there: for example, the keychain is locked.
+            None => Some(WebSyncError::new(
+                WebSyncErrorKind::NotSignedIn,
+                "Could not read your Zotero API key",
+                Some("Unlock the keychain, or enter the key again in Settings, under Sync."),
+            )),
+            Some(key) => {
+                let config = self.web_sync_config(key);
+                match precheck(&config, &self.db_path, self.is_demo) {
+                    Err(error) => Some(error),
+                    Ok(()) if self.begin_web_sync(config, true, cx) => return,
+                    Ok(()) => self.web_sync.last_error.clone(),
+                }
+            }
+        };
+        if let Some(error) = problem {
+            self.sync_status = SyncState::Error(error.to_string());
+            self.web_sync.last_error = Some(error);
+        }
+        self.plan_next_sync(Ending::Failed, cx);
+        cx.notify();
+    }
+
+    /// Whether this library follows its zotero.org account without being asked.
+    fn syncs_automatically(&self) -> bool {
+        let account = self.zotero_sync_account();
+        if !account.settings.automatically
+            || !account.key_set
+            || account.user_id <= 0
+            || self.is_demo
+            || self.zotero_local_is_on()
+            || self.is_standalone_bib()
+        {
+            return false;
+        }
+        // The account belongs to this computer, not to one library. Only a library that was synced
+        // with it before goes on by itself, so opening another one never mixes the two. The version
+        // is saved once everything was received, so a first sync that was stopped does not go on.
+        let number = |name| {
+            let value = get_state(&*self.db, name).ok().flatten()?;
+            value.trim().parse::<i64>().ok()
+        };
+        matches!(sync_mode(&*self.db), Ok(SyncModeName::ZoteroOrg))
+            && number("web_user_id") == Some(account.user_id)
+            && number("web_library_version").is_some()
+    }
+
+    pub(super) fn note_sync_start(&mut self) {
+        let clock = library_clock(&*self.db);
+        self.web_sync.schedule.started(clock);
+    }
+
+    /// Plan the next automatic sync after one ended, whoever started it.
+    pub(super) fn plan_next_sync(&mut self, ending: Ending, cx: &Context<Self>) {
+        let started = self.web_sync.schedule.sync_started.take();
+        let (newest, changed) = unsent_changes(&*self.db, started.as_deref());
+        let now = cx.background_executor().now();
+        self.web_sync.schedule.finished(ending, newest, changed, now);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SECOND: Duration = Duration::from_secs(1);
+
+    /// A schedule whose last sync succeeded at the returned time.
+    fn synced() -> (Schedule, Instant) {
+        let now = Instant::now();
+        let mut schedule = Schedule::default();
+        schedule.check_due(now);
+        schedule.finished(Ending::Synced, 0, false, now);
+        (schedule, now)
+    }
+
+    #[test]
+    fn the_first_sync_waits_for_the_window() {
+        let now = Instant::now();
+        let mut schedule = Schedule::default();
+        assert!(schedule.check_due(now));
+        assert!(!schedule.sync_due(now));
+        assert!(!schedule.check_due(now + SECOND), "the library is not read at every poll");
+        assert!(schedule.check_due(now + CHECK_INTERVAL));
+        assert!(!schedule.sync_due(now + START_DELAY - SECOND));
+        assert!(schedule.sync_due(now + START_DELAY));
+    }
+
+    #[test]
+    fn a_change_is_sent_once_nothing_changes_any_more() {
+        let (mut schedule, now) = synced();
+        schedule.note_changes(1, now);
+        schedule.note_changes(2, now + 8 * SECOND);
+        schedule.note_changes(2, now + 10 * SECOND);
+        assert!(!schedule.sync_due(now + CHANGE_DELAY), "the second change came later");
+        assert!(schedule.sync_due(now + 8 * SECOND + CHANGE_DELAY));
+
+        // The queue was emptied, so the next change has a lower number than the last one.
+        schedule.finished(Ending::Synced, 0, false, now);
+        schedule.note_changes(1, now);
+        assert!(schedule.sync_due(now + CHANGE_DELAY));
+    }
+
+    #[test]
+    fn a_change_that_stays_in_the_queue_starts_no_further_sync() {
+        let (mut schedule, now) = synced();
+        schedule.note_changes(7, now);
+        schedule.finished(Ending::Synced, 7, false, now);
+        schedule.note_changes(7, now + SECOND);
+        assert!(!schedule.sync_due(now + PERIOD - SECOND));
+        assert!(schedule.sync_due(now + PERIOD));
+    }
+
+    #[test]
+    fn a_change_made_during_a_sync_gets_another_sync_later_each_time() {
+        let (mut schedule, now) = synced();
+        for wait in [10, 20, 40, 80, 160, 300, 300] {
+            schedule.finished(Ending::Synced, 1, true, now);
+            assert!(!schedule.sync_due(now + (wait - 1) * SECOND), "{wait} seconds");
+            assert!(schedule.sync_due(now + wait * SECOND), "{wait} seconds");
+        }
+        schedule.finished(Ending::Synced, 0, false, now);
+        schedule.finished(Ending::Synced, 1, true, now);
+        assert!(schedule.sync_due(now + CHANGE_DELAY));
+    }
+
+    #[test]
+    fn failures_wait_longer_each_time_until_one_succeeds() {
+        let (mut schedule, now) = synced();
+        for minutes in [1, 2, 4, 8, 16, 30, 30] {
+            schedule.finished(Ending::Failed, 0, false, now);
+            schedule.note_changes(0, now);
+            schedule.note_changes(1, now);
+            let wait = minutes * 60 * SECOND;
+            assert!(!schedule.sync_due(now + wait - SECOND), "{minutes} minutes");
+            assert!(schedule.sync_due(now + wait), "{minutes} minutes");
+        }
+        schedule.finished(Ending::Synced, 0, false, now);
+        schedule.finished(Ending::Failed, 0, false, now);
+        assert!(schedule.sync_due(now + FIRST_RETRY));
+
+        // Sync Now starts over too.
+        schedule.finished(Ending::Failed, 0, false, now);
+        schedule.reset();
+        schedule.finished(Ending::Failed, 0, false, now);
+        assert!(schedule.sync_due(now + FIRST_RETRY));
+    }
+
+    #[test]
+    fn nothing_is_sent_before_the_time_zotero_asked_for() {
+        let (mut schedule, now) = synced();
+        schedule.wait_for_server(2 * PERIOD, now);
+        schedule.wait_for_server(SECOND, now);
+        schedule.note_changes(1, now);
+        assert!(!schedule.sync_due(now + 2 * PERIOD - SECOND));
+        assert!(schedule.sync_due(now + 2 * PERIOD));
+
+        schedule.wait_for_server(Duration::MAX, now);
+        assert!(schedule.sync_due(now + LONGEST_SERVER_WAIT));
+    }
+
+    #[test]
+    fn stopping_a_sync_waits_for_the_next_regular_one() {
+        let (mut schedule, now) = synced();
+        for changed in [false, true] {
+            schedule.finished(Ending::Stopped, 1, changed, now);
+            schedule.note_changes(1, now);
+            assert!(!schedule.sync_due(now + PERIOD - SECOND));
+            assert!(schedule.sync_due(now + PERIOD));
+        }
+    }
+}

@@ -404,6 +404,17 @@ fn retry_after_ms(res: &HttpResponse, now_ms: i64) -> i64 {
     10_000
 }
 
+/// How long zotero.org asks for no further requests: `Backoff` on any answer, and `Retry-After` on
+/// 429 and 503.
+pub fn requested_wait_ms(res: &HttpResponse, now_ms: i64) -> Option<i64> {
+    let backoff = header_ci(&res.headers, "backoff")
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|secs| secs.is_finite())
+        .map(|secs| (secs * 1000.0) as i64);
+    let retry = matches!(res.status, 429 | 503).then(|| retry_after_ms(res, now_ms));
+    backoff.max(retry).filter(|ms| *ms > 0)
+}
+
 #[derive(Clone, Default)]
 pub struct RequestInitEx {
     pub query: BTreeMap<String, String>,
@@ -567,18 +578,12 @@ impl ZoteroWebClient {
                 body: init.body.clone(),
                 timeout_ms: init.timeout_ms,
             })?;
-            if let Some(backoff_str) = header_ci(&res.headers, "backoff") {
-                if let Ok(secs) = backoff_str.trim().parse::<f64>() {
-                    if secs.is_finite() && secs > 0.0 {
-                        self.pause((secs * 1000.0) as i64);
-                    }
-                }
+            if let Some(wait) = requested_wait_ms(&res, self.now_ms()) {
+                self.pause(wait);
             }
             if res.status != 429 && res.status != 503 {
                 return Ok(res);
             }
-            let wait = retry_after_ms(&res, self.now_ms());
-            self.pause(wait);
             last_res = Some(res);
         }
         Ok(last_res.expect("MAX_ATTEMPTS >= 1"))
@@ -607,6 +612,27 @@ mod tests {
         fn send(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
             Ok((self.handler)(req))
         }
+    }
+
+    #[test]
+    fn requested_wait_is_the_longest_pause_the_server_asks_for() {
+        let wait = |status: u16, headers: &[(&str, &str)]| {
+            let headers = headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            requested_wait_ms(&HttpResponse { status, headers, body: Vec::new() }, 0)
+        };
+        assert_eq!(wait(200, &[]), None);
+        assert_eq!(wait(200, &[("Backoff", "30")]), Some(30_000));
+        assert_eq!(wait(200, &[("Backoff", "0.5")]), Some(500));
+        for no_wait in ["0", "-5", "inf", "NaN", "soon"] {
+            assert_eq!(wait(200, &[("Backoff", no_wait)]), None, "{no_wait}");
+        }
+        // Retry-After counts on 429 and 503 only, and 10 s is the wait without it.
+        assert_eq!(wait(200, &[("Retry-After", "7")]), None);
+        assert_eq!(wait(429, &[("Retry-After", "7")]), Some(7_000));
+        assert_eq!(wait(503, &[]), Some(10_000));
+        assert_eq!(wait(429, &[("Retry-After", "0")]), None);
+        assert_eq!(wait(503, &[("Backoff", "30"), ("Retry-After", "7")]), Some(30_000));
+        assert_eq!(wait(503, &[("Backoff", "3"), ("Retry-After", "7")]), Some(7_000));
     }
 
     #[test]

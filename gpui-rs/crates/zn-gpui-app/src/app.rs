@@ -3507,6 +3507,7 @@ impl ZincApp {
             });
 
         let sync_progress = self.state.read(cx).web_sync.progress().cloned();
+        let offline = self.state.read(cx).zotero_org_is_offline();
         let sync_pill = match sync_status {
             SyncState::Syncing => {
                 let label = match sync_progress.as_ref().and_then(|p| p.percent) {
@@ -3515,6 +3516,7 @@ impl ZincApp {
                 };
                 Some((label, theme.primary_deep))
             }
+            SyncState::Error(_) if offline => Some(("Offline".to_owned(), theme.muted_foreground)),
             SyncState::Error(_) => Some(("Sync error".to_owned(), theme.destructive)),
             SyncState::Idle | SyncState::Synced(_) => None,
         }

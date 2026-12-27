@@ -200,7 +200,7 @@ How to use these is explained in [Sync](sync.md). Rows for the local Zotero sour
 | Where attachment files are kept | zotero.org, or your own WebDAV server: address, user name, password, **Save and test**, **Create folder** when the server has no `zotero` folder yet, and **Remove server** to forget the server and its password. The password is kept in the system's secret store. Files of group libraries stay on zotero.org. | **zotero.org**, WebDAV server |
 | zotero.org status | Last sync time, changes waiting to send, conflicts, any back-off or error, and a **Sync now** button. | |
 | Online-only files | Attachment files that are on zotero.org but not on this computer. Buttons: **Check online-only files**, **Download missing files**. Check before removing files from zotero.org's storage. | |
-| Sync automatically | Not available yet. | |
+| Sync automatically | Sync with zotero.org when Zinc starts, shortly after a change made here, and every few minutes. You start the first sync of a library yourself with **Sync now**. See [Syncing automatically](sync.md#syncing-automatically). | On |
 
 ## Find Full Text
 
