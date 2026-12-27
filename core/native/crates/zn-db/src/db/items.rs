@@ -2837,6 +2837,33 @@ mod tests {
         .unwrap()
     }
 
+    /// The quick search tables have only whole items, so a search in the Trash must not use them.
+    #[test]
+    fn a_search_in_the_trash_finds_attachments_and_notes_of_items() {
+        let db = open_mem();
+        assert!(has_quick_index(&db).unwrap() && has_quick_all(&db).unwrap());
+        create_with_key(&db, json!({"itemType": "journalArticle", "title": "An article"}), "ARTICLE1");
+        create_with_key(&db, json!({"itemType": "attachment", "title": "Published version", "parentItem": "ARTICLE1"}), "ATTACHM1");
+        create_with_key(&db, json!({"itemType": "journalArticle", "title": "Published elsewhere"}), "ARTICLE2");
+        db.execute("UPDATE items SET deleted = 1 WHERE key IN ('ATTACHM1', 'ARTICLE2')", &[]).unwrap();
+        let find = |q: &str, qmode: &str| {
+            let opts = ListOptions {
+                trash: true,
+                q: Some(q.into()),
+                qmode: Some(qmode.into()),
+                ..Default::default()
+            };
+            let mut keys: Vec<String> = list_items(&db, &opts).unwrap().items.into_iter().map(|i| i.key).collect();
+            keys.sort_unstable();
+            keys
+        };
+        for qmode in ["titleCreatorYear", "fields", "everything"] {
+            assert_eq!(find("Published", qmode), ["ARTICLE2", "ATTACHM1"], "{qmode}");
+            assert_eq!(find("Published version", qmode), ["ATTACHM1"], "{qmode}");
+            assert!(find("nothing like this", qmode).is_empty(), "{qmode}");
+        }
+    }
+
     fn build_fixture() -> RusqliteBackend {
         let db = open_mem();
         create_collection(&db, "Radiology", None, None, CreateCollectionOptions { key: Some("COLLAAA1".into()) }).unwrap();
