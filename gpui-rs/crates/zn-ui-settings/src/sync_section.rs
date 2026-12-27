@@ -386,6 +386,7 @@ fn webdav_server(
                     28.,
                     theme,
                 )
+                .debug_selector(|| "settings-sync-webdav-save".into())
                 .on_click({
                     let state = state.clone();
                     move |_ev, _window, cx| {
@@ -418,6 +419,7 @@ fn webdav_server(
                     26.,
                     theme,
                 )
+                .debug_selector(|| "settings-sync-webdav-remove".into())
                 .on_click(move |_ev, _window, cx| {
                     state.update(cx, |s, cx| s.remove_webdav_server(cx));
                     if state.read(cx).zotero_sync_account().settings.webdav_url.is_empty() {
@@ -461,6 +463,7 @@ fn webdav_server(
                         26.,
                         theme,
                     )
+                    .debug_selector(|| "settings-sync-webdav-create".into())
                     .on_click({
                         let state = state.clone();
                         move |_ev, _window, cx| {
