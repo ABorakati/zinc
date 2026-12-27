@@ -757,6 +757,8 @@ pub(crate) struct SettingsSnapshot {
     native_note_editor: bool,
     openurl_resolver: String,
     sync_status: SyncState,
+    /// What the running sync is doing.
+    sync_progress: Option<String>,
     /// The zotero.org account this library is linked to, and its sync settings.
     pub(crate) zotero_sync: zn_ui_state::ZoteroSyncAccount,
     plugins: Vec<InstalledPluginInfo>,
@@ -893,6 +895,7 @@ impl SettingsSnapshot {
             native_note_editor: s.native_note_editor,
             openurl_resolver: s.openurl_resolver.clone(),
             sync_status: s.sync_status.clone(),
+            sync_progress: s.web_sync.progress().map(|p| p.label.clone()),
             zotero_sync: s.zotero_sync_account(),
             plugins: s.plugins.plugins.clone(),
             plugin_blocklist_len,

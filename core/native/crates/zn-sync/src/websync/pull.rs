@@ -18,6 +18,7 @@ use zn_db::files::storage::{
 use zn_search::search::fts::index_item;
 use zn_base::traits::{FsBackend, HttpBackend, SqlBackend, SqlValue};
 use crate::websync::client::{
+    SyncStep,
     RequestInitEx, ZoteroWebClient, failure, is_ok_status, library_version, parse_iso_ms,
 };
 use crate::websync::convert::annotation_from_remote;
@@ -1803,6 +1804,16 @@ fn attempt(ctx: &PullContext<'_>) -> CoreResult<PullAttempt> {
     let mut changes = RemoteChanges::default();
     let mut versions = Vec::new();
 
+    let total = item_keys.len() + coll_keys.len();
+    let mut done = 0;
+    let mut received = |n: usize| {
+        done += n;
+        if total > 0 {
+            ctx.client.report(SyncStep::ReceivingLibrary { done, total });
+        }
+    };
+    received(0);
+
     for batch in item_keys.chunks(BATCH) {
         let mut q = BTreeMap::new();
         q.insert("itemKey".to_owned(), batch.join(","));
@@ -1855,6 +1866,7 @@ fn attempt(ctx: &PullContext<'_>) -> CoreResult<PullAttempt> {
                 version,
             });
         }
+        received(batch.len());
     }
 
     for batch in coll_keys.chunks(BATCH) {
@@ -1905,6 +1917,7 @@ fn attempt(ctx: &PullContext<'_>) -> CoreResult<PullAttempt> {
                 version,
             });
         }
+        received(batch.len());
     }
 
     let mut gone = Vec::new();
@@ -1930,6 +1943,10 @@ fn attempt(ctx: &PullContext<'_>) -> CoreResult<PullAttempt> {
         });
     }
 
+    let has_changes = !changes.upserts.is_empty() || !changes.deletes.is_empty();
+    if has_changes {
+        ctx.client.report(SyncStep::SavingLibrary { total: versions.len() });
+    }
     let report = apply_changes(
         db,
         ctx.fs,
@@ -1975,6 +1992,9 @@ fn attempt(ctx: &PullContext<'_>) -> CoreResult<PullAttempt> {
     // deletion has been applied, so the next pull is told about the rest again.
     let pulled = report.undeleted.is_empty().then_some(lib_v);
     set_web_versions(db, ref_lib.id, pulled, Some(lib_v))?;
+    if has_changes {
+        ctx.client.report(SyncStep::LibrarySaved);
+    }
 
     Ok(PullAttempt::Done(PullResult {
         applied: report.applied,
@@ -2150,11 +2170,91 @@ mod tests {
     }
 
     #[test]
-    fn existing_item_reparented_to_missing_parent_is_retried_not_lost() {
+    fn progress_counts_items_and_collections_and_a_pull_that_only_deletes_is_reported() {
         let db = RusqliteBackend::open_library(":memory:").unwrap();
-        let client = ZoteroWebClient::new(ClientOptions::with_key_getter(Arc::new(|| {
+        let mut client = ZoteroWebClient::new(ClientOptions::with_key_getter(Arc::new(|| {
             Ok(Some("k".into()))
         })));
+        let steps = Arc::new(Mutex::new(Vec::new()));
+        let steps_c = Arc::clone(&steps);
+        client.set_observer(Arc::new(move |step| steps_c.lock().unwrap().push(step)));
+        let version = Arc::new(Mutex::new(1u8));
+        let version_c = Arc::clone(&version);
+        let http = TestHttp {
+            handler: Box::new(move |req| {
+                let v = *version_c.lock().unwrap();
+                let listing = req.url.contains("format=versions");
+                let body = if req.url.contains("/deleted") {
+                    let items = if v == 2 { vec!["ITEM0001"] } else { Vec::new() };
+                    json!({"collections": [], "items": items})
+                } else if listing && v > 1 {
+                    json!({})
+                } else if req.url.contains("/collections") {
+                    if listing {
+                        json!({"COLL0001": 1})
+                    } else {
+                        json!([{"key": "COLL0001", "version": 1, "data": {
+                            "key": "COLL0001", "version": 1, "name": "C", "parentCollection": false
+                        }}])
+                    }
+                } else if listing {
+                    json!({"ITEM0001": 1})
+                } else {
+                    json!([{"key": "ITEM0001", "version": 1, "data": {
+                        "key": "ITEM0001", "version": 1, "itemType": "book", "title": "A"
+                    }}])
+                };
+                HttpResponse {
+                    status: 200,
+                    headers: BTreeMap::from([("Last-Modified-Version".into(), v.to_string())]),
+                    body: serde_json::to_vec(&body).unwrap(),
+                }
+            }),
+        };
+        let ctx = PullContext {
+            db: &db,
+            fs: &NativeFs,
+            http: &http,
+            client: &client,
+            user_id: 42,
+            ref_lib: None,
+            data_dir: "/tmp",
+            files_config: None,
+            zotero_base: None,
+            now_iso: Some("2026-06-01T00:00:00Z"),
+        };
+
+        pull_once(&ctx).unwrap();
+        assert_eq!(
+            *steps.lock().unwrap(),
+            [
+                SyncStep::ReceivingLibrary { done: 0, total: 2 },
+                SyncStep::ReceivingLibrary { done: 1, total: 2 },
+                SyncStep::ReceivingLibrary { done: 2, total: 2 },
+                SyncStep::SavingLibrary { total: 2 },
+                SyncStep::LibrarySaved,
+            ]
+        );
+
+        // Nothing to receive, one item to delete.
+        steps.lock().unwrap().clear();
+        *version.lock().unwrap() = 2;
+        pull_once(&ctx).unwrap();
+        assert_eq!(
+            *steps.lock().unwrap(),
+            [SyncStep::SavingLibrary { total: 0 }, SyncStep::LibrarySaved]
+        );
+    }
+
+    #[test]
+    fn existing_item_reparented_to_missing_parent_is_retried_not_lost() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let mut client = ZoteroWebClient::new(ClientOptions::with_key_getter(Arc::new(|| {
+            Ok(Some("k".into()))
+        })));
+        let steps = Arc::new(Mutex::new(Vec::new()));
+        let steps_c = Arc::clone(&steps);
+        client.set_observer(Arc::new(move |step| steps_c.lock().unwrap().push(step)));
         let stage = Arc::new(Mutex::new(1u8));
         let stage_c = Arc::clone(&stage);
 
@@ -2228,6 +2328,15 @@ mod tests {
 
         pull_once(&ctx).unwrap();
         assert_eq!(parent_of("NOTE0001").as_deref(), Some("PARENTA1"));
+        assert_eq!(
+            *steps.lock().unwrap(),
+            [
+                SyncStep::ReceivingLibrary { done: 0, total: 2 },
+                SyncStep::ReceivingLibrary { done: 2, total: 2 },
+                SyncStep::SavingLibrary { total: 2 },
+                SyncStep::LibrarySaved,
+            ]
+        );
 
         // The note moves under a parent that has not arrived yet.
         *stage.lock().unwrap() = 2;

@@ -1,13 +1,13 @@
 //! Zotero cloud sync that runs off the UI thread.
 //!
-//! "Sync now" runs one two-way sync cycle (`zn_services::run_full_zotero_sync_with_http`: check the
+//! "Sync now" runs one two-way sync cycle (`zn_services::run_full_zotero_sync_with_progress`: check the
 //! API key, pull, push, attachment files, optional WebDAV probe) on its own thread with its own
 //! connection to the library file. The UI thread only starts the job, shows progress and applies the
 //! result, so a slow network never blocks painting.
 //!
 //! Progress comes from the HTTP layer: every request the sync engine makes is classified (account
 //! check, receiving, sending, files, WebDAV) and reported, so the label follows what is really
-//! happening. A cancel flag is checked before each request, so "Stop" takes effect at the next one.
+//! happening. The sync engine adds how many items or files are done. A cancel flag is checked before each request, so "Stop" takes effect at the next one.
 //!
 //! The API key is not stored here. The caller passes a [`ZoteroSyncConfig`] (see
 //! [`AppState::web_sync_config`]) when it calls [`AppState::start_web_sync`].
@@ -62,8 +62,13 @@ pub struct WebSyncProgress {
     pub phase: WebSyncPhase,
     /// Requests made to Zotero so far in this sync.
     pub requests: u32,
-    /// Plain-language line to show: the phase label, or a note that Zotero asked us to wait.
+    /// Plain-language line to show: the phase label, how much is done, or a note that Zotero asked
+    /// us to wait.
     pub label: String,
+    /// How much of the current phase is done, when the sync knows.
+    pub percent: Option<u8>,
+    /// Zotero asked us to wait.
+    pub waiting: bool,
 }
 
 impl WebSyncProgress {
@@ -73,7 +78,50 @@ impl WebSyncProgress {
             phase,
             requests,
             label: phase.label().to_owned(),
+            percent: None,
+            waiting: false,
         }
+    }
+
+    /// The same report with the counts of `step`, unless `step` belongs to another phase.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn with_step(mut self, step: zn_services::SyncStep) -> Self {
+        use zn_services::SyncStep;
+        use zn_ui_theme::primitives::format_number;
+
+        let count = |n: usize| format_number(i64::try_from(n).unwrap_or(i64::MAX));
+        let (phase, text, counts) = match step {
+            SyncStep::ReceivingLibrary { done, total } => {
+                (WebSyncPhase::Receiving, "Getting your library from Zotero", Some((done, total)))
+            }
+            SyncStep::DownloadingFiles { done, total } => {
+                (WebSyncPhase::Files, "Downloading attachment files", Some((done, total)))
+            }
+            SyncStep::UploadingFiles { done, total } => {
+                (WebSyncPhase::Files, "Uploading attachment files", Some((done, total)))
+            }
+            SyncStep::SavingLibrary { .. } => {
+                (WebSyncPhase::Receiving, "Saving what Zotero sent…", None)
+            }
+            SyncStep::CheckingFiles => {
+                (WebSyncPhase::Files, "Looking for changed attachment files…", None)
+            }
+            SyncStep::LibrarySaved => return self,
+        };
+        if self.phase != phase || self.waiting {
+            return self;
+        }
+        match counts {
+            Some((done, total)) => {
+                self.label = format!("{text}: {} of {}", count(done), count(total));
+                self.percent = done
+                    .saturating_mul(100)
+                    .checked_div(total)
+                    .and_then(|p| u8::try_from(p).ok());
+            }
+            None => self.label = text.to_owned(),
+        }
+        self
     }
 }
 
@@ -143,6 +191,8 @@ pub struct WebSyncTracker {
     /// Goes up with every start, so a result from an older sync is never applied.
     generation: u64,
     progress: Option<WebSyncProgress>,
+    /// The library had no items when this sync started, and none have been saved since.
+    library_was_empty: bool,
     last_summary: Option<FullSyncSummary>,
     last_error: Option<WebSyncError>,
     /// UTC time (ISO 8601) the last successful sync finished.
@@ -162,6 +212,20 @@ impl WebSyncTracker {
 
     pub fn progress(&self) -> Option<&WebSyncProgress> {
         self.progress.as_ref()
+    }
+
+    /// What an empty library says while its first sync fetches the items. They are saved together at
+    /// the end, so the list stays empty until then.
+    pub fn first_items_message(&self) -> Option<String> {
+        let progress = self.progress.as_ref()?;
+        let stopping = self.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed));
+        (self.library_was_empty && !stopping && progress.phase == WebSyncPhase::Receiving).then(|| {
+            format!(
+                "{}. Your items appear here when all of them have arrived. \
+                 Keep Zinc open until then.",
+                progress.label.trim_end_matches('…')
+            )
+        })
     }
 
     pub fn last_summary(&self) -> Option<&FullSyncSummary> {
@@ -321,7 +385,8 @@ mod native {
         DbSelfWriteGuard,
         FullSyncSummary,
         ZoteroSyncConfig,
-        run_full_zotero_sync_with_http,
+        SyncStep,
+        run_full_zotero_sync_with_progress,
     };
     use zn_http_fetch::UreqHttpBackend;
 
@@ -362,6 +427,7 @@ mod native {
 
     enum Msg {
         Progress(WebSyncProgress),
+        Step(SyncStep),
         Done(Result<WebSyncReport, WebSyncError>),
     }
 
@@ -414,6 +480,7 @@ mod native {
             let mut progress = WebSyncProgress::new(phase, requests);
             if waiting {
                 progress.label = WAITING_LABEL.to_owned();
+                progress.waiting = true;
             }
             let _ = self.tx.send(Msg::Progress(progress));
         }
@@ -597,7 +664,17 @@ mod native {
             ));
         }
         let tracked = ProgressHttp::new(http, tx, &job.cancel);
-        match run_full_zotero_sync_with_http(db, Some(job.db_path.as_str()), &job.config, &tracked) {
+        let steps = tx.clone();
+        let observer = Arc::new(move |step| {
+            let _ = steps.send(Msg::Step(step));
+        });
+        match run_full_zotero_sync_with_progress(
+            db,
+            Some(job.db_path.as_str()),
+            &job.config,
+            &tracked,
+            Some(observer),
+        ) {
             // Stopped runs end "successfully" when only file requests were left, so check the flag.
             Ok(_) if job.cancel.load(Ordering::Relaxed) => Err(WebSyncError::new(
                 WebSyncErrorKind::Cancelled,
@@ -675,6 +752,10 @@ mod native {
             let generation = self.web_sync.generation;
             self.web_sync.running = true;
             self.web_sync.progress = Some(WebSyncProgress::new(WebSyncPhase::Starting, 0));
+            self.web_sync.library_was_empty = self
+                .db
+                .query_rows("SELECT 1 FROM items LIMIT 1", &[])
+                .is_ok_and(|rows| rows.is_empty());
             self.web_sync.last_error = None;
             self.web_sync.cancel = Some(cancel);
             self.web_sync.status_before =
@@ -682,12 +763,23 @@ mod native {
             cx.notify();
 
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let mut progress = WebSyncProgress::new(WebSyncPhase::Starting, 0);
+                let mut step = None;
                 loop {
-                    let mut latest = None;
+                    let mut news = false;
+                    let mut library_saved = false;
                     let mut done = None;
                     loop {
                         match rx.try_recv() {
-                            Ok(Msg::Progress(progress)) => latest = Some(progress),
+                            Ok(Msg::Progress(report)) => {
+                                progress = report;
+                                news = true;
+                            }
+                            Ok(Msg::Step(report)) => {
+                                library_saved |= report == SyncStep::LibrarySaved;
+                                step = Some(report);
+                                news = true;
+                            }
                             Ok(Msg::Done(result)) => {
                                 done = Some(result);
                                 break;
@@ -708,12 +800,20 @@ mod native {
                         });
                         return;
                     }
-                    if let Some(progress) = latest
-                        && this
-                            .update(cx, |st, cx| st.apply_web_sync_progress(generation, progress, cx))
-                            .is_err()
-                    {
-                        return;
+                    if news {
+                        let report = match step {
+                            Some(step) => progress.clone().with_step(step),
+                            None => progress.clone(),
+                        };
+                        let updated = this.update(cx, |st, cx| {
+                            st.apply_web_sync_progress(generation, report, cx);
+                            if library_saved {
+                                st.show_saved_library(generation, &db_path, cx);
+                            }
+                        });
+                        if updated.is_err() {
+                            return;
+                        }
                     }
                     cx.background_executor().timer(POLL_INTERVAL).await;
                 }
@@ -746,6 +846,15 @@ mod native {
                 progress
             });
             cx.notify();
+        }
+
+        /// Shows the received items while the attachment files are still on their way, which can
+        /// take hours.
+        fn show_saved_library(&mut self, generation: u64, db_path: &str, cx: &mut Context<Self>) {
+            if generation == self.web_sync.generation && self.db_path == db_path {
+                self.web_sync.library_was_empty = false;
+                self.reload_all_async(cx);
+            }
         }
 
         fn finish_web_sync(
@@ -904,7 +1013,7 @@ mod native {
             rx.try_iter()
                 .filter_map(|msg| match msg {
                     Msg::Progress(p) => Some(p.phase),
-                    Msg::Done(_) => None,
+                    Msg::Step(_) | Msg::Done(_) => None,
                 })
                 .collect()
         }
@@ -985,6 +1094,29 @@ mod native {
             assert!(!err.is_precondition());
             assert_eq!(http.calls(), 1, "nothing else is requested after the key check");
             assert_eq!(phases(&rx), vec![WebSyncPhase::CheckingAccount]);
+        }
+
+        #[test]
+        fn counts_are_shown_only_for_the_phase_they_belong_to() {
+            let receiving = SyncStep::ReceivingLibrary { done: 4_500, total: 20_273 };
+            let report = WebSyncProgress::new(WebSyncPhase::Receiving, 90).with_step(receiving);
+            assert_eq!(report.label, "Getting your library from Zotero: 4,500 of 20,273");
+            assert_eq!(report.percent, Some(22));
+
+            let files = WebSyncProgress::new(WebSyncPhase::Files, 500);
+            assert_eq!(files.clone().with_step(receiving), files, "an old step changes nothing");
+
+            let waiting = WebSyncProgress {
+                label: WAITING_LABEL.to_owned(),
+                waiting: true,
+                ..WebSyncProgress::new(WebSyncPhase::Receiving, 90)
+            };
+            assert_eq!(waiting.clone().with_step(receiving), waiting);
+
+            let none = SyncStep::DownloadingFiles { done: 0, total: 0 };
+            assert_eq!(files.clone().with_step(none).percent, None);
+            let checking = files.with_step(SyncStep::CheckingFiles);
+            assert_eq!(checking.label, "Looking for changed attachment files…");
         }
 
         #[test]

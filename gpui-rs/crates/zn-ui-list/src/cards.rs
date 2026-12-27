@@ -1939,11 +1939,11 @@ pub(crate) fn render_cards_view(
             }
         }
         let is_empty = st.items.is_empty() || this.card_rows.is_empty();
-        let empty_msg = match st.view {
-            LibraryView::Publications => "No items in My Publications",
-            LibraryView::Trash => "Trash is empty",
-            LibraryView::Duplicates => "No duplicate items",
-            _ => "No items",
+        let empty_msg: gpui::SharedString = match st.view {
+            LibraryView::Publications => "No items in My Publications".into(),
+            LibraryView::Trash => "Trash is empty".into(),
+            LibraryView::Duplicates => "No duplicate items".into(),
+            _ => crate::empty_list_message(st),
         };
         // Only the checkboxes show this, and `all_items_selected` reuses the selection cache.
         let all_selected = !is_empty && st.show_list_checkboxes && st.all_items_selected();
@@ -2003,8 +2003,15 @@ pub(crate) fn render_cards_view(
             .pt(px(40.))
             .child(
                 div()
+                    .max_w(px(420.))
+                    .px(px(16.))
+                    .text_center()
                     .text_size(px(13. * theme.scale))
                     .text_color(theme.muted_foreground)
+                    .debug_selector({
+                        let message = empty_msg.clone();
+                        move || format!("empty-list: {message}")
+                    })
                     .child(empty_msg),
             )
             .into_any_element();

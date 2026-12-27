@@ -434,9 +434,27 @@ impl ClientOptions {
     }
 }
 
+/// How far a sync is, for the person who waits for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncStep {
+    /// Items and collections fetched from zotero.org. Nothing is in the library yet.
+    ReceivingLibrary { done: usize, total: usize },
+    /// Writing what was fetched to the library.
+    SavingLibrary { total: usize },
+    /// The fetched items and collections are in the library.
+    LibrarySaved,
+    UploadingFiles { done: usize, total: usize },
+    /// Comparing the files that are here and on the server, and moving those that changed.
+    CheckingFiles,
+    DownloadingFiles { done: usize, total: usize },
+}
+
+pub type SyncObserver = Arc<dyn Fn(SyncStep) + Send + Sync>;
+
 pub struct ZoteroWebClient {
     paused_until: Mutex<i64>,
     opts: ClientOptions,
+    observer: Option<SyncObserver>,
 }
 
 impl ZoteroWebClient {
@@ -444,6 +462,18 @@ impl ZoteroWebClient {
         Self {
             paused_until: Mutex::new(0),
             opts,
+            observer: None,
+        }
+    }
+
+    /// Calls `observer` with every step of the syncs that use this client.
+    pub fn set_observer(&mut self, observer: SyncObserver) {
+        self.observer = Some(observer);
+    }
+
+    pub(crate) fn report(&self, step: SyncStep) {
+        if let Some(observer) = &self.observer {
+            observer(step);
         }
     }
 

@@ -26,7 +26,7 @@ use zn_search::search::fts::rebuild_search_index;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_sync::import::zotero::import_zotero_with_fs;
 #[cfg(not(target_arch = "wasm32"))]
-use zn_sync::websync::client::is_precondition_failed;
+use zn_sync::websync::client::{SyncObserver, is_precondition_failed};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_sync::websync::keystore::{KeyStore, MemoryKeyStore};
 #[cfg(not(target_arch = "wasm32"))]
@@ -438,6 +438,17 @@ pub fn run_full_zotero_sync_with_http(
     cfg: &ZoteroSyncConfig,
     http: &dyn HttpBackend,
 ) -> Result<FullSyncSummary> {
+    run_full_zotero_sync_with_progress(db, db_path, cfg, http, None)
+}
+
+/// [`run_full_zotero_sync_with_http`] that tells `observer` how far it is.
+pub fn run_full_zotero_sync_with_progress(
+    db: &dyn SqlBackend,
+    db_path: Option<&str>,
+    cfg: &ZoteroSyncConfig,
+    http: &dyn HttpBackend,
+    observer: Option<SyncObserver>,
+) -> Result<FullSyncSummary> {
     let api_key = cfg.api_key.trim();
     if api_key.is_empty() {
         bail!("Zotero API key is required for sync");
@@ -446,13 +457,16 @@ pub fn run_full_zotero_sync_with_http(
     let before_conflict_id = max_conflict_id(db);
 
     let ks: Arc<dyn KeyStore> = Arc::new(MemoryKeyStore::new(Some(api_key.to_owned())));
-    let svc = WebSyncService::new(
+    let mut svc = WebSyncService::new(
         db,
         WebSyncOptions {
             key_store: Some(ks),
             ..Default::default()
         },
     );
+    if let Some(observer) = observer {
+        svc.client.set_observer(observer);
+    }
 
     let status = svc
         .set_key(db, http, api_key)
@@ -1247,7 +1261,8 @@ fn merge_staged_into_target(
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use native_impl::{
-    import_zotero_sqlite, run_full_zotero_sync, run_full_zotero_sync_with_http, sync_library_once,
+    import_zotero_sqlite, run_full_zotero_sync, run_full_zotero_sync_with_http,
+    run_full_zotero_sync_with_progress, sync_library_once,
 };
 
 #[cfg(target_arch = "wasm32")]

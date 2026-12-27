@@ -155,6 +155,8 @@ struct ListObserveSnapshot {
     active_saved_search_hash: u64,
     search_collections_hash: u64,
     storage_quota_exceeded: Option<String>,
+    /// Counts up during the first sync, while nothing else in the list changes.
+    first_items_message: Option<String>,
     search_pending: bool,
     duplicates_loading: bool,
     duplicate_count: i64,
@@ -190,6 +192,13 @@ struct ListObserveSnapshot {
     semantic_total_items: usize,
     theme_sig: u64,
     db_path: String,
+}
+
+/// "No items", or how far the first sync is while it fills an empty library.
+fn empty_list_message(st: &AppState) -> gpui::SharedString {
+    st.web_sync
+        .first_items_message()
+        .map_or_else(|| "No items".into(), Into::into)
 }
 
 fn hash_str_set_xor(set: &std::collections::HashSet<String>) -> u64 {
@@ -372,6 +381,7 @@ impl ListObserveSnapshot {
             active_saved_search_hash,
             search_collections_hash,
             storage_quota_exceeded: st.storage_quota_exceeded.clone(),
+            first_items_message: st.web_sync.first_items_message(),
             search_pending: st.search_pending,
             duplicates_loading: st.duplicates_loading,
             duplicate_count: st.duplicate_count,

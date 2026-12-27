@@ -102,6 +102,10 @@ pub use sync_service::{
     import_zotero_sqlite, resolve_conflict, run_full_zotero_sync, run_full_zotero_sync_with_http,
     sync_library_once,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use sync_service::run_full_zotero_sync_with_progress;
+#[cfg(not(target_arch = "wasm32"))]
+pub use zn_sync::websync::client::SyncStep;
 pub use watched_folder::{
     DEFAULT_IMPORTED_SUBFOLDER, DEFAULT_SETTLE_DURATION, DEFAULT_WATCH_POLL_INTERVAL,
     ProcessedFileRecord, ProcessedStatus, WatchedFileAction, WatchedFolderCandidate,

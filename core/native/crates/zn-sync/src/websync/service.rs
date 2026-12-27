@@ -23,6 +23,7 @@ use zn_db::files::storage::{
 use crate::import::resolve_files::md5_bytes;
 use zn_base::traits::{FsBackend, HttpBackend, SqlBackend, SqlValue};
 use crate::websync::client::{
+    SyncStep,
     ClientOptions, RequestInitEx, STORAGE_QUOTA_ERROR_CODE, ZoteroWebClient, api_base,
     default_now_ms, default_sleep_ms, failure, form_urlencode, format_storage_quota_message,
     header_ci, is_ok_status, is_precondition_failed, is_storage_quota_error,
@@ -475,10 +476,12 @@ pub fn download_missing(ctx: &FilesContext<'_>, job: &mut FileJob) -> CoreResult
     job.too_large = 0;
     job.bytes = 0;
     job.running = true;
-    for a in &todo {
+    let total = todo.len();
+    for (done, a) in todo.iter().enumerate() {
         if ctx.should_stop.is_some_and(|f| f()) {
             break;
         }
+        ctx.client.report(SyncStep::DownloadingFiles { done, total });
         match download_one(ctx, a, None) {
             Ok(n) => {
                 job.bytes += n;
@@ -665,7 +668,9 @@ pub fn upload_missing(ctx: &FilesContext<'_>) -> CoreResult<(usize, usize)> {
         .collect();
     let mut uploaded = 0;
     let mut failed = 0;
-    for a in &todo {
+    let total = todo.len();
+    for (done, a) in todo.iter().enumerate() {
+        ctx.client.report(SyncStep::UploadingFiles { done, total });
         match upload_file(ctx, a, None) {
             Ok(()) => uploaded += 1,
             Err(err) => {
@@ -729,6 +734,7 @@ fn conflict_once(
 }
 
 pub fn reconcile_files(ctx: &FilesContext<'_>, upload: bool) -> CoreResult<ReconcileResult> {
+    ctx.client.report(SyncStep::CheckingFiles);
     let mut out = ReconcileResult::default();
     let todo: Vec<ImportedAttachment> = imported_attachments(ctx.db, ref_of(ctx).id)?
         .into_iter()
