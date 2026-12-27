@@ -392,6 +392,8 @@ pub struct AppState {
     selection_set_cache: RefCell<SelectionSetCache>,
     pub primary_selected: Option<String>,
     pub focus_index: usize,
+    /// The items where the last selection in `select_item` started and ended.
+    selected_range: Option<(String, String)>,
     pub expanded_items: HashSet<String>,
     pub item_children: HashMap<String, Vec<ChildSummary>>,
     pub selected_detail: Option<ItemDetail>,
@@ -1573,6 +1575,7 @@ impl AppState {
             selection_set_cache: RefCell::new(SelectionSetCache::default()),
             primary_selected: None,
             focus_index: 0,
+            selected_range: None,
             expanded_items: HashSet::new(),
             item_children: HashMap::new(),
             selected_detail: None,
@@ -2667,6 +2670,13 @@ impl AppState {
         if self.set_keys_read(std::slice::from_ref(&key), true) {
             self.save_read_state_now();
         }
+        let start = if shift && !ctrl { self.shift_range_start() } else { index };
+        self.selected_range = if ctrl {
+            None
+        } else {
+            let start_key = self.items.get(start).map_or_else(|| key.clone(), |i| i.key.clone());
+            Some((start_key, key.clone()))
+        };
         if ctrl {
             if let Some(pos) = self.selected_keys.iter().position(|k| k == &key) {
                 self.selected_keys.remove(pos);
@@ -2675,8 +2685,8 @@ impl AppState {
             }
             self.primary_selected = self.selected_keys.last().cloned();
         } else if shift && !self.items.is_empty() {
-            let lo = self.focus_index.min(index);
-            let hi = self.focus_index.max(index).min(self.items.len() - 1);
+            let lo = start.min(index);
+            let hi = start.max(index).min(self.items.len() - 1);
             self.selected_keys = self.items[lo..=hi].iter().map(|i| i.key.clone()).collect();
             self.primary_selected = Some(key);
         } else {
@@ -2684,10 +2694,7 @@ impl AppState {
             self.primary_selected = Some(key);
         }
         self.invalidate_selection_cache();
-        // With Shift the range keeps the end where it started, so that the next step extends or shortens it.
-        if !shift || ctrl {
-            self.focus_index = index;
-        }
+        self.focus_index = index;
         self.editing_field = None;
         self.editing_note_key = None;
         self.load_selected_detail_sync();
@@ -2696,6 +2703,16 @@ impl AppState {
             self.refresh_plugin_sections(cx);
         }
         cx.notify();
+    }
+
+    /// Where a selection with Shift starts. The range keeps the item where it started, also when the list is sorted
+    /// again, until something else changes the selection (Escape, a checkbox).
+    fn shift_range_start(&self) -> usize {
+        self.selected_range
+            .as_ref()
+            .filter(|(start, end)| self.primary_selected.as_ref() == Some(end) && self.is_selected(start))
+            .and_then(|(start, _)| self.items.iter().position(|i| &i.key == start))
+            .unwrap_or(self.focus_index)
     }
 
     /// Toggle an item's checkbox selection without clearing other selected items.
@@ -2728,6 +2745,7 @@ impl AppState {
         }
         self.invalidate_selection_cache();
         self.focus_index = index;
+        self.selected_range = None;
         self.editing_field = None;
         self.editing_note_key = None;
         self.load_selected_detail_sync();

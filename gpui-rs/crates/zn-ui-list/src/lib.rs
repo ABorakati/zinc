@@ -2761,6 +2761,33 @@ mod tree_key_tests {
             state.update(vcx, |st, cx| st.select_item(keys[index].clone(), index, shift, false, cx));
             assert_eq!(vcx.read(|cx| state.read(cx).selected_keys.clone()), keys[from..=to]);
         }
+
+        // Escape keeps the last item, and the next range starts there.
+        state.update(vcx, |st, cx| st.select_item(keys[1].clone(), 1, false, false, cx));
+        for (key, from, to) in [("shift-down", 1, 2), ("shift-down", 1, 3), ("escape", 3, 3), ("shift-down", 3, 4)] {
+            vcx.simulate_keystrokes(key);
+            assert_eq!(vcx.read(|cx| state.read(cx).selected_keys.clone()), keys[from..=to], "{key}");
+        }
+
+        // When the list is sorted again, the range still starts at the same item.
+        state.update(vcx, |st, cx| {
+            st.select_item(keys[1].clone(), 1, false, false, cx);
+            st.items.reverse();
+            let last = keys.len() - 1;
+            st.select_item(keys[0].clone(), last, true, false, cx);
+            assert_eq!(st.selected_keys, [keys[1].clone(), keys[0].clone()]);
+        });
+
+        // With nothing selected, the arrows continue from the row moved to last.
+        state.update(vcx, |st, cx| {
+            st.items.reverse();
+            st.select_item(keys[0].clone(), 0, false, false, cx);
+            st.select_item(keys[3].clone(), 3, true, false, cx);
+            st.selected_keys.clear();
+            st.primary_selected = None;
+        });
+        vcx.simulate_keystrokes("down");
+        assert_eq!(vcx.read(|cx| state.read(cx).selected_keys.clone()), keys[4..=4]);
     }
 }
 
