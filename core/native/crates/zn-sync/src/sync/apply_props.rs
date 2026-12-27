@@ -223,7 +223,7 @@ impl Drop for Zdir {
 }
 
 fn library() -> RusqliteBackend {
-    RusqliteBackend::open_library(":memory:").unwrap()
+    crate::sync::link::linked_library(":memory:")
 }
 
 fn apply(
@@ -266,8 +266,8 @@ const TABLES: &[&str] = &[
     "item_tags",
     "attachments",
     "annotations",
-    "sync_base",
-    "sync_outbox",
+    "zotero_base",
+    "zotero_outbox",
     "sync_conflicts",
 ];
 

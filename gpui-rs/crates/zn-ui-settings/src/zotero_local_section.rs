@@ -426,6 +426,8 @@ impl ZoteroLocalSection {
 
         let summary = if !sync_on {
             "Turn on syncing with Zotero above first.".to_owned()
+        } else if view.status.same_account {
+            "Not needed: Zotero uses the same zotero.org account, so it gets your changes from there.".to_owned()
         } else if writing {
             match &view.status.last_written_at {
                 Some(at) => format!("On. Last written {}.", short_time(at)),
@@ -519,7 +521,7 @@ impl ZoteroLocalSection {
                 theme.muted_foreground,
             ));
         }
-        if writing && view.status.state == ZoteroLocalState::Running {
+        if writing && !view.status.same_account && view.status.state == ZoteroLocalState::Running {
             col = col.child(text_line(
                 "Zotero is open, so nothing is written right now. Changes made here wait until you close it.",
                 theme,
@@ -564,6 +566,7 @@ impl ZoteroLocalSection {
                 None => "Not read yet".to_owned(),
             };
             let waiting = match status.pending {
+                _ if status.same_account => "your changes reach Zotero through zotero.org".to_owned(),
                 0 => "nothing waiting to write".to_owned(),
                 1 => "1 change waiting to write".to_owned(),
                 n => format!("{n} changes waiting to write"),
@@ -601,7 +604,7 @@ impl ZoteroLocalSection {
             col = col.child(div().flex().flex_row().child(sync_button));
 
             col = col.child(text_line(
-                "If the same item was changed here and in Zotero, the newer change is kept and the other version is listed below.",
+                "Changes made here and in Zotero are combined. If both changed the same field, the newer value is kept and the other version is listed below.",
                 theme,
                 theme.muted_foreground,
             ));

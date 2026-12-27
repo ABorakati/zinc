@@ -8013,13 +8013,13 @@ fn file_storage_label(settings: &zn_ui_state::ZoteroSyncSettings) -> String {
     }
 }
 
-/// When the sync in use last finished, as the UTC time it recorded: Zotero on this computer
-/// when that is switched on, otherwise zotero.org.
+/// When the library last synced, as the UTC time it recorded: with zotero.org when it did in this
+/// session, otherwise with Zotero on this computer.
 fn last_synced_at(st: &AppState) -> Option<String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let local = st.zotero_local_view();
-        if local.on {
+        if local.on && st.web_sync.last_finished_at().is_none() {
             return local.status.last_read_at;
         }
     }

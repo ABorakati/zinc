@@ -12,6 +12,17 @@ use zn_base::traits::{SqlBackend, SqlValue};
 /// schema 8 to 9 a 540 MB library needed 1.01 times its size). A step that builds large new
 /// indexes can need more (from schema 6: 1.52 times); it then fails and is rolled back.
 pub(super) fn room_to_upgrade(db: &dyn SqlBackend, path: &str) -> CoreResult<()> {
+    match missing_room(db, path)? {
+        Some((need, free)) => Err(CoreError::Io(format!(
+            "The library was not upgraded: the upgrade needs {need} MB free on the disk that holds the library, for a backup of it and for the upgrade itself, and {free} MB are free. The library has not been changed. Free some space and start Zinc again."
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// The megabytes needed for a copy of the library and a quarter more, and those that are free,
+/// when that is too little.
+pub(crate) fn missing_room(db: &dyn SqlBackend, path: &str) -> CoreResult<Option<(u64, u64)>> {
     let pragma = |name: &str| -> CoreResult<u64> {
         let rows = db.query_rows(&format!("PRAGMA {name}"), &[])?;
         let n = rows
@@ -27,19 +38,14 @@ pub(super) fn room_to_upgrade(db: &dyn SqlBackend, path: &str) -> CoreResult<()>
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
-    match free_bytes(folder) {
-        Some(free) if free < need => Err(CoreError::Io(format!(
-            "The library was not upgraded: the upgrade needs {} MB free on the disk that holds the library, for a backup of it and for the upgrade itself, and {} MB are free. The library has not been changed. Free some space and start Zinc again.",
-            need.div_ceil(1_000_000),
-            free / 1_000_000
-        ))),
-        _ => Ok(()),
-    }
+    Ok(free_bytes(folder)
+        .filter(|free| *free < need)
+        .map(|free| (need.div_ceil(1_000_000), free / 1_000_000)))
 }
 
 /// Lets a test say how much room there is, on its own thread.
 #[cfg(test)]
-pub(super) mod pretend {
+pub(crate) mod pretend {
     use std::cell::Cell;
 
     thread_local! {

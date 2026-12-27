@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use zn_db::db::keys::{format_iso_utc, resolve_now_iso};
+use zn_db::db::keys::{format_iso_utc, in_tx, resolve_now_iso};
 use zn_db::db::libraries::{
     GroupInfo, GroupOwner, Library, USER_LIBRARY, get_library, get_library_owner, list_libraries,
     mark_groups_removed, set_library_owner, upsert_group_library,
@@ -30,6 +30,7 @@ use crate::websync::client::{
     is_storage_quota_status_or_body, resolve_url,
 };
 use crate::websync::keystore::{KeyStore, get_default_key_store};
+use crate::sync::link::is_linked;
 use crate::websync::library::{LibraryRef, group_ref, user_ref, web_versions};
 use crate::websync::pull::{PullContext, pull_once};
 use crate::websync::push::{PushContext, PushResult, pending_count, push_once};
@@ -499,6 +500,40 @@ pub(super) fn set_item_file(
     Ok(())
 }
 
+/// Unlinks the library from its zotero.org account, so that another one can be used. Nothing in the
+/// library is deleted. What is known about the old account must not be believed about the new one.
+pub fn forget_account(db: &dyn SqlBackend) -> CoreResult<()> {
+    in_tx(db, || {
+        db.execute_batch(
+            "DELETE FROM websync_versions; DELETE FROM sync_base; DELETE FROM sync_pristine; DELETE FROM sync_sent;
+             UPDATE libraries SET web_version = 0, web_write_version = 0, group_version = 0;
+             DELETE FROM sync_state WHERE name LIKE 'web!_%!_lib%' ESCAPE '!' OR name LIKE 'web!_file!_md5:%' ESCAPE '!'
+                OR name LIKE 'web!_link!_path:%' ESCAPE '!';",
+        )?;
+        if is_linked(db)? {
+            db.execute("DELETE FROM zotero_shown", &[])?;
+        }
+        for name in [
+            "web_bound_user_id",
+            "web_user_id",
+            "web_username",
+            "web_can_write",
+            "web_files_access",
+            "web_groups_access",
+            "web_error",
+            STORAGE_QUOTA_STATE_KEY,
+            "web_library_version",
+            "web_write_version",
+            "web_retry",
+            "web_last_pull_at",
+            "web_last_push_at",
+        ] {
+            set_state(db, name, None)?;
+        }
+        Ok(())
+    })
+}
+
 /// Runs `write` in a transaction whose changes are not queued for zotero.org.
 pub(super) fn without_outbox(
     db: &dyn SqlBackend,
@@ -507,9 +542,9 @@ pub(super) fn without_outbox(
     db.begin_transaction()?;
     let written = (|| {
         db.execute("INSERT OR IGNORE INTO sync_flags(name) VALUES('suppress')", &[])?;
-        let result = write();
-        let _ = db.execute("DELETE FROM sync_flags WHERE name = 'suppress'", &[]);
-        result
+        write()?;
+        db.execute("DELETE FROM sync_flags WHERE name = 'suppress'", &[])?;
+        Ok(())
     })();
     match written {
         Ok(()) => db.commit(),
@@ -1436,43 +1471,7 @@ impl WebSyncService {
 
     pub fn reset_account(&self, db: &dyn SqlBackend) -> CoreResult<WebSyncStatus> {
         self.abort_files.store(true, Ordering::Relaxed);
-        db.begin_transaction()?;
-        let res: CoreResult<()> = (|| {
-            db.execute("DELETE FROM websync_versions", &[])?;
-            db.execute(
-                "UPDATE libraries SET web_version = 0, web_write_version = 0, group_version = 0",
-                &[],
-            )?;
-            for n in [
-                "web_bound_user_id",
-                "web_user_id",
-                "web_username",
-                "web_can_write",
-                "web_files_access",
-                "web_groups_access",
-                "web_error",
-                STORAGE_QUOTA_STATE_KEY,
-                "web_library_version",
-                "web_write_version",
-                "web_retry",
-                "web_last_pull_at",
-                "web_last_push_at",
-            ] {
-                set_state(db, n, None)?;
-            }
-            db.execute(
-                "DELETE FROM sync_state WHERE name LIKE 'web!_%!_lib%' ESCAPE '!' OR name LIKE 'web!_file!_md5:%' ESCAPE '!'",
-                &[],
-            )?;
-            Ok(())
-        })();
-        match res {
-            Ok(()) => db.commit()?,
-            Err(e) => {
-                let _ = db.rollback();
-                return Err(e);
-            }
-        }
+        forget_account(db)?;
         self.key_store.delete()?;
         self.abort_files.store(false, Ordering::Relaxed);
         self.status(db)

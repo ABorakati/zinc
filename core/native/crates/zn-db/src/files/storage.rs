@@ -3426,7 +3426,19 @@ impl FsBackend for NativeFs {
     }
 
     fn write_bytes(&self, path: &str, data: &[u8]) -> CoreResult<()> {
-        std::fs::write(path, data).map_err(|e| CoreError::Io(e.to_string()))
+        // A program that is stopped, or a full disk, must not leave half of a file in place of a whole one.
+        let partial = format!("{path}.zn-part");
+        let written = (|| {
+            let mut file = std::fs::File::create(&partial)?;
+            std::io::Write::write_all(&mut file, data)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&partial, path)
+        })();
+        written.map_err(|e| {
+            let _ = std::fs::remove_file(&partial);
+            CoreError::Io(e.to_string())
+        })
     }
 
     fn exists(&self, path: &str) -> bool {

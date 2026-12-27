@@ -66,7 +66,7 @@ use zn_core::searches::store::{
     list_saved_searches, update_saved_search, SystemClock,
 };
 use zn_core::searches::types::SearchDefinition;
-use zn_core::sync::build::pending_count;
+use zn_core::websync::push::pending_count;
 use zn_core::traits::{SqlBackend, SqlValue};
 use zn_core::types::{ApiRequest, ApiResponse};
 use zn_core::zport::bbt_rpc::{

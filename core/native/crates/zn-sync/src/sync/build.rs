@@ -1,16 +1,20 @@
-//! Push side: turn `sync_outbox` into `ZoteroWrite[]` from the current Zinc database state
+//! Push side: turn `zotero_outbox` into `ZoteroWrite[]` from the current Zinc database state
 //! (`core/src/sync/build.ts`).
 
 use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 use zn_db::db::keys::in_tx;
 use zn_base::error::CoreResult;
 use zn_db::files::storage::{FilesConfig, path_basename, relative_under, resolve_stored_path};
+use crate::sync::apply::{has_outbox, web_type};
+use crate::sync::link::{from_zotero, is_linked};
+use crate::websync::merge::same_version;
+use crate::websync::pull::{FOR_LOCAL_ZOTERO, SentNote};
 use crate::sync::protocol::{
-    BASELINE_CHANGED, EntityType, WriteOp, ZoteroJson, ZoteroWrite, ZoteroWriteFile,
+    EntityType, WriteOp, ZoteroJson, ZoteroWrite, ZoteroWriteFile,
     ZoteroWriteResult,
 };
 use zn_base::traits::{FsBackend, SqlBackend, SqlValue};
@@ -49,7 +53,7 @@ pub struct Completion {
 /// The queued changes of one library (`1` = My Library by default).
 pub fn read_groups(db: &dyn SqlBackend, library_id: i64) -> CoreResult<Vec<Group>> {
     let rows = db.query_rows(
-        "SELECT seq, type, key, op FROM sync_outbox WHERE library_id = ? ORDER BY seq",
+        "SELECT seq, type, key, op FROM zotero_outbox WHERE library_id = ? ORDER BY seq",
         &[SqlValue::Integer(library_id)],
     )?;
     let mut groups: Vec<Group> = Vec::new();
@@ -89,9 +93,13 @@ pub fn read_groups(db: &dyn SqlBackend, library_id: i64) -> CoreResult<Vec<Group
     Ok(groups)
 }
 
+/// Changes that wait for Zotero on this computer.
 pub fn pending_count(db: &dyn SqlBackend, library_id: i64) -> CoreResult<i64> {
+    if !is_linked(db)? {
+        return Ok(0);
+    }
     let rows = db.query_rows(
-        "SELECT count(*) AS n FROM (SELECT 1 FROM sync_outbox WHERE library_id = ? GROUP BY type, key)",
+        "SELECT count(*) AS n FROM (SELECT 1 FROM zotero_outbox WHERE library_id = ? GROUP BY type, key)",
         &[SqlValue::Integer(library_id)],
     )?;
     Ok(rows.first().and_then(|r| r.get_i64("n")).unwrap_or(0))
@@ -168,7 +176,7 @@ fn depth(db: &dyn SqlBackend, table: &str, key: &str) -> i64 {
 
 fn has_base(db: &dyn SqlBackend, entity_type: EntityType, key: &str) -> CoreResult<bool> {
     let rows = db.query_rows(
-        "SELECT 1 FROM sync_base WHERE type = ? AND key = ?",
+        "SELECT 1 FROM zotero_base WHERE type = ? AND key = ?",
         &[
             SqlValue::Text(entity_type.as_str().to_owned()),
             SqlValue::Text(key.to_owned()),
@@ -179,7 +187,7 @@ fn has_base(db: &dyn SqlBackend, entity_type: EntityType, key: &str) -> CoreResu
 
 fn base_of(db: &dyn SqlBackend, entity_type: EntityType, key: &str) -> CoreResult<Option<String>> {
     let rows = db.query_rows(
-        "SELECT date_modified FROM sync_base WHERE type = ? AND key = ?",
+        "SELECT date_modified FROM zotero_base WHERE type = ? AND key = ?",
         &[
             SqlValue::Text(entity_type.as_str().to_owned()),
             SqlValue::Text(key.to_owned()),
@@ -190,6 +198,30 @@ fn base_of(db: &dyn SqlBackend, entity_type: EntityType, key: &str) -> CoreResul
         .and_then(|r| r.get_str("date_modified"))
         .filter(|s| !s.is_empty())
         .map(str::to_owned))
+}
+
+/// Notes what is about to be written into Zotero, in case Zinc stops before it knows that it was.
+pub(crate) fn note_writes(db: &dyn SqlBackend, plan: &PushPlan) -> CoreResult<Vec<SentNote>> {
+    let upserts = plan.writes.iter().filter(|w| w.op == WriteOp::Upsert);
+    let versions = upserts.filter_map(|w| Some((web_type(w.entity_type), w.key.as_str(), w.data.as_ref()?)));
+    FOR_LOCAL_ZOTERO.note_sent(db, versions)
+}
+
+/// Whether `write` has nothing that Zotero did not have at the last sync.
+fn zotero_has(db: &dyn SqlBackend, write: &ZoteroWrite) -> CoreResult<bool> {
+    let Some(data) = &write.data else {
+        return Ok(false);
+    };
+    let kind = web_type(write.entity_type);
+    let Some(theirs) = FOR_LOCAL_ZOTERO.pristine(db, kind, &write.key)? else {
+        return Ok(false);
+    };
+    if !FOR_LOCAL_ZOTERO.sent(db, kind, &write.key)?.is_empty() {
+        return Ok(false);
+    }
+    // The version from before a linked file was moved does not say where it was.
+    let is_link = data.get("linkMode").and_then(Value::as_str) == Some("linked_file");
+    Ok(same_version(&theirs, data) && !is_link)
 }
 
 pub(crate) fn main_db_file(db: &dyn SqlBackend) -> Option<String> {
@@ -490,6 +522,20 @@ pub fn build_push_with(
         }
     }
 
+    // A change that came back, or was undone, is no change any more.
+    let mut told = HashSet::new();
+    for u in &upserts {
+        let w = &u.writes[0];
+        if w.file.is_none() && zotero_has(db, w)? {
+            told.insert((w.entity_type, w.key.clone()));
+        }
+    }
+    upserts.retain(|u| !told.contains(&(u.writes[0].entity_type, u.writes[0].key.clone())));
+    let (dropped, groups) = plan.groups.into_iter().partition(|g| told.contains(&(g.entity_type, g.key.clone())));
+    plan.groups = groups;
+    let dropped: Vec<Group> = dropped;
+    plan.dropped.extend(dropped);
+
     upserts.sort_by(|a, b| a.rank.cmp(&b.rank).then_with(|| a.sort.cmp(&b.sort)));
     erases.sort_by(|a, b| a.rank.cmp(&b.rank));
     for u in upserts {
@@ -568,49 +614,20 @@ pub fn complete_push(
     let mut handoffs: Vec<(String, String)> = Vec::new();
 
     in_tx(db, || {
-        db.execute("INSERT OR IGNORE INTO sync_flags(name) VALUES('suppress')", &[])?;
-        let res = (|| -> CoreResult<()> {
+        from_zotero(db, || {
             for g in &plan.groups {
                 if let Some(err) = failed_keys.get(&g.key) {
                     out.failed.push(PushFailure {
                         key: g.key.clone(),
                         error: err.clone(),
                     });
-                    if err.starts_with(BASELINE_CHANGED) {
-                        let table = match g.entity_type {
-                            EntityType::Item => Some("items"),
-                            EntityType::Annotation => Some("annotations"),
-                            EntityType::Collection => None,
-                        };
-                        let local_data = match table {
-                            Some(t) => db
-                                .query_rows(
-                                    &format!("SELECT data FROM {t} WHERE key = ?"),
-                                    &[SqlValue::Text(g.key.clone())],
-                                )?
-                                .first()
-                                .and_then(|r| r.get_str("data").map(str::to_owned)),
-                            None => None,
-                        };
-                        let remote_note = json!({
-                            "note": "Zotero changed this after the last sync; the local change was not written"
-                        })
-                        .to_string();
-                        db.execute(
-                            "INSERT INTO sync_conflicts(type, key, local, remote, resolved) VALUES(?, ?, ?, ?, 'remote')",
-                            &[
-                                SqlValue::Text(g.entity_type.as_str().to_owned()),
-                                SqlValue::Text(g.key.clone()),
-                                local_data.map(SqlValue::Text).unwrap_or(SqlValue::Null),
-                                SqlValue::Text(remote_note),
-                            ],
-                        )?;
-                    }
+                    // Refused because Zotero changed it since the last read: the next read brings
+                    // that change in and combines the two, so there is nothing to ask yet.
                     continue;
                 }
 
                 db.execute(
-                    "DELETE FROM sync_outbox WHERE type = ? AND key = ? AND seq <= ?",
+                    "DELETE FROM zotero_outbox WHERE type = ? AND key = ? AND seq <= ?",
                     &[
                         SqlValue::Text(g.entity_type.as_str().to_owned()),
                         SqlValue::Text(g.key.clone()),
@@ -623,7 +640,7 @@ pub fn complete_push(
                     // sees a "newer" Zotero copy and is refused as changed in Zotero, every time.
                     let dm = written_dm.get(&g.key).unwrap_or(planned);
                     db.execute(
-                        "INSERT OR REPLACE INTO sync_base(type, key, date_modified) VALUES(?, ?, ?)",
+                        "INSERT OR REPLACE INTO zotero_base(type, key, date_modified) VALUES(?, ?, ?)",
                         &[
                             SqlValue::Text(g.entity_type.as_str().to_owned()),
                             SqlValue::Text(g.key.clone()),
@@ -633,7 +650,7 @@ pub fn complete_push(
                 }
                 if plan.base_remove.contains(&id) {
                     db.execute(
-                        "DELETE FROM sync_base WHERE type = ? AND key = ?",
+                        "DELETE FROM zotero_base WHERE type = ? AND key = ?",
                         &[
                             SqlValue::Text(g.entity_type.as_str().to_owned()),
                             SqlValue::Text(g.key.clone()),
@@ -652,11 +669,20 @@ pub fn complete_push(
                     )?;
                     handoffs.push((g.key.clone(), old_path.clone()));
                 }
+                // What was changed here during the write is compared with what Zotero has now.
+                let written = plan.writes.iter().rev().find(|w| {
+                    w.op == WriteOp::Upsert && w.entity_type == g.entity_type && w.key == g.key
+                });
+                if let Some(data) = written.and_then(|w| w.data.as_ref())
+                    && has_outbox(db, g.entity_type, &g.key)?
+                {
+                    FOR_LOCAL_ZOTERO.set_pristine(db, web_type(g.entity_type), &g.key, data)?;
+                }
                 out.done += 1;
             }
             for g in &plan.dropped {
                 db.execute(
-                    "DELETE FROM sync_outbox WHERE type = ? AND key = ? AND seq <= ?",
+                    "DELETE FROM zotero_outbox WHERE type = ? AND key = ? AND seq <= ?",
                     &[
                         SqlValue::Text(g.entity_type.as_str().to_owned()),
                         SqlValue::Text(g.key.clone()),
@@ -665,9 +691,7 @@ pub fn complete_push(
                 )?;
             }
             Ok(())
-        })();
-        let _ = db.execute("DELETE FROM sync_flags WHERE name = 'suppress'", &[]);
-        res
+        })
     })?;
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -678,6 +702,14 @@ pub fn complete_push(
                 continue;
             };
             if real_path_str(new_path) == real_path_str(&old_path) || !is_inside(&old_path, own) {
+                continue;
+            }
+            if !same_file(Path::new(new_path), Path::new(&old_path)) {
+                // It was changed here since Zotero got it. This one stays in use, and is handed over next.
+                db.execute(
+                    "UPDATE attachments SET path = ? WHERE item_key = ?",
+                    &[SqlValue::Text(old_path), SqlValue::Text(key)],
+                )?;
                 continue;
             }
             let _ = std::fs::remove_file(&old_path);
@@ -695,6 +727,26 @@ pub fn complete_push(
     Ok(out)
 }
 
+/// Whether both files can be read and have the same content.
+#[cfg(not(target_arch = "wasm32"))]
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    use std::io::BufRead;
+    let open = |path| std::fs::File::open(path).map(|f| std::io::BufReader::with_capacity(1 << 16, f));
+    let (Ok(mut a), Ok(mut b)) = (open(a), open(b)) else { return false };
+    loop {
+        let (Ok(x), Ok(y)) = (a.fill_buf(), b.fill_buf()) else { return false };
+        let n = x.len().min(y.len());
+        if n == 0 {
+            return x.len() == y.len();
+        }
+        if x[..n] != y[..n] {
+            return false;
+        }
+        a.consume(n);
+        b.consume(n);
+    }
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -706,6 +758,7 @@ mod tests {
     use zn_db::files::storage::NativeFs;
 
     use super::*;
+    use crate::sync::protocol::BASELINE_CHANGED;
 
     const T1: &str = "2026-06-01T10:00:00Z";
     const T2: &str = "2026-06-02T10:00:00Z";
@@ -749,7 +802,7 @@ mod tests {
     }
 
     fn library() -> RusqliteBackend {
-        RusqliteBackend::open_library(":memory:").unwrap()
+        crate::sync::link::linked_library(":memory:")
     }
 
     fn group(db: &dyn SqlBackend, group_id: i64, editable: bool) -> i64 {
@@ -853,7 +906,7 @@ mod tests {
 
     fn set_base_row(db: &dyn SqlBackend, kind: &str, key: &str, dm: &str) {
         db.execute(
-            "INSERT OR REPLACE INTO sync_base(type, key, date_modified) VALUES(?, ?, ?)",
+            "INSERT OR REPLACE INTO zotero_base(type, key, date_modified) VALUES(?, ?, ?)",
             &[
                 SqlValue::Text(kind.to_owned()),
                 SqlValue::Text(key.to_owned()),
@@ -933,13 +986,13 @@ mod tests {
         // trashed here, restored here, erased here (Zotero knows it), created and erased before any push
         insert_item(&db, "TRASHED1", "journalArticle", None, json!({ "title": "Trashed" }), true, 1);
         insert_item(&db, "RESTOR01", "journalArticle", None, json!({ "title": "Restored" }), true, 1);
-        db.execute("DELETE FROM sync_outbox WHERE key = 'RESTOR01'", &[]).unwrap();
+        db.execute("DELETE FROM zotero_outbox WHERE key = 'RESTOR01'", &[]).unwrap();
         db.execute("UPDATE items SET deleted = 0 WHERE key = 'RESTOR01'", &[]).unwrap();
         set_base_row(&db, "item", "ERASED01", T1);
         set_base_row(&db, "collection", "COLLGONE", T1);
         for (kind, key) in [("item", "ERASED01"), ("collection", "COLLGONE"), ("item", "NEVER001")] {
             db.execute(
-                "INSERT INTO sync_outbox(type, key, op, library_id) VALUES(?, ?, 'delete', 1)",
+                "INSERT INTO zotero_outbox(type, key, op, library_id) VALUES(?, ?, 'delete', 1)",
                 &[SqlValue::Text(kind.to_owned()), SqlValue::Text(key.to_owned())],
             )
             .unwrap();
@@ -1059,10 +1112,10 @@ mod tests {
 
         let plan = build(&db, &z, 1);
         assert_eq!(write_of(&plan, "PAPER001", WriteOp::Upsert).baseline.as_deref(), Some(T1));
-        db.execute("UPDATE items SET date_modified = ? WHERE key = 'PAPER001'", &[SqlValue::Text(T2.to_owned())]).unwrap();
+        db.execute("UPDATE items SET data = json_set(data, '$.title', 'New'), date_modified = ? WHERE key = 'PAPER001'", &[SqlValue::Text(T2.to_owned())]).unwrap();
         // completion records the time the item had when the plan was built
         complete_push(&db, &plan, &[ok_result("PAPER001", None)], None).unwrap();
-        assert_eq!(text(&db, "SELECT date_modified FROM sync_base WHERE key = 'PAPER001'").as_deref(), Some(T1));
+        assert_eq!(text(&db, "SELECT date_modified FROM zotero_base WHERE key = 'PAPER001'").as_deref(), Some(T1));
         assert_eq!(pending_count(&db, 1).unwrap(), 1, "the edit made after the plan stays queued");
 
         let plan = build(&db, &z, 1);
@@ -1082,10 +1135,10 @@ mod tests {
         let mut written = ok_result("PAPER001", None);
         written.date_modified = Some(T2.to_owned());
         complete_push(&db, &plan, &[written], None).unwrap();
-        assert_eq!(text(&db, "SELECT date_modified FROM sync_base WHERE key = 'PAPER001'").as_deref(), Some(T2));
+        assert_eq!(text(&db, "SELECT date_modified FROM zotero_base WHERE key = 'PAPER001'").as_deref(), Some(T2));
 
         // the next edit's write carries that date as its baseline
-        db.execute("UPDATE items SET title = 'Edited again' WHERE key = 'PAPER001'", &[]).unwrap();
+        db.execute("UPDATE items SET data = json_set(data, '$.title', 'Edited again') WHERE key = 'PAPER001'", &[]).unwrap();
         let plan = build(&db, &z, 1);
         assert_eq!(write_of(&plan, "PAPER001", WriteOp::Upsert).baseline.as_deref(), Some(T2));
     }
@@ -1136,10 +1189,29 @@ mod tests {
         assert!(Path::new(&outside).exists(), "a file outside Zinc's own folder is never removed");
 
         // the attachments now sit in Zotero's storage: a later push carries no file
-        db.execute("UPDATE attachments SET content_type = 'application/pdf' WHERE item_key = 'ATTIMP01'", &[]).unwrap();
+        db.execute("UPDATE items SET data = json_set(data, '$.title', 'Renamed') WHERE key = 'ATTIMP01'", &[]).unwrap();
         let later = build(&db, &z, 1);
         assert!(later.files.is_empty());
         assert!(write_of(&later, "ATTIMP01", WriteOp::Upsert).file.is_none());
+    }
+
+    /// The PDF is saved again after Zotero got its copy, before Zinc removes its own.
+    #[test]
+    fn a_file_that_changed_during_the_hand_over_is_kept_and_handed_over_again() {
+        let db = library();
+        let z = Zdir::new();
+        let own = z.at("own-storage");
+        let mine = z.write("own-storage/ATTIMP01/paper.pdf", b"%PDF first");
+        article(&db, "PAPER001", "A paper");
+        insert_attachment(&db, "ATTIMP01", "PAPER001", "imported_file", &mine);
+        let plan = build(&db, &z, 1);
+        let theirs = z.write("storage/ATTIMP01/paper.pdf", b"%PDF first");
+        z.write("own-storage/ATTIMP01/paper.pdf", b"%PDF later");
+        let results = vec![ok_result("PAPER001", None), ok_result("ATTIMP01", Some(theirs))];
+        complete_push(&db, &plan, &results, Some(own.as_str())).unwrap();
+        assert_eq!(std::fs::read(&mine).unwrap(), b"%PDF later");
+        assert_eq!(text(&db, "SELECT path FROM attachments WHERE item_key = 'ATTIMP01'"), Some(mine));
+        assert_eq!(build(&db, &z, 1).files.len(), 1);
     }
 
     #[test]
@@ -1160,7 +1232,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_writes_stay_queued_and_a_changed_zotero_object_is_recorded_as_a_conflict() {
+    fn failed_writes_stay_queued() {
         let db = library();
         let z = Zdir::new();
         article(&db, "GOODKEY1", "Good");
@@ -1183,23 +1255,11 @@ mod tests {
         assert_eq!(done.failed[0].key, "DISKFULL");
         assert_eq!(done.failed[0].error, "constraint failed");
         assert_eq!(pending_count(&db, 1).unwrap(), 3, "only the written object leaves the queue");
-        assert_eq!(count(&db, "SELECT count(*) AS n FROM sync_outbox WHERE key = 'GOODKEY1'"), 0);
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM zotero_outbox WHERE key = 'GOODKEY1'"), 0);
 
-        // only the two "changed in Zotero" refusals become conflicts, resolved in Zotero's favour
-        assert_eq!(count(&db, "SELECT count(*) AS n FROM sync_conflicts"), 2);
-        assert_eq!(text(&db, "SELECT resolved FROM sync_conflicts WHERE key = 'CHANGED1'").as_deref(), Some("remote"));
-        assert_eq!(
-            text(&db, "SELECT json_extract(local, '$.title') FROM sync_conflicts WHERE key = 'CHANGED1'").as_deref(),
-            Some("Changed in Zotero")
-        );
-        assert!(
-            text(&db, "SELECT json_extract(remote, '$.note') FROM sync_conflicts WHERE key = 'CHANGED1'")
-                .unwrap()
-                .contains("Zotero changed this after the last sync")
-        );
-        assert_eq!(text(&db, "SELECT local FROM sync_conflicts WHERE key = 'COLLCHG1'"), None, "collections keep no local copy");
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM sync_conflicts"), 0, "the next read combines both edits");
         // the baseline of a refused write is not moved
-        assert_eq!(text(&db, "SELECT date_modified FROM sync_base WHERE key = 'CHANGED1'").as_deref(), Some(T1));
+        assert_eq!(text(&db, "SELECT date_modified FROM zotero_base WHERE key = 'CHANGED1'").as_deref(), Some(T1));
     }
 
     #[test]
@@ -1210,7 +1270,7 @@ mod tests {
         article(&db, "BOOMKEY1", "Boom");
         let plan = build(&db, &z, 1);
         db.execute_batch(
-            "CREATE TRIGGER boom BEFORE INSERT ON sync_base WHEN NEW.key = 'BOOMKEY1'
+            "CREATE TRIGGER boom BEFORE INSERT ON zotero_base WHEN NEW.key = 'BOOMKEY1'
              BEGIN SELECT RAISE(ABORT, 'boom'); END;",
         )
         .unwrap();
@@ -1219,14 +1279,14 @@ mod tests {
         let failed = complete_push(&db, &plan, &results, None);
         assert!(failed.is_err(), "{failed:?}");
         assert_eq!(pending_count(&db, 1).unwrap(), 2, "the first object's clean-up is undone too");
-        assert_eq!(count(&db, "SELECT count(*) AS n FROM sync_base"), 0);
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM zotero_base"), 0);
         assert_eq!(count(&db, "SELECT count(*) AS n FROM sync_flags"), 0, "triggers work again");
 
         db.execute_batch("DROP TRIGGER boom").unwrap();
         let done = complete_push(&db, &plan, &results, None).unwrap();
         assert_eq!(done.done, 2);
         assert_eq!(pending_count(&db, 1).unwrap(), 0);
-        assert_eq!(count(&db, "SELECT count(*) AS n FROM sync_base WHERE key IN ('GOODKEY1', 'BOOMKEY1')"), 2);
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM zotero_base WHERE key IN ('GOODKEY1', 'BOOMKEY1')"), 2);
     }
 
     #[test]
@@ -1273,7 +1333,7 @@ mod tests {
         article(&db, "PAPER001", "A paper");
         insert_attachment(&db, "ATTLNK01", "PAPER001", "linked_file", &linked);
         set_base_row(&db, "item", "ATTLNK01", T1);
-        db.execute("DELETE FROM sync_outbox", &[]).unwrap();
+        db.execute("DELETE FROM zotero_outbox", &[]).unwrap();
         db.execute("DELETE FROM items WHERE key = 'ATTLNK01'", &[]).unwrap();
 
         let plan = build(&db, &z, 1);
@@ -1281,7 +1341,7 @@ mod tests {
         assert!(erase.data.is_none() && erase.file.is_none());
         assert!(plan.files.is_empty());
         complete_push(&db, &plan, &[ok_result("ATTLNK01", None)], Some(own.as_str())).unwrap();
-        assert_eq!(count(&db, "SELECT count(*) AS n FROM sync_base WHERE key = 'ATTLNK01'"), 0);
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM zotero_base WHERE key = 'ATTLNK01'"), 0);
         assert_eq!(pending_count(&db, 1).unwrap(), 0);
         assert!(Path::new(&linked).exists(), "the linked file stays where the user keeps it");
     }

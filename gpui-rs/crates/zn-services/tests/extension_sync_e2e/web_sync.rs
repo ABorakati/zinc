@@ -730,6 +730,13 @@ fn objects_write(st: &mut State, req: &Req, group: Option<i64>, kind: Kind) -> R
             }
         }
         wrote = true;
+        // As on zotero.org, fields that are left out stay as they are, and `""` empties one.
+        if let Some((_, stored)) = table.get(&key) {
+            for (field, value) in stored {
+                object.entry(field.clone()).or_insert_with(|| value.clone());
+            }
+        }
+        object.retain(|_, value| value.as_str() != Some(""));
         object.insert("version".to_owned(), json!(next));
         table.insert(key.clone(), (next, object.clone()));
         successful.insert(

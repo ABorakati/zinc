@@ -15,6 +15,7 @@ use zn_base::error::CoreResult;
 use zn_gpui_app::ZincApp;
 use zn_base::traits::{HttpBackend, HttpRequest, HttpResponse};
 use zn_services::ZoteroSyncConfig;
+use zn_sync::websync::state::{get_state, set_state};
 use zn_ui_state::{
     ActiveDialog, AppState, MemoryZoteroKeyStore, MenuAction, SyncConflictChoice, SyncFileStorage,
     SyncFilesMode, WebDavCheck,
@@ -353,6 +354,12 @@ fn another_account_needs_the_switch_step(cx: &mut TestAppContext) {
         cx.read(|cx| state.read(cx).zotero_sync_account().user_id),
         2001
     );
+    // As a sync leaves it.
+    cx.read(|cx| {
+        let db = state.read(cx).db();
+        set_state(db, "web_bound_user_id", Some("2001")).unwrap();
+        set_state(db, "web_library_version", Some("90")).unwrap();
+    });
 
     // The second key is valid, but it belongs to another account: one more step is needed.
     connect(cx, &state, "second-account-key", false);
@@ -384,6 +391,12 @@ fn another_account_needs_the_switch_step(cx: &mut TestAppContext) {
     assert!(!account.other_account);
     assert!(account.error.is_none());
     assert_eq!(store.value().as_deref(), Some("second-account-key"));
+    cx.read(|cx| {
+        let db = state.read(cx).db();
+        for name in ["web_bound_user_id", "web_library_version"] {
+            assert_eq!(get_state(db, name).unwrap(), None, "{name} is about the first account");
+        }
+    });
 }
 
 /// A WebDAV server whose `zotero` folder is missing until it is created. It accepts ada / s3cret,

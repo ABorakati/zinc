@@ -1,5 +1,7 @@
 //! Two-way sync with the Zotero desktop app's library on this computer (`zotero.sqlite` and its
-//! `storage/` folder). No Zotero add-on and no account are involved.
+//! `storage/` folder). No Zotero add-on and no account are involved. It runs beside the sync with
+//! zotero.org (`web_sync`); the two take turns. When Zotero uses the same zotero.org account, nothing
+//! is written into its database: it gets Zinc's edits from zotero.org.
 //!
 //! What the person gets:
 //! - Reading is the whole point of the switch: Zotero's changes appear in Zinc. While Zotero is open,
@@ -7,8 +9,8 @@
 //! - Writing into Zotero is a second, separate switch (off by default). Edits made in Zinc are written
 //!   into `zotero.sqlite` only while Zotero is closed, after a backup of the database, in one
 //!   transaction that is rolled back if anything fails (the sync then pauses until "Sync now").
-//! - A change made on both sides since the last sync keeps the newer one and records the other in the
-//!   conflict list.
+//! - Changes made on both sides since the last sync are combined field by field. For a field that both
+//!   changed, the newer value is kept and the other is recorded in the conflict list.
 //!
 //! The engine (reading, applying, queueing, writing, conflicts) lives in `zn-sync`
 //! (`core/native/crates/zn-sync/src/sync`); this module runs it. One background thread owns its own
@@ -34,8 +36,10 @@ use zn_db::files::storage::{
     DataDirInfo, FilesConfigPatch, LocateOptions, LocateResult, NativeFs, inspect_data_dir,
     locate_zotero, read_config, update_config,
 };
+use zn_db::library_copies::copy_before_sync;
 use zn_sync::sync::api::{SyncConflict, SyncOptions, SyncService, SyncStatusEx};
 use zn_sync::sync::build::pending_count;
+use zn_sync::sync::link::shares_account;
 use zn_sync::sync::protocol::ZoteroAppState;
 use zn_sync::websync::state::{SyncModeName, get_state, set_state, set_sync_mode, sync_mode};
 use zn_sync::zotero_db::load::create_zotero_backends;
@@ -97,6 +101,8 @@ pub struct ZoteroLocalStatus {
     pub busy: bool,
     /// How many reads brought changes in so far (the lists reload when this goes up).
     pub changes_brought_in: u64,
+    /// Zotero uses the same zotero.org account as this library, and gets the edits made here there.
+    pub same_account: bool,
 }
 
 impl ZoteroLocalStatus {
@@ -114,6 +120,7 @@ impl ZoteroLocalStatus {
             last_error: None,
             busy: false,
             changes_brought_in: 0,
+            same_account: false,
         }
     }
 
@@ -132,6 +139,7 @@ impl ZoteroLocalStatus {
             ZoteroAppState::Error => ZoteroLocalState::Error,
         };
         Self {
+            same_account: false,
             state,
             write_enabled: ex.enabled,
             data_dir: ex.data_dir.clone(),
@@ -473,7 +481,10 @@ impl Shared {
 
     /// Store what the engine reports now.
     fn publish(&self, svc: &SyncService, db: &dyn SqlBackend, busy: bool) {
-        let status = svc.status(db).ok().map(|ex| ZoteroLocalStatus::from_engine(&ex));
+        let status = svc.status(db).ok().map(|ex| ZoteroLocalStatus {
+            same_account: shares_account(db).unwrap_or(false),
+            ..ZoteroLocalStatus::from_engine(&ex)
+        });
         let conflicts = svc
             .conflicts(db)
             .map(|v| v.into_iter().map(ZoteroLocalConflict::from).collect())
@@ -530,10 +541,13 @@ fn zotero_stamps(dir: &str) -> (Option<Stamp>, Option<Stamp>) {
     )
 }
 
-/// Newest queue entry and number of entries of My Library: changes when something is edited or sent.
+/// Newest entry and number of entries that wait for Zotero: changes when something is edited or sent.
 fn outbox_stamp(db: &dyn SqlBackend) -> (i64, i64) {
+    if shares_account(db).unwrap_or(false) {
+        return (0, 0);
+    }
     db.query_rows(
-        "SELECT coalesce(max(seq), 0) AS s, count(*) AS n FROM sync_outbox WHERE library_id = 1",
+        "SELECT coalesce(max(seq), 0) AS s, count(*) AS n FROM zotero_outbox WHERE library_id = 1",
         &[],
     )
     .ok()
@@ -542,6 +556,38 @@ fn outbox_stamp(db: &dyn SqlBackend) -> (i64, i64) {
             .map(|r| (r.get_i64("s").unwrap_or(0), r.get_i64("n").unwrap_or(0)))
     })
     .unwrap_or((0, 0))
+}
+
+/// The syncs with Zotero on this computer and with zotero.org take turns: each decides what to send
+/// from what it finds in the library, which the other must not change meanwhile.
+static TAKEN: AtomicBool = AtomicBool::new(false);
+
+/// The turn of one sync, until it is dropped or given up.
+pub(super) struct Turn(AtomicBool);
+
+impl Turn {
+    pub(super) fn give_up(&self) {
+        if self.0.swap(false, Ordering::AcqRel) {
+            TAKEN.store(false, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        self.give_up();
+    }
+}
+
+/// Waits for the turn; `None` when `stopped` says so first.
+pub(super) fn wait_for_turn(stopped: impl Fn() -> bool) -> Option<Turn> {
+    while TAKEN.swap(true, Ordering::AcqRel) {
+        if stopped() {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Some(Turn(AtomicBool::new(true)))
 }
 
 fn run_probe(probe: Option<fn() -> bool>) -> bool {
@@ -630,7 +676,14 @@ fn run_worker(cfg: WorkerConfig, rx: mpsc::Receiver<Command>, shared: Arc<Shared
             return;
         }
     };
+    // What is noted as sent must still be there after a power cut.
+    let _ = db.execute_batch("PRAGMA synchronous = FULL");
+    let turn = || wait_for_turn(|| shared.stopped.load(Ordering::Acquire));
+    let Some(first) = turn() else { return };
     let svc = build_service(&db, &cfg.data_dir, cfg.probe);
+    drop(first);
+    // Nothing from Zotero is put into a library that has no recent backup.
+    let back_up = || copy_before_sync(&db, &cfg.db_path, || {});
     let zotero_db = Path::new(&cfg.data_dir).join("zotero.sqlite");
 
     let mut seen_files = zotero_stamps(&cfg.data_dir);
@@ -652,7 +705,8 @@ fn run_worker(cfg: WorkerConfig, rx: mpsc::Receiver<Command>, shared: Arc<Shared
             }
             Ok(Command::SyncNow) => {
                 shared.set_busy(true);
-                let result = svc.sync_now(&db).map(|_| ());
+                let Some(_turn) = turn() else { break };
+                let result = back_up().and_then(|_| svc.sync_now(&db)).map(|_| ());
                 let running = run_probe(cfg.probe);
                 let files = zotero_stamps(&cfg.data_dir);
                 let outbox = outbox_stamp(&db);
@@ -676,7 +730,8 @@ fn run_worker(cfg: WorkerConfig, rx: mpsc::Receiver<Command>, shared: Arc<Shared
             }
             Ok(Command::SetWrite(on)) => {
                 shared.set_busy(true);
-                let result = svc.set_enabled(&db, on).map(|_| ());
+                let Some(_turn) = turn() else { break };
+                let result = back_up().and_then(|_| svc.set_enabled(&db, on)).map(|_| ());
                 let running = run_probe(cfg.probe);
                 if on {
                     let files = zotero_stamps(&cfg.data_dir);
@@ -733,6 +788,7 @@ fn run_worker(cfg: WorkerConfig, rx: mpsc::Receiver<Command>, shared: Arc<Shared
             continue;
         }
 
+        let Some(_turn) = turn() else { break };
         shared.set_busy(true);
         let files_before = zotero_stamps(&cfg.data_dir);
         let mut pushed = false;
@@ -745,14 +801,16 @@ fn run_worker(cfg: WorkerConfig, rx: mpsc::Receiver<Command>, shared: Arc<Shared
             let closed_now = last_running == Some(true) && !running;
             last_running = Some(running);
             if closed_now || (pulling && pulled_files != Some(files_before)) {
+                back_up()?;
                 svc.pull(&db)?;
                 pulled_files = last_read_was_clean(&db).then_some(files_before);
             }
             let try_push = pushing
                 || closed_now
                 || (poll_due && last_push_try.elapsed() >= PUSH_RETRY);
-            if try_push && !running && svc.enabled(&db)? && pending_count(&db, 1)? > 0 {
+            if try_push && !running && svc.enabled(&db)? && !shares_account(&db)? && pending_count(&db, 1)? > 0 {
                 last_push_try = Instant::now();
+                back_up()?;
                 svc.push(&db)?;
                 pushed = true;
             }
@@ -889,21 +947,6 @@ impl AppState {
         self.zotero_local.on
     }
 
-    /// Stop local Zotero sync without showing a separate toast or changing `sync_state.mode`
-    /// (used when switching to zotero.org sync).
-    pub(super) fn stop_zotero_local_sync_silently(&mut self) {
-        if !self.zotero_local.on && self.zotero_local.worker.is_none() {
-            return;
-        }
-        let _ = set_state(&*self.db, KEY_ON, None);
-        self.zotero_local.on = false;
-        self.stop_zotero_local_worker();
-        self.zotero_local.status = ZoteroLocalStatus::off(&self.zotero_local.data_dir);
-        self.zotero_local.conflicts.clear();
-        self.zotero_local.awaiting_manual = false;
-        self.zotero_local.error_shown = None;
-    }
-
     fn start_zotero_local_worker(&mut self) {
         self.stop_zotero_local_worker();
         let cfg = WorkerConfig {
@@ -947,8 +990,8 @@ impl AppState {
             return;
         }
         let switched_on = matches!(get_state(&*self.db, KEY_ON), Ok(Some(v)) if v == "1");
-        let route_is_local = matches!(sync_mode(&*self.db), Ok(SyncModeName::ZoteroLocal));
-        self.zotero_local.on = switched_on && route_is_local;
+        let sync_is_off = matches!(sync_mode(&*self.db), Ok(SyncModeName::Off));
+        self.zotero_local.on = switched_on && !sync_is_off;
         if self.zotero_local.on {
             if self.fast_boot {
                 self.refresh_zotero_local_dir();
@@ -958,7 +1001,7 @@ impl AppState {
     }
 
     /// "Sync with Zotero on this computer": on starts reading Zotero's library at once and keeps
-    /// reading; off stops. Only one sync route runs, so turning this on makes it the route.
+    /// reading; off stops. A sync with zotero.org goes on beside it.
     pub fn set_zotero_local_sync(&mut self, on: bool, cx: &mut Context<Self>) {
         if self.zotero_local_db_file().is_none() {
             self.toast(
@@ -974,8 +1017,10 @@ impl AppState {
         }
         let previous_route = sync_mode(&*self.db).ok();
         let saved = if on {
-            set_state(&*self.db, KEY_ON, Some("1"))
-                .and_then(|_| set_sync_mode(&*self.db, SyncModeName::ZoteroLocal))
+            set_state(&*self.db, KEY_ON, Some("1")).and_then(|_| match previous_route {
+                Some(SyncModeName::ZoteroOrg) => Ok(()),
+                _ => set_sync_mode(&*self.db, SyncModeName::ZoteroLocal),
+            })
         } else {
             set_state(&*self.db, KEY_ON, None).and_then(|_| {
                 if matches!(previous_route, Some(SyncModeName::ZoteroLocal)) {
@@ -1000,7 +1045,7 @@ impl AppState {
             self.start_zotero_local_worker();
             let mut note = "Changes you make in Zotero appear here.".to_owned();
             if matches!(previous_route, Some(SyncModeName::ZoteroOrg)) {
-                note.push_str(" Syncing with zotero.org is now off: only one runs at a time.");
+                note.push_str(" Syncing with zotero.org goes on as well.");
             }
             if !self.zotero_local.folder_found {
                 note = "Zinc could not find Zotero's library. Choose the Zotero data folder below."
@@ -1018,7 +1063,9 @@ impl AppState {
             self.zotero_local.conflicts.clear();
             self.zotero_local.awaiting_manual = false;
             self.zotero_local.error_shown = None;
-            self.sync_status = SyncState::Idle;
+            if !self.web_sync.is_running() {
+                self.sync_status = SyncState::Idle;
+            }
             self.toast(
                 "Stopped syncing with Zotero on this computer",
                 None,
@@ -1219,6 +1266,56 @@ impl AppState {
         cx.notify();
     }
 
+    /// The one sync status speaks for both syncs. The one with zotero.org sets it when it starts and
+    /// ends, so beside it this one only shows problems, and what the person asked for.
+    fn show_zotero_local_state(&mut self, state: SyncState, had_problem: bool) {
+        if !self.syncs_with_zotero_org() {
+            self.sync_status = state;
+            return;
+        }
+        if self.web_sync.is_running() {
+            return;
+        }
+        let asked = self.zotero_local.awaiting_manual || matches!(self.sync_status, SyncState::Syncing);
+        self.sync_status = match (state, self.web_sync.last_error()) {
+            (SyncState::Error(problem), _) => SyncState::Error(problem),
+            (SyncState::Syncing, _) if !asked => return,
+            (SyncState::Synced(_), _) if !asked && !had_problem => return,
+            (SyncState::Synced(_), Some(problem)) => SyncState::Error(problem.to_string()),
+            (state, _) => state,
+        };
+    }
+
+    /// A sync with zotero.org ended well: a problem with Zotero on this computer still stands.
+    pub(super) fn show_zotero_local_problem(&mut self) {
+        if self.zotero_local.on
+            && let Some(problem) = &self.zotero_local.status.last_error
+        {
+            self.sync_status = SyncState::Error(problem.clone());
+        }
+    }
+
+    /// Whether this library follows zotero.org, with or without Zotero on this computer.
+    pub(super) fn syncs_with_zotero_org(&self) -> bool {
+        matches!(sync_mode(&*self.db), Ok(SyncModeName::ZoteroOrg))
+    }
+
+    /// The library syncs with Zotero on this computer only, and a zotero.org account is connected.
+    pub fn could_sync_with_zotero_org(&self) -> bool {
+        let account = self.zotero_sync_account();
+        self.zotero_local.on && account.key_set && account.user_id > 0 && !self.syncs_with_zotero_org()
+    }
+
+    /// "Sync with zotero.org too".
+    pub fn also_sync_with_zotero_org(&mut self, cx: &mut Context<Self>) {
+        if let Err(e) = set_sync_mode(&*self.db, SyncModeName::ZoteroOrg) {
+            self.toast("Could not change the sync setting", Some(e.to_string()), ToastKind::Error, cx);
+            return;
+        }
+        let config = self.web_sync_config(self.zotero_api_key().unwrap_or_default());
+        self.start_web_sync(config, cx);
+    }
+
     /// Pick up what the background thread has done. Called from the app's regular poll.
     pub fn poll_zotero_local_sync(&mut self, cx: &mut Context<Self>) {
         let Some(worker) = self.zotero_local.worker.as_ref() else {
@@ -1261,6 +1358,7 @@ impl AppState {
         if status.last_error.is_none() {
             status.last_error = snap.op_error.clone();
         }
+        let had_problem = self.zotero_local.status.last_error.is_some();
         let brought_in = status.changes_brought_in > self.zotero_local.seen_changes;
         let wrote = status.last_written_at != self.zotero_local.seen_written_at;
         self.zotero_local.seen_changes = status.changes_brought_in;
@@ -1273,13 +1371,14 @@ impl AppState {
             self.reload_all_async(cx);
         }
 
-        self.sync_status = if status.busy {
+        let shown = if status.busy {
             SyncState::Syncing
         } else if let Some(err) = &status.last_error {
             SyncState::Error(err.clone())
         } else {
             SyncState::Synced("Zotero library is up to date".to_owned())
         };
+        self.show_zotero_local_state(shown, had_problem);
 
         // Say so once when something goes wrong, and again only when the problem changes.
         match &status.last_error {

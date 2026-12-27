@@ -19,14 +19,15 @@ use zn_db::db::libraries::USER_LIBRARY;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_db::db::rusqlite_backend::RusqliteBackend;
 #[cfg(not(target_arch = "wasm32"))]
-use zn_db::files::storage::{FilesConfig, NativeFs, own_storage_dir};
+use zn_db::files::storage::{FilesConfig, NativeFs, own_storage_dir, read_config, zotero_base_pref};
 use zn_db::files::storage::now_iso_utc;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_search::search::fts::rebuild_search_index;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_sync::import::zotero::import_zotero_with_fs;
 #[cfg(not(target_arch = "wasm32"))]
-use zn_sync::websync::client::{SyncObserver, is_precondition_failed};
+use zn_db::library_copies::copy_before_sync;
+use zn_sync::websync::client::{SyncObserver, SyncStep, is_precondition_failed};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_sync::websync::keystore::{KeyStore, MemoryKeyStore};
 #[cfg(not(target_arch = "wasm32"))]
@@ -289,13 +290,50 @@ fn summarize_field_value(v: Option<&Value>) -> String {
     }
 }
 
+/// The two versions of the latest conflict about `key`, as the sync stored them.
+struct StoredConflict {
+    local: Map<String, Value>,
+    remote: Map<String, Value>,
+    /// The sync put the remote version into the library.
+    used_remote: bool,
+}
+
+fn stored_conflict(db: &dyn SqlBackend, key: &str) -> Option<StoredConflict> {
+    let rows = db
+        .query_rows(
+            "SELECT local, remote, resolved FROM sync_conflicts WHERE type = 'item' AND key = ? ORDER BY id DESC LIMIT 1",
+            &[SqlValue::Text(key.to_owned())],
+        )
+        .ok()?;
+    let row = rows.first()?;
+    let version = |side| serde_json::from_str(row.get_str(side)?).ok();
+    Some(StoredConflict {
+        local: version("local")?,
+        remote: version("remote")?,
+        used_remote: row.get_str("resolved") == Some("remote"),
+    })
+}
+
+/// The fields in which `wanted` differs from `other`. Everything else was merged by the sync, and
+/// may have been edited since.
+fn differing_fields(wanted: &Map<String, Value>, other: &Map<String, Value>) -> Map<String, Value> {
+    const BOOKKEEPING: &[&str] = &["key", "version", "dateModified", "dateAdded"];
+    wanted
+        .iter()
+        .filter(|(field, value)| {
+            !BOOKKEEPING.contains(&field.as_str()) && other.get(*field) != Some(*value)
+        })
+        .map(|(field, value)| (field.clone(), value.clone()))
+        .collect()
+}
+
 /// Applies the user's chosen [`ConflictResolution`] for `conflict` against `db`.
 ///
-/// - `KeepLocal`: preserves the local item unchanged and touches its modified timestamp so the
-///   next push supersedes the remote revision.
-/// - `KeepRemote`: overwrites diverging fields on the local item with `remote_data` (when supplied).
-/// - `KeepBoth`: keeps the local item intact and creates a second item in `db` holding the remote
-///   revision (or a conflict copy of the local item if `remote_data` was omitted).
+/// The sync has already put the newer value of each field in conflict into the library.
+/// - `KeepLocal` and `KeepRemote` put the values of that side there.
+/// - `KeepBoth` leaves the item as it is and adds a second one with the other side's values.
+///
+/// `remote_data` replaces the remote version that the sync stored.
 pub fn resolve_conflict(
     db: &dyn SqlBackend,
     conflict: &SyncConflict,
@@ -304,6 +342,32 @@ pub fn resolve_conflict(
 ) -> Result<SyncConflictResolutionOutcome> {
     let existing = get_item_detail(db, &conflict.item_key)
         .map_err(|e| anyhow::anyhow!("failed loading item {}: {e}", conflict.item_key))?;
+    let stored = match remote_data {
+        Some(_) => None,
+        None => stored_conflict(db, &conflict.item_key),
+    };
+    if let (Some(stored), Some(_)) = (&stored, &existing)
+        && resolution != ConflictResolution::KeepBoth
+    {
+        let (fields, message) = if resolution == ConflictResolution::KeepLocal {
+            (differing_fields(&stored.local, &stored.remote), "Kept local version of")
+        } else {
+            (differing_fields(&stored.remote, &stored.local), "Applied remote version of")
+        };
+        if stored.used_remote == (resolution == ConflictResolution::KeepLocal) {
+            patch_item(db, &conflict.item_key, &fields)
+                .map_err(|e| anyhow::anyhow!("failed applying the chosen version: {e}"))?;
+        }
+        return Ok(SyncConflictResolutionOutcome {
+            conflict_id: conflict.id.clone(),
+            item_key: conflict.item_key.clone(),
+            resolution,
+            created_copy_key: None,
+            message: format!("{message} '{}'", conflict.title),
+        });
+    }
+    let other_side = stored.map(|s| if s.used_remote { s.local } else { s.remote });
+    let remote_data = remote_data.or(other_side.as_ref());
 
     match resolution {
         ConflictResolution::KeepLocal => {
@@ -483,8 +547,8 @@ pub fn run_full_zotero_sync_with_progress(
             ..Default::default()
         },
     );
-    if let Some(observer) = observer {
-        svc.client.set_observer(observer);
+    if let Some(observer) = &observer {
+        svc.client.set_observer(Arc::clone(observer));
     }
 
     let status = svc
@@ -496,9 +560,20 @@ pub fn run_full_zotero_sync_with_progress(
         .user_id
         .or_else(|| cfg.user_id.trim().parse::<i64>().ok())
         .context("unable to determine Zotero userID from API key or config")?;
+
+    if let Some(path) = db_path {
+        copy_before_sync(db, path, || {
+            if let Some(observer) = &observer {
+                observer(SyncStep::BackingUp);
+            }
+        })
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
     queue_for_account(db, uid)?;
 
-    let files_cfg = FilesConfig::default();
+    // Linked files below the base folder have a path on zotero.org that works on every computer.
+    let files_cfg = db_path.map_or_else(FilesConfig::default, |path| read_config(Some(path)));
+    let zotero_base = zotero_base_pref(None);
 
     // 1. Pull remote metadata updates.
     let pull_ctx = PullContext {
@@ -510,7 +585,7 @@ pub fn run_full_zotero_sync_with_progress(
         ref_lib: Some(user_ref(uid)),
         data_dir: svc.data_dir(),
         files_config: Some(&files_cfg),
-        zotero_base: None,
+        zotero_base: zotero_base.as_deref(),
         now_iso: None,
     };
     let pull_res = pull_once(&pull_ctx)
@@ -536,7 +611,7 @@ pub fn run_full_zotero_sync_with_progress(
         data_dir: svc.data_dir(),
         own_storage_dir: own_storage.as_deref(),
         files_config: Some(&files_cfg),
-        zotero_base: None,
+        zotero_base: zotero_base.as_deref(),
         now_iso: None,
     };
     if can_write && pending > 0 {
@@ -1497,6 +1572,44 @@ mod tests {
         assert!(import_settled(&db).unwrap().is_empty());
         assert_eq!(file_path(), path, "the attachment still points to Zotero's file");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The sync puts the newer side into the library, so either button may have to change it back.
+    #[test]
+    fn choosing_a_side_puts_its_values_into_the_library() {
+        use ConflictResolution::{KeepBoth, KeepLocal, KeepRemote};
+        for used in ["local", "remote"] {
+            for (choice, title) in [(KeepLocal, "Mine"), (KeepRemote, "Theirs"), (KeepBoth, "")] {
+                let db = RusqliteBackend::open_library(":memory:").unwrap();
+                let version = |title: &str| json!({ "itemType": "book", "title": title, "publisher": "Both" });
+                let here = if used == "local" { "Mine" } else { "Theirs" };
+                let options = CreateItemOptions { key: Some("ITEM0001".to_owned()), now_iso: None };
+                create_item(&db, version(here).as_object().unwrap(), Some(USER_LIBRARY), options).unwrap();
+                let text = |v: Value| SqlValue::Text(v.to_string());
+                db.execute(
+                    "INSERT INTO sync_conflicts(type, key, local, remote, resolved) VALUES('item', 'ITEM0001', ?, ?, ?)",
+                    &[text(version("Mine")), text(version("Theirs")), SqlValue::Text(used.to_owned())],
+                )
+                .unwrap();
+                // Edited after the sync: only the field in conflict may change.
+                db.execute("UPDATE items SET data = json_set(data, '$.publisher', 'Later')", &[]).unwrap();
+                let (mine, theirs) = (version("Mine"), version("Theirs"));
+                let conflict = detect_sync_conflict("ITEM0001", mine.as_object().unwrap(), theirs.as_object().unwrap()).unwrap();
+                resolve_conflict(&db, &conflict, choice, None).unwrap();
+                let titles: Vec<String> = db
+                    .query_rows("SELECT title || '/' || json_extract(data, '$.publisher') AS t FROM items ORDER BY 1", &[])
+                    .unwrap()
+                    .iter()
+                    .map(|r| r.get_str("t").unwrap().to_owned())
+                    .collect();
+                let expected = match (choice, used) {
+                    (KeepBoth, "local") => vec!["Mine/Later".to_owned(), "Theirs/Both".to_owned()],
+                    (KeepBoth, _) => vec!["Mine/Both".to_owned(), "Theirs/Later".to_owned()],
+                    _ => vec![format!("{title}/Later")],
+                };
+                assert_eq!(titles, expected, "{choice:?} after {used}");
+            }
+        }
     }
 
     #[test]

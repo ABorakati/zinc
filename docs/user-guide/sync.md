@@ -1,20 +1,25 @@
 # Sync
 
-Zinc can keep its library in step with your Zotero library in two different ways, and you choose one of them (or neither). Both are set up in **Settings > Sync** (see the [settings reference](settings.md#sync)).
+Zinc can keep its library in step with your Zotero library in two ways. Use one of them, both together, or neither. Both are set up in **Settings > Sync** (see the [settings reference](settings.md#sync)).
 
 | Sync source | What it is | Needs |
 | --- | --- | --- |
 | **Local Zotero** (default) | Reads the Zotero data folder on this computer (`zotero.sqlite` and `storage/`), found through Zotero's profile (see [Folders](first-run.md#folders)). Can optionally write your changes back. | Zotero installed on this computer. No account. |
 | **zotero.org** | Talks to your zotero.org library directly over the Zotero Web API. | A zotero.org API key. |
-| **Off** | No sync. | Nothing. |
 
-Only one source runs at a time. This is deliberate: desktop Zotero already syncs to zotero.org, so running both routes at once would pass every change back and forth. Switching the source stops the old one and starts the new one.
+## Using both together
 
-The **Sync source** row in Settings > Sync has the three-way choice: Local Zotero, zotero.org, Off.
+With both on, Zinc, Zotero on this computer and zotero.org stay in step. The two syncs take turns, and changes from all three sides are combined (see [Conflicts](#conflicts)).
+
+- **Zotero uses the same zotero.org account.** Changes that you make in Zotero appear in Zinc at once, also before Zotero has sent them. Changes that you make in Zinc go to zotero.org, and Zotero gets them with its own sync. Zinc then writes nothing into Zotero's database, whatever **Write changes into Zotero** says.
+- **Zotero has no account.** Zinc passes changes on in both directions. For changes to reach Zotero, turn on **Write changes into Zotero**; they are written while Zotero is closed.
+- **Zotero uses another account.** Zinc does not mix two accounts. It says so in the status row and brings nothing over from Zotero.
+
+If you connected an account but the library only syncs with Zotero on this computer, click **Sync with zotero.org too** in **Settings > Sync > Library sync status**. That sync sends what you changed in Zinc since the last one.
 
 ## Local Zotero
 
-With the source set to Local Zotero, Zinc reads your Zotero library from its data folder. There is no Zotero plug-in and no account involved.
+With this sync on, Zinc reads your Zotero library from its data folder. There is no Zotero plug-in and no account involved.
 
 - **Reading is always on.** Changes made in Zotero appear in Zinc. While Zotero is running, Zinc reads from a snapshot copy of its database, so it never disturbs Zotero.
 - **Writing is opt-in.** The **Write changes into Zotero** switch starts off. Turned on, edits made in Zinc are written directly into Zotero's database and storage folder, but only while Zotero is closed. While Zotero is open, your changes wait in a queue ("changes waiting to write") and are written the next time Zotero is closed and Zinc syncs.
@@ -29,27 +34,26 @@ If another Zinc window (or a setting that turns sync off) owns the sync, the syn
 
 In the desktop app these rows are grouped under **Settings > Sync > Zotero on this computer**:
 
-- **Sync with Zotero on this computer** is the switch. It is off until you turn it on, and it stays on or off the next time Zinc starts. Turning it on makes Local Zotero the one sync source, so zotero.org sync stops. It needs a saved library, not the demo library.
+- **Sync with Zotero on this computer** is the switch. It is off until you turn it on, and it stays on or off the next time Zinc starts. A sync with zotero.org goes on beside it. It needs a saved library, not the demo library.
 - **Zotero data folder** shows the folder in use and where it came from (chosen here, found from Zotero's own settings, or set outside the app). **Find Zotero** lists the folders it finds, **Browse…** picks one, **Validate** checks a folder (or a path you paste) and tells you in plain words what is in it, and **Use automatic** goes back to the folder Zotero itself uses. A folder without a `zotero.sqlite` cannot be chosen.
 - **Write changes into Zotero** is the second, separate switch described above.
 - **Zotero library status** shows the state ("Zotero closed", "Zotero open", "Zotero not found", "Zotero unreadable"), when Zotero was last read, how many changes wait to be written and how many conflicts there are. **Sync now** reads Zotero at once and writes what is waiting.
 
-Zinc reads Zotero when it starts, about every 30 seconds, and shortly after Zotero's files change. It writes shortly after you make an edit (while writing is on and Zotero is closed) and again when Zotero closes. If the same item was changed in both places, the newer change is kept and the other version is listed under the status row with a **Dismiss** button.
+Zinc reads Zotero when it starts, about every 30 seconds, and shortly after Zotero's files change. It writes shortly after you make an edit (while writing is on and Zotero is closed) and again when Zotero closes. Changes made in both places are combined (see [Conflicts](#conflicts)). Conflicts are listed under the status row with a **Dismiss** button.
 
 ## zotero.org
 
 To sync straight with zotero.org:
 
 1. Create an API key at `https://www.zotero.org/settings/keys` with library read/write access and file access.
-2. In **Settings > Sync**, set **Sync source** to **zotero.org**.
-3. In the **zotero.org account** row, paste the key and click **Connect**. The key is checked with zotero.org, and the row then shows "Connected as <username> (user <id>)". The paste field masks what you type.
-4. Click **Sync now** to start the first sync. While it runs, point at **Syncing…** in the status bar to see how many items or files are done. Your items appear when all of them have arrived, which can take several minutes for a large library, so keep Zinc open until then. The attachment files follow. **Sync now** in the **zotero.org status** row runs one on demand.
+2. In the **zotero.org account** row, paste the key and click **Connect**. The key is checked with zotero.org, and the row then shows "Connected as <username> (user <id>)". The paste field masks what you type.
+3. Click **Sync now** to start the first sync. While it runs, point at **Syncing…** in the status bar to see how many items or files are done. Your items appear when all of them have arrived, which can take several minutes for a large library, so keep Zinc open until then. The attachment files follow. **Sync now** in the **zotero.org status** row runs one on demand.
 
 **Where the key is kept.** On Windows and macOS the API key is stored in the operating system's secret store: Windows Credential Manager or the macOS Keychain. On Linux it is a file in Zinc's settings folder that only your user account can read (mode 0600); the file is not encrypted. The key is never kept in the library database, logs or the app's API responses. After you click Connect the field is cleared and the key is never shown again. **Remove key** forgets it; **Replace key** swaps it for a different one. If the key is read-only the row says so (sending changes needs write access); if it has no file access, attachment files cannot be synced with zotero.org.
 
 ### Reading and sending
 
-- zotero.org's changes are always read in while this source is running.
+- zotero.org's changes are always read in.
 - **Send changes to zotero.org** is the push switch and is **on by default**. Off: nothing is sent. On: edits made in Zinc are uploaded.
 
 ### Attachment files
@@ -115,7 +119,7 @@ You start the first sync of a library yourself, with **Sync now**. After that, w
 
 Automatic syncs show no messages, except when a conflict needs your decision. While one runs, the status bar shows **Syncing…**. If Zinc cannot reach zotero.org, the status bar shows **Offline** and Zinc tries again after 1 minute, then after 2, 4 and so on, up to 30 minutes. **Sync now** tries at once. If a sync fails for another reason, the status bar shows **Sync error**; click it for the details.
 
-Zinc does not sync with zotero.org by itself while local Zotero sync is on. If you open another library, it syncs automatically only after you have synced it once with **Sync now**.
+If you open another library, it syncs automatically only after you have synced it once with **Sync now**.
 
 ### Status, rate limits and errors
 
@@ -123,12 +127,26 @@ The **zotero.org status** row shows the last sync time, the number of changes wa
 
 ## Conflicts
 
-A conflict happens when the same item or collection was changed both here and on the other side since the last sync. Zinc keeps one version and records the other:
+Zinc combines changes in the same way as Zotero, with zotero.org and with Zotero on this computer. When the same item changed on both sides since the last sync:
 
-- If only one side changed, that change wins.
-- If both changed, the version with the newer modification date is kept, and the losing version is saved as a conflict.
+- Changes to different fields are both kept. So are tags and collections that either side added or removed.
+- When both sides changed the same field to something different, that is a conflict. Zinc keeps the version with the newer modification date for that field, and records the other.
 
-Conflicts are counted in the status rows. The sync indicator in the top bar lists them side by side ("Zinc" and "Zotero"), marks which one was kept, and has a **Dismiss** button for each one you have reviewed.
+Conflicts are counted in the status rows. The sync indicator in the top bar lists them side by side ("Zinc" and "Zotero"), marks which one was kept, and lets you choose the other one or dismiss it.
+
+## Backups
+
+Zinc copies your library file before its first sync, with zotero.org or with Zotero on this computer, and then once a day before it syncs. It keeps the last 2 of these copies beside your library. If the copy cannot be made, for example because the disk is full, Zinc does not sync and changes nothing.
+
+To go back to a backup:
+
+1. Open **Settings > Files & Storage > Library backups**. The list also shows the backups made before upgrades.
+2. Click **Restore…** next to the one you want, then **Restore and restart**.
+
+The library you replace is not deleted: it joins the list, so you can go back to it too. If your library cannot be opened at all, the page that says so offers its newest backup.
+
+- **zotero.org is not changed.** Syncing stays off until you press **Sync now**. That sync brings in newer changes from zotero.org again, including any you wanted to undo.
+- **PDFs and other files are not in a backup.** They stay in your storage folder as they are.
 
 ## Not available yet
 

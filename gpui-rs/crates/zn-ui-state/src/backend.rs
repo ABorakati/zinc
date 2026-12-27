@@ -109,6 +109,10 @@ pub use semantic_search::SemanticRuntimeState;
 pub mod text_recognition;
 pub use text_recognition::TextRecognition;
 #[cfg(not(target_arch = "wasm32"))]
+mod library_copies;
+#[cfg(not(target_arch = "wasm32"))]
+pub use library_copies::LibraryCopyRow;
+#[cfg(not(target_arch = "wasm32"))]
 mod export_full;
 #[cfg(not(target_arch = "wasm32"))]
 pub use export_full::{ExportFullRequest, ExportFullResult, ExportScope};
@@ -933,6 +937,8 @@ pub struct PreparedLibrary {
     db: RusqliteBackend,
     db_path: String,
     attachments_base_dir: Option<String>,
+    /// How going back to a backup went, when it was asked for.
+    restored: Option<zn_base::error::CoreResult<PathBuf>>,
 }
 
 /// A touchpad scroll scale that scrolls at all and stays controllable, whatever the file says.
@@ -950,11 +956,18 @@ fn apply_touchpad_scroll_scale(scale: f32) -> f32 {
 }
 
 impl AppState {
+    /// Whether a restore of this library was stopped halfway, so that its file can be missing.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn is_half_restored(db_path: &str) -> bool {
+        zn_db::library_copies::is_half_restored(db_path)
+    }
+
     /// Returns `true` when opening `db_path` requires a first-write backup or a schema upgrade
     /// that should run off the UI thread with the startup progress window.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn needs_startup_upgrade(db_path: &str) -> bool {
         library_backup::needs_backup(db_path)
+            || zn_db::library_copies::restore_is_asked(db_path)
             || zn_db::migrations::needs_upgrade(db_path)
                 .ok()
                 .flatten()
@@ -975,6 +988,16 @@ impl AppState {
             PathBuf::from(path)
                 .parent()
                 .map(|p| p.join("attachments").to_string_lossy().into_owned())
+        };
+        let restored = if zn_db::library_copies::restore_is_asked(path) {
+            on_progress(StartupUpgradeProgress {
+                phase: "Going back to your backup…".to_owned(),
+                detail: Some("The library you replace is kept".to_owned()),
+                fraction: None,
+            });
+            zn_db::library_copies::restore_if_asked(path).transpose()
+        } else {
+            None
         };
         // One backup before this app first writes to an existing library; no backup, no open
         // (`library_backup::backup_once`).
@@ -1064,6 +1087,7 @@ impl AppState {
             db,
             db_path: path.to_owned(),
             attachments_base_dir,
+            restored,
         })
     }
 
@@ -1082,14 +1106,16 @@ impl AppState {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn open_prepared(prepared: PreparedLibrary, with_services: bool) -> anyhow::Result<Self> {
-        Self::build_from_backend(
+        let mut state = Self::build_from_backend(
             Box::new(prepared.db),
             prepared.db_path,
             prepared.attachments_base_dir,
             false,
             true,
             with_services,
-        )
+        )?;
+        state.report_restore(prepared.restored);
+        Ok(state)
     }
 
     /// Opens library state synchronously (used by tests and callers needing full immediate hydration).
@@ -1200,6 +1226,7 @@ impl AppState {
     ) -> anyhow::Result<Self> {
         let _open_span = TraceSpan::start("state_open", if fast_boot { "fast" } else { "sync" })
             .with_slow_warn(Duration::from_millis(250));
+        let mut restored = None;
         let (db, db_path, attachments_base_dir, is_demo): (
             Box<dyn SqlBackend>,
             String,
@@ -1212,6 +1239,7 @@ impl AppState {
             (Box::new(db), ":memory:".to_owned(), None, true)
         } else if let Some(path) = db_path_opt {
             let prepared = Self::prepare_library_with_progress(&path, on_progress)?;
+            restored = prepared.restored;
             (
                 Box::new(prepared.db),
                 prepared.db_path,
@@ -1224,6 +1252,7 @@ impl AppState {
             if let Some(p) = user_db.filter(|p| p.exists()) {
                 let path = p.to_string_lossy().into_owned();
                 let prepared = Self::prepare_library_with_progress(&path, on_progress)?;
+                restored = prepared.restored;
                 (
                     Box::new(prepared.db),
                     prepared.db_path,
@@ -1237,14 +1266,16 @@ impl AppState {
                 (Box::new(db), ":memory:".to_owned(), None, true)
             }
         };
-        Self::build_from_backend(
+        let mut state = Self::build_from_backend(
             db,
             db_path,
             attachments_base_dir,
             is_demo,
             fast_boot,
             with_services,
-        )
+        )?;
+        state.report_restore(restored);
+        Ok(state)
     }
 
     fn build_from_backend(
@@ -6405,7 +6436,7 @@ impl AppState {
             }
             MenuAction::SyncNow => {
                 #[cfg(not(target_arch = "wasm32"))]
-                if self.zotero_local_sync_now(cx) {
+                if self.zotero_local_sync_now(cx) && !self.syncs_with_zotero_org() {
                     return;
                 }
                 let config = self.web_sync_config(self.zotero_api_key().unwrap_or_default());

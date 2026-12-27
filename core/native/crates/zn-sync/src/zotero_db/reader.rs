@@ -90,8 +90,17 @@ pub fn read_changes_since(
         .collect();
     let loaded = load_items(db, &lk, &ids)?;
 
+    // What Zotero has nothing to tell zotero.org about.
+    let synced_ids = |table: &str, id: &str| -> CoreResult<HashSet<i64>> {
+        let sql = format!("SELECT {id} AS id FROM {table} WHERE libraryID = ? AND synced = 1");
+        let rows = db.query_rows(&sql, &[SqlValue::Integer(lib)])?;
+        Ok(rows.iter().filter_map(|r| r.get_i64("id")).collect())
+    };
+    let synced_items = synced_ids("items", "itemID")?;
+
     let mut upserts: Vec<ZoteroUpsert> = Vec::new();
-    for it in loaded.values() {
+    for (id, it) in &loaded {
+        let synced = i64::from(synced_items.contains(id));
         if it.type_name == "feed" || it.type_name == "feedItem" {
             continue;
         }
@@ -104,6 +113,8 @@ pub fn read_changes_since(
                 continue;
             };
             data.insert("parentItem".to_owned(), Value::String(pk.clone()));
+            data.insert("version".to_owned(), Value::from(it.version));
+            data.insert("synced".to_owned(), Value::from(synced));
             if it.deleted {
                 data.insert("deleted".to_owned(), Value::from(1));
             }
@@ -127,6 +138,7 @@ pub fn read_changes_since(
             ..input.clone()
         };
         let mut data = build_item_data(&item_input);
+        data.insert("synced".to_owned(), Value::from(synced));
         // Reader contract: attachments carry the resolved absolute file path in data.path.
         if input.attachment.is_some()
             && let Some(path) = resolved_path
@@ -169,6 +181,7 @@ pub fn read_changes_since(
             .into_iter()
             .filter_map(|r| r.get_i64("collectionID"))
             .collect();
+        let synced_colls = synced_ids("collections", "collectionID")?;
         for c in coll_rows {
             let Some(cid) = c.get_i64("collectionID") else {
                 continue;
@@ -187,6 +200,7 @@ pub fn read_changes_since(
             data.insert("key".to_owned(), Value::String(key.to_owned()));
             data.insert("version".to_owned(), Value::from(version));
             data.insert("name".to_owned(), Value::String(name.to_owned()));
+            data.insert("synced".to_owned(), Value::from(i64::from(synced_colls.contains(&cid))));
             data.insert("parentCollection".to_owned(), parent_val);
             data.insert("relations".to_owned(), Value::Object(Map::new()));
             if trashed.contains(&cid) {
@@ -280,15 +294,13 @@ pub fn read_changes_since(
         }
     }
 
-    let database = db
-        .query_rows(
-            "SELECT value FROM settings WHERE setting = 'account' AND key = 'localUserKey'",
-            &[],
-        )
-        .unwrap_or_default()
-        .first()
-        .and_then(|r| r.get_str("value").map(str::to_owned))
-        .unwrap_or_default();
+    let account_setting = |key: &str| {
+        let sql = "SELECT CAST(value AS TEXT) AS value FROM settings WHERE setting = 'account' AND key = ?";
+        let rows = db.query_rows(sql, &[SqlValue::Text(key.to_owned())]).unwrap_or_default();
+        rows.first().and_then(|r| r.get_str("value").map(str::to_owned))
+    };
+    let database = account_setting("localUserKey").unwrap_or_default();
+    let account = account_setting("userID").and_then(|id| id.trim().parse().ok());
 
     Ok(ZoteroChanges {
         at: at_iso.to_owned(),
@@ -296,6 +308,7 @@ pub fn read_changes_since(
         deletes,
         missing: known.map(|_| missing),
         database,
+        account,
     })
 }
 

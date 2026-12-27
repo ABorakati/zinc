@@ -324,6 +324,8 @@ pub struct StartupError {
     /// The library file concerned.
     pub path: String,
     pub reason: String,
+    /// Offer the newest backup of the library.
+    pub offer_backup: bool,
 }
 
 /// Escape: close whatever is open on top (notifications, a menu, the tab switcher, a question, a
@@ -459,6 +461,9 @@ pub struct ZincApp {
     close_request: Option<CloseRequest>,
     /// Shown in place of the library until another one is chosen.
     startup_error: Option<StartupError>,
+    /// The backup that the notice above offers.
+    #[cfg(not(target_arch = "wasm32"))]
+    offered_backup: Option<zn_ui_state::LibraryCopyRow>,
     /// Fills under the top bar while the library is brought up to date in the background.
     work_strip: WorkStrip,
     work_strip_redraw: Option<gpui::Task<()>>,
@@ -1481,6 +1486,8 @@ impl ZincApp {
             explicit_quit: None,
             close_request: None,
             startup_error: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            offered_backup: None,
             work_strip: WorkStrip::default(),
             work_strip_redraw: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -5078,7 +5085,15 @@ impl ZincApp {
         let startup_notice = self
             .startup_error
             .as_ref()
-            .map(|error| Self::render_startup_error(error, &theme, cx));
+            .map(|error| {
+                Self::render_startup_error(
+                    error,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    self.offered_backup.as_ref(),
+                    &theme,
+                    cx,
+                )
+            });
 
         // Below the top bar, so the window can still be moved and closed.
         let main_area = div()
@@ -5191,7 +5206,16 @@ impl ZincApp {
     }
 
     /// Say why no library is shown, until the person chooses one.
-    pub fn show_startup_error(&mut self, error: StartupError) {
+    pub fn show_startup_error(
+        &mut self,
+        error: StartupError,
+        #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] cx: &App,
+    ) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if error.offer_backup {
+            let copies = self.state.read(cx).library_copies(&error.path);
+            self.offered_backup = copies.into_iter().next();
+        }
         self.startup_error = Some(error);
     }
 
@@ -5218,6 +5242,7 @@ impl ZincApp {
 
     fn render_startup_error(
         error: &StartupError,
+        #[cfg(not(target_arch = "wasm32"))] backup: Option<&zn_ui_state::LibraryCopyRow>,
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -5232,6 +5257,25 @@ impl ZincApp {
             )
             .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| this.choose_other_library(cx))),
         );
+        #[cfg(not(target_arch = "wasm32"))]
+        let actions = actions.children(backup.map(|copy| {
+            let library = error.path.clone();
+            let path = copy.path.clone();
+            button(
+                "startup-error-restore",
+                &format!("Go back to the backup of {}", copy.made),
+                None,
+                ButtonVariant::Outline,
+                30.,
+                theme,
+            )
+            .debug_selector(|| "startup-error-restore".into())
+            .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                this.state.update(cx, |state, cx| {
+                    state.restore_library_copy(library.clone(), path.clone(), cx);
+                });
+            }))
+        }));
         #[cfg(not(target_arch = "wasm32"))]
         let actions = actions.child(
             button(

@@ -448,6 +448,8 @@ impl ClientOptions {
 /// How far a sync is, for the person who waits for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncStep {
+    /// Copying the library before anything changes.
+    BackingUp,
     /// Items and collections fetched from zotero.org. Nothing is in the library yet.
     ReceivingLibrary { done: usize, total: usize },
     /// Writing what was fetched to the library.
@@ -546,6 +548,53 @@ impl ZoteroWebClient {
         })
     }
 
+    /// Reads several addresses at once, as many as `concurrency`, and returns the answers in order.
+    pub fn get_all(
+        &self,
+        http: &dyn HttpBackend,
+        path: &str,
+        queries: Vec<BTreeMap<String, String>>,
+    ) -> CoreResult<Vec<HttpResponse>> {
+        let Some(key) = (self.opts.get_key)()?.filter(|s| !s.is_empty()) else {
+            return Err(CoreError::http(401, "no zotero.org API key is set"));
+        };
+        let base = self.base();
+        let mut out = Vec::with_capacity(queries.len());
+        for group in queries.chunks(self.concurrency()) {
+            self.gate();
+            let reqs = group
+                .iter()
+                .map(|query| HttpRequest {
+                    method: "GET".to_owned(),
+                    url: build_url(&base, path, query),
+                    headers: BTreeMap::from([
+                        ("Zotero-API-Key".to_owned(), key.clone()),
+                        ("Zotero-API-Version".to_owned(), "3".to_owned()),
+                    ]),
+                    body: None,
+                    timeout_ms: None,
+                })
+                .collect();
+            for (query, res) in group.iter().zip(http.send_all(reqs)) {
+                let res = res?;
+                if let Some(wait) = requested_wait_ms(&res, self.now_ms()) {
+                    self.pause(wait);
+                }
+                // `request` waits as long as the server asked for, then tries again.
+                out.push(if matches!(res.status, 429 | 503) {
+                    let init = RequestInitEx {
+                        query: query.clone(),
+                        ..Default::default()
+                    };
+                    self.request(http, "GET", path, init)?
+                } else {
+                    res
+                });
+            }
+        }
+        Ok(out)
+    }
+
     pub fn request(
         &self,
         http: &dyn HttpBackend,
@@ -553,6 +602,18 @@ impl ZoteroWebClient {
         path: &str,
         init: RequestInitEx,
     ) -> CoreResult<HttpResponse> {
+        self.request_clear(http, method, path, init).map(|(res, _)| res)
+    }
+
+    /// Like [`Self::request`]. The flag is false when an earlier try may have been carried out all
+    /// the same (503), so that a refusal of the last one does not say that nothing was changed.
+    pub(crate) fn request_clear(
+        &self,
+        http: &dyn HttpBackend,
+        method: &str,
+        path: &str,
+        init: RequestInitEx,
+    ) -> CoreResult<(HttpResponse, bool)> {
         let key = match init.key {
             Some(k) => Some(k),
             None => (self.opts.get_key)()?,
@@ -568,6 +629,7 @@ impl ZoteroWebClient {
             headers.insert(k, v);
         }
 
+        let mut clear = true;
         let mut last_res: Option<HttpResponse> = None;
         for _ in 0..MAX_ATTEMPTS {
             self.gate();
@@ -582,11 +644,12 @@ impl ZoteroWebClient {
                 self.pause(wait);
             }
             if res.status != 429 && res.status != 503 {
-                return Ok(res);
+                return Ok((res, clear));
             }
+            clear &= res.status == 429;
             last_res = Some(res);
         }
-        Ok(last_res.expect("MAX_ATTEMPTS >= 1"))
+        Ok((last_res.expect("MAX_ATTEMPTS >= 1"), clear))
     }
 }
 
