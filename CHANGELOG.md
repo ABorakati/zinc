@@ -9,7 +9,8 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ### Changed
 - **Moving through papers with one section in view (@alberti42):** each paper you select now starts at the top of the section whose tab is highlighted in the item pane, whether you clicked the tab or scrolled there. A click on a tab, such as **Tags** or **Related**, brings its section to the very top. Before, the last sections often stopped halfway, and each paper showed a different place.
 - **The top of the item pane keeps its size (@alberti42):** once you make the preview small or large, it stays so for the next papers. Before, it went back to its starting size with each paper.
-- **Your own height for the PDF preview (@alberti42):** the button on the preview in the item pane now shows the whole first page. Zinc keeps this height, or the one you drag the line below the preview to, when you click or edit below it, select other papers, or restart Zinc. A double-click on the line goes back to the standard height.
+- **Your own height for the PDF preview (@alberti42):** the expand button on the preview in the item pane now shows the whole first page. A new button, **Fit height to page**, appears when a paper leaves too little or too much room for the page. Zinc keeps this height, or the one you drag the line below the preview to, when you click or edit below it, select other papers, or restart Zinc. A double-click on the line goes back to the standard height.
+- **The buttons no longer cover the PDF preview (@alberti42):** the buttons and page arrows on the preview appear when the mouse is over it, or after a tap on a touch screen.
 - **Collapsed sections stay collapsed (@alberti42):** Zinc remembers which sections of the item pane you collapsed when you restart it. Before, all of them were open again.
 
 ### Fixed

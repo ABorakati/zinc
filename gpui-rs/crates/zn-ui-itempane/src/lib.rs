@@ -169,6 +169,10 @@ pub struct ItemPaneView {
     /// How many more draws may adjust the top part to show the whole first page. The room for the page is known
     /// only once the top part was drawn large, and the title can then take another line.
     pub(crate) header_fit_page: u8,
+    /// The page of the PDF that `header_fit_page` is about.
+    pub(crate) header_fit_page_index: usize,
+    /// The mouse is over the preview, or the last tap was on it: its buttons are drawn.
+    pub(crate) pointer_on_preview: Rc<Cell<bool>>,
     pub(crate) rendered_header_h: Rc<Cell<f32>>,
     pub(crate) last_header_mode: ItemPaneHeaderMode,
     pub(crate) header_scroll: ScrollHandle,
@@ -436,6 +440,8 @@ impl ItemPaneView {
                 chosen: true,
             }),
             header_fit_page: 0,
+            header_fit_page_index: 0,
+            pointer_on_preview: Rc::new(Cell::new(false)),
             rendered_header_h: Rc::new(Cell::new(init_header_h)),
             last_header_mode: init_mode,
             header_scroll: ScrollHandle::new(),
@@ -2407,8 +2413,35 @@ impl ItemPaneView {
         self.keep_header_size(false, has_page);
         if has_page {
             self.header_fit_page = 4;
+            self.header_fit_page_index = 0;
             self.save_chosen_header_height(cx);
         }
+    }
+
+    /// The height at which a page of the PDF fits, without the limits of the window.
+    fn header_height_for_page(&self, page: usize, cx: &gpui::App) -> Option<f32> {
+        let s = self.state.read(cx);
+        let (_, layout) = self.header_preview_pdf_layout(s.selected_detail.as_ref()?)?;
+        let page_h = layout.heights.get(page).copied()?;
+        let around_page = self.rendered_header_h.get() - self.header_preview_viewport_h();
+        let needed = around_page + page_h + 2. * previews::HEADER_PREVIEW_TOP_PAD;
+        Some(needed.round().max(previews::HEADER_STAGE_THRESHOLD_H))
+    }
+
+    /// Whether `fit_height_to_page` would move the line below the preview by more than a few pixels.
+    pub(crate) fn page_does_not_fit(&self, page: usize, cx: &gpui::App) -> bool {
+        self.header_preview_expanded
+            && self
+                .header_height_for_page(page, cx)
+                .is_some_and(|h| (h.min(self.max_header_height()) - self.header_height).abs() > 6.)
+    }
+
+    /// The fit button on the preview: as much height as the page in view needs, and not more.
+    pub(crate) fn fit_height_to_page(&mut self, cx: &mut Context<Self>) {
+        self.step_header_preview_page(0, cx);
+        self.header_fit_page = 4;
+        self.header_fit_page_index = self.header_preview_page;
+        cx.notify();
     }
 
     /// The collapse button on the preview.
@@ -2433,27 +2466,21 @@ impl ItemPaneView {
         cx.notify();
     }
 
-    /// Before each draw: the chosen height follows the window. After `expand_preview` it becomes the height at which
-    /// the first page of the PDF fits.
+    /// Before each draw: the chosen height follows the window. After `expand_preview` and `fit_height_to_page` it
+    /// becomes the height at which the page fits.
     fn update_chosen_height(&mut self, cx: &mut Context<Self>) {
         if self.header_splitter_drag.get().is_some() {
             return;
         }
-        let page_h = if self.header_fit_page > 0 {
-            let s = self.state.read(cx);
-            s.selected_detail
-                .as_ref()
-                .and_then(|d| self.header_preview_pdf_layout(d))
-                .and_then(|(_, layout)| layout.heights.first().copied())
+        let needed = if self.header_fit_page > 0 {
+            self.header_height_for_page(self.header_fit_page_index, cx)
         } else {
             None
         };
         // `None` also while the PDF is loading; the pane is drawn again when it is there.
-        if let Some(page_h) = page_h {
+        if let Some(needed) = needed {
             self.header_fit_page -= 1;
-            let around_page = self.rendered_header_h.get() - self.header_preview_viewport_h();
-            let needed = around_page + page_h + 2. * previews::HEADER_PREVIEW_TOP_PAD;
-            self.header_expanded_height = needed.round().max(previews::HEADER_STAGE_THRESHOLD_H);
+            self.header_expanded_height = needed;
             self.header_preview_expanded = true;
             self.keep_header_size(false, true);
             if self.header_fit_page == 0 {

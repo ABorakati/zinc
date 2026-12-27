@@ -1058,6 +1058,46 @@ pub fn render_header(
         .child(header_scrollbar)
 }
 
+/// Keeps `pointer_on_preview`. A tap on a touch screen comes without a mouse move, so presses count too. It compares
+/// positions, so the buttons also stay while the pointer is on the scrollbar.
+fn preview_pointer_probe(view: &ItemPaneView, cx: &mut Context<ItemPaneView>) -> impl IntoElement {
+    let on_preview = Rc::clone(&view.pointer_on_preview);
+    let weak = cx.entity().downgrade();
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let tell: Rc<dyn Fn(bool, &mut App)> = Rc::new(move |over, cx| {
+                if on_preview.replace(over) != over {
+                    let _ = weak.update(cx, |_, cx| cx.notify());
+                }
+            });
+            window.on_mouse_event({
+                let tell = Rc::clone(&tell);
+                move |ev: &MouseMoveEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture {
+                        tell(bounds.contains(&ev.position), cx);
+                    }
+                }
+            });
+            window.on_mouse_event({
+                let tell = Rc::clone(&tell);
+                move |ev: &MouseDownEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture {
+                        tell(bounds.contains(&ev.position), cx);
+                    }
+                }
+            });
+            window.on_mouse_event(move |_: &gpui::MouseExitEvent, phase, _, cx| {
+                if phase == DispatchPhase::Capture {
+                    tell(false, cx);
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_full()
+}
+
 /// Recessed Astra-style preview stage directly inside the Item Pane top header:
 /// * PDF attachment: continuously scrollable page strip starting at the top of page 1, with
 ///   touchpad/wheel scrolling, a draggable right-edge scrollbar, page-top arrow navigation
@@ -1296,10 +1336,36 @@ fn render_header_preview_stage(
                         let expand_bg = with_alpha(theme.card, 0.94);
                         let expand_hover = theme.card;
                         let expand_sz = if is_compact { 22.0 } else { 26.0 };
-                        let expand_btn = div()
+                        let show_controls = view.pointer_on_preview.get();
+                        let fit_btn = view.page_does_not_fit(page_idx, cx).then(|| {
+                            div()
+                                .id("ip-header-preview-fit")
+                                .debug_selector(|| "ip-header-preview-fit".into())
+                                .flex()
+                                .size(px(expand_sz))
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(theme.radius_md))
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(expand_bg)
+                                .shadow(theme.sm_shadow())
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(expand_hover))
+                                .tooltip(text_tooltip("Fit height to page"))
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.fit_height_to_page(cx);
+                                }))
+                                .child(icon("fit-height", 12., theme.foreground))
+                        });
+                        let expand_btn = show_controls.then(|| div()
                             .absolute()
                             .top(px(if is_compact { 5. } else { 8. }))
                             .right(px(if is_compact { 14. } else { 18. }))
+                            .flex()
+                            .gap(px(4.))
+                            .children(fit_btn)
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .child(
                                 div()
@@ -1334,9 +1400,9 @@ fn render_header_preview_stage(
                                         if is_compact { 11. } else { 12. },
                                         theme.foreground,
                                     )),
-                            );
+                            ));
 
-                        let pager = (total_pages > 1).then(|| {
+                        let pager = (total_pages > 1 && show_controls).then(|| {
                             let pill_bg = with_alpha(theme.card, 0.95);
                             let hover_bg = theme.muted;
                             let can_prev = page_idx > 0;
@@ -1452,9 +1518,10 @@ fn render_header_preview_stage(
                             stage
                                 .child(inertia_layer)
                                 .child(measure)
+                                .child(preview_pointer_probe(view, cx))
                                 .child(scroll_viewport)
                                 .child(scrollbar)
-                                .child(expand_btn)
+                                .children(expand_btn)
                                 .when_some(pager, |d, el| d.child(el)),
                         );
                     }
@@ -1696,8 +1763,10 @@ fn render_header_preview_stage(
                             .rounded(px(theme.radius_lg))
                     };
 
+                    let show_controls = view.pointer_on_preview.get();
                     return Some(
                         box_el
+                            .child(preview_pointer_probe(view, cx))
                             .child(
                                 img(path)
                                     .size_full()
@@ -1712,7 +1781,7 @@ fn render_header_preview_stage(
                                             .into_any_element()
                                     }),
                             )
-                            .child(
+                            .children(show_controls.then(||
                                 div()
                                     .absolute()
                                     .top(px(if is_compact { 5. } else { 8. }))
@@ -1749,7 +1818,7 @@ fn render_header_preview_stage(
                                                 theme.foreground,
                                             )),
                                     ),
-                            ),
+                            )),
                     );
                 }
             }

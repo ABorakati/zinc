@@ -596,6 +596,7 @@ fn header_pdf_preview_starts_at_top_scrolls_with_touchpad_and_scrollbar_and_step
     );
 
     // 3. Clicking next/previous arrows jumps directly to the TOP of the next/previous page.
+    r.hover_preview();
     let next_btn = r
         .cx
         .debug_bounds("ip-header-preview-next")
@@ -618,6 +619,7 @@ fn header_pdf_preview_starts_at_top_scrolls_with_touchpad_and_scrollbar_and_step
         "page 3 top edge must align with top of preview stage (inset={page2_top_inset})"
     );
 
+    r.hover_preview();
     let prev_btn = r
         .cx
         .debug_bounds("ip-header-preview-prev")
@@ -1138,6 +1140,7 @@ fn clicking_or_editing_either_half_expands_that_half(cx: &mut TestAppContext) {
     );
 
     // 3. Clicking collapse button `[↙]` returns cleanly to compact without re-expanding.
+    r.hover_preview();
     let collapse_btn = r
         .cx
         .debug_bounds("ip-header-preview-expand")
@@ -1313,6 +1316,7 @@ fn dark_and_light_mode_parity_across_compact_expanded_splitter_and_accordions(
         r.settle_window();
 
         // Collapse to compact via `[↙]` button, then expand back via `[↗]` button.
+        r.hover_preview();
         let collapse_btn = r
             .cx
             .debug_bounds("ip-header-preview-expand")
@@ -1325,6 +1329,7 @@ fn dark_and_light_mode_parity_across_compact_expanded_splitter_and_accordions(
             !r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()),
             "{mode:?}: collapse button must return top pane to compact"
         );
+        r.hover_preview();
         let expand_btn = r
             .cx
             .debug_bounds("ip-header-preview-expand")
@@ -1748,7 +1753,17 @@ impl Rig<'_> {
         }
     }
 
+    /// Move the mouse over the preview, which shows its buttons.
+    fn hover_preview(&mut self) {
+        let preview = self.cx.debug_bounds("ip-header-preview").expect("preview");
+        self.cx.simulate_mouse_move(preview.center(), None, Modifiers::default());
+        self.settle_window();
+    }
+
     fn click(&mut self, selector: &'static str) {
+        if selector.starts_with("ip-header-preview-") {
+            self.hover_preview();
+        }
         let target = self.cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is drawn"));
         self.cx.simulate_click(target.center(), Modifiers::default());
         for _ in 0..4 {
@@ -2075,4 +2090,72 @@ fn a_chosen_height_changes_only_when_the_reader_changes_it(cx: &mut TestAppConte
     r.settle_window();
     assert_eq!(size(&r), (HEADER_DEFAULT_EXPANDED_H, true));
     assert_eq!(saved(&r), None);
+}
+
+#[gpui::test]
+fn the_preview_shows_its_buttons_under_the_pointer(cx: &mut TestAppContext) {
+    let mut r = open_pdf_item_rig(cx, "header-preview-buttons", 512.0, 1100.0);
+    let drawn = |r: &mut Rig| r.cx.debug_bounds("ip-header-preview-expand").is_some();
+    let below = r.cx.debug_bounds("ip-scroll-body").expect("body").center();
+    r.cx.simulate_mouse_move(below, None, Modifiers::default());
+    r.settle_window();
+    assert!(!drawn(&mut r));
+    assert!(r.cx.debug_bounds("ip-header-preview-next").is_none());
+
+    // The same for the small preview: the button makes it small and large again.
+    for expanded in [false, true] {
+        r.hover_preview();
+        assert!(drawn(&mut r));
+        r.cx.simulate_mouse_move(below, None, Modifiers::default());
+        r.settle_window();
+        assert!(!drawn(&mut r));
+        r.click("ip-header-preview-expand");
+        assert_eq!(r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()), expanded);
+    }
+    r.cx.simulate_mouse_move(below, None, Modifiers::default());
+    r.settle_window();
+}
+
+#[gpui::test]
+fn the_fit_button_gives_the_page_the_height_it_needs(cx: &mut TestAppContext) {
+    let mut r = open_pdf_item_rig(cx, "header-preview-fit", 512.0, 1100.0);
+    let height = |r: &Rig| r.cx.read(|cx| r.view.read(cx).test_header_height());
+    let fit = |r: &mut Rig| {
+        r.hover_preview();
+        r.cx.debug_bounds("ip-header-preview-fit").is_some()
+    };
+    let drag = |r: &mut Rig, dy: f32| {
+        let from = r.cx.debug_bounds("ip-header-splitter").expect("splitter").center();
+        let to = point(from.x, from.y + px(dy));
+        r.cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+        r.cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::default());
+        r.cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        for _ in 0..4 {
+            r.settle_window();
+        }
+    };
+
+    // Too low: the page is cut off.
+    assert!(fit(&mut r));
+    r.click("ip-header-preview-fit");
+    let fitted = height(&r);
+    let stage = r.cx.debug_bounds("ip-header-preview-scroll").expect("preview").size;
+    let page_h = (f32::from(stage.width) - 30.0) * 792.0 / 612.0;
+    let room = f32::from(stage.height) - page_h;
+    assert!((0.0..50.0).contains(&room), "{room} px more than the page needs, {stage:?}");
+    assert!(!fit(&mut r), "nothing to do");
+
+    // Too high.
+    drag(&mut r, 80.0);
+    assert!(height(&r) > fitted + 60.0, "{}", height(&r));
+    assert!(fit(&mut r));
+    r.click("ip-header-preview-fit");
+    assert_eq!(height(&r), fitted);
+    let saved = AppState::open(Some(r.fixture.db_path_str().unwrap().to_owned()), false).expect("open library");
+    assert_eq!(saved.itempane_header_height, Some(fitted));
+
+    // The window has no more room.
+    r.resize_window(512.0, 650.0);
+    assert!(height(&r) < fitted);
+    assert!(!fit(&mut r));
 }

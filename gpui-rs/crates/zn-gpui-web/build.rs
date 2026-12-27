@@ -42,6 +42,7 @@ const BASELINE_ICONS: &[&str] = &[
     "file-plus",
     "file-text",
     "filter",
+    "fit-height",
     "flask-conical",
     "folder",
     "folder-open",
