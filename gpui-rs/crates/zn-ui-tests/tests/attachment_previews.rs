@@ -469,6 +469,23 @@ fn a_file_opens_with_a_double_click(cx: &mut TestAppContext) {
     assert_eq!(tabs(&r), 1);
     r.double_click(row);
     assert_eq!(tabs(&r), 2);
+
+    // The name of a PDF, above its pages.
+    r.state.update(r.cx, |s, cx| {
+        s.reader_tabs.clear();
+        cx.notify();
+    });
+    let name = r.show("ip-att-main-ATTLONG1");
+    r.cx.simulate_click(name, Modifiers::default());
+    assert_eq!(tabs(&r), 0);
+    r.double_click(name);
+    assert_eq!(tabs(&r), 1);
+
+    // A file that is gone: Zinc says so.
+    let toasts = |r: &Rig| r.cx.read(|cx| r.state.read(cx).toasts.iter().map(|t| t.title.clone()).collect::<Vec<_>>());
+    let gone = r.show("ip-att-main-ATTGONE1");
+    r.double_click(gone);
+    assert!(toasts(&r).iter().any(|t| t == "File not found"), "{:?}", toasts(&r));
 }
 
 #[gpui::test]
@@ -538,7 +555,7 @@ fn each_attachment_has_one_card_with_its_own_menu(cx: &mut TestAppContext) {
         let linked = !key.starts_with("ATT0");
         let expected = ["Open", "Rename from Metadata", "Copy into Zinc"];
         assert_eq!(labels, expected[..if linked { 3 } else { 2 }], "{key}");
-        assert_eq!(entries[0].1, missing, "{key}");
+        assert!(entries.iter().all(|e| !e.1), "{key}");
         assert!(entries.iter().all(|e| e.2.contains(key.as_str())), "{key}: {entries:?}");
         r.settle();
     }

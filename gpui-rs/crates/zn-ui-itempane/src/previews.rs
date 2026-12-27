@@ -519,8 +519,8 @@ impl PdfLayout {
         (self.total() + ROW_GAP - self.strip_h).max(0.0)
     }
 
-    /// The page at the top of the strip, or the next one once less than half of that page is in view. At the end, the
-    /// last one.
+    /// The page at the top of the strip, or the next one once that page takes less than half of its height, or of the
+    /// strip if the page is higher. At the end, the last one.
     fn current_page(&self, top: f32) -> usize {
         let last = self.heights.len().saturating_sub(1);
         if top > 0.5 && top >= self.max_top() - 0.5 {
@@ -528,16 +528,39 @@ impl PdfLayout {
         }
         let page = self.page_at(top + 0.5);
         let left = self.offsets[page] + self.heights.get(page).copied().unwrap_or(0.0) - top;
-        if left < self.heights.get(page).copied().unwrap_or(0.0) / 2.0 { (page + 1).min(last) } else { page }
+        let height = self.heights.get(page).copied().unwrap_or(0.0);
+        if left < height.min(self.strip_h) / 2.0 { (page + 1).min(last) } else { page }
     }
 
-    /// Where the page arrows move the strip. Several short pages at the end can share one position.
+    /// Where the page arrows move the strip, and where it stays while scrolling is locked: the top of each page, and
+    /// further down a page that is higher than the strip. Several short pages at the end can share one position.
+    fn stops(&self) -> Vec<f32> {
+        let mut stops = Vec::with_capacity(self.heights.len());
+        for page in 0..self.heights.len() {
+            let mut stop = self.page_top(page);
+            stops.push(stop);
+            // The gap below the page may stay out of view.
+            let end = (self.offsets[page + 1] + ROW_GAP - self.strip_h).min(self.max_top());
+            while end - stop > ROW_GAP {
+                stop = (stop + self.strip_h - 2.0 * ROW_GAP).min(end);
+                stops.push(stop);
+            }
+        }
+        stops
+    }
+
+    /// The stops before and after `top`.
     fn arrow_tops(&self, top: f32) -> [f32; 2] {
-        let tops = || (0..self.heights.len()).map(|i| self.page_top(i));
+        let stops = self.stops();
         [
-            tops().filter(|t| *t < top - 0.5).last().unwrap_or(0.0),
-            tops().find(|t| *t > top + 0.5).unwrap_or(self.max_top()),
+            stops.iter().copied().filter(|t| *t < top - 0.5).next_back().unwrap_or(0.0),
+            stops.iter().copied().find(|t| *t > top + 0.5).unwrap_or(self.max_top()),
         ]
+    }
+
+    /// The stop that is closest to `top`.
+    fn nearest_stop(&self, top: f32) -> f32 {
+        self.stops().into_iter().min_by(|a, b| (a - top).abs().total_cmp(&(b - top).abs())).unwrap_or(0.0)
     }
 
     /// Where the strip is when page `i` is in it.
@@ -1522,7 +1545,7 @@ fn attachment_heading(
     let mut menu = vec![entry(
         "Open",
         if is_url { "external-link" } else { crate::util::reader_button_icon(att) },
-        missing || matches!(open, MenuAction::Noop),
+        matches!(open, MenuAction::Noop),
         open,
     )];
     if !is_url {
@@ -1624,6 +1647,11 @@ fn attachment_title(att: &ChildSummary) -> String {
     if att.title.trim().is_empty() { "Attachment".to_owned() } else { att.title.clone() }
 }
 
+/// The tooltip of the line with an attachment's name. It has the whole name, which can be cut off in the line.
+fn open_tooltip(att: &ChildSummary) -> impl Fn(&mut gpui::Window, &mut gpui::App) -> gpui::AnyView + 'static {
+    text_tooltip(format!("Double-click to open “{}”", attachment_title(att)))
+}
+
 /// Whether the file of an attachment is not on this computer.
 fn is_missing(view: &ItemPaneView, att: &ChildSummary, path: &Option<String>) -> bool {
     att.link_mode.as_deref() != Some("linked_url")
@@ -1644,9 +1672,8 @@ pub(crate) fn render_attachment_card(
     if let Some(PreviewState::Pdf { doc, size }) = &state {
         return render_pdf_card(view, att, doc, *size, parent, theme, cx);
     }
-    let (path, url) = resolve_attachment_path_and_url(view, &att.key, cx);
+    let (_, url) = resolve_attachment_path_and_url(view, &att.key, cx);
     let is_url = att.link_mode.as_deref() == Some("linked_url");
-    let missing = is_missing(view, att, &path);
     let picture = match &state {
         Some(PreviewState::Image { path, .. }) => Some(path.clone()),
         _ => None,
@@ -1700,25 +1727,25 @@ pub(crate) fn render_attachment_card(
                     ),
             )
         })
-        .when(!missing, |d| {
-            d.cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
-                .tooltip(text_tooltip("Double-click to open"))
-                .on_click(cx.listener(move |this, ev: &ClickEvent, _w, cx| {
-                    // The top part keeps its size. Otherwise the card moves before the second click.
-                    cx.stop_propagation();
-                    if !is_double_click(ev) {
-                        return;
-                    }
-                    this.state.update(cx, |s, cx| {
-                        if !is_url {
-                            s.open_attachment_tab(&key, &tab_title, &parent_key, cx);
-                        } else if let Some(url) = &url {
-                            s.open_link(url, cx);
-                        }
-                    });
-                }))
-        });
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .tooltip(open_tooltip(att))
+        // Also for a missing file: a saved web page opens at its address, and for others Zinc says where the file
+        // should be.
+        .on_click(cx.listener(move |this, ev: &ClickEvent, _w, cx| {
+            // The top part keeps its size. Otherwise the card moves before the second click.
+            cx.stop_propagation();
+            if !is_double_click(ev) {
+                return;
+            }
+            this.state.update(cx, |s, cx| {
+                if !is_url {
+                    s.open_attachment_tab(&key, &tab_title, &parent_key, cx);
+                } else if let Some(url) = &url {
+                    s.open_link(url, cx);
+                }
+            });
+        }));
     div().w_full().child(card)
 }
 
@@ -1812,11 +1839,14 @@ fn render_pdf_card(
     let lay = pdf_layout(&doc.sizes, previews.avail());
     let handle = previews.scroll_handle(&att.key).unwrap_or_else(ScrollHandle::new);
     let mut top = scroll_top(&handle);
-    let current_idx = lay.current_page(top);
-    if locked && (top - lay.page_top(current_idx)).abs() > 0.5 {
-        top = lay.page_top(current_idx);
-        handle.set_offset(gpui::point(px(0.), px(-top)));
+    if locked {
+        let stop = lay.nearest_stop(top);
+        if (top - stop).abs() > 0.5 {
+            top = stop;
+            handle.set_offset(gpui::point(px(0.), px(-top)));
+        }
     }
+    let current_idx = lay.current_page(top);
     let (first, last) = lay.visible(top);
     let pages = doc.sizes.len();
     previews.layouts.borrow_mut().insert(
@@ -1995,6 +2025,7 @@ fn render_pdf_card(
             format!("ip-att-preview-{}", att.key),
             current_idx,
             pages,
+            [page_tops[0] < top - 0.5, page_tops[1] > top + 0.5],
             false,
             theme,
             cx.listener(move |_, delta: &isize, _, cx| {
@@ -2016,7 +2047,16 @@ fn render_pdf_card(
         .border_color(theme.border)
         .bg(theme.card)
         .p(px(10.))
-        .child(attachment_heading(view, att, false, meta, parent, theme, cx))
+        .child(
+            div()
+                .id(SharedString::from(format!("ip-att-main-{}", att.key)))
+                .debug_selector(|| format!("ip-att-main-{}", att.key))
+                .w_full()
+                .cursor_pointer()
+                .tooltip(open_tooltip(att))
+                .on_click(cx.listener(open(att.key.clone(), tab_title, parent_key)))
+                .child(attachment_heading(view, att, false, meta, parent, theme, cx)),
+        )
         .child(div().relative().w_full().h(px(lay.strip_h)).child(measure).child(scroll_owner).child(strip).child(probe).children(lock_button).children(arrows))
 }
 
@@ -2554,6 +2594,33 @@ mod tests {
             assert_eq!(top, stop);
             top = lay.arrow_tops(top)[0];
         }
+    }
+
+    #[test]
+    fn the_arrows_show_all_of_a_page_that_is_higher_than_the_strip() {
+        // A slide, then pages in portrait format.
+        let mut sizes = vec![(960.0, 540.0)];
+        sizes.resize(4, (612.0, 792.0));
+        let lay = pdf_layout(&sizes, 360.0);
+        assert!(lay.heights[1] > lay.strip_h);
+        let stops = lay.stops();
+        let mut seen = 0.0;
+        let mut last = 0;
+        for stop in &stops {
+            // Nothing between two stops is left out, and the page number is the page in view.
+            assert!(*stop <= seen, "{stops:?}");
+            seen = stop + lay.strip_h;
+            let page = lay.current_page(*stop);
+            assert!(page == last || page == last + 1, "page {page} after {last}");
+            assert!(lay.offsets[page] < seen && lay.offsets[page] + lay.heights[page] > *stop);
+            assert_eq!(lay.nearest_stop(stop + 3.0), *stop);
+            last = page;
+        }
+        assert_eq!(stops.last(), Some(&lay.max_top()));
+        assert_eq!(last, 3);
+        // Pages that differ by a few pixels get one stop each.
+        let lay = pdf_layout(&[(595.0, 842.0), (595.0, 850.0), (612.0, 792.0)], 360.0);
+        assert_eq!(lay.stops().len(), 3);
     }
 
     #[test]

@@ -1072,11 +1072,13 @@ pub(crate) fn is_double_click(ev: &gpui::ClickEvent) -> bool {
     ev.click_count() % 2 == 0
 }
 
-/// The arrows and the page number at the bottom of a PDF preview. `on_step` gets -1 or 1.
+/// The arrows and the page number at the bottom of a PDF preview. `can` says which of the two arrows moves it, and
+/// `on_step` gets -1 or 1.
 pub(crate) fn page_arrows(
     id: impl Into<SharedString>,
     page_idx: usize,
     total_pages: usize,
+    [can_prev, can_next]: [bool; 2],
     is_compact: bool,
     theme: &ThemeTokens,
     on_step: impl Fn(&isize, &mut Window, &mut App) + 'static,
@@ -1087,8 +1089,6 @@ pub(crate) fn page_arrows(
     let on_next = Rc::clone(&on_prev);
     let pill_bg = with_alpha(theme.card, 0.95);
     let hover_bg = theme.muted;
-    let can_prev = page_idx > 0;
-    let can_next = page_idx + 1 < total_pages;
     let prev_color = if can_prev {
         theme.foreground
     } else {
@@ -1532,6 +1532,7 @@ fn render_header_preview_stage(
                                 "ip-header-preview",
                                 page_idx,
                                 total_pages,
+                                [page_idx > 0, page_idx + 1 < total_pages],
                                 is_compact,
                                 theme,
                                 cx.listener(|this, delta: &isize, _, cx| this.step_header_preview_page(*delta, cx)),
@@ -1640,6 +1641,7 @@ fn render_header_preview_stage(
                                     .p(px(8.))
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(hover_bg))
+                                    .tooltip(text_tooltip("Double-click to open"))
                                     .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
                                         cx.stop_propagation();
                                         if !is_double_click(ev) {
@@ -1704,6 +1706,7 @@ fn render_header_preview_stage(
                                 .py(px(9.))
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(hover_bg))
+                                .tooltip(text_tooltip("Double-click to open"))
                                 .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
                                     cx.stop_propagation();
                                     if !is_double_click(ev) {
@@ -1787,6 +1790,7 @@ fn render_header_preview_stage(
                         .bg(theme.muted)
                         .p(px(if is_compact { 6. } else { 10. }))
                         .cursor_pointer()
+                        .tooltip(text_tooltip("Double-click to open"))
                         .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
                             cx.stop_propagation();
                             if !is_double_click(ev) {

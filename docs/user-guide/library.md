@@ -288,11 +288,11 @@ Selecting several items opens a **Batch Edit Metadata** card in the item pane wh
 
 ### PDF preview
 
-When an item's main attachment is a PDF, you can preview its pages both in the item pane header (scrollable with `< 1 / N >` navigation) and at the top of the **Files** section as thumbnails. The preview does not open the full reader, so it appears quickly, and only the pages you scroll to are drawn. Double-click a page to open the PDF in a reader tab at that page. In the **Files** section, the arrows on the preview turn the pages, and a padlock locks scrolling: scrolling over the preview then moves only the item pane. Zinc keeps that choice after a restart. The arrows and the padlock appear when the mouse is over the preview, or after a tap on a touch screen.
+When an item's main attachment is a PDF, you can preview its pages both in the item pane header (scrollable with `< 1 / N >` navigation) and at the top of the **Files** section as thumbnails. The preview does not open the full reader, so it appears quickly, and only the pages you scroll to are drawn. Double-click a page to open the PDF in a reader tab. In the **Files** section, the arrows on the preview turn the pages, and a padlock locks scrolling: scrolling over the preview then moves only the item pane. Zinc keeps that choice after a restart. The arrows and the padlock appear when the mouse is over the preview, or after a tap on a touch screen.
 
 - EPUBs, snapshots and links get no PDF page preview (web items and snapshots show compact source preview cards in the header instead). Double-click a card, or an attachment in the **Files** section, to open it.
 - In the **Files** section, each attachment has a folder button, which shows the file in Finder, Explorer or your file manager, and a **More actions** menu with **Open**, **Rename from Metadata** and, for a linked file, **Copy into Zinc**. The file that **Open PDF** opens comes first.
-- A PDF over 30 MB is not read until you click **Show preview**. A large file, or one that is only in the cloud (for example OneDrive "online-only"), can take several seconds to load.
+- A large file, or one that is only in the cloud (for example OneDrive "online-only"), can take several seconds to load.
 - Moving quickly through the list with the arrow keys does not load each PDF. The preview waits until you stop on an item. Pages you saw recently show again at once.
 - Both the top preview pane and the bottom metadata pane have draggable vertical scrollbars.
 
