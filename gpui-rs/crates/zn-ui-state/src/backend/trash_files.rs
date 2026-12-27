@@ -571,7 +571,10 @@ impl crate::AppState {
                     self.item_children.remove(k);
                 }
                 for children in self.item_children.values_mut() {
+                    let before = children.len();
                     children.retain(|c| !key_set.contains(c.key.as_str()));
+                    // The row of the item shows the number of its attachments and opens its main file.
+                    needs_async_reload |= children.len() < before;
                 }
                 if !self.fulltext_hits.is_empty() {
                     let before_ft = self.fulltext_hits.len();

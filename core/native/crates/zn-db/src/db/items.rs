@@ -411,8 +411,8 @@ fn build_filter(db: &dyn SqlBackend, opts: &ListOptions) -> CoreResult<FilterSql
 
     let mut where_parts: Vec<String> = vec![
         if opts.trash {
-            // Also an attachment or a note that was removed from an item that is not in the Trash.
-            "(i.parent_key IS NULL OR EXISTS (SELECT 1 FROM items p WHERE p.key = i.parent_key AND p.deleted = 0))".into()
+            // Also an attachment or a note whose item is not in the Trash, as Empty Trash (`trashed_keys`).
+            "NOT EXISTS (SELECT 1 FROM items p WHERE p.key = i.parent_key AND p.deleted = 1)".into()
         } else {
             "i.parent_key IS NULL".into()
         },
@@ -486,18 +486,21 @@ fn build_filter(db: &dyn SqlBackend, opts: &ListOptions) -> CoreResult<FilterSql
         .as_deref()
         .is_some_and(|m| m != "titleCreatorYear");
     let mut indexed_quick = false;
+    // The quick search tables have no attachments and notes, which the Trash also lists.
+    let use_index = !opts.trash;
     if let Some(q) = q_nonempty {
         if extended_qmode {
             let everything = opts.qmode.as_deref() == Some("everything");
+            let quick_all = use_index && has_quick_all(db)?;
             let (sql, qparams, all_indexed) =
-                quick_search_extended(q, everything, has_quick_all(db)?, has_tag_trigram(db)?);
+                quick_search_extended(q, everything, quick_all, has_tag_trigram(db)?);
             indexed_quick = all_indexed;
             if sql != "1" {
                 where_parts.push(sql);
                 params.extend(qparams);
             }
         } else {
-            let trigram = has_quick_index(db)?;
+            let trigram = use_index && has_quick_index(db)?;
             // True while every term is a trigram lookup, which never reads the item rows.
             indexed_quick = trigram;
             // Cap terms so a pathological query cannot build an unbounded WHERE.

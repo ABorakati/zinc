@@ -24,9 +24,10 @@ impl ItemsPaneView {
                     crate::visible_item_indices(st).into_iter().map(|i| st.items[i].key.as_str()).collect();
                 keys.retain(|key| shown.contains(key.as_str()));
             }
-            // The attachment or note selected below an item, not the item.
+            // The attachment or note selected below an item, not the item. After Select All, all the items.
             if let Some((parent_key, child_key)) = child
                 && shows_items
+                && st.selected_keys.len() <= 1
             {
                 if !keys.contains(&parent_key) {
                     return None;
@@ -41,7 +42,11 @@ impl ItemsPaneView {
                     .item_children
                     .get(&parent_key)
                     .is_none_or(|children| children.iter().all(|c| c.key != child_key));
-                return removed.then(|| next.map(|next| (parent_key, next)));
+                if removed && let Some((key, kind)) = &next {
+                    let at = st.items.iter().position(|item| item.key == parent_key).unwrap_or_default();
+                    crate::select_child_in_state(st, at, &parent_key, key, kind, false, cx);
+                }
+                return removed.then(|| next.map(|(key, _)| (parent_key, key)));
             }
             if keys.is_empty() {
                 return None;
@@ -71,18 +76,19 @@ impl ItemsPaneView {
     }
 }
 
-/// The attachment or note to select once `child_key` is gone: the one below it, else the one above it.
-fn row_after_removal(st: &AppState, parent_key: &str, child_key: &str) -> Option<String> {
+/// The key and the type of the attachment or note to select once `child_key` is gone: the one below it, else the one
+/// above it.
+fn row_after_removal(st: &AppState, parent_key: &str, child_key: &str) -> Option<(String, String)> {
     let children = st.item_children.get(parent_key)?;
     let at = children.iter().position(|c| c.key == child_key)?;
     let next = children.get(at + 1).or_else(|| children.get(at.checked_sub(1)?))?;
-    Some(next.key.clone())
+    Some((next.key.clone(), next.item_type.clone()))
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use gpui::{AppContext as _, Focusable as _, TestAppContext};
-    use zn_ui_state::{AppState, GroupBy, LibraryView, ViewMode};
+    use zn_ui_state::{AppState, GroupBy, LibraryView, QuickSearchMode, ViewMode};
 
     use crate::{ItemsPaneView, set_primary_item_open};
 
@@ -97,7 +103,9 @@ mod tests {
              VALUES ('ARTICLE1', 'journalArticle', NULL, 'An article', '{}', '2026-01-01', '2026-01-01', 0, 1),
                     ('ATTACHM1', 'attachment', 'ARTICLE1', 'One', '{}', '2026-01-02', '2026-01-02', 0, 1),
                     ('ATTACHM2', 'attachment', 'ARTICLE1', 'Two', '{}', '2026-01-03', '2026-01-03', 0, 1),
-                    ('NOTE0001', 'note', 'ARTICLE1', 'Three', '{}', '2026-01-04', '2026-01-04', 0, 1)",
+                    ('NOTE0001', 'note', 'ARTICLE1', 'Three', '{\"title\":\"Three\"}', '2026-01-04', '2026-01-04', 0, 1)",
+            "INSERT INTO collections(key, name, parent_key, library_id) VALUES('ANYCOLL1', 'Any', NULL, 1)",
+            "INSERT INTO collection_items(collection_key, item_key) VALUES('ANYCOLL1', 'ARTICLE1')",
         ] {
             app.db().execute(sql, &[]).expect(sql);
         }
@@ -146,6 +154,8 @@ mod tests {
                     assert_eq!(below_the_article(st), left);
                     assert!(st.open_dialog.is_none());
                     assert_eq!(list.read(cx).selected_child_key().as_deref(), Some(next));
+                    // The next note opens in the item pane, as after a click on it.
+                    assert_eq!(st.editing_note_key.as_deref(), (next == "NOTE0001").then_some(next));
                 });
             }
             state.update(vcx, |st, cx| {
@@ -171,7 +181,7 @@ mod tests {
             assert_eq!(listed(st), ["NOTE0001"]);
             assert_eq!(st.total_items, 1);
 
-            // With its item in the Trash too, the note is below the item and has no row of its own.
+            // The note has no row while its item is in the Trash too.
             st.set_items_deleted(&["ARTICLE1".into()], true, cx);
             st.reload_items_sync();
             assert_eq!(listed(st), ["ARTICLE1"]);
@@ -184,6 +194,80 @@ mod tests {
             st.view = LibraryView::MyLibrary;
             st.reload_items_sync();
             assert_eq!(listed(st), ["ARTICLE1"]);
+        });
+    }
+
+    #[gpui::test]
+    fn delete_after_select_all_asks_about_the_items(cx: &mut TestAppContext) {
+        let (state, list, vcx) = list_of_one_article(cx);
+        state.update(vcx, |st, cx| {
+            st.db()
+                .execute(
+                    "INSERT INTO items(key, item_type, title, data, date_added, date_modified, deleted, library_id)
+                     VALUES ('ARTICLE2', 'journalArticle', 'Another', '{}', '2026-01-05', '2026-01-05', 0, 1)",
+                    &[],
+                )
+                .expect("another article");
+            st.reload_items_sync();
+            cx.notify();
+        });
+        *vcx.read(|cx| list.read(cx).selected_child.clone()).borrow_mut() =
+            Some(("ARTICLE1".into(), "ATTACHM1".into()));
+        state.update(vcx, |st, _| st.selected_keys = vec!["ARTICLE1".into(), "ARTICLE2".into()]);
+        vcx.simulate_keystrokes("delete");
+        vcx.read(|cx| {
+            let st = state.read(cx);
+            assert!(st.open_dialog.is_some());
+            assert_eq!(below_the_article(st).len(), 3);
+        });
+    }
+
+    #[gpui::test]
+    fn the_item_follows_the_removal_of_its_main_file(cx: &mut TestAppContext) {
+        let (state, _list, vcx) = list_of_one_article(cx);
+        state.update(vcx, |st, cx| {
+            st.db()
+                .execute(
+                    "INSERT INTO attachments(item_key, link_mode, content_type)
+                     VALUES ('ATTACHM1', 'imported_file', 'application/pdf')",
+                    &[],
+                )
+                .expect("the PDF");
+            st.reload_items_sync();
+            let main = |st: &AppState| st.items[0].primary_attachment.as_ref().map(|main| main.key.clone());
+            assert_eq!(main(st).as_deref(), Some("ATTACHM1"));
+            st.set_items_deleted(&["ATTACHM1".into()], true, cx);
+            assert_eq!(main(st), None);
+            st.set_items_deleted(&["ATTACHM1".into()], false, cx);
+            assert_eq!(main(st).as_deref(), Some("ATTACHM1"));
+
+            // Deleting it for good, below an item that is in the Trash.
+            st.set_items_deleted(&["ARTICLE1".into()], true, cx);
+            st.view = LibraryView::Trash;
+            st.reload_items_sync();
+            st.toggle_item_children("ARTICLE1", cx);
+            assert_eq!(st.items[0].attachment_count, 2);
+            st.delete_permanently(&["ATTACHM1".into()], cx);
+            assert_eq!((st.items[0].attachment_count, main(st)), (1, None));
+        });
+    }
+
+    #[gpui::test]
+    fn a_search_in_the_trash_finds_a_single_attachment(cx: &mut TestAppContext) {
+        let (state, _list, vcx) = list_of_one_article(cx);
+        state.update(vcx, |st, cx| {
+            st.view = LibraryView::Trash;
+            // Also without a change of the view: a redo can remove it while the Trash is shown.
+            st.set_items_deleted(&["NOTE0001".into(), "ATTACHM1".into()], true, cx);
+            assert_eq!(listed(st).len(), 2);
+            for mode in [QuickSearchMode::TitleCreatorYear, QuickSearchMode::Fields] {
+                st.qmode = mode;
+                for query in ["Th", "Three"] {
+                    st.filter_query = query.into();
+                    st.reload_items_sync();
+                    assert_eq!(listed(st), ["NOTE0001"], "{query}");
+                }
+            }
         });
     }
 

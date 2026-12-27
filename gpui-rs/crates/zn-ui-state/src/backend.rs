@@ -4105,6 +4105,7 @@ impl AppState {
         }
 
         // 2. Update parent note/attachment counts, expanded child cache, and expanded state.
+        let mut main_file_changed = false;
         if !touched_parents.is_empty() {
             let mut remaining = touched_parents.len();
             for item in &mut self.items {
@@ -4116,6 +4117,13 @@ impl AppState {
                 }
                 if let Some(&d) = parent_att_deltas.get(item.key.as_str()) {
                     item.attachment_count = (item.attachment_count + d).max(0);
+                    // The reload finds the file that takes its place.
+                    let removed =
+                        item.primary_attachment.as_ref().is_some_and(|main| key_set.contains(main.key.as_str()));
+                    if removed {
+                        item.primary_attachment = None;
+                    }
+                    main_file_changed |= removed || d > 0;
                 }
                 if item.note_count == 0 && item.attachment_count == 0 {
                     self.expanded_items.remove(&item.key);
@@ -4156,9 +4164,8 @@ impl AppState {
         }
         let leaving_view = (any_top_level && deleted && self.view != LibraryView::Trash)
             || (restored_from_view && !top_level_keys.is_empty());
-        let entering_view = any_top_level
-            && ((deleted && self.view == LibraryView::Trash)
-                || (!deleted && self.view != LibraryView::Trash));
+        let entering_view = (deleted && self.view == LibraryView::Trash && !changes.is_empty())
+            || (any_top_level && !deleted && self.view != LibraryView::Trash);
         let mut groups_partial = false;
 
         if leaving_view {
@@ -4247,6 +4254,7 @@ impl AppState {
 
         entering_view
             || trashed_children_appear
+            || main_file_changed
             || filter_active
             || tags_dirty
             || groups_partial
