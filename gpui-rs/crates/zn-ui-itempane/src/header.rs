@@ -2534,6 +2534,7 @@ pub fn render_section_tabs(
         .children(visible_tabs.into_iter().map(|(id, label, icon_name)| {
             let active = active_section == id;
             let cnt = count_for(id);
+            let has_count = !matches!(id, "info" | "abstract");
             let border_color = if active {
                 theme.primary
             } else {
@@ -2553,6 +2554,7 @@ pub fn render_section_tabs(
             div()
                 .id(SharedString::from(format!("ip-tab-{id}")))
                 .debug_selector(move || format!("ip-tab-{id}"))
+                .relative()
                 .flex()
                 .h(px(40.))
                 .items_center()
@@ -2568,7 +2570,12 @@ pub fn render_section_tabs(
                 .on_click(cx.listener(move |this, _ev, _window, cx| {
                     this.click_section_tab(id, cx);
                 }))
-                .child(icon(icon_name, if show_labels { 13.5 } else { 15. }, fg))
+                .child(
+                    div()
+                        .debug_selector(move || format!("ip-tab-icon-{id}"))
+                        .flex_none()
+                        .child(icon(icon_name, if show_labels { 13.5 } else { 15. }, fg)),
+                )
                 .when(show_labels, |tab| {
                     tab.child(
                         div()
@@ -2584,14 +2591,29 @@ pub fn render_section_tabs(
                             .child(label),
                     )
                 })
-                .when(cnt > 0, |tab| {
-                    tab.child(
-                        div()
-                            .text_size(px(10.5 * theme.scale))
-                            .text_color(theme.muted_foreground)
-                            .whitespace_nowrap()
-                            .child(cnt.to_string()),
-                    )
+                // A number never moves the icons: it hangs beside its icon, or has a place of its own after the label.
+                .when(cnt > 0 || (show_labels && has_count), |tab| {
+                    let number = div()
+                        .debug_selector(move || format!("ip-tab-count-{id}"))
+                        .text_size(px(10.5 * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .whitespace_nowrap()
+                        .when(cnt > 0, |d| d.child(cnt.to_string()));
+                    if show_labels {
+                        tab.child(number.flex_none().min_w(px(13. * theme.scale)))
+                    } else {
+                        tab.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left(gpui::relative(0.5))
+                                .ml(px(15. / 2. + 3.))
+                                .flex()
+                                .items_center()
+                                .child(number),
+                        )
+                    }
                 })
         }))
 }

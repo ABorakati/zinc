@@ -14,7 +14,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Double-click the preview to open it (@alberti42):** a PDF or an image in the item pane now opens in the reader with a double-click, as in the item list, and only the expand button makes the small preview large. Before, one click did this, also by accident.
 - **More room on small screens (@alberti42):** the number of items is shown once, in the status bar, instead of three times. The table no longer has a bar of its own at the bottom, and the sort levels have the whole width of their bar.
 - **The box at the top of the list deselects first (@alberti42):** when any item is selected, a click on it now deselects everything. Before, it selected all items first. This replaces the **Clear** button.
-- **Buttons that stay in place (@alberti42):** beside the small preview, **Open PDF** and the other buttons no longer move down for papers with a long title or many authors.
+- **Buttons and icons that stay in place (@alberti42):** beside the small preview, **Open PDF** and the other buttons no longer move down for papers with a long title or many authors, and the numbers on the section tabs no longer move their icons.
 - **Collapsed sections stay collapsed (@alberti42):** Zinc remembers which sections of the item pane you collapsed when you restart it. Before, all of them were open again.
 
 ### Fixed

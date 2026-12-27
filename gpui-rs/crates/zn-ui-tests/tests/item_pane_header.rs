@@ -2345,3 +2345,36 @@ fn the_buttons_beside_the_small_preview_stay_in_place(cx: &mut TestAppContext) {
     }
     assert!(scrolled);
 }
+
+#[gpui::test]
+fn the_numbers_on_the_section_tabs_do_not_move_the_icons(cx: &mut TestAppContext) {
+    const ICONS: [&str; 7] = [
+        "ip-tab-icon-info", "ip-tab-icon-abstract", "ip-tab-icon-notes", "ip-tab-icon-attachments",
+        "ip-tab-icon-collections", "ip-tab-icon-tags", "ip-tab-icon-related",
+    ];
+    let mut r = open_pdf_item_rig(cx, "header-tab-numbers", 390.0, 1100.0);
+    let icons = |r: &mut Rig| {
+        // Icons only, and with labels.
+        [390.0, 480.0].map(|width| {
+            r.resize_window(width, 1100.0);
+            for _ in 0..4 {
+                r.settle_window();
+            }
+            let last = r.cx.debug_bounds("ip-tab-related").expect("last tab");
+            assert!(last.right() <= px(width), "{last:?} in {width}");
+            ICONS.map(|icon| r.cx.debug_bounds(icon).expect("icon"))
+        })
+    };
+    let without = icons(&mut r);
+    let db = r.fixture.open_db().expect("open db");
+    let tags: Vec<_> = (0..12).map(|i| format!("tag {i}")).collect();
+    zn_db::db::tags::add_tags(&db, CUSTOM_KEY, &tags).expect("add tags");
+    drop(db);
+    r.state.update(r.cx, |s, cx| {
+        s.load_selected_detail_sync();
+        cx.notify();
+    });
+    let with = icons(&mut r);
+    assert!(r.cx.debug_bounds("ip-tab-count-tags").expect("the number").size.width > px(5.));
+    assert_eq!(without, with);
+}
