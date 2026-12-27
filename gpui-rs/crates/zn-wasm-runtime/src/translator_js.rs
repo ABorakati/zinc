@@ -1916,12 +1916,12 @@ fn write_snapshot_atomic(path: &Path, key: &[u8; 32], payload: &[u8]) -> Result<
 
 #[cfg(not(target_arch = "wasm32"))]
 fn vendor_core_key(bundle: &str) -> [u8; 32] {
-    sha256_bytes(&[b"zinc-lumen-vendor-core-v1", bundle.as_bytes()])
+    sha256_bytes(&[b"zinc-lumen-vendor-core-v2", bundle.as_bytes()])
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn translator_key(body: &str) -> [u8; 32] {
-    sha256_bytes(&[b"zinc-lumen-translator-scope-v1", body.as_bytes()])
+    sha256_bytes(&[b"zinc-lumen-translator-scope-v2", body.as_bytes()])
 }
 
 /// Global script whose Lumen AST snapshot stands in for `__znLoadTranslatorCode(body)`: the body
