@@ -107,3 +107,29 @@ jobs:
           path: fuzz-rust-out/
           retention-days: 30
           if-no-files-found: warn
+
+  sync-faults:
+    name: Sync faults (part ${{ matrix.part }})
+    env:
+      CARGO_INCREMENTAL: "0"
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: A fault at every statement, and new random histories
+        env:
+          ZN_SYNC_ALL: "1"
+          ZN_SYNC_PART: ${{ matrix.part }}/4
+          PART: ${{ matrix.part }}
+        run: |
+          first=$((GITHUB_RUN_NUMBER * 4000 + PART * 1000))
+          export ZN_SYNC_SEEDS="$first-$((first + 999))"
+          echo "ZN_SYNC_SEEDS=$ZN_SYNC_SEEDS"
+          cargo test --manifest-path core/native/Cargo.toml --target-dir core/native/target --locked -p zn-sync --test three_way -- --nocapture
