@@ -283,7 +283,7 @@ mod native {
             .unwrap_or(0)
     }
 
-    fn metadata_stamp(meta: &std::fs::Metadata) -> (u128, u64) {
+    pub(super) fn metadata_stamp(meta: &std::fs::Metadata) -> (u128, u64) {
         let mtime_nanos = meta
             .modified()
             .ok()
@@ -1549,17 +1549,7 @@ mod native {
         let db_seq = current_db_seq(db);
 
         // ~1 us fast-path when neither side moved: zero file reads, zero SQLite table scans.
-        let stat_same = match std::fs::metadata(&session.bib_path) {
-            Ok(fs_meta) => {
-                let (mtime_nanos, byte_len) = metadata_stamp(&fs_meta);
-                session
-                    .last_file_meta
-                    .as_ref()
-                    .is_some_and(|m| m.mtime_nanos == mtime_nanos && m.byte_len == byte_len)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-            Err(e) => return Err(CoreError::Io(e.to_string())),
-        };
+        let stat_same = bib_file_stat_matches(session)?;
         let pulled = if stat_same {
             Pulled::Same
         } else {
@@ -1798,6 +1788,23 @@ pub fn save_live_bib_now(
         Err(CoreError::Unsupported(
             "live .bib synchronization requires the desktop app".into(),
         ))
+    }
+}
+
+/// Returns `Ok(true)` when `session.bib_path` still matches `session.last_file_meta` (or is
+/// missing, matching `poll_live_bib_sync`).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn bib_file_stat_matches(session: &LiveBibSession) -> CoreResult<bool> {
+    match std::fs::metadata(&session.bib_path) {
+        Ok(fs_meta) => {
+            let (mtime_nanos, byte_len) = native::metadata_stamp(&fs_meta);
+            Ok(session
+                .last_file_meta
+                .as_ref()
+                .is_some_and(|m| m.mtime_nanos == mtime_nanos && m.byte_len == byte_len))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(CoreError::Io(e.to_string())),
     }
 }
 

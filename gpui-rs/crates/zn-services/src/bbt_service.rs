@@ -1122,6 +1122,8 @@ pub struct AutoExportScheduler {
     live_sessions: HashMap<i64, crate::live_bib_service::LiveBibSession>,
     /// exports whose pause was already reported
     paused: BTreeSet<i64>,
+    /// True after `poll_bidirectional_imports` has a tracked session for every active export.
+    bidirectional_complete: bool,
 }
 
 impl AutoExportScheduler {
@@ -1141,6 +1143,30 @@ impl AutoExportScheduler {
         self.due.remove(&id);
         self.ran_at.insert(id, read_changes(db));
         self.live_sessions.remove(&id);
+        self.bidirectional_complete = false;
+    }
+
+    /// Returns `true` when every active bidirectional auto-export has a tracked session and its
+    /// `.bib` file still matches its last observed metadata, so callers can skip opening SQLite.
+    pub fn bidirectional_files_unchanged(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.bidirectional_complete
+                && !self.live_sessions.is_empty()
+                && self
+                    .live_sessions
+                    .values()
+                    .all(|session| {
+                        matches!(
+                            crate::live_bib_service::bib_file_stat_matches(session),
+                            Ok(true)
+                        )
+                    })
+        }
     }
 
     /// Polls ONLY auto-exports with `options.bidirectional == true` for external `.bib` edits
@@ -1192,9 +1218,11 @@ impl AutoExportScheduler {
             self.live_sessions.retain(|id, _| active_ids.contains(id));
             self.paused.retain(|id| active_ids.contains(id));
             if active_rows.is_empty() {
+                self.bidirectional_complete = false;
                 return Ok(Vec::new());
             }
 
+            let expected_sessions = active_rows.len();
             let mut outcomes = Vec::new();
             for (id, was_paused, linked) in active_rows {
                 let _guard = lock_linked();
@@ -1248,6 +1276,7 @@ impl AutoExportScheduler {
                     outcomes.push((id, outcome));
                 }
             }
+            self.bidirectional_complete = self.live_sessions.len() == expected_sessions;
             Ok(outcomes)
         }
     }
@@ -1811,9 +1840,11 @@ mod tests {
         );
 
         let mut sched = AutoExportScheduler::new();
+        assert!(!sched.bidirectional_files_unchanged());
         // First poll attaches the session cleanly.
         assert!(sched.poll_bidirectional_imports(&db).unwrap().is_empty());
-        // Idle poll returns empty via ~1 us stat fast-path.
+        // Idle poll can skip opening SQLite via the stat fast-path.
+        assert!(sched.bidirectional_files_unchanged());
         assert!(sched.poll_bidirectional_imports(&db).unwrap().is_empty());
 
         // External disk addition is imported on next poll.
@@ -1821,6 +1852,7 @@ mod tests {
             "{written}\n@article{{ext2024,\n  title = {{Added from disk}},\n  author = {{Lee, Kai}},\n  year = {{2024}}\n}}\n"
         );
         std::fs::write(&path, with_ext).unwrap();
+        assert!(!sched.bidirectional_files_unchanged());
         let imported = sched.poll_bidirectional_imports(&db).unwrap();
         assert_eq!(
             imported,
