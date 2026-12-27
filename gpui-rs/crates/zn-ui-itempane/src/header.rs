@@ -1235,15 +1235,10 @@ fn render_header_preview_stage(
                                 .bg(gpui::rgb(0xFFFFFF))
                                 .shadow(theme.sm_shadow())
                                 .cursor_pointer()
-                                .tooltip(text_tooltip(if expanded {
-                                    "Open in Reader"
-                                } else {
-                                    "Expand preview"
-                                }))
-                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                .tooltip(text_tooltip("Double-click to open in Reader"))
+                                .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
                                     cx.stop_propagation();
-                                    if !this.header_preview_expanded {
-                                        this.expand_preview(cx);
+                                    if ev.click_count() < 2 {
                                         return;
                                     }
                                     this.state.update(cx, |s, cx| {
@@ -1742,10 +1737,9 @@ fn render_header_preview_stage(
                         .bg(theme.muted)
                         .p(px(if is_compact { 6. } else { 10. }))
                         .cursor_pointer()
-                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
                             cx.stop_propagation();
-                            if !this.header_preview_expanded {
-                                this.expand_preview(cx);
+                            if ev.click_count() < 2 {
                                 return;
                             }
                             this.state.update(cx, |s, cx| {

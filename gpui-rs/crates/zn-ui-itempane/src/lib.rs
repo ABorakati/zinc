@@ -138,7 +138,7 @@ pub(crate) struct KeptHeader {
     /// stays at one place on the screen. A large top part is for the preview, so an item without one takes only
     /// the height it needs.
     fixed: bool,
-    /// Set with the splitter, or with a click on the preview or its button. Nothing else changes it.
+    /// Set with the splitter, or with the buttons on the preview. Nothing else changes it.
     chosen: bool,
 }
 
@@ -2405,7 +2405,7 @@ impl ItemPaneView {
         }
     }
 
-    /// The expand button on the preview, or a click on the small preview: show the whole first page.
+    /// The expand button on the preview, or a click on the small card of a PDF that cannot be drawn: show the whole first page.
     pub(crate) fn expand_preview(&mut self, cx: &mut Context<Self>) {
         self.header_expanded_height = previews::HEADER_DEFAULT_EXPANDED_H;
         self.expand_top_pane(cx);

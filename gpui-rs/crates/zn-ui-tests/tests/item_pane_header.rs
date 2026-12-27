@@ -8,7 +8,7 @@ use std::fs;
 use std::time::Duration;
 
 use gpui::{
-    AppContext as _, Bounds, Entity, IntoElement, Modifiers, MouseButton, MouseDownEvent, Pixels,
+    AppContext as _, Bounds, Entity, IntoElement, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels,
     ScrollDelta, ScrollEvent, TestAppContext, TouchPhase, VisualTestContext, point, px, size,
 };
 use serde_json::{Map, Value, json};
@@ -1155,8 +1155,8 @@ fn clicking_or_editing_either_half_expands_that_half(cx: &mut TestAppContext) {
     );
     assert!(!r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
 
-    // 4. Clicking the compact preview sheet expands the preview without opening a reader tab;
-    //    clicking the page sheet once already expanded opens it in the Reader tab.
+    // 4. One click on the page sheet does nothing, in compact and expanded mode. The button expands the preview
+    //    without opening a reader tab, and a double-click on the sheet opens the Reader tab.
     let tabs_before = r.cx.read(|cx| r.state.read(cx).reader_tabs.len());
     let compact_scroll = r
         .cx
@@ -1167,14 +1167,16 @@ fn clicking_or_editing_either_half_expands_that_half(cx: &mut TestAppContext) {
     for _ in 0..4 {
         r.settle_window();
     }
+    assert!(!r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
+    r.click("ip-header-preview-expand");
     assert!(
         r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()),
-        "clicking compact preview sheet must expand the top pane"
+        "the button must expand the top pane"
     );
     assert_eq!(
         r.cx.read(|cx| r.state.read(cx).reader_tabs.len()),
         tabs_before,
-        "expanding from compact preview click must not immediately open a reader tab"
+        "expanding the compact preview must not immediately open a reader tab"
     );
 
     let expanded_scroll = r
@@ -1182,14 +1184,14 @@ fn clicking_or_editing_either_half_expands_that_half(cx: &mut TestAppContext) {
         .debug_bounds("ip-header-preview-scroll")
         .expect("expanded preview scroll");
     let expanded_sheet_pt = point(expanded_scroll.center().x, expanded_scroll.top() + px(30.0));
-    r.cx.simulate_click(expanded_sheet_pt, Modifiers::default());
+    r.double_click(expanded_sheet_pt);
     for _ in 0..4 {
         r.settle_window();
     }
     assert_eq!(
         r.cx.read(|cx| r.state.read(cx).reader_tabs.len()),
         tabs_before + 1,
-        "clicking the page sheet while already expanded must open it in the Reader"
+        "a double-click on the page sheet while already expanded must open it in the Reader"
     );
 
     // 5. Starting a header title edit from compact expands the top pane. The clicks on the preview above chose a
@@ -1753,6 +1755,14 @@ impl Rig<'_> {
         }
     }
 
+    fn double_click(&mut self, position: gpui::Point<Pixels>) {
+        let (button, modifiers) = (MouseButton::Left, Modifiers::default());
+        for click_count in 1..=2 {
+            self.cx.simulate_event(MouseDownEvent { position, modifiers, button, click_count, first_mouse: false });
+            self.cx.simulate_event(MouseUpEvent { position, modifiers, button, click_count });
+        }
+    }
+
     /// Move the mouse over the preview, which shows its buttons.
     fn hover_preview(&mut self) {
         let preview = self.cx.debug_bounds("ip-header-preview").expect("preview");
@@ -2093,10 +2103,14 @@ fn a_chosen_height_changes_only_when_the_reader_changes_it(cx: &mut TestAppConte
 }
 
 #[gpui::test]
-fn the_preview_shows_its_buttons_under_the_pointer(cx: &mut TestAppContext) {
+fn the_preview_shows_its_buttons_under_the_pointer_and_opens_with_a_double_click(cx: &mut TestAppContext) {
     let mut r = open_pdf_item_rig(cx, "header-preview-buttons", 512.0, 1100.0);
     let drawn = |r: &mut Rig| r.cx.debug_bounds("ip-header-preview-expand").is_some();
+    let tabs = |r: &Rig| r.cx.read(|cx| r.state.read(cx).reader_tabs.len());
+    // A chosen height, so that a click below does not make the preview small.
+    r.click("ip-header-preview-fit");
     let below = r.cx.debug_bounds("ip-scroll-body").expect("body").center();
+    let page = r.cx.debug_bounds("ip-header-preview").expect("preview").center();
     r.cx.simulate_mouse_move(below, None, Modifiers::default());
     r.settle_window();
     assert!(!drawn(&mut r));
@@ -2114,6 +2128,24 @@ fn the_preview_shows_its_buttons_under_the_pointer(cx: &mut TestAppContext) {
     }
     r.cx.simulate_mouse_move(below, None, Modifiers::default());
     r.settle_window();
+
+    // A tap comes without a mouse move. It shows the buttons, and a tap elsewhere hides them.
+    r.cx.simulate_click(page, Modifiers::default());
+    r.settle_window();
+    assert!(drawn(&mut r));
+    r.cx.simulate_click(below, Modifiers::default());
+    r.settle_window();
+    r.settle_window();
+    assert!(!drawn(&mut r));
+    assert_eq!(tabs(&r), 0, "one click does not open the PDF");
+
+    // A double-click or a double tap opens it, also from the small preview, which keeps its size.
+    r.click("ip-header-preview-expand");
+    let small = r.cx.debug_bounds("ip-header-preview").expect("preview").center();
+    r.double_click(small);
+    r.settle_window();
+    assert_eq!(tabs(&r), 1);
+    assert!(!r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
 }
 
 #[gpui::test]
