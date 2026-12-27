@@ -94,6 +94,22 @@ mod scroll_activity {
 #[inline]
 pub fn notify_scroll_activity() {
     scroll_activity::notify();
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(listener) = SCROLL_LISTENER.get() {
+        listener();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type ScrollListener = Box<dyn Fn() + Send + Sync>;
+
+#[cfg(not(target_arch = "wasm32"))]
+static SCROLL_LISTENER: std::sync::OnceLock<ScrollListener> = std::sync::OnceLock::new();
+
+/// Calls `listener` for every scroll event from now on. Only the first listener counts.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn on_scroll_activity(listener: impl Fn() + Send + Sync + 'static) {
+    let _ = SCROLL_LISTENER.set(Box::new(listener));
 }
 
 /// Returns `true` while a scroll event occurred within the last

@@ -15,6 +15,8 @@ pub mod prompt_window;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod single_instance;
 #[cfg(not(target_arch = "wasm32"))]
+mod stall_monitor;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod tray;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod upgrade_window;
