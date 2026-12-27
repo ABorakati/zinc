@@ -2282,3 +2282,66 @@ fn a_reset_ends_a_fit_that_has_not_finished(cx: &mut TestAppContext) {
     assert_eq!(r.cx.read(|cx| r.view.read(cx).test_header_height()), HEADER_DEFAULT_EXPANDED_H);
     assert_eq!(r.cx.read(|cx| r.state.read(cx).itempane_header_height), None);
 }
+
+#[gpui::test]
+fn the_buttons_beside_the_small_preview_stay_in_place(cx: &mut TestAppContext) {
+    let mut r = open_pdf_item_rig(cx, "header-pinned-buttons", 390.0, 1100.0);
+    r.click("ip-header-preview-expand");
+    assert!(!r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
+    let header = |r: &mut Rig| r.cx.debug_bounds("ip-header").expect("header");
+    let buttons = |r: &Rig| r.cx.read(|cx| r.view.read(cx).test_action_row_bounds());
+    let overflow = |r: &Rig| r.cx.read(|cx| r.view.read(cx).test_header_max_scroll_y());
+    let set = |r: &mut Rig, title: &str, authors: usize| {
+        let creators: Vec<_> = (0..authors)
+            .map(|i| json!({ "creatorType": "author", "firstName": "Christopher", "lastName": format!("Chamberland{i}") }))
+            .collect();
+        let db = r.fixture.open_db().expect("open db");
+        db.execute(
+            "UPDATE items SET title = ?1, data = json_set(data, '$.title', ?1, '$.creators', json(?2)) WHERE key = ?3",
+            &[
+                SqlValue::Text(title.to_owned()),
+                SqlValue::Text(serde_json::to_string(&creators).unwrap()),
+                SqlValue::Text(CUSTOM_KEY.to_owned()),
+            ],
+        )
+        .expect("update item");
+        drop(db);
+        r.state.update(r.cx, |s, cx| {
+            s.load_selected_detail_sync();
+            cx.notify();
+        });
+        for _ in 0..4 {
+            r.settle_window();
+        }
+    };
+
+    set(&mut r, "Short", 1);
+    let (short_header, short_buttons) = (header(&mut r), buttons(&r));
+    assert!(short_buttons.len() >= 3, "{short_buttons:?}");
+
+    // Many authors: the "+N more" pill needs a line, and the text still fits.
+    let title = "Building a Fault-Tolerant Quantum Computer Using Concatenated Cat Codes and More";
+    set(&mut r, title, 16);
+    assert_eq!(r.cx.read(|cx| r.view.read(cx).test_rendered_header_more_label()).as_deref(), Some("+10 more"));
+    assert_eq!(overflow(&r), 0.0);
+    assert_eq!((header(&mut r), buttons(&r)), (short_header, short_buttons.clone()));
+
+    // Lower, some of the text no longer fits. Only the text scrolls, and the buttons stay at the bottom.
+    let below = short_header.bottom() - short_buttons[0].bottom();
+    let mut scrolled = false;
+    for _ in 0..8 {
+        let from = r.cx.debug_bounds("ip-header-splitter").expect("splitter").center();
+        let to = point(from.x, from.y - px(8.0));
+        r.cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+        r.cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::default());
+        r.cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        for _ in 0..4 {
+            r.settle_window();
+        }
+        scrolled |= overflow(&r) > 0.0;
+        // Below 190 px, the layout has 2 px less below the buttons.
+        let now = header(&mut r).bottom() - buttons(&r)[0].bottom();
+        assert!(now == below || now == below - px(2.), "{now:?}, {below:?}");
+    }
+    assert!(scrolled);
+}

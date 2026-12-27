@@ -384,6 +384,9 @@ pub fn render_header(
     // Creators line (up to 6 + "+N more" pill that expands/collapses all authors inline)
     let creators_block = if show_creators && !authors.is_empty() {
         let extra = authors.len().saturating_sub(MAX_HEADER_AUTHORS);
+        // Beside the small preview the pill takes a line of its own, so the names get one line less.
+        let beside_preview = has_tall_preview && !is_minimal && !is_stage;
+        let author_lines = if beside_preview && extra > 0 { 1 } else { 2 };
         let header_expanded = view.header_authors_expanded && extra > 0;
         let shown: Vec<&str> = if header_expanded || extra == 0 {
             authors.iter().map(String::as_str).collect()
@@ -479,7 +482,7 @@ pub fn render_header(
                         .text_color(theme.secondary_foreground)
                         .when(authors_rtl, |d| d.text_right())
                         .when(!view.header_authors_expanded && !unclamp_non_tall, |d| {
-                            d.line_clamp(2).text_ellipsis()
+                            d.line_clamp(author_lines).text_ellipsis()
                         })
                         .child(authors_display),
                 )
@@ -1004,16 +1007,21 @@ pub fn render_header(
         .w_full()
         .px(px(pad_x))
         .pt(px(pad_top))
-        .pb(px(pad_bot))
+        .when(!compact_fill, |d| d.pb(px(pad_bot)))
         .when(stage_fill, |d| d.h(px(h)))
-        .when(compact_fill, |d| d.min_h(px(h)).justify_between())
         .when(fixed_h && !has_tall_preview, |d| d.min_h(px(h)))
         .when(
             !fixed_h && has_min_h && (has_tall_preview || view.header_height_custom),
             |d| d.min_h(px(h)),
         )
-        .child(upper_body)
-        .child(actions_row);
+        .child(upper_body);
+    // Beside the small preview the buttons stay in place below the text, and only the text scrolls.
+    let (inner_col, pinned_actions) = if compact_fill {
+        let row = div().flex_none().w_full().px(px(pad_x)).pb(px(pad_bot)).child(actions_row);
+        (inner_col, Some(row))
+    } else {
+        (inner_col.child(actions_row), None)
+    };
 
     let header_scroll_viewport = div()
         .id("ip-header-scroll")
@@ -1055,6 +1063,7 @@ pub fn render_header(
 
     root.child(header_h_probe)
         .child(header_scroll_viewport)
+        .children(pinned_actions)
         .child(header_scrollbar)
 }
 
