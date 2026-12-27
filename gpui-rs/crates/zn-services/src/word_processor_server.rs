@@ -219,31 +219,47 @@ impl WordProcessorServerHandle {
     }
 
     /// Stops accepting connections; the open one is served to its end.
-    pub(crate) fn begin_drain(&self) {
-        self.end_accepting();
+    ///
+    /// Returns whether every listener thread was told to stop accepting.
+    pub(crate) fn begin_drain(&self) -> bool {
+        let (main_ending, retry_ending) = self.end_accepting();
+        main_ending && retry_ending
     }
 
-    /// Whether both threads end, or end once their open connection does.
-    fn end_accepting(&self) -> bool {
-        let first = self.accepting.end();
-        self.retry_accepting.as_ref().is_none_or(|retry| retry.end()) && first
+    /// Returns `(main_ending, retry_ending)` — whether each thread ends, or ends once its open
+    /// connection does.
+    fn end_accepting(&self) -> (bool, bool) {
+        let main_ending = self.accepting.end();
+        let retry_ending = self
+            .retry_accepting
+            .as_ref()
+            .is_none_or(|retry| retry.end());
+        (main_ending, retry_ending)
     }
 
     /// Waits up to `limit` for the open connection, then ends it. Returns the socket of the
     /// preferred port, still open, so that clients can wait in its queue; dropping it closes the
     /// port.
     pub(crate) fn finish_drain(&mut self, limit: Duration) -> Option<std::net::TcpListener> {
-        self.begin_drain();
+        let (main_ending, retry_ending) = self.end_accepting();
         let mut kept = None;
-        for handle in [self.thread.take(), self.retry_thread.take()]
-            .into_iter()
-            .flatten()
-        {
+        for (label, handle, ending) in [
+            ("listener", self.thread.take(), main_ending),
+            ("retry", self.retry_thread.take(), retry_ending),
+        ] {
+            let Some(handle) = handle else { continue };
+            if !ending && !handle.is_finished() {
+                log::error!(
+                    "zn-services(wp): detaching {label} thread during drain because it could not be woken"
+                );
+                continue;
+            }
             if !zn_engine_ctl::listen_sockets::ends_within(&handle, limit) {
                 log::warn!("zn-services(wp): ending a connection that takes too long");
                 self.stop.store(true, Ordering::SeqCst);
                 crate::api_routes::integration::slot_for(&self.ui_selection).notify_all();
                 if !zn_engine_ctl::listen_sockets::ends_within(&handle, Duration::from_secs(35)) {
+                    log::error!("zn-services(wp): detaching {label} thread after drain timeout");
                     continue;
                 }
             }
@@ -262,14 +278,19 @@ impl WordProcessorServerHandle {
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         crate::api_routes::integration::slot_for(&self.ui_selection).notify_all();
-        let ending = self.end_accepting();
-        for handle in [self.thread.take(), self.retry_thread.take()]
-            .into_iter()
-            .flatten()
-        {
+        let (main_ending, retry_ending) = self.end_accepting();
+        for (label, handle, ending) in [
+            ("listener", self.thread.take(), main_ending),
+            ("retry", self.retry_thread.take(), retry_ending),
+        ] {
+            let Some(handle) = handle else { continue };
             // A thread that could not be told keeps waiting: closing Zinc must not hang on it.
             if ending || handle.is_finished() {
                 let _ = handle.join();
+            } else {
+                log::error!(
+                    "zn-services(wp): detaching {label} thread during stop because it could not be woken"
+                );
             }
         }
     }
@@ -355,7 +376,7 @@ mod native_impl {
     };
 
     use super::MAX_FRAME_BYTES;
-    use super::accepting::Accepting;
+    use super::accepting::{Accepting, is_about_the_client};
     use crate::api_routes::RouteCtx;
     use crate::api_routes::integration::{
         AppFormatter, Held, SlotState, expire_dialog, hold_for_dialog, now_ms, slot_for, tick_dialog,
@@ -372,6 +393,8 @@ mod native_impl {
     const INITIAL_COMMAND_TIMEOUT_MS: u64 = 15_000;
     /// Timeout waiting for the client's acknowledgement of `Document_complete`.
     const COMPLETE_ACK_TIMEOUT_MS: u64 = 5_000;
+    /// Pause after the system could not accept, for example because too many files are open.
+    const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 
     /// Errors encountered while reading or writing binary-framed messages.
     #[derive(Debug)]
@@ -1492,6 +1515,24 @@ mod native_impl {
         let _ = stream.shutdown(Shutdown::Both);
     }
 
+    /// Whether an `accept` error means the listening socket itself can no longer be used.
+    fn is_unrecoverable_accept_error(e: &io::Error) -> bool {
+        if e.kind() == ErrorKind::InvalidInput {
+            return true;
+        }
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(9) {
+            // EBADF
+            return true;
+        }
+        #[cfg(windows)]
+        if matches!(e.raw_os_error(), Some(10009 | 10022 | 10038)) {
+            // WSAEBADF | WSAEINVAL | WSAENOTSOCK
+            return true;
+        }
+        false
+    }
+
     /// Serves one connection after another until `accepting` ends. Returns the socket unless it
     /// ends because of `stop`: clients that connected meanwhile are still waiting in its queue.
     pub(super) fn run_accept_loop(
@@ -1501,6 +1542,9 @@ mod native_impl {
         ui_selection: Arc<UiSelectionState>,
         db_path: Option<String>,
     ) -> Option<TcpListener> {
+        if accepting.ending() || stop.load(Ordering::SeqCst) {
+            return (!stop.load(Ordering::SeqCst)).then_some(listener);
+        }
         let Some(db) = open_server_db(db_path.as_deref()) else {
             log::error!(
                 "zn-services(wp): unable to initialize SQLite backend for word-processor TCP server"
@@ -1508,12 +1552,15 @@ mod native_impl {
             return None;
         };
 
+        let mut failing = false;
         while let Some(client) = accepting.next(&listener) {
             if stop.load(Ordering::SeqCst) {
+                accepting.drain_wake(&listener);
                 return None;
             }
             match client {
                 Ok(stream) => {
+                    failing = false;
                     let _busy = ui_selection.activity().hold();
                     handle_connection(
                         stream,
@@ -1523,10 +1570,25 @@ mod native_impl {
                         &stop,
                     );
                 }
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(e) => {
+                Err(e) if is_about_the_client(&e) => continue,
+                Err(e) if is_unrecoverable_accept_error(&e) => {
                     log::debug!("zn-services(wp): TCP accept loop ended: {e}");
+                    accepting.drain_wake(&listener);
                     return None;
+                }
+                Err(e) => {
+                    if !std::mem::replace(&mut failing, true) {
+                        log::warn!("zn-services(wp): could not accept a connection: {e}");
+                    }
+                    if stop.load(Ordering::SeqCst) {
+                        accepting.drain_wake(&listener);
+                        return None;
+                    }
+                    if accepting.ending() {
+                        accepting.drain_wake(&listener);
+                        return Some(listener);
+                    }
+                    accepting.pause(ACCEPT_PAUSE);
                 }
             }
         }
@@ -1543,6 +1605,15 @@ mod native_impl {
     ) -> Option<TcpListener> {
         while !accepting.ending() {
             if let Ok(listener) = zn_engine_ctl::listen_sockets::listen_on(preferred_port) {
+                if accepting.ending() || stop.load(Ordering::SeqCst) {
+                    return (!stop.load(Ordering::SeqCst)).then_some(listener);
+                }
+                match listener.local_addr() {
+                    Ok(addr) => accepting.set_addr(addr),
+                    Err(e) => log::warn!(
+                        "zn-services(wp): failed to read acquired preferred port address: {e}"
+                    ),
+                }
                 live_port.store(preferred_port, Ordering::Release);
                 log::info!(
                     "zn-services(wp): acquired preferred word-processor port {preferred_port}"

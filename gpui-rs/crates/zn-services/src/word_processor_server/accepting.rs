@@ -7,34 +7,56 @@ use std::time::Duration;
 
 const WAKE_TIMEOUT: Duration = Duration::from_secs(1);
 const WAKE_ATTEMPTS: usize = 3;
+/// Upper bound on queued connections drained while removing Zinc's own wake socket.
+const DRAIN_WAKE_CAP: usize = 64;
+
+/// An `accept` that failed because the client gave up, not because of the listener.
+pub(super) fn is_about_the_client(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::Interrupted
+    )
+}
 
 /// The wait of one thread for the clients of one socket, which another thread can end.
 pub(super) struct Accepting {
-    addr: SocketAddr,
     state: Mutex<State>,
     ended: Condvar,
 }
 
-#[derive(Default)]
 struct State {
+    addr: SocketAddr,
     ending: bool,
     /// The thread is in `accept`, or has just left it.
     waiting: bool,
-    /// The connection that ends the wait, until the thread has taken it out of the queue.
-    wake: Option<TcpStream>,
+    /// Another thread is connecting the wake socket outside the lock.
+    waking: bool,
+    /// The connection that ends the wait and its local address, until taken out of the queue.
+    wake: Option<(TcpStream, SocketAddr)>,
 }
 
 impl Accepting {
     pub(super) fn new(addr: SocketAddr) -> Self {
         Self {
-            addr,
-            state: Mutex::default(),
+            state: Mutex::new(State {
+                addr,
+                ending: false,
+                waiting: false,
+                waking: false,
+                wake: None,
+            }),
             ended: Condvar::new(),
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn set_addr(&self, addr: SocketAddr) {
+        self.lock().addr = addr;
     }
 
     pub(super) fn ending(&self) -> bool {
@@ -48,22 +70,63 @@ impl Accepting {
             let mut state = self.lock();
             // A client can come just before the connection that ends the wait. That one is still
             // in the queue then, so go on until it is out.
-            if state.ending && state.wake.is_none() {
+            if state.ending && state.wake.is_none() && !state.waking {
                 return None;
             }
             state.waiting = true;
         }
         let client = listener.accept();
         let mut state = self.lock();
+        // Wait until an in-flight `end()` publishes its wake address before clearing `waiting`
+        // or classifying `client`, so Zinc's wake socket is never mistaken for a real client.
+        while state.waking {
+            state = self
+                .ended
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
         state.waiting = false;
-        let wake = state.wake.as_ref().and_then(|wake| wake.local_addr().ok());
+        let wake_addr = state.wake.as_ref().map(|(_, addr)| *addr);
         match client {
-            Ok((_, peer)) if wake == Some(peer) => {
+            Ok((_, peer)) if wake_addr == Some(peer) => {
                 state.wake = None;
                 None
             }
             client => Some(client.map(|(stream, _)| stream)),
         }
+    }
+
+    /// Removes Zinc's own wake connection from `listener`'s queue on early-exit paths such as
+    /// `stop` or an unrecoverable `accept` error.
+    pub(super) fn drain_wake(&self, listener: &TcpListener) {
+        let mut state = self.lock();
+        while state.waking {
+            state = self
+                .ended
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        // Keep `wake` alive until after the loop so its local ephemeral address cannot be reused.
+        let Some((wake, wake_addr)) = state.wake.take() else {
+            return;
+        };
+        drop(state);
+
+        if listener.set_nonblocking(true).is_ok() {
+            for _ in 0..DRAIN_WAKE_CAP {
+                match listener.accept() {
+                    Ok((stream, peer)) if peer == wake_addr => {
+                        drop(stream);
+                        break;
+                    }
+                    Ok((stream, _)) => drop(stream),
+                    Err(e) if is_about_the_client(&e) => continue,
+                    Err(_) => break,
+                }
+            }
+            let _ = listener.set_nonblocking(false);
+        }
+        drop(wake);
     }
 
     /// Waits for `time`, or until [`Self::end`].
@@ -76,23 +139,55 @@ impl Accepting {
     /// Makes [`Self::next`] return `None`, also when it is waiting now. `false` if the waiting
     /// thread could not be told.
     pub(super) fn end(&self) -> bool {
-        let mut state = self.lock();
-        state.ending = true;
-        self.ended.notify_all();
-        if !state.waiting || state.wake.is_some() {
-            return true;
-        }
+        let addr = {
+            let mut state = self.lock();
+            state.ending = true;
+            self.ended.notify_all();
+            while state.waking {
+                state = self
+                    .ended
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            if !state.waiting || state.wake.is_some() {
+                return true;
+            }
+            state.waking = true;
+            state.addr
+        };
         // Only a connection ends `accept` on every system; `zn_http_server` does the same.
+        // Connect without holding `self.state` so a full backlog cannot deadlock with the worker
+        // thread leaving `accept`.
+        let mut connected = None;
         for _ in 0..WAKE_ATTEMPTS {
-            match TcpStream::connect_timeout(&self.addr, WAKE_TIMEOUT) {
-                Ok(wake) => {
-                    state.wake = Some(wake);
-                    return true;
-                }
+            match TcpStream::connect_timeout(&addr, WAKE_TIMEOUT) {
+                Ok(wake) => match wake.local_addr() {
+                    Ok(wake_addr) => {
+                        connected = Some((wake, wake_addr));
+                        break;
+                    }
+                    Err(e) => {
+                        log::warn!("zn-services(wp): could not read wake socket address: {e}");
+                    }
+                },
                 Err(e) => log::warn!("zn-services(wp): could not stop accepting connections: {e}"),
             }
         }
-        false
+        let mut state = self.lock();
+        state.waking = false;
+        let ok = match connected {
+            Some((wake, wake_addr)) => {
+                if state.waiting {
+                    state.wake = Some((wake, wake_addr));
+                } else {
+                    drop(wake);
+                }
+                true
+            }
+            None => !state.waiting,
+        };
+        self.ended.notify_all();
+        ok
     }
 }
 
@@ -136,7 +231,8 @@ mod tests {
     #[test]
     fn an_end_before_the_wait_leaves_the_clients_in_the_queue() {
         let (socket, accepting) = listener();
-        let client = TcpStream::connect(accepting.addr).expect("connect");
+        let addr = accepting.lock().addr;
+        let client = TcpStream::connect(addr).expect("connect");
         assert!(accepting.end());
         assert!(accepting.next(&socket).is_none());
         let (_, peer) = socket.accept().expect("the client still waits");
@@ -147,9 +243,10 @@ mod tests {
     #[test]
     fn a_client_that_comes_just_before_the_end_is_served() {
         let (socket, accepting) = listener();
+        let addr = accepting.lock().addr;
         // As if the thread were in `accept` and had not seen the client yet.
         accepting.lock().waiting = true;
-        let client = TcpStream::connect(accepting.addr).expect("connect");
+        let client = TcpStream::connect(addr).expect("connect");
         assert!(accepting.end());
         let served = accepting.next(&socket).expect("the client").expect("accepted");
         assert_eq!(
@@ -158,6 +255,85 @@ mod tests {
         );
         assert!(accepting.next(&socket).is_none());
         assert_queue_is_empty(&socket);
+    }
+
+    #[test]
+    fn drain_wake_removes_wake_when_a_real_client_is_queued_ahead() {
+        let (socket, accepting) = listener();
+        let addr = accepting.lock().addr;
+        accepting.lock().waiting = true;
+        let _real_client = TcpStream::connect(addr).expect("connect real client");
+        assert!(accepting.end());
+        assert!(accepting.lock().wake.is_some());
+        accepting.drain_wake(&socket);
+        assert!(accepting.lock().wake.is_none());
+        assert_queue_is_empty(&socket);
+    }
+
+    #[test]
+    fn drain_wake_removes_wake_after_next_accepts_a_real_client() {
+        let (socket, accepting) = listener();
+        let addr = accepting.lock().addr;
+        accepting.lock().waiting = true;
+        let real_client = TcpStream::connect(addr).expect("connect real client");
+        assert!(accepting.end());
+        let served = accepting
+            .next(&socket)
+            .expect("the real client")
+            .expect("accepted");
+        assert_eq!(
+            served.peer_addr().expect("peer"),
+            real_client.local_addr().expect("address")
+        );
+        assert!(accepting.lock().wake.is_some());
+        accepting.drain_wake(&socket);
+        assert!(accepting.lock().wake.is_none());
+        assert_queue_is_empty(&socket);
+    }
+
+    #[test]
+    fn end_captures_wake_addr_eagerly_and_coordinates_concurrent_callers() {
+        let (socket, accepting) = listener();
+        let waiting = Arc::clone(&accepting);
+        let worker = thread::spawn(move || {
+            assert!(waiting.next(&socket).is_none());
+            socket
+        });
+        while !accepting.lock().waiting {
+            thread::yield_now();
+        }
+        let end_a = Arc::clone(&accepting);
+        let end_b = Arc::clone(&accepting);
+        let t_a = thread::spawn(move || end_a.end());
+        let t_b = thread::spawn(move || end_b.end());
+        assert!(t_a.join().expect("end_a"));
+        assert!(t_b.join().expect("end_b"));
+        let socket = worker.join().expect("worker ended");
+        let state = accepting.lock();
+        assert!(!state.waking);
+        assert!(state.wake.is_none());
+        drop(state);
+        assert_queue_is_empty(&socket);
+    }
+
+    #[test]
+    fn end_stores_matching_wake_local_addr_and_set_addr_updates_target() {
+        let (socket, accepting) = listener();
+        let addr = socket.local_addr().expect("address");
+        let wrong_addr: SocketAddr = ([127, 0, 0, 1], 1).into();
+        let accepting_retargeted = Accepting::new(wrong_addr);
+        accepting_retargeted.set_addr(addr);
+        accepting_retargeted.lock().waiting = true;
+        assert!(accepting_retargeted.end());
+        {
+            let state = accepting_retargeted.lock();
+            assert!(!state.waking);
+            let (wake, wake_addr) = state.wake.as_ref().expect("wake stored");
+            assert_eq!(*wake_addr, wake.local_addr().expect("local addr"));
+        }
+        assert!(accepting_retargeted.next(&socket).is_none());
+        assert_queue_is_empty(&socket);
+        drop(accepting);
     }
 
     #[test]
