@@ -6,6 +6,8 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+## [0.9.4] - 2026-12-27
+
 ### Added
 - **Connect an AI assistant in one click:** in **Settings > Integrations > AI Tools**, add or remove Zinc in Claude Desktop, Claude Code, Cursor, Antigravity, and Pi without editing config files by hand. Zinc only changes its own entry and leaves the rest of your assistant settings untouched.
 - **Browser extension without the zip:** Zinc now comes with its extension for Chrome and Edge. **Settings > Integrations > Get Zinc Extension** puts it in a fixed folder that you load once. Zinc updates that folder, and the Zinc button in your browser shows **Reload** when a new version is ready. This makes the download about 22 MB larger.
@@ -1097,7 +1099,8 @@ The first start upgrades the library database to schema v3 (it adds the search i
 - Institution sign-in window (OpenAthens, Shibboleth, library proxy) for Find Full Text; a sign-in from the earlier Electrobun build is carried over.
 - Browser connector (native messaging) included in the installer.
 
-[unreleased]: https://github.com/ABorakati/zinc/compare/v0.9.3...HEAD
+[unreleased]: https://github.com/ABorakati/zinc/compare/v0.9.4...HEAD
+[0.9.4]: https://github.com/ABorakati/zinc/compare/v0.9.3...v0.9.4
 [0.9.3]: https://github.com/ABorakati/zinc/compare/v0.9.2...v0.9.3
 [0.9.2]: https://github.com/ABorakati/zinc/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/ABorakati/zinc/compare/v0.9.0...v0.9.1
