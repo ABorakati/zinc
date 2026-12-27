@@ -37,6 +37,7 @@ use zn_db::db::items::{CreateItemOptions, create_item, get_item_detail, patch_it
 use zn_db::db::rusqlite_backend::RusqliteBackend;
 use zn_pdf_annot::read_pdf_annotations_json;
 use zn_services::{ConflictResolution, ServicesManager, ZoteroSyncConfig};
+use zn_sync::websync::state::FilesMode;
 use zn_sync::websync::zip::{ZipWriteEntry, write_zip};
 use zn_ui_reader::{
     DocumentIntelligence, NormalizedRect, PageAppearance, PdfDocumentData, ReaderAnnotation,
@@ -716,6 +717,7 @@ fn e2e_workflow_2_zotero_v3_two_way_sync_pull_edit_push_and_conflict_resolution(
         api_key: "e2e-mock-api-key".to_owned(),
         user_id: "4242".to_owned(),
         username: "e2e_researcher".to_owned(),
+        files: FilesMode::Sync,
         ..Default::default()
     };
     let mgr = ServicesManager::new();

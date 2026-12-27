@@ -212,13 +212,15 @@ fn precheck(config: &ZoteroSyncConfig, db_path: &str, is_demo: bool) -> Result<(
 }
 
 impl AppState {
-    /// Settings for a sync, built from the linked account and WebDAV address.
+    /// Settings for a sync, built from the linked account, its sync settings and the WebDAV address.
     pub fn web_sync_config(&self, api_key: impl Into<String>) -> ZoteroSyncConfig {
         let account = self.zotero_sync_account();
         ZoteroSyncConfig {
             api_key: api_key.into(),
             user_id: account.user_id.to_string(),
             username: account.username,
+            push: account.settings.push,
+            files: account.settings.files.into(),
             webdav_url: self.service_status.webdav_url.clone(),
             ..Default::default()
         }
@@ -551,6 +553,12 @@ mod native {
             parts.push(format!(
                 "{} could not be synced",
                 count(summary.files_failed, "attachment file", "attachment files")
+            ));
+        }
+        if summary.files_too_large > 0 {
+            parts.push(format!(
+                "{} larger than 1 GB",
+                count(summary.files_too_large, "of them is", "of them are")
             ));
         }
         if !summary.attachment_errors.is_empty() {

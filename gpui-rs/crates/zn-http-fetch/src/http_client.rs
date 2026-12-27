@@ -39,6 +39,18 @@ use crate::proxies::{ProxyConfig, ProxyRule};
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_RESPONSE_BODY_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Response body cap (1 GiB) for syncing: attachment files can be large.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_SYNC_BODY_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// How long a server may be silent while syncing before Zinc gives up on the connection.
+///
+/// This happened with a real library: a download stopped halfway, on a connection that stayed open
+/// but brought no more data. The server answered new requests in 0.2 s, but Zinc kept waiting for
+/// this one, because only the time for the whole file was limited (30 minutes).
+#[cfg(not(target_arch = "wasm32"))]
+const SYNC_SILENCE_LIMIT: Duration = Duration::from_secs(30);
+
 /// Synchronous `HttpBackend` powered by `ureq` 3.x.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone)]
@@ -48,6 +60,9 @@ pub struct UreqHttpBackend {
     /// Set for a public-only backend: every request and redirect goes through
     /// [`send_public_trusting`] with these hosts.
     public_only: Option<Trusted>,
+    max_body_bytes: u64,
+    /// See [`UreqHttpBackend::with_silence_limit`].
+    silence_limit: Option<Duration>,
 }
 
 /// The local hosts a public-only backend still reaches: those the person named in Zinc.
@@ -202,6 +217,8 @@ impl UreqHttpBackend {
             agent: Agent::new_with_config(config),
             user_agent: format!("Zinc/{}", env!("CARGO_PKG_VERSION")),
             public_only: None,
+            max_body_bytes: MAX_RESPONSE_BODY_BYTES,
+            silence_limit: None,
         }
     }
 
@@ -227,6 +244,8 @@ impl UreqHttpBackend {
             ),
             user_agent: format!("Zinc/{}", env!("CARGO_PKG_VERSION")),
             public_only: Some(trusted),
+            max_body_bytes: MAX_RESPONSE_BODY_BYTES,
+            silence_limit: None,
         }
     }
 
@@ -236,8 +255,45 @@ impl UreqHttpBackend {
     }
 
     /// Create a backend configured for Zotero Web API v3 (manual redirect handling).
+    /// Also used for the attachment files, so it accepts large answers.
     pub fn zotero_api() -> Self {
-        Self::new(0, Duration::from_secs(30))
+        Self {
+            max_body_bytes: MAX_SYNC_BODY_BYTES,
+            ..Self::new(0, Duration::from_secs(30))
+        }
+        .with_silence_limit(SYNC_SILENCE_LIMIT)
+    }
+
+    /// Gives up on a request when the connection cannot be made in this time, or when no data moves
+    /// for this long. The time starts again whenever data moves, so a slow transfer is not cut off.
+    ///
+    /// Waiting for an answer is limited only for GET: after an upload, a server may be silent while
+    /// it stores the file.
+    pub fn with_silence_limit(mut self, limit: Duration) -> Self {
+        self.silence_limit = Some(limit);
+        self
+    }
+
+    /// The time limits of one request.
+    fn with_limits<B: ureq::AsSendBody>(
+        &self,
+        request: HttpCrateRequest<B>,
+        timeout_ms: Option<u64>,
+    ) -> HttpCrateRequest<B> {
+        let is_get = request.method() == Method::GET;
+        let mut config = self.agent.configure_request(request);
+        if let Some(ms) = timeout_ms {
+            config = config.timeout_global(Some(Duration::from_millis(ms)));
+        }
+        if let Some(limit) = self.silence_limit {
+            config = config
+                .timeout_connect(Some(limit))
+                .timeout_per_write(Some(limit));
+            if is_get {
+                config = config.timeout_per_read(Some(limit));
+            }
+        }
+        config.build()
     }
 
     /// Borrow the underlying `ureq::Agent`.
@@ -352,6 +408,12 @@ impl HttpBackend for OneHop<'_> {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl UreqHttpBackend {
+    /// Not an I/O error: the connection is well, and trying again would not help.
+    fn too_large(&self) -> CoreError {
+        let megabytes = self.max_body_bytes / (1024 * 1024);
+        CoreError::Unsupported(format!("the file is larger than {megabytes} MB"))
+    }
+
     fn send_once(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
         let method = Method::from_bytes(req.method.as_bytes()).map_err(|e| {
             CoreError::InvalidInput(format!("invalid HTTP method {}: {e}", req.method))
@@ -373,31 +435,15 @@ impl UreqHttpBackend {
             let http_req = builder
                 .body(body)
                 .map_err(|e| CoreError::Io(format!("failed to build HTTP request: {e}")))?;
-            let http_req = if let Some(ms) = req.timeout_ms {
-                self.agent
-                    .configure_request(http_req)
-                    .timeout_global(Some(Duration::from_millis(ms)))
-                    .build()
-            } else {
-                http_req
-            };
             self.agent
-                .run(http_req)
+                .run(self.with_limits(http_req, req.timeout_ms))
                 .map_err(|e| CoreError::Io(format!("HTTP request failed: {e}")))?
         } else {
             let http_req = builder
                 .body(())
                 .map_err(|e| CoreError::Io(format!("failed to build HTTP request: {e}")))?;
-            let http_req = if let Some(ms) = req.timeout_ms {
-                self.agent
-                    .configure_request(http_req)
-                    .timeout_global(Some(Duration::from_millis(ms)))
-                    .build()
-            } else {
-                http_req
-            };
             self.agent
-                .run(http_req)
+                .run(self.with_limits(http_req, req.timeout_ms))
                 .map_err(|e| CoreError::Io(format!("HTTP request failed: {e}")))?
         };
 
@@ -408,12 +454,19 @@ impl UreqHttpBackend {
                 headers.insert(name.as_str().to_owned(), val_str.to_owned());
             }
         }
+        // Refused before it is transferred, where the server says how large it is.
+        if resp.body().content_length().is_some_and(|size| size > self.max_body_bytes) {
+            return Err(self.too_large());
+        }
         let body = resp
             .into_body()
             .with_config()
-            .limit(MAX_RESPONSE_BODY_BYTES)
+            .limit(self.max_body_bytes)
             .read_to_vec()
-            .map_err(|e| CoreError::Io(format!("failed reading HTTP response body: {e}")))?;
+            .map_err(|e| match e {
+                ureq::Error::BodyExceedsLimit(_) => self.too_large(),
+                e => CoreError::Io(format!("failed reading HTTP response body: {e}")),
+            })?;
 
         Ok(HttpResponse {
             status,
@@ -483,6 +536,111 @@ pub fn percent_encode(input: &str) -> String {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    /// Answers one request with `size` zero bytes.
+    fn serve_zeros(size: usize) -> String {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let port = listener.local_addr().expect("address").port();
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("connection");
+            let _ = socket.read(&mut [0; 4096]);
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n");
+            let _ = socket.write_all(head.as_bytes());
+            // The client may hang up as soon as the answer is too large for it.
+            let _ = socket.write_all(&vec![0; size]);
+        });
+        format!("http://127.0.0.1:{port}/")
+    }
+
+    #[test]
+    fn only_the_sync_backend_accepts_large_files() {
+        let size = usize::try_from(MAX_RESPONSE_BODY_BYTES).unwrap() + 1;
+        let get = |backend: UreqHttpBackend| {
+            backend.send(HttpRequest {
+                method: "GET".to_owned(),
+                url: serve_zeros(size),
+                headers: BTreeMap::new(),
+                body: None,
+                timeout_ms: None,
+            })
+        };
+        assert_eq!(get(UreqHttpBackend::zotero_api()).expect("large file").body.len(), size);
+        assert!(get(UreqHttpBackend::web()).is_err());
+    }
+
+    /// Answers one request with the head and `parts`, waiting `pause` before each part, and then
+    /// keeps the connection open for `silence` without sending anything.
+    fn serve_slowly(length: usize, parts: usize, pause: Duration, silence: Duration) -> String {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let port = listener.local_addr().expect("address").port();
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("connection");
+            let _ = socket.read(&mut [0; 4096]);
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n");
+            for part in std::iter::once(head.into_bytes()).chain(vec![vec![0; 100]; parts]) {
+                std::thread::sleep(pause);
+                let _ = socket.write_all(&part);
+            }
+            std::thread::sleep(silence);
+        });
+        format!("http://127.0.0.1:{port}/")
+    }
+
+    #[test]
+    fn a_file_that_is_too_large_is_refused_before_it_is_transferred() {
+        let size = usize::try_from(MAX_SYNC_BODY_BYTES).unwrap() + 1;
+        // Sends only the head and stays silent: waiting for the file would take 20 s.
+        let url = serve_slowly(size, 0, Duration::ZERO, Duration::from_secs(20));
+        let started = std::time::Instant::now();
+        let error = UreqHttpBackend::zotero_api().send(file_request("GET", url)).unwrap_err();
+        assert!(matches!(error, CoreError::Unsupported(_)), "{error}");
+        assert!(error.to_string().contains("larger than 1024 MB"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    }
+
+    fn file_request(method: &str, url: String) -> HttpRequest {
+        HttpRequest {
+            method: method.to_owned(),
+            url,
+            headers: BTreeMap::new(),
+            body: (method == "PUT").then(|| vec![0; 100]),
+            timeout_ms: Some(60_000),
+        }
+    }
+
+    /// What happened with a real library: the data stopped halfway through a file, the connection
+    /// stayed open, and Zinc waited for the 30 minutes that a whole file may take.
+    #[test]
+    fn a_download_that_stops_halfway_is_given_up_after_the_silence_limit() {
+        let backend = UreqHttpBackend::zotero_api().with_silence_limit(Duration::from_millis(500));
+        let url = serve_slowly(1000, 5, Duration::ZERO, Duration::from_secs(20));
+        let started = std::time::Instant::now();
+        assert!(backend.send(file_request("GET", url)).is_err());
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_slow_download_goes_on_while_data_arrives() {
+        let limit = Duration::from_millis(1000);
+        let backend = UreqHttpBackend::zotero_api().with_silence_limit(limit);
+        let url = serve_slowly(1000, 10, Duration::from_millis(200), Duration::ZERO);
+        let started = std::time::Instant::now();
+        let answer = backend.send(file_request("GET", url)).expect("the whole file");
+        assert_eq!(answer.body.len(), 1000);
+        assert!(started.elapsed() > limit, "it took longer than the limit");
+    }
+
+    #[test]
+    fn a_server_may_be_silent_while_it_stores_an_upload() {
+        let limit = Duration::from_millis(200);
+        let backend = UreqHttpBackend::zotero_api().with_silence_limit(limit);
+        let url = serve_slowly(0, 0, Duration::from_millis(1000), Duration::ZERO);
+        assert_eq!(backend.send(file_request("PUT", url)).expect("stored").status, 200);
+    }
 
     #[test]
     fn the_public_backend_never_connects_to_this_computer() {

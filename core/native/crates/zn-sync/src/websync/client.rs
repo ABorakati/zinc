@@ -12,6 +12,8 @@ use zn_base::traits::{HttpBackend, HttpRequest, HttpResponse};
 pub const DEFAULT_API: &str = "https://api.zotero.org";
 pub const STORAGE_SETTINGS_URL: &str = "https://www.zotero.org/settings/storage";
 pub const STORAGE_QUOTA_ERROR_CODE: &str = "storage_quota_exceeded";
+/// Time for one attachment file to be sent or received: 30 minutes.
+const FILE_TIMEOUT_MS: u64 = 1_800_000;
 const MAX_ATTEMPTS: usize = 5;
 
 /// Base URL: `ZN_ZOTERO_API` (on native targets), else `https://api.zotero.org`.
@@ -485,6 +487,7 @@ impl ZoteroWebClient {
     }
 
     /// Outbound request to a non-API host (redirected file download / S3 upload). Never carries the API key.
+    /// Files can be large, so it may take long.
     pub fn external(
         &self,
         http: &dyn HttpBackend,
@@ -498,7 +501,7 @@ impl ZoteroWebClient {
             url: url.to_owned(),
             headers,
             body,
-            timeout_ms: None,
+            timeout_ms: Some(FILE_TIMEOUT_MS),
         })
     }
 
@@ -682,6 +685,7 @@ mod tests {
             handler: Box::new(|req| {
                 assert!(!req.headers.contains_key("Zotero-API-Key"));
                 assert!(!req.headers.contains_key("Zotero-API-Version"));
+                assert_eq!(req.timeout_ms, Some(1_800_000), "30 minutes for a large file");
                 HttpResponse {
                     status: 200,
                     headers: BTreeMap::new(),

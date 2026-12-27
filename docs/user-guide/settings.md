@@ -195,8 +195,8 @@ How to use these is explained in [Sync](sync.md). Rows for the local Zotero sour
 | Zotero data folder | Shows the folder in use. Change it under Files and folders. | |
 | Sync source | Where this library gets Zotero's changes from. Only one runs. | **Local Zotero**, zotero.org, Off |
 | zotero.org account | Paste a zotero.org API key and click **Connect** (or **Replace key**); **Remove key** forgets it. The key is kept in the system's secret store, never in the library. | No key |
-| Send changes to zotero.org | Off: zotero.org's changes are read in, nothing is sent. On: edits made here are uploaded. | Off |
-| Attachment files | Whether the files of attachments follow along. Attachment metadata always syncs. | **Don't sync files**, Download only, Download and upload |
+| Send changes to zotero.org | Off: zotero.org's changes are read in, nothing is sent. On: edits made here are uploaded. | On |
+| Attachment files | Whether the files of attachments follow along. Attachment metadata always syncs. | Don't sync files, **Download only**, Download and upload |
 | zotero.org status | Last sync time, changes waiting to send, conflicts, any back-off or error, and a **Sync now** button. | |
 | Online-only files | Attachment files that are on zotero.org but not on this computer. Buttons: **Check online-only files**, **Download missing files**. Check before removing files from zotero.org's storage. | |
 | Sync automatically | Not available yet. | |

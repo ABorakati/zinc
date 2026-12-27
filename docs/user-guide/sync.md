@@ -50,7 +50,7 @@ To sync straight with zotero.org:
 ### Reading and sending
 
 - zotero.org's changes are always read in while this source is running.
-- **Send changes to zotero.org** is the push switch and is **off by default**. Off: nothing is sent. On: edits made in Zinc are uploaded.
+- **Send changes to zotero.org** is the push switch and is **on by default**. Off: nothing is sent. On: edits made in Zinc are uploaded.
 
 ### Attachment files
 
@@ -58,8 +58,8 @@ The **Attachment files** row has three choices:
 
 | Choice | Meaning |
 | --- | --- |
-| **Don't sync files** (default) | Attachment items and their metadata sync, but their files are neither downloaded nor uploaded. |
-| **Download only** | Files of imported attachments that are missing on this computer are downloaded. |
+| **Don't sync files** | Attachment items and their metadata sync, but their files are neither downloaded nor uploaded. |
+| **Download only** (default) | Files of imported attachments that are missing on this computer are downloaded. |
 | **Download and upload** | Files are downloaded, and files you add are uploaded. |
 
 Downloaded files go to Zinc's own storage folder (`storage/<KEY>/` next to the library file). The attachment metadata always syncs whatever you choose here.

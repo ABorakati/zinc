@@ -55,6 +55,9 @@ pub struct FileJob {
     pub done: usize,
     pub total: usize,
     pub failed: usize,
+    /// How many of the failed files are too large to be downloaded.
+    #[serde(default)]
+    pub too_large: usize,
     pub bytes: u64,
     pub running: bool,
 }
@@ -469,6 +472,7 @@ pub fn download_missing(ctx: &FilesContext<'_>, job: &mut FileJob) -> CoreResult
     job.total = todo.len();
     job.done = 0;
     job.failed = 0;
+    job.too_large = 0;
     job.bytes = 0;
     job.running = true;
     for a in &todo {
@@ -480,8 +484,9 @@ pub fn download_missing(ctx: &FilesContext<'_>, job: &mut FileJob) -> CoreResult
                 job.bytes += n;
                 job.done += 1;
             }
-            Err(_) => {
+            Err(e) => {
                 job.failed += 1;
+                job.too_large += usize::from(matches!(e, CoreError::Unsupported(_)));
                 let part = format!(
                     "{}.part",
                     join_rel(&join_rel(ctx.storage_dir, &a.key), &a.filename)
@@ -1916,6 +1921,7 @@ impl WebSyncService {
             done: 0,
             total: 0,
             failed: 0,
+            too_large: 0,
             bytes: 0,
             running: true,
         };
@@ -1960,6 +1966,7 @@ impl WebSyncService {
                 job.total += sub.total;
                 job.done += sub.done;
                 job.failed += sub.failed;
+                job.too_large += sub.too_large;
                 job.bytes += sub.bytes;
             }
         }
@@ -2090,6 +2097,41 @@ mod tests {
         let db = RusqliteBackend::open_library(":memory:").unwrap();
         assert_eq!(resolve_data_dir(&db, Some("/x/y")), "/x/y");
         assert!(!resolve_data_dir(&db, None).is_empty());
+    }
+
+    #[test]
+    fn a_download_job_counts_files_that_are_too_large_in_all_libraries() {
+        struct TooLarge;
+        impl HttpBackend for TooLarge {
+            fn send(&self, _: HttpRequest) -> CoreResult<HttpResponse> {
+                Err(CoreError::Unsupported("the file is larger than 1024 MB".to_owned()))
+            }
+        }
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        db.execute(
+            "INSERT INTO libraries(id, type, group_id, name) VALUES(2, 'group', 100, 'Lab')",
+            &[],
+        )
+        .unwrap();
+        for (key, library) in [("USERFILE", 1), ("GROUPFI2", 2), ("GROUPFI3", 2)] {
+            let data = json!({"itemType": "attachment", "linkMode": "imported_file", "filename": "a.pdf"});
+            zn_db::db::items::create_item(
+                &db,
+                data.as_object().unwrap(),
+                Some(library),
+                zn_db::db::items::CreateItemOptions { key: Some(key.into()), ..Default::default() },
+            )
+            .unwrap();
+        }
+        set_state(&db, "web_user_id", Some("42")).unwrap();
+        let key = Arc::new(MemoryKeyStore::new(Some("k".to_owned())));
+        let svc = WebSyncService::new(
+            &db,
+            WebSyncOptions { key_store: Some(key), ..Default::default() },
+        );
+        svc.run_download_job(&db, &NativeFs, &TooLarge);
+        let job = svc.job.lock().unwrap().clone().unwrap();
+        assert_eq!((job.total, job.failed, job.too_large), (3, 3, 3));
     }
 
     #[test]
