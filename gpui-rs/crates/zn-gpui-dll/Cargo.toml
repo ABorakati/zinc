@@ -1,0 +1,21 @@
+[package]
+name = "zn-gpui-dll"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zinc as a DLL for the Windows packages; `zn-starter` loads it"
+publish = false
+
+[lib]
+name = "zinc_app"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[target.'cfg(windows)'.dependencies]
+rusty_alloc-api.workspace = true
+zn-gpui-app = { path = "../zn-gpui-app" }
+
+[lints]
+workspace = true

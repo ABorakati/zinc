@@ -243,7 +243,7 @@ fn windows_rc_and_build_script_embed_icon_resource_id_1() {
 
 #[test]
 fn all_window_options_set_app_id_and_icon_and_gpui_windows_uses_wndclassexw() {
-    for rel in ["src/main.rs", "src/app.rs"] {
+    for rel in ["src/desktop.rs", "src/app.rs"] {
         let path = crate_dir().join(rel);
         let src = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));

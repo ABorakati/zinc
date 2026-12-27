@@ -97,6 +97,33 @@ fn record_frame(state: &Entity<AppState>, window: &Window, cx: &mut App) -> bool
     })
 }
 
+/// Notes how the main window looks now: at the next start `zn-starter` shows a window like it
+/// until Zinc has drawn its own.
+#[cfg(windows)]
+fn remember_for_starter(state: &Entity<AppState>, cx: &App) {
+    let Some((frame, maximized)) = crate::win_native::main_window_frame() else {
+        return;
+    };
+    let Some(path) = zn_ui_state::backend::prefs_path() else {
+        return;
+    };
+    let theme = cx.global::<zn_ui_theme::ThemeTokens>();
+    let hint = zn_starter::Hint {
+        frame,
+        maximized,
+        dark: theme.dark,
+        follows_system: state.read(cx).theme_mode == zn_ui_theme::ThemeMode::System,
+        background: crate::hsla_to_rgb24(theme.canvas),
+        text: crate::hsla_to_rgb24(theme.muted_foreground),
+    };
+    if let Err(err) = std::fs::write(path.with_file_name(zn_starter::HINT_FILE), hint.to_string()) {
+        log::warn!("zinc-gpui: could not save how the window looks: {err}");
+    }
+}
+
+#[cfg(not(windows))]
+fn remember_for_starter(_state: &Entity<AppState>, _cx: &App) {}
+
 /// Saves the window's frame to preferences when it moves or resizes (after it settles) and when
 /// the app quits. Returns the step to run when the window is about to close: a window has one
 /// "should close" handler, which the caller owns, so it calls this from there.
@@ -136,6 +163,7 @@ pub fn track_window_frame(
             if pending_quit.borrow_mut().take().is_some() {
                 st_quit.read(cx).save_prefs_now();
             }
+            remember_for_starter(&st_quit, cx);
         });
         async {}
     })
@@ -146,5 +174,6 @@ pub fn track_window_frame(
         if pending.borrow_mut().take().is_some() || changed {
             state.read(cx).save_prefs_now();
         }
+        remember_for_starter(&state, cx);
     })
 }

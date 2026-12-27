@@ -5,7 +5,7 @@
     Runs a command that does nothing (`--precompile-js` without a folder: usage line, exit 2) under
     Intel's Software Development Emulator, which stops at the first instruction the chosen
     processor does not have. That covers everything that runs before `main` (issue #35).
-    Only the program is copied, so the Visual C++ runtime comes from System32, which the emulator
+    Only the program and its zinc_app.dll are copied, so the Visual C++ runtime comes from System32, which the emulator
     does not check (its copy routines choose by the real processor, not the emulated one).
 .EXAMPLE
     pwsh gpui-rs/scripts/test-old-cpu.ps1 -Dir gpui-rs/dist/velopack-stage
@@ -40,6 +40,7 @@ if (-not $Sde) {
 
 $exe = Join-Path $work "zinc-gpui.exe"
 Copy-Item -LiteralPath (Join-Path $Dir "zinc-gpui.exe") -Destination $exe -Force
+Copy-Item -LiteralPath (Join-Path $Dir "zinc_app.dll") -Destination $work -Force
 $failed = @()
 # Sandy Bridge: AVX but no AVX2. Nehalem: neither.
 foreach ($chip in "snb", "nhm") {

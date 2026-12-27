@@ -36,8 +36,10 @@ workspace-members = [
     "zn-cite-format",
     "zn-doc-cite",
     "zn-engine-ctl",
+    "zn-gpui-dll",
     "zn-http-fetch",
     "zn-http-server",
+    "zn-starter",
     "zn-updater",
 ]
 third-party = [

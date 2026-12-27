@@ -37,7 +37,7 @@ Key crates and files:
 | Word-processor TCP server (`23116`) | `gpui-rs/crates/zn-services/src/word_processor_server.rs` | Binary-framed TCP server for LibreOffice & WordCraft, `IntegrationState` bridge, 500 ms preferred-port retry thread |
 | Native integration dialogs | `gpui-rs/crates/zn-ui-chrome/src/overlays/integration_dialog.rs` | GPUI **Add Citation** and **Document Preferences** modals driven by the integration dialog queue |
 | Settings > Integrations UI | `gpui-rs/crates/zn-ui-settings/src/zotero_port_section.rs` | Live port badges, toggles, close-behavior selector, login autostart toggle and Local API URL copy |
-| Daemon, tray & CLI entrypoint | `gpui-rs/crates/zn-gpui-app/src/main.rs`, `tray.rs`, `app.rs` | `--serve`, `--tray`, `--focus-dialog`, close-to-daemon/tray behavior, cross-platform tray backends |
+| Daemon, tray & CLI entrypoint | `gpui-rs/crates/zn-gpui-app/src/desktop.rs`, `tray.rs`, `app.rs` | `--serve`, `--tray`, `--focus-dialog`, close-to-daemon/tray behavior, cross-platform tray backends |
 
 ## Port 23119: Zotero HTTP server
 

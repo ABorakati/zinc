@@ -31,13 +31,13 @@ $VendorDir = Join-Path $BundleDir "vendor"
 
 Write-Host "[bundle-standalone] Profile: $ProfileDir" -ForegroundColor Cyan
 
-# 1. Build zinc-gpui, and the zinc command with the Visual C++ runtime linked in: its folder is on the PATH, where a DLL
-# would be offered to other programs.
+# 1. Build Zinc as zinc_app.dll. The zinc command and the starter (which becomes zinc-gpui.exe and loads that DLL) have
+# the Visual C++ runtime linked in: the command's folder is on the PATH, where a DLL would be offered to other programs,
+# and the starter must open at once.
 if (-not $SkipBuild) {
     $cargoArgs = @(
         "build",
-        "-p", "zn-gpui-app",
-        "--bin", "zinc-gpui",
+        "-p", "zn-gpui-dll",
         "--manifest-path", $ManifestPath,
         "--target-dir", $TargetDir
     )
@@ -50,7 +50,7 @@ if (-not $SkipBuild) {
         throw "cargo build failed with exit code $LASTEXITCODE"
     }
 
-    $cliArgs = @("build", "-p", "zn-cli", "--bin", "zinc", "--manifest-path", $ManifestPath, "--target-dir", $CliTargetDir)
+    $cliArgs = @("build", "-p", "zn-cli", "-p", "zn-starter", "--bins", "--manifest-path", $ManifestPath, "--target-dir", $CliTargetDir)
     if ($Release) { $cliArgs += "--release" }
     if ($Offline) { $cliArgs += "--offline" }
     $flagsVar = "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS"
@@ -63,13 +63,17 @@ if (-not $SkipBuild) {
         [Environment]::SetEnvironmentVariable($flagsVar, $flagsBefore)
     }
     if ($LASTEXITCODE -ne 0) {
-        throw "cargo build zn-cli failed with exit code $LASTEXITCODE"
+        throw "cargo build of zn-cli and zn-starter failed with exit code $LASTEXITCODE"
     }
 }
 
-$BinarySrc = Join-Path (Join-Path $TargetDir $ProfileDir) "zinc-gpui.exe"
-if (-not (Test-Path -LiteralPath $BinarySrc -PathType Leaf)) {
-    throw "Expected built binary not found at: $BinarySrc"
+$AppDllSrc = Join-Path (Join-Path $TargetDir $ProfileDir) "zinc_app.dll"
+if (-not (Test-Path -LiteralPath $AppDllSrc -PathType Leaf)) {
+    throw "Expected built app not found at: $AppDllSrc"
+}
+$StarterSrc = Join-Path (Join-Path $CliTargetDir $ProfileDir) "zinc-starter.exe"
+if (-not (Test-Path -LiteralPath $StarterSrc -PathType Leaf)) {
+    throw "Expected built starter not found at: $StarterSrc"
 }
 $CliBinarySrc = Join-Path (Join-Path $CliTargetDir $ProfileDir) "zinc.exe"
 if (-not (Test-Path -LiteralPath $CliBinarySrc -PathType Leaf)) {
@@ -83,7 +87,8 @@ if (Test-Path -LiteralPath $BundleDir) {
 New-Item -ItemType Directory -Path $VendorDir -Force | Out-Null
 
 # 3. Copy standalone executables (local embeddings run in-process via pure-Rust wgpu 30; zero ONNX/DirectML DLLs)
-Copy-Item -LiteralPath $BinarySrc -Destination (Join-Path $BundleDir "zinc-gpui.exe") -Force
+Copy-Item -LiteralPath $StarterSrc -Destination (Join-Path $BundleDir "zinc-gpui.exe") -Force
+Copy-Item -LiteralPath $AppDllSrc -Destination (Join-Path $BundleDir "zinc_app.dll") -Force
 New-Item -ItemType Directory -Path (Join-Path $BundleDir "bin") -Force | Out-Null
 Copy-Item -LiteralPath $CliBinarySrc -Destination (Join-Path $BundleDir "bin\zinc.exe") -Force
 
