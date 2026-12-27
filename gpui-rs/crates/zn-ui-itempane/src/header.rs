@@ -1046,7 +1046,7 @@ pub fn render_header(
         .bg(theme.item_header_bg())
         .rounded_t(px(theme.radius_panel_inner()))
         .on_click(cx.listener(|this, _ev, _window, cx| {
-            this.click_expand_top_pane(cx);
+            this.click_top_pane(cx);
         }));
 
     if fixed_h {
@@ -1203,7 +1203,7 @@ fn render_header_preview_stage(
                                 .on_click(cx.listener(move |this, _ev, _window, cx| {
                                     cx.stop_propagation();
                                     if !this.header_preview_expanded {
-                                        this.click_expand_top_pane(cx);
+                                        this.expand_preview(cx);
                                         return;
                                     }
                                     this.state.update(cx, |s, cx| {
@@ -1324,9 +1324,9 @@ fn render_header_preview_stage(
                                     .on_click(cx.listener(|this, _ev, _window, cx| {
                                         cx.stop_propagation();
                                         if this.header_preview_expanded {
-                                            this.click_compact_top_pane(cx);
+                                            this.collapse_preview(cx);
                                         } else {
-                                            this.click_expand_top_pane(cx);
+                                            this.expand_preview(cx);
                                         }
                                     }))
                                     .child(icon(
@@ -1533,7 +1533,7 @@ fn render_header_preview_stage(
                                     .on_click(cx.listener(move |this, _ev, _window, cx| {
                                         cx.stop_propagation();
                                         if !this.header_preview_expanded {
-                                            this.click_expand_top_pane(cx);
+                                            this.expand_preview(cx);
                                             return;
                                         }
                                         this.state.update(cx, |s, cx| {
@@ -1678,7 +1678,7 @@ fn render_header_preview_stage(
                         .on_click(cx.listener(move |this, _ev, _window, cx| {
                             cx.stop_propagation();
                             if !this.header_preview_expanded {
-                                this.click_expand_top_pane(cx);
+                                this.expand_preview(cx);
                                 return;
                             }
                             this.state.update(cx, |s, cx| {
@@ -1738,9 +1738,9 @@ fn render_header_preview_stage(
                                             .on_click(cx.listener(|this, _ev, _window, cx| {
                                                 cx.stop_propagation();
                                                 if this.header_preview_expanded {
-                                                    this.click_compact_top_pane(cx);
+                                                    this.collapse_preview(cx);
                                                 } else {
-                                                    this.click_expand_top_pane(cx);
+                                                    this.expand_preview(cx);
                                                 }
                                             }))
                                             .child(icon(
@@ -2349,7 +2349,7 @@ pub fn render_header_splitter(
                         cx.stop_propagation();
                     } else {
                         move_drag.set(None);
-                        let _ = move_view.update(cx, |_, cx| cx.notify());
+                        let _ = move_view.update(cx, |this, cx| this.save_chosen_header_height(cx));
                     }
                 } else if hovered != move_hit.is_hovered(window) {
                     window.refresh();
@@ -2364,7 +2364,7 @@ pub fn render_header_splitter(
                     && up_drag.get().is_some()
                 {
                     up_drag.set(None);
-                    let _ = up_view.update(cx, |_, cx| cx.notify());
+                    let _ = up_view.update(cx, |this, cx| this.save_chosen_header_height(cx));
                     cx.stop_propagation();
                 }
             });

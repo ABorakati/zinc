@@ -101,11 +101,8 @@ fn render_section_frame(
                 this.click_compact_top_pane(cx);
             }
             this.state.update(cx, |s, cx| {
-                if s.collapsed_itempane_sections.contains(id) {
-                    s.collapsed_itempane_sections.remove(id);
-                } else {
-                    s.collapsed_itempane_sections.insert(id.to_owned());
-                }
+                let collapse = !s.collapsed_itempane_sections.contains(id);
+                s.set_itempane_section_collapsed(id, collapse);
                 cx.notify();
             });
         }))

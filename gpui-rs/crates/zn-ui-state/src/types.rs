@@ -1259,6 +1259,9 @@ pub struct PersistedPrefs {
     pub itempane_width: f32,
     #[serde(default)]
     pub itempane_header_mode: ItemPaneHeaderMode,
+    /// Height the reader chose for the top part of the item pane. `None` uses `itempane_header_mode`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub itempane_header_height: Option<f32>,
     pub cite_engine: CiteEngine,
     /// Zotero's "Include URLs of paper articles in references": keep the web address on journal,
     /// magazine and newspaper articles that have pages. Off by default, as in Zotero; older
@@ -1313,6 +1316,9 @@ pub struct PersistedPrefs {
     /// older preference files have no such field.
     #[serde(default)]
     pub item_section_order: Vec<String>,
+    /// Ids of the item pane's collapsed sections, sorted. Older preference files have no such field.
+    #[serde(default)]
+    pub collapsed_itempane_sections: Vec<String>,
     /// Window and sidebar choices that used to reset on every start. Older preference files have
     /// none of these fields, so each one falls back to what the app did before.
     #[serde(default)]
@@ -1491,6 +1497,7 @@ impl Default for PersistedPrefs {
             sidebar_width: 244.0,
             itempane_width: 390.0,
             itempane_header_mode: ItemPaneHeaderMode::default(),
+            itempane_header_height: None,
             cite_engine: CiteEngine::CiteprocRs,
             cite_paper_article_urls: false,
             cite_style: "apa".into(),
@@ -1516,6 +1523,7 @@ impl Default for PersistedPrefs {
             native_note_editor: true,
             shortcut_overrides: Default::default(),
             item_section_order: Vec::new(),
+            collapsed_itempane_sections: Vec::new(),
             show_menubar: false,
             custom_titlebar: true,
             library_section_open: true,

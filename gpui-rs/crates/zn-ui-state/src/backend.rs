@@ -295,6 +295,7 @@ pub struct AppState {
     pub sidebar_width: f32,
     pub itempane_width: f32,
     pub itempane_header_mode: ItemPaneHeaderMode,
+    pub itempane_header_height: Option<f32>,
     pub collections_fraction: f32,
     pub library_section_open: bool,
     pub collections_section_open: bool,
@@ -1493,6 +1494,7 @@ impl AppState {
             sidebar_width: prefs.sidebar_width,
             itempane_width: prefs.itempane_width,
             itempane_header_mode: prefs.itempane_header_mode,
+            itempane_header_height: prefs.itempane_header_height.filter(|h| h.is_finite()),
             collections_fraction: 0.62,
             library_section_open: prefs.library_section_open,
             collections_section_open: prefs.collections_section_open,
@@ -1592,7 +1594,7 @@ impl AppState {
             },
             extra: extra_state,
             active_itempane_section: "info".into(),
-            collapsed_itempane_sections: HashSet::new(),
+            collapsed_itempane_sections: prefs.collapsed_itempane_sections.iter().cloned().collect(),
             item_section_order: merge_section_order(&prefs.item_section_order),
             item_menu: crate::item_menu::ItemMenuLayout::from_prefs(
                 &prefs.item_menu_order,
@@ -4004,7 +4006,7 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         self.right_open = true;
-        self.collapsed_itempane_sections.remove("notes");
+        self.set_itempane_section_collapsed("notes", false);
         self.select_item(item_key.clone(), item_index, false, false, cx);
         let child_note_keys: Vec<String> = self
             .selected_detail

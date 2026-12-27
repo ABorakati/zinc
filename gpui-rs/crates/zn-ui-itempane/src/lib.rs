@@ -19,7 +19,7 @@ pub use header::item_copy_menu_items;
 pub use note_session::NoteSaveOutcome;
 pub use note_tab::NoteTabView;
 pub use previews::{
-    HEADER_DEFAULT_COMPACT_H, HEADER_DEFAULT_EXPANDED_H, HEADER_MAX_H, HEADER_MIN_H,
+    HEADER_DEFAULT_COMPACT_H, HEADER_DEFAULT_EXPANDED_H, HEADER_MIN_H,
     HEADER_MINIMAL_THRESHOLD_H, HEADER_STAGE_THRESHOLD_H, TAB_LABELS_MIN_WIDTH,
 };
 pub use related_discovery::RelatedSubTab;
@@ -134,9 +134,12 @@ pub(crate) struct CachedHeaderFavicon {
 pub(crate) struct KeptHeader {
     height: f32,
     expanded: bool,
-    /// The same height for every item, also for one without a preview: dragged with the splitter, or made small
-    /// by a click on a section tab, so that the section stays at one place on the screen.
+    /// The same height for every item, also for one without a preview: made small, so that the section below
+    /// stays at one place on the screen. A large top part is for the preview, so an item without one takes only
+    /// the height it needs.
     fixed: bool,
+    /// Set with the splitter, or with a click on the preview or its button. Nothing else changes it.
+    chosen: bool,
 }
 
 pub struct ItemPaneView {
@@ -163,6 +166,9 @@ pub struct ItemPaneView {
     pub(crate) header_height_custom: bool,
     /// The next items keep this size. `None` uses the default from `Settings > Layout`.
     pub(crate) kept_header: Option<KeptHeader>,
+    /// How many more draws may adjust the top part to show the whole first page. The room for the page is known
+    /// only once the top part was drawn large, and the title can then take another line.
+    pub(crate) header_fit_page: u8,
     pub(crate) rendered_header_h: Rc<Cell<f32>>,
     pub(crate) last_header_mode: ItemPaneHeaderMode,
     pub(crate) header_scroll: ScrollHandle,
@@ -386,9 +392,11 @@ impl ItemPaneView {
                 snap,
             )
         };
-        let (init_header_h, init_header_expanded) = match init_mode {
-            ItemPaneHeaderMode::Expanded => (previews::HEADER_DEFAULT_EXPANDED_H, true),
-            ItemPaneHeaderMode::Compact => (previews::HEADER_DEFAULT_COMPACT_H, false),
+        let chosen_h = state.read(cx).itempane_header_height.map(|h| h.max(previews::HEADER_MIN_H));
+        let (init_header_h, init_header_expanded) = match (chosen_h, init_mode) {
+            (Some(h), _) => (h, h >= previews::HEADER_STAGE_THRESHOLD_H),
+            (None, ItemPaneHeaderMode::Expanded) => (previews::HEADER_DEFAULT_EXPANDED_H, true),
+            (None, ItemPaneHeaderMode::Compact) => (previews::HEADER_DEFAULT_COMPACT_H, false),
         };
         // Edits made within the save delay are written before Zinc quits.
         let sub_quit = cx.on_app_quit(|this: &mut Self, cx| {
@@ -417,9 +425,17 @@ impl ItemPaneView {
             expanded_creators: false,
             header_authors_expanded: false,
             header_height: init_header_h,
-            header_expanded_height: previews::HEADER_DEFAULT_EXPANDED_H,
-            header_height_custom: false,
-            kept_header: None,
+            header_expanded_height: chosen_h
+                .filter(|h| *h >= previews::HEADER_STAGE_THRESHOLD_H)
+                .unwrap_or(previews::HEADER_DEFAULT_EXPANDED_H),
+            header_height_custom: chosen_h.is_some() && !init_header_expanded,
+            kept_header: chosen_h.map(|height| KeptHeader {
+                height,
+                expanded: init_header_expanded,
+                fixed: !init_header_expanded,
+                chosen: true,
+            }),
+            header_fit_page: 0,
             rendered_header_h: Rc::new(Cell::new(init_header_h)),
             last_header_mode: init_mode,
             header_scroll: ScrollHandle::new(),
@@ -548,6 +564,7 @@ impl ItemPaneView {
             self.expanded_creators = false;
             self.header_authors_expanded = false;
             self.last_header_mode = cur_mode;
+            self.header_fit_page = 0;
             self.apply_header_size_to_next_item(cx);
             self.header_scroll.set_offset(gpui::point(px(0.), px(0.)));
             self.panel_scroll.set_offset(gpui::point(px(0.), px(0.)));
@@ -593,13 +610,19 @@ impl ItemPaneView {
                     self.save_edit(edit, cx);
                 }
             }
-            if cur_mode != self.last_header_mode {
+            // "Reset layout" and the default size in Settings also give up a chosen height.
+            let height_reset = self.has_chosen_height()
+                && self.header_fit_page == 0
+                && self.header_splitter_drag.get().is_none()
+                && state.read(cx).itempane_header_height.is_none();
+            if cur_mode != self.last_header_mode || height_reset {
                 should_notify = true;
                 self.last_header_mode = cur_mode;
                 let (def_h, def_exp) = self.default_header_state(cx);
                 self.header_height = def_h;
                 self.header_preview_expanded = def_exp;
                 self.header_height_custom = false;
+                self.header_expanded_height = previews::HEADER_DEFAULT_EXPANDED_H;
                 self.kept_header = None;
                 self.rendered_header_h.set(def_h);
                 self.header_scroll.set_offset(gpui::point(px(0.), px(0.)));
@@ -623,7 +646,7 @@ impl ItemPaneView {
                     self.jump_to_section(ItemSection::Notes.id(), cx);
                 } else {
                     self.state.update(cx, |s, cx| {
-                        s.collapsed_itempane_sections.remove(ItemSection::Notes.id());
+                        s.set_itempane_section_collapsed(ItemSection::Notes.id(), false);
                         cx.notify();
                     });
                 }
@@ -917,7 +940,9 @@ impl ItemPaneView {
         };
 
         if field.starts_with("header:") {
-            self.expand_top_pane(cx);
+            if !self.has_chosen_height() {
+                self.expand_top_pane(cx);
+            }
         } else if self.only_section.is_none() {
             self.compact_top_pane(cx);
         }
@@ -1477,7 +1502,9 @@ impl ItemPaneView {
         self.jump_to_section(id, cx);
         // An item without a preview keeps its own height until the next item, so that the tabs do not move away
         // from the pointer.
-        self.keep_header_size(true);
+        if !self.has_chosen_height() {
+            self.keep_header_size(true, false);
+        }
     }
 
     /// Hold a section at the top from the next draw on. Every section but the first may need empty space below the
@@ -1498,7 +1525,7 @@ impl ItemPaneView {
         self.hold_section(id, cx);
         self.state.update(cx, |s, cx| {
             s.active_itempane_section = id.to_owned();
-            s.collapsed_itempane_sections.remove(id);
+            s.set_itempane_section_collapsed(id, false);
             cx.notify();
         });
     }
@@ -1580,7 +1607,7 @@ impl ItemPaneView {
             self.jump_to_section(&section_id, cx);
         } else {
             self.state.update(cx, |s, cx| {
-                s.collapsed_itempane_sections.remove(&section_id);
+                s.set_itempane_section_collapsed(&section_id, false);
                 cx.notify();
             });
         }
@@ -2279,7 +2306,8 @@ impl ItemPaneView {
         if pane_h < 520.0 {
             (pane_h - 140.0).max(previews::HEADER_DEFAULT_COMPACT_H)
         } else {
-            (pane_h - 190.0).clamp(previews::HEADER_STAGE_THRESHOLD_H, previews::HEADER_MAX_H)
+            // Room for the section tabs and the start of a section below them.
+            (pane_h - 96.0).max(previews::HEADER_STAGE_THRESHOLD_H)
         }
     }
 
@@ -2314,14 +2342,7 @@ impl ItemPaneView {
     /// The size of the top part for a newly selected item: the one the reader chose last, or the default.
     fn apply_header_size_to_next_item(&mut self, cx: &gpui::App) {
         if let Some(kept) = self.kept_header {
-            self.header_height = kept.height;
-            self.header_preview_expanded = kept.expanded;
-            if kept.expanded {
-                let max_h = self.max_header_height();
-                let min_stage = previews::HEADER_STAGE_THRESHOLD_H.min(max_h);
-                self.header_height = kept.height.clamp(min_stage, max_h);
-                self.header_preview_expanded = self.header_height >= previews::HEADER_STAGE_THRESHOLD_H;
-            }
+            self.apply_kept_height(kept);
             self.header_height_custom = kept.fixed;
         } else {
             let (def_h, def_exp) = self.default_header_state(cx);
@@ -2333,27 +2354,119 @@ impl ItemPaneView {
         self.rendered_header_h.set(self.header_height);
     }
 
-    /// The reader chose the present size, so the next items keep it.
-    fn keep_header_size(&mut self, fixed: bool) {
+    /// The kept height, as far as the window allows.
+    fn apply_kept_height(&mut self, kept: KeptHeader) {
+        self.header_height = kept.height;
+        self.header_preview_expanded = kept.expanded;
+        if kept.expanded {
+            let max_h = self.max_header_height();
+            let min_stage = previews::HEADER_STAGE_THRESHOLD_H.min(max_h);
+            self.header_height = kept.height.clamp(min_stage, max_h);
+            self.header_preview_expanded = self.header_height >= previews::HEADER_STAGE_THRESHOLD_H;
+        }
+    }
+
+    /// Whether the reader set the height with the splitter or on the preview.
+    fn has_chosen_height(&self) -> bool {
+        self.kept_header.is_some_and(|k| k.chosen)
+    }
+
+    /// The next items keep the present size.
+    fn keep_header_size(&mut self, fixed: bool, chosen: bool) {
         let expanded = self.header_preview_expanded;
         self.kept_header = Some(KeptHeader {
             height: if expanded { self.header_expanded_height } else { self.header_height },
             expanded,
             fixed,
+            chosen,
         });
     }
 
-    /// A click in the top part or on its preview makes it large, also for the next items.
-    pub(crate) fn click_expand_top_pane(&mut self, cx: &mut Context<Self>) {
-        self.expand_top_pane(cx);
-        self.keep_header_size(false);
+    /// A click in the top part makes it large, also for the next items, unless the reader chose a height.
+    pub(crate) fn click_top_pane(&mut self, cx: &mut Context<Self>) {
+        if !self.has_chosen_height() {
+            self.expand_top_pane(cx);
+            self.keep_header_size(false, false);
+        }
     }
 
-    /// A click below the top part, or on the collapse button, makes it small, also for the next items.
+    /// A click below the top part makes it small, also for the next items, unless the reader chose a height.
     pub(crate) fn click_compact_top_pane(&mut self, cx: &mut Context<Self>) {
+        if !self.has_chosen_height() {
+            self.compact_top_pane(cx);
+            let fixed = self.kept_header.is_some_and(|k| k.fixed && !k.expanded);
+            self.keep_header_size(fixed, false);
+        }
+    }
+
+    /// The expand button on the preview, or a click on the small preview: show the whole first page.
+    pub(crate) fn expand_preview(&mut self, cx: &mut Context<Self>) {
+        self.header_expanded_height = previews::HEADER_DEFAULT_EXPANDED_H;
+        self.expand_top_pane(cx);
+        let has_page = self.selected_has_tall_preview(cx);
+        self.keep_header_size(false, has_page);
+        if has_page {
+            self.header_fit_page = 4;
+            self.save_chosen_header_height(cx);
+        }
+    }
+
+    /// The collapse button on the preview.
+    pub(crate) fn collapse_preview(&mut self, cx: &mut Context<Self>) {
+        self.header_fit_page = 0;
+        self.kept_header = None;
         self.compact_top_pane(cx);
-        let fixed = self.kept_header.is_some_and(|k| k.fixed && !k.expanded);
-        self.keep_header_size(fixed);
+        self.keep_header_size(true, true);
+        self.save_chosen_header_height(cx);
+    }
+
+    /// Keep the height the reader chose for the next start of Zinc too.
+    pub(crate) fn save_chosen_header_height(&mut self, cx: &mut Context<Self>) {
+        if let Some(height) = self.kept_header.filter(|k| k.chosen).map(|k| k.height) {
+            self.state.update(cx, |s, _| {
+                if s.itempane_header_height != Some(height) {
+                    s.itempane_header_height = Some(height);
+                    s.save_prefs_now();
+                }
+            });
+        }
+        cx.notify();
+    }
+
+    /// Before each draw: the chosen height follows the window. After `expand_preview` it becomes the height at which
+    /// the first page of the PDF fits.
+    fn update_chosen_height(&mut self, cx: &mut Context<Self>) {
+        if self.header_splitter_drag.get().is_some() {
+            return;
+        }
+        let page_h = if self.header_fit_page > 0 {
+            let s = self.state.read(cx);
+            s.selected_detail
+                .as_ref()
+                .and_then(|d| self.header_preview_pdf_layout(d))
+                .and_then(|(_, layout)| layout.heights.first().copied())
+        } else {
+            None
+        };
+        // `None` also while the PDF is loading; the pane is drawn again when it is there.
+        if let Some(page_h) = page_h {
+            self.header_fit_page -= 1;
+            let around_page = self.rendered_header_h.get() - self.header_preview_viewport_h();
+            let needed = around_page + page_h + 2. * previews::HEADER_PREVIEW_TOP_PAD;
+            self.header_expanded_height = needed.round().max(previews::HEADER_STAGE_THRESHOLD_H);
+            self.header_preview_expanded = true;
+            self.keep_header_size(false, true);
+            if self.header_fit_page == 0 {
+                self.save_chosen_header_height(cx);
+            }
+            let weak = cx.entity().downgrade();
+            cx.defer(move |cx| {
+                let _ = weak.update(cx, |_, cx| cx.notify());
+            });
+        }
+        if let Some(kept) = self.kept_header.filter(|k| k.chosen) {
+            self.apply_kept_height(kept);
+        }
     }
 
     /// Expand the top header pane (triggered by clicking/editing the top pane or clicking expand).
@@ -2390,6 +2503,9 @@ impl ItemPaneView {
     /// Return the top header pane to compact height (`240px`), triggered by clicking/editing below
     /// or clicking collapse on the preview.
     pub(crate) fn compact_top_pane(&mut self, cx: &mut Context<Self>) {
+        if self.has_chosen_height() {
+            return;
+        }
         let is_compact = (self.header_height - previews::HEADER_DEFAULT_COMPACT_H).abs() <= 0.5
             && !self.header_preview_expanded;
         if is_compact && self.kept_header.is_some_and(|k| k.fixed) {
@@ -2421,6 +2537,12 @@ impl ItemPaneView {
         self.header_preview_expanded = def_exp;
         self.header_height_custom = false;
         self.kept_header = None;
+        self.header_fit_page = 0;
+        self.state.update(cx, |s, _| {
+            if s.itempane_header_height.take().is_some() {
+                s.save_prefs_now();
+            }
+        });
         self.header_scroll.set_offset(gpui::point(px(0.), px(0.)));
         if changed {
             cx.notify();
@@ -2441,7 +2563,8 @@ impl ItemPaneView {
         self.header_height = clamped;
         self.header_preview_expanded = expanded;
         self.header_height_custom = true;
-        self.keep_header_size(true);
+        self.header_fit_page = 0;
+        self.keep_header_size(!expanded, true);
         if changed {
             cx.notify();
         }
@@ -2563,6 +2686,7 @@ impl ItemPaneView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         self.behind_selection = false;
+        self.update_chosen_height(cx);
         self.ensure_native_editor(window, cx);
         self.attachment_previews.drain_pending_gpu_drops(window);
         self.attachment_previews.clear_visible_pages();

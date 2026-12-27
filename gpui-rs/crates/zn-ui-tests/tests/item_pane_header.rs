@@ -1189,9 +1189,15 @@ fn clicking_or_editing_either_half_expands_that_half(cx: &mut TestAppContext) {
         "clicking the page sheet while already expanded must open it in the Reader"
     );
 
-    // 5. Starting a header title edit from compact expands the top pane.
+    // 5. Starting a header title edit from compact expands the top pane. The clicks on the preview above chose a
+    //    height, which would stay; a reset gives it up.
     let v = r.view.clone();
-    r.cx.update(|_, cx| v.update(cx, |v, cx| v.test_compact_top_pane(cx)));
+    r.cx.update(|_, cx| {
+        v.update(cx, |v, cx| {
+            v.test_reset_header_height(cx);
+            v.test_compact_top_pane(cx);
+        })
+    });
     for _ in 0..2 {
         r.settle_window();
     }
@@ -1332,7 +1338,11 @@ fn dark_and_light_mode_parity_across_compact_expanded_splitter_and_accordions(
             "{mode:?}: expand button must expand top pane"
         );
 
-        // Clicking an accordion section header both toggles collapse and returns top pane to compact.
+        // Clicking an accordion section header both toggles collapse and returns top pane to compact, unless the
+        // reader chose a height, as the click on the button above did.
+        let v = r.view.clone();
+        r.cx.update(|_, cx| v.update(cx, |v, cx| v.test_reset_header_height(cx)));
+        r.settle_window();
         let info_head = r
             .cx
             .debug_bounds("ip-sec-head-info")
@@ -1885,10 +1895,14 @@ fn the_top_part_keeps_its_size_for_the_next_papers(cx: &mut TestAppContext) {
     assert_eq!(size(&r), (HEADER_DEFAULT_COMPACT_H, false), "small after scrolling");
 
     r.click("ip-header-preview-expand");
+    let large = size(&r);
+    assert!(large.0 > HEADER_DEFAULT_EXPANDED_H && large.1, "{large:?}");
     next_and_back(&mut r);
-    assert_eq!(size(&r), (HEADER_DEFAULT_EXPANDED_H, true), "large after a click on the preview");
+    assert_eq!(size(&r), large, "large after a click on the preview");
 
-    // Made large on a paper without a preview, it is also large on the next one.
+    // Made large by an edit on a paper without a preview, it is also large on the next one.
+    let v = r.view.clone();
+    r.cx.update(|_, cx| v.update(cx, |v, cx| v.test_reset_header_height(cx)));
     r.click("ip-tab-notes");
     r.show("NOPDFPAP");
     let v = r.view.clone();
@@ -1960,4 +1974,105 @@ fn moving_a_section_does_not_scroll_the_body(cx: &mut TestAppContext) {
     }
     assert!(r.section_y("info") > 1.0, "{}", r.section_y("info"));
     assert_eq!(r.scroll_y(), 0.0);
+}
+
+#[gpui::test]
+fn a_chosen_height_changes_only_when_the_reader_changes_it(cx: &mut TestAppContext) {
+    let mut r = open_pdf_item_rig(cx, "header-dragged-height", 512.0, 1100.0);
+    let size = |r: &Rig| {
+        let expanded = r.cx.read(|cx| r.view.read(cx).test_is_header_expanded());
+        (r.cx.read(|cx| r.view.read(cx).test_header_height()), expanded)
+    };
+    let drag = |r: &mut Rig, dy: f32| {
+        let from = r.cx.debug_bounds("ip-header-splitter").expect("splitter").center();
+        let to = point(from.x, from.y + px(dy));
+        r.cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+        r.cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::default());
+        r.cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        for _ in 0..4 {
+            r.settle_window();
+        }
+    };
+    let saved = |r: &Rig| {
+        let state = AppState::open(Some(r.fixture.db_path_str().unwrap().to_owned()), false).expect("open library");
+        state.itempane_header_height
+    };
+
+    drag(&mut r, 400.0);
+    let tall = size(&r);
+    assert!(tall.0 > 700.0 && tall.1, "{tall:?}");
+    let drawn = f32::from(r.cx.debug_bounds("ip-header").expect("ip-header").size.height);
+    assert!((drawn - tall.0).abs() <= 1.0, "drawn {drawn} px high");
+
+    r.click("ip-scroll-body");
+    assert_eq!(size(&r), tall, "after a click below");
+    r.click("ip-tab-notes");
+    assert_eq!(size(&r), tall, "after a click on a tab");
+    assert!(r.section_y("notes").abs() <= 1.0, "{}", r.section_y("notes"));
+    let v = r.view.clone();
+    r.cx.update(|window, cx| v.update(cx, |v, cx| v.test_begin_field_edit("volume", "12", window, cx)));
+    r.settle_window();
+    assert_eq!(size(&r), tall, "while editing below");
+    assert_eq!(saved(&r), Some(tall.0));
+
+    // The button on the preview makes it small, and then large enough for the whole first page and not more.
+    r.click("ip-header-preview-expand");
+    assert_eq!(size(&r), (HEADER_DEFAULT_COMPACT_H, false));
+    assert_eq!(saved(&r), Some(HEADER_DEFAULT_COMPACT_H));
+    r.click("ip-header-preview-expand");
+    let page = size(&r);
+    let stage = r.cx.debug_bounds("ip-header-preview-scroll").expect("preview").size;
+    let page_h = (f32::from(stage.width) - 30.0) * 792.0 / 612.0;
+    let room = f32::from(stage.height) - page_h;
+    assert!((0.0..50.0).contains(&room), "{room} px more than the page needs, {stage:?}");
+    assert_eq!(saved(&r), Some(page.0));
+    r.click("ip-scroll-body");
+    assert_eq!(size(&r), page, "after a click below, once large again");
+
+    // In a lower window it takes what there is, and leaves room for the tabs and a section.
+    r.resize_window(512.0, 700.0);
+    let tabs = r.cx.debug_bounds("ip-section-tabs").expect("tabs");
+    assert!(f32::from(tabs.bottom()) <= 650.0, "{tabs:?}");
+    r.resize_window(512.0, 1100.0);
+    assert_eq!(size(&r), page);
+
+    // The usual pane width on a 1440 x 900 screen: the whole page still fits.
+    r.resize_window(389.0, 780.0);
+    r.click("ip-header-preview-expand");
+    r.click("ip-header-preview-expand");
+    let stage = r.cx.debug_bounds("ip-header-preview-scroll").expect("preview").size;
+    let page_h = (f32::from(stage.width) - 30.0) * 792.0 / 612.0;
+    assert!(f32::from(stage.height) >= page_h, "{stage:?} for a page {page_h} px high");
+    r.resize_window(512.0, 1100.0);
+    r.click("ip-header-preview-expand");
+    r.click("ip-header-preview-expand");
+    assert_eq!(size(&r), page);
+
+    // A small height stays too, also when the title above is clicked.
+    drag(&mut r, 170.0 - page.0);
+    let small = size(&r);
+    assert!((small.0 - 170.0).abs() <= 2.0 && !small.1, "{small:?}");
+    r.click("ip-header-title");
+    r.click("ip-scroll-body");
+    assert_eq!(size(&r), small);
+
+    // The next start of Zinc uses the saved height.
+    assert_eq!(saved(&r), Some(small.0));
+    let state = r.state.clone();
+    let next = r.cx.update(|_, cx| cx.new(|cx| ItemPaneView::new(state, cx)));
+    assert_eq!(r.cx.read(|cx| next.read(cx).test_header_height()), small.0);
+
+    // "Reset layout" and a double-click on the splitter give it up.
+    r.state.update(r.cx, |s, cx| {
+        s.itempane_header_height = None;
+        cx.notify();
+    });
+    r.settle_window();
+    assert_eq!(size(&r), (HEADER_DEFAULT_EXPANDED_H, true));
+    drag(&mut r, 100.0);
+    let v = r.view.clone();
+    r.cx.update(|_, cx| v.update(cx, |v, cx| v.test_reset_header_height(cx)));
+    r.settle_window();
+    assert_eq!(size(&r), (HEADER_DEFAULT_EXPANDED_H, true));
+    assert_eq!(saved(&r), None);
 }
