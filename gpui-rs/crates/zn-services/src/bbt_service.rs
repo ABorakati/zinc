@@ -1129,6 +1129,11 @@ impl AutoExportScheduler {
         Self::default()
     }
 
+    /// Earliest scheduled auto-export deadline in milliseconds, if any export is waiting.
+    pub fn next_due_ms(&self) -> Option<u64> {
+        self.due.values().copied().min()
+    }
+
     /// Record that `id` was just exported by someone else (a button), so the next tick does
     /// not render it again.
     pub fn note_ran(&mut self, db: &dyn SqlBackend, id: i64) {
