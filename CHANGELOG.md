@@ -7,6 +7,8 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ## [Unreleased]
 
 ### Changed
+- **Faster answers to the browser, Word, the tray icon and the global shortcut:** Zinc now reacts at once. Before, it could take up to 400 ms.
+- **Less battery use while Zinc is idle or in the background:** the window looks for new work every 5 seconds when nothing happens, instead of 2.5 times a second. The background service looks every 2 seconds instead of 10 times a second.
 - **Less battery use on Linux with X11:** the shortcut that opens the citation picker from other apps no longer looks for key presses 25 times a second. It now waits for the key.
 
 ## [0.9.4] - 2026-12-27

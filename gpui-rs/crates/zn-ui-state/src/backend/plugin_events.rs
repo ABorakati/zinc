@@ -216,6 +216,8 @@ impl AppState {
                                     st.apply_plugin_event_reports(reports, cx);
                                 }
                             });
+                            // What the plugins ask of the window is picked up there.
+                            st.window_news.raise();
                             st.plugin_lifecycle_wired()
                         });
                         if !matches!(updated, Ok(true)) {

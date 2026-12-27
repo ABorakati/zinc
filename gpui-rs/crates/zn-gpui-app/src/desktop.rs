@@ -14,6 +14,7 @@ use crate::{
     sync_native_window_theme, win_native, window_frame,
     window_open::Attempt,
 };
+use crate::window_check::{Next, WindowCheck};
 use zn_ui_state::{
     ActiveDialog, AppState, MenuAction, ToastKind, ViewMode,
     window_frame::{LaunchRequest, window_frame_disabled},
@@ -554,6 +555,12 @@ fn mcp_page_resolver() -> std::sync::Arc<dyn zn_services::mcp_add::PageResolver>
     ))
 }
 
+/// How often the headless engine looks at the preferences, and whether it still has work. Requests
+/// and the shortcut wake it at once.
+const DAEMON_CHECK: std::time::Duration = std::time::Duration::from_secs(2);
+/// The shortest time between two of its checks.
+const DAEMON_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
+
 fn run_headless_daemon(args: ServeArgs) -> ! {
     // Running from the folder the updater is about to rename would make the update fail. The
     // updated app answers in a moment.
@@ -598,6 +605,8 @@ fn run_headless_daemon(args: ServeArgs) -> ! {
 
     let mut services = zn_services::ServicesManager::new();
     services.set_is_daemon(true);
+    let news = std::sync::Arc::<zn_base::wake_signal::WakeSignal>::default();
+    services.activity().tell_with(news.clone());
 
     let cite_runtime = std::sync::Arc::new(zn_cite_runtime::CiteRuntime::new());
     let _ = services.set_cite_runtime(cite_runtime);
@@ -630,16 +639,21 @@ fn run_headless_daemon(args: ServeArgs) -> ! {
     let mut hotkey = if hotkey_enabled {
         Some(crate::global_hotkey::GlobalHotkeyHandle::start(
             &hotkey_shortcut,
+            news.clone(),
         ))
     } else {
         None
     };
-    let mut pref_check_ticks: u8 = 0;
+    let mut last_pref_check = std::time::Instant::now();
     let idle_limit = args
         .on_demand
         .then(zn_engine_ctl::zotero_compat::on_demand::idle_limit);
 
-    while !services.handoff_requested() {
+    loop {
+        let seen = news.seen();
+        if services.handoff_requested() {
+            break;
+        }
         if hotkey.as_ref().is_some_and(|h| h.take_triggered())
             && let Ok(exe) = std::env::current_exe()
             && let Err(err) = zn_engine_ctl::zotero_compat::spawn_cite_picker(&exe, Some(&db_path))
@@ -674,9 +688,8 @@ fn run_headless_daemon(args: ServeArgs) -> ! {
             }
         }
 
-        pref_check_ticks = pref_check_ticks.wrapping_add(1);
-        if pref_check_ticks >= 20 {
-            pref_check_ticks = 0;
+        if last_pref_check.elapsed() >= DAEMON_CHECK {
+            last_pref_check = std::time::Instant::now();
             let current_mtime = prefs_path
                 .as_ref()
                 .and_then(|p| std::fs::metadata(p).ok())
@@ -692,13 +705,18 @@ fn run_headless_daemon(args: ServeArgs) -> ! {
                     if hotkey_enabled {
                         hotkey = Some(crate::global_hotkey::GlobalHotkeyHandle::start(
                             &hotkey_shortcut,
+                            news.clone(),
                         ));
                     }
                 }
             }
         }
 
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        let started = std::time::Instant::now();
+        let left = idle_limit.map(|limit| limit.saturating_sub(services.activity().idle_for()));
+        news.wait_since(seen, DAEMON_CHECK.min(left.unwrap_or(DAEMON_CHECK)));
+        // However many requests come in.
+        std::thread::sleep(DAEMON_PAUSE.saturating_sub(started.elapsed()));
     }
 
     // The desktop app watches documents itself.
@@ -2545,7 +2563,7 @@ fn finish_startup_with_state(
             word_port_active: false,
             tooltip: crate::tray::format_tray_tooltip(false, false),
         };
-        match crate::tray::SystemTrayHandle::start(initial_status) {
+        match crate::tray::SystemTrayHandle::start(initial_status, app_state.read(cx).window_news()) {
             Ok(handle) if handle.is_active() => Some(handle),
             Ok(mut handle) => {
                 handle.stop();
@@ -2685,9 +2703,9 @@ fn finish_startup_with_state(
                 .detach();
             }
 
-            // Poll background startup hydration (fast 50ms cadence until complete) and
-            // steady-state Connector / MCP / Word reveal events (400ms), plus system tray
-            // lifecycle / commands and standalone floating word-processor dialog sync.
+            // Pick up background startup hydration, Connector / MCP / Word reveal events, system
+            // tray lifecycle / commands and standalone floating word-processor dialogs.
+            // `window_check` says how often.
             let state_poll = app_state.clone();
             let window_poll = main_window;
             let app_entity_poll = window
@@ -2704,7 +2722,10 @@ fn finish_startup_with_state(
             // React immediately to pin/edge-sidebar state changes without waiting for the poll tick.
             let app_entity_obs = app_entity_poll.clone();
             let panel_sync_scheduled = std::rc::Rc::new(std::cell::Cell::new(false));
+            let window_check = WindowCheck::new(app_state.read(cx).window_news(), cx);
+            let check_obs = window_check.clone();
             cx.observe(&app_state, move |_state, cx| {
+                check_obs.used();
                 if panel_sync_scheduled.replace(true) {
                     return;
                 }
@@ -2721,46 +2742,41 @@ fn finish_startup_with_state(
                 });
             })
             .detach();
-            cx.spawn(async move |cx| {
-                loop {
-                    let fast = cx.update(|cx| {
-                        let startup = state_poll.read(cx).has_pending_startup_work();
-                        let dialog_active = app_entity_poll
-                            .read(cx)
-                            .has_active_integration_dialog_window(cx);
-                        startup || dialog_active
+            let check = move |cx: &mut App| {
+                zn_ui_theme::hot_call(|| {
+                    state_poll.update(cx, |st, cx| st.poll_service_events(cx));
+                    let window_closed = window_poll
+                        .get()
+                        .update(cx, |view, window, cx| {
+                            view.poll_desktop_integrations(window, cx);
+                        })
+                        .is_err();
+                    // The Mac app keeps running with its window closed: a request to show Zinc
+                    // opens it again.
+                    if window_closed
+                        && state_poll.update(cx, |st, _| st.take_pending_reveal_activate())
+                    {
+                        reopen_main_window(cx);
+                    }
+                    app_entity_poll.update(cx, |view, cx| {
+                        view.sync_integration_dialog_window(cx);
+                        view.sync_edge_cite_panel(cx);
                     });
-                    let delay = if fast {
-                        std::time::Duration::from_millis(50)
-                    } else {
-                        std::time::Duration::from_millis(400)
-                    };
-                    cx.background_executor().timer(delay).await;
-                    let _ = cx.update(|cx| {
-                        zn_ui_theme::hot_call(|| {
-                            state_poll.update(cx, |st, cx| st.poll_service_events(cx));
-                            let window_closed = window_poll
-                                .get()
-                                .update(cx, |view, window, cx| {
-                                    view.poll_desktop_integrations(window, cx);
-                                })
-                                .is_err();
-                            // The Mac app keeps running with its window closed: a request to
-                            // show Zinc opens it again.
-                            if window_closed
-                                && state_poll.update(cx, |st, _| st.take_pending_reveal_activate())
-                            {
-                                reopen_main_window(cx);
-                            }
-                            app_entity_poll.update(cx, |view, cx| {
-                                view.sync_integration_dialog_window(cx);
-                                view.sync_edge_cite_panel(cx);
-                            });
-                        });
-                    });
+                });
+                let state = state_poll.read(cx);
+                if state.has_pending_startup_work()
+                    || app_entity_poll
+                        .read(cx)
+                        .has_active_integration_dialog_window(cx)
+                {
+                    Next::Soon
+                } else if state.needs_frequent_polls() {
+                    Next::Often
+                } else {
+                    Next::WhenUsed
                 }
-            })
-            .detach();
+            };
+            window_check.run(check, cx).detach();
 
             // Warm citeproc-js up for the default citation style once launch work has settled,
             // so the first Copy Citation / Create Bibliography does not wait for it.

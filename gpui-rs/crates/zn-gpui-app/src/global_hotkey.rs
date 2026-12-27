@@ -12,6 +12,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use zn_base::wake_signal::WakeSignal;
+
 /// Parsed cross-platform global hotkey specification (e.g. `Ctrl+Alt+K`, `Cmd+Shift+Y`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GlobalHotkeySpec {
@@ -186,26 +188,34 @@ struct SharedHotkeyState {
     stop: AtomicBool,
     detached_listener: AtomicBool,
     status: Mutex<GlobalHotkeyStatus>,
+    /// Raised when the shortcut was pressed or the status changed.
+    news: Arc<WakeSignal>,
     /// The connection the X11 listener waits on; closing it for reading ends the wait.
     #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
     x11_wait: Mutex<Option<std::os::unix::net::UnixStream>>,
 }
 
 impl SharedHotkeyState {
-    fn new(initial: GlobalHotkeyStatus) -> Self {
+    fn new(initial: GlobalHotkeyStatus, news: Arc<WakeSignal>) -> Self {
         Self {
             triggered: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             detached_listener: AtomicBool::new(false),
             status: Mutex::new(initial),
+            news,
             #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
             x11_wait: Mutex::new(None),
         }
     }
 
     fn set_status(&self, status: GlobalHotkeyStatus) {
-        let mut guard = self.status.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = status;
+        *self.status.lock().unwrap_or_else(|e| e.into_inner()) = status;
+        self.news.raise();
+    }
+
+    fn trigger(&self) {
+        self.triggered.store(true, Ordering::Release);
+        self.news.raise();
     }
 
     fn status(&self) -> GlobalHotkeyStatus {
@@ -231,16 +241,18 @@ pub struct GlobalHotkeyHandle {
 }
 
 impl GlobalHotkeyHandle {
-    /// Start listening for `shortcut_str` globally.
-    pub fn start(shortcut_str: &str) -> Self {
+    /// Start listening for `shortcut_str` globally. Raises `news` for every press, and when the
+    /// status changes.
+    pub fn start(shortcut_str: &str, news: Arc<WakeSignal>) -> Self {
         let spec = match GlobalHotkeySpec::parse(shortcut_str) {
             Ok(s) => s,
             Err(err) => {
                 return Self {
                     shortcut: shortcut_str.to_owned(),
-                    shared: Arc::new(SharedHotkeyState::new(GlobalHotkeyStatus::Unavailable {
-                        reason: err,
-                    })),
+                    shared: Arc::new(SharedHotkeyState::new(
+                        GlobalHotkeyStatus::Unavailable { reason: err },
+                        news,
+                    )),
                     #[cfg(not(target_arch = "wasm32"))]
                     thread: None,
                     #[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
@@ -253,9 +265,12 @@ impl GlobalHotkeyHandle {
             }
         };
 
-        let shared = Arc::new(SharedHotkeyState::new(GlobalHotkeyStatus::Unavailable {
-            reason: "Initializing global shortcut…".to_owned(),
-        }));
+        let shared = Arc::new(SharedHotkeyState::new(
+            GlobalHotkeyStatus::Unavailable {
+                reason: "Initializing global shortcut…".to_owned(),
+            },
+            news,
+        ));
 
         #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
         let (thread, wayland_session) = {
@@ -689,7 +704,7 @@ mod linux {
                     .deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedValue>)>()
                     && shortcut_id == "open-cite-picker"
                 {
-                    shared.triggered.store(true, Ordering::Release);
+                    shared.trigger();
                 }
             } else {
                 break;
@@ -756,7 +771,7 @@ mod linux {
         while !shared.stop.load(Ordering::SeqCst) {
             match conn.wait_for_event() {
                 Ok(Event::KeyPress(ev)) if ev.detail == keycode => {
-                    shared.triggered.store(true, Ordering::Release);
+                    shared.trigger();
                 }
                 Ok(_) => {}
                 Err(_) => break,
@@ -965,7 +980,7 @@ mod windows {
                         break;
                     }
                     if msg.message == WM_HOTKEY && msg.wparam == HOTKEY_ID as usize {
-                        shared.triggered.store(true, Ordering::Release);
+                        shared.trigger();
                     }
                 }
 
@@ -1143,7 +1158,7 @@ mod macos {
             // SAFETY: `user_data` is an `Arc::into_raw` pointer to `SharedHotkeyState` whose
             // refcount is only reclaimed on the main thread after `RemoveEventHandler` returns.
             let state = unsafe { &*(user_data as *const SharedHotkeyState) };
-            state.triggered.store(true, Ordering::Release);
+            state.trigger();
         }
         0
     }
@@ -1438,9 +1453,12 @@ mod tests {
             ..Default::default()
         };
         let conn = RustConnection::for_connected_stream(stream, setup).expect("connection");
-        let shared = Arc::new(SharedHotkeyState::new(GlobalHotkeyStatus::Unavailable {
-            reason: String::new(),
-        }));
+        let news = Arc::new(WakeSignal::default());
+        let quiet = news.seen();
+        let shared = Arc::new(SharedHotkeyState::new(
+            GlobalHotkeyStatus::Unavailable { reason: String::new() },
+            Arc::clone(&news),
+        ));
         let listener = std::thread::spawn({
             let shared = Arc::clone(&shared);
             move || linux::wait_for_presses(&conn, KEYCODE, &shared)
@@ -1461,8 +1479,10 @@ mod tests {
 
         server.write_all(&key_press(KEYCODE + 1)).expect("another key");
         assert!(!within(Duration::from_millis(100), &triggered), "not the shortcut");
+        assert_eq!(news.seen(), quiet);
         server.write_all(&key_press(KEYCODE)).expect("the shortcut");
         assert!(within(Duration::from_secs(10), &triggered));
+        assert!(within(Duration::from_secs(10), &|| news.seen() != quiet), "wakes the window");
 
         shared.stop.store(true, Ordering::SeqCst);
         assert!(!within(Duration::from_millis(100), &|| listener.is_finished()), "asleep");

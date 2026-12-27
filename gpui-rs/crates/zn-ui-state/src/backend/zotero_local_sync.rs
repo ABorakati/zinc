@@ -824,6 +824,12 @@ impl Default for LocalSyncUi {
     }
 }
 
+impl LocalSyncUi {
+    pub(crate) fn is_active(&self) -> bool {
+        self.worker.is_some()
+    }
+}
+
 /// What the person asked a job to do (used by the app's own thread and by tests).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ZoteroLocalJob {
