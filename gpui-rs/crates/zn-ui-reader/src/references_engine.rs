@@ -1165,7 +1165,8 @@ fn compute_figure_region(
     band_left = band_left.min((cap_left - 0.01).max(0.01)).clamp(0.01, 0.94);
     band_right = band_right
         .max((cap_right + 0.01).min(0.99))
-        .clamp(band_left + 0.05, 0.99);
+        .max(band_left + 0.05)
+        .min(0.99);
 
     // Find nearest vertical barriers (running headers/footers, body prose, headings, other captions).
     let mut top_barrier = 0.02f32;
@@ -1194,8 +1195,10 @@ fn compute_figure_region(
         }
     }
 
-    let avail_top = (top_barrier + 0.006).clamp(0.015, base_rect.y);
-    let avail_bottom = (bottom_barrier - 0.006).clamp(base_rect.y + base_rect.h, 0.985);
+    // `max` and `min` instead of `clamp`, which panics when a caption at the very edge of the page puts the lower
+    // limit above the upper one.
+    let avail_top = (top_barrier + 0.006).max(0.015).min(base_rect.y);
+    let avail_bottom = (bottom_barrier - 0.006).min(0.985).max(base_rect.y + base_rect.h);
     let space_above = (base_rect.y - avail_top).max(0.0);
     let space_below = (avail_bottom - (base_rect.y + base_rect.h)).max(0.0);
 
@@ -1207,7 +1210,7 @@ fn compute_figure_region(
         } else {
             // Standard figure: graphic sits above the caption.
             let t = if space_above < 0.04 {
-                (base_rect.y - 0.30).clamp(0.02, base_rect.y)
+                (base_rect.y - 0.30).max(0.02).min(base_rect.y)
             } else {
                 avail_top
             };
@@ -1222,7 +1225,7 @@ fn compute_figure_region(
         // Standard table: table sits below the caption.
         let t = (base_rect.y - 0.012).max(avail_top);
         let b = if space_below < 0.04 {
-            (base_rect.y + base_rect.h + 0.25).clamp(base_rect.y + base_rect.h, 0.98)
+            (base_rect.y + base_rect.h + 0.25).min(0.98).max(base_rect.y + base_rect.h)
         } else {
             avail_bottom
         };
@@ -2007,6 +2010,18 @@ mod tests {
     use serde_json::{Map, json};
 
     use super::*;
+
+    #[test]
+    fn a_caption_at_the_edge_of_the_page_has_a_region() {
+        for kind in ["figure", "table"] {
+            for (x, y) in [(0.1, 0.012), (0.1, 0.0), (0.1, 0.975), (0.1, 0.99), (0.97, 0.012), (0.97, 0.99)] {
+                let rect = NormalizedRect { x, y, w: 0.02, h: 0.012 };
+                let region = compute_figure_region(kind, Some(rect), 0..1, 0, &[], &HashSet::new(), 0.012);
+                assert!(region.w >= 0.05 && region.h >= 0.05, "{kind} at {x}, {y}: {region:?}");
+                assert!((0.0..=0.95).contains(&region.y), "{kind} at {x}, {y}: {region:?}");
+            }
+        }
+    }
 
     fn make_words_for_lines(lines: &[&str]) -> Vec<TextWord> {
         let mut words = Vec::new();
