@@ -1140,7 +1140,9 @@ pub(crate) fn page_arrows(
                         })
                         .on_click(move |_, window, cx| {
                             cx.stop_propagation();
-                            on_prev(&-1, window, cx);
+                            if can_prev {
+                                on_prev(&-1, window, cx);
+                            }
                         })
                         .child(icon("chevron-left", arrow_ic, prev_color)),
                 )
@@ -1171,7 +1173,9 @@ pub(crate) fn page_arrows(
                         })
                         .on_click(move |_, window, cx| {
                             cx.stop_propagation();
-                            on_next(&1, window, cx);
+                            if can_next {
+                                on_next(&1, window, cx);
+                            }
                         })
                         .child(icon("chevron-right", arrow_ic, next_color)),
                 ),

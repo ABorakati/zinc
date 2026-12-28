@@ -999,7 +999,17 @@ fn a_pdf_with_one_page_has_the_page_number_and_the_lock_too(cx: &mut TestAppCont
         r.cx.simulate_mouse_move(preview.center(), None, Modifiers::default());
         r.settle();
         for id in ["ip-header-preview-prev", "ip-header-preview-next"] {
-            assert!(r.cx.debug_bounds(id).is_some(), "{id}");
+            // At the end of the page: the page number does not cover it, and the grey arrows leave it there.
+            let scroll = r.cx.read(|cx| r.view.read(cx).test_header_preview_scroll());
+            let end = -scroll.max_offset().y;
+            scroll.set_offset(gpui::point(px(0.), end));
+            r.settle_n(2);
+            let page_end = scroll.bounds().bottom() - px(38.);
+            let arrow = r.cx.debug_bounds(id).expect(id);
+            assert!(end < px(-20.) && arrow.top() >= page_end, "{id}: {end:?} {arrow:?} {page_end:?}");
+            r.cx.simulate_click(arrow.center(), Modifiers::default());
+            r.settle_n(2);
+            assert_eq!(scroll.offset().y, end, "{id}");
         }
         let size_button = r.cx.debug_bounds("ip-header-preview-expand").expect("the button").center();
         r.cx.simulate_click(size_button, Modifiers::default());

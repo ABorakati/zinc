@@ -106,9 +106,8 @@ pub(crate) const HEADER_PREVIEW_PAD_RIGHT: f32 = 16.0;
 /// Top inset and vertical gap between consecutive pages in the header PDF preview.
 pub(crate) const HEADER_PREVIEW_TOP_PAD: f32 = 10.0;
 pub(crate) const HEADER_PREVIEW_PAGE_GAP: f32 = 10.0;
-/// Bottom padding below the last page (extra clearance when the floating pager pill is shown).
-pub(crate) const HEADER_PREVIEW_BOTTOM_PAD_SINGLE: f32 = 10.0;
-pub(crate) const HEADER_PREVIEW_BOTTOM_PAD_MULTI: f32 = 38.0;
+/// Bottom padding below the last page, so that the page number does not cover the end of the page.
+pub(crate) const HEADER_PREVIEW_BOTTOM_PAD: f32 = 38.0;
 
 /// Height of the picture of an image attachment.
 const IMAGE_H: f32 = 180.0;
@@ -651,11 +650,6 @@ impl HeaderPdfLayout {
             let last = *offsets.last().unwrap_or(&0.0);
             offsets.push(last + h + HEADER_PREVIEW_PAGE_GAP);
         }
-        let bottom_pad = if heights.len() > 1 {
-            HEADER_PREVIEW_BOTTOM_PAD_MULTI
-        } else {
-            HEADER_PREVIEW_BOTTOM_PAD_SINGLE
-        };
         Self {
             sheet_w,
             pad_left,
@@ -663,7 +657,7 @@ impl HeaderPdfLayout {
             viewport_h: viewport_h.max(1.0),
             heights,
             offsets,
-            bottom_pad,
+            bottom_pad: HEADER_PREVIEW_BOTTOM_PAD,
         }
     }
 

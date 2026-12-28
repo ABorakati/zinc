@@ -227,6 +227,11 @@ impl ItemPaneView {
             .map_or(0.0, |h| f32::from(-h.offset().y))
     }
 
+    /// The scroll position of the preview at the top of the pane.
+    pub fn test_header_preview_scroll(&self) -> gpui::ScrollHandle {
+        self.header_preview_scroll.clone()
+    }
+
     /// Lock or unlock scrolling in the PDF previews, as their button does.
     pub fn test_set_lock_preview_scrolling(&mut self, on: bool, cx: &mut Context<Self>) {
         self.set_lock_preview_scrolling(on, cx);
