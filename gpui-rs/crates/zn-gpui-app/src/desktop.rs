@@ -1030,7 +1030,10 @@ fn launch_standalone_edge_sidebar(
     let windows_obs = windows.clone();
     let quit_obs = explicit_quit.clone();
     let sync_scheduled = std::rc::Rc::new(std::cell::Cell::new(false));
+    let window_check = WindowCheck::new(app_state.read(cx).window_news(), cx);
+    let check_obs = window_check.clone();
     cx.observe(&app_state, move |_state, cx| {
+        check_obs.used();
         if sync_scheduled.replace(true) {
             return;
         }
@@ -1047,54 +1050,57 @@ fn launch_standalone_edge_sidebar(
     })
     .detach();
 
+    const DESKTOP_PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
     let state_poll = app_state;
     let windows_poll = windows;
     let quit_poll = explicit_quit;
     let api_port = zn_engine_ctl::configured_api_port();
-    cx.spawn(async move |cx| {
-        let started_at = std::time::Instant::now();
-        let mut last_desktop_probe = started_at;
-        let mut services_stopped = false;
-        loop {
-            let (is_open, hydrating) = cx.update(|cx| {
-                let st = state_poll.read(cx);
-                (st.edge_cite_sidebar_open, st.has_pending_startup_work())
-            });
-            let delay = if hydrating {
-                std::time::Duration::from_millis(80)
-            } else if is_open {
-                std::time::Duration::from_millis(120)
-            } else {
-                std::time::Duration::from_millis(500)
-            };
-            cx.background_executor().timer(delay).await;
-
-            let ready_to_probe =
-                services_stopped || started_at.elapsed() >= std::time::Duration::from_secs(4);
-            if probe_desktop_app
-                && ready_to_probe
-                && last_desktop_probe.elapsed() >= std::time::Duration::from_secs(2)
-            {
-                last_desktop_probe = std::time::Instant::now();
-                let desktop_running = cx
-                    .background_executor()
-                    .spawn(async move { zn_engine_ctl::zotero_compat::is_desktop_app_running(api_port) })
-                    .await;
-                if desktop_running {
-                    cx.update(|cx| {
-                        zn_ui_theme::hot_call(|| {
-                            close_standalone_edge_windows(&windows_poll, cx);
-                            quit_poll.store(true, std::sync::atomic::Ordering::SeqCst);
-                            telemetry::mark_clean_exit();
-                            cx.quit();
-                        });
-                    });
-                    break;
+    let started_at = std::time::Instant::now();
+    let mut last_desktop_probe = started_at;
+    let mut services_stopped = false;
+    let mut exited = false;
+    let probe_in_flight = std::rc::Rc::new(std::cell::Cell::new(false));
+    window_check
+        .run(
+            move |cx| {
+                if exited {
+                    return Next::WhenUsed;
                 }
-            }
+                let ready_to_probe =
+                    services_stopped || started_at.elapsed() >= std::time::Duration::from_secs(4);
+                if probe_desktop_app
+                    && ready_to_probe
+                    && !probe_in_flight.get()
+                    && last_desktop_probe.elapsed() >= DESKTOP_PROBE_INTERVAL
+                {
+                    last_desktop_probe = std::time::Instant::now();
+                    probe_in_flight.set(true);
+                    let in_flight = probe_in_flight.clone();
+                    let windows_probe = windows_poll.clone();
+                    let quit_probe = quit_poll.clone();
+                    cx.spawn(async move |cx| {
+                        let desktop_running = cx
+                            .background_executor()
+                            .spawn(async move {
+                                zn_engine_ctl::zotero_compat::is_desktop_app_running(api_port)
+                            })
+                            .await;
+                        in_flight.set(false);
+                        if desktop_running {
+                            cx.update(|cx| {
+                                zn_ui_theme::hot_call(|| {
+                                    close_standalone_edge_windows(&windows_probe, cx);
+                                    quit_probe.store(true, std::sync::atomic::Ordering::SeqCst);
+                                    telemetry::mark_clean_exit();
+                                    cx.quit();
+                                });
+                            });
+                        }
+                    })
+                    .detach();
+                }
 
-            let should_exit = cx.update(|cx| {
-                zn_ui_theme::hot_call(|| {
+                let (should_exit, next) = zn_ui_theme::hot_call(|| {
                     state_poll.update(cx, |st, cx| {
                         st.poll_service_events(cx);
                         if st.service_status.connector_running
@@ -1107,15 +1113,28 @@ fn launch_standalone_edge_sidebar(
                             services_stopped = true;
                         }
                     });
-                    sync_standalone_edge_windows(&state_poll, &windows_poll, &quit_poll, cx)
-                })
-            });
-            if should_exit {
-                break;
-            }
-        }
-    })
-    .detach();
+                    let should_exit =
+                        sync_standalone_edge_windows(&state_poll, &windows_poll, &quit_poll, cx);
+                    let st = state_poll.read(cx);
+                    let next = if st.has_pending_startup_work() {
+                        Next::Soon
+                    } else if st.edge_cite_sidebar_open || st.needs_frequent_polls() {
+                        Next::Often
+                    } else {
+                        Next::WhenUsed
+                    };
+                    (should_exit, next)
+                });
+                if should_exit {
+                    exited = true;
+                    Next::WhenUsed
+                } else {
+                    next
+                }
+            },
+            cx,
+        )
+        .detach();
 }
 
 /// After closing the window handed the library to the background service, nothing is left for
