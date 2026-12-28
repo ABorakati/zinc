@@ -134,9 +134,10 @@ impl LiveBibAppState {
         }
     }
 
-    /// Whether the app has to look for changes in a `.bib` file, or does not know yet.
+    /// Whether a standalone `.bib` session is open and needs frequent polling.
+    /// Bidirectional auto-exports are checked on the regular idle poll and wake the window on change.
     pub(crate) fn is_active(&self) -> bool {
-        self.session.is_some() || self.cached_has_bidirectional != Some(false)
+        self.session.is_some()
     }
 
     pub(crate) fn invalidate_bidirectional_cache(&mut self) {
@@ -657,6 +658,7 @@ impl AppState {
                 }
                 st.live_bib.cached_has_bidirectional = Some(has_bidir);
                 if !paused.is_empty() {
+                    st.window_news.raise();
                     st.services.acknowledge_db_self_write();
                     for path in &paused {
                         st.toast_bib_paused(path, cx);
@@ -664,6 +666,7 @@ impl AppState {
                     cx.notify();
                 }
                 if let Some((total_added, total_updated, total_removed, total_kept)) = summary {
+                    st.window_news.raise();
                     st.services.acknowledge_db_self_write();
                     st.reload_all_async(cx);
                     st.toast(

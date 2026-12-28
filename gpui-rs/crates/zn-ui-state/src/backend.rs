@@ -2607,7 +2607,6 @@ impl AppState {
         self.services.activity().idle_for().is_zero()
             // Another Zinc holds the port. Its dialogs are shown here, until the port is free.
             || (api_port != 0 && api_port != zn_engine_ctl::configured_api_port())
-            || self.services.is_watching_documents()
             || self.web_sync.is_running()
             || self.zotero_local.is_active()
             || self.watched_folders_rt.is_importing()
