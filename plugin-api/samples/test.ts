@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-// bun plugin-api/samples/test.ts [--only word-count|quick-tags|mcp-tools|highlight-export] [--keep]
+// bun plugin-api/samples/test.ts [--only word-count|quick-tags|chinese-title|mcp-tools|highlight-export] [--keep]
 //
 // Builds the sample plugins with tools/plugin-kit/scripts/build-plugin.ts (the JS ones through sdk/js/scripts/build.ts, which
 // bundles the SDK and then calls it), loads each into Zinc's own plugin runtime (the Rust crate zn-wasm-runtime, the same Wasmtime
@@ -136,6 +136,47 @@ const samples: Sample[] = [
 				// an export the plugin does not implement is a no-op, not a trap
 				await p.call("events", "on-locale-changed", ["de"]);
 				await p.call("note-events", "on-note-event", [{ tag: "editor-closed", val: { id: "x", kind: "note", read_only: false } }]).catch(() => { });
+				check(await stillRunning(p), "plugin is still running");
+			} finally {
+				await p.shutdown();
+			}
+		},
+	},
+	{
+		name: "chinese-title",
+		build: (out) => buildJsPlugin({ dir: join(here, "chinese-title"), out, log: (l) => console.error("   ", l) }),
+		async run(out) {
+			let id = 0n;
+			const p = await open(out, {
+				"extend.register-menu": ok,
+				"ui.open-dialog": () => ++id,
+				"ui.show-toast": () => 5n,
+				"net.send": () => ({
+					status: 200, statusText: "OK", url: "http://127.0.0.1:11434/api/generate", headers: [],
+					body: Array.from(new TextEncoder().encode(JSON.stringify({ done: true, response: "降雨与土壤" }))),
+				}),
+			});
+			try {
+				const key = "AAAA1111";
+				const title = "Rainfall and soil";
+				const extra = "Citation Key: rain";
+				await seed(p, [create(key, { itemType: "journalArticle", title, extra })]);
+				const read = async () => JSON.parse((await host(p, "library", "get-items", [[key], { includeChildren: false, includeTrashed: false }]) as string[])[0]!);
+				const click = () => p.call("extend-handlers", "on-menu-command", ["chinese-title", "chinese-title.preview", undefined, emptyCtx({ items: [key], itemCount: 1 })]);
+				const fields = [{ name: "zh", value: { tag: "text", val: "降水与土壤" } }];
+				await click();
+				const dialog = calledWith(p, "ui.open-dialog")[0]?.args[0] as any;
+				check(dialog?.content.includes("降雨与土壤"), "the model suggestion is visible");
+				await sendDialogClose(p, id, "cancel", fields);
+				eq((await read()).extra, extra, "cancel preserves Extra");
+				await click();
+				await sendDialogClose(p, id, "save", fields);
+				const saved = await read();
+				eq(saved.title, title, "the original title is unchanged");
+				eq(saved.extra, "中文题名：降水与土壤\n" + extra, "the edited title precedes existing Extra");
+				await click();
+				eq(calledWith(p, "net.send").length, 2, "no request for an already translated item");
+				eq(id, 2n, "no duplicate preview");
 				check(await stillRunning(p), "plugin is still running");
 			} finally {
 				await p.shutdown();
