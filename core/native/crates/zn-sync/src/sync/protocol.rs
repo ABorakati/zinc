@@ -116,6 +116,9 @@ pub struct ZoteroUpsert {
     pub key: String,
     pub data: ZoteroJson,
     pub date_modified: String,
+    /// For an object with changes that Zotero has not sent: what it last got from or sent to zotero.org.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached: Option<ZoteroJson>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

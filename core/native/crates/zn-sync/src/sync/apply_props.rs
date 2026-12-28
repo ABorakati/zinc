@@ -249,6 +249,7 @@ fn upsert(entity_type: EntityType, key: &str, data: Value, dm: &str) -> ZoteroUp
         key: key.to_owned(),
         data: data.as_object().cloned().unwrap_or_default(),
         date_modified: dm.to_owned(),
+        cached: None,
     }
 }
 

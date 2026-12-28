@@ -2912,6 +2912,37 @@ mod tests {
         }
     }
 
+    /// Zotero's copy of what zotero.org has shows which changes were made in Zotero.
+    #[test]
+    fn an_unsent_item_comes_with_its_last_synced_version() {
+        let dir = create_minimal_zotero_dir();
+        let write = ZoteroWrite {
+            entity_type: EntityType::Item,
+            op: WriteOp::Upsert,
+            key: "ITEM0001".into(),
+            data: Some(obj(json!({ "itemType": "journalArticle", "title": "New" }))),
+            file: None,
+            baseline: None,
+        };
+        ZoteroDbWriter::new(opts(&dir)).apply(&[write]).unwrap();
+        let conn = Connection::open(dir.join("zotero.sqlite")).unwrap();
+        conn.execute_batch(
+            r#"CREATE TABLE IF NOT EXISTS syncCache (libraryID INT NOT NULL, key TEXT NOT NULL, syncObjectTypeID INT NOT NULL,
+                 version INT NOT NULL, data TEXT, PRIMARY KEY (libraryID, key, syncObjectTypeID, version));
+               INSERT INTO syncCache SELECT libraryID, key, 3, 4, '{"data":{"title":"Older"}}' FROM items;
+               INSERT INTO syncCache SELECT libraryID, key, 3, 5, '{"key":"ITEM0001","data":{"title":"Old"}}' FROM items;"#,
+        )
+        .unwrap();
+        let cached = |version: i64, synced: i64| {
+            conn.execute("UPDATE items SET version = ?1, synced = ?2", [version, synced]).unwrap();
+            let changes = ZoteroDbReader::new(opts(&dir)).changes_since(None).unwrap();
+            changes.upserts[0].cached.as_ref().map(|c| c["title"].clone())
+        };
+        assert_eq!(cached(5, 0), Some(json!("Old")));
+        assert_eq!(cached(6, 0), None, "no copy of that version");
+        assert_eq!(cached(5, 1), None, "nothing to tell apart");
+    }
+
     #[test]
     fn writer_reader_roundtrip_items_collections_notes_attachments_annotations_erase() {
         let dir = create_minimal_zotero_dir();

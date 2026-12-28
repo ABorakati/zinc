@@ -1102,6 +1102,7 @@ mod tests {
             key: key.into(),
             data: map,
             date_modified: dm.into(),
+            cached: None,
         });
     }
 
@@ -1118,6 +1119,7 @@ mod tests {
             key: key.into(),
             data: map,
             date_modified: dm.into(),
+            cached: None,
         });
     }
 
@@ -1507,6 +1509,7 @@ mod tests {
                             .unwrap()
                             .clone(),
                         date_modified: "2026-06-01T10:00:00Z".into(),
+                        cached: None,
                     },
                     ZoteroUpsert {
                         entity_type: EntityType::Item,
@@ -1516,6 +1519,7 @@ mod tests {
                             .unwrap()
                             .clone(),
                         date_modified: "2026-06-01T10:00:00Z".into(),
+                        cached: None,
                     },
                 ],
                 deletes: vec![],

@@ -9,6 +9,7 @@ use zn_base::error::CoreResult;
 use crate::sync::protocol::{EntityType, ZoteroChanges, ZoteroDelete, ZoteroUpsert};
 use zn_base::traits::{SqlBackend, SqlValue};
 use zn_base::util::platform_dirs::join_path;
+use crate::websync::convert::annotation_from_remote;
 use crate::zotero_db::load::{LoadedItem, load_items, load_lookups, user_library_id};
 use crate::zotero_db::names::{
     AttachmentInput, ItemInput, build_annotation_data, build_item_data,
@@ -58,6 +59,32 @@ fn resolve_attachment_path(
     name.map(|n| join_path(storage_dir, &[&item.key, n]))
 }
 
+/// The objects with changes that Zotero has not sent, as zotero.org had them, by (is a collection, key).
+/// Zotero keeps these to combine changes, as Zinc does.
+fn last_synced_versions(db: &dyn SqlBackend, lib: i64) -> CoreResult<HashMap<(bool, String), Map<String, Value>>> {
+    let mut out = HashMap::new();
+    if db.query_rows("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'syncCache'", &[])?.is_empty() {
+        return Ok(out);
+    }
+    for (table, kind) in [("items", SYNC_OBJECT_ITEM), ("collections", SYNC_OBJECT_COLLECTION)] {
+        let sql = format!(
+            "SELECT o.key, c.data FROM {table} o JOIN syncCache c
+             ON c.libraryID = o.libraryID AND c.key = o.key AND c.version = o.version
+             AND c.syncObjectTypeID = {kind}
+             WHERE o.libraryID = ? AND o.synced = 0 AND o.version > 0"
+        );
+        for row in db.query_rows(&sql, &[SqlValue::Integer(lib)])? {
+            let (Some(key), Some(raw)) = (row.get_str("key"), row.get_str("data")) else { continue };
+            // A copy that cannot be read is no copy.
+            let Ok(Value::Object(mut whole)) = serde_json::from_str(raw) else { continue };
+            if let Some(Value::Object(data)) = whole.remove("data") {
+                out.insert((kind == SYNC_OBJECT_COLLECTION, key.to_owned()), data);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Portable change-reader operating over any `SqlBackend`.
 pub fn read_changes_since(
     db: &dyn SqlBackend,
@@ -97,6 +124,7 @@ pub fn read_changes_since(
         Ok(rows.iter().filter_map(|r| r.get_i64("id")).collect())
     };
     let synced_items = synced_ids("items", "itemID")?;
+    let cached = last_synced_versions(db, lib)?;
 
     let mut upserts: Vec<ZoteroUpsert> = Vec::new();
     for (id, it) in &loaded {
@@ -123,6 +151,7 @@ pub fn read_changes_since(
                 key: it.key.clone(),
                 data,
                 date_modified,
+                cached: cached.get(&(false, it.key.clone())).map(annotation_from_remote),
             });
             continue;
         }
@@ -153,6 +182,7 @@ pub fn read_changes_since(
             key: it.key.clone(),
             data,
             date_modified,
+            cached: cached.get(&(false, it.key.clone())).cloned(),
         });
     }
 
@@ -211,6 +241,7 @@ pub fn read_changes_since(
                 key: key.to_owned(),
                 data,
                 date_modified: to_iso(c.get_str("clientDateModified")),
+                cached: cached.get(&(true, key.to_owned())).cloned(),
             });
         }
     }

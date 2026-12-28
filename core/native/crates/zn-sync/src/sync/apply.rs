@@ -209,6 +209,8 @@ struct Ctx<'a> {
     erased: HashSet<String>,
     /// Changes that could not be saved here.
     unsaved: HashSet<(EntityType, String)>,
+    /// What Zotero last got from or sent to zotero.org, for objects with changes it has not sent.
+    cached: HashMap<(EntityType, &'a str), &'a ZoteroJson>,
 }
 
 /// Runs one change of `object` in its own savepoint. When it fails it is undone, and read again next time.
@@ -441,7 +443,7 @@ fn decide(
 ) -> CoreResult<Decision> {
     let kind = web_type(entity_type);
     if c.shared {
-        return Ok(preview(c.db, kind, key, data)?.unwrap_or(Decision::Skip));
+        return Ok(preview(c.db, kind, key, data, c.cached.get(&(entity_type, key)).copied())?.unwrap_or(Decision::Skip));
     }
     let conflicts = &mut c.report.conflicts;
     let decision = settle(&FOR_LOCAL_ZOTERO, c.db, c.now, kind, key, data, remote_ms, conflicts)?;
@@ -1288,6 +1290,7 @@ pub fn apply_changes_with(
         gone: HashSet::new(),
         unsaved: HashSet::new(),
         erased: coll_deletes.iter().map(|d| d.key.clone()).collect(),
+        cached: upserts.iter().filter_map(|u| Some(((u.entity_type, u.key.as_str()), u.cached.as_ref()?))).collect(),
     };
 
     if !ctx.erased.is_empty() {
@@ -1621,6 +1624,7 @@ mod tests {
             key: key.to_owned(),
             data: obj(data),
             date_modified: dm.to_owned(),
+            cached: None,
         }
     }
 

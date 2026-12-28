@@ -117,6 +117,14 @@ impl Server {
         }
     }
 
+    /// The parent and the folders that `change` names.
+    fn has_what_is_named(&self, change: &Object) -> bool {
+        let parents = [text(change, "parentItem"), text(change, "parentCollection")];
+        let folders = change.get("collections").and_then(Value::as_array);
+        let folders = folders.into_iter().flatten().filter_map(Value::as_str);
+        parents.into_iter().filter(|k| !k.is_empty()).chain(folders).all(|k| self.objects.contains_key(k))
+    }
+
     /// The notes of a paper, or the folders in a folder.
     fn children(&self, key: &str) -> Vec<String> {
         self.objects.iter().filter(|(_, (_, d))| is_in(d, key)).map(|o| o.0.clone()).collect()
@@ -153,6 +161,8 @@ impl Server {
                 let code = match self.objects.get(text(change, "key")) {
                     Some((version, _)) if *version > known => Some(412),
                     None if known > 0 => Some(404),
+                    // Nor is one put into a paper or folder that does not exist.
+                    _ if !self.has_what_is_named(change) => Some(409),
                     _ => None,
                 };
                 if let Some(code) = code {
@@ -433,6 +443,7 @@ impl ZoteroReader for Disk {
                         data
                     },
                     date_modified: at(held.changed_at),
+                    cached: held.cached.clone().filter(|_| !held.synced),
                 })
                 .collect(),
             deletes: deletes.map(|(k, d)| ZoteroDelete { entity_type: kind(d.1), key: k.clone() }).collect(),

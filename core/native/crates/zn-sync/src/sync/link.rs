@@ -138,11 +138,14 @@ pub(crate) fn set_sets_on_server(
 ///
 /// A change that Zotero has not sent yet is shown here at once. It is no change of ours, so it does
 /// not enter the queue for zotero.org: Zotero sends it.
+///
+/// `cached` is what Zotero last got from or sent to zotero.org.
 pub(crate) fn preview(
     db: &dyn SqlBackend,
     kind: EntityType,
     key: &str,
     theirs: &Map<String, Value>,
+    cached: Option<&Map<String, Value>>,
 ) -> CoreResult<Option<Decision>> {
     let number = |field: &str| theirs.get(field).and_then(Value::as_i64).unwrap_or(0);
     let (version, synced) = (number("version"), number("synced") == 1);
@@ -198,7 +201,19 @@ pub(crate) fn preview(
         set_quiet(db, "suppress", true)?;
         return Ok(Some(Decision::ApplyMerged(merged)));
     }
-    let base = before.unwrap_or_else(|| ours.clone());
+    let seen = before.unwrap_or_else(|| ours.clone());
+    let base = match cached {
+        // Zotero has synced since Zinc last looked. What it got from zotero.org is no change of Zotero.
+        Some(cached) if seen.get("version").and_then(Value::as_i64) != Some(version) => {
+            let mut base = complete(cached, Some(&ours));
+            match theirs.get("path") {
+                Some(path) => base.insert("path".to_owned(), path.clone()),
+                None => base.remove("path"),
+            };
+            base
+        }
+        _ => seen,
+    };
     let sent = FOR_ZOTERO_ORG.pristine(db, kind, key)?;
     // Whether the same field was changed here too shows when both changes are on zotero.org.
     let prefer = if unsent { Side::Local } else { Side::Remote };
