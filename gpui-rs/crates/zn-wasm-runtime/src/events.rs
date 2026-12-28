@@ -484,7 +484,8 @@ pub struct PluginEventBus {
     reader: BTreeMap<u32, ReaderSubscription>,
     host: BTreeMap<u32, HostSubscription>,
     timers: BTreeMap<u32, TimerEntry>,
-    next_timer: BTreeMap<String, u32>,
+    /// Shared by all plugins, so that a number belongs to one timer only.
+    next_timer: u32,
     next_pref: u32,
     next_library: u32,
     next_reader: u32,
@@ -510,7 +511,7 @@ impl Default for PluginEventBus {
             reader: BTreeMap::new(),
             host: BTreeMap::new(),
             timers: BTreeMap::new(),
-            next_timer: BTreeMap::new(),
+            next_timer: 1,
             next_pref: 1,
             next_library: 1,
             next_reader: 1,
@@ -559,7 +560,6 @@ impl PluginEventBus {
         self.reader.retain(|_, s| s.plugin != plugin);
         self.host.retain(|_, s| s.plugin != plugin);
         self.timers.retain(|_, t| t.plugin != plugin);
-        self.next_timer.remove(plugin);
     }
 
     pub fn is_registered(&self, plugin: &str) -> bool {
@@ -650,9 +650,12 @@ impl PluginEventBus {
             return Err(TimerError::LimitExceeded(self.max_timers));
         }
         self.register_plugin(plugin);
-        let next = self.next_timer.entry(plugin.to_owned()).or_insert(0);
-        let id = next.wrapping_add(1).max(1);
-        *next = id;
+        // After the numbers start over, one can still belong to an interval.
+        while self.timers.contains_key(&self.next_timer) {
+            self.next_timer = self.next_timer.wrapping_add(1).max(1);
+        }
+        let id = self.next_timer;
+        self.next_timer = id.wrapping_add(1).max(1);
         let delay = self.effective_delay_ms(kind, ms);
         let delay = u64::from(delay);
         self.timers.insert(
@@ -681,14 +684,12 @@ impl PluginEventBus {
     pub fn clear_timers(&mut self, plugin: &str) -> usize {
         let before = self.timers.len();
         self.timers.retain(|_, t| t.plugin != plugin);
-        self.next_timer.remove(plugin);
         before - self.timers.len()
     }
 
     /// Cancels every timer of every plugin (the app quits).
     pub fn clear_all(&mut self) {
         self.timers.clear();
-        self.next_timer.clear();
         self.pending.clear();
     }
 
@@ -1403,6 +1404,36 @@ mod tests {
         assert!(!bus.clear_timer("a", interval));
         assert!(bus.tick(9_999).is_empty());
         assert!(!bus.has_timers());
+    }
+
+    #[test]
+    fn plugins_do_not_take_each_others_timers() {
+        let mut bus = PluginEventBus::new();
+        let mut set = |plugin| bus.set_timer(plugin, TimerKind::Interval, 50, 0).expect("timer");
+        let (a, b) = (set("a"), set("b"));
+        assert_ne!(a, b);
+        assert_eq!((bus.timer_count("a"), bus.timer_count("b")), (1, 1));
+
+        let fired: Vec<_> = bus.tick(50).into_iter().map(|d| (d.plugin, d.timer)).collect();
+        assert_eq!(fired, [("a".to_owned(), Some(a)), ("b".to_owned(), Some(b))]);
+
+        assert!(!bus.clear_timer("b", a), "a plugin cannot cancel the timer of another one");
+        bus.clear_timers("a");
+        assert_eq!((bus.timer_count("a"), bus.timer_count("b")), (0, 1));
+    }
+
+    #[test]
+    fn a_timer_number_in_use_is_skipped_when_the_numbers_start_over() {
+        let mut bus = PluginEventBus::new();
+        let set = |bus: &mut PluginEventBus| {
+            bus.set_timer("a", TimerKind::Interval, 50, 0).expect("timer")
+        };
+        let first = set(&mut bus);
+        bus.next_timer = u32::MAX;
+        assert_eq!(set(&mut bus), u32::MAX);
+        let again = set(&mut bus);
+        assert!(again != first && again != 0);
+        assert_eq!(bus.timer_count("a"), 3);
     }
 
     #[test]
