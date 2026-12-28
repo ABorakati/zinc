@@ -265,6 +265,18 @@ pub struct AddFileRequest {
     pub keep_name: Option<bool>,
 }
 
+/// Whether [`add_file_with`] can store the file at `path` below the item `parent_key`, without changing anything.
+pub fn check_new_file(db: &dyn SqlBackend, parent_key: &str, path: &str) -> CoreResult<()> {
+    check_parent(db, parent_key)?;
+    let lib = library_of_item(db, parent_key)?.unwrap_or(USER_LIBRARY);
+    assert_writable(db, lib)?;
+    assert_files_writable(db, lib)?;
+    if !is_abs_portable(path) {
+        return Err(CoreError::http(400, "path must be an absolute path"));
+    }
+    Ok(())
+}
+
 pub fn add_file_with(
     db: &dyn SqlBackend,
     fs: &dyn FsBackend,
@@ -1506,6 +1518,31 @@ mod tests {
     use zn_db::db::rusqlite_backend::RusqliteBackend;
     use std::cell::RefCell;
     use std::collections::{BTreeMap, HashMap};
+
+    #[test]
+    fn check_new_file_refuses_what_add_file_refuses() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        db.execute_batch(
+            "INSERT INTO libraries(id, type, name, editable, files_editable) VALUES(2, 'group', 'No files', 1, 0), (3, 'group', 'Read only', 0, 0);
+             INSERT INTO items(key, item_type, parent_key, title, data, date_added, date_modified, deleted, library_id) VALUES
+             ('ARTICLE1', 'journalArticle', NULL, '', '{}', '', '', 0, 1),
+             ('ATTACHM1', 'attachment', 'ARTICLE1', '', '{}', '', '', 0, 1),
+             ('ARTICLE2', 'journalArticle', NULL, '', '{}', '', '', 0, 2),
+             ('ARTICLE3', 'journalArticle', NULL, '', '{}', '', '', 0, 3);",
+        )
+        .unwrap();
+        assert!(check_new_file(&db, "ARTICLE1", "/papers/a.pdf").is_ok());
+        assert!(check_new_file(&db, "ARTICLE1", "C:\\papers\\a.pdf").is_ok());
+        for (parent, path) in [
+            ("ARTICLE1", "papers/a.pdf"),
+            ("ATTACHM1", "/papers/a.pdf"),
+            ("NOTHERE1", "/papers/a.pdf"),
+            ("ARTICLE2", "/papers/a.pdf"),
+            ("ARTICLE3", "/papers/a.pdf"),
+        ] {
+            assert!(check_new_file(&db, parent, path).is_err(), "{path} below {parent}");
+        }
+    }
 
     struct MemFs {
         files: RefCell<HashMap<String, Vec<u8>>>,

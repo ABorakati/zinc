@@ -27,7 +27,7 @@ use crate::locate::{
 #[cfg(not(target_arch = "wasm32"))]
 use crate::locate::{merge_engines, parse_zotero_engines};
 use crate::types::{
-    ActiveDialog, ActiveTab, LibraryView, MenuAction, OpenMenu, OpenSubmenu, PopupMenuItem,
+    ActiveDialog, ActiveTab, AttachForm, LibraryView, MenuAction, OpenMenu, OpenSubmenu, PopupMenuItem,
     ToastKind,
 };
 
@@ -145,10 +145,8 @@ pub enum ExtraAction {
     MoveToStorage(Vec<String>),
     /// "Add Note": a new child note on the item, open for typing.
     AddNote(String),
-    /// "Attach File…": show the item pane's attach form for a local file.
-    AttachFile(String),
-    /// "Attach Link to URI…": show the item pane's attach form for a web address.
-    AttachLink(String),
+    /// "Attach File…", "Link to File…" and "Attach Link to URI…": show this attach form in the item pane.
+    ShowAttachForm(String, AttachForm),
 }
 
 fn act(
@@ -296,13 +294,19 @@ impl AppState {
                 "Attach File…",
                 "paperclip",
                 false,
-                extra(ExtraAction::AttachFile(item.key.clone())),
+                extra(ExtraAction::ShowAttachForm(item.key.clone(), AttachForm::StoredFile)),
+            ),
+            act(
+                "Link to File…",
+                "file-input",
+                false,
+                extra(ExtraAction::ShowAttachForm(item.key.clone(), AttachForm::LinkedFile)),
             ),
             act(
                 "Attach Link to URI…",
                 "link",
                 false,
-                extra(ExtraAction::AttachLink(item.key.clone())),
+                extra(ExtraAction::ShowAttachForm(item.key.clone(), AttachForm::WebLink)),
             ),
         ];
         Some(act(
@@ -960,8 +964,7 @@ impl AppState {
                 self.select_only(&key, cx);
                 self.create_child_note(&key, cx);
             }
-            ExtraAction::AttachFile(key) => self.request_attach_form(key, true, cx),
-            ExtraAction::AttachLink(key) => self.request_attach_form(key, false, cx),
+            ExtraAction::ShowAttachForm(key, form) => self.request_attach_form(key, form, cx),
             ExtraAction::MoveToStorage(keys) => {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
@@ -1187,13 +1190,13 @@ impl AppState {
         cx.notify();
     }
 
-    /// Ask the item pane to show its attach form (a local file or a web address) for the item.
-    fn request_attach_form(&mut self, key: String, file: bool, cx: &mut Context<Self>) {
+    /// Ask the item pane to show an attach form for the item.
+    fn request_attach_form(&mut self, key: String, form: AttachForm, cx: &mut Context<Self>) {
         if !self.guard_writable(cx) {
             return;
         }
         self.select_only(&key, cx);
-        self.pending_attach_form = Some((key, file));
+        self.pending_attach_form = Some((key, form));
         cx.notify();
     }
 

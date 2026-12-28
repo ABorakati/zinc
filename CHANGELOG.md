@@ -6,7 +6,11 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Changed
+- **Attach File copies the file into the library (@alberti42):** **Attach File…** only linked to the file, so it was not synced and was lost when the original was deleted. Zinc now keeps a copy, and the original stays where it is. **Link to File…** is a new entry for a link.
+
 ### Fixed
+- **New attachments show up in the list (@alberti42):** an attachment that you or a sync added to an open item was missing below the item until you changed to another collection.
 - **Preview after renaming a file:** the preview of a PDF or picture in the item pane went blank after **Rename File…**, **Rename from Metadata** or a move, because it still looked for the old file.
 - **Files used by two attachments:** Zinc no longer renames or moves a file that an attachment in the Trash also uses. That attachment lost its file, so restoring it did not bring the file back.
 - **Timers of plugins (#65, @MDrueke):** when two plugins wait for a timer at the same time, both now get it. Before, the second plugin could take the place of the first one's timer, which then never came.

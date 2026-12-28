@@ -41,6 +41,17 @@ pub(super) enum BgHydrateMsg {
     },
 }
 
+/// Whose attachments and notes a list load reads again. The list keeps them for each open item.
+pub(super) enum ChildrenToRead {
+    /// Nobody's: a search changes none of them.
+    None,
+    /// For a load on the UI thread: of the selected item, and of each open item in the list that no longer has the
+    /// number of attachments and notes given here.
+    Changed(HashMap<String, usize>),
+    /// Of all these open items. This also finds a new title or file, but looks for every file on the disk.
+    All(Vec<String>),
+}
+
 /// Coordination state for list queries, sidebar reloads, on-demand tags, and duplicate scans.
 #[derive(Default)]
 pub(super) struct ListLoadState {
@@ -76,6 +87,10 @@ pub(super) struct ListLoadState {
     pub(super) duplicates_loaded: bool,
     pub(super) duplicates_library_id: Option<i64>,
     pub(super) duplicates_generation: u64,
+    /// Counts the changes that `set_item_children` and `note_children_change` make to `item_children`.
+    children_revision: u64,
+    /// The count at the last change of each item, so that a load that started earlier does not undo it.
+    children_changed_at: HashMap<String, u64>,
 }
 
 impl ListLoadState {
@@ -138,6 +153,9 @@ pub(super) struct ListLoadRequest {
     pub(super) query: filter_query::ItemsQuery,
     pub(super) select_first: bool,
     pub(super) primary_selected: Option<String>,
+    pub(super) children_to_read: ChildrenToRead,
+    children_revision: u64,
+    pub(super) attachments_base_dir: Option<String>,
     /// Pre-fetch `primary_selected`'s `ItemDetail` on the same DB handle when not selecting row 0.
     pub(super) fetch_selected_detail: bool,
     /// Spawn background hydration when fewer rows than `total_items` were fetched in this request.
@@ -153,6 +171,9 @@ pub(super) struct ListLoadOutcome {
     pub(super) result: filter_query::ItemsQueryResult,
     pub(super) select_first: bool,
     pub(super) primary_selected: Option<String>,
+    /// The attachments and notes that were read. `None` keeps all of them as they are.
+    pub(super) children: Option<HashMap<String, Vec<ChildSummary>>>,
+    children_revision: u64,
     pub(super) selected_detail_fetched: bool,
     pub(super) selected_detail: Option<ItemDetail>,
     #[cfg_attr(
@@ -174,7 +195,26 @@ pub(super) fn execute_list_load(db: &dyn SqlBackend, request: ListLoadRequest) -
     } else {
         None
     };
+    let read_children_of = match request.children_to_read {
+        ChildrenToRead::None => None,
+        ChildrenToRead::All(keys) => Some(keys),
+        ChildrenToRead::Changed(mut known) => {
+            let selected = request.primary_selected.as_ref().and_then(|key| known.remove_entry(key));
+            let mut keys: Vec<String> = selected.into_iter().map(|(key, _)| key).collect();
+            if let filter_query::ItemsQueryResult::List { loaded: Some((items, _)), .. } = &result {
+                keys.extend(items.iter().filter_map(|item| {
+                    let now = usize::try_from(item.attachment_count + item.note_count).unwrap_or(0);
+                    known.get(&item.key).is_some_and(|before| *before != now).then(|| item.key.clone())
+                }));
+            }
+            Some(keys)
+        }
+    };
+    let children = read_children_of
+        .map(|keys| load_children_for_parents(db, &keys, request.attachments_base_dir.as_deref()));
     ListLoadOutcome {
+        children,
+        children_revision: request.children_revision,
         generation: request.generation,
         db_path: request.db_path,
         library_id: request.library_id,
@@ -529,6 +569,28 @@ pub fn load_children_for_parents(
 }
 
 impl AppState {
+    /// Replace the attachments and notes that the list shows below an item.
+    pub(super) fn set_item_children(&mut self, key: &str, children: Vec<ChildSummary>) {
+        self.item_children.insert(key.to_owned(), children);
+        self.note_children_change(key);
+    }
+
+    /// Call this after each other change to `item_children`. A list load that started before it then keeps it.
+    pub(super) fn note_children_change(&mut self, key: &str) {
+        self.list_load.children_revision += 1;
+        self.list_load.children_changed_at.insert(key.to_owned(), self.list_load.children_revision);
+    }
+
+    /// For a load on the UI thread, see [`ChildrenToRead::Changed`].
+    fn changed_children(&self) -> ChildrenToRead {
+        ChildrenToRead::Changed(
+            self.expanded_items
+                .iter()
+                .map(|key| (key.clone(), self.item_children.get(key).map_or(usize::MAX, Vec::len)))
+                .collect(),
+        )
+    }
+
     /// Construct a [`ListLoadRequest`] tagged with `generation` from current state.
     pub(super) fn build_list_load_request(
         &self,
@@ -546,6 +608,9 @@ impl AppState {
             query,
             select_first: self.list_load.select_first_after_query,
             primary_selected: self.primary_selected.clone(),
+            children_to_read: ChildrenToRead::None,
+            children_revision: self.list_load.children_revision,
+            attachments_base_dir: self.attachments_base_dir.clone(),
             fetch_selected_detail,
             hydrate_remaining,
         }
@@ -573,6 +638,18 @@ impl AppState {
         self.list_load.cancel_hydration();
         self.search_pending = false;
         self.list_load.select_first_after_query = false;
+
+        if let Some(children) = outcome.children {
+            // Closed items read their attachments and notes again when they are opened.
+            self.item_children.retain(|key, _| self.expanded_items.contains(key));
+            let changed_at = &mut self.list_load.children_changed_at;
+            changed_at.retain(|_, at| *at > outcome.children_revision);
+            self.item_children.extend(
+                children
+                    .into_iter()
+                    .filter(|(key, _)| self.expanded_items.contains(key) && !changed_at.contains_key(key)),
+            );
+        }
 
         let mut first_detail_loaded: Option<ItemDetail> = None;
         match outcome.result {
@@ -803,13 +880,14 @@ impl AppState {
                 want_tags,
                 want_duplicates,
             };
-            let list_req = self.build_list_load_request(
+            let mut list_req = self.build_list_load_request(
                 list_gen,
                 self.items_query(),
                 Some(self.items_revision),
                 true,
                 true,
             );
+            list_req.children_to_read = ChildrenToRead::All(self.expanded_items.iter().cloned().collect());
 
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                 let loaded = cx
@@ -1297,7 +1375,8 @@ impl AppState {
 
     pub fn reload_items_sync(&mut self) {
         let generation = self.list_load.begin_list_load();
-        let req = self.build_list_load_request(generation, self.items_query(), None, false, true);
+        let mut req = self.build_list_load_request(generation, self.items_query(), None, false, true);
+        req.children_to_read = self.changed_children();
         let outcome = execute_list_load(&*self.db, req);
         self.apply_list_load(outcome);
     }
@@ -1566,7 +1645,7 @@ impl AppState {
                     self.attachments_base_dir.as_deref(),
                 );
                 if let Some(children) = loaded.into_values().next() {
-                    self.item_children.insert(key.to_owned(), children);
+                    self.set_item_children(key, children);
                 }
             }
         }
@@ -1859,6 +1938,92 @@ mod tests {
             );
             assert_eq!(st.items.len(), trash_count);
             assert_eq!(st.view, LibraryView::Trash);
+        });
+    }
+
+    /// The keys below `parent`, as the list shows them.
+    fn below(st: &AppState, parent: &str) -> Vec<String> {
+        st.item_children[parent].iter().map(|c| c.key.clone()).collect()
+    }
+
+    fn add_link(st: &AppState, key: &str, parent: &str) {
+        st.db
+            .execute(
+                "INSERT INTO items(key, item_type, parent_key, title, data, date_added, date_modified, deleted, library_id)
+                 VALUES(?1, 'attachment', ?2, ?1, '{}', '2026-01-01', '2026-01-01', 0, 1)",
+                &[SqlValue::Text(key.to_owned()), SqlValue::Text(parent.to_owned())],
+            )
+            .expect("add an attachment");
+    }
+
+    /// The demo library with three items without attachments, two of them open.
+    fn two_open_items(cx: &mut gpui::TestAppContext) -> gpui::Entity<AppState> {
+        use gpui::AppContext as _;
+
+        let state = cx.update(|cx| cx.new(|_| AppState::open(None, true).expect("demo state")));
+        state.update(cx, |st, cx| {
+            st.db.execute("DELETE FROM items", &[]).expect("empty the library");
+            for key in ["ITEM0001", "ITEM0002", "ITEM0003"] {
+                st.db
+                    .execute(
+                        "INSERT INTO items(key, item_type, title, data, date_added, date_modified, deleted, library_id)
+                         VALUES(?1, 'book', ?1, '{}', '2026-01-01', '2026-01-01', 0, 1)",
+                        &[SqlValue::Text(key.to_owned())],
+                    )
+                    .expect("add an item");
+            }
+            st.reload_items_sync();
+            st.primary_selected = Some("ITEM0003".into());
+            st.toggle_item_children("ITEM0001", cx);
+            st.toggle_item_children("ITEM0002", cx);
+        });
+        state
+    }
+
+    #[gpui::test]
+    fn a_list_load_does_not_undo_a_newer_change_below_an_item(cx: &mut gpui::TestAppContext) {
+        let state = two_open_items(cx);
+        state.update(cx, |st, _| {
+            add_link(st, "LINK0001", "ITEM0001");
+            add_link(st, "LINK0002", "ITEM0002");
+            let generation = st.list_load.begin_list_load();
+            let mut req = st.build_list_load_request(generation, st.items_query(), None, false, false);
+            req.children_to_read = ChildrenToRead::All(st.expanded_items.iter().cloned().collect());
+            let outcome = execute_list_load(&*st.db, req);
+
+            // Something else adds an attachment before the load arrives.
+            add_link(st, "LINK0003", "ITEM0001");
+            let detail = get_item_detail(&*st.db, "ITEM0001").unwrap().unwrap();
+            st.set_item_children("ITEM0001", detail.children);
+            assert!(st.apply_list_load(outcome));
+            assert_eq!(below(st, "ITEM0001"), ["LINK0001", "LINK0003"]);
+            assert_eq!(below(st, "ITEM0002"), ["LINK0002"]);
+
+            // The next load reads both again.
+            add_link(st, "LINK0004", "ITEM0001");
+            st.reload_items_sync();
+            assert_eq!(below(st, "ITEM0001"), ["LINK0001", "LINK0003", "LINK0004"]);
+        });
+    }
+
+    #[gpui::test]
+    fn a_load_on_the_ui_thread_reads_only_the_children_that_changed(cx: &mut gpui::TestAppContext) {
+        let state = two_open_items(cx);
+        state.update(cx, |st, _| {
+            let read = |st: &AppState, children_to_read| {
+                let mut req = st.build_list_load_request(1, st.items_query(), None, false, false);
+                req.children_to_read = children_to_read;
+                let mut keys: Vec<String> =
+                    execute_list_load(&*st.db, req).children?.into_keys().collect();
+                keys.sort_unstable();
+                Some(keys)
+            };
+            assert_eq!(read(st, st.changed_children()), Some(vec![]));
+            add_link(st, "LINK0001", "ITEM0001");
+            assert_eq!(read(st, st.changed_children()), Some(vec!["ITEM0001".to_owned()]));
+            st.primary_selected = Some("ITEM0002".into());
+            assert_eq!(read(st, st.changed_children()), Some(vec!["ITEM0001".into(), "ITEM0002".into()]));
+            assert_eq!(read(st, ChildrenToRead::None), None, "a search reads none");
         });
     }
 

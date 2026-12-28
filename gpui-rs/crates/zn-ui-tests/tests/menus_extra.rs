@@ -16,7 +16,7 @@ use zn_db::db::items::get_item_detail;
 use zn_gpui_app::ZincApp;
 use zn_ui_state::backend::load_read_keys_from;
 use zn_ui_state::{
-    ActiveDialog, ActiveTab, AppState, ExtraState, ItemMenuEntry, LibraryView, PersistedPrefs,
+    ActiveDialog, ActiveTab, AppState, AttachForm, ExtraState, ItemMenuEntry, LibraryView, PersistedPrefs,
     PopupMenuItem, ReaderTabInfo,
 };
 use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
@@ -1245,12 +1245,12 @@ fn add_note_and_add_attachment_act_on_the_item(cx: &mut TestAppContext) {
         click(&h, cx, "Add Attachment ›");
         assert_eq!(
             menu_labels(&h, cx),
-            ["Attach File…", "Attach Link to URI…"]
+            ["Attach File…", "Link to File…", "Attach Link to URI…"]
         );
         click(&h, cx, "Attach Link to URI…");
         assert_eq!(
             h.state.read(cx).pending_attach_form,
-            Some((BETA.to_owned(), false)),
+            Some((BETA.to_owned(), AttachForm::WebLink)),
             "the item pane is asked for the link form"
         );
         open_menu_for(&h, cx, BETA);
@@ -1258,7 +1258,7 @@ fn add_note_and_add_attachment_act_on_the_item(cx: &mut TestAppContext) {
         click(&h, cx, "Attach File…");
         assert_eq!(
             h.state.read(cx).pending_attach_form,
-            Some((BETA.to_owned(), true))
+            Some((BETA.to_owned(), AttachForm::StoredFile))
         );
     });
 }
