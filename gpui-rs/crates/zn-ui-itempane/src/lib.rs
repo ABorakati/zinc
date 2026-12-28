@@ -3901,7 +3901,7 @@ mod pane_tests {
     }
 
     #[gpui::test]
-    fn copy_into_zinc_runs_the_file_conversion_and_not_a_relabel(cx: &mut TestAppContext) {
+    fn move_into_zinc_runs_the_file_conversion_and_not_a_relabel(cx: &mut TestAppContext) {
         let state = demo_state(cx);
         let parent = add_item(&state, cx, json!({"itemType": "book", "title": "Parent"}));
         let attachment = add_item(

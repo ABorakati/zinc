@@ -29,9 +29,9 @@ use gpui::{
 };
 use web_time::Instant;
 use zn_ui_state::{
-    AttachmentKind, ChildSummary, ItemDetail, LibraryView, MenuAction, PopupMenuItem, ToastKind, classify_attachment,
+    AttachmentKind, ChildSummary, ItemDetail, ToastKind, classify_attachment,
 };
-use zn_ui_state::backend::menus_extra::ExtraAction;
+use zn_ui_state::backend::child_menu::CHILD_MENU_W;
 use zn_ui_theme::{ThemeTokens, icon, icon_button, with_alpha};
 
 use crate::ItemPaneView;
@@ -1608,53 +1608,8 @@ fn attachment_heading(
     let title = attachment_title(att);
     let is_url = att.link_mode.as_deref() == Some("linked_url");
     let is_linked = att.link_mode.as_deref() == Some("linked_file");
-    let (path, url) = resolve_attachment_path_and_url(view, &att.key, cx);
+    let (path, _) = resolve_attachment_path_and_url(view, &att.key, cx);
     let missing = is_missing(view, att, &path);
-
-    let open = if is_url {
-        url.map_or(MenuAction::Noop, |url| MenuAction::Extra(ExtraAction::OpenUrl(url)))
-    } else {
-        MenuAction::Extra(ExtraAction::OpenAttachment {
-            key: att.key.clone(),
-            title: if parent_title.is_empty() { title.clone() } else { parent_title.to_owned() },
-            parent_key: parent_key.to_owned(),
-        })
-    };
-    let entry = |label: &str, icon: &str, disabled: bool, action: MenuAction| PopupMenuItem::Action {
-        label: label.to_owned(),
-        icon: Some(icon.to_owned()),
-        shortcut: None,
-        checked: false,
-        danger: false,
-        disabled,
-        action,
-    };
-    let mut menu = vec![entry(
-        "Open",
-        if is_url { "external-link" } else { crate::util::reader_button_icon(att) },
-        matches!(open, MenuAction::Noop),
-        open,
-    )];
-    let (in_trash, readonly) = {
-        let s = view.state.read(cx);
-        (s.view == LibraryView::Trash, s.is_active_library_readonly())
-    };
-    if !is_url && !in_trash {
-        let keys = vec![att.key.clone()];
-        let disabled = missing || readonly;
-        menu.push(entry("Rename File…", "edit", disabled, MenuAction::RenameAttachmentFile(keys.clone())));
-        menu.push(entry(
-            "Rename from Metadata",
-            "file-pen",
-            disabled,
-            MenuAction::RenameAttachmentFromMetadata(keys.clone()),
-        ));
-        if is_linked {
-            menu.push(entry("Move into Zinc", "file-input", disabled, MenuAction::ConvertAttachmentToStored(keys)));
-        }
-    }
-
-    let (menu_key, menu_parent) = (att.key.clone(), parent_key.to_owned());
 
     let badge = |text: &'static str, bg: gpui::Hsla, color: gpui::Hsla| {
         div()
@@ -1668,6 +1623,9 @@ fn attachment_heading(
             .whitespace_nowrap()
             .child(text)
     };
+    let menu_att = att.clone();
+    let tab_title = if parent_title.is_empty() { title.clone() } else { parent_title.to_owned() };
+    let parent_key = parent_key.to_owned();
     let (icon_name, icon_color) = crate::util::attachment_icon_and_color(att, theme.muted_foreground);
     let button = |name: &str, icon_name: &'static str| {
         icon_button(SharedString::from(format!("ip-att-{name}-{}", att.key)), icon_name, 22., 13., false, false, theme)
@@ -1730,15 +1688,10 @@ fn attachment_heading(
                         .on_click(cx.listener(move |this, ev: &ClickEvent, _w, cx| {
                             cx.stop_propagation();
                             let at = ev.position();
-                            let at = gpui::point((at.x - px(196.)).max(px(8.)), at.y + px(12.));
-                            let mut menu = menu.clone();
+                            let at = gpui::point((at.x - px(CHILD_MENU_W - 24.)).max(px(8.)), at.y + px(12.));
                             this.state.update(cx, |s, cx| {
-                                if missing
-                                    && let Some(PopupMenuItem::Action { disabled, .. }) = menu.first_mut()
-                                {
-                                    *disabled = !s.opens_without_file(&menu_key, &menu_parent);
-                                }
-                                s.open_popup_menu(at, 220.0, menu, cx);
+                                let menu = s.child_menu(&parent_key, &tab_title, &menu_att);
+                                s.open_popup_menu(at, CHILD_MENU_W, menu, cx);
                             });
                         })),
                 ),

@@ -288,6 +288,17 @@ pub fn open_external_url_in_app(url: &str, cx: &gpui::App) -> Result<(), String>
     }
 }
 
+/// What the system calls its file manager.
+pub fn file_manager_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "Explorer"
+    } else if cfg!(target_os = "macos") {
+        "Finder"
+    } else {
+        "Files"
+    }
+}
+
 /// Reveal a file or directory in the OS file manager:
 /// - Windows: `explorer /select,<path>` (or `explorer <dir>` if directory)
 /// - macOS: `open -R <path>` (or `open <dir>` if directory)

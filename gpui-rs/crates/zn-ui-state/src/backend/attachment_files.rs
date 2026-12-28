@@ -843,6 +843,8 @@ mod native {
                 .and_then(|raw| {
                     zn_db::files::storage::resolve_stored_path(&cfg, z_base.as_deref(), Some(raw))
                 })
+                .filter(|path| Path::new(path).exists())
+                .or_else(|| self.resolve_attachment_path_and_url(key).0)
             else {
                 self.toast(
                     "This attachment has no file on this computer",

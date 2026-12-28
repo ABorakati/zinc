@@ -78,7 +78,7 @@ impl ItemsPaneView {
 
 /// The key and the type of the attachment or note to select once `child_key` is gone: the one below it, else the one
 /// above it.
-fn row_after_removal(st: &AppState, parent_key: &str, child_key: &str) -> Option<(String, String)> {
+pub(crate) fn row_after_removal(st: &AppState, parent_key: &str, child_key: &str) -> Option<(String, String)> {
     let children = st.item_children.get(parent_key)?;
     let at = children.iter().position(|c| c.key == child_key)?;
     let next = children.get(at + 1).or_else(|| children.get(at.checked_sub(1)?))?;

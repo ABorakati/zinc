@@ -170,6 +170,7 @@ pub use zn_wasm_runtime::{EventOutcome, PluginEventReport};
 mod plugin_columns;
 pub use plugin_columns::is_plugin_column_id;
 pub mod menus_extra;
+pub mod child_menu;
 mod proxies;
 mod read_state;
 pub(crate) mod trash_files;

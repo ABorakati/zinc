@@ -130,6 +130,8 @@ pub enum ExtraAction {
         title: String,
         parent_key: String,
     },
+    /// Open the file of one attachment in the app that the computer uses for it.
+    OpenInDefaultApp(String),
     AddToCollection {
         keys: Vec<String>,
         collection: String,
@@ -919,6 +921,7 @@ impl AppState {
             ExtraAction::OpenAttachment { key, title, parent_key } => {
                 self.open_attachment_tab(&key, &title, &parent_key, cx);
             }
+            ExtraAction::OpenInDefaultApp(key) => self.open_attachment_in_default_app(&key, cx),
             ExtraAction::AddToCollection { keys, collection } => {
                 self.add_items_to_collection(&keys, &collection, cx);
             }

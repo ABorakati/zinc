@@ -620,16 +620,7 @@ pub fn open_external_url_in_app(url: &str, cx: &gpui::App) -> Result<(), String>
     zn_ui_theme::platform::open_external_url_in_app(url, cx)
 }
 
-/// Platform-appropriate file manager display name for user-facing status toasts.
-pub fn file_manager_name() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "Explorer"
-    } else if cfg!(target_os = "macos") {
-        "Finder"
-    } else {
-        "Files"
-    }
-}
+pub use zn_ui_theme::platform::file_manager_name;
 
 pub fn reveal_in_file_manager(path: &str) -> Result<(), String> {
     let trimmed = path.trim();
