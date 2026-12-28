@@ -7,6 +7,8 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ## [Unreleased]
 
 ### Added
+- **Plugins can rename files:** a plugin that you allow to change files can give the file of an attachment a new name (`attachments.rename-file`). Files that Zinc leaves alone, such as those in Zotero's own folder, keep their names.
+- **Long file names:** renaming a file failed when the new name was long and in a script such as Chinese or Japanese. Zinc now shortens the name.
 - **Chinese title sample plugin** (#73, @Durees) lets you review a local Ollama translation and save it in Extra while keeping the original title.
 
 ### Changed
