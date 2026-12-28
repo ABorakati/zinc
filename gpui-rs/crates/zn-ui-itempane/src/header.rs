@@ -1528,7 +1528,7 @@ fn render_header_preview_stage(
                                     )),
                             ));
 
-                        let pager = (total_pages > 1 && show_controls).then(|| {
+                        let pager = (show_controls && !doc.sizes.is_empty()).then(|| {
                             page_arrows(
                                 "ip-header-preview",
                                 page_idx,

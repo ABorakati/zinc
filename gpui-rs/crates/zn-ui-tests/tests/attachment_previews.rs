@@ -196,7 +196,11 @@ impl Rig<'_> {
 
     /// Scroll the pane down to the long PDF.
     fn show_long_pdf(&mut self) {
-        let strip = self.cx.debug_bounds("ip-att-preview-strip-ATTLONG1").expect("the strip");
+        self.show_pdf("ip-att-preview-strip-ATTLONG1");
+    }
+
+    fn show_pdf(&mut self, strip: &'static str) {
+        let strip = self.cx.debug_bounds(strip).expect("the strip");
         let body = self.cx.debug_bounds("ip-scroll-body").expect("the pane");
         let down = f32::from(strip.top() - body.top());
         self.cx.read(|cx| self.view.read(cx).test_scroll_body(down));
@@ -974,6 +978,51 @@ fn the_arrows_turn_the_pages_of_the_preview(cx: &mut TestAppContext) {
     r.scroll_to(2.0 * page_h + 60.0);
     r.lock_scrolling(true);
     assert!((r.scrolled() - 2.0 * page_h).abs() < 1.0, "{}", r.scrolled());
+}
+
+#[gpui::test]
+fn a_pdf_with_one_page_has_the_page_number_and_the_lock_too(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let db = r._fixture.open_db().expect("open db");
+    db.execute("DELETE FROM items WHERE parent_key = ?1", &[text(PARENT)]).expect("no attachments");
+    drop(db);
+    let path = write_file(&r._fixture, "short.pdf", &make_pdf(1));
+    seed_attachment(&r._fixture, "ATTONE01", "application/pdf", "short.pdf", &path);
+    r.state.update(r.cx, |s, _| s.load_selected_detail_sync());
+    r.settle_n(6);
+
+    // The preview at the top of the pane, in both sizes. It ends small, with room for the preview under Files.
+    let mut widths = Vec::new();
+    for _ in 0..3 {
+        let preview = r.cx.debug_bounds("ip-header-preview").expect("the preview");
+        widths.push(preview.size.width);
+        r.cx.simulate_mouse_move(preview.center(), None, Modifiers::default());
+        r.settle();
+        for id in ["ip-header-preview-prev", "ip-header-preview-next"] {
+            assert!(r.cx.debug_bounds(id).is_some(), "{id}");
+        }
+        let size_button = r.cx.debug_bounds("ip-header-preview-expand").expect("the button").center();
+        r.cx.simulate_click(size_button, Modifiers::default());
+        r.settle_n(3);
+    }
+    assert_ne!(widths[0], widths[1], "small and large");
+
+    // The preview under Files: its arrows do nothing, and the lock works for all previews.
+    r.show_pdf("ip-att-preview-strip-ATTONE01");
+    let strip = r.cx.debug_bounds("ip-att-preview-strip-ATTONE01").expect("the strip");
+    r.cx.simulate_mouse_move(strip.center(), None, Modifiers::default());
+    r.settle();
+    for id in ["ip-att-preview-ATTONE01-prev", "ip-att-preview-ATTONE01-next"] {
+        let arrow = r.cx.debug_bounds(id).expect(id).center();
+        r.cx.simulate_click(arrow, Modifiers::default());
+        r.settle_n(2);
+        assert_eq!(r.cx.read(|cx| r.view.read(cx).test_pdf_preview_scroll("ATTONE01")), 0.0, "{id}");
+    }
+    let lock = r.cx.debug_bounds("ip-att-preview-lock-ATTONE01").expect("the lock").center();
+    r.cx.simulate_click(lock, Modifiers::default());
+    r.settle();
+    assert!(r.cx.read(|cx| r.state.read(cx).lock_preview_scrolling));
+    assert_eq!(r.cx.read(|cx| r.state.read(cx).reader_tabs.len()), 0);
 }
 
 #[gpui::test]

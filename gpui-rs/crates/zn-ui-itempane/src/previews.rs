@@ -2063,7 +2063,7 @@ fn render_pdf_card(
         cx,
     );
     let button_hover = theme.muted;
-    let lock_button = (show_controls && pages > 1).then(|| {
+    let lock_button = (show_controls && pages > 0).then(|| {
         div()
             .absolute()
             .top(px(8.))
@@ -2093,7 +2093,7 @@ fn render_pdf_card(
             )
     });
 
-    let arrows = (show_controls && pages > 1).then(|| {
+    let arrows = (show_controls && pages > 0).then(|| {
         let page_tops = lay.arrow_tops(top);
         let handle = handle.clone();
         page_arrows(
