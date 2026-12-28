@@ -7,8 +7,8 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ## [Unreleased]
 
 ### Fixed
+- **Editing keys in text fields:** on a Mac, `Cmd` or `Option` with the arrow keys, `Ctrl+A`, `Ctrl+E`, `Ctrl+D` and the other usual keys now work, also with `Shift` to select. `Ctrl+A` selected everything before and now goes to the start of the line; `Cmd+A` selects everything. On Windows and Linux, `Ctrl` with the arrow keys moves by word, and `Shift+Home` and `Shift+End` select.
 - **Long text in a field:** when you edit a long title or web address, the text now moves with the cursor. Before, the cursor left the field and you typed without seeing it.
-- **Editing keys in text fields:** on a Mac, `Cmd` or `Option` with the arrow keys, `Ctrl+A`, `Ctrl+E`, `Ctrl+D` and the other usual keys now work, also with `Shift` to select. On Windows and Linux, `Ctrl` with the arrow keys moves by word, and `Shift+Home` and `Shift+End` select.
 - **Undo while you type:** `Cmd+Z` (`Ctrl+Z` on Windows and Linux) now takes back your last change in a text field, and `Cmd+Shift+Z` (`Ctrl+Y`) brings it back. Before, these keys did nothing there.
 - **Linked files in your own base folder:** with a folder chosen under **Settings > Files & Storage > Linked attachment base directory**, or one set in Zotero, Zinc looked for linked files in another place and could not open them. Opening, previews, **Show File**, plugins and AI Chat now use that folder, and a change works at once.
 - **Attachments folder in Settings:** it named, and opened, a folder that Zinc does not use. It now shows where the files you add are stored.

@@ -1903,7 +1903,7 @@ impl ItemPaneView {
                 append_inline(&current, &token)
             }
         };
-        self.note_input.update(cx, |inp, cx| inp.set_text(updated, cx));
+        self.note_input.update(cx, |inp, cx| inp.replace_text(updated, cx));
         let fh = self.note_input.read(cx).focus_handle(cx);
         window.focus(&fh, cx);
         cx.notify();

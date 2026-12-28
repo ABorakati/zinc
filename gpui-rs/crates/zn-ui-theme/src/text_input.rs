@@ -9,7 +9,7 @@ use gpui::{
     prelude::*, px, relative, size,
 };
 
-use zn_richtext::editor::core::{next_word, prev_word};
+use zn_richtext::editor::core::{next_grapheme, next_word, prev_grapheme, prev_word};
 
 use crate::tokens::{ThemeTokens, is_macos_platform, with_alpha};
 
@@ -146,6 +146,7 @@ pub enum TextInputEvent {
 struct Snapshot {
     content: String,
     selected_range: Range<usize>,
+    selection_reversed: bool,
 }
 
 /// The last change, when the next one can belong to the same Undo step.
@@ -158,6 +159,8 @@ enum LastEdit {
 }
 
 const UNDO_STEPS: usize = 100;
+/// Every step is a copy of the text: a long note gets fewer of them.
+const UNDO_BYTES: usize = 4 * 1024 * 1024;
 
 /// Reusable single-line text input entity built directly on GPUI's `EntityInputHandler`.
 pub struct ZnTextInput {
@@ -170,6 +173,10 @@ pub struct ZnTextInput {
     undo_steps: Vec<Snapshot>,
     redo_steps: Vec<Snapshot>,
     last_edit: Option<LastEdit>,
+    /// The text before an input method began to compose.
+    before_composing: Option<Snapshot>,
+    /// "Select all" leaves the text where it is, unlike a selection that ends at the cursor.
+    selected_all: bool,
     /// Shaped lines as painted: (byte offset of the line start, line).
     last_lines: Vec<(usize, ShapedLine)>,
     last_first_line: usize,
@@ -201,6 +208,8 @@ impl ZnTextInput {
             undo_steps: Vec::new(),
             redo_steps: Vec::new(),
             last_edit: None,
+            before_composing: None,
+            selected_all: false,
             last_lines: Vec::new(),
             last_first_line: 0,
             last_line_h: px(18.),
@@ -305,15 +314,26 @@ impl ZnTextInput {
     }
 
     pub fn set_text(&mut self, value: impl Into<String>, cx: &mut Context<Self>) {
+        // Also for the same text: the field can show another item now.
+        self.forget_edits();
+        self.put_text(value.into(), cx);
+    }
+
+    /// Change the whole text for the person who edits it, who can undo it.
+    pub fn replace_text(&mut self, value: impl Into<String>, cx: &mut Context<Self>) {
         let v = value.into();
-        if self.content == v {
-            return;
-        }
-        self.content = v;
+        self.finish_composing();
+        self.remember_edit(&(0..self.content.len()), &v);
+        self.last_edit = None;
+        self.put_text(v, cx);
+    }
+
+    fn put_text(&mut self, text: String, cx: &mut Context<Self>) {
+        self.content = text;
         let len = self.content.len();
         self.selected_range = len..len;
+        self.selection_reversed = false;
         self.marked_range = None;
-        self.forget_edits();
         cx.notify();
     }
 
@@ -322,43 +342,68 @@ impl ZnTextInput {
         self.undo_steps.clear();
         self.redo_steps.clear();
         self.last_edit = None;
+        self.before_composing = None;
     }
 
     fn snapshot(&self) -> Snapshot {
-        Snapshot { content: self.content.clone(), selected_range: self.selected_range.clone() }
+        Snapshot {
+            content: self.content.clone(),
+            selected_range: self.selected_range.clone(),
+            selection_reversed: self.selection_reversed,
+        }
+    }
+
+    fn add_undo_step(&mut self, step: Snapshot) {
+        self.redo_steps.clear();
+        self.undo_steps.push(step);
+        let mut bytes: usize = self.undo_steps.iter().map(|s| s.content.len()).sum();
+        let mut old = 0;
+        while old + 1 < self.undo_steps.len() && (self.undo_steps.len() - old > UNDO_STEPS || bytes > UNDO_BYTES) {
+            bytes -= self.undo_steps[old].content.len();
+            old += 1;
+        }
+        self.undo_steps.drain(..old);
+    }
+
+    /// What an input method composed is one step, unless it was given up.
+    fn finish_composing(&mut self) {
+        self.marked_range = None;
+        if let Some(before) = self.before_composing.take().filter(|b| b.content != self.content) {
+            self.add_undo_step(before);
+            self.last_edit = None;
+        }
     }
 
     /// Remember the text before `new_text` replaces `range`. Typing a word is one step, and so is deleting letter by
     /// letter.
     fn remember_edit(&mut self, range: &Range<usize>, new_text: &str) {
+        if self.content[range.clone()] == *new_text {
+            return;
+        }
         let mut letters = new_text.chars();
         let one_letter = letters.next().is_some_and(|c| !c.is_whitespace()) && letters.next().is_none();
-        let edit = if range.is_empty() && one_letter {
+        let edit = if one_letter {
             Some(LastEdit::Typed(range.start + new_text.len()))
-        } else if new_text.is_empty() && self.content[range.clone()].chars().count() == 1 {
+        } else if new_text.is_empty() && next_grapheme(&self.content, range.start) == range.end {
             Some(LastEdit::Deleted(range.start))
         } else {
             None
         };
         let goes_on = match (self.last_edit, edit) {
-            (Some(LastEdit::Typed(at)), Some(LastEdit::Typed(_))) => at == range.start,
+            (Some(LastEdit::Typed(at)), Some(LastEdit::Typed(_))) => range.is_empty() && at == range.start,
             (Some(LastEdit::Deleted(at)), Some(LastEdit::Deleted(_))) => at == range.start || at == range.end,
             _ => false,
         };
         self.last_edit = edit;
-        self.redo_steps.clear();
         if !goes_on {
-            if self.undo_steps.len() == UNDO_STEPS {
-                self.undo_steps.remove(0);
-            }
-            self.undo_steps.push(self.snapshot());
+            self.add_undo_step(self.snapshot());
         }
     }
 
     fn restore(&mut self, step: Snapshot, cx: &mut Context<Self>) {
         self.content = step.content;
         self.selected_range = step.selected_range;
-        self.selection_reversed = false;
+        self.selection_reversed = step.selection_reversed;
         self.marked_range = None;
         self.last_edit = None;
         cx.emit(TextInputEvent::Changed(self.content.clone()));
@@ -366,6 +411,7 @@ impl ZnTextInput {
     }
 
     fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
+        self.finish_composing();
         if let Some(step) = self.undo_steps.pop() {
             self.redo_steps.push(self.snapshot());
             self.restore(step, cx);
@@ -373,6 +419,7 @@ impl ZnTextInput {
     }
 
     fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
+        self.finish_composing();
         if let Some(step) = self.redo_steps.pop() {
             self.undo_steps.push(self.snapshot());
             self.restore(step, cx);
@@ -382,6 +429,7 @@ impl ZnTextInput {
     /// Select all the text, so typing replaces it (as when Find opens again on its last search).
     pub fn select_all_text(&mut self, cx: &mut Context<Self>) {
         self.selected_range = 0..self.content.len();
+        self.selected_all = true;
         self.selection_reversed = false;
         self.marked_range = None;
         cx.notify();
@@ -405,21 +453,11 @@ impl ZnTextInput {
     }
 
     fn previous_boundary(&self, offset: usize) -> usize {
-        let clamped = self.clamp_char_boundary(offset);
-        self.content[..clamped]
-            .char_indices()
-            .next_back()
-            .map(|(i, _)| i)
-            .unwrap_or(0)
+        prev_grapheme(&self.content, self.clamp_char_boundary(offset))
     }
 
     fn next_boundary(&self, offset: usize) -> usize {
-        let clamped = self.clamp_char_boundary(offset);
-        self.content[clamped..]
-            .char_indices()
-            .nth(1)
-            .map(|(i, _)| clamped + i)
-            .unwrap_or(self.content.len())
+        next_grapheme(&self.content, self.clamp_char_boundary(offset))
     }
 
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -430,6 +468,7 @@ impl ZnTextInput {
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
+        self.selected_all = false;
         let offset = self.clamp_char_boundary(offset);
         if self.selection_reversed {
             self.selected_range.start = offset;
@@ -586,6 +625,7 @@ impl ZnTextInput {
     fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
         self.move_to(0, cx);
         self.select_to(self.content.len(), cx);
+        self.selected_all = true;
     }
 
     fn home(&mut self, _: &Home, _: &mut Window, cx: &mut Context<Self>) {
@@ -660,14 +700,13 @@ impl ZnTextInput {
     }
 
     fn replace(&mut self, range: Range<usize>, new_text: &str, cx: &mut Context<Self>) {
-        // While an input method composes a text, only the start of it is a step.
         if self.marked_range.is_none() {
             self.remember_edit(&range, new_text);
         }
         self.content.replace_range(range.clone(), new_text);
         let new_pos = range.start + new_text.len();
         self.selected_range = new_pos..new_pos;
-        self.marked_range = None;
+        self.finish_composing();
         cx.emit(TextInputEvent::Changed(self.content.clone()));
         cx.notify();
     }
@@ -783,7 +822,7 @@ impl EntityInputHandler for ZnTextInput {
     }
 
     fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
-        self.marked_range = None;
+        self.finish_composing();
     }
 
     fn replace_text_in_range(
@@ -817,8 +856,7 @@ impl EntityInputHandler for ZnTextInput {
             .unwrap_or(self.selected_range.clone());
 
         if self.marked_range.is_none() {
-            self.remember_edit(&range, new_text);
-            self.last_edit = None;
+            self.before_composing = Some(self.snapshot());
         }
         self.content = format!(
             "{}{}{}",
@@ -829,7 +867,7 @@ impl EntityInputHandler for ZnTextInput {
         if !new_text.is_empty() {
             self.marked_range = Some(range.start..range.start + new_text.len());
         } else {
-            self.marked_range = None;
+            self.finish_composing();
         }
         self.selected_range = new_selected_range_utf16
             .as_ref()
@@ -910,9 +948,10 @@ enum Follow {
 
 /// Where a text of `width` starts in a field of width `view`, when it started at `before` until now.
 fn text_offset(before: Pixels, width: Pixels, view: Pixels, rtl: bool, follow: Follow) -> Pixels {
+    // The caret needs room behind the last letter.
     let last = view - width - CARET_WIDTH;
     if last >= px(0.) {
-        return if rtl { view - width } else { px(0.) };
+        return if rtl { last } else { px(0.) };
     }
     let offset = match follow {
         Follow::Start => if rtl { last } else { px(0.) },
@@ -1056,7 +1095,7 @@ impl Element for TextElement {
         };
         let follow = if !input.focus_handle.is_focused(window) {
             Follow::Start
-        } else if !empty && selected_range == (0..input.content.len()) {
+        } else if !empty && input.selected_all && selected_range == (0..input.content.len()) {
             Follow::Nothing
         } else {
             Follow::Caret(caret)
@@ -1348,7 +1387,7 @@ mod tests {
         // A text that got shorter leaves no gap at the end, and one that fits does not move.
         assert_eq!(f32::from(text_offset(px(-401.5), px(120.), px(100.), false, Follow::Caret(px(120.)))), -21.5);
         assert_eq!(f32::from(text_offset(px(-401.5), px(80.), px(100.), false, Follow::Caret(px(80.)))), 0.);
-        assert_eq!(f32::from(text_offset(px(0.), px(80.), px(100.), true, Follow::Caret(px(0.)))), 20.);
+        assert_eq!(f32::from(text_offset(px(0.), px(80.), px(100.), true, Follow::Caret(px(0.)))), 18.5);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1476,6 +1515,12 @@ mod tests {
                 ("cmd-a", "[one two]"),
                 ("x", "x|"),
                 ("cmd-z", "[one two]"),
+                // A word that replaces a selection is one step too.
+                ("h i", "hi|"),
+                ("cmd-z", "[one two]"),
+                // The same text again is no step.
+                ("cmd-shift-z", "hi|"),
+                ("cmd-z", "[one two]"),
                 // A new change ends the redo.
                 ("home", "|one two"),
                 ("a", "a|one two"),
@@ -1489,9 +1534,58 @@ mod tests {
             // The next text of the field does not go back to this one.
             press(&input, cx, &[("c", "c|one two")]);
             input.update(cx, |i, cx| i.set_text("three", cx));
-            press(&input, cx, &[("cmd-z", "three|"), ("d", "threed|")]);
-            input.update(cx, |i, _| i.forget_edits());
+            press(&input, cx, &[("cmd-z", "three|"), ("d", "threed|"), ("home", "|threed")]);
+            // Also when the next item has the same text.
+            input.update(cx, |i, cx| i.set_text("threed", cx));
             press(&input, cx, &[("cmd-z", "threed|"), ("cmd-shift-z", "threed|")]);
+            // A button that changes the text can be undone.
+            input.update(cx, |i, cx| i.replace_text("**threed**", cx));
+            press(&input, cx, &[("cmd-z", "threed|"), ("cmd-shift-z", "**threed**|")]);
+        }
+
+        #[gpui::test]
+        fn undo_keeps_the_side_from_which_a_text_was_selected(cx: &mut TestAppContext) {
+            let (input, cx) = field(cx, "one two", true);
+            press(&input, cx, &[
+                ("alt-shift-left", "one [two]"),
+                ("x", "one x|"),
+                ("cmd-z", "one [two]"),
+                ("shift-left", "one[ two]"),
+            ]);
+        }
+
+        #[gpui::test]
+        fn a_long_text_gets_fewer_undo_steps(cx: &mut TestAppContext) {
+            let (input, cx) = field(cx, "", true);
+            input.update(cx, |i, cx| {
+                for letter in ["a", "b", "c", "d", "e", "f"] {
+                    i.replace_text(letter.repeat(UNDO_BYTES / 4), cx);
+                }
+                assert_eq!(i.undo_steps.len(), 4);
+                i.replace_text("g".repeat(UNDO_BYTES * 2), cx);
+                i.replace_text("", cx);
+                assert_eq!(i.undo_steps.len(), 1);
+                i.set_text("", cx);
+                for n in 0..UNDO_STEPS * 2 {
+                    i.replace_text(n.to_string(), cx);
+                }
+                assert_eq!(i.undo_steps.len(), UNDO_STEPS);
+                i.set_text("", cx);
+            });
+        }
+
+        #[gpui::test]
+        fn a_letter_of_several_characters_is_one_letter(cx: &mut TestAppContext) {
+            // A family of three, and an "e" with a separate accent.
+            let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+            let (input, cx) = field(cx, &format!("a{family}e\u{301}"), true);
+            press(&input, cx, &[
+                ("left", &format!("a{family}|e\u{301}")),
+                ("left", &format!("a|{family}e\u{301}")),
+                ("delete", "a|e\u{301}"),
+                ("end", "ae\u{301}|"),
+                ("backspace", "a|"),
+            ]);
         }
 
         #[gpui::test]
@@ -1504,7 +1598,15 @@ mod tests {
                     i.replace_text_in_range(None, "é", window, cx);
                 });
             });
-            press(&input, cx, &[("cmd-z", "a|"), ("cmd-shift-z", "aé|")]);
+            press(&input, cx, &[("cmd-z", "a|"), ("cmd-shift-z", "aé|"), ("cmd-z", "a|")]);
+            // One that is given up is no step, and leaves the redo.
+            cx.update(|window, cx| {
+                input.update(cx, |i, cx| {
+                    i.replace_and_mark_text_in_range(None, "´", None, window, cx);
+                    i.replace_and_mark_text_in_range(None, "", None, window, cx);
+                });
+            });
+            press(&input, cx, &[("cmd-shift-z", "aé|"), ("cmd-z", "a|"), ("cmd-z", "a|")]);
         }
 
         #[gpui::test]
@@ -1559,6 +1661,12 @@ mod tests {
             cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
             cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
             assert_eq!(cx.read(|cx| input.read(cx).cursor_offset()), index);
+            // "Select all" does not move the text; a selection up to the end shows the end.
+            cx.simulate_keystrokes("home cmd-a");
+            assert_eq!(caret(cx).1, 0.);
+            cx.simulate_keystrokes("home shift-end");
+            let (x, offset, width) = caret(cx);
+            assert!(offset < 0. && (0.0..=width).contains(&x), "shift-end: {x} {offset} {width}");
             // Without the focus, the field shows the start of its text.
             cx.update(|window, cx| window.blur(cx));
             cx.run_until_parked();

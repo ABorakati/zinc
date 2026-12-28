@@ -814,7 +814,10 @@ impl NoteSession {
         self.source_is_html = is_html;
         self.source_loaded_text = text.clone();
         source_input.update(cx, |inp, cx| {
-            inp.set_text(text, cx);
+            // A save while somebody types changes nothing here, and keeps the cursor.
+            if inp.text() != text {
+                inp.set_text(text, cx);
+            }
         });
     }
 
