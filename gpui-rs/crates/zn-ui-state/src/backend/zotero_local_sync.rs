@@ -775,8 +775,9 @@ fn run_worker(cfg: WorkerConfig, rx: mpsc::Receiver<Command>, shared: Arc<Shared
                 let result = back_up().and_then(|_| svc.sync_now(&db)).map(|_| ());
                 let running = run_probe(cfg.probe);
                 let files = zotero_stamps(&cfg.data_dir);
-                let outbox = outbox_stamp(&db);
+                // Before the query, so that an edit made in between is found on the next tick.
                 seen_local_files = local_db_stamps(&cfg.db_path);
+                let outbox = outbox_stamp(&db);
                 // Capture post-sync stamps BEFORE publishing idle status so an edit or Zotero
                 // write triggered immediately after the caller observes completion is never
                 // swallowed into `seen_outbox` / `seen_files`.
@@ -802,8 +803,8 @@ fn run_worker(cfg: WorkerConfig, rx: mpsc::Receiver<Command>, shared: Arc<Shared
                 let running = run_probe(cfg.probe);
                 if on {
                     let files = zotero_stamps(&cfg.data_dir);
-                    let outbox = outbox_stamp(&db);
                     seen_local_files = local_db_stamps(&cfg.db_path);
+                    let outbox = outbox_stamp(&db);
                     pulled_files = last_read_was_clean(&db).then_some(files);
                     seen_files = files;
                     seen_outbox = outbox;
@@ -898,9 +899,9 @@ fn run_worker(cfg: WorkerConfig, rx: mpsc::Receiver<Command>, shared: Arc<Shared
             if pull_due.is_none() && pulled_files == Some(files_before) {
                 pulled_files = Some(files_after);
             }
+            seen_local_files = local_db_stamps(&cfg.db_path);
             let outbox_after = outbox_stamp(&db);
             seen_outbox = outbox_after;
-            seen_local_files = local_db_stamps(&cfg.db_path);
             if result.is_ok() && !running_now && outbox_after.1 > 0 && push_due.is_none() {
                 push_due = Some(Instant::now() + CHANGE_DEBOUNCE);
             }

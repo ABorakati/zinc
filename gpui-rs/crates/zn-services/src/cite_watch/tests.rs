@@ -368,6 +368,26 @@ fn nothing_is_written_after_a_running_service_was_told_to_stop_watching() {
     assert!(at_removal < notes.len(), "all notes were done before the folder was removed");
 }
 
+/// The thread starts before the service knows whom to tell.
+#[test]
+fn what_happened_before_somebody_listens_is_not_missed() {
+    let bench = Bench::new();
+    let service = CiteWatchService::start(
+        bench.dir.join("library.sqlite"),
+        Arc::new(CiteRuntime::new()),
+        bench.dir.join("watch.lock"),
+        bench.dir.join("originals"),
+        CiteWatchConfig::default(),
+    )
+    .unwrap();
+    let news = Arc::<zn_base::wake_signal::WakeSignal>::default();
+    let activity = Arc::<zn_engine_ctl::engine_activity::EngineActivity>::default();
+    activity.tell_with(Arc::clone(&news));
+    let seen = news.seen();
+    service.tell(activity);
+    assert_ne!(news.seen(), seen);
+}
+
 /// A drive that stops answering holds up the thread for as long as it likes, but not the window.
 #[test]
 fn removing_and_closing_do_not_wait_for_a_stuck_drive() {

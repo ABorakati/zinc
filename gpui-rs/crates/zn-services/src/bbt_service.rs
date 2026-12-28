@@ -1187,6 +1187,7 @@ impl AutoExportScheduler {
                 lock_linked, poll_live_bib_disk_only,
             };
 
+            self.bidirectional_complete = false; // until all of them were looked at
             let rows = db.query_rows("SELECT * FROM bbt_autoexport ORDER BY id", &[])?;
 
             let mut active_ids = BTreeSet::new();
@@ -1218,7 +1219,6 @@ impl AutoExportScheduler {
             self.live_sessions.retain(|id, _| active_ids.contains(id));
             self.paused.retain(|id| active_ids.contains(id));
             if active_rows.is_empty() {
-                self.bidirectional_complete = false;
                 return Ok(Vec::new());
             }
 

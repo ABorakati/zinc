@@ -1103,12 +1103,14 @@ mod native {
             Ok(Self { shared, ended })
         }
 
-        /// Watch what `config` says. Once this returns, nothing it leaves out is written to.
-        /// Tells `activity` whenever watched-document status or updates change.
+        /// Tells `activity` whenever watched-document status or updates change, and now, because
+        /// the first ones may be there already.
         pub fn tell(&self, activity: Arc<zn_engine_ctl::engine_activity::EngineActivity>) {
-            let _ = self.shared.activity.set(activity);
+            let _ = self.shared.activity.set(Arc::clone(&activity));
+            activity.tell();
         }
 
+        /// Watch what `config` says. Once this returns, nothing it leaves out is written to.
         pub fn configure(&self, config: CiteWatchConfig) {
             self.shared.gate.set(&config);
             self.shared.mailbox().config = Some(config);

@@ -1099,6 +1099,8 @@ fn launch_standalone_edge_sidebar(
     let quit_obs = explicit_quit.clone();
     let sync_scheduled = std::rc::Rc::new(std::cell::Cell::new(false));
     let window_check = WindowCheck::new(app_state.read(cx).window_news(), cx);
+    let check_input = window_check.clone();
+    cx.observe_input(move || check_input.used()).detach();
     let check_obs = window_check.clone();
     cx.observe(&app_state, move |_state, cx| {
         check_obs.used();

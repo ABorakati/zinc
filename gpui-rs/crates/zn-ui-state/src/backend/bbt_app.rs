@@ -486,7 +486,9 @@ impl AppState {
                         st.key_check_ended(keys_stuck, cx);
                         st.bbt.cached_has_auto_exports = Some(has_auto_exports);
                         st.bbt.cached_auto_pin_enabled = Some(auto_pin_enabled);
-                        st.bbt.last_bg_db_stamp = stamp;
+                        // Keys that could not be made, for example because the library was busy, are
+                        // tried again even when nothing changes.
+                        st.bbt.last_bg_db_stamp = stamp.filter(|_| !keys_stuck);
                         if keys_changed {
                             st.services.acknowledge_db_self_write();
                             st.item_pane_changed();
