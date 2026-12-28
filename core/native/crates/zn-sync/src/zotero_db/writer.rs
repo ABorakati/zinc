@@ -2482,6 +2482,24 @@ mod native_writer {
         opts: ZoteroDbOptions,
     }
 
+    /// Zotero raises this number when a program that does not know the new format would damage it, and
+    /// then refuses to open the library in older versions of itself (`_maxCompatibility` in its schema.js).
+    /// Raise it only after checking the writer against that Zotero.
+    const KNOWN_COMPATIBILITY: i64 = 9;
+
+    fn check_format(conn: &Connection) -> CoreResult<()> {
+        let found = conn.query_row("SELECT version FROM version WHERE schema = 'compatibility'", [], |r| r.get::<_, i64>(0));
+        let why = match found {
+            Ok(n) if n <= KNOWN_COMPATIBILITY => return Ok(()),
+            Ok(n) => format!("Zotero's library has a newer format ({n}) than this version of Zinc knows"),
+            Err(e) if is_busy_error_msg(&e.to_string()) => return Err(zotero_locked_error()),
+            Err(_) => "Zinc cannot tell which format Zotero's library has".to_owned(),
+        };
+        Err(CoreError::Unsupported(format!(
+            "{why}, so it did not write into it. Update Zinc, then press Sync now."
+        )))
+    }
+
     impl ZoteroDbWriter {
         pub fn new(opts: ZoteroDbOptions) -> Self {
             let data_dir = opts
@@ -2631,6 +2649,7 @@ mod native_writer {
                 return Err(CoreError::Sql(msg));
             }
 
+            check_format(&conn)?;
             let backup_path = self.backup(&conn)?;
 
             let ft_path = join_path(&self.data_dir, &["fulltext.sqlite"]);
@@ -2654,6 +2673,8 @@ mod native_writer {
                 let _ = conn.execute_batch("ROLLBACK");
                 return Err(zotero_locked_error());
             }
+            // Again, because Zotero may have run and upgraded its library during the backup.
+            check_format(&conn)?;
 
             let backend = ConnBackend { conn };
             let mut files = NativeFileOps::new(self.data_dir.clone());
@@ -2750,6 +2771,8 @@ mod tests {
                         filesEditable INT DEFAULT 1, version INT DEFAULT 0, storageVersion INT DEFAULT 0,
                         lastSync INT DEFAULT 0, archived INT DEFAULT 0, clientVersion INT DEFAULT 0
                     );
+                    CREATE TABLE version (schema TEXT PRIMARY KEY, version INT NOT NULL);
+                    INSERT INTO version VALUES ('userdata', 131), ('compatibility', 9);
                     CREATE TABLE itemTypesCombined (itemTypeID INTEGER PRIMARY KEY, typeName TEXT NOT NULL UNIQUE, display INT DEFAULT 2, custom INT DEFAULT 0);
                     CREATE TABLE fieldsCombined (fieldID INTEGER PRIMARY KEY, fieldName TEXT NOT NULL UNIQUE, label TEXT, custom INT DEFAULT 0);
                     CREATE TABLE itemTypeFieldsCombined (itemTypeID INT NOT NULL, fieldID INT NOT NULL, hide INT DEFAULT 0, orderIndex INT DEFAULT 0, PRIMARY KEY (itemTypeID, fieldID));
@@ -3061,6 +3084,33 @@ mod tests {
         assert!(missing.iter().any(|d| d.entity_type == EntityType::Item && d.key == "ART00001"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_library_in_an_unknown_format_is_not_written() {
+        let write = [ZoteroWrite {
+            entity_type: EntityType::Collection,
+            op: WriteOp::Upsert,
+            key: "COLLA001".into(),
+            data: Some(obj(json!({ "name": "New", "parentCollection": false }))),
+            file: None,
+            baseline: None,
+        }];
+        for (change, says) in [
+            ("UPDATE version SET version = 10 WHERE schema = 'compatibility'", "newer format (10)"),
+            ("DELETE FROM version WHERE schema = 'compatibility'", "cannot tell"),
+            ("DROP TABLE version", "cannot tell"),
+        ] {
+            let dir = create_minimal_zotero_dir();
+            let file = dir.join("zotero.sqlite");
+            Connection::open(&file).unwrap().execute_batch(change).unwrap();
+            let before = std::fs::read(&file).unwrap();
+            let refused = ZoteroDbWriter::new(opts(&dir)).apply(&write).unwrap_err().to_string();
+            assert!(refused.contains(says), "{change}: {refused}");
+            assert_eq!(std::fs::read(&file).unwrap(), before, "{change}");
+            assert!(!dir.join("zotero-next-backups").exists(), "no copy for a write that cannot happen");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

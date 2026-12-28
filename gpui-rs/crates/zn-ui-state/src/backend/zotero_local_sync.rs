@@ -408,7 +408,7 @@ fn friendly_error(raw: &str) -> String {
     if lower.contains("locked") || lower.contains("busy") {
         "Zotero has its database locked. Close Zotero to let Zinc write changes into it.".to_owned()
     } else {
-        raw.to_owned()
+        raw.strip_prefix("unsupported: ").unwrap_or(raw).to_owned()
     }
 }
 

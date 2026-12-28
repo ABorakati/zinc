@@ -40,6 +40,8 @@ CREATE TABLE libraries (
     filesEditable INT DEFAULT 1, version INT DEFAULT 0, storageVersion INT DEFAULT 0,
     lastSync INT DEFAULT 0, archived INT DEFAULT 0, clientVersion INT DEFAULT 0
 );
+CREATE TABLE version (schema TEXT PRIMARY KEY, version INT NOT NULL);
+INSERT INTO version VALUES ('userdata', 131), ('compatibility', 9);
 CREATE TABLE itemTypesCombined (itemTypeID INTEGER PRIMARY KEY, typeName TEXT NOT NULL UNIQUE, display INT DEFAULT 2, custom INT DEFAULT 0);
 CREATE VIEW itemTypes AS SELECT itemTypeID, typeName FROM itemTypesCombined;
 CREATE TABLE fieldsCombined (fieldID INTEGER PRIMARY KEY, fieldName TEXT NOT NULL UNIQUE, label TEXT, custom INT DEFAULT 0);
