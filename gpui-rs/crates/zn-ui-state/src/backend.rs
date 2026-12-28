@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
 #[cfg(target_arch = "wasm32")]
 use std::sync::atomic::{AtomicI64, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
@@ -325,6 +326,10 @@ pub struct AppState {
     /// A background render of those sections is running.
     #[cfg(not(target_arch = "wasm32"))]
     plugin_sections_rendering: bool,
+    /// Counts the changes that plugins make to the library (`PluginHostContext::library_writes`).
+    plugin_library_writes: Arc<AtomicU64>,
+    /// The count when the list was last brought up to date.
+    plugin_library_writes_seen: u64,
     plugin_columns: plugin_columns::PluginColumnsState,
     services: ServicesManager,
 
@@ -926,6 +931,7 @@ fn build_plugin_host_context(
     is_demo: bool,
     attachments_base_dir: Option<&str>,
     cite_runtime: Arc<CiteRuntime>,
+    library_writes: Arc<AtomicU64>,
 ) -> PluginHostContext {
     let db_opt = if is_demo || db_path.trim().is_empty() || db_path == ":memory:" {
         None
@@ -936,7 +942,9 @@ fn build_plugin_host_context(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
-    PluginHostContext::new(db_opt, cite_runtime, att_opt, None)
+    let mut context = PluginHostContext::new(db_opt, cite_runtime, att_opt, None);
+    context.library_writes = library_writes;
+    context
 }
 
 fn has_suffix_ignore_case(s: &str, suffix: &str) -> bool {
@@ -1428,6 +1436,7 @@ impl AppState {
         };
 
         let defer_services = fast_boot && !is_demo;
+        let plugin_library_writes = Arc::<AtomicU64>::default();
         let (cite_runtime, translators, plugin_host, services) = {
             let _span = TraceSpan::start("services_runtime_init", "")
                 .with_slow_warn(Duration::from_millis(50));
@@ -1445,6 +1454,7 @@ impl AppState {
                 is_demo,
                 attachments_base_dir.as_deref(),
                 Arc::clone(&cite_runtime),
+                Arc::clone(&plugin_library_writes),
             );
             let (plugin_host, services) = if defer_services {
                 let mut ph = PluginHostRuntime::empty();
@@ -1561,6 +1571,8 @@ impl AppState {
             plugin_sections_stale: false,
             #[cfg(not(target_arch = "wasm32"))]
             plugin_sections_rendering: false,
+            plugin_library_writes,
+            plugin_library_writes_seen: 0,
             plugin_columns: Default::default(),
             services,
             active_tab: ActiveTab::Library,
@@ -2797,6 +2809,7 @@ impl AppState {
         let reader_host = self.plugin_reader_host.clone();
         let pump_signal = Arc::clone(&self.plugin_pump_signal);
         let window_news = Arc::clone(&self.window_news);
+        let plugin_library_writes = Arc::clone(&self.plugin_library_writes);
         let (tx, rx) = mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("zn-bg-services".into())
@@ -2813,6 +2826,7 @@ impl AppState {
                     is_demo,
                     attachments_base_dir.as_deref(),
                     Arc::clone(&cite_runtime),
+                    plugin_library_writes,
                 ));
                 let _ = ph.start_enabled_plugins();
                 // File types that plugins open in the reader (DjVu, ...), kept current from now on.
@@ -6262,7 +6276,11 @@ impl AppState {
         // 2. Check outside-DB-change file watcher.
         if !self.is_standalone_bib() && self.services.external_db_changed() {
             self.reload_changed_library(cx);
-            self.toast("Library updated externally", None, ToastKind::Info, cx);
+            // A plugin writes through its own connection, but it is part of Zinc.
+            let by_plugins = self.plugin_library_writes.load(std::sync::atomic::Ordering::Acquire);
+            if std::mem::replace(&mut self.plugin_library_writes_seen, by_plugins) == by_plugins {
+                self.toast("Library updated externally", None, ToastKind::Info, cx);
+            }
         }
 
         // 3. Sync interactive conflict queue.
@@ -9100,6 +9118,7 @@ mod tests {
                         id: "refresh".into(),
                         label: "Refresh".into(),
                         primary: true,
+                        disabled: true,
                     },
                 ],
             },
@@ -9108,6 +9127,7 @@ mod tests {
         let parsed_val: Value = serde_json::from_str(&raw).expect("valid JSON");
         assert_eq!(parsed_val["root"]["direction"], "row");
         assert_eq!(parsed_val["root"]["children"][1]["look"], "primary");
+        assert_eq!(parsed_val["root"]["children"][1]["disabled"], true);
 
         let roundtrip: PluginUiTree =
             serde_json::from_str(&raw).expect("roundtrips to PluginUiTree");
