@@ -36,7 +36,7 @@ gh secret set ZN_UPDATE_KEY -R ABorakati/zinc < release-key.private.json
 
 1. Check that `main` is green in CI (`gpui-rs.yml`, `ci.yml`, `deny.yml`) and run the checks in [Testing](testing.md).
 2. Write the [release notes](#release-notes).
-3. Build candidate packages and look at them: `gh workflow run gpui-rs.yml -f version=<version>`. Install the candidate from the run's artifacts and use it.
+3. Build candidate packages and look at them: `gh workflow run gpui-rs.yml -f version=<version>`. Install the candidate from the run's artifacts and use it. Compare its speed and memory with the last release: opening Zinc, scrolling, selecting, search and opening a PDF ([Benchmarks](../../CONTRIBUTING.md#benchmarks)).
 4. Tag that commit `v<version>` and publish the GitHub release. The release runs build and attach the files.
 5. Check that both workflows passed and every file above is on the release.
 6. Update `version` and `released` in `website/src/lib/release.ts` (also `webVersion` when the release has the Chrome package, and `firefoxWebVersion` when it has the signed Firefox one), then push. `web.yml` publishes the site.
