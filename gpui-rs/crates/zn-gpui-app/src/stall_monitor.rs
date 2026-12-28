@@ -5,8 +5,8 @@
 //! across Windows, macOS, and Linux.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::thread::{self, Thread};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use gpui::App;
@@ -16,36 +16,58 @@ const STALL_THRESHOLD: Duration = Duration::from_millis(100);
 /// Ignore multi-minute jumps caused by OS sleep/hibernate or a paused debugger.
 const MAX_REPORTED_STALL: Duration = Duration::from_secs(30);
 
-static MONITOR: OnceLock<Thread> = OnceLock::new();
-static RESTING: AtomicBool = AtomicBool::new(false);
+struct RestState {
+    resting: Mutex<bool>,
+    changed: Condvar,
+}
+
+static REST: RestState = RestState {
+    resting: Mutex::new(false),
+    changed: Condvar::new(),
+};
 
 /// Pauses the monitor while nobody uses the app. When that ends, it probes at once.
 pub(crate) fn set_resting(resting: bool) {
-    let was_resting = RESTING.swap(resting, Ordering::SeqCst);
-    if was_resting && !resting && let Some(monitor) = MONITOR.get() {
-        monitor.unpark();
+    let mut guard = REST.resting.lock().unwrap_or_else(PoisonError::into_inner);
+    if *guard != resting {
+        *guard = resting;
+        if !resting {
+            REST.changed.notify_all();
+        }
     }
 }
 
 /// Probes GPUI's foreground executor from a background thread.
 pub(crate) fn start(cx: &App, quit_flag: Arc<AtomicBool>) {
     let fg = cx.foreground_executor().to_send();
-    let thread = thread::Builder::new()
+    let _ = thread::Builder::new()
         .name("zinc-stall-monitor".into())
         .spawn(move || {
             let gate = Arc::new((Mutex::new(0u64), Condvar::new()));
             let mut seq = 0u64;
 
             loop {
-                if RESTING.load(Ordering::SeqCst) {
-                    thread::park();
-                } else {
-                    thread::sleep(PROBE_INTERVAL);
+                {
+                    let mut resting = REST.resting.lock().unwrap_or_else(PoisonError::into_inner);
+                    if *resting {
+                        while *resting && !quit_flag.load(Ordering::Relaxed) {
+                            resting = REST
+                                .changed
+                                .wait(resting)
+                                .unwrap_or_else(PoisonError::into_inner);
+                        }
+                        if quit_flag.load(Ordering::Relaxed) {
+                            break;
+                        }
+                    } else {
+                        drop(resting);
+                        thread::sleep(PROBE_INTERVAL);
+                    }
                 }
                 if quit_flag.load(Ordering::Relaxed) {
                     break;
                 }
-                if RESTING.load(Ordering::SeqCst) {
+                if *REST.resting.lock().unwrap_or_else(PoisonError::into_inner) {
                     continue;
                 }
                 seq = seq.wrapping_add(1);
@@ -87,7 +109,4 @@ pub(crate) fn start(cx: &App, quit_flag: Arc<AtomicBool>) {
                 }
             }
         });
-    if let Ok(thread) = thread {
-        let _ = MONITOR.set(thread.thread().clone());
-    }
 }
