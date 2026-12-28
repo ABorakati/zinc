@@ -13,6 +13,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Chinese title sample plugin** (#73, @Durees) lets you review a local Ollama translation and save it in Extra while keeping the original title.
 
 ### Changed
+- **Less battery and disk use while Zinc is idle:** Better BibTeX, two-way `.bib` auto-exports, watched documents, local Zotero sync and the edge citation sidebar no longer wake Zinc or open the library database again and again when nothing has changed.
 - **Moving through papers with one section in view (#64, @alberti42):** each paper you select now starts at the top of the section whose tab is highlighted in the item pane, whether you clicked the tab or scrolled there. A click on a tab, such as **Tags** or **Related**, brings its section to the very top. Before, the last sections often stopped halfway, and each paper showed a different place.
 - **The top of the item pane keeps its size (#64, @alberti42):** once you make the preview small or large, it stays so for the next papers. Before, it went back to its starting size with each paper.
 - **Your own height for the PDF preview (#69, @alberti42):** the expand button on the preview in the item pane now shows the whole first page. A new button, **Fit height to page**, appears when a paper leaves too little or too much room for the page. Zinc keeps this height, or the one you drag the line below the preview to, when you click or edit below it, select other papers, or restart Zinc. A double-click on the line goes back to the standard height.

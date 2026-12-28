@@ -102,6 +102,65 @@ struct BbtRefreshJob {
     rx: mpsc::Receiver<BbtRefreshMsg>,
 }
 
+/// File size and modification time of the database and its WAL journal, used to skip opening a
+/// background SQLite connection when nothing on disk has changed.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DbFileStamp {
+    main: (bool, u64, Option<std::time::SystemTime>),
+    wal: (bool, u64, Option<std::time::SystemTime>),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl DbFileStamp {
+    fn read(db_path: &str) -> Option<Self> {
+        let trimmed = db_path.trim();
+        if trimmed.is_empty() || trimmed == ":memory:" {
+            return None;
+        }
+        let stamp_one = |path: &std::path::Path| match std::fs::metadata(path) {
+            Ok(meta) => (true, meta.len(), meta.modified().ok()),
+            Err(_) => (false, 0, None),
+        };
+        let mut wal = std::ffi::OsString::from(trimmed);
+        wal.push("-wal");
+        Some(Self {
+            main: stamp_one(std::path::Path::new(trimmed)),
+            wal: stamp_one(std::path::Path::new(&wal)),
+        })
+    }
+}
+
+/// Decides whether the background BBT check needs to open a SQLite connection right now.
+#[cfg(not(target_arch = "wasm32"))]
+fn bg_bbt_check_due(
+    last_bg_tick: Option<Instant>,
+    cached_has_auto_exports: Option<bool>,
+    cached_auto_pin_enabled: Option<bool>,
+    rev_changed: bool,
+    export_due: bool,
+    now_elapsed: Duration,
+    db_changed: impl FnOnce() -> bool,
+) -> (bool, bool) {
+    if last_bg_tick.is_none()
+        || rev_changed
+        || export_due
+        || cached_has_auto_exports.is_none()
+        || cached_auto_pin_enabled.is_none()
+    {
+        return (true, false);
+    }
+    if now_elapsed < BBT_IDLE_POLL_INTERVAL {
+        return (false, false);
+    }
+    // Auto-pin compares `date_modified` against current wall-clock time, so re-check on the
+    // idle cadence even if the database file has not changed since the last tick.
+    if cached_auto_pin_enabled == Some(true) || db_changed() {
+        return (true, false);
+    }
+    (false, true)
+}
+
 /// What the app remembers between polls about Better BibTeX.
 #[derive(Default)]
 pub struct BbtAppState {
@@ -134,6 +193,8 @@ pub struct BbtAppState {
     #[cfg(not(target_arch = "wasm32"))]
     last_bg_tick: Option<Instant>,
     #[cfg(not(target_arch = "wasm32"))]
+    last_bg_db_stamp: Option<DbFileStamp>,
+    #[cfg(not(target_arch = "wasm32"))]
     last_seen_items_revision: u64,
     published_selection: Vec<String>,
     published_style: String,
@@ -152,6 +213,7 @@ impl BbtAppState {
         self.cached_has_auto_exports = None;
         self.cached_auto_pin_enabled = None;
         self.last_bg_tick = None;
+        self.last_bg_db_stamp = None;
     }
 }
 
@@ -294,18 +356,40 @@ impl AppState {
                 }
             }
 
-            // Throttle idle checks when no auto-exports or auto-pin delay are configured and
-            // nothing in the list changed, so steady-state scrolling does zero SQLite work.
+            // Skip opening a background SQLite connection while nothing changed and no scheduled
+            // auto-export deadline or auto-pin check is due.
             let cur_rev = self.list_rows_revision();
             let rev_changed = cur_rev != self.bbt.last_seen_items_revision;
-            let idle_only = self.bbt.cached_has_auto_exports == Some(false)
-                && self.bbt.cached_auto_pin_enabled == Some(false)
-                && !rev_changed;
-            let due = match self.bbt.last_bg_tick {
-                None => true,
-                Some(last) if idle_only => last.elapsed() >= BBT_IDLE_POLL_INTERVAL,
-                Some(_) => true,
-            };
+            let export_due = self.bbt.cached_has_auto_exports == Some(true)
+                && self
+                    .bbt
+                    .scheduler
+                    .lock()
+                    .ok()
+                    .and_then(|sched| sched.next_due_ms())
+                    .is_some_and(|due_ms| now_ms >= due_ms);
+            let now_elapsed = self
+                .bbt
+                .last_bg_tick
+                .map(|last| last.elapsed())
+                .unwrap_or(Duration::MAX);
+            let prev_stamp = self.bbt.last_bg_db_stamp;
+            let db_path_for_stamp = &self.db_path;
+            let (due, reset_idle_clock) = bg_bbt_check_due(
+                self.bbt.last_bg_tick,
+                self.bbt.cached_has_auto_exports,
+                self.bbt.cached_auto_pin_enabled,
+                rev_changed,
+                export_due,
+                now_elapsed,
+                || match (prev_stamp, DbFileStamp::read(db_path_for_stamp)) {
+                    (Some(prev), Some(cur)) => prev != cur,
+                    _ => true,
+                },
+            );
+            if reset_idle_clock {
+                self.bbt.last_bg_tick = Some(Instant::now());
+            }
             if due
                 && self
                     .bbt
@@ -323,12 +407,13 @@ impl AppState {
 
                 let key_work = Arc::clone(&self.bbt.key_work);
                 let open = cx.background_executor().spawn(async move {
+                    let stamp = DbFileStamp::read(&db_path);
                     let db = open_bbt_worker_db(&db_path).ok()?;
                     let waiting = bbt_service::keys_waiting(&db, usize::MAX >> 1);
                     if waiting > KEYS_MADE_WHILE_DRAWING {
                         let _ = db.execute_batch(MANY_KEYS_CACHE);
                     }
-                    Some((db, db_path, waiting))
+                    Some((db, db_path, waiting, stamp))
                 });
                 let work = EndKeyWork(Arc::clone(&key_work));
                 let make_keys = move |db: RusqliteBackend, db_path: String| {
@@ -381,7 +466,7 @@ impl AppState {
                 };
 
                 cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-                    let Some((db, db_path, waiting)) = open.await else {
+                    let Some((db, db_path, waiting, stamp)) = open.await else {
                         let _ = this.update(cx, |st, cx| st.key_check_ended(true, cx));
                         return;
                     };
@@ -401,6 +486,7 @@ impl AppState {
                         st.key_check_ended(keys_stuck, cx);
                         st.bbt.cached_has_auto_exports = Some(has_auto_exports);
                         st.bbt.cached_auto_pin_enabled = Some(auto_pin_enabled);
+                        st.bbt.last_bg_db_stamp = stamp;
                         if keys_changed {
                             st.services.acknowledge_db_self_write();
                             st.item_pane_changed();
@@ -1202,5 +1288,91 @@ mod tests {
         drop(db);
         let _ = std::fs::remove_file(&db_file);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn bg_bbt_check_skips_opening_sqlite_when_idle_and_unchanged() {
+        let now = Some(Instant::now());
+        // First run or unknown cache state always runs.
+        assert_eq!(
+            bg_bbt_check_due(None, None, None, false, false, Duration::ZERO, || false),
+            (true, false)
+        );
+        // Before idle interval: skips even with auto-export configured when nothing is due.
+        assert_eq!(
+            bg_bbt_check_due(
+                now,
+                Some(true),
+                Some(false),
+                false,
+                false,
+                Duration::from_millis(400),
+                || panic!("should not stat before idle interval"),
+            ),
+            (false, false)
+        );
+        // Due export or list revision change runs immediately.
+        assert_eq!(
+            bg_bbt_check_due(
+                now,
+                Some(true),
+                Some(false),
+                false,
+                true,
+                Duration::from_millis(400),
+                || false,
+            ),
+            (true, false)
+        );
+        assert_eq!(
+            bg_bbt_check_due(
+                now,
+                Some(false),
+                Some(false),
+                true,
+                false,
+                Duration::from_millis(400),
+                || false,
+            ),
+            (true, false)
+        );
+        // Past idle interval with unchanged DB file and no auto-pin: resets idle clock, skips DB.
+        assert_eq!(
+            bg_bbt_check_due(
+                now,
+                Some(true),
+                Some(false),
+                false,
+                false,
+                BBT_IDLE_POLL_INTERVAL,
+                || false,
+            ),
+            (false, true)
+        );
+        // Changed DB file or enabled auto-pin runs after idle interval.
+        assert_eq!(
+            bg_bbt_check_due(
+                now,
+                Some(false),
+                Some(false),
+                false,
+                false,
+                BBT_IDLE_POLL_INTERVAL,
+                || true,
+            ),
+            (true, false)
+        );
+        assert_eq!(
+            bg_bbt_check_due(
+                now,
+                Some(false),
+                Some(true),
+                false,
+                false,
+                BBT_IDLE_POLL_INTERVAL,
+                || false,
+            ),
+            (true, false)
+        );
     }
 }
