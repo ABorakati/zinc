@@ -14,11 +14,11 @@ Unless you explicitly state otherwise, any contribution intentionally submitted 
 
 Reviews here happen in spare time, so a pull request has to arrive with its own evidence. Scale it to the change: a typo needs none of this, a new feature needs all of it. The [pull request template](.github/pull_request_template.md) has the same list to tick off.
 
-1. **One change per pull request.** Say what a user notices, how you tested it, and what you did not test (for example "Linux only").
+1. **One change per pull request, and small changes with one goal together.** Several small steps towards the same thing, such as less work while Zinc is idle, are easier to review and test together than one by one. Say what a user notices, how you tested it, and what you did not test (for example "Linux only").
 2. **An AI review by you, before you open it.** Have a current frontier model (the strongest Claude, GPT or Gemini model you can use) review the whole diff with the repository open, not only the changed lines. Ask it for wrong results, lost data, slow paths with a large library, other platforms, and missing tests. Fix what it finds or say why it is not a problem, and name the model in the pull request. You are responsible for the code, whoever or whatever wrote it.
 3. **Zinc's own style and crates.** Look for an existing helper, component, theme colour or test fixture first, and match the file you are in. A second way to do something that already exists will be sent back. [`rust-policy.md`](.agents/rules/rust-policy.md) says which crate new code belongs in.
 4. **No new dependency without a reason.** Use what the workspace already has. If you need a new crate, say what it does, why the standard library or an existing crate is not enough, its licence, how many crates it pulls in, what it adds to the program's size, and whether it works on `wasm32`. The same goes for a new feature flag of a large crate.
-5. **Tests that fail without your change.** See [Tests](#tests).
+5. **Tests that fail without your change, and proof that the rest still passes.** Give the results of the whole test suite, and of the [proofs](#proofs) if you touch a rule or `unsafe` code that has one. See [Tests](#tests).
 6. **Numbers for anything about speed, memory or size.** See [Benchmarks](#benchmarks).
 7. **Pictures for anything you can see.** See [Screenshots and recordings](#screenshots-and-recordings).
 8. **All three systems and the browser edition.** Zinc runs on Windows, macOS, Linux and `wasm32`. Say which ones you ran it on. If you change a file in `gpui-rs/third_party/`, update its [README](gpui-rs/third_party/README.md).
