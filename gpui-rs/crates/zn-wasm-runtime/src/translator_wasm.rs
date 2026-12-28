@@ -195,31 +195,7 @@ pub(crate) fn translator_cache_dir() -> Option<PathBuf> {
     if let Some(dir) = zn_base::util::platform_dirs::data_dir_override() {
         return Some(dir.join("zinc").join("translator-cache"));
     }
-    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA")
-        && !local_app_data.trim().is_empty()
-    {
-        return Some(
-            PathBuf::from(local_app_data)
-                .join("zinc")
-                .join("translator-cache"),
-        );
-    }
-    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
-        && !xdg.trim().is_empty()
-    {
-        return Some(PathBuf::from(xdg).join("zinc").join("translator-cache"));
-    }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        let base = if cfg!(target_os = "macos") {
-            PathBuf::from(home).join("Library").join("Caches")
-        } else {
-            PathBuf::from(home).join(".cache")
-        };
-        return Some(base.join("zinc").join("translator-cache"));
-    }
-    Some(std::env::temp_dir().join("zinc-translator-cache"))
+    Some(zn_base::util::platform_dirs::zinc_cache_dir().join("translator-cache"))
 }
 
 fn cwasm_cache_filename() -> String {

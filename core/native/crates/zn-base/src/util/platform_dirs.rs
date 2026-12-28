@@ -240,6 +240,27 @@ pub fn local_data_dir(o: &DirInput) -> String {
     data_dir_inner(o, false)
 }
 
+/// Where files go that can be made again. `None` when the home folder is not known.
+pub fn cache_dir(o: &DirInput) -> Option<String> {
+    if let Some(explicit) = trimmed_env(o, "XDG_CACHE_HOME").or_else(|| trimmed_env(o, "LOCALAPPDATA")) {
+        return Some(explicit);
+    }
+    let home = non_empty(Some(&home_dir(o)))?;
+    Some(match platform_of(o) {
+        "win32" => join_path(&home, &["AppData", "Local"]),
+        "darwin" => join_path(&home, &["Library", "Caches"]),
+        _ => join_path(&home, &[".cache"]),
+    })
+}
+
+/// Zinc's own folder in [`cache_dir`].
+pub fn zinc_cache_dir() -> PathBuf {
+    cache_dir(&DirInput::default()).map_or_else(
+        || std::env::temp_dir().join("zinc-cache"),
+        |dir| PathBuf::from(dir).join("zinc"),
+    )
+}
+
 /// The folder that holds Zotero's profile folders (each with a `prefs.js`).
 pub fn zotero_profiles_dir(o: &DirInput) -> String {
     let platform = platform_of(o);
@@ -481,6 +502,16 @@ mod tests {
             home_dir(&dir_input("linux", &[("HOME", "X")], Some("G"), None)),
             "G"
         );
+    }
+
+    #[test]
+    fn cache_dir_per_platform() {
+        let of = |platform, env: &[(&str, &str)]| cache_dir(&dir_input(platform, env, Some("H"), None)).unwrap();
+        assert_eq!(of("win32", &[]), join_path("H", &["AppData", "Local"]));
+        assert_eq!(of("darwin", &[]), join_path("H", &["Library", "Caches"]));
+        assert_eq!(of("linux", &[]), join_path("H", &[".cache"]));
+        assert_eq!(of("win32", &[("LOCALAPPDATA", "L")]), "L");
+        assert_eq!(of("linux", &[("XDG_CACHE_HOME", "X"), ("LOCALAPPDATA", "L")]), "X");
     }
 
     #[test]

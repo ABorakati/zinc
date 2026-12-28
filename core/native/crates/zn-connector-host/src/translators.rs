@@ -5,7 +5,7 @@
 //! 1. `ZN_TRANSLATORS_DIR` (when it contains at least one `.js` translator)
 //! 2. `<library folder>/translators` (when `db_path` is provided and that folder holds `.js` files)
 //! 3. `ZN_ZOTERO_VENDOR/translators`
-//! 4. `<ZNH_REPO ?? <home>/zotero-next>/core/vendor/zotero/translators`
+//! 4. `<ZNH_REPO>/core/vendor/zotero/translators`
 //! 5. `<exe/cwd ancestors>/core/vendor/zotero/translators` or `<exe_dir>/vendor/zotero/translators`
 //!
 //! Both listing and reading enforce path-traversal and symlink-escape checks so untrusted
@@ -82,10 +82,7 @@ fn vendored_candidates(env_get: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf>
         out.push(PathBuf::from(vendor).join("translators"));
     }
 
-    let home = env_non_empty(env_get, "USERPROFILE").or_else(|| env_non_empty(env_get, "HOME"));
-    let repo = env_non_empty(env_get, "ZNH_REPO")
-        .or_else(|| home.map(|h| PathBuf::from(h).join("zotero-next").to_string_lossy().into_owned()));
-    if let Some(r) = repo {
+    if let Some(r) = env_non_empty(env_get, "ZNH_REPO") {
         let trimmed = r.trim_end_matches(['/', '\\']);
         out.push(
             PathBuf::from(trimmed)

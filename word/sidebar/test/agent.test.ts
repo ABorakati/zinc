@@ -14,7 +14,7 @@ function setup(otherDocs: string[] = []) {
 	const items = structuredClone(SAMPLE_ITEMS);
 	const mock = createMockHost({
 		items,
-		userId: "5106252",
+		userId: "1234567",
 		otherDocs,
 		styleXml: async (id) => read(`${id}.csl`),
 		localeXml: async (l) => (l === "en-US" ? read("locales-en-US.xml") : null),
@@ -172,7 +172,7 @@ describe("citations", () => {
 		expect(ci.prefix).toBe("see");
 		expect(ci.suffix).toBe("and refs");
 		expect(ci["suppress-author"]).toBe(true);
-		expect(ci.uris).toEqual(["http://zotero.org/users/5106252/items/AAAA1111"]);
+		expect(ci.uris).toEqual(["http://zotero.org/users/1234567/items/AAAA1111"]);
 	});
 
 	test("clear errors: unknown item, unknown text, bad index, bad fieldId, no identifier", async () => {
@@ -238,7 +238,7 @@ describe("bibliography, style, preferences, refresh", () => {
 		const items = structuredClone(SAMPLE_ITEMS);
 		const mock = createMockHost({
 			items,
-			userId: "5106252",
+			userId: "1234567",
 			styleXml: async (id) => read(`${id}.csl`),
 			localeXml: async (l) => (l === "en-US" ? read("locales-en-US.xml") : null),
 		});

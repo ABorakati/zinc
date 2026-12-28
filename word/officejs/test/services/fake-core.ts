@@ -214,7 +214,7 @@ export function startFakeCore(opts: FakeCoreOptions = {}) {
 	const groups = opts.groups ?? [{ id: 2, groupId: 778899, name: "Transplant Consortium" }];
 	const dbPath = opts.dbPath === undefined ? "C:\\FakeZinc\\library.sqlite" : opts.dbPath;
 	const libraryKey = opts.libraryKey === undefined ? "LIBKEY99" : opts.libraryKey;
-	const userId = opts.userId === undefined ? "5106252" : opts.userId;
+	const userId = opts.userId === undefined ? "1234567" : opts.userId;
 	const styles: CiteStyleInfo[] = opts.styles ?? [
 		{ id: "vancouver", title: "Vancouver", format: "numeric", dependent: false, installed: true, bundled: true },
 		{ id: "apa", title: "American Psychological Association 7th edition", format: "author-date", dependent: false, installed: true },

@@ -4008,37 +4008,56 @@ fn user_plugins_dir() -> Option<PathBuf> {
 
 #[cfg(not(test))]
 fn user_plugins_dir() -> Option<PathBuf> {
+    use zn_base::util::platform_dirs::{DirInput, data_dir};
+
     if let Ok(env_dir) = std::env::var("ZN_PLUGINS_DIR") {
         if !env_dir.trim().is_empty() {
             return Some(PathBuf::from(env_dir));
         }
     }
-    // `ZN_DATA_DIR` (an isolated run) wins over `APPDATA` / `XDG_DATA_HOME` / `HOME`.
     if let Some(dir) = zn_base::util::platform_dirs::data_dir_override() {
         return Some(dir.join("zotero-next").join("plugins"));
     }
-    if let Ok(app_data) = std::env::var("APPDATA") {
-        if !app_data.trim().is_empty() {
-            return Some(PathBuf::from(app_data).join("zotero-next").join("plugins"));
+    let folder_in = |dir: String| {
+        let dir = PathBuf::from(dir);
+        dir.is_absolute()
+            .then(|| dir.join("zotero-next").join("plugins"))
+    };
+    let input = DirInput::default();
+    let current = folder_in(data_dir(&input))?;
+    #[cfg(target_os = "macos")]
+    let current = {
+        let as_on_linux = DirInput {
+            platform: Some("linux".to_owned()),
+            ..input
+        };
+        match folder_in(data_dir(&as_on_linux)) {
+            Some(old) => moved_plugins_dir(old, current),
+            None => current,
         }
+    };
+    Some(current)
+}
+
+/// Until 0.9.4 Zinc kept plugins on a Mac where Linux has them. Moves that folder, with the plugins' settings
+/// and data, to `current`. Returns the folder to use, which is still `old` when it could not be moved.
+#[cfg(any(test, target_os = "macos"))]
+fn moved_plugins_dir(old: PathBuf, current: PathBuf) -> PathBuf {
+    if current.exists() || !old.is_dir() {
+        return current;
     }
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        if !xdg.trim().is_empty() {
-            return Some(PathBuf::from(xdg).join("zotero-next").join("plugins"));
+    let moved = match current.parent() {
+        Some(parent) => fs::create_dir_all(parent).and_then(|()| fs::rename(&old, &current)),
+        None => Ok(()),
+    };
+    match moved {
+        // Another Zinc can have moved it in the meantime.
+        Err(err) if !current.exists() => {
+            log::warn!("could not move {} to {}: {err}", old.display(), current.display());
+            old
         }
+        _ => current,
     }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.trim().is_empty() {
-            return Some(
-                PathBuf::from(home)
-                    .join(".local")
-                    .join("share")
-                    .join("zotero-next")
-                    .join("plugins"),
-            );
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -4900,6 +4919,28 @@ mod tests {
     use super::*;
     use crate::sandbox::{base64_decode, base64_encode, component_val_to_json};
     use wasmtime::component::Val;
+
+    #[test]
+    fn plugins_of_an_older_mac_version_are_moved_once() {
+        let home = std::env::temp_dir().join(format!("zn-moved-plugins-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        let (old, current) = (home.join("old").join("plugins"), home.join("new").join("plugins"));
+        assert_eq!(moved_plugins_dir(old.clone(), current.clone()), current);
+        assert!(!current.exists(), "nothing to move");
+
+        fs::create_dir_all(old.join("data")).unwrap();
+        fs::write(old.join("grants.json"), "mine").unwrap();
+        assert_eq!(moved_plugins_dir(old.clone(), current.clone()), current);
+        assert_eq!(fs::read_to_string(current.join("grants.json")).unwrap(), "mine");
+        assert!(current.join("data").is_dir() && !old.exists());
+
+        // An older version that ran again does not replace what is in use.
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("grants.json"), "older").unwrap();
+        assert_eq!(moved_plugins_dir(old, current.clone()), current);
+        assert_eq!(fs::read_to_string(current.join("grants.json")).unwrap(), "mine");
+        fs::remove_dir_all(&home).unwrap();
+    }
 
     fn temp_test_dir(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()

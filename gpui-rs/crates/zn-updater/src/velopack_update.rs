@@ -977,11 +977,11 @@ mod tests {
             Some("{D2A7E6B4-3C19-4F5E-9A08-71B6C4E2F853}".to_owned())
         );
 
-        let codebase_output = "\r\nHKEY_CURRENT_USER\\Software\\Classes\\CLSID\\{D2A7E6B4-3C19-4F5E-9A08-71B6C4E2F853}\\InprocServer32\r\n    CodeBase    REG_SZ    file:///C:/Users/abora/AppData/Local/Zinc/current/word/addin/ZoteroNextWord.dll\r\n\r\n";
+        let codebase_output = "\r\nHKEY_CURRENT_USER\\Software\\Classes\\CLSID\\{D2A7E6B4-3C19-4F5E-9A08-71B6C4E2F853}\\InprocServer32\r\n    CodeBase    REG_SZ    file:///C:/Users/alice/AppData/Local/Zinc/current/word/addin/ZoteroNextWord.dll\r\n\r\n";
         assert_eq!(
             parse_reg_value(codebase_output, Some("CodeBase")),
             Some(
-                "file:///C:/Users/abora/AppData/Local/Zinc/current/word/addin/ZoteroNextWord.dll"
+                "file:///C:/Users/alice/AppData/Local/Zinc/current/word/addin/ZoteroNextWord.dll"
                     .to_owned()
             )
         );

@@ -63,12 +63,12 @@ describe("pure helpers", () => {
 	});
 
 	test("identityAliases matches Library.IdentityAliases for personal and group URIs", () => {
-		expect(identityAliases("https://www.zotero.org/users/999/items/OLDK0001/", "LK1", "5106252")).toEqual([
+		expect(identityAliases("https://www.zotero.org/users/999/items/OLDK0001/", "LK1", "1234567")).toEqual([
 			"http://zotero.org/users/999/items/OLDK0001",
 			"http://zotero.org/users/local/LK1/items/OLDK0001",
-			"http://zotero.org/users/5106252/items/OLDK0001",
+			"http://zotero.org/users/1234567/items/OLDK0001",
 		]);
-		expect(identityAliases("http://zotero.org/groups/778899/items/GRP00001", "LK1", "5106252")).toEqual([
+		expect(identityAliases("http://zotero.org/groups/778899/items/GRP00001", "LK1", "1234567")).toEqual([
 			"http://zotero.org/groups/778899/items/GRP00001",
 		]);
 		expect(identityAliases("https://example.com/not-zotero")).toEqual([]);
@@ -108,7 +108,7 @@ describe("settings.get and settings.set", () => {
 			noteType: 2,
 			autoUpdate: false,
 			dbPath: "/tmp/lib.sqlite",
-			userId: "5106252",
+			userId: "1234567",
 		});
 		expect(updated).toEqual({
 			style: "apa",
@@ -116,7 +116,7 @@ describe("settings.get and settings.set", () => {
 			noteType: 2,
 			autoUpdate: false,
 			dbPath: "/tmp/lib.sqlite",
-			userId: "5106252",
+			userId: "1234567",
 		});
 		expect(saveCalls).toBe(1);
 		expect(await methods["settings.get"]!({})).toEqual(updated);
@@ -127,7 +127,7 @@ describe("settings.get and settings.set", () => {
 			style: "apa",
 			noteType: 2,
 			autoUpdate: false,
-			userId: "5106252",
+			userId: "1234567",
 		});
 
 		// Protected keys are rejected without mutating stored settings
@@ -195,11 +195,11 @@ describe("host.info and lib.uriBase", () => {
 				libraryKey: "LIBKEY99",
 			},
 			uri: {
-				base: "http://zotero.org/users/5106252",
-				userId: "5106252",
+				base: "http://zotero.org/users/1234567",
+				userId: "1234567",
 				source: "detected",
 			},
-			settings: { detectedUserId: "5106252" },
+			settings: { detectedUserId: "1234567" },
 			zn: { up: false, api: core.url, launcher: "", launcherExists: false },
 		});
 		expect(core.requests.some((r) => r.pathname === "/api/ui/selection")).toBe(false);
@@ -217,7 +217,7 @@ describe("host.info and lib.uriBase", () => {
 		expect(info.library.dbExists).toBe(true);
 		expect(info.library.dbPath).toBe("C:\\FakeZinc\\library.sqlite");
 		expect(typeof info.library.items).toBe("number");
-		expect(info.uri).toEqual({ base: "http://zotero.org/users/5106252", userId: "5106252", source: "detected" });
+		expect(info.uri).toEqual({ base: "http://zotero.org/users/1234567", userId: "1234567", source: "detected" });
 	});
 
 	test("lib.uriBase honours settings.userId, detectedUserId, libraryKey, and znlocal0 when Zinc is down", async () => {
@@ -326,10 +326,10 @@ describe("lib.search, lib.items, lib.byUri", () => {
 
 		expect(await methods["lib.byUri"]!({ uris: [] })).toEqual({});
 		const map = await methods["lib.byUri"]!({
-			uris: ["http://zotero.org/users/5106252/items/OLDK0001", "http://zotero.org/users/5106252/items/UNKNOWN1"],
+			uris: ["http://zotero.org/users/1234567/items/OLDK0001", "http://zotero.org/users/1234567/items/UNKNOWN1"],
 		});
 		expect(map).toEqual({
-			"http://zotero.org/users/5106252/items/OLDK0001": "AAAA1111",
+			"http://zotero.org/users/1234567/items/OLDK0001": "AAAA1111",
 		});
 	});
 

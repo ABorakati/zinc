@@ -619,7 +619,7 @@ fn test_1a_word_difficult_citations_disambiguation_unicode_and_legacy_fields() {
             "citationItems": [
                 {
                     "id": 101,
-                    "uris": ["http://zotero.org/users/5106252/items/OLDMERGE"],
+                    "uris": ["http://zotero.org/users/1234567/items/OLDMERGE"],
                     "prefix": "see e.g. ",
                     "locator": "12-14",
                     "label": "page",
@@ -627,7 +627,7 @@ fn test_1a_word_difficult_citations_disambiguation_unicode_and_legacy_fields() {
                 },
                 {
                     "id": 202,
-                    "uris": ["http://zotero.org/users/5106252/items/ORPHAN99"],
+                    "uris": ["http://zotero.org/users/1234567/items/ORPHAN99"],
                     "itemData": { "id": 202, "type": "article-journal", "title": "Orphan embedded-only study" }
                 }
             ]
@@ -668,7 +668,7 @@ fn test_1a_word_difficult_citations_disambiguation_unicode_and_legacy_fields() {
         )
         .expect("set library_key");
         db.execute(
-            "INSERT OR REPLACE INTO sync_state(name, value) VALUES('web_user_id', '5106252')",
+            "INSERT OR REPLACE INTO sync_state(name, value) VALUES('web_user_id', '1234567')",
             &[],
         )
         .expect("set web_user_id");
@@ -717,12 +717,12 @@ fn test_1a_word_difficult_citations_disambiguation_unicode_and_legacy_fields() {
         .expect("read by-uri");
     let by_uri: Value = serde_json::from_str(&by_uri_body).expect("by-uri json");
     assert_eq!(
-        by_uri["http://zotero.org/users/5106252/items/OLDMERGE"], "CANON001",
+        by_uri["http://zotero.org/users/1234567/items/OLDMERGE"], "CANON001",
         "merged legacy URI must reconcile to CANON001"
     );
     assert!(
         by_uri
-            .get("http://zotero.org/users/5106252/items/ORPHAN99")
+            .get("http://zotero.org/users/1234567/items/ORPHAN99")
             .is_none(),
         "orphan URI must be omitted so Word falls back to embedded itemData"
     );

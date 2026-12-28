@@ -75,7 +75,7 @@ Exposes `meta.library_key`, inferred `userId` (from `sync_state.web_user_id`, el
   {
     "dbPath": "C:\\Users\\...\\library.sqlite",
     "libraryKey": "ABCD1234",
-    "userId": "5106252",
+    "userId": "1234567",
     "items": 420
   }
   ```

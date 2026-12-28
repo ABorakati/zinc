@@ -2726,22 +2726,7 @@ fn cache_root_dir(db_path: Option<&str>) -> PathBuf {
             return parent.join("cache");
         }
     }
-    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
-        && !xdg.trim().is_empty()
-    {
-        return PathBuf::from(xdg).join("zinc");
-    }
-    if let Ok(local) = std::env::var("LOCALAPPDATA")
-        && !local.trim().is_empty()
-    {
-        return PathBuf::from(local).join("zinc");
-    }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        return PathBuf::from(home).join(".cache").join("zinc");
-    }
-    std::env::temp_dir().join("zinc-cache")
+    zn_ui_theme::platform::zinc_cache_dir()
 }
 
 #[cfg(not(target_arch = "wasm32"))]

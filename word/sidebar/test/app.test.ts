@@ -15,7 +15,7 @@ function setup(prefsXml: string | null = null) {
 	const items = structuredClone(SAMPLE_ITEMS);
 	const host = createMockHost({
 		items,
-		userId: "5106252",
+		userId: "1234567",
 		prefsXml,
 		styleXml: async (id) => read(`${id}.csl`),
 		localeXml: async (l) => (l === "en-US" ? read("locales-en-US.xml") : null),
@@ -71,7 +71,7 @@ describe("App against a mock Word document", () => {
 		await app.insertCitation([a]);
 		expect(host.fields.length).toBe(2);
 		const c1 = citeData(host.fields[0].code);
-		expect(c1.citationItems[0]!.uris).toEqual(["http://zotero.org/users/5106252/items/BBBB2222"]);
+		expect(c1.citationItems[0]!.uris).toEqual(["http://zotero.org/users/1234567/items/BBBB2222"]);
 		expect(c1.citationItems[0]!.itemData!.title).toContain("Machine perfusion");
 		expect(c1.properties.plainCitation).toBe("(1)");
 		expect(host.fields[0].text).toBe("(1)");
@@ -268,7 +268,7 @@ function setupNote(prefsXml: string | null = null) {
 	const items = structuredClone(SAMPLE_ITEMS);
 	const host = createMockHost({
 		items,
-		userId: "5106252",
+		userId: "1234567",
 		prefsXml,
 		styleXml: async (id) => (id === "mininote" ? MINI_NOTE : read(`${id}.csl`)),
 		localeXml: async (l) => (l === "en-US" ? read("locales-en-US.xml") : null),
@@ -394,7 +394,7 @@ describe("bibliography editor", () => {
 		expect(entries.length).toBe(2);
 		expect(entries.map((e) => e.cslId)).toEqual(["AAAA1111", "BBBB2222"]);
 		expect(entries.every((e) => e.cited && !e.omitted && !e.custom && !e.uncited)).toBe(true);
-		expect(entries[0]!.uris).toEqual(["http://zotero.org/users/5106252/items/AAAA1111"]);
+		expect(entries[0]!.uris).toEqual(["http://zotero.org/users/1234567/items/AAAA1111"]);
 		expect(entries[0]!.title).toContain("Outcomes");
 
 		// exclude B, rewrite A's text, add the uncited book C
@@ -410,9 +410,9 @@ describe("bibliography editor", () => {
 		expect(bib.text.split("\r")).toEqual(["My own entry é", expect.stringContaining("Clinical Transplantation Handbook")]);
 		const data = parseFieldCode(bib.code);
 		if (data?.kind !== "bibl") throw new Error("bibl expected");
-		expect(data.data.omitted).toEqual([["http://zotero.org/users/5106252/items/BBBB2222"]]);
-		expect(data.data.uncited).toEqual([["http://zotero.org/users/5106252/items/CCCC3333"]]);
-		expect(data.data.custom).toEqual([[["http://zotero.org/users/5106252/items/AAAA1111"], "My own {\\i{}entry} \\uc0\\u233{}"]]);
+		expect(data.data.omitted).toEqual([["http://zotero.org/users/1234567/items/BBBB2222"]]);
+		expect(data.data.uncited).toEqual([["http://zotero.org/users/1234567/items/CCCC3333"]]);
+		expect(data.data.custom).toEqual([[["http://zotero.org/users/1234567/items/AAAA1111"], "My own {\\i{}entry} \\uc0\\u233{}"]]);
 		// the citations in the text are untouched by the bibliography edit
 		expect(host.fields[0].text).toBe("(1)");
 		expect((await app.refreshAll()).updated).toBe(0); // idempotent
@@ -444,10 +444,10 @@ describe("bibliography editor", () => {
 		const { app, host } = await withBib();
 		const bib = biblOf(host);
 		bib.code =
-			'ADDIN ZOTERO_BIBL {"uncited":[],"omitted":[["http://zotero.org/users/5106252/items/AAAA1111"]],"custom":[[["http://zotero.org/users/5106252/items/BBBB2222"],"{\\\\i{}Chen}, custom"]]} CSL_BIBLIOGRAPHY';
+			'ADDIN ZOTERO_BIBL {"uncited":[],"omitted":[["http://zotero.org/users/1234567/items/AAAA1111"]],"custom":[[["http://zotero.org/users/1234567/items/BBBB2222"],"{\\\\i{}Chen}, custom"]]} CSL_BIBLIOGRAPHY';
 		await app.refreshAll();
 		expect(biblOf(host).text).toBe("Chen, custom");
-		expect(biblOf(host).code).toContain('"omitted":[["http://zotero.org/users/5106252/items/AAAA1111"]]'); // the field code is not rewritten by a refresh
+		expect(biblOf(host).code).toContain('"omitted":[["http://zotero.org/users/1234567/items/AAAA1111"]]'); // the field code is not rewritten by a refresh
 		const entries = (await app.bibliographyEditor())!;
 		expect(entries.find((e) => e.cslId === "AAAA1111")!.omitted).toBe(true);
 		expect(entries.find((e) => e.cslId === "BBBB2222")!.runs).toEqual([{ t: "Chen", i: 1 }, { t: ", custom" }]);
@@ -878,7 +878,7 @@ describe("a document with locked Track Changes", () => {
 	test("the state reports the lock, and a citation is refused with the reason, nothing written", async () => {
 		const host = createMockHost({
 			items: structuredClone(SAMPLE_ITEMS),
-			userId: "5106252",
+			userId: "1234567",
 			trackingLocked: true,
 			styleXml: async (id) => read(`${id}.csl`),
 			localeXml: async (l) => (l === "en-US" ? read("locales-en-US.xml") : null),

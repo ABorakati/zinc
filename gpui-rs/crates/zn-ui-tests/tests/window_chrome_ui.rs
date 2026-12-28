@@ -607,7 +607,7 @@ fn status_bar_keeps_single_connected_indicator_and_hides_steady_sync_pill(cx: &m
     // 2. Steady connected SyncState::Synced("Connected as ...") must not add a second pill.
     r.state.update(r.cx, |st, cx| {
         st.sync_status =
-            zn_ui_state::SyncState::Synced("Connected as aborakati (user 5106252)".into());
+            zn_ui_state::SyncState::Synced("Connected as alice (user 1234567)".into());
         cx.notify();
     });
     r.cx.run_until_parked();
@@ -636,7 +636,7 @@ fn status_bar_keeps_single_connected_indicator_and_hides_steady_sync_pill(cx: &m
     // 4. Returning to steady SyncState::Synced hides the sync pill again.
     r.state.update(r.cx, |st, cx| {
         st.sync_status =
-            zn_ui_state::SyncState::Synced("Connected as aborakati (user 5106252)".into());
+            zn_ui_state::SyncState::Synced("Connected as alice (user 1234567)".into());
         cx.notify();
     });
     r.cx.run_until_parked();

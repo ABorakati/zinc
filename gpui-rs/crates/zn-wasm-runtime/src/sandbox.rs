@@ -2150,12 +2150,7 @@ pub(crate) fn default_cwasm_cache_dir() -> PathBuf {
                 .join("wasm-cache");
         }
     }
-    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
-        if !xdg.trim().is_empty() {
-            return PathBuf::from(xdg).join("zotero-next").join("wasm-cache");
-        }
-    }
-    std::env::temp_dir().join("zotero-next-wasm-cache")
+    zn_base::util::platform_dirs::zinc_cache_dir().join("wasm-cache")
 }
 
 fn validate_cache_file(cache_path: &Path) -> Result<()> {

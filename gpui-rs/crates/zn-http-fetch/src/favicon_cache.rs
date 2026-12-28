@@ -225,6 +225,8 @@ mod native {
     use std::sync::{Arc, LazyLock, Mutex};
     use std::time::Duration;
 
+    use zn_base::util::platform_dirs::zinc_cache_dir;
+
     /// Standard 8-byte PNG file signature.
     const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
     /// Largest favicon stored (and read from the network), as in `card_thumbs`.
@@ -600,40 +602,9 @@ mod native {
         }
     }
 
-    fn env_value(name: &str) -> Option<String> {
-        std::env::var(name).ok().filter(|v| !v.trim().is_empty())
-    }
-
-    /// `card_thumbs::cache_root_dir(None)`: `XDG_CACHE_HOME`, then `LOCALAPPDATA`, then
-    /// `HOME/.cache`, each with a `zinc` folder; the temp folder last.
-    pub(super) fn cache_root_from(
-        xdg_cache_home: Option<String>,
-        local_app_data: Option<String>,
-        home: Option<String>,
-    ) -> PathBuf {
-        if let Some(xdg) = xdg_cache_home {
-            return PathBuf::from(xdg).join("zinc");
-        }
-        if let Some(local) = local_app_data {
-            return PathBuf::from(local).join("zinc");
-        }
-        if let Some(home) = home {
-            return PathBuf::from(home).join(".cache").join("zinc");
-        }
-        std::env::temp_dir().join("zinc-cache")
-    }
-
-    pub(super) fn cache_root_dir() -> PathBuf {
-        cache_root_from(
-            env_value("XDG_CACHE_HOME"),
-            env_value("LOCALAPPDATA"),
-            env_value("HOME"),
-        )
-    }
-
     pub(super) fn favicon_cache_path(host: &str) -> PathBuf {
         let safe_host = sanitize_cache_token(host);
-        cache_root_dir()
+        zinc_cache_dir()
             .join("site-favicons-v1")
             .join(format!("{safe_host}.png"))
     }
@@ -711,20 +682,9 @@ mod native {
 
         #[test]
         fn cache_path_matches_card_thumbs_layout() {
-            let root = cache_root_from(Some("/x/cache".into()), Some("/y".into()), None);
-            assert_eq!(root, PathBuf::from("/x/cache").join("zinc"));
-            let root = cache_root_from(None, Some("C:/Users/a/AppData/Local".into()), None);
-            assert_eq!(root, PathBuf::from("C:/Users/a/AppData/Local").join("zinc"));
-            let root = cache_root_from(None, None, Some("/home/a".into()));
-            assert_eq!(root, PathBuf::from("/home/a").join(".cache").join("zinc"));
-            assert_eq!(
-                cache_root_from(None, None, None),
-                std::env::temp_dir().join("zinc-cache")
-            );
-
             assert_eq!(
                 crate::favicon_cache::cache_path_for_host("www.nature.com"),
-                cache_root_dir()
+                zinc_cache_dir()
                     .join("site-favicons-v1")
                     .join("www.nature.com.png")
             );

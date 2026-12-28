@@ -12,14 +12,14 @@
  * Usage:
  *   bun scripts/test-cite-anywhere-e2e.ts [--zinc-bin <path>] [--screenshot <path>] [--json]
  *
- * When `--zinc-bin` (or `ZN_BIN` or `/home/aditya-borakati/AppImages/zinc.appimage` if it exposes
+ * When `--zinc-bin` (or `ZN_BIN` or `~/AppImages/zinc.appimage` if it exposes
  * `scan_document_citations`) is available, runs live `--mcp-stdio` JSON-RPC calls against a
  * throwaway temp SQLite library. Otherwise runs in graceful fallback mode.
  */
 
 import { Database } from "bun:sqlite";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { deflateRawSync, inflateRawSync } from "node:zlib";
 
@@ -100,8 +100,8 @@ function findBrowserBinary(): string | null {
 	return null;
 }
 
-const DEFAULT_APPIMAGE = "/home/aditya-borakati/AppImages/zinc.appimage";
-const DEFAULT_SCREENSHOT = "/var/tmp/zinc-browser-cite-e2e.png";
+const DEFAULT_APPIMAGE = join(homedir(), "AppImages", "zinc.appimage");
+const DEFAULT_SCREENSHOT = join(tmpdir(), "zinc-browser-cite-e2e.png");
 
 // ---------------------------------------------------------------------------
 // CLI Parsing & Result Types

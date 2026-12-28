@@ -7,7 +7,7 @@
 
 ## 1. Theorem-to-Production Mapping
 
-Each theorem models one unbounded state-machine invariant across `citeproc-rs`'s persistent document session (`C:\Users\abora\citeproc-rs\crates\citeproc\src\zinc.rs`) and Zinc's host session wrapper (`gpui-rs/crates/zn-cite-runtime/src/cite_session.rs`). Engine rendering (`Engine`, `Style`, CSL XML, Unicode collation, `serde_json::Value`) is intentionally abstracted out as uninterpreted operations so Z3 proves the state-transition logic over arbitrary document sizes and edit sequences in milliseconds.
+Each theorem models one unbounded state-machine invariant across `citeproc-rs`'s persistent document session (`crates\citeproc\src\zinc.rs`) and Zinc's host session wrapper (`gpui-rs/crates/zn-cite-runtime/src/cite_session.rs`). Engine rendering (`Engine`, `Style`, CSL XML, Unicode collation, `serde_json::Value`) is intentionally abstracted out as uninterpreted operations so Z3 proves the state-transition logic over arbitrary document sizes and edit sequences in milliseconds.
 
 | # | Verus Spec / Theorem | Production Source (`file:line`) | Invariant Proved (Unbounded) |
 |---|---|---|---|

@@ -30,6 +30,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Less battery use while idle on Linux (#60, @MDrueke):** idle background helper threads now exit instead of waking the processor four times a second.
 
 ### Fixed
+- **Folders on Mac and Linux:** plugins on a Mac are now in `~/Library/Application Support/zotero-next/plugins`, where Mac apps keep their files. Zinc moves the ones you have. Prepared plugin code and small pictures are now in your own cache folder on both systems.
 - **Dark mode at the start:** with the **System** theme on a dark computer, Zinc no longer shows a light window for a moment when it opens.
 - **Slow starts on a busy Windows PC:** Zinc could take many seconds to open its window while other programs kept the processor busy. It now gets a slightly higher priority until its window is on the screen.
 - **Opening Zinc maximized on Windows:** a white strip no longer shows at the right and bottom edges for a moment.

@@ -40,7 +40,7 @@ const sample = {
 	citationItems: [
 		{
 			id: 123,
-			uris: ["http://zotero.org/users/5106252/items/223L2GC8"],
+			uris: ["http://zotero.org/users/1234567/items/ABCD2345"],
 			itemData: { id: 123, type: "article-journal", title: 'A "quoted" \\ title – é “x”' },
 		},
 	],
@@ -98,7 +98,7 @@ describe("field codes", () => {
 
 describe("item URIs and keys", () => {
 	test("uriToKey handles synced, local and group URIs", () => {
-		expect(uriToKey("http://zotero.org/users/5106252/items/223L2GC8")).toBe("223L2GC8");
+		expect(uriToKey("http://zotero.org/users/1234567/items/ABCD2345")).toBe("ABCD2345");
 		expect(uriToKey("http://zotero.org/users/local/abcdEFGH/items/22DDNX3Z")).toBe("22DDNX3Z");
 		expect(uriToKey("http://zotero.org/groups/99/items/ABCDEFGH")).toBe("ABCDEFGH");
 		expect(uriToKey("https://www.zotero.org/users/1/items/ABCDEFGH/")).toBe("ABCDEFGH");
@@ -106,11 +106,11 @@ describe("item URIs and keys", () => {
 		expect(uriToKey("http://zotero.org/users/1/items/short")).toBeNull();
 	});
 	test("itemUri", () => {
-		expect(itemUri("http://zotero.org/users/5106252/", "ABCD1234")).toBe("http://zotero.org/users/5106252/items/ABCD1234");
+		expect(itemUri("http://zotero.org/users/1234567/", "ABCD1234")).toBe("http://zotero.org/users/1234567/items/ABCD1234");
 	});
 	test("numericId is stable and positive", () => {
-		expect(numericId("223L2GC8")).toBe(numericId("223L2GC8"));
-		expect(numericId("223L2GC8")).not.toBe(numericId("22DDNX3Z"));
+		expect(numericId("ABCD2345")).toBe(numericId("ABCD2345"));
+		expect(numericId("ABCD2345")).not.toBe(numericId("22DDNX3Z"));
 		expect(numericId("ZZZZZZZZ")).toBeGreaterThan(0);
 	});
 });

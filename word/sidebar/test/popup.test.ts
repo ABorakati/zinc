@@ -18,7 +18,7 @@ function setup(prefsXml: string | null = null) {
 	const items = structuredClone(SAMPLE_ITEMS);
 	const host = createMockHost({
 		items,
-		userId: "5106252",
+		userId: "1234567",
 		prefsXml,
 		styleXml: async (id) => read(`${id}.csl`),
 		localeXml: async (l) => (l === "en-US" ? read("locales-en-US.xml") : null),

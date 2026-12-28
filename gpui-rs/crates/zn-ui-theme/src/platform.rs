@@ -15,7 +15,7 @@ pub const APP_DIR_NAME: &str = "zotero-next-gpui";
 /// (tests, portable installs). Here the value is used as-is: no `zotero-next-gpui` subfolder is added.
 /// They win over `APPDATA`, `XDG_CONFIG_HOME` and `HOME`, so a test can move every file without changing
 /// `HOME` (changing it under a running macOS app crashes system libraries).
-pub use zn_base::util::platform_dirs::{config_dir_override, data_dir_override};
+pub use zn_base::util::platform_dirs::{config_dir_override, data_dir_override, zinc_cache_dir};
 
 fn non_empty_env(name: &str) -> Option<String> {
     std::env::var(name)
@@ -41,7 +41,7 @@ fn config_dir_windows(appdata: Option<&str>, userprofile: Option<&str>) -> PathB
         return PathBuf::from(dir).join(APP_DIR_NAME);
     }
     if let Some(home) = userprofile.map(str::trim).filter(|s| !s.is_empty()) {
-        return PathBuf::from(home).join(".config").join(APP_DIR_NAME);
+        return PathBuf::from(home).join("AppData").join("Roaming").join(APP_DIR_NAME);
     }
     PathBuf::from(APP_DIR_NAME)
 }
@@ -85,8 +85,8 @@ fn data_dir_windows(
     }
     if let Some(home) = userprofile.map(str::trim).filter(|s| !s.is_empty()) {
         return PathBuf::from(home)
-            .join(".local")
-            .join("share")
+            .join("AppData")
+            .join("Local")
             .join(APP_DIR_NAME);
     }
     PathBuf::from(APP_DIR_NAME)
@@ -735,7 +735,8 @@ mod tests {
         assert_eq!(
             config_dir_windows(Some("   "), Some(r"C:\Users\alice")),
             PathBuf::from(r"C:\Users\alice")
-                .join(".config")
+                .join("AppData")
+                .join("Roaming")
                 .join(APP_DIR_NAME)
         );
         assert_eq!(

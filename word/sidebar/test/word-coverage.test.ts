@@ -27,7 +27,7 @@ function setup(extra: any[] = [], prefsXml: string | null = null) {
 	items.push(...extra);
 	const host = createMockHost({
 		items,
-		userId: "5106252",
+		userId: "1234567",
 		prefsXml,
 		styleXml: async (id) => (id === "ibidnote" ? IBID_NOTE : read(`${id}.csl`)),
 		localeXml: async (l) => (l === "en-US" ? read("locales-en-US.xml") : null),
@@ -255,7 +255,7 @@ describe("compatibility with the field codes and preferences real Zotero writes"
 		expect(d.schema).toBe("https://github.com/citation-style-language/schema/raw/master/csl-citation.json");
 		expect(d.citationID).toMatch(/^[A-Za-z0-9]{8}$/);
 		expect(d.properties).toMatchObject({ formattedCitation: "(1)", plainCitation: "(1)", noteIndex: 0 });
-		expect(d.citationItems[0].uris[0]).toBe("http://zotero.org/users/5106252/items/AAAA1111");
+		expect(d.citationItems[0].uris[0]).toBe("http://zotero.org/users/1234567/items/AAAA1111");
 		expect(typeof d.citationItems[0].id).toBe("number");
 		expect(d.citationItems[0].itemData.id).toBe(d.citationItems[0].id);
 		expect(d.citationItems[0].itemData.type).toBe("article-journal");

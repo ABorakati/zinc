@@ -1792,7 +1792,7 @@ mod tests {
                 &[],
             );
             let _ = db.execute(
-                "INSERT OR REPLACE INTO sync_state(name, value) VALUES('web_user_id', '5106252')",
+                "INSERT OR REPLACE INTO sync_state(name, value) VALUES('web_user_id', '1234567')",
                 &[],
             );
 
@@ -2031,7 +2031,7 @@ mod tests {
         .unwrap();
         assert_eq!(lib_no_count["dbPath"], db_path_str);
         assert_eq!(lib_no_count["libraryKey"], "LIBKEY99");
-        assert_eq!(lib_no_count["userId"], "5106252");
+        assert_eq!(lib_no_count["userId"], "1234567");
         assert!(lib_no_count.get("items").is_none());
         assert_eq!(lib_no_count["version"], env!("CARGO_PKG_VERSION"));
 
@@ -2120,8 +2120,8 @@ mod tests {
                 .send(
                     json!({
                         "uris": [
-                            "http://zotero.org/users/5106252/items/OLDK0001",
-                            "http://zotero.org/users/5106252/items/UNKNOWN1"
+                            "http://zotero.org/users/1234567/items/OLDK0001",
+                            "http://zotero.org/users/1234567/items/UNKNOWN1"
                         ]
                     })
                     .to_string(),
@@ -2133,12 +2133,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            by_uri_json["http://zotero.org/users/5106252/items/OLDK0001"],
+            by_uri_json["http://zotero.org/users/1234567/items/OLDK0001"],
             "AAAA1111"
         );
         assert!(
             by_uri_json
-                .get("http://zotero.org/users/5106252/items/UNKNOWN1")
+                .get("http://zotero.org/users/1234567/items/UNKNOWN1")
                 .is_none()
         );
 
