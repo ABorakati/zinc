@@ -4,6 +4,7 @@ test("preview, cancel, edit and commit through the SDK dialog callbacks", async 
 	const item = { key: "TEST0001", title: "Rainfall and soil", itemType: "journalArticle", dateModified: "2026-01-01T10:00:00Z", extra: "Original" };
 	const calls = { menus: [], dialogs: [], requests: [], writes: [], toasts: [] };
 	let response = { done: true, response: "降雨与土壤" };
+	let failDialog = false;
 	const stub = (name, api) => mock.module("zinc:plugin/" + name + "@0.1.0", () => ({ default: api }));
 	stub("extend", { registerMenu: menu => calls.menus.push(menu) });
 	stub("library", { getItems: () => [JSON.stringify(item)], apply: changes => calls.writes.push(changes) });
@@ -11,7 +12,13 @@ test("preview, cancel, edit and commit through the SDK dialog callbacks", async 
 		calls.requests.push(req);
 		return { status: 200, body: new TextEncoder().encode(JSON.stringify(response)) };
 	} });
-	stub("ui", { openDialog: spec => calls.dialogs.push(spec), showToast: msg => calls.toasts.push(msg) });
+	stub("ui", {
+		openDialog: spec => {
+			if (failDialog) throw new Error("limit-exceeded");
+			return calls.dialogs.push(spec);
+		},
+		showToast: msg => calls.toasts.push(msg),
+	});
 	try {
 		const { lifecycle, extendHandlers, uiEvents } = await import("./src/main.js");
 		lifecycle.startup();
@@ -46,6 +53,19 @@ test("preview, cancel, edit and commit through the SDK dialog callbacks", async 
 		}
 		expect(calls.dialogs.length).toBe(3);
 		expect(calls.writes.length).toBe(1);
+		// Verify timeout stays under the 5 s host limit, default Save button, itemTypes filter, and limit-exceeded catch.
+		expect(calls.requests[0].timeoutMs).toBeGreaterThan(0);
+		expect(calls.requests[0].timeoutMs).toBeLessThan(5000);
+		expect(calls.dialogs[0].buttons.find(b => b.id === "save")?.isDefault).toBe(true);
+		expect(menu.entries[0].visibleWhen.itemTypes).toContain("journalArticle");
+		expect(menu.entries[0].visibleWhen.itemTypes).not.toContain("attachment");
+		expect(menu.entries[0].visibleWhen.itemTypes).not.toContain("note");
+		item.extra = "Original";
+		response = { done: true, response: "降雨与土壤" };
+		failDialog = true;
+		const toastsBefore = calls.toasts.length;
+		expect(() => click()).not.toThrow();
+		expect(calls.toasts.length).toBe(toastsBefore + 1);
 	} finally {
 		mock.restore();
 	}

@@ -1,6 +1,7 @@
 const han = /[\u3400-\u9fff\uf900-\ufaff]/;
 const marker = /^[ \t]*(?:中文(?:标题|题名|名称|译名)|译名|译题|翻译标题|title\s*(?:translation|zh(?:-cn)?)|translated title)[ \t]*[:：]/im;
-const types = new Set(["journalArticle", "conferencePaper", "thesis", "report", "preprint", "bookSection", "standard"]);
+export const itemTypes = ["journalArticle", "conferencePaper", "thesis", "report", "preprint", "bookSection", "standard"];
+const types = new Set(itemTypes);
 
 export function candidate(item) {
 	if (!item || !types.has(item.itemType) || typeof item.title !== "string" || item.title.length > 2000) return;
@@ -13,7 +14,7 @@ export function candidate(item) {
 }
 
 export function translated(value) {
-	if (typeof value !== "string" || value.length > 400 || /[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(value)) return;
+	if (typeof value !== "string" || value.length > 400 || /[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060\u2066-\u2069\ufeff]/.test(value)) return;
 	if (!han.test(value) || marker.test(value)) return;
 	return value.trim();
 }

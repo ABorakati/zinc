@@ -42,3 +42,9 @@ test("5000 generated inputs cannot inject another metadata line or replace exist
 	expect(accepted).toBeGreaterThan(0);
 	expect(accepted).toBeLessThan(5000);
 });
+
+test("rejects bidi direction marks and zero-width characters", () => {
+	for (const ch of ["\u200b", "\u200c", "\u200d", "\u200e", "\u200f", "\u202a", "\u202b", "\u202c", "\u202d", "\u202e", "\u2060", "\u2066", "\u2067", "\u2068", "\u2069", "\ufeff"]) {
+		expect(translated("降雨" + ch + "土壤")).toBeUndefined();
+	}
+});

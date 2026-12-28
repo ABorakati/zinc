@@ -21,5 +21,6 @@ In the Classic view, look under **More** in the item context menu if the command
 ## Scope and limits
 
 - Runs only on an explicit single selection. Skips attachments, notes, recognized translation markers, titles containing CJK characters and explicit non-English language tags. With no language tag, the model decides whether a Latin-script title is English. Check the result before saving.
-- Rejects multiline, empty and non-Chinese suggestions. No automatic retries. If the record changed during review, start again.
+- Rejects multiline, empty, non-Chinese, bidi direction mark and zero-width character suggestions. No automatic retries. If the record changed during review, start again.
+- Zinc limits each menu command call to 5 s (`UI_CALL_DEADLINE_MS`), and the plugin API has no background HTTP request that reports back via an event yet. The request uses a 4500 ms timeout so it fails cleanly inside that limit instead of disabling the plugin. If Ollama takes longer to load `qwen2.5:7b` on first use, pre-load it (for example `ollama run qwen2.5:7b` or set `OLLAMA_KEEP_ALIVE`) before running the command.
 - Uses the SDK dialog and the library's expected-modification check. Tests exercise SDK dialog events with mocked host imports and a seeded set of 5,000 input cases. The sample runner exercises the compiled component and a throwaway library with a stubbed model response. Neither command starts Ollama or the desktop app.

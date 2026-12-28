@@ -14,7 +14,7 @@ bun tools/plugin-kit/scripts/build-plugin.ts plugin-api/samples/word-count --out
 bun plugin-api/sdk/js/scripts/build.ts   plugin-api/samples/quick-tags --out "$TEMP/zn-wasm-samples/quick-tags"
 ```
 
-Test all five (builds them, loads them into Zinc's own plugin runtime, the Rust crate `zn-wasm-runtime`, with stub imports, checks what they register and do). Build the runner once first (debug profile; without it the first run does a slower `cargo run`):
+Test the five samples in `test.ts` (builds them, loads them into Zinc's own plugin runtime, the Rust crate `zn-wasm-runtime`, with stub imports, checks what they register and do). Build the runner once first (debug profile; without it the first run does a slower `cargo run`):
 
 ```bash
 cargo build --offline --manifest-path gpui-rs/Cargo.toml -p zn-wasm-runtime --example plugin_run

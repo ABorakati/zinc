@@ -3,7 +3,7 @@ import extend from "zinc:plugin/extend@0.1.0";
 import library from "zinc:plugin/library@0.1.0";
 import zui from "zinc:plugin/ui@0.1.0";
 import net from "zinc:plugin/net@0.1.0";
-import { candidate, translated, changeFor } from "./title.js";
+import { candidate, translated, changeFor, itemTypes } from "./title.js";
 
 const menu = "chinese-title";
 const entry = "chinese-title.preview";
@@ -22,7 +22,7 @@ function translate(title) {
 	const result = net.send({
 		method: "POST", url: "http://127.0.0.1:11434/api/generate",
 		headers: [{ name: "Content-Type", value: "application/json" }],
-		body: new TextEncoder().encode(JSON.stringify(request)), timeoutMs: 45000,
+		body: new TextEncoder().encode(JSON.stringify(request)), timeoutMs: 4500,
 		maxResponseBytes: 65536n, redirect: "manual", cookies: { tag: "none" }, bypassCache: true,
 	});
 	if (result.status !== 200) throw new Error("Local translation failed");
@@ -37,9 +37,15 @@ function preview(original, title, suggestion) {
 		ui.caption("仅在 Extra 首行添加中文题名，保留原题和已有内容。")));
 	const spec = ui.dialogSpec("核对中文题名", form, [
 		{ id: "cancel", label: "取消", role: "cancel" },
-		{ id: "save", label: "保存到 Extra", role: "accept" },
+		{ id: "save", label: "保存到 Extra", role: "accept", isDefault: true },
 	], { width: 580, resizable: true });
-	ui.dialog(spec, zui).then(({ button, values }) => {
+	let dialog;
+	try {
+		dialog = ui.dialog(spec, zui);
+	} catch {
+		return toast("请先关闭已打开的核对窗口。");
+	}
+	dialog.then(({ button, values }) => {
 		if (button !== "save") return;
 		try {
 			const change = changeFor(original, read(original.key), ui.fieldValue(values, "zh"));
@@ -56,7 +62,7 @@ const plugin = definePlugin({
 	lifecycle: {
 		startup() {
 			extend.registerMenu(ext.menu(menu, "library-item", [
-				ext.entry(entry, "生成中文题名…", { visibleWhen: { minItems: 1, maxItems: 1 }, enabledWhen: { requireEditable: true } }),
+				ext.entry(entry, "生成中文题名…", { visibleWhen: { minItems: 1, maxItems: 1, itemTypes }, enabledWhen: { requireEditable: true } }),
 			]));
 		},
 	},
