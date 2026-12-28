@@ -476,7 +476,11 @@ impl ZoteroWriter for Disk {
             let clock = zotero.clock;
             let changed_at = zotero.objects.get(&write.key).map(|h| at(h.changed_at));
             let overtaken = write.baseline.is_some() && write.op == WriteOp::Upsert && changed_at > write.baseline;
-            if !overtaken {
+            // Zinc's writer refuses what is in a paper or folder that Zotero no longer has.
+            let data = write.data.as_ref().filter(|_| write.op == WriteOp::Upsert);
+            let parents = data.map(|d| [text(d, "parentItem"), text(d, "parentCollection")]).unwrap_or_default();
+            let orphan = parents.iter().any(|p| !p.is_empty() && !zotero.objects.contains_key(*p));
+            if !overtaken && !orphan {
                 match write.op {
                     WriteOp::Erase => zotero.remove(&write.key, true),
                     WriteOp::Upsert => {
@@ -487,6 +491,10 @@ impl ZoteroWriter for Disk {
                             if let Some(value) = old.as_ref().and_then(|o| o.data.get(kept)) {
                                 data.insert(kept.to_owned(), value.clone());
                             }
+                        }
+                        // Its database cannot hold a folder of a paper that does not exist.
+                        if let Some(Value::Array(list)) = data.get_mut("collections") {
+                            list.retain(|c| c.as_str().is_some_and(|c| zotero.objects.contains_key(c)));
                         }
                         let cached = old.and_then(|o| o.cached);
                         zotero.deleted.remove(&write.key);
@@ -502,8 +510,8 @@ impl ZoteroWriter for Disk {
             }
             results.push(ZoteroWriteResult {
                 key: write.key.clone(),
-                ok: !overtaken,
-                error: overtaken.then(|| BASELINE_CHANGED.to_owned()),
+                ok: !overtaken && !orphan,
+                error: if orphan { Some("parent not found".to_owned()) } else { overtaken.then(|| BASELINE_CHANGED.to_owned()) },
                 path: None,
                 changed: None,
                 date_modified: Some(at(clock)),
