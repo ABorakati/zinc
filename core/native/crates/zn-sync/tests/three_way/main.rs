@@ -833,7 +833,7 @@ impl World {
     fn views(&self) -> [BTreeMap<String, Value>; 3] {
         let plain = |data: &Object| {
             let mut out = Object::new();
-            for field in ["title", "volume", "pages", "note", "name", "parentItem", "parentCollection", "itemType"] {
+            for field in ["title", "volume", "pages", "note", "name", "parentItem", "parentCollection", "itemType", "dateAdded"] {
                 if !text(data, field).is_empty() {
                     out.insert(field.to_owned(), data[field].clone());
                 }
@@ -1040,6 +1040,7 @@ fn all_three_agree(mut world: World, seed: u64, account: Option<i64>) {
                     made += 1;
                     world.create(side, &format!("NEWI000{made}"));
                 }
+                11 if world.pick(2) == 0 => world.set(side, &key, "dateAdded", &at(100 + i64::from(step))),
                 10 if world.pick(4) == 0 => world.rename(side, &collection, &format!("{side}-{step}")),
                 9 if world.pick(3) == 0 => {
                     let inside = world.pick(3) > 0;
@@ -1050,6 +1051,25 @@ fn all_three_agree(mut world: World, seed: u64, account: Option<i64>) {
         }
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| world.settle()));
         assert!(result.is_ok(), "seed {seed} {account:?}");
+    }
+}
+
+/// A plugin sets when a paper was added. Zotero and the other computers get the date, and Zinc gets theirs.
+#[test]
+fn a_new_date_added_reaches_all_three() {
+    for account in [Some(USER), None] {
+        for side in 0..3 {
+            let mut world = World::new(3, account);
+            world.settle();
+            world.set(side, "ITEM0001", "dateAdded", &at(500));
+            // Somebody else changes another field at the same time.
+            world.set((side + 1) % 3, "ITEM0001", "volume", "7");
+            world.settle();
+            for view in world.views() {
+                assert_eq!(view["ITEM0001"]["dateAdded"], json!(at(500)), "side {side} {account:?}");
+                assert_eq!(view["ITEM0001"]["volume"], "7", "side {side} {account:?}");
+            }
+        }
     }
 }
 
