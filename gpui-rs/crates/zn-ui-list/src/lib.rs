@@ -687,16 +687,23 @@ impl ItemsPaneView {
     /// "Move to Trash" in the menu of that row: a removal in the item pane or by a sync leaves the pane where it is.
     fn select_after_removal(&self, state: &Entity<AppState>, cx: &mut App) {
         let before = self.selected_child_key();
+        let trashed = state.read(cx).extra.trashed_child.clone();
+        if trashed.is_some() {
+            state.update(cx, |st, _| st.extra.trashed_child = None);
+        }
         self.reconcile_selected_child(state.read(cx));
         let Some((parent_key, child_key)) = self.selected_child.borrow().clone() else {
             return;
         };
-        if before.as_ref() == Some(&child_key) || state.read(cx).extra.trashed_child != before {
+        if before.as_ref() == Some(&child_key) || trashed != before {
             return;
         }
         state.update(cx, |st, cx| {
-            st.extra.trashed_child = None;
-            let kind = st.item_children[&parent_key].iter().find(|c| c.key == child_key).map(|c| c.item_type.clone());
+            let kind = st
+                .item_children
+                .get(&parent_key)
+                .and_then(|kids| kids.iter().find(|c| c.key == child_key))
+                .map(|c| c.item_type.clone());
             if let Some(kind) = kind
                 && let Some(at) = st.items.iter().position(|item| item.key == parent_key)
             {
@@ -2636,7 +2643,8 @@ pub(crate) fn open_child_menu(
     cx: &mut Context<AppState>,
 ) {
     select_child_in_state(st, parent_index, parent_key, &child.key, &child.item_type, false, cx);
-    let menu = st.child_menu(parent_key, &crate::groups::child_label(child), child);
+    let trash = MenuAction::Extra(zn_ui_state::backend::menus_extra::ExtraAction::TrashChild(child.key.clone()));
+    let menu = st.child_menu(parent_key, &crate::groups::child_label(child), child, trash);
     st.open_popup_menu(position, CHILD_MENU_W, menu, cx);
 }
 

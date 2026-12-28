@@ -21,7 +21,9 @@ fn entry(label: impl Into<String>, icon: &str, disabled: bool, action: MenuActio
         checked: false,
         danger: matches!(
             action,
-            MenuAction::Extra(ExtraAction::TrashChild(_)) | MenuAction::ConfirmDeletePermanently(_)
+            MenuAction::Extra(ExtraAction::TrashChild(_))
+                | MenuAction::MoveItemsToTrash(_)
+                | MenuAction::ConfirmDeletePermanently(_)
         ),
         disabled,
         action,
@@ -29,8 +31,15 @@ fn entry(label: impl Into<String>, icon: &str, disabled: bool, action: MenuActio
 }
 
 impl AppState {
-    /// The entries for `child`, an attachment or a note of `parent_key`. `tab_title` names the tab that "Open" opens.
-    pub fn child_menu(&self, parent_key: &str, tab_title: &str, child: &ChildSummary) -> Vec<PopupMenuItem> {
+    /// The entries for `child`, an attachment or a note of `parent_key`. `tab_title` names the tab that "Open" opens,
+    /// and `trash` is what "Move to Trash" does.
+    pub fn child_menu(
+        &self,
+        parent_key: &str,
+        tab_title: &str,
+        child: &ChildSummary,
+        trash: MenuAction,
+    ) -> Vec<PopupMenuItem> {
         let in_trash = self.view == LibraryView::Trash;
         let read_only = self.is_active_library_readonly();
         let mut menu = Vec::new();
@@ -47,7 +56,7 @@ impl AppState {
         menu.push(if in_trash {
             entry("Delete Permanently…", "trash-2", read_only, MenuAction::ConfirmDeletePermanently(vec![child.key.clone()]))
         } else {
-            entry("Move to Trash", "trash-2", read_only, MenuAction::Extra(ExtraAction::TrashChild(child.key.clone())))
+            entry("Move to Trash", "trash-2", read_only, trash)
         });
         menu
     }

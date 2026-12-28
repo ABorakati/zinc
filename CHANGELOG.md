@@ -13,7 +13,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Chinese title sample plugin** (#73, @Durees) lets you review a local Ollama translation and save it in Extra while keeping the original title.
 
 ### Changed
-- **A menu for each attachment (@alberti42):** right-click an attachment or a note below an item, or press `Shift+F10`, to open the file, open it in your default app, show it in Finder, Explorer or your file manager, rename it, or move only this one to the Trash. **More actions** in the item pane has the same entries.
+- **A menu for each attachment (#76, @alberti42):** right-click an attachment or a note below an item, or press `Shift+F10`, to open the file, open it in your default app, show it in Finder, Explorer or your file manager, rename it, or move only this one to the Trash. **More actions** in the item pane has the same entries.
 - **Moving through papers with one section in view (#64, @alberti42):** each paper you select now starts at the top of the section whose tab is highlighted in the item pane, whether you clicked the tab or scrolled there. A click on a tab, such as **Tags** or **Related**, brings its section to the very top. Before, the last sections often stopped halfway, and each paper showed a different place.
 - **The top of the item pane keeps its size (#64, @alberti42):** once you make the preview small or large, it stays so for the next papers. Before, it went back to its starting size with each paper.
 - **Your own height for the PDF preview (#69, @alberti42):** the expand button on the preview in the item pane now shows the whole first page. A new button, **Fit height to page**, appears when a paper leaves too little or too much room for the page. Zinc keeps this height, or the one you drag the line below the preview to, when you click or edit below it, select other papers, or restart Zinc. A double-click on the line goes back to the standard height.
@@ -34,9 +34,9 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Less battery use on Linux with X11 (#66, @MDrueke):** the shortcut that opens the citation picker from other apps no longer looks for key presses 25 times a second. It now waits for the key.
 
 ### Fixed
-- **Web links below an item (@alberti42):** a double-click or `Enter` on a web link in the list now opens it in your browser. Before, it opened a tab in Zinc or said "File not found".
-- **No menu for a hidden item (@alberti42):** when the selected item was in a collapsed group, `Shift+F10` opened its menu over the other items. **Move to Trash** then removed an item that you could not see.
-- **Show File for a deleted file (@alberti42):** Zinc now says that the file is not on this computer. Before, it said that it had opened the folder.
+- **Web links below an item (#76, @alberti42):** a double-click or `Enter` on a web link in the list now opens it in your browser. Before, it opened a tab in Zinc or said "File not found".
+- **No menu for a hidden item (#76, @alberti42):** when the selected item was in a collapsed group, `Shift+F10` opened its menu over the other items. **Move to Trash** then removed an item that you could not see.
+- **Show File for a deleted file (#76, @alberti42):** Zinc now says that the file is not on this computer. Before, it said that it had opened the folder.
 - **Long file names (#78, @alberti42):** renaming a file failed when the new name was long and in a script such as Chinese or Japanese. Zinc now shortens the name.
 - **Window menu on a Mac (#79, @alberti42):** **Minimize**, **Zoom** and **Close Window** in the menu bar did nothing and now work, and the menu bar shows a shortcut you change in Settings right away.
 - **Papers with a missing PDF and a good one:** **Open PDF**, a double-click and the preview now use the PDF that exists. Before, they used the one that was added first, even when its file was gone.

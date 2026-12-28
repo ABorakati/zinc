@@ -362,6 +362,36 @@ fn a_removal_outside_the_menu_leaves_the_item_pane_in_place(cx: &mut TestAppCont
     });
 }
 
+/// The menu of the only row moved it to the Trash, so there was no neighbour to go to. A later removal in the item pane
+/// still leaves the pane where it is.
+#[gpui::test]
+fn a_restored_note_does_not_move_the_item_pane_when_it_is_removed_there(cx: &mut TestAppContext) {
+    let mut r = rig(cx, ViewMode::Table);
+    let others: Vec<String> = r.children().into_iter().filter(|key| key != "NOTE0001").collect();
+    r.state.update(r.cx, |s, cx| s.set_items_deleted(&others, true, cx));
+    r.cx.run_until_parked();
+    let menu = r.menu_of("NOTE0001");
+    r.run(menu, "Move to Trash");
+    assert!(r.children().is_empty());
+    r.state.update(r.cx, |s, cx| s.set_items_deleted(&["NOTE0001".to_owned(), "ATTPDF01".to_owned()], false, cx));
+    r.cx.run_until_parked();
+    // Without rows below it, the article was closed.
+    r.state.update(r.cx, |s, cx| s.toggle_item_children(ITEM, cx));
+    r.cx.run_until_parked();
+    r.select("NOTE0001");
+    r.state.update(r.cx, |s, cx| {
+        s.pending_section_jump = None;
+        s.pending_attachment_jump = None;
+        s.set_items_deleted(&["NOTE0001".to_owned()], true, cx);
+    });
+    r.cx.run_until_parked();
+    assert_eq!(r.selected().as_deref(), Some("ATTPDF01"));
+    r.cx.read(|cx| {
+        let s = r.state.read(cx);
+        assert!(s.pending_section_jump.is_none() && s.pending_attachment_jump.is_none());
+    });
+}
+
 #[gpui::test]
 fn in_the_trash_the_menu_ends_with_delete_permanently(cx: &mut TestAppContext) {
     let r = rig(cx, ViewMode::Table);
@@ -369,7 +399,7 @@ fn in_the_trash_the_menu_ends_with_delete_permanently(cx: &mut TestAppContext) {
         s.view = LibraryView::Trash;
         let pdf = s.item_children[ITEM].iter().find(|c| c.key == "ATTPDF01").cloned().expect("the PDF");
         let labels: Vec<String> = s
-            .child_menu(ITEM, "The PDF", &pdf)
+            .child_menu(ITEM, "The PDF", &pdf, MenuAction::Noop)
             .into_iter()
             .filter_map(|item| match item {
                 PopupMenuItem::Action { label, .. } => Some(label),
@@ -395,7 +425,8 @@ fn a_web_link_opens_in_the_browser(cx: &mut TestAppContext, mode: ViewMode, sele
     r.cx.run_until_parked();
     assert_eq!(r.children(), ["ATTLINK1"]);
     let row = r.last_row(selector);
-    for click_count in [1, 2] {
+    // The third click of a triple-click opens nothing more.
+    for click_count in [1, 2, 3] {
         r.cx.simulate_event(gpui::MouseDownEvent {
             position: row,
             button: MouseButton::Left,
@@ -430,4 +461,7 @@ fn show_file_says_when_the_file_is_gone(cx: &mut TestAppContext) {
     r.state.update(r.cx, |s, cx| s.show_attachment_file(vec!["ATTGONE1".into()], cx));
     let titles: Vec<String> = r.cx.read(|cx| r.state.read(cx).toasts.iter().map(|t| t.title.clone()).collect());
     assert_eq!(titles, ["This attachment has no file on this computer"]);
+    // Of several files, it shows the first one that is there.
+    let shown = r.cx.read(|cx| r.state.read(cx).file_to_show(&["ATTGONE1".into(), "ATTPDF01".into()]));
+    assert_eq!(shown.as_deref(), Some(r.pdf.as_str()));
 }

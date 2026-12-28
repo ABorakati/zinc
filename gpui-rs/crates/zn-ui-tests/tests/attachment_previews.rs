@@ -774,6 +774,8 @@ fn each_attachment_has_one_card_with_its_own_menu(cx: &mut TestAppContext) {
         let menu = s.open_menu.take().expect("the menu").items;
         let Some(PopupMenuItem::Action { label, action, .. }) = menu.into_iter().last() else { panic!("no entry") };
         assert_eq!(label, "Move to Trash");
+        // Only the menu in the list makes the item pane go to the next attachment.
+        assert!(matches!(action, MenuAction::MoveItemsToTrash(_)), "{action:?}");
         s.run_menu_action(action, cx);
         assert!(s.items.iter().any(|i| i.key == PARENT));
         if let Some(before) = children {

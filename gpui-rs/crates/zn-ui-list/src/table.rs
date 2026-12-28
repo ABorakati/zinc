@@ -2613,7 +2613,7 @@ fn render_table_child_row(
                     true,
                     cx,
                 );
-                if ev.click_count() >= 2 && child_type == "attachment" {
+                if ev.click_count() == 2 && child_type == "attachment" {
                     st.open_child(&p_key, &child_title, &child_open, cx);
                 }
             });

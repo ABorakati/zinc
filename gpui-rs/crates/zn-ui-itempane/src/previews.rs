@@ -29,7 +29,7 @@ use gpui::{
 };
 use web_time::Instant;
 use zn_ui_state::{
-    AttachmentKind, ChildSummary, ItemDetail, ToastKind, classify_attachment,
+    AttachmentKind, ChildSummary, ItemDetail, MenuAction, ToastKind, classify_attachment,
 };
 use zn_ui_state::backend::child_menu::CHILD_MENU_W;
 use zn_ui_theme::{ThemeTokens, icon, icon_button, with_alpha};
@@ -1689,8 +1689,9 @@ fn attachment_heading(
                             cx.stop_propagation();
                             let at = ev.position();
                             let at = gpui::point((at.x - px(CHILD_MENU_W - 24.)).max(px(8.)), at.y + px(12.));
+                            let trash = MenuAction::MoveItemsToTrash(vec![menu_att.key.clone()]);
                             this.state.update(cx, |s, cx| {
-                                let menu = s.child_menu(&parent_key, &tab_title, &menu_att);
+                                let menu = s.child_menu(&parent_key, &tab_title, &menu_att, trash);
                                 s.open_popup_menu(at, CHILD_MENU_W, menu, cx);
                             });
                         })),

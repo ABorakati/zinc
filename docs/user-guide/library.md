@@ -68,7 +68,7 @@ A child row shows an icon and a title. The icon tells the kind: PDF, EPUB, snaps
 On a child row:
 
 - Click it to select it. The item pane shows that attachment or note.
-- Double-click it, or press `Enter`, to open it. A PDF, EPUB or snapshot opens in a reader tab. Any other file opens in its default app. A web link opens in your browser. An attachment with no file shows the message "No attachment or link to open". On a note, it selects the note's parent item.
+- Double-click it, or press `Enter`, to open it. A PDF, EPUB or snapshot opens in a reader tab. Any other file opens in its default app. A web link opens in your browser. If the file is not on this computer, Zinc says "File not found". On a note, it selects the note's parent item.
 - Right-click it, or select it and press `Shift+F10` or the Menu key, for its own menu:
   - **Open** opens it as a double-click does.
   - **Open in Default App** opens the file in the app that your computer uses for it.
@@ -80,7 +80,7 @@ On a child row:
 
   A web link has only **Open** and **Move to Trash**, and a note only **Move to Trash**.
 
-  When the file of an attachment is not on this computer, the entries that need it are grey. **Open** still works for a saved web page: it opens its web address.
+  When the file of an attachment is not on this computer, the entries that need it are grey. **Open** still works for a saved web page: it opens its web address. In a read-only library, the entries that rename, move or delete are grey.
 
   In the Trash, the last entry is **Delete Permanently…**, and the entries that rename or move a file are not there. The browser version cannot rename or move files, or open them in another app, so it does not have these entries.
 
