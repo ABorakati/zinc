@@ -639,6 +639,19 @@ fn create_item_in_tx(
     Ok(key)
 }
 
+/// Set when an item was added, to the second, as Zotero stores it.
+fn set_date_added_in_tx(db: &dyn SqlBackend, key: &str, added: &Value) -> CoreResult<()> {
+    let bad = || CoreError::http(400, format!("dateAdded must be a date and time like 2026-01-31T12:00:00Z, not {added}"));
+    let text = added.as_str().filter(|s| s.len() >= 19 && s.as_bytes()[4] == b'-').ok_or_else(bad)?;
+    let rows = db.query_rows("SELECT strftime('%Y-%m-%dT%H:%M:%SZ', ?) AS at", &[SqlValue::Text(text.to_owned())])?;
+    let at = rows.first().and_then(|r| r.get_str("at")).ok_or_else(bad)?;
+    db.execute(
+        "UPDATE items SET date_added = ?1, data = json_set(data, '$.dateAdded', ?1) WHERE key = ?2",
+        &[SqlValue::Text(at.to_owned()), SqlValue::Text(key.to_owned())],
+    )?;
+    Ok(())
+}
+
 fn add_items_to_collection_in_tx(
     db: &dyn SqlBackend,
     collection_key: &str,
@@ -1336,6 +1349,9 @@ pub fn run_batch_with_fs(
                             }
                         }
                         patch_item_in_tx(db, key, patch, &now)?;
+                        if let Some(added) = patch.get("dateAdded") {
+                            set_date_added_in_tx(db, key, added)?;
+                        }
                         mark_touched(key.to_owned());
                         changed += 1;
                     }
@@ -1784,6 +1800,37 @@ mod tests {
         assert_eq!(r2.changed, 2);
         assert!(!item_exists(&db, "ITAAAAA1").unwrap());
         assert!(!saved_search_exists(&db, "SRCH0001").unwrap());
+    }
+
+    #[test]
+    fn update_item_sets_the_date_added() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let change = |tag: &str, val: Value| BatchChange { tag: tag.into(), val };
+        let run = |changes: &[BatchChange]| run_batch(&db, changes, &BatchOptions::default());
+        run(&[change("create-item", json!({ "key": "ITEM0001", "data": { "itemType": "book", "title": "A" } }))]).unwrap();
+        let update = |added: Value| {
+            run(&[change("update-item", json!({ "key": "ITEM0001", "patch": { "title": "B", "dateAdded": added } }))])
+        };
+        let stored = || {
+            let rows = db.query_rows("SELECT title, date_added, json_extract(data, '$.dateAdded') AS json FROM items", &[]).unwrap();
+            ["title", "date_added", "json"].map(|c| rows[0].get_str(c).unwrap().to_owned())
+        };
+        // To the second and in UTC, in both places.
+        for (given, kept) in [
+            ("2026-01-31T12:00:07Z", "2026-01-31T12:00:07Z"),
+            ("2026-01-31T12:00:08.123Z", "2026-01-31T12:00:08Z"),
+            ("2026-01-31T12:00:09+01:00", "2026-01-31T11:00:09Z"),
+        ] {
+            update(json!(given)).unwrap();
+            assert_eq!(stored(), ["B", kept, kept]);
+        }
+        // What is not a date and time fails, and changes nothing.
+        let before = stored();
+        for bad in [json!("yesterday"), json!("2026-01-31"), json!("2026-13-31T12:00:00Z"), json!(""), json!(7), Value::Null] {
+            let err = update(bad.clone()).unwrap_err();
+            assert!(err.to_string().contains("dateAdded"), "{bad}: {err}");
+            assert_eq!(stored(), before);
+        }
     }
 
     #[test]

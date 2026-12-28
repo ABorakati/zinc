@@ -966,6 +966,7 @@ impl<'a> Session<'a> {
         let mut flag_note = false;
         let mut flag_parent = false;
         let mut flag_attachment = false;
+        let mut new_date_added: Option<String> = None;
         let flag_file = file_filename.is_some();
 
         let changed_any = if let Some(c) = &cur {
@@ -1054,7 +1055,9 @@ impl<'a> Session<'a> {
                     || r.and_then(|x| x.path.as_deref()) != a.path.as_deref()
                     || flag_parent;
             }
+            new_date_added = iso_to_sql(data.get("dateAdded").and_then(Value::as_str)).filter(|added| *added != c.date_added);
             flag_item_type
+                || new_date_added.is_some()
                 || flag_fields
                 || flag_creators
                 || flag_tags
@@ -1159,6 +1162,12 @@ impl<'a> Session<'a> {
                         SqlValue::Text(now.clone()),
                         SqlValue::Integer(item_id),
                     ],
+                )?;
+            }
+            if let Some(added) = new_date_added {
+                self.run(
+                    "UPDATE items SET dateAdded = ? WHERE itemID = ?",
+                    &[SqlValue::Text(added), SqlValue::Integer(item_id)],
                 )?;
             }
         } else {

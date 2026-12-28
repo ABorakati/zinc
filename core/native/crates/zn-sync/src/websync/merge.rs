@@ -34,11 +34,10 @@ pub struct Merge {
 }
 
 /// Bookkeeping fields: never compared.
-const IGNORED: [&str; 8] = [
+const IGNORED: [&str; 7] = [
     "key",
     "version",
     "dateModified",
-    "dateAdded",
     "mtime",
     "md5",
     "synced",
@@ -98,6 +97,14 @@ fn merge_fields(
         let ours = get(local, field);
         let theirs = get(remote, field);
         let old = base.map(|base| get(base, field));
+        if field == "dateAdded" {
+            // A plugin can set it. Nobody is asked about it: the newer change wins, and without a
+            // change made here the other side is right.
+            let unchanged = |side| old.flatten().is_none() || same(field, old.flatten(), side);
+            let keep = !unchanged(ours) && (unchanged(theirs) || prefer == Side::Local);
+            put(&mut merged, field, if keep { ours } else { theirs.or(ours) });
+            continue;
+        }
         let value = if same(field, ours, theirs) {
             theirs
         } else if old.is_some_and(|old| same(field, old, ours)) {
@@ -305,6 +312,11 @@ fn same(field: &str, a: Option<&Value>, b: Option<&Value>) -> bool {
     }
     if is_set(field) {
         return keys(field, a) == keys(field, b);
+    }
+    if field == "dateAdded" {
+        // Zinc notes the milliseconds, Zotero does not. A missing or unreadable date is no change.
+        let second = |v: Option<&Value>| Some(parse_iso_ms(v?.as_str()?)?.div_euclid(1000));
+        return second(a).zip(second(b)).is_none_or(|(a, b)| a == b);
     }
     let (Some(a), Some(b)) = (a, b) else {
         return false;
@@ -775,6 +787,37 @@ mod tests {
             Value::Object(got.merged),
             json!({"name": "R", "parentCollection": "P"})
         );
+    }
+
+    #[test]
+    fn a_date_added_that_was_changed_on_one_side_is_kept() {
+        let with = |added: &str| map(json!({ "title": "A", "dateAdded": added }));
+        let (old, new, other) = ("2026-01-01T10:00:00Z", "2026-01-01T10:00:07Z", "2026-01-01T10:00:09Z");
+        let base = with(old);
+        let merge = |local: &str, remote: &str, prefer| {
+            let got = reconcile(MergeKind::Item, Some(&base), &with(local), &with(remote), prefer);
+            assert!(got.conflicts.is_empty());
+            (got.merged["dateAdded"].as_str().unwrap().to_owned(), got.local_changed)
+        };
+        assert_eq!(merge(new, old, Side::Remote), (new.to_owned(), true));
+        assert_eq!(merge(old, new, Side::Local), (new.to_owned(), false));
+        // Changed on both sides: the newer change.
+        assert_eq!(merge(new, other, Side::Local), (new.to_owned(), true));
+        assert_eq!(merge(new, other, Side::Remote), (other.to_owned(), false));
+        // Only the milliseconds, which Zotero does not have.
+        assert_eq!(merge("2026-01-01T10:00:00.123Z", old, Side::Local), (old.to_owned(), false));
+
+        // Without a version that both had, the other side is right.
+        let got = reconcile(MergeKind::Item, None, &with(new), &with(old), Side::Local);
+        assert!(got.merged["dateAdded"] == old && got.conflicts.is_empty() && !got.local_changed);
+        // A side that names no date has not removed it.
+        let bare = map(json!({ "title": "A" }));
+        let got = reconcile(MergeKind::Item, Some(&base), &base, &bare, Side::Remote);
+        assert!(got.merged["dateAdded"] == old && !got.local_changed);
+
+        assert_eq!(patch(&base, &with(new))["dateAdded"], new);
+        assert!(!patch(&base, &with("2026-01-01T10:00:00.123Z")).contains_key("dateAdded"));
+        assert!(!patch(&base, &bare).contains_key("dateAdded"));
     }
 
     #[test]
