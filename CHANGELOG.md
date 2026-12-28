@@ -6,6 +6,9 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Fixed
+- **Crash with some PDFs (@alberti42):** Zinc quit when a PDF in the reader had a line such as "Figure 3" at the very top or bottom of a page.
+
 ## [0.9.4] - 2026-12-28
 
 ### Added
