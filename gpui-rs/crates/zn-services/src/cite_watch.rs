@@ -1030,6 +1030,7 @@ mod native {
         wake: Condvar,
         gate: Gate,
         stop: Arc<AtomicBool>,
+        activity: std::sync::OnceLock<Arc<zn_engine_ctl::engine_activity::EngineActivity>>,
     }
 
     impl Shared {
@@ -1038,11 +1039,19 @@ mod native {
         }
 
         fn publish(&self, status: CiteWatchStatus, updates: Vec<CiteDocumentUpdate>) {
-            let mut mailbox = self.mailbox();
-            mailbox.updates.extend(updates);
-            if mailbox.status != status {
-                mailbox.status = status;
-                mailbox.news = true;
+            let notify = {
+                let mut mailbox = self.mailbox();
+                let had_updates = !updates.is_empty();
+                mailbox.updates.extend(updates);
+                let status_changed = mailbox.status != status;
+                if status_changed {
+                    mailbox.status = status;
+                    mailbox.news = true;
+                }
+                had_updates || status_changed
+            };
+            if notify && let Some(activity) = self.activity.get() {
+                activity.tell();
             }
         }
     }
@@ -1080,6 +1089,7 @@ mod native {
                 wake: Condvar::new(),
                 gate: engine.gate.clone(),
                 stop: Arc::clone(&engine.stop),
+                activity: std::sync::OnceLock::new(),
             });
             let for_thread = Arc::clone(&shared);
             let (running, ended) = mpsc::channel();
@@ -1094,6 +1104,11 @@ mod native {
         }
 
         /// Watch what `config` says. Once this returns, nothing it leaves out is written to.
+        /// Tells `activity` whenever watched-document status or updates change.
+        pub fn tell(&self, activity: Arc<zn_engine_ctl::engine_activity::EngineActivity>) {
+            let _ = self.shared.activity.set(activity);
+        }
+
         pub fn configure(&self, config: CiteWatchConfig) {
             self.shared.gate.set(&config);
             self.shared.mailbox().config = Some(config);

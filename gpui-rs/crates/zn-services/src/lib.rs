@@ -955,7 +955,10 @@ impl ServicesManager {
             note_originals_dir(),
             config,
         ) {
-            Ok(watch) => self.cite_watch = Some(watch),
+            Ok(watch) => {
+                watch.tell(Arc::clone(self.activity()));
+                self.cite_watch = Some(watch);
+            }
             Err(err) => log::warn!("zn-services: cannot watch documents: {err}"),
         }
     }
