@@ -1258,10 +1258,20 @@ impl ItemsPaneView {
             let Some(item) = item else {
                 return;
             };
+            let Some(index) = st.items.iter().position(|it| it.key == item.key) else {
+                return;
+            };
+            // No menu for an item that a collapsed group or search results hide, as with Delete.
+            let shown = if st.fulltext_results_shown() || st.is_semantic_results_mode() {
+                st.delete_target_keys().contains(&item.key)
+            } else {
+                visible_item_indices(st).contains(&index)
+            };
+            if !shown {
+                return;
+            }
             if !st.is_selected(&item.key) {
-                if let Some(idx) = st.items.iter().position(|it| it.key == item.key) {
-                    st.select_item(item.key.clone(), idx, false, false, cx);
-                }
+                st.select_item(item.key.clone(), index, false, false, cx);
             }
             let menu = item_context_menu(st, &item);
             st.open_popup_menu(pos, 236., menu, cx);

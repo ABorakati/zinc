@@ -297,20 +297,34 @@ fn after_the_last_row_the_one_above_it_is_selected(cx: &mut TestAppContext) {
     }
 }
 
-/// `Shift+F10` never opens the menu of a note that `hide` took out of the list.
+/// `Shift+F10` opens no menu for a note, or for the article, that `hide` took out of the list.
 fn a_hidden_row_has_no_menu(cx: &mut TestAppContext, hide: fn(&mut AppState, &mut gpui::Context<AppState>)) {
     let mut r = rig(cx, ViewMode::Table);
-    assert_eq!(usable(&r.menu_of("NOTE0001")), [("Move to Trash", true)]);
-    r.state.update(r.cx, |s, cx| {
-        hide(s, cx);
-        s.bump_items_revision();
-        cx.notify();
-    });
-    r.cx.run_until_parked();
-    r.cx.simulate_keystrokes("shift-f10");
-    r.cx.run_until_parked();
-    let menu = r.state.update(r.cx, |s, _| format!("{:?}", s.open_menu.take().map(|menu| menu.items)));
-    assert!(!menu.contains("NOTE0001"), "{menu}");
+    for child in [None, Some("NOTE0001")] {
+        if let Some(key) = child {
+            r.select(key);
+        }
+        let menu = |r: &mut Rig| {
+            r.cx.run_until_parked();
+            r.cx.simulate_keystrokes("shift-f10");
+            r.cx.run_until_parked();
+            r.state.update(r.cx, |s, _| s.open_menu.take().is_some())
+        };
+        assert!(menu(&mut r), "{child:?}: shown");
+        r.state.update(r.cx, |s, cx| {
+            hide(s, cx);
+            s.bump_items_revision();
+            cx.notify();
+        });
+        assert!(!menu(&mut r), "{child:?}: hidden");
+        r.state.update(r.cx, |s, cx| {
+            s.collapsed_groups.clear();
+            s.filter_query.clear();
+            s.bump_items_revision();
+            cx.notify();
+        });
+        assert!(menu(&mut r), "{child:?}: shown again");
+    }
 }
 
 #[gpui::test]

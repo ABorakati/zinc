@@ -35,6 +35,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 - **Web links below an item (@alberti42):** a double-click or `Enter` on a web link in the list now opens it in your browser. Before, it opened a tab in Zinc or said "File not found".
+- **No menu for a hidden item (@alberti42):** when the selected item was in a collapsed group, `Shift+F10` opened its menu over the other items. **Move to Trash** then removed an item that you could not see.
 - **Show File for a deleted file (@alberti42):** Zinc now says that the file is not on this computer. Before, it said that it had opened the folder.
 - **Long file names (#78, @alberti42):** renaming a file failed when the new name was long and in a script such as Chinese or Japanese. Zinc now shortens the name.
 - **Window menu on a Mac (#79, @alberti42):** **Minimize**, **Zoom** and **Close Window** in the menu bar did nothing and now work, and the menu bar shows a shortcut you change in Settings right away.
