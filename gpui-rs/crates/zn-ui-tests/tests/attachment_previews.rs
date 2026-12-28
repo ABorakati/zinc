@@ -15,7 +15,7 @@ use gpui::{
 use zn_base::traits::{SqlBackend, SqlValue};
 use zn_db::db::libraries::USER_LIBRARY;
 use zn_ui_itempane::ItemPaneView;
-use zn_ui_state::{AppState, MenuAction, PopupMenuItem};
+use zn_ui_state::{ActiveDialog, AppState, MenuAction, PopupMenuItem};
 use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture, find_repo_demo_pdf, seed_keys};
 
 const PARENT: &str = seed_keys::ITEM_LANCET;
@@ -639,8 +639,8 @@ fn each_attachment_has_one_card_with_its_own_menu(cx: &mut TestAppContext) {
         let labels: Vec<&str> = entries.iter().map(|e| e.0.as_str()).collect();
         // The files of this test are linked, the one of the fixture is stored.
         let linked = !key.starts_with("ATT0");
-        let expected = ["Open", "Rename from Metadata", "Copy into Zinc"];
-        assert_eq!(labels, expected[..if linked { 3 } else { 2 }], "{key}");
+        let expected = ["Open", "Rename File…", "Rename from Metadata", "Copy into Zinc"];
+        assert_eq!(labels, expected[..if linked { 4 } else { 3 }], "{key}");
         // Without the file on this computer, the entries are off.
         assert!(entries.iter().all(|e| e.1 == missing), "{key}: {entries:?}");
         assert!(entries.iter().all(|e| e.2.contains(key.as_str())), "{key}: {entries:?}");
@@ -658,6 +658,22 @@ fn each_attachment_has_one_card_with_its_own_menu(cx: &mut TestAppContext) {
         s.run_menu_action(action, cx);
         assert_eq!(s.reader_tabs.len(), 1);
         assert!(s.reader_tabs[0].file_path.as_deref().unwrap().ends_with("more7.pdf"));
+    });
+
+    // "Rename File…" asks with the current name of this file.
+    let more = r.show("ip-att-more-ATTMORE7");
+    r.cx.simulate_click(more, Modifiers::default());
+    r.state.update(r.cx, |s, cx| {
+        let PopupMenuItem::Action { action, .. } = s.open_menu.take().expect("the menu").items.remove(1) else {
+            panic!("no entry")
+        };
+        s.run_menu_action(action, cx);
+        match &s.open_dialog {
+            Some(ActiveDialog::RenameAttachmentFile { keys, current_name }) => {
+                assert_eq!((keys.as_slice(), current_name.as_str()), (["ATTMORE7".to_owned()].as_slice(), "more7.pdf"));
+            }
+            other => panic!("{other:?}"),
+        }
     });
 }
 

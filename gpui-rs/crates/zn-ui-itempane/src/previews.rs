@@ -1572,6 +1572,7 @@ fn attachment_heading(
     )];
     if !is_url {
         let keys = vec![att.key.clone()];
+        menu.push(entry("Rename File…", "edit", missing, MenuAction::RenameAttachmentFile(keys.clone())));
         menu.push(entry(
             "Rename from Metadata",
             "file-pen",
