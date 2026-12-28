@@ -1111,6 +1111,32 @@ pub fn run_organize(
 
 // ---------------------------------------------------------------- rename files
 
+/// The name a file gets when the user or a plugin asks for `typed`: cleaned of characters a file name cannot
+/// have, and with the extension `ext` (`.pdf`) of the file, which a rename never changes. macOS and Linux allow 255
+/// bytes; the name leaves room for ` (2)` and for the `.zn-part` of a copy.
+pub fn requested_file_name(typed: &str, ext: &str) -> CoreResult<String> {
+    let typed = typed.trim();
+    if typed.is_empty() {
+        return Err(CoreError::http(400, "enter a file name"));
+    }
+    let bare = if !ext.is_empty()
+        && typed
+            .get(typed.len().saturating_sub(ext.len())..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(ext))
+    {
+        &typed[..typed.len() - ext.len()]
+    } else {
+        typed
+    };
+    let mut cleaned = clean_segment(bare, 150);
+    cleaned.truncate(cleaned.floor_char_boundary(235_usize.saturating_sub(ext.len())));
+    cleaned.truncate(cleaned.trim_end_matches(|c: char| c == '.' || c.is_whitespace()).len());
+    if cleaned.is_empty() {
+        return Err(CoreError::http(400, "that is not a usable file name"));
+    }
+    Ok(format!("{cleaned}{ext}"))
+}
+
 /// `new_name`: a name typed by the user (`None` = from the configured pattern).
 #[allow(clippy::too_many_arguments)]
 pub fn plan_rename_with(
@@ -1227,27 +1253,8 @@ pub fn plan_rename_with(
         let dir = crate::files::storage::path_dirname(&from);
         let current = crate::files::storage::path_basename(&from).to_owned();
         let ext = crate::files::storage::path_extname(&from);
-        let stem = match new_name {
-            Some(typed) => {
-                let typed = typed.trim();
-                if typed.is_empty() {
-                    return Err(CoreError::http(400, "enter a file name"));
-                }
-                let bare = if !ext.is_empty()
-                    && typed
-                        .get(typed.len().saturating_sub(ext.len())..)
-                        .is_some_and(|tail| tail.eq_ignore_ascii_case(ext))
-                {
-                    &typed[..typed.len() - ext.len()]
-                } else {
-                    typed
-                };
-                let cleaned = clean_segment(bare, 150);
-                if cleaned.is_empty() {
-                    return Err(CoreError::http(400, "that is not a usable file name"));
-                }
-                cleaned
-            }
+        let name = match new_name {
+            Some(typed) => requested_file_name(typed, ext)?,
             None => {
                 let pattern_base = if s.file_pattern.is_empty() {
                     None
@@ -1283,10 +1290,9 @@ pub fn plan_rename_with(
                     );
                     continue;
                 };
-                base
+                format!("{base}{ext}")
             }
         };
-        let name = format!("{stem}{ext}");
         if name == current {
             push_skip("the file already has this name", &from);
             continue;
@@ -1836,6 +1842,19 @@ mod tests {
     use super::*;
     use crate::db::rusqlite_backend::RusqliteBackend;
     use serde_json::json;
+
+    #[test]
+    fn a_requested_name_fits_into_a_file_name() {
+        let long = "\u{6f22}".repeat(150);
+        let name = requested_file_name(&long, ".pdf").unwrap();
+        assert!(name.len() <= 235 && name.ends_with(".pdf"), "{}", name.len());
+        assert!(long.starts_with(name.trim_end_matches(".pdf")));
+        assert_eq!(requested_file_name("Paper.PDF", ".pdf").unwrap(), "Paper.pdf");
+        // A name that is cut after a full stop and a space does not end with them.
+        let start = format!("{}x", "\u{6f22}".repeat(76));
+        let name = requested_file_name(&format!("{start}. {start}"), ".pdf").unwrap();
+        assert_eq!(name, format!("{start}.pdf"));
+    }
 
     #[test]
     fn pattern_validation() {

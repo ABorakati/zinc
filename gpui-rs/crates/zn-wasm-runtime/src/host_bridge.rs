@@ -44,7 +44,11 @@ use zn_db::db::libraries::{
     library_of_item, list_libraries,
 };
 use zn_db::db::rusqlite_backend::RusqliteBackend;
-use zn_db::files::storage::{NativeFs, own_storage_dir};
+use zn_db::files::storage::{
+    MoveHooks, MoveItem, NativeFs, RELATIVE_PREFIX, is_online_only, own_storage_dir,
+    path_basename, path_extname, run_move, same_on_disk,
+};
+use zn_db::files::zotmoov::{plan_rename, requested_file_name};
 use zn_ops::changes::{BatchChange, BatchError, BatchOptions, BatchResult, run_batch_with_fs};
 use zn_ops::import::ImportFormat;
 use zn_plugin_sup::{
@@ -1588,8 +1592,115 @@ fn handle_attachments(
             }
             Ok(bytes_value(&data))
         }
+        "rename-file" => {
+            require_any_cap(meta.grants, &["library.files.write"])?;
+            let key = string(arg(args, 0), "key")?;
+            let new_name = string(arg(args, 1), "new-name")?;
+            if arg(args, 2).as_bool() == Some(true) {
+                return Err(unavailable("attachments.rename-file with overwrite"));
+            }
+            let db_path = ctx
+                .db_path
+                .as_ref()
+                .ok_or_else(|| unavailable("attachments.rename-file without a library file"))?
+                .to_string_lossy()
+                .into_owned();
+            ctx.with_db(true, |db| rename_file(db, &db_path, meta.plugin_id, key, new_name))
+        }
         other => Err(unavailable(format_args!("attachments.{other}"))),
     }
+}
+
+/// `attachments.rename-file`: the rename of the item menu's **Rename File…**, with the same rules about files Zinc
+/// leaves alone. A taken name is a `conflict` here, where the menu picks a free one.
+fn rename_file(
+    db: &dyn SqlBackend,
+    db_path: &str,
+    plugin_id: &str,
+    key: &str,
+    new_name: &str,
+) -> HostResult {
+    if get_attachment_with_base(db, key, None)
+        .map_err(core_err_to_import_err)?
+        .is_none()
+    {
+        return Err(ComponentImportError::not_found(format!("attachment {key}")));
+    }
+    let plan = plan_rename(db, Some(db_path), None, &[key.to_owned()], Some(new_name))
+        .map_err(core_err_to_import_err)?;
+    let wanted_for = |from: &str| {
+        requested_file_name(new_name, path_extname(from)).map_err(core_err_to_import_err)
+    };
+    let Some(item) = plan.items.first() else {
+        let Some(skip) = plan.skipped.first() else {
+            return Err(ComponentImportError::not_found(format!("no file for {key}")));
+        };
+        if skip.path.starts_with(RELATIVE_PREFIX) || is_online_only(&skip.path) {
+            return Err(ComponentImportError::unavailable(skip.reason.as_str()));
+        }
+        if !Path::new(&skip.path).is_file() {
+            return Err(ComponentImportError::not_found("the attachment file is missing"));
+        }
+        let wanted = wanted_for(&skip.path)?;
+        if wanted == path_basename(&skip.path) {
+            return Ok(json!(wanted));
+        }
+        return Err(ComponentImportError::wit("read-only", skip.reason.as_str()));
+    };
+    let wanted = wanted_for(&item.from)?;
+    let conflict =
+        || ComponentImportError::wit("conflict", format!("a file named {wanted} is already there"));
+    let target = Path::new(&item.from).with_file_name(&wanted);
+    let is_taken = fs::symlink_metadata(&target).is_ok()
+        && !same_on_disk(&item.from, &target.to_string_lossy());
+    if is_taken || path_basename(&item.to) != wanted {
+        return Err(conflict());
+    }
+
+    let last_change = db
+        .query_rows("SELECT coalesce(max(seq), 0) AS seq FROM change_log", &[])
+        .map_err(core_err_to_import_err)?
+        .first()
+        .and_then(|r| r.get_i64("seq"))
+        .unwrap_or(0);
+    let taken_meanwhile = std::cell::Cell::new(false);
+    // Runs in the transaction that stores the new name.
+    let before_commit = |item: &MoveItem| {
+        let stored = db.query_rows(
+            "SELECT json_extract(data, '$.filename') AS name FROM items WHERE key = ?",
+            &[SqlValue::Text(item.key.clone())],
+        )?;
+        if stored.first().and_then(|r| r.get_str("name")) != Some(wanted.as_str()) {
+            taken_meanwhile.set(true);
+            return Err(zn_base::error::CoreError::http(409, "the name was taken meanwhile"));
+        }
+        db.execute(
+            "UPDATE change_log SET origin = ? WHERE seq > ? AND key = ? AND origin = 'unknown'",
+            &[
+                SqlValue::Text(format!("plugin:{plugin_id}")),
+                SqlValue::Integer(last_change),
+                SqlValue::Text(item.key.clone()),
+            ],
+        )?;
+        Ok(())
+    };
+    let hooks = MoveHooks { before_commit: Some(&before_commit), ..Default::default() };
+    let report = run_move(db, Some(db_path), None, &plan, hooks).map_err(core_err_to_import_err)?;
+    if report.moved == 1 {
+        return Ok(json!(wanted));
+    }
+    if taken_meanwhile.get() {
+        return Err(conflict());
+    }
+    // Another program has the file open.
+    if let Some(skip) = report.skipped.first() {
+        return Err(ComponentImportError::unavailable(skip.reason.as_str()));
+    }
+    // The details can hold the path of the file, which needs a permission of its own.
+    for failure in &report.failed {
+        log::warn!("plugin {plugin_id}: could not rename the file of {key}: {}", failure.error);
+    }
+    Err(internal(format!("could not rename the file of {key}")))
 }
 
 fn attachment_info(
@@ -4660,6 +4771,172 @@ mod tests {
         host.grant(&["library.read", "library.files.paths"]);
         let info = host.call("attachments", "get-info", json!([["ATT00001"]])).unwrap();
         assert_eq!(info[0]["path"], json!(file.to_string_lossy()));
+    }
+
+    /// Puts the stored file `name` of the attachment `key` in the library's own storage folder.
+    fn store_file(host: &Host, key: &str, name: &str) -> PathBuf {
+        let db_path = host.dir.join("library.sqlite");
+        let dir = Path::new(&own_storage_dir(Some(&db_path.to_string_lossy())).unwrap()).join(key);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(name);
+        fs::write(&file, format!("%PDF-1.4 {key}")).unwrap();
+        host.ctx
+            .with_db(true, |db| {
+                db.execute(
+                    "UPDATE attachments SET path = ? WHERE item_key = ?",
+                    &[sql(&file.to_string_lossy()), sql(key)],
+                )
+                .map_err(core_err_to_import_err)
+            })
+            .unwrap();
+        file
+    }
+
+    #[test]
+    fn a_plugin_renames_the_file_of_an_attachment() {
+        let mut host = Host::new("rename");
+        host.grant(&["library.write"]);
+        host.apply(json!([paper("AAAA1111", "Paper"), pdf_of("ATT00001", "AAAA1111")])).unwrap();
+        let file = store_file(&host, "ATT00001", "old.pdf");
+        let rename = |host: &Host, key: &str, name: &str| {
+            host.call("attachments", "rename-file", json!([key, name, false]))
+        };
+
+        host.grant(&["library.read", "library.write", "library.files.read"]);
+        let denied = rename(&host, "ATT00001", "New name.pdf").unwrap_err();
+        assert_eq!(denied, json!({ "tag": "permission-denied", "val": "library.files.write" }));
+        assert!(file.is_file());
+
+        host.grant(&["library.read", "library.files.write"]);
+        // The extension stays, given or not, and characters no file name can have are taken out.
+        assert_eq!(rename(&host, "ATT00001", "New: name").unwrap(), rename(&host, "ATT00001", "New: name.PDF").unwrap());
+        assert_eq!(rename(&host, "ATT00001", "New name.pdf").unwrap(), "New name.pdf");
+        let renamed = file.with_file_name("New name.pdf");
+        assert_eq!(fs::read(&renamed).unwrap(), b"%PDF-1.4 ATT00001");
+        assert!(!file.exists());
+        let info = host.call("attachments", "get-info", json!([["ATT00001"]])).unwrap();
+        assert_eq!((&info[0]["filename"], &info[0]["fileExists"]), (&json!("New name.pdf"), &json!(true)));
+        // The same name again changes nothing.
+        assert_eq!(rename(&host, "ATT00001", "New name.pdf").unwrap(), "New name.pdf");
+        // Only the capitals.
+        assert_eq!(rename(&host, "ATT00001", "NEW NAME.pdf").unwrap(), "NEW NAME.pdf");
+        assert_eq!(fs::read_dir(file.parent().unwrap()).unwrap().count(), 1);
+        assert_eq!(rename(&host, "ATT00001", "New name.pdf").unwrap(), "New name.pdf");
+
+        let tag = |r: Result<Value, Value>| r.unwrap_err()["tag"].clone();
+        fs::write(file.with_file_name("Taken.pdf"), b"another file").unwrap();
+        assert_eq!(tag(rename(&host, "ATT00001", "Taken.pdf")), "conflict");
+        assert_eq!(fs::read(file.with_file_name("Taken.pdf")).unwrap(), b"another file");
+        // Also when the other file has the same size, or the same contents.
+        for contents in [b"%PDF-1.4 OTHER001", b"%PDF-1.4 ATT00001"] {
+            fs::write(file.with_file_name("Taken.pdf"), contents).unwrap();
+            assert_eq!(tag(rename(&host, "ATT00001", "Taken.pdf")), "conflict");
+            assert_eq!(fs::read(file.with_file_name("Taken.pdf")).unwrap(), contents);
+            assert_eq!(fs::read_dir(file.parent().unwrap()).unwrap().count(), 2);
+        }
+        assert_eq!(tag(rename(&host, "ATT00001", "  ")), "invalid-argument");
+        // A paper's key does not rename the files below it.
+        assert_eq!(tag(rename(&host, "AAAA1111", "Paper.pdf")), "not-found");
+        assert_eq!(tag(rename(&host, "NONE0000", "Paper.pdf")), "not-found");
+        assert_eq!(
+            tag(host.call("attachments", "rename-file", json!(["ATT00001", "Taken.pdf", true]))),
+            "unavailable"
+        );
+        assert_eq!(fs::read(&renamed).unwrap(), b"%PDF-1.4 ATT00001");
+        fs::remove_file(&renamed).unwrap();
+        assert_eq!(tag(rename(&host, "ATT00001", "Gone.pdf")), "not-found");
+    }
+
+    #[test]
+    fn a_rename_by_a_plugin_is_logged_with_its_name() {
+        let mut host = Host::new("rename-log");
+        host.grant(&["library.write"]);
+        host.apply(json!([paper("AAAA1111", "Paper"), pdf_of("ATT00001", "AAAA1111")])).unwrap();
+        store_file(&host, "ATT00001", "old.pdf");
+        host.grant(&["library.files.write"]);
+        let origins = |host: &Host, after: i64| -> Vec<(i64, String)> {
+            host.ctx
+                .with_db(false, |db| {
+                    let rows = db
+                        .query_rows(
+                            "SELECT seq, origin FROM change_log WHERE seq > ? ORDER BY seq",
+                            &[SqlValue::Integer(after)],
+                        )
+                        .map_err(core_err_to_import_err)?;
+                    Ok(rows
+                        .iter()
+                        .map(|r| (r.get_i64("seq").unwrap(), r.get_str("origin").unwrap().to_owned()))
+                        .collect())
+                })
+                .unwrap()
+        };
+        let before = origins(&host, 0).last().unwrap().0;
+        host.call("attachments", "rename-file", json!(["ATT00001", "New.pdf", false])).unwrap();
+        let logged = origins(&host, before);
+        assert!(!logged.is_empty());
+        assert!(logged.iter().all(|(_, origin)| origin.starts_with("plugin:")), "{logged:?}");
+    }
+
+    #[test]
+    fn a_failed_rename_does_not_tell_the_plugin_the_path() {
+        let mut host = Host::new("rename-fails");
+        host.grant(&["library.write"]);
+        host.apply(json!([paper("AAAA1111", "Paper"), pdf_of("ATT00001", "AAAA1111")])).unwrap();
+        let file = store_file(&host, "ATT00001", "old.pdf");
+        // A folder where the copy would be written.
+        fs::create_dir(file.with_file_name("New.pdf.zn-part")).unwrap();
+        host.grant(&["library.files.write"]);
+        let error = host
+            .call("attachments", "rename-file", json!(["ATT00001", "New.pdf", false]))
+            .unwrap_err();
+        assert_eq!(error["tag"], "internal");
+        assert!(!error.to_string().contains("old.pdf"), "{error}");
+        assert!(file.is_file());
+    }
+
+    #[test]
+    fn a_plugin_renames_a_linked_file_below_the_base_directory() {
+        let mut host = Host::new("rename-relative");
+        host.grant(&["library.write"]);
+        host.apply(json!([paper("AAAA1111", "Paper"), pdf_of("ATT00001", "AAAA1111")])).unwrap();
+        let papers = host.dir.join("papers");
+        fs::create_dir_all(&papers).unwrap();
+        fs::write(papers.join("old.pdf"), b"%PDF-1.4").unwrap();
+        fs::write(
+            host.dir.join("zotero-next.config.json"),
+            json!({ "baseDir": papers.to_string_lossy() }).to_string(),
+        )
+        .unwrap();
+        host.ctx
+            .with_db(true, |db| {
+                db.execute(
+                    "UPDATE attachments SET path = 'attachments:old.pdf', link_mode = 'linked_file' WHERE item_key = ?",
+                    &[sql("ATT00001")],
+                )
+                .map_err(core_err_to_import_err)
+            })
+            .unwrap();
+        host.grant(&["library.files.write"]);
+        let name = host
+            .call("attachments", "rename-file", json!(["ATT00001", "New", false]))
+            .unwrap();
+        assert_eq!(name, "New.pdf");
+        assert!(papers.join("New.pdf").is_file() && !papers.join("old.pdf").exists());
+    }
+
+    #[test]
+    fn a_plugin_does_not_rename_files_that_zinc_leaves_alone() {
+        let mut host = Host::new("rename-foreign");
+        host.grant(&["library.write"]);
+        host.apply(json!([paper("AAAA1111", "Paper"), pdf_of("ATT00001", "AAAA1111")])).unwrap();
+        // A stored file outside Zinc's own storage, as in Zotero's folder.
+        let file = host.attach_file("ATT00001");
+        host.grant(&["library.files.write"]);
+        let error = host
+            .call("attachments", "rename-file", json!(["ATT00001", "Mine.pdf", false]))
+            .unwrap_err();
+        assert_eq!(error["tag"], "read-only");
+        assert!(file.is_file());
     }
 
     #[test]
