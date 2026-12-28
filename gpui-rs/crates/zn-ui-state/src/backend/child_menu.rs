@@ -46,7 +46,7 @@ impl AppState {
         if child.item_type == "attachment" {
             let (path, url) = self.resolve_attachment_path_and_url(&child.key);
             if child.link_mode.as_deref() == Some("linked_url") {
-                let open = url.map_or(MenuAction::Noop, |url| MenuAction::Extra(ExtraAction::OpenUrl(url)));
+                let open = url.filter(|url| !url.trim().is_empty()).map_or(MenuAction::Noop, |url| MenuAction::Extra(ExtraAction::OpenUrl(url)));
                 menu.push(entry("Open", "external-link", matches!(open, MenuAction::Noop), open));
             } else {
                 self.push_file_entries(&mut menu, parent_key, tab_title, child, path.as_deref(), in_trash);
@@ -101,7 +101,7 @@ impl AppState {
             ));
         }
         if desktop && !in_trash {
-            let disabled = !on_disk || self.is_active_library_readonly();
+            let disabled = !on_disk || !self.can_change_file(&child.key);
             menu.push(PopupMenuItem::Separator);
             menu.push(entry(
                 "Rename File…",
@@ -121,11 +121,29 @@ impl AppState {
         }
     }
 
+    /// Whether Zinc can rename or move the file of an attachment. It leaves the files of groups alone, and those that it
+    /// finds in its storage folder although the library names no file.
+    fn can_change_file(&self, key: &str) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = key;
+            false
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            !self.is_active_library_readonly()
+                && super::attachment_files::attachment_files_writable(self.attachment_library_id(key))
+                && self.attachment_current_path(&[key.to_owned()]).is_some()
+        }
+    }
+
     /// Open `child`, an attachment of `parent_key`: a web link in the browser, a file in a tab or in its default app.
     pub fn open_child(&mut self, parent_key: &str, tab_title: &str, child: &ChildSummary, cx: &mut Context<Self>) {
         if child.link_mode.as_deref() != Some("linked_url") {
             self.open_attachment_tab(&child.key, tab_title, parent_key, cx);
-        } else if let Some(url) = self.resolve_attachment_path_and_url(&child.key).1 {
+        } else if let Some(url) =
+            self.resolve_attachment_path_and_url(&child.key).1.filter(|url| !url.trim().is_empty())
+        {
             self.open_link(&url, cx);
         } else {
             self.toast("No attachment or link to open", None, ToastKind::Info, cx);
@@ -134,10 +152,10 @@ impl AppState {
 
     pub(super) fn open_attachment_in_default_app(&mut self, key: &str, cx: &mut Context<Self>) {
         match self.resolve_attachment_path_and_url(key).0 {
-            Some(path) => {
+            Some(path) if Path::new(&path).exists() => {
                 self.confirm_or_open_external_attachment(Path::new(&path), Some(key), cx);
             }
-            None => self.toast("This attachment has no file on this computer", None, ToastKind::Info, cx),
+            _ => self.toast("This attachment has no file on this computer", None, ToastKind::Info, cx),
         }
     }
 }

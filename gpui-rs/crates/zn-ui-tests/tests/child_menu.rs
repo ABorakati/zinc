@@ -7,6 +7,7 @@ use gpui::{
 use zn_base::traits::{SqlBackend as _, SqlValue};
 use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 use zn_ui_list::ItemsPaneView;
+use zn_ui_state::backend::menus_extra::ExtraAction;
 use zn_ui_state::{AppState, GroupBy, LibraryView, MenuAction, PopupMenuItem, QuickSearchMode, ViewMode};
 
 const ITEM: &str = "PARENT01";
@@ -464,4 +465,50 @@ fn show_file_says_when_the_file_is_gone(cx: &mut TestAppContext) {
     // Of several files, it shows the first one that is there.
     let shown = r.cx.read(|cx| r.state.read(cx).file_to_show(&["ATTGONE1".into(), "ATTPDF01".into()]));
     assert_eq!(shown.as_deref(), Some(r.pdf.as_str()));
+}
+
+/// Runs `sql` on the library of the test.
+fn change_library(r: &Rig<'_>, sql: &str) {
+    r._fixture.open_db().expect("db").execute(sql, &[]).expect("change the library");
+}
+
+/// Zinc never renames the files of a group, or a file that the library does not name.
+#[gpui::test]
+fn a_file_that_zinc_leaves_alone_can_be_opened_but_not_renamed(cx: &mut TestAppContext) {
+    let mut r = rig(cx, ViewMode::Table);
+    let names = ["Open", "Open in Default App", "Rename File…", "Rename from Metadata"];
+    let entries = |menu: &[(String, bool, MenuAction)]| {
+        names.map(|name| menu.iter().find(|e| e.0 == name).expect(name).1)
+    };
+    assert_eq!(entries(&r.menu_of("ATTPDF01")), [true; 4]);
+
+    change_library(
+        &r,
+        "INSERT INTO libraries(id, type, group_id, name, editable, files_editable, removed)
+         VALUES(2, 'group', 99, 'Lab group', 1, 1, 0)",
+    );
+    change_library(&r, "UPDATE items SET library_id = 2 WHERE key = 'ATTPDF01'");
+    assert_eq!(entries(&r.menu_of("ATTPDF01")), [true, true, false, false], "in a group");
+
+    change_library(&r, "UPDATE items SET library_id = 1 WHERE key = 'ATTPDF01'");
+    change_library(&r, "UPDATE attachments SET link_mode = 'imported_file', path = NULL WHERE item_key = 'ATTPDF01'");
+    let folder = std::path::Path::new(r._fixture.db_path_str().unwrap()).with_file_name("storage").join("ATTPDF01");
+    std::fs::create_dir_all(&folder).expect("the storage folder");
+    std::fs::write(folder.join("paper.pdf"), b"%PDF-1.4\n").expect("the stored file");
+    assert_eq!(entries(&r.menu_of("ATTPDF01")), [true, true, false, false], "without a path");
+}
+
+#[gpui::test]
+fn an_attachment_without_an_address_or_a_file_says_so(cx: &mut TestAppContext) {
+    let mut r = rig(cx, ViewMode::Table);
+    change_library(&r, "UPDATE attachments SET url = '  ' WHERE item_key = 'ATTLINK1'");
+    assert_eq!(usable(&r.menu_of("ATTLINK1")), [("Open", false), ("Move to Trash", true)]);
+
+    // The file went away while the menu was open.
+    r.state.update(r.cx, |s, cx| {
+        s.toasts.clear();
+        s.run_menu_action(MenuAction::Extra(ExtraAction::OpenInDefaultApp("ATTGONE1".into())), cx);
+    });
+    let titles: Vec<String> = r.cx.read(|cx| r.state.read(cx).toasts.iter().map(|t| t.title.clone()).collect());
+    assert_eq!(titles, ["This attachment has no file on this computer"]);
 }
