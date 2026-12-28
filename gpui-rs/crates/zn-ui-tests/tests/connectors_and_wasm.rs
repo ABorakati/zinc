@@ -97,6 +97,34 @@ fn a_pdf_added_by_the_browser_is_not_an_outside_change(cx: &mut TestAppContext) 
     assert_eq!(toasts(cx).last().map(String::as_str), Some("Library updated externally"));
 }
 
+/// The background check of the citation keys starts right after another program changed the library.
+/// It must not pass that change off as Zinc's own.
+#[gpui::test]
+fn the_citation_key_check_does_not_hide_an_outside_change(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::seeded("outside-change").expect("seed fixture");
+    let _guard = EnvIsolationGuard::enter(Some(&fixture));
+    cx.executor().allow_parking();
+    cx.set_global(zn_ui_theme::ThemeTokens::default());
+    let h = cx.update(|cx| ZnTestHarness::from_fixture(&fixture, cx).expect("mount ZnTestHarness"));
+    let poll_for = |cx: &mut TestAppContext, time: Duration| {
+        let started = std::time::Instant::now();
+        while started.elapsed() < time {
+            h.state.update(cx, |st, cx| st.poll_service_events(cx));
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    poll_for(cx, Duration::from_millis(600));
+
+    let other = fixture.open_db().expect("second connection");
+    other.execute("UPDATE items SET year = year", &[]).expect("outside change");
+    h.state.update(cx, |st, _| st.bump_items_revision());
+    poll_for(cx, zn_services::DEFAULT_POLL_INTERVAL + Duration::from_millis(700));
+    let toasts: Vec<String> =
+        h.state.read_with(cx, |st, _| st.toasts.iter().map(|t| t.title.to_string()).collect());
+    assert_eq!(toasts, ["Library updated externally"]);
+}
+
 fn http_agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .http_status_as_error(false)

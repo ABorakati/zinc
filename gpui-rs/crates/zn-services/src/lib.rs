@@ -830,6 +830,13 @@ impl ServicesManager {
             .is_some_and(DbChangeWatcher::take_changed)
     }
 
+    /// Whether a change of the library file waits for [`Self::external_db_changed`]. Work that can wait does so, because
+    /// its [`Self::begin_db_self_write`] would hide the change.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn db_change_waits(&self) -> bool {
+        self.db_watcher.as_ref().is_some_and(DbChangeWatcher::change_waits)
+    }
+
     /// Records Zinc's own SQLite write so the file watcher does not emit a false external-change alert.
     pub fn acknowledge_db_self_write(&self) {
         if let Some(ref watcher) = self.db_watcher {

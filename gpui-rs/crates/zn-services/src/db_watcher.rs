@@ -340,6 +340,19 @@ impl DbChangeWatcher {
         self.shared.changed.swap(false, Ordering::AcqRel)
     }
 
+    /// Whether the file has a change that nobody has reported or acknowledged yet. A lease taken now would hide it.
+    pub fn change_waits(&self) -> bool {
+        if self.shared.leases.load(Ordering::Acquire) > 0 {
+            return false;
+        }
+        self.shared.changed.load(Ordering::Acquire)
+            || self
+                .shared
+                .last_stamp
+                .lock()
+                .is_ok_and(|last| *last != snapshot_db(&self.shared.db_path, &self.shared.wal_path))
+    }
+
     /// Records Zinc's own write so the watcher treats the current file state as already known.
     pub fn acknowledge_self_write(&self) {
         if let Ok(mut last) = self.shared.last_stamp.lock() {

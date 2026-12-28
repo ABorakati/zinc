@@ -36,6 +36,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Less battery use on Linux with X11 (#66, @MDrueke):** the shortcut that opens the citation picker from other apps no longer looks for key presses 25 times a second. It now waits for the key.
 
 ### Fixed
+- **Changes by other programs:** when another program changed the library, Zinc could miss it and keep showing the old list. It could also say "Library updated externally" after your browser saved a paper.
 - **Web links below an item (#76, @alberti42):** a double-click or `Enter` on a web link in the list now opens it in your browser. Before, it opened a tab in Zinc or said "File not found".
 - **No menu for a hidden item (#76, @alberti42):** when the selected item was in a collapsed group, `Shift+F10` opened its menu over the other items. **Move to Trash** then removed an item that you could not see.
 - **Show File for a deleted file (#76, @alberti42):** Zinc now says that the file is not on this computer. Before, it said that it had opened the folder.

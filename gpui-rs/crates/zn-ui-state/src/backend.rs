@@ -5892,7 +5892,6 @@ impl AppState {
                             }
                         }
                     }
-                    self.services.acknowledge_db_self_write();
                     #[cfg(not(target_arch = "wasm32"))]
                     {
                         self.bbt.invalidate_caches();
@@ -5930,6 +5929,7 @@ impl AppState {
                         self.load_selected_detail_sync();
                         self.reindex_items(&keys);
                     }
+                    self.services.acknowledge_db_self_write();
                     let label = titles
                         .first()
                         .cloned()

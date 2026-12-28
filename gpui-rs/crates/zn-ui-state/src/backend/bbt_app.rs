@@ -290,6 +290,9 @@ impl AppState {
 
         #[cfg(not(target_arch = "wasm32"))]
         if use_bg {
+            // The jobs below would pass a change by another program off as Zinc's own, so they wait until it is
+            // reported. Only the first one does not: it covers what Zinc wrote while it opened the library.
+            let hides_change = self.bbt.last_bg_tick.is_some() && self.services.db_change_waits();
             if !self.bbt.backfill_done {
                 if let Some(rx) = self.bbt.backfill_rx.as_ref() {
                     match rx.try_recv() {
@@ -315,6 +318,7 @@ impl AppState {
                         Err(mpsc::TryRecvError::Empty) => {}
                     }
                 } else if !self.bbt.backfill_started
+                    && !hides_change
                     // After the first check below: both would make the same keys side by side.
                     && self.bbt.last_bg_tick.is_some()
                     && !self.bbt.tick_in_flight.load(Ordering::Acquire)
@@ -391,6 +395,7 @@ impl AppState {
                 self.bbt.last_bg_tick = Some(Instant::now());
             }
             if due
+                && !hides_change
                 && self
                     .bbt
                     .tick_in_flight
