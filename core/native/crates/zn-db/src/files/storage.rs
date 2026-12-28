@@ -2321,6 +2321,9 @@ pub fn storage_target_for(
 // ---------------------------------------------------------------- verified copy & probes
 
 pub fn copy_verified_with(fs: &dyn FsBackend, from: &str, to: &str) -> CoreResult<()> {
+    if let Some(res) = fs.copy_file_verified(from, to) {
+        return res;
+    }
     let data = fs.read_bytes(from)?;
     fs.write_bytes(to, &data)?;
     let written = fs.read_bytes(to)?;
@@ -2331,6 +2334,37 @@ pub fn copy_verified_with(fs: &dyn FsBackend, from: &str, to: &str) -> CoreResul
         ));
     }
     Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn copy_verified_native(from: &str, to: &str) -> CoreResult<()> {
+    let partial = format!("{to}.zn-part");
+    let res = (|| -> CoreResult<()> {
+        let mut src = std::fs::File::open(from).map_err(|e| CoreError::Io(e.to_string()))?;
+        let mut dst = std::fs::File::create(&partial).map_err(|e| CoreError::Io(e.to_string()))?;
+        std::io::copy(&mut src, &mut dst).map_err(|e| CoreError::Io(e.to_string()))?;
+        dst.sync_all().map_err(|e| CoreError::Io(e.to_string()))?;
+        drop(dst);
+        drop(src);
+
+        let src_len = std::fs::metadata(from)
+            .map_err(|e| CoreError::Io(e.to_string()))?
+            .len();
+        let dst_len = std::fs::metadata(&partial)
+            .map_err(|e| CoreError::Io(e.to_string()))?
+            .len();
+        if dst_len != src_len || sha256_file(&partial)? != sha256_file(from)? {
+            return Err(CoreError::Io(
+                "the copy did not match the original".to_owned(),
+            ));
+        }
+        std::fs::rename(&partial, to).map_err(|e| CoreError::Io(e.to_string()))?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    res
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -3470,6 +3504,10 @@ impl FsBackend for NativeFs {
         std::fs::metadata(path)
             .map(|m| m.len())
             .map_err(|e| CoreError::Io(e.to_string()))
+    }
+
+    fn copy_file_verified(&self, from: &str, to: &str) -> Option<CoreResult<()>> {
+        Some(copy_verified_native(from, to))
     }
 }
 

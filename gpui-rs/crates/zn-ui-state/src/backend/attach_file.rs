@@ -34,13 +34,13 @@ mod native {
     use super::*;
     use crate::backend::{drop_files::IMPORT_LOCK, fulltext_index};
 
-    /// Returns the key and the title of the new attachment.
+    /// Returns the key and the title of the new attachment, and whether `title` differs from the file's name.
     fn store_file(
         db_path: &str,
         parent_key: String,
         path: String,
         title: Option<String>,
-    ) -> CoreResult<(String, String)> {
+    ) -> CoreResult<(String, String, bool)> {
         let _import =
             IMPORT_LOCK.lock().map_err(|_| CoreError::Io("file import interrupted".into()))?;
         let db = RusqliteBackend::open_existing(db_path)?;
@@ -55,14 +55,16 @@ mod native {
         let text = |name: &str| item.data.get(name).and_then(Value::as_str).unwrap_or("").to_owned();
         let key = text("key");
         let mut shown = text("title");
+        let mut typed = false;
         if let Some(title) = title.filter(|title| *title != shown) {
             let patch = Map::from_iter([("title".to_owned(), Value::String(title.clone()))]);
             // The file is in the library, so without the new title it keeps the name of the file.
             if patch_item(&db, &key, &patch).is_ok() {
                 shown = title;
+                typed = true;
             }
         }
-        Ok((key, shown))
+        Ok((key, shown, typed))
     }
 
     impl AppState {
@@ -91,39 +93,51 @@ mod native {
             }
             let db_path = self.db_path.clone();
             let index_path = db_path.clone();
-            let job = cx
-                .background_executor()
-                .spawn(async move { store_file(&db_path, parent_key, path, title) });
+            let db_guard = self.services.begin_db_self_write();
+            let job = cx.background_executor().spawn(async move {
+                let _db_guard = db_guard;
+                store_file(&db_path, parent_key, path, title)
+            });
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                 let result = job.await;
-                let shown = this.update(cx, |state, cx| match result {
-                    Ok((key, title)) => {
-                        state.services.acknowledge_db_self_write();
-                        state.reload_after_write(cx);
-                        state.toast(format!("Attached \"{title}\""), None, ToastKind::Success, cx);
-                        Some((key, state.services.begin_db_self_write()))
+                let shown = this.update(cx, |state, cx| {
+                    if state.db_path != index_path {
+                        return None;
                     }
-                    Err(e) => {
-                        state.toast("Could not attach file", Some(e.to_string()), ToastKind::Error, cx);
-                        None
+                    match result {
+                        Ok((key, title, typed)) => {
+                            state.services.acknowledge_db_self_write();
+                            state.reload_after_write(cx);
+                            state.toast(format!("Attached \"{title}\""), None, ToastKind::Success, cx);
+                            let typed = typed.then(|| (key.clone(), title));
+                            Some((key, typed, state.services.begin_db_self_write()))
+                        }
+                        Err(e) => {
+                            state.toast("Could not attach file", Some(e.to_string()), ToastKind::Error, cx);
+                            None
+                        }
                     }
                 });
-                let Ok(Some((key, db_guard))) = shown else {
+                let Ok(Some((key, typed, db_guard))) = shown else {
                     return;
                 };
                 // Reading the text of a long PDF takes a while. The file is moved only after that.
                 let new_key = key.clone();
+                let index_path_bg = index_path.clone();
                 cx.background_executor()
                     .spawn(async move {
                         let _db_guard = db_guard;
-                        if let Ok(db) = RusqliteBackend::open_existing(&index_path) {
-                            fulltext_index::index_attachment(&db, &index_path, &new_key);
+                        if let Ok(db) = RusqliteBackend::open_existing(&index_path_bg) {
+                            fulltext_index::index_attachment(&db, &index_path_bg, &new_key);
                         }
                     })
                     .await;
                 let _ = this.update(cx, |state, cx| {
+                    if state.db_path != index_path {
+                        return;
+                    }
                     state.services.acknowledge_db_self_write();
-                    state.auto_organize_new_attachments(vec![key], cx);
+                    state.auto_organize_keeping_title(vec![key], typed, cx);
                 });
             })
             .detach();

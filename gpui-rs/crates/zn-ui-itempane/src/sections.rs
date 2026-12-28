@@ -2678,6 +2678,7 @@ pub fn render_attachments_section(
         .collect();
     let count = atts.len() as i64;
     let attach_form = view.attach_form;
+    let is_demo = view.state.read(cx).is_demo;
 
     let find_btn = render_small_action_btn("ip-att-find", "file-search", "Find Full Text", theme)
         .on_click(cx.listener({
@@ -2849,8 +2850,10 @@ pub fn render_attachments_section(
                                 div()
                                     .text_size(px(11. * theme.scale))
                                     .text_color(theme.muted_foreground)
-                                    .child(if form == AttachForm::StoredFile {
+                                    .child(if form == AttachForm::StoredFile && !is_demo {
                                         "Zinc copies the file into the library. The original stays where it is."
+                                    } else if form == AttachForm::StoredFile {
+                                        "The demo library has no folder for files, so the file stays where it is."
                                     } else {
                                         "The file stays where it is, and Zinc does not sync it."
                                     }),

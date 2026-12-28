@@ -7,7 +7,7 @@ use zn_db::db::items::{CreateItemOptions, create_item, get_item_detail};
 use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 use zn_ui_itempane::ItemPaneView;
 use zn_ui_state::backend::menus_extra::ExtraAction;
-use zn_ui_state::{AppState, AttachForm, MenuAction};
+use zn_ui_state::{AppState, AttachForm, MenuAction, StoragePatch};
 
 const ITEM: &str = "PARENT01";
 
@@ -176,4 +176,60 @@ fn an_attachment_that_a_sync_adds_appears_below_the_open_article(cx: &mut TestAp
         s.reload_items_sync();
         assert!(!s.item_children.contains_key(ITEM));
     });
+}
+
+/// The attachment title follows the new file name (a setting), but not one that the person typed.
+#[gpui::test]
+fn a_typed_title_stays_when_the_file_is_organized(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let papers = r.fixture.dir.join("papers");
+    fs::create_dir_all(&papers).expect("folder");
+    let patch = StoragePatch {
+        dir: Some(Some(papers.to_str().unwrap().to_owned())),
+        auto: Some(true),
+        rename: Some(true),
+        rename_title: Some(true),
+        ..Default::default()
+    };
+    r.state.update(r.cx, |s, cx| s.save_attachment_storage(patch, cx));
+    for (name, title) in [("typed.pdf", Some("My title")), ("plain.pdf", None)] {
+        let file = r.fixture.dir.join(name);
+        fs::write(&file, format!("%PDF-1.4\n% {name}\n%%EOF\n")).expect("write the file");
+        r.state.update(r.cx, |s, cx| {
+            assert!(s.attach_stored_file(ITEM.into(), file.to_str().unwrap().into(), title.map(str::to_owned), cx));
+        });
+        r.cx.run_until_parked();
+    }
+    let stored = r.stored();
+    assert_eq!(stored.len(), 2, "{stored:?}");
+    let moved = |path: &Option<String>| std::path::Path::new(path.as_deref().unwrap()).starts_with(&papers);
+    assert!(stored.iter().all(|(_, _, path)| moved(path)), "{stored:?}");
+    assert!(stored.iter().any(|(_, title, _)| title == "My title"), "{stored:?}");
+    assert!(!stored.iter().any(|(_, title, _)| title == "plain.pdf"), "{stored:?}");
+}
+
+#[gpui::test]
+fn switching_libraries_during_attach_skips_the_new_library(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let other = TempLibraryFixture::empty("attach-file-other").expect("other fixture");
+    let file = r.fixture.dir.join("paper.txt");
+    fs::write(&file, "The text of the paper").expect("write the file");
+    let path = file.to_str().unwrap().to_owned();
+    let other_db_path = other.db_path_str().unwrap().to_owned();
+
+    r.state.update(r.cx, |s, cx| {
+        assert!(s.attach_stored_file(ITEM.into(), path, Some("My title".into()), cx));
+        s.db_path = other_db_path;
+    });
+    r.cx.run_until_parked();
+
+    r.cx.read(|cx| {
+        assert!(
+            !r.state.read(cx).toasts.iter().any(|t| t.title == "Attached \"My title\""),
+            "switching libraries must not report the old attach in the new library"
+        );
+    });
+    let db = r.fixture.open_db().expect("db");
+    let detail = get_item_detail(&db, ITEM).expect("detail").expect("the article");
+    assert_eq!(detail.children.len(), 1, "the file was still stored in the original library");
 }

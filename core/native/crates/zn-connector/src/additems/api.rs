@@ -209,17 +209,41 @@ pub fn safe_file_name(s: &str) -> String {
 }
 
 fn is_abs_portable(path: &str) -> bool {
-    os_is_absolute("win32", path) || os_is_absolute("linux", path)
+    if path.contains('\0') {
+        return false;
+    }
+    if os_is_absolute("win32", path) || os_is_absolute("linux", path) {
+        return true;
+    }
+    if let Some(rest) = path.strip_prefix(r"\\?\") {
+        let b = rest.as_bytes();
+        if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+            return true;
+        }
+        if rest.get(..4).is_some_and(|p| p.eq_ignore_ascii_case(r"UNC\")) {
+            return rest
+                .chars()
+                .nth(4)
+                .is_some_and(|first| first != '\\' && first != '/' && first != '?');
+        }
+    }
+    false
 }
 
 fn check_parent(db: &dyn SqlBackend, parent_key: &str) -> CoreResult<()> {
     let rows = db.query_rows(
-        "SELECT parent_key, item_type FROM items WHERE key = ?",
+        "SELECT parent_key, item_type, deleted FROM items WHERE key = ?",
         &[SqlValue::Text(parent_key.to_owned())],
     )?;
     let Some(p) = rows.first() else {
         return Err(CoreError::http(404, "parent item not found"));
     };
+    if p.get_i64("deleted").unwrap_or(0) != 0 {
+        return Err(CoreError::http(
+            400,
+            "cannot attach to an item in the Trash",
+        ));
+    }
     let it = p.get_str("item_type").unwrap_or("");
     if p.get_str("parent_key").is_some_and(|s| !s.is_empty())
         || it == "attachment"
@@ -1541,6 +1565,58 @@ mod tests {
             ("ARTICLE3", "/papers/a.pdf"),
         ] {
             assert!(check_new_file(&db, parent, path).is_err(), "{path} below {parent}");
+        }
+    }
+
+    #[test]
+    fn check_parent_refuses_trashed_item() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        db.execute_batch(
+            "INSERT INTO items(key, item_type, parent_key, title, data, date_added, date_modified, deleted, library_id) VALUES
+             ('TRASHED1', 'journalArticle', NULL, '', '{}', '', '', 1, 1);",
+        )
+        .unwrap();
+        let err = check_new_file(&db, "TRASHED1", "/papers/a.pdf").unwrap_err();
+        assert!(err.to_string().contains("Trash"), "{err}");
+
+        let fs = MemFs::new();
+        fs.write_bytes("/papers/a.pdf", b"pdf").unwrap();
+        let req = AddFileRequest {
+            path: Some("/papers/a.pdf".to_owned()),
+            parent_key: Some("TRASHED1".to_owned()),
+            ..Default::default()
+        };
+        let err = add_file_with(&db, &fs, &req, None, &AddFileEnv::default()).unwrap_err();
+        assert!(err.to_string().contains("Trash"), "{err}");
+    }
+
+    #[test]
+    fn windows_extended_length_paths_are_accepted() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        db.execute_batch(
+            "INSERT INTO items(key, item_type, parent_key, title, data, date_added, date_modified, deleted, library_id) VALUES
+             ('ARTICLE1', 'journalArticle', NULL, '', '{}', '', '', 0, 1);",
+        )
+        .unwrap();
+        for ok in [
+            r"\\?\C:\papers\a.pdf",
+            r"\\?\d:\papers\a.pdf",
+            r"\\?\UNC\server\share\a.pdf",
+            r"\\?\unc\server\share\a.pdf",
+        ] {
+            assert!(check_new_file(&db, "ARTICLE1", ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            r"\\?\",
+            r"\\?\relative\a.pdf",
+            r"\\?\C:rel.pdf",
+            r"\\?\C:/papers/a.pdf",
+            r"\\?\UNC\",
+            r"\\?\UNC\?bad",
+            r"\\?\\\server\share\a.pdf",
+            "\\\\?\\C:\\papers\\a\0.pdf",
+        ] {
+            assert!(check_new_file(&db, "ARTICLE1", bad).is_err(), "{bad}");
         }
     }
 
