@@ -1335,6 +1335,7 @@ pub fn push_once(ctx: &PushContext<'_>) -> CoreResult<PushResult> {
             break;
         }
     }
+    inner_folders_first(ctx, u, &mut coll_del)?;
     for (kind, keys) in [("items", &item_del), ("collections", &coll_del)] {
         for batch in keys.chunks(BATCH) {
             let mut query = BTreeMap::new();
@@ -1390,6 +1391,35 @@ pub fn push_once(ctx: &PushContext<'_>) -> CoreResult<PushResult> {
     }
 
     Ok(out)
+}
+
+/// zotero.org deletes what is in a folder without telling anyone, unless it was named before. Someone can
+/// have moved one of these folders into another one there, so the order here is not enough.
+fn inner_folders_first(ctx: &PushContext<'_>, prefix: &str, folders: &mut [WriteId]) -> CoreResult<()> {
+    if folders.len() < 2 {
+        return Ok(());
+    }
+    let mut parents: HashMap<String, String> = HashMap::new();
+    for batch in folders.chunks(BATCH) {
+        let keys: Vec<&str> = batch.iter().map(|(_, k)| k.as_str()).collect();
+        let query = BTreeMap::from([("collectionKey".to_owned(), keys.join(","))]);
+        let path = format!("{prefix}/collections");
+        let res = ctx.client.request(ctx.http, "GET", &path, RequestInitEx { query, ..Default::default() })?;
+        if !is_ok_status(res.status) {
+            return Err(failure(&res));
+        }
+        let found: Vec<Value> = serde_json::from_slice(&res.body)?;
+        parents.extend(found.iter().filter_map(|folder| {
+            let parent = folder["data"]["parentCollection"].as_str()?;
+            Some((folder["key"].as_str()?.to_owned(), parent.to_owned()))
+        }));
+    }
+    let depth = |key: &str| {
+        std::iter::successors(parents.get(key), |parent| parents.get(*parent)).take(folders.len()).count()
+    };
+    let depths: HashMap<String, usize> = folders.iter().map(|(_, key)| (key.clone(), depth(key))).collect();
+    folders.sort_by_key(|(_, key)| std::cmp::Reverse(depths[key]));
+    Ok(())
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

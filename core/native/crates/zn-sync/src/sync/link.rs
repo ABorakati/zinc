@@ -160,14 +160,16 @@ pub(crate) fn preview(
     };
     let unsent = FOR_ZOTERO_ORG.has(db, kind, key)?;
     let shown = sets_on_server(db, kind, key)?;
-    if synced {
+    let in_step = server_version(db, kind, key)? == Some(version);
+    // When Zinc is ahead, a change that Zotero gave up is still shown here until Zotero catches up.
+    if synced && in_step {
         set_sets_on_server(db, kind, key, None)?;
     }
     if same_version(&ours, theirs) {
         FOR_LOCAL_ZOTERO.clear(db, kind, key)?;
         return Ok(None);
     }
-    if synced && !unsent && server_version(db, kind, key)? == Some(version) {
+    if synced && !unsent && in_step {
         // Zotero gave up a change that was shown here.
         set_quiet(db, "suppress", true)?;
         FOR_LOCAL_ZOTERO.clear(db, kind, key)?;
@@ -181,7 +183,7 @@ pub(crate) fn preview(
     if synced {
         // One of the two is ahead. What Zotero has is the base for its next change.
         FOR_LOCAL_ZOTERO.remember(db, kind, key, theirs)?;
-        if server_version(db, kind, key)? != Some(version) {
+        if !in_step {
             return Ok(None);
         }
         // This is what zotero.org has. What else is in the version that our changes are compared with
@@ -202,7 +204,6 @@ pub(crate) fn preview(
         return Ok(Some(Decision::ApplyMerged(merged)));
     }
     let sent = FOR_ZOTERO_ORG.pristine(db, kind, key)?;
-    let in_step = server_version(db, kind, key)? == Some(version);
     let seen = before.unwrap_or_else(|| ours.clone());
     let base = match cached {
         // Both have the same version from zotero.org. What differs, apart from our own unsent changes, is

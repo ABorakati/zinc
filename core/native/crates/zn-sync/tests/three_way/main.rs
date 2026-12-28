@@ -1063,6 +1063,37 @@ fn a_change_that_zotero_gave_up_is_not_sent() {
     assert_eq!(end["ITEM0001"]["title"], json!("new"));
 }
 
+/// The same while Zinc has sent something of its own, so that Zotero is a version behind.
+#[test]
+fn a_change_that_zotero_gave_up_is_not_sent_later() {
+    let mut world = World::new(5, Some(USER));
+    world.settle();
+    world.tag(1, "ITEM0001", "tried", true);
+    world.read_zotero();
+    world.tag(1, "ITEM0001", "tried", false);
+    world.zotero.borrow_mut().sync(&mut world.server.lock().unwrap());
+    world.set(0, "ITEM0001", "title", "new");
+    world.sync_with_zotero_org();
+    world.read_zotero();
+    world.tag(0, "ITEM0001", "mine", true);
+    let end = world.settle();
+    assert_eq!(end["ITEM0001"]["tags"], json!(["mine", "start"]));
+    assert_eq!(end["ITEM0001"]["title"], json!("new"));
+}
+
+/// Two folders are deleted here, and one was put into the other on zotero.org in the meantime.
+/// Zotero has to hear of both.
+#[test]
+fn both_of_two_deleted_folders_go_everywhere() {
+    let mut world = World::new(5, Some(USER));
+    world.settle();
+    world.erase(0, "COLL0001");
+    world.erase(0, "COLL0002");
+    world.nest(2, true);
+    let end = world.settle();
+    assert!(!end.contains_key("COLL0001") && !end.contains_key("COLL0002"));
+}
+
 /// A folder is moved into one that is deleted on the other side at the same time. Deleting a folder
 /// deletes what is in it, but nobody asked for that here.
 #[test]
