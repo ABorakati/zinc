@@ -5,7 +5,7 @@ use gpui::{
 };
 use zn_ui_state::backend::saved_search_full;
 use zn_ui_state::{
-    ActiveDialog, AppState, GroupBy, LibraryView, MenuAction, QuickSearchMode, SortLevel, ViewMode,
+    ActiveDialog, AppState, GroupBy, LibraryView, MenuAction, QuickSearchMode, ViewMode,
 };
 use zn_ui_theme::{
     ThemeTokens, WhenExt, auto_bidi, focus_ring_shadows, format_number, icon, is_rtl,
@@ -888,7 +888,7 @@ pub fn render_sort_bar(
                     .text_size(px(12. * theme.scale))
                     .text_color(with_alpha(theme.foreground, 0.90))
                     .whitespace_nowrap()
-                    .child(SortLevel::key_label(&key)),
+                    .child(st.sort_key_label(&key)),
             );
 
         if !locked {
@@ -937,7 +937,7 @@ pub fn render_sort_bar(
                     .text_size(px(12. * theme.scale))
                     .text_color(theme.muted_foreground)
                     .whitespace_nowrap()
-                    .child(level.dir_label()),
+                    .child(st.sort_dir_label(level)),
             );
 
         left_controls = left_controls.child(

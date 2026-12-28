@@ -13,8 +13,9 @@ use gpui::{
 };
 use zn_ui_state::{
     AppState, ChildSummary, DragItemsPayload, GroupBy, ItemSummary, LibraryView, MenuAction,
-    SortDir, SortLevel, TableColumnAction, ViewMode,
+    PluginColumnAlign, PluginColumnDef, SortDir, SortLevel, TableColumnAction, ViewMode,
 };
+use zn_ui_state::backend::is_plugin_column_id;
 use zn_ui_theme::bidi::{Dir, bidi_isolate, field_direction};
 use zn_ui_theme::{
     ScrollEdges, ThemeTokens, WhenExt, attachment_icon, elastic_listener, focus_ring_shadows,
@@ -49,6 +50,7 @@ const HSCROLL_THUMB_ACTIVE_H: f32 = 8.0;
 const HSCROLL_MIN_THUMB: f32 = 28.0;
 /// Maximum number of items sampled when autofitting columns so large libraries stay instant.
 const AUTOFIT_SAMPLE_CAP: usize = 200;
+const PLUGIN_CELL_MARGIN: usize = 30;
 
 /// Horizontal scrollbar drag & hover state for the Classic table.
 #[derive(Default)]
@@ -353,6 +355,12 @@ pub(crate) fn resolve_columns(st: &AppState) -> Vec<TableCol> {
         if !seen_canon.insert(canon) {
             continue;
         }
+        if is_plugin_column_id(id) {
+            // The columns of a plugin that is off or removed stay in the settings and come back with it.
+            let column = st.plugins.columns.iter().find(|c| &c.id == id);
+            cols.extend(column.and_then(|c| plugin_table_col(st, c)));
+            continue;
+        }
         let spec = find_column_spec(id);
         let default_w = spec.map(|s| s.default_width).unwrap_or(120.0);
         let raw_w = st
@@ -380,31 +388,33 @@ pub(crate) fn resolve_columns(st: &AppState) -> Vec<TableCol> {
         });
     }
 
-    // Append enabled plugin-contributed custom columns
-    for pcol in &st.plugins.columns {
-        if !is_plugin_enabled(st, &pcol.plugin_id) {
-            continue;
+    for column in &st.plugins.columns {
+        if st.shows_plugin_column(column) && !st.visible_columns.contains(&column.id) {
+            cols.extend(plugin_table_col(st, column));
         }
-        if cols.iter().any(|c| c.id == pcol.id) {
-            continue;
-        }
-        let raw_w = st
-            .column_widths
-            .get(&pcol.id)
-            .copied()
-            .unwrap_or_else(|| if pcol.width > 0.0 { pcol.width } else { 120.0 });
-        cols.push(TableCol {
-            id: pcol.id.clone(),
-            label: pcol.label.clone(),
-            sort_key: None,
-            width: clamp_col_width(raw_w),
-            align: ColAlign::Left,
-            header_icon: None,
-            plugin_id: Some(pcol.plugin_id.clone()),
-        });
     }
 
     cols
+}
+
+fn plugin_table_col(st: &AppState, column: &PluginColumnDef) -> Option<TableCol> {
+    if !is_plugin_enabled(st, &column.plugin_id) {
+        return None;
+    }
+    let width = st.column_widths.get(&column.id).copied();
+    Some(TableCol {
+        id: column.id.clone(),
+        label: column.label.clone(),
+        sort_key: column.sortable.then(|| column.id.clone()),
+        width: clamp_col_width(width.unwrap_or(column.width)),
+        align: match column.align {
+            PluginColumnAlign::Start => ColAlign::Left,
+            PluginColumnAlign::Center => ColAlign::Center,
+            PluginColumnAlign::End => ColAlign::Right,
+        },
+        header_icon: None,
+        plugin_id: Some(column.plugin_id.clone()),
+    })
 }
 
 pub(crate) fn build_table_rows(st: &AppState) -> Vec<TableRow> {
@@ -469,22 +479,9 @@ fn extract_citation_key(item: &ItemSummary) -> Option<String> {
     None
 }
 
-fn cell_text(col: &TableCol, item: &ItemSummary) -> String {
-    if let Some(ref plugin_id) = col.plugin_id {
-        if let Some(v) = field_str(item, &col.id) {
-            return v;
-        }
-        let scoped = format!("{plugin_id}:{}", col.id);
-        if let Some(v) = field_str(item, &scoped) {
-            return v;
-        }
-        let lower = col.id.to_ascii_lowercase();
-        if lower.contains("citekey") || lower.contains("citationkey") || lower.contains("bibtex") {
-            if let Some(ck) = extract_citation_key(item) {
-                return ck;
-            }
-        }
-        return String::new();
+fn cell_text(st: &AppState, col: &TableCol, item: &ItemSummary) -> String {
+    if col.plugin_id.is_some() {
+        return st.plugin_cell_text(&col.id, &item.key);
     }
 
     match canonical_column_id(&col.id) {
@@ -627,8 +624,8 @@ fn sample_item_indices_for_autofit(
 }
 
 fn autofit_column_width(
+    st: &AppState,
     col: &TableCol,
-    items: &[ItemSummary],
     sample_indices: &[usize],
     theme: &ThemeTokens,
     window: &mut Window,
@@ -657,12 +654,12 @@ fn autofit_column_width(
     let mut seen_texts: HashSet<String> = HashSet::new();
 
     for &idx in sample_indices {
-        let Some(item) = items.get(idx) else {
+        let Some(item) = st.items.get(idx) else {
             continue;
         };
         let cell_w = match canon {
             "title" => {
-                let txt = cell_text(col, item);
+                let txt = cell_text(st, col, item);
                 if !seen_texts.insert(txt.clone()) {
                     continue;
                 }
@@ -746,7 +743,7 @@ fn autofit_column_width(
                 }
             }
             _ => {
-                let txt = cell_text(col, item);
+                let txt = cell_text(st, col, item);
                 if txt.is_empty() || !seen_texts.insert(txt.clone()) {
                     continue;
                 }
@@ -1005,7 +1002,7 @@ impl ItemsPaneView {
                 cols.iter()
                     .find(|c| c.id == target_id || canonical_column_id(&c.id) == target_canon)
                     .map(|col| {
-                        let w = autofit_column_width(col, &st.items, &sample, theme, window);
+                        let w = autofit_column_width(st, col, &sample, theme, window);
                         vec![(col.id.clone(), w)]
                     })
                     .unwrap_or_default()
@@ -1021,7 +1018,7 @@ impl ItemsPaneView {
                 );
                 cols.iter()
                     .map(|col| {
-                        let w = autofit_column_width(col, &st.items, &sample, theme, window);
+                        let w = autofit_column_width(st, col, &sample, theme, window);
                         (col.id.clone(), w)
                     })
                     .collect()
@@ -1483,11 +1480,34 @@ pub(crate) fn render_table_view(
         .into_any_element()
 }
 
+/// Asks for the plugin columns' values of the rows on screen and of [`PLUGIN_CELL_MARGIN`] rows above and below.
+fn request_plugin_cells(
+    this: &ItemsPaneView,
+    range: &Range<usize>,
+    cx: &mut Context<ItemsPaneView>,
+) {
+    if !this.table_cols.iter().any(|c| c.plugin_id.is_some()) {
+        return;
+    }
+    let last = (range.end + PLUGIN_CELL_MARGIN).min(this.table_rows.len());
+    let first = range.start.saturating_sub(PLUGIN_CELL_MARGIN).min(last);
+    let rows: Vec<usize> = this.table_rows[first..last]
+        .iter()
+        .filter_map(|row| match row {
+            TableRow::Item(idx) => Some(*idx),
+            _ => None,
+        })
+        .collect();
+    let state = this.state.clone();
+    cx.defer(move |cx| state.update(cx, |st, cx| st.request_plugin_cells(&rows, cx)));
+}
+
 fn render_table_range(
     this: &mut ItemsPaneView,
     range: Range<usize>,
     cx: &mut Context<ItemsPaneView>,
 ) -> Vec<gpui::AnyElement> {
+    request_plugin_cells(this, &range, cx);
     let theme = cx.global::<ThemeTokens>().clone();
     let st = this.state.read(cx);
     let total_width = this.table_total_width;
@@ -1673,7 +1693,11 @@ fn render_table_header(
                 move |ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
                     cx.stop_propagation();
                     state_cell_ctx.update(cx, |st, cx| {
-                        let menu = column_picker_menu(&st.visible_columns, Some(&col_id_ctx));
+                        let menu = column_picker_menu(
+                            &st.visible_columns,
+                            &st.plugins.columns,
+                            Some(&col_id_ctx),
+                        );
                         st.open_popup_menu(ev.position, 224., menu, cx);
                     });
                 },
@@ -1820,7 +1844,7 @@ fn render_table_header(
             move |ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
                 cx.stop_propagation();
                 state_ctx.update(cx, |st, cx| {
-                    let menu = column_picker_menu(&st.visible_columns, None);
+                    let menu = column_picker_menu(&st.visible_columns, &st.plugins.columns, None);
                     st.open_popup_menu(ev.position, 224., menu, cx);
                 });
             },
@@ -1847,7 +1871,7 @@ fn sort_by_column(
             }
             Some(idx) => {
                 let cur_dir = st.sort_levels[idx].dir;
-                if idx == 0 || cur_dir == SortLevel::default_dir_for(sort_key) {
+                if idx == 0 || cur_dir == st.default_sort_dir(sort_key) {
                     st.run_menu_action(
                         MenuAction::SetSortLevel {
                             index: idx,
@@ -1872,7 +1896,7 @@ fn sort_by_column(
     };
     let next_dir = match st.sort_levels.get(target_idx) {
         Some(cur) if cur.key == sort_key => cur.dir.flip(),
-        _ => SortLevel::default_dir_for(sort_key),
+        _ => st.default_sort_dir(sort_key),
     };
     st.run_menu_action(
         MenuAction::SetSortLevel {
@@ -2491,7 +2515,7 @@ fn render_table_row(
                 tags_cell
             }
             _ => {
-                let txt = cell_text(col, item);
+                let txt = cell_text(st, col, item);
                 let cell_dir = resolve_table_cell_dir(canon, &txt, item_lang_opt);
                 let is_rtl_cell = cell_dir == Dir::Rtl;
                 let display_txt = if txt.is_empty() {
@@ -2784,7 +2808,7 @@ mod tests {
     #[test]
     fn column_header_menu_includes_autofit_and_fit_to_window_actions() {
         let visible: Vec<String> = vec!["title".into(), "creator".into(), "year".into()];
-        let items = column_picker_menu(&visible, Some("creator"));
+        let items = column_picker_menu(&visible, &[], Some("creator"));
         let labels: Vec<&str> = items
             .iter()
             .filter_map(|it| match it {
@@ -2798,7 +2822,7 @@ mod tests {
         assert!(labels.contains(&"Restore Default Columns"));
 
         // Right-clicking empty header area omits "Autofit this column"
-        let empty_items = column_picker_menu(&visible, None);
+        let empty_items = column_picker_menu(&visible, &[], None);
         let empty_labels: Vec<&str> = empty_items
             .iter()
             .filter_map(|it| match it {

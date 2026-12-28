@@ -2197,7 +2197,7 @@ impl NewTabView {
             let removable = !locked && sort_count > 1;
             let key = level.key.clone();
             let dir = level.dir;
-            let dir_label = level.dir_label();
+            let dir_label = st.sort_dir_label(&level);
 
             let mut field_part = div()
                 .id("new-tab-sort-field")
@@ -2212,7 +2212,7 @@ impl NewTabView {
                         .text_size(px(11.8 * theme.scale))
                         .text_color(with_alpha(theme.foreground, 0.90))
                         .whitespace_nowrap()
-                        .child(SortLevel::key_label(&key)),
+                        .child(st.sort_key_label(&key)),
                 );
             if !locked {
                 let state_lv = self.state.clone();

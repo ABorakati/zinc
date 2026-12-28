@@ -67,6 +67,46 @@ fn queue_job(key: String, job: impl FnOnce() + Send + 'static) {
 pub const EVENT_CALL_DEADLINE_MS: u64 = 5_000;
 /// Wall-clock budget of one declarative UI call (`ui-events.mount`, `update-context`, `on-event`, `resync`).
 pub const UI_CALL_DEADLINE_MS: u64 = 5_000;
+/// How long a call made on a background thread waits for a plugin that is busy.
+const CALL_WAIT_MS: u64 = 2_000;
+
+/// The instances (by address) that are answering [`PluginHostRuntime::call_plugin_off_lock`]. Such a call never
+/// waits for the user, so other calls can wait for it.
+static ANSWERING: LazyLock<Mutex<HashSet<usize>>> = LazyLock::new(Mutex::default);
+
+fn answering() -> MutexGuard<'static, HashSet<usize>> {
+    ANSWERING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Lists an instance in [`ANSWERING`] until it is dropped.
+struct Answering(usize);
+
+impl Answering {
+    fn new(component: &SharedComponent) -> Self {
+        let address = Arc::as_ptr(component) as usize;
+        answering().insert(address);
+        Self(address)
+    }
+}
+
+impl Drop for Answering {
+    fn drop(&mut self) {
+        answering().remove(&self.0);
+    }
+}
+
+/// Whether the instance is busy with a call that may wait for the user. A call that answers the app does not count.
+fn may_wait_for_user(component: &SharedComponent) -> bool {
+    let address = Arc::as_ptr(component) as usize;
+    // An answering call takes the instance just before it is listed, and lets go of it just after.
+    for pause_ms in [1, 1, 0] {
+        if idle(component).is_some() || answering().contains(&address) {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(pause_ms));
+    }
+    true
+}
 /// Wall-clock budget of one lifecycle hook.
 pub const LIFECYCLE_CALL_DEADLINE_MS: u64 = 10_000;
 /// Wall-clock budget of `shutdown` when the app quits (`lifecycle.wit`).
@@ -742,7 +782,7 @@ impl PluginHostRuntime {
                         (Some(engine), Some(component)) => {
                             // If this plugin is currently blocked on another interactive call,
                             // defer non-lifecycle deliveries instead of stalling the pump.
-                            if idle(&component).is_none() {
+                            if may_wait_for_user(&component) {
                                 runtime.defer(&delivery);
                                 Err(PluginEventReport::skipped(
                                     &delivery,
@@ -896,7 +936,7 @@ impl PluginHostRuntime {
                 .get(plugin_id)
                 .and_then(|r| r.component.clone());
             if let Some(component) = component {
-                if idle(&component).is_none() {
+                if may_wait_for_user(&component) {
                     if let Some(cached) = runtime
                         .plugins
                         .get(plugin_id)
@@ -1025,7 +1065,7 @@ impl PluginHostRuntime {
                 .get(&plugin_id)
                 .ok_or_else(|| format!("unknown plugin id: {plugin_id}"))?;
             if let Some(component) = rec.component.clone() {
-                if idle(&component).is_none() {
+                if may_wait_for_user(&component) {
                     return Err("this plugin is still waiting for your answer".to_owned());
                 }
                 if let Some(&instance_id) = rec.ui_instances.get(&surface) {
@@ -1145,7 +1185,7 @@ impl PluginHostRuntime {
                 else {
                     continue;
                 };
-                if idle(&component).is_none() {
+                if may_wait_for_user(&component) {
                     continue;
                 }
                 let ctx = context_for(&plugin_id);
@@ -1165,14 +1205,15 @@ impl PluginHostRuntime {
             let engine = engine.clone();
             queue_worker_job(move || {
                 let outcome = {
-                    let Some(mut handle) = idle(&component) else {
+                    if may_wait_for_user(&component) {
                         let _ = tx.send((
                             plugin_id,
                             menu_id,
                             Err("plugin is busy".to_owned()),
                         ));
                         return;
-                    };
+                    }
+                    let mut handle = component.lock().unwrap_or_else(|e| e.into_inner());
                     if !handle.has_export("extend-handlers", "on-menu-showing") {
                         return;
                     }
@@ -1218,6 +1259,74 @@ impl PluginHostRuntime {
             }
         }
         applied
+    }
+
+    /// Makes one call into a plugin and returns its answer, without holding `host`'s mutex while the plugin runs. For
+    /// a background thread: a plugin that is busy with another call gets [`CALL_WAIT_MS`] to finish it. The plugin
+    /// cannot wait for the user in this call: `confirm`, `prompt` and `popup-menu` answer "dismissed". A trap or a
+    /// call that takes longer than [`UI_CALL_DEADLINE_MS`] turns the plugin off.
+    pub fn call_plugin_off_lock(
+        host: &Arc<Mutex<Self>>,
+        call: &crate::host_extend::PluginCall,
+    ) -> Result<Value, String> {
+        let (component, engine) = {
+            let runtime = host.lock().map_err(|_| "the plugin host is gone".to_owned())?;
+            let component = runtime
+                .plugins
+                .get(&call.plugin)
+                .and_then(|r| r.component.clone())
+                .ok_or_else(|| "the plugin is not running".to_owned())?;
+            let engine = runtime
+                .sandbox
+                .get()
+                .and_then(|s| s.as_ref().ok())
+                .map(|s| s.engine().clone());
+            (component, engine)
+        };
+        let result = {
+            let give_up = std::time::Instant::now() + std::time::Duration::from_millis(CALL_WAIT_MS);
+            let mut handle = loop {
+                if let Some(handle) = idle(&component) {
+                    break handle;
+                }
+                if std::time::Instant::now() >= give_up {
+                    return Err("the plugin is busy".to_owned());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+            // The runtime let go of it: the plugin was turned off, updated or removed meanwhile.
+            if Arc::strong_count(&component) == 1 {
+                return Err("the plugin is not running".to_owned());
+            }
+            let _answering = Answering::new(&component);
+            if !handle.has_export(call.interface, call.func) {
+                return Err(format!("the plugin has no {}.{}", call.interface, call.func));
+            }
+            match &engine {
+                Some(eng) => handle.call_export_within(
+                    call.interface,
+                    call.func,
+                    &call.args,
+                    eng,
+                    UI_CALL_DEADLINE_MS,
+                ),
+                None => handle.call_export(call.interface, call.func, &call.args),
+            }
+        };
+        let message = match result {
+            WireResult::Ok(value) => return Ok(value),
+            WireResult::Err(WireError::Trap { message, .. })
+            | WireResult::Err(WireError::Reentrant { message, .. }) => message,
+            WireResult::Err(WireError::Timeout { ms, phase }) => {
+                format!("It did not finish within {ms} ms ({phase}).")
+            }
+            WireResult::Err(err) => return Err(format!("{err:?}")),
+        };
+        if let Ok(mut runtime) = host.lock() {
+            let callback = format!("{}.{}", call.interface, call.func);
+            runtime.fail_queued_call(&call.plugin, &component, &callback, &message);
+        }
+        Err(message)
     }
 
     /// Calls `(interface, function, arguments)` exports of one plugin on another thread, after the calls already
@@ -1680,6 +1789,40 @@ mod tests {
             let answered = answered.join().expect("thread");
             assert!(matches!(answered, WireResult::Ok(_)), "{answered:?}");
         });
+    }
+
+    #[test]
+    fn a_plugin_that_answers_the_app_is_not_taken_for_one_that_waits_for_the_user() {
+        let sandbox = WasmSandboxEngine::new().expect("engine");
+        let component = Component::new(sandbox.engine(), gate_component()).expect("compile");
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let gate: Arc<dyn ComponentImportDispatcher> = Arc::new(Gate {
+            entered: entered_tx,
+            release: Mutex::new(release_rx),
+        });
+        let instance: SharedComponent = Arc::new(Mutex::new(
+            sandbox
+                .instantiate_component("busy@zinc.test", &component, SandboxPolicy::default(), gate)
+                .expect("instance"),
+        ));
+        assert!(!may_wait_for_user(&instance));
+        for answers_the_app in [true, false] {
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let mut handle = instance.lock().expect("lock");
+                    let _answering = answers_the_app.then(|| Answering::new(&instance));
+                    handle.call_export("test:deadline/guest", "wait", &[])
+                });
+                entered
+                    .recv_timeout(std::time::Duration::from_secs(30))
+                    .expect("the guest is in its host call");
+                let waits = may_wait_for_user(&instance);
+                release.send(()).expect("release");
+                assert_eq!(waits, !answers_the_app);
+            });
+        }
+        assert!(!may_wait_for_user(&instance));
     }
 
     #[test]
