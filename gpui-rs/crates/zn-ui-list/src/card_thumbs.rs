@@ -3285,7 +3285,7 @@ pub(crate) fn render_card_tile(
                 .on_click(move |_: &ClickEvent, _window: &mut Window, cx: &mut App| {
                     cx.stop_propagation();
                     state_click.update(cx, |st, cx| {
-                        st.open_attachment_tab(&att_key_click, &title_click, &item_key_click, cx);
+                        st.open_attachment(&att_key_click, &title_click, &item_key_click, cx);
                     });
                 })
                 .child(inner)

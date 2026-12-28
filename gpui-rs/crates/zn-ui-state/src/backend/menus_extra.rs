@@ -33,6 +33,8 @@ use crate::types::{
 
 /// Opens a web address instead of the browser (tests only).
 pub type UrlOpenHook = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+/// Starts an app with a file: the app, then the file (tests only).
+pub type AppOpenHook = Arc<dyn Fn(&std::path::Path, &std::path::Path) -> Result<(), String> + Send + Sync>;
 /// Replaces fetching an OpenSearch description: address in, document text out (tests only).
 pub type LocateFetchHook = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
 
@@ -51,6 +53,8 @@ pub struct ExtraState {
     pub trashed_child: Option<String>,
     #[doc(hidden)]
     pub url_open_hook: Option<UrlOpenHook>,
+    #[doc(hidden)]
+    pub app_open_hook: Option<AppOpenHook>,
     #[doc(hidden)]
     pub locate_fetch_hook: Option<LocateFetchHook>,
 }
@@ -135,6 +139,12 @@ pub enum ExtraAction {
     },
     /// Open the file of one attachment in the app that the computer uses for it.
     OpenInDefaultApp(String),
+    /// Open an attachment in Zinc's reader, whatever "Open PDFs with" says.
+    OpenInZinc {
+        key: String,
+        title: String,
+        parent_key: String,
+    },
     /// Move one attachment or note to the Trash, from the menu of its row in the list.
     TrashChild(String),
     AddToCollection {
@@ -924,6 +934,9 @@ impl AppState {
                 self.open_link(&url, cx);
             }
             ExtraAction::OpenAttachment { key, title, parent_key } => {
+                self.open_attachment(&key, &title, &parent_key, cx);
+            }
+            ExtraAction::OpenInZinc { key, title, parent_key } => {
                 self.open_attachment_tab(&key, &title, &parent_key, cx);
             }
             ExtraAction::OpenInDefaultApp(key) => self.open_attachment_in_default_app(&key, cx),
@@ -1076,7 +1089,7 @@ impl AppState {
                     self.open_link(&url, cx);
                 }
             } else {
-                self.open_attachment_tab(key, &title, &parent, cx);
+                self.open_attachment(key, &title, &parent, cx);
             }
             return;
         }
@@ -1102,7 +1115,7 @@ impl AppState {
             .min_by_key(|c| rank(c.content_type.as_deref()))
             .map(|c| c.key.clone());
         if let Some(att) = best {
-            self.open_attachment_tab(&att, &title, key, cx);
+            self.open_attachment(&att, &title, key, cx);
             return;
         }
         let linked = detail

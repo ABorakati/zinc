@@ -644,6 +644,12 @@ fn item_menu_entry_items(
                 out.push(st.item_menu_open_entry(item));
             }
         }
+        // Of one item: several could start as many apps.
+        ItemMenuEntry::OpenWith => {
+            if keys.len() == 1 {
+                out.extend(st.item_open_with_entries(item));
+            }
+        }
         ItemMenuEntry::ShowFile => {
             if !in_trash {
                 out.push(action_item(

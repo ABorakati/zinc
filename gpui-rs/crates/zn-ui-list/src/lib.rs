@@ -1748,7 +1748,7 @@ impl ItemsPaneView {
                     item.title.clone()
                 };
                 if let Some(main) = st.main_file_to_open(&item) {
-                    st.open_attachment_tab(&main, &title, &item.key, cx);
+                    st.open_attachment(&main, &title, &item.key, cx);
                     return;
                 }
                 if let Some(att_key) = st.selected_detail.as_ref().and_then(|d| {
@@ -1757,7 +1757,7 @@ impl ItemsPaneView {
                         .find(|c| c.item_type == "attachment")
                         .map(|c| c.key.clone())
                 }) {
-                    st.open_attachment_tab(&att_key, &title, &item.key, cx);
+                    st.open_attachment(&att_key, &title, &item.key, cx);
                     return;
                 }
                 if let Some(url) = webpage_of(&item) {
@@ -1775,7 +1775,7 @@ impl ItemsPaneView {
                     .and_then(|d| d.data.get("title").and_then(|v| v.as_str()))
                     .unwrap_or("(untitled)")
                     .to_owned();
-                st.open_attachment_tab(&att_key, &title, key, cx);
+                st.open_attachment(&att_key, &title, key, cx);
             }
         });
         if let Some(url) = open_url {

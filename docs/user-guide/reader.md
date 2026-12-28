@@ -112,6 +112,16 @@ Old blackletter print, such as German Fraktur, comes out with many mistakes. Win
 
 **Print…** (`Ctrl+P`) opens the system print dialog and prints the PDF: the Windows print dialog, the standard macOS print panel, or GTK's print dialog with CUPS on Linux. A message reports how many pages were sent to which printer.
 
+### Open PDFs in another app
+
+Zinc opens PDFs in its own reader. To use another app instead, go to **Settings > Reader > Open PDFs with** and choose **Default app**, the app that your computer uses for PDFs, or **Another app**. **Open PDF**, `Enter` and a double-click then use that app.
+
+- The right-click menu of a paper, and of a PDF below it, always offers the other ways: **Open in Zinc** and **Open in Default App**.
+- Search results, links to a page in your notes and **References…** still open in Zinc, because they lead to a place in the PDF.
+- Other apps do not show the highlights and notes that you made in Zinc, until you click **Save to PDF** in the Annotations tab of the reader.
+- If the app is not there any more, Zinc says so and opens the PDF itself.
+- EPUBs, saved web pages and images are not affected. The setting belongs to this computer and does not sync.
+
 ### Page appearance
 
 The palette button in the toolbar tints the pages: **Normal**, **Dark** (embedded photographs and figures keep their natural colours) or **Sepia**, or a custom paper colour. **Settings > Reader > Page appearance** sets the default: **Follow the app theme** (dark pages in dark mode), **Normal**, **Dark** (inverted pages) or **Sepia**.

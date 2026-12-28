@@ -743,6 +743,10 @@ pub(crate) struct SettingsSnapshot {
     reader_scroll_mode: String,
     reader_spread_mode: String,
     reader_open_reading_view: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    pdf_open_with: zn_ui_state::PdfOpenWith,
+    #[cfg(not(target_arch = "wasm32"))]
+    pdf_app: Option<String>,
     graphics_mode: GraphicsMode,
     pdf_gpu_rendering: bool,
     #[cfg(not(target_arch = "wasm32"))]
@@ -883,6 +887,10 @@ impl SettingsSnapshot {
             reader_scroll_mode: s.reader_scroll_mode.clone(),
             reader_spread_mode: s.reader_spread_mode.clone(),
             reader_open_reading_view: s.reader_open_reading_view,
+            #[cfg(not(target_arch = "wasm32"))]
+            pdf_open_with: s.pdf_open_with,
+            #[cfg(not(target_arch = "wasm32"))]
+            pdf_app: s.pdf_app.clone(),
             graphics_mode: s.graphics_mode,
             pdf_gpu_rendering: s.pdf_gpu_rendering,
             #[cfg(not(target_arch = "wasm32"))]

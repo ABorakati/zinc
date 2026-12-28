@@ -4,7 +4,7 @@
 use zn_ui_state::BaseDirMode;
 use zn_engine_ctl::ai_skill::AiSkill;
 use zn_engine_ctl::terminal_command::TerminalCommand;
-use zn_ui_state::{CardDensity, CardTileMode, SyncConflictChoice};
+use zn_ui_state::{CardDensity, CardTileMode, PdfOpenWith, SyncConflictChoice};
 
 use crate::controls::{choice_dropdown, choice_dropdown_str, setting_row_block};
 
@@ -1323,6 +1323,58 @@ impl SettingsView {
             }
 
             // ======================== READER ========================
+            #[cfg(not(target_arch = "wasm32"))]
+            "reader.open_with" => {
+                const OPTIONS: &[(PdfOpenWith, &str)] = &[
+                    (PdfOpenWith::Zinc, "Zinc"),
+                    (PdfOpenWith::System, "Default app"),
+                    (PdfOpenWith::App, "Another app"),
+                ];
+                let choose = state.clone();
+                let bar = segmented("settings-reader-open-with", snap.pdf_open_with, OPTIONS, theme, move |with, _w, cx| {
+                    state.update(cx, |s, cx| s.set_pdf_open_with(with, cx));
+                });
+                let small = |text: String| {
+                    div().text_size(px(12. * theme.scale)).text_color(theme.muted_foreground).child(text)
+                };
+                let app = snap.pdf_app.as_ref().filter(|_| snap.pdf_open_with == PdfOpenWith::App);
+                let ctrl = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(div().flex().child(bar))
+                    .children(app.map(|app| {
+                        
+                            div()
+                                .debug_selector(|| "settings-reader-app".into())
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(small(app.clone()).min_w_0().overflow_hidden().text_ellipsis())
+                                .child(
+                                    button(
+                                        "settings-reader-app-choose",
+                                        "Choose…",
+                                        Some("folder-open"),
+                                        ButtonVariant::Outline,
+                                        26.,
+                                        theme,
+                                    )
+                                    .on_click(move |_ev, _window, cx| {
+                                        choose.update(cx, |s, cx| s.choose_pdf_app(cx));
+                                    }),
+                                )
+                    }))
+                    .when(snap.pdf_open_with != PdfOpenWith::Zinc, |d| {
+                        d.child(small(
+                            "Search results and links to a page still open in Zinc. Your highlights and notes show in \
+                             another app after you click Save to PDF in the Annotations tab of Zinc's reader."
+                                .to_owned(),
+                        ))
+                    })
+                    .into_any_element();
+                setting_row_block(meta.label, meta.description, last, ctrl, theme)
+            }
             "reader.zoom" => {
                 let is_open = self.open_dropdown == Some("reader_zoom");
                 let view_toggle = cx.entity();
@@ -1521,6 +1573,7 @@ impl SettingsView {
                         s.reader_scroll_mode = "vertical".into();
                         s.reader_spread_mode = "none".into();
                         s.reader_open_reading_view = false;
+                        s.pdf_open_with = PdfOpenWith::Zinc;
                         s.pdf_gpu_rendering = true;
                         s.save_prefs_now();
                         s.toast("Reader defaults restored", None, ToastKind::Info, cx);

@@ -71,7 +71,7 @@ On a child row:
 - Double-click it, or press `Enter`, to open it. A PDF, EPUB or snapshot opens in a reader tab. Any other file opens in its default app. A web link opens in your browser. If the file is not on this computer, Zinc says "File not found". On a note, it selects the note's parent item.
 - Right-click it, or select it and press `Shift+F10` or the Menu key, for its own menu:
   - **Open** opens it as a double-click does.
-  - **Open in Default App** opens the file in the app that your computer uses for it.
+  - **Open in Default App** opens the file in the app that your computer uses for it. The menu of the paper has it too, for its main file. If you [open PDFs in another app](reader.md#open-pdfs-in-another-app), there is also **Open in Zinc**.
   - **Show in Finder** shows the file in its folder. On Windows the entry is **Show in Explorer**, on Linux **Show in Files**.
   - **Rename File…** shows the name of the file, so that you can change it.
   - **Rename from Metadata** names the file after its item.

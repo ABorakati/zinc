@@ -770,6 +770,9 @@ impl AppState {
         replace_new_tab: &str,
         cx: &mut Context<Self>,
     ) {
+        if self.open_pdf_elsewhere(att_key, item_key, cx) {
+            return;
+        }
         self.sync_tab_strip_order();
         let old_nt = ActiveTab::NewTab(replace_new_tab.to_owned());
         let new_tab = ActiveTab::Reader(att_key.to_owned());

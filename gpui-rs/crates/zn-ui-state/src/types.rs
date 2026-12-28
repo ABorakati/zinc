@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use gpui::{Pixels, Point};
 use serde::{Deserialize, Serialize};
@@ -994,6 +995,8 @@ pub struct PendingExternalAttachment {
     pub path: String,
     pub filename: String,
     pub library_name: String,
+    /// The app that opens it, `None` for the default app.
+    pub app: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -1250,6 +1253,19 @@ impl GraphicsMode {
     }
 }
 
+/// The app that opens a PDF ("Open PDFs with" in Settings > Reader).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PdfOpenWith {
+    /// Zinc's own reader.
+    #[default]
+    Zinc,
+    /// The app that the computer uses for PDFs.
+    System,
+    /// The app in [`PersistedPrefs::pdf_app`].
+    App,
+}
+
 /// What `prefs.json` holds. A field the file lacks takes its [`Default`] value, so a file from
 /// another version still loads.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1392,6 +1408,11 @@ pub struct PersistedPrefs {
     pub reader_spread_mode: String,
     #[serde(default)]
     pub reader_open_reading_view: bool,
+    #[serde(default)]
+    pub pdf_open_with: PdfOpenWith,
+    /// The app of [`PdfOpenWith::App`], which stays here while another way is in use.
+    #[serde(default)]
+    pub pdf_app: Option<String>,
     /// Global policy for offscreen `wgpu` acceleration (PDF rendering, local AI search, OCR).
     #[serde(default)]
     pub graphics_mode: GraphicsMode,
@@ -1573,6 +1594,8 @@ impl Default for PersistedPrefs {
             reader_scroll_mode: default_reader_scroll_mode(),
             reader_spread_mode: default_reader_spread_mode(),
             reader_open_reading_view: false,
+            pdf_open_with: PdfOpenWith::Zinc,
+            pdf_app: None,
             graphics_mode: GraphicsMode::Auto,
             pdf_gpu_rendering: true,
             embeddings_gpu: true,

@@ -2924,7 +2924,7 @@ fn render_card_row(
                         .or_else(|| st.items.iter().find(|it| it.key == key_click))
                         .and_then(|it| st.main_file_to_open(it));
                     if let Some(pa_key) = pa_key {
-                        st.open_attachment_tab(&pa_key, &title_dbl, &key_click, cx);
+                        st.open_attachment(&pa_key, &title_dbl, &key_click, cx);
                     } else if let Some(url) = &webpage {
                         open_url = Some(url.clone());
                     }
@@ -3251,7 +3251,7 @@ fn render_action_strip(
                         cx.stop_propagation();
                         state_open.update(cx, |st, cx| {
                             let main = st.main_file_of(&it_key);
-                            st.open_attachment_tab(main.as_ref().unwrap_or(&att_key), &it_title, &it_key, cx);
+                            st.open_attachment(main.as_ref().unwrap_or(&att_key), &it_title, &it_key, cx);
                         });
                     },
                 ));

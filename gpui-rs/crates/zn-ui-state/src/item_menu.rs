@@ -12,6 +12,7 @@ use crate::backend::AppState;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ItemMenuEntry {
     Open,
+    OpenWith,
     ShowFile,
     Locate,
     References,
@@ -46,6 +47,7 @@ impl ItemMenuEntry {
     /// Every entry in the order the menu starts with.
     pub const ALL: &'static [ItemMenuEntry] = &[
         Self::Open,
+        Self::OpenWith,
         Self::ShowFile,
         Self::Locate,
         Self::References,
@@ -80,6 +82,7 @@ impl ItemMenuEntry {
     pub fn id(self) -> &'static str {
         match self {
             Self::Open => "open",
+            Self::OpenWith => "open_with",
             Self::ShowFile => "show_file",
             Self::Locate => "locate",
             Self::References => "references",
@@ -119,6 +122,7 @@ impl ItemMenuEntry {
     pub fn label(self) -> &'static str {
         match self {
             Self::Open => "Open PDF / View Online",
+            Self::OpenWith => "Open in Default App / Zinc",
             Self::ShowFile => "Show File",
             Self::Locate => "Locate",
             Self::References => "References",
@@ -153,7 +157,7 @@ impl ItemMenuEntry {
     /// Entries of one group sit together; a divider separates two neighbouring groups.
     pub fn group(self) -> u8 {
         match self {
-            Self::Open | Self::ShowFile | Self::Locate | Self::References => 0,
+            Self::Open | Self::OpenWith | Self::ShowFile | Self::Locate | Self::References => 0,
             Self::AddNote
             | Self::AddAttachment
             | Self::FindFullText
@@ -186,6 +190,7 @@ impl ItemMenuEntry {
         matches!(
             self,
             Self::Open
+                | Self::OpenWith
                 | Self::ShowFile
                 | Self::AddNote
                 | Self::AddAttachment

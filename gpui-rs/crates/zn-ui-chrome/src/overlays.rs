@@ -3371,8 +3371,12 @@ impl OverlayHostView {
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let app = pending.app.as_deref().map_or_else(
+            || "your system's default application for that file type".to_owned(),
+            zn_ui_theme::platform::app_name,
+        );
         let message = format!(
-            "\"{}\" is stored in the shared group library \"{}\". Opening it will run your system's default application for that file type.",
+            "\"{}\" is stored in the shared group library \"{}\". Opening it will run {app}.",
             pending.filename, pending.library_name
         );
 

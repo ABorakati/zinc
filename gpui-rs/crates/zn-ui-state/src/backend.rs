@@ -137,6 +137,7 @@ pub(crate) mod add_items_full;
 pub(crate) mod attachment_files;
 mod bulk_edit;
 mod attach_file;
+mod pdf_app;
 #[cfg(not(target_arch = "wasm32"))]
 mod drop_files;
 mod fulltext_attach;
@@ -504,6 +505,8 @@ pub struct AppState {
     pub reader_scroll_mode: String,
     pub reader_spread_mode: String,
     pub reader_open_reading_view: bool,
+    pub pdf_open_with: PdfOpenWith,
+    pub pdf_app: Option<String>,
     /// Global policy for offscreen `wgpu` acceleration (`Settings > General > Graphics & Acceleration`).
     pub graphics_mode: GraphicsMode,
     /// Render PDF vector paths and text on the GPU when available (`Settings > Reader`).
@@ -1694,6 +1697,8 @@ impl AppState {
             reader_scroll_mode: prefs.reader_scroll_mode,
             reader_spread_mode: prefs.reader_spread_mode,
             reader_open_reading_view: prefs.reader_open_reading_view,
+            pdf_open_with: prefs.pdf_open_with,
+            pdf_app: prefs.pdf_app,
             graphics_mode: prefs.graphics_mode,
             pdf_gpu_rendering: prefs.pdf_gpu_rendering,
             embeddings_gpu: prefs.embeddings_gpu,
@@ -4548,6 +4553,17 @@ impl AppState {
         att_key: Option<&str>,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.confirm_or_open_with(path, att_key, None, cx)
+    }
+
+    /// The same in `app`, or in the default app.
+    pub(crate) fn confirm_or_open_with(
+        &mut self,
+        path: &Path,
+        att_key: Option<&str>,
+        app: Option<&Path>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         if zn_ui_theme::platform::is_executable_or_installer_path(path) {
             return self.open_with_default_app(path, cx);
@@ -4565,11 +4581,12 @@ impl AppState {
                 path: path.to_string_lossy().into_owned(),
                 filename,
                 library_name,
+                app: app.map(Path::to_path_buf),
             });
             cx.notify();
             return false;
         }
-        self.open_with_default_app(path, cx)
+        self.open_outside(path, app, cx)
     }
 
     /// Launch the pending shared-group external attachment after the user confirms.
@@ -4578,7 +4595,7 @@ impl AppState {
             return false;
         };
         cx.notify();
-        self.open_with_default_app(Path::new(&pending.path), cx)
+        self.open_outside(Path::new(&pending.path), pending.app.as_deref(), cx)
     }
 
     /// Dismiss the pending shared-group external attachment confirmation without launching it.
@@ -4591,6 +4608,11 @@ impl AppState {
     /// Open a file with the computer's default app. Programs, scripts and installers are never
     /// launched from here. Shows a plain-language message when the file cannot be opened.
     pub fn open_with_default_app(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
+        self.open_outside(path, None, cx)
+    }
+
+    /// [`Self::open_with_default_app`] in `app` when there is one.
+    fn open_outside(&mut self, path: &Path, app: Option<&Path>, cx: &mut Context<Self>) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         let result = if zn_ui_theme::platform::is_executable_or_installer_path(path) {
             let name = path
@@ -4600,6 +4622,11 @@ impl AppState {
             Err(format!(
                 "For your safety, Zinc won't open \"{name}\" automatically because it is a program, script, or installer. Show it in your file manager if you want to run it."
             ))
+        } else if let Some(app) = app {
+            match self.extra.app_open_hook.clone() {
+                Some(hook) => hook(app, path),
+                None => zn_ui_theme::platform::open_file_with_app(app, path),
+            }
         } else if let Some(hook) = self.external_open_hook.clone() {
             hook(path)
         } else {
@@ -4607,7 +4634,7 @@ impl AppState {
         };
         #[cfg(target_arch = "wasm32")]
         let result: Result<(), String> = {
-            let _ = path;
+            let _ = (path, app);
             Err("Opening files in another app isn't available in the browser version.".to_owned())
         };
         match result {
@@ -6553,7 +6580,7 @@ impl AppState {
             MenuAction::OpenItemPrimary(k) => {
                 if let Some(item) = self.items.iter().find(|i| i.key == k).cloned() {
                     if let Some(att_key) = self.main_file_to_open(&item) {
-                        self.open_attachment_tab(&att_key, &item.title, &item.key, cx);
+                        self.open_attachment(&att_key, &item.title, &item.key, cx);
                     }
                 }
             }

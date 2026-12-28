@@ -818,6 +818,15 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         keywords: &["reset", "layout", "panes", "restore", "default"],
     },
     // ---- Reader
+    #[cfg(not(target_arch = "wasm32"))]
+    SettingMeta {
+        id: "reader.open_with",
+        section: SectionId::Reader,
+        group: Some("PDF viewer"),
+        label: "Open PDFs with",
+        description: Some("The app that Open PDF and a double-click use. The right-click menu always offers the other ones."),
+        keywords: &["app", "application", "default", "system", "external", "viewer", "acrobat", "preview", "sumatra", "okular"],
+    },
     SettingMeta {
         id: "reader.zoom",
         section: SectionId::Reader,
@@ -880,7 +889,7 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         section: SectionId::Reader,
         group: Some("Reading view"),
         label: "Restore reader defaults",
-        description: Some("Reset zoom, page appearance, scroll mode, spreads, and reading view."),
+        description: Some("Reset the app for PDFs, zoom, page appearance, scroll mode, spreads, and reading view."),
         keywords: &["reset", "restore", "default", "reader"],
     },
     // ---- Read Aloud

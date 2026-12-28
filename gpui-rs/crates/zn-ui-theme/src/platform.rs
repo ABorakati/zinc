@@ -635,6 +635,56 @@ pub fn open_file_with_default_app(path: &Path) -> Result<(), String> {
     }
 }
 
+/// The name people know an app by: `Acrobat` for `C:\Program Files\Adobe\Acrobat.exe`.
+pub fn app_name(app: &Path) -> String {
+    app.file_stem().unwrap_or(app.as_os_str()).to_string_lossy().into_owned()
+}
+
+/// Says why `app` cannot be started, if so. Only programs count: a script or a shortcut may treat the name of the file
+/// it is given as a command.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn check_app(app: &Path) -> Result<(), String> {
+    let Ok(meta) = std::fs::metadata(app) else {
+        return Err(format!("{} is not there any more: {}", app_name(app), app.display()));
+    };
+    #[cfg(windows)]
+    let is_app = meta.is_file() && app.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+    #[cfg(unix)]
+    let is_app = {
+        use std::os::unix::fs::PermissionsExt as _;
+        let bundle = cfg!(target_os = "macos") && app.extension().is_some_and(|ext| ext == "app");
+        if meta.is_dir() { bundle } else { meta.permissions().mode() & 0o111 != 0 }
+    };
+    if is_app {
+        return Ok(());
+    }
+    let wanted = if cfg!(windows) { "a program (.exe)" } else { "an app" };
+    Err(format!("{} is not {wanted}.", app.file_name().unwrap_or_default().to_string_lossy()))
+}
+
+/// Open a document in `app`. As in [`open_file_with_default_app`], `file` must not be a program or a script.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_file_with_app(app: &Path, file: &Path) -> Result<(), String> {
+    validate_open_file_path(file)?;
+    check_app(app)?;
+    let mut command = if cfg!(target_os = "macos") && app.is_dir() {
+        let mut open = Command::new("open");
+        open.arg("-a").arg(app);
+        open
+    } else {
+        Command::new(app)
+    };
+    // The AppImage has libraries of its own there, which other apps must not load.
+    if std::env::var_os("APPDIR").is_some() {
+        command.env_remove("LD_LIBRARY_PATH");
+    }
+    command
+        .arg(file)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("{} did not start: {e}", app_name(app)))
+}
+
 fn push_unique(roots: &mut Vec<PathBuf>, candidate: PathBuf) {
     if !roots.iter().any(|existing| existing == &candidate) {
         roots.push(candidate);
@@ -736,6 +786,24 @@ pub fn vendor_search_roots() -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn only_programs_open_files_and_only_documents_are_opened() {
+        let program = std::env::current_exe().unwrap();
+        assert_eq!(check_app(&program), Ok(()));
+        let dir = std::env::temp_dir();
+        let gone = check_app(&dir.join("zn-no-such-app.exe")).unwrap_err();
+        assert!(gone.starts_with("zn-no-such-app is not there any more"), "{gone}");
+        for name in ["zn-check-app.pdf", "zn-check-app.bat"] {
+            let file = dir.join(format!("{}-{name}", std::process::id()));
+            std::fs::write(&file, b"x").unwrap();
+            let refused = check_app(&file);
+            std::fs::remove_file(&file).unwrap();
+            assert!(refused.is_err(), "{name}");
+        }
+        assert!(open_file_with_app(&program, Path::new("run-me.bat")).is_err());
+    }
 
     #[test]
     fn app_config_dir_follows_platform_conventions() {

@@ -595,7 +595,7 @@ pub fn render_header(
             .on_click(cx.listener(move |this, _ev, _window, cx| {
                 cx.stop_propagation();
                 this.state.update(cx, |s, cx| {
-                    s.open_attachment_tab(&att_key, &tab_title, &parent_key, cx);
+                    s.open_attachment(&att_key, &tab_title, &parent_key, cx);
                 });
             }))
             .child(icon(reader_button_icon(&att), 13., theme.primary_foreground))
@@ -1366,14 +1366,14 @@ fn render_header_preview_stage(
                                 .bg(gpui::rgb(0xFFFFFF))
                                 .shadow(theme.sm_shadow())
                                 .cursor_pointer()
-                                .tooltip(text_tooltip("Double-click to open in Reader"))
+                                .tooltip(text_tooltip("Double-click to open"))
                                 .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
                                     cx.stop_propagation();
                                     if !is_double_click(ev) {
                                         return;
                                     }
                                     this.state.update(cx, |s, cx| {
-                                        s.open_attachment_tab(
+                                        s.open_attachment(
                                             &open_key,
                                             &open_title,
                                             &open_parent,
@@ -1649,7 +1649,7 @@ fn render_header_preview_stage(
                                             return;
                                         }
                                         this.state.update(cx, |s, cx| {
-                                            s.open_attachment_tab(
+                                            s.open_attachment(
                                                 &open_key,
                                                 &open_title,
                                                 &open_parent,
@@ -1714,7 +1714,7 @@ fn render_header_preview_stage(
                                         return;
                                     }
                                     this.state.update(cx, |s, cx| {
-                                        s.open_attachment_tab(
+                                        s.open_attachment(
                                             &open_key,
                                             &open_title,
                                             &open_parent,
@@ -1798,7 +1798,7 @@ fn render_header_preview_stage(
                                 return;
                             }
                             this.state.update(cx, |s, cx| {
-                                s.open_attachment_tab(&open_key, &open_title, &open_parent, cx);
+                                s.open_attachment(&open_key, &open_title, &open_parent, cx);
                             });
                         }));
                     box_el = if let Some((tw, th)) = compact_thumb {
@@ -1925,7 +1925,7 @@ fn render_header_preview_stage(
                                 return;
                             }
                             this.state.update(cx, |s, cx| {
-                                s.open_attachment_tab(&open_key, &open_title, &open_parent, cx);
+                                s.open_attachment(&open_key, &open_title, &open_parent, cx);
                             });
                         }))
                         .child(

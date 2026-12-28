@@ -12,17 +12,17 @@ use zn_ui_state::{AppState, GroupBy, LibraryView, MenuAction, PopupMenuItem, Qui
 
 const ITEM: &str = "PARENT01";
 
-struct Rig<'a> {
-    cx: &'a mut VisualTestContext,
-    state: Entity<AppState>,
+pub(crate) struct Rig<'a> {
+    pub cx: &'a mut VisualTestContext,
+    pub state: Entity<AppState>,
     list: Entity<ItemsPaneView>,
-    pdf: String,
-    _fixture: TempLibraryFixture,
+    pub pdf: String,
+    pub _fixture: TempLibraryFixture,
     _env: EnvIsolationGuard,
 }
 
 /// One article, opened and selected, with a linked PDF, a linked file that is gone, a web address and a note.
-fn rig(cx: &mut TestAppContext, mode: ViewMode) -> Rig<'_> {
+pub(crate) fn rig(cx: &mut TestAppContext, mode: ViewMode) -> Rig<'_> {
     let fixture = TempLibraryFixture::empty("child-menu").expect("fixture");
     let pdf = fixture.dir.join("paper.pdf");
     std::fs::write(&pdf, b"%PDF-1.4\n").expect("write the file");
@@ -112,7 +112,7 @@ impl Rig<'_> {
     }
 
     /// The entries of the menu that is open, which closes: label, whether it can be used, action.
-    fn take_menu(&mut self) -> Vec<(String, bool, MenuAction)> {
+    pub fn take_menu(&mut self) -> Vec<(String, bool, MenuAction)> {
         let menu = self.state.update(self.cx, |s, _| s.open_menu.take()).expect("the menu");
         menu.items
             .into_iter()
@@ -123,7 +123,7 @@ impl Rig<'_> {
             .collect()
     }
 
-    fn menu_of(&mut self, key: &str) -> Vec<(String, bool, MenuAction)> {
+    pub fn menu_of(&mut self, key: &str) -> Vec<(String, bool, MenuAction)> {
         self.select(key);
         self.cx.simulate_keystrokes("shift-f10");
         self.cx.run_until_parked();
@@ -152,7 +152,7 @@ impl Rig<'_> {
         opened
     }
 
-    fn run(&mut self, menu: Vec<(String, bool, MenuAction)>, label: &str) {
+    pub fn run(&mut self, menu: Vec<(String, bool, MenuAction)>, label: &str) {
         let action = menu.into_iter().find(|e| e.0 == label).expect(label).2;
         self.state.update(self.cx, |s, cx| s.run_menu_action(action, cx));
         self.cx.run_until_parked();
@@ -468,7 +468,7 @@ fn show_file_says_when_the_file_is_gone(cx: &mut TestAppContext) {
 }
 
 /// Runs `sql` on the library of the test.
-fn change_library(r: &Rig<'_>, sql: &str) {
+pub(crate) fn change_library(r: &Rig<'_>, sql: &str) {
     r._fixture.open_db().expect("db").execute(sql, &[]).expect("change the library");
 }
 

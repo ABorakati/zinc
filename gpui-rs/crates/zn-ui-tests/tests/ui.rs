@@ -58,6 +58,7 @@ mod pane_drawing;
 mod panel_borders;
 mod panel_corners;
 mod parity_dialogs_ui;
+mod pdf_app;
 mod pdf_citation_jump;
 mod plugin_events;
 mod quick_search_typing;

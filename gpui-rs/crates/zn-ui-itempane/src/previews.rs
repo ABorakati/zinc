@@ -1800,7 +1800,7 @@ pub(crate) fn render_attachment_card(
             }
             this.state.update(cx, |s, cx| {
                 if !is_url {
-                    s.open_attachment_tab(&key, &tab_title, &parent_key, cx);
+                    s.open_attachment(&key, &tab_title, &parent_key, cx);
                 } else if let Some(url) = &url {
                     s.open_link(url, cx);
                 }
@@ -1941,7 +1941,7 @@ fn render_pdf_card(
                 return;
             }
             this.state.update(cx, |s, cx| {
-                s.open_attachment_tab(&att_key, &tab_title, &parent_key, cx);
+                s.open_attachment(&att_key, &tab_title, &parent_key, cx);
             });
         }
     };
@@ -1968,7 +1968,7 @@ fn render_pdf_card(
             .border_color(theme.border)
             .overflow_hidden()
             .cursor_pointer()
-            .tooltip(text_tooltip("Double-click to open in Reader"))
+            .tooltip(text_tooltip("Double-click to open"))
             .on_click(cx.listener(open(att.key.clone(), tab_title.clone(), parent_key.clone())))
             .when_some(image, |d, image| {
                 d.child(

@@ -2146,7 +2146,7 @@ fn render_table_row(
                             }
                         });
                     if let Some((Some((pa_key, title)), _)) = action {
-                        st.open_attachment_tab(&pa_key, &title, &key_click, cx);
+                        st.open_attachment(&pa_key, &title, &key_click, cx);
                     } else if let Some((None, Some(url))) = action {
                         open_url = Some(url);
                     }
@@ -2374,7 +2374,7 @@ fn render_table_row(
                             state_att.update(cx, |st, cx| {
                                 if let Some(ref pa) = pa_opt {
                                     let main = st.main_file_of(&key_att);
-                                    st.open_attachment_tab(main.as_ref().unwrap_or(&pa.key), &title_att, &key_att, cx);
+                                    st.open_attachment(main.as_ref().unwrap_or(&pa.key), &title_att, &key_att, cx);
                                 } else {
                                     st.toggle_item_children(&key_att, cx);
                                 }

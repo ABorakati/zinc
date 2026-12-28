@@ -4,12 +4,13 @@
 use std::path::Path;
 
 use gpui::Context;
-use zn_db::db::items::ChildSummary;
+use zn_db::db::items::{ChildSummary, ItemSummary};
 use zn_ui_theme::is_web_snapshot_content_type;
 
 use super::AppState;
 use super::menus_extra::ExtraAction;
-use crate::types::{LibraryView, MenuAction, PopupMenuItem, ToastKind};
+use crate::attachment_kind::{AttachmentKind, classify_attachment};
+use crate::types::{LibraryView, MenuAction, PdfOpenWith, PopupMenuItem, ToastKind};
 
 pub const CHILD_MENU_W: f32 = 236.;
 
@@ -86,13 +87,31 @@ impl AppState {
             }),
         ));
         let keys = vec![child.key.clone()];
-        if desktop {
+        let elsewhere = self.opens_pdfs_elsewhere()
+            && classify_attachment(child.content_type.as_deref().unwrap_or(""), path) == AttachmentKind::Pdf;
+        if elsewhere {
+            menu.push(entry(
+                "Open in Zinc",
+                "book-open",
+                !on_disk,
+                MenuAction::Extra(ExtraAction::OpenInZinc {
+                    key: child.key.clone(),
+                    title: tab_title.to_owned(),
+                    parent_key: parent_key.to_owned(),
+                }),
+            ));
+        }
+        // "Open" does the same then.
+        let is_default = elsewhere && self.pdf_open_with == PdfOpenWith::System;
+        if desktop && !is_default {
             menu.push(entry(
                 "Open in Default App",
                 "external-link",
                 !on_disk,
                 MenuAction::Extra(ExtraAction::OpenInDefaultApp(child.key.clone())),
             ));
+        }
+        if desktop {
             menu.push(entry(
                 format!("Show in {}", zn_ui_theme::platform::file_manager_name()),
                 "folder-open",
@@ -137,10 +156,33 @@ impl AppState {
         }
     }
 
+    /// "Open in Zinc" and "Open in Default App" of `item`, for the file that its "Open PDF" opens.
+    pub fn item_open_with_entries(&self, item: &ItemSummary) -> Vec<PopupMenuItem> {
+        let Some(main) = item.primary_attachment.as_ref() else {
+            return Vec::new();
+        };
+        let key = self.main_file_to_open(item).unwrap_or_else(|| main.key.clone());
+        let path = self.resolve_attachment_path(&key);
+        let on_disk = path.as_deref().is_some_and(|path| Path::new(path).exists());
+        let elsewhere = self.opens_pdfs_elsewhere()
+            && classify_attachment(&main.content_type, path.as_deref()) == AttachmentKind::Pdf;
+        let mut entries = Vec::new();
+        if elsewhere {
+            let title = item.title.clone();
+            let action = ExtraAction::OpenInZinc { key: key.clone(), title, parent_key: item.key.clone() };
+            entries.push(entry("Open in Zinc", "book-open", !on_disk, MenuAction::Extra(action)));
+        }
+        if !cfg!(target_arch = "wasm32") && !(elsewhere && self.pdf_open_with == PdfOpenWith::System) {
+            let action = MenuAction::Extra(ExtraAction::OpenInDefaultApp(key));
+            entries.push(entry("Open in Default App", "external-link", !on_disk, action));
+        }
+        entries
+    }
+
     /// Open `child`, an attachment of `parent_key`: a web link in the browser, a file in a tab or in its default app.
     pub fn open_child(&mut self, parent_key: &str, tab_title: &str, child: &ChildSummary, cx: &mut Context<Self>) {
         if child.link_mode.as_deref() != Some("linked_url") {
-            self.open_attachment_tab(&child.key, tab_title, parent_key, cx);
+            self.open_attachment(&child.key, tab_title, parent_key, cx);
         } else if let Some(url) =
             self.resolve_attachment_path_and_url(&child.key).1.filter(|url| !url.trim().is_empty())
         {

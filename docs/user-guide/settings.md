@@ -144,6 +144,7 @@ Defaults of the PDF reader, used when a document is opened for the first time. S
 
 | Setting | What it does | Default / options |
 | --- | --- | --- |
+| Open PDFs with | The app that **Open PDF** and a double-click use. See [Open PDFs in another app](reader.md#open-pdfs-in-another-app). | **Zinc**, Default app, Another app |
 | Default zoom | Zoom for a PDF opened for the first time. | **Fit width**, Fit page, 50%, 75%, 100%, 125%, 150%, 200%, 300% |
 | Page appearance | How the PDF pages are tinted. In **Dark** mode, embedded photographs and figures preserve their natural colours. | **Follow the app theme** (dark pages in dark mode), Normal, Dark (inverted pages), Sepia |
 | Hardware-accelerated PDF rendering | Render PDF vector paths and text on the graphics card, automatically switching to CPU rendering for complex transparency masks or unsupported hardware. | **On** |

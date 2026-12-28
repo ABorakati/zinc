@@ -486,6 +486,7 @@ fn capture_zotero_10_11_showcase() {
                 path: "/tmp/shared_protocol.docx".into(),
                 filename: "shared_protocol.docx".into(),
                 library_name: "Clinical AI Working Group".into(),
+                app: None,
             });
             cx.notify();
         });

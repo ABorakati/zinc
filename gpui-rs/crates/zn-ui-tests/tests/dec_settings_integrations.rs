@@ -844,6 +844,43 @@ fn the_touchpad_scrolling_speed_applies_at_once_and_is_kept(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+fn the_app_that_opens_pdfs_is_chosen_and_kept(cx: &mut TestAppContext) {
+    use zn_ui_state::PdfOpenWith::{App, System, Zinc};
+
+    let mut rig = open_settings_rig(cx, "settings-open-with", "reader", |_| {});
+    let choose = |rig: &mut SettingsRig, n: usize| {
+        rig.set_query("open pdfs with");
+        let choice = rig.cx.debug_bounds(["settings-reader-open-with-0", "settings-reader-open-with-1", "settings-reader-open-with-2"][n]);
+        rig.cx.simulate_click(choice.expect("the choices are shown").center(), gpui::Modifiers::default());
+        rig.cx.run_until_parked();
+        rig.cx.read(|cx| rig.state.read(cx).pdf_open_with)
+    };
+    assert_eq!(rig.cx.read(|cx| rig.state.read(cx).pdf_open_with), Zinc);
+    assert_eq!(choose(&mut rig, 1), System);
+    // No app yet: Zinc asks for one, and nothing changes until there is an answer.
+    assert_eq!(choose(&mut rig, 2), System);
+
+    let program = std::env::current_exe().unwrap();
+    let document = rig.fixture.dir.join("paper.pdf");
+    std::fs::write(&document, b"%PDF-1.4").unwrap();
+    rig.state.update(rig.cx, |s, cx| {
+        s.use_pdf_app(&document, cx);
+        assert_eq!((s.pdf_open_with, &s.pdf_app), (System, &None), "a document is no app");
+        s.use_pdf_app(&program, cx);
+        assert_eq!(s.pdf_open_with, App);
+    });
+    rig.draw();
+    assert!(rig.cx.debug_bounds("settings-reader-app").is_some(), "the app is shown");
+
+    // The app is still there after a while with Zinc.
+    assert_eq!(choose(&mut rig, 0), Zinc);
+    assert_eq!(choose(&mut rig, 2), App);
+    let reopened = AppState::open(Some(rig.fixture.db_path_str().unwrap().to_owned()), false).expect("reopen");
+    assert_eq!(reopened.pdf_open_with, App);
+    assert_eq!(reopened.pdf_app.as_deref(), Some(&*program.to_string_lossy()));
+}
+
+#[gpui::test]
 fn integrations_ai_skill_row_renders_states_and_toggles_in_temp_home(cx: &mut TestAppContext) {
     use zn_engine_ctl::ai_skill::{AiSkill, SkillPlace};
     use zn_engine_ctl::terminal_command::BundledCommand;

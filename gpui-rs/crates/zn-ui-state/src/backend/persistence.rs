@@ -290,6 +290,8 @@ impl AppState {
                 reader_scroll_mode: self.reader_scroll_mode.clone(),
                 reader_spread_mode: self.reader_spread_mode.clone(),
                 reader_open_reading_view: self.reader_open_reading_view,
+                pdf_open_with: self.pdf_open_with,
+                pdf_app: self.pdf_app.clone(),
                 graphics_mode: self.graphics_mode,
                 pdf_gpu_rendering: self.pdf_gpu_rendering,
                 embeddings_gpu: self.embeddings_gpu,
