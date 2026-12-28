@@ -124,6 +124,12 @@ pub enum ExtraAction {
     OpenItem(String),
     /// Open a web address in the browser.
     OpenUrl(String),
+    /// Open one attachment of an item, in a tab with this title.
+    OpenAttachment {
+        key: String,
+        title: String,
+        parent_key: String,
+    },
     AddToCollection {
         keys: Vec<String>,
         collection: String,
@@ -905,6 +911,9 @@ impl AppState {
             ExtraAction::OpenItem(key) => self.open_item_best(&key, cx),
             ExtraAction::OpenUrl(url) => {
                 self.open_link(&url, cx);
+            }
+            ExtraAction::OpenAttachment { key, title, parent_key } => {
+                self.open_attachment_tab(&key, &title, &parent_key, cx);
             }
             ExtraAction::AddToCollection { keys, collection } => {
                 self.add_items_to_collection(&keys, &collection, cx);

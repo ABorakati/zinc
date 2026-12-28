@@ -51,7 +51,7 @@ The bar under the toolbar controls both:
 - **Group**: None, Year, Item type or Publication. The default is Year. Each group gets a collapsible header with a count.
 - **Sort**: up to four levels. Click a level chip to pick its field, click the arrow or "A-Z" part to reverse it, and use **Add level** for a tie-breaker. When the list is grouped, the first level is the grouping field and cannot be removed.
 
-The right-hand end of the bar shows the item count, or "N selected" while items are selected.
+The status bar at the bottom of the window shows the item count and how many items are selected.
 
 When the list is narrow, the **Group**, **Sort**, **Add level** and **Customise** labels give way to their icons. A sort level chip with a long field name ends in "…" instead of running past the edge of the bar.
 
@@ -269,10 +269,10 @@ Selecting an item shows its details on the right. At the top is a resizable head
 
 - **Inline live preview:** PDFs and images show a scrollable preview stage with `< 1 / N >` page navigation and an expand/collapse toggle; web snapshots and items with a DOI or URL show compact favicon and source preview cards that expand cleanly without clipping long author or venue lines.
 - **Resizable split:** drag the hover-glow horizontal splitter between the top preview and the section tab row to resize anywhere from a minimal title header to a full-width preview stage. Double-click the splitter to reset the height.
-- **Automatic expand and compact:** clicking or editing metadata in the bottom pane compacts the top preview automatically; clicking the top preview expands it again. Set the starting style under **Settings > Layout > Item pane > Default top pane view** (**Expanded** or **Compact**).
+- **Automatic expand and compact:** clicking or editing metadata in the bottom pane compacts the top preview automatically; clicking the title area above the preview expands it again. The top preview keeps this size for the next items you select. The expand button on the preview opens it tall enough for the whole first page, as far as the window allows. When a paper leaves too little or too much room for the page, **Fit height to page** moves the splitter to where the page fits. Zinc keeps the height you choose with these buttons or by dragging the splitter, also after a restart. The buttons on the preview and its page arrows appear when the mouse is over it, or after a tap on a touch screen. Double-click the preview, small or large, to open the file in the reader. Set the starting style under **Settings > Layout > Item pane > Default top pane view** (**Expanded** or **Compact**).
 - **Independent scrollbars:** both the top preview pane and the bottom metadata pane have draggable vertical scrollbars so each scrolls on its own.
 
-Below the splitter, a tab row jumps between sections of the scrolling metadata pane. When the item pane is wide, each tab displays both its icon and label (plus counts); below 480 px, labels collapse cleanly to icons and counts. This is the default order — under [Settings > Appearance > Sidebars](settings.md#sidebars) you can hide sections or reorder them, and the tabs follow:
+Below the splitter, a tab row jumps between sections of the scrolling metadata pane. The highlighted tab shows the section in view, whether you clicked it or scrolled there, and the next item you select starts at the top of that section. Click the header of a section to collapse or open it; Zinc remembers collapsed sections after a restart, and a click on the tab of a collapsed section opens it. When the item pane is wide, each tab displays both its icon and label (plus counts); below 480 px, labels collapse cleanly to icons and counts. This is the default order — under [Settings > Appearance > Sidebars](settings.md#sidebars) you can hide sections or reorder them, and the tabs follow:
 
 | Tab | Section |
 |---|---|
@@ -288,10 +288,13 @@ Selecting several items opens a **Batch Edit Metadata** card in the item pane wh
 
 ### PDF preview
 
-When an item's main attachment is a PDF, you can preview its pages both in the item pane header (scrollable with `< 1 / N >` navigation) and at the top of the **Files** section as thumbnails. The preview does not open the full reader, so it appears quickly, and only the pages you scroll to are drawn. Double-click a page to open the PDF in a reader tab at that page.
+When an item's main attachment is a PDF, you can preview its pages both in the item pane header (scrollable with `< 1 / N >` navigation) and at the top of the **Files** section as thumbnails. The preview does not open the full reader, so it appears quickly, and only the pages you scroll to are drawn. Double-click a page to open the PDF in a reader tab. In the **Files** section, the arrows on the preview turn the pages, and a padlock locks scrolling: scrolling over the preview then moves only the item pane. Zinc keeps that choice after a restart. The arrows and the padlock appear when the mouse is over the preview, or after a tap on a touch screen.
 
-- EPUBs, snapshots and links get no PDF page preview (web items and snapshots show compact source preview cards in the header instead).
-- A PDF over 30 MB is not read until you click **Show preview**. A large file, or one that is only in the cloud (for example OneDrive "online-only"), can take several seconds to load.
+- EPUBs, snapshots and links get no PDF page preview (web items and snapshots show compact source preview cards in the header instead). Double-click a card, or an attachment in the **Files** section, to open it.
+- In the **Files** section, each attachment has a folder button, which shows the file in Finder, Explorer or your file manager, and a **More actions** menu with **Open**, **Rename File…** (shows the name of the file, so that you can change it), **Rename from Metadata** and, for a linked file, **Copy into Zinc**. The file that **Open PDF** opens comes first.
+- Click an attachment below an item in the list to scroll the item pane to it.
+- An attachment whose file is not on this computer is crossed out and labelled **Missing**. Zinc looks again each time you select the item.
+- A large file, or one that is only in the cloud (for example OneDrive "online-only"), can take several seconds to load.
 - Moving quickly through the list with the arrow keys does not load each PDF. The preview waits until you stop on an item. Pages you saw recently show again at once.
 - Both the top preview pane and the bottom metadata pane have draggable vertical scrollbars.
 

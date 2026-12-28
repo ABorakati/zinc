@@ -392,47 +392,7 @@ pub fn venue_rest_parts(detail: &ItemDetail) -> Vec<String> {
     parts
 }
 
-fn is_reader_content_type(ct: Option<&str>) -> bool {
-    let raw = ct.unwrap_or("");
-    if is_web_snapshot_content_type(raw) {
-        return true;
-    }
-    let lower = raw.to_ascii_lowercase();
-    lower.contains("pdf") || lower.contains("epub")
-}
-
-pub fn primary_attachment(children: &[ChildSummary]) -> Option<&ChildSummary> {
-    let mut best: Option<(u8, &ChildSummary)> = None;
-    for c in children {
-        if c.item_type != "attachment" {
-            continue;
-        }
-        if c.link_mode.as_deref() == Some("linked_url") {
-            continue;
-        }
-        // A file type an installed extension opens in the reader (DjVu, ...).
-        let from_plugin =
-            zn_ui_state::plugin_document_format(c.content_type.as_deref().unwrap_or(""), Some(&c.title))
-                .is_some();
-        if !from_plugin && !is_reader_content_type(c.content_type.as_deref()) {
-            continue;
-        }
-        let ct = c.content_type.as_deref().unwrap_or("").to_ascii_lowercase();
-        let rank = if ct.contains("pdf") {
-            0
-        } else if from_plugin {
-            1
-        } else if ct.contains("epub") {
-            2
-        } else {
-            3
-        };
-        if best.map(|(r, _)| rank < r).unwrap_or(true) {
-            best = Some((rank, c));
-        }
-    }
-    best.map(|(_, c)| c)
-}
+pub use zn_ui_state::attachment_kind::primary_attachment;
 
 pub fn has_pdf_attachment(children: &[ChildSummary]) -> bool {
     children.iter().any(|c| {
@@ -658,17 +618,6 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
 
 pub fn open_external_url_in_app(url: &str, cx: &gpui::App) -> Result<(), String> {
     zn_ui_theme::platform::open_external_url_in_app(url, cx)
-}
-
-/// Platform-appropriate compact button label for revealing an attachment on disk.
-pub fn file_manager_button_label() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "Explorer"
-    } else if cfg!(target_os = "macos") {
-        "Reveal"
-    } else {
-        "Show in Files"
-    }
 }
 
 /// Platform-appropriate file manager display name for user-facing status toasts.

@@ -18,19 +18,26 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::{Duration, SystemTime};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 #[cfg(not(target_arch = "wasm32"))]
 use gpui::{AsyncApp, WeakEntity};
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, FontWeight, ImageSource, ObjectFit, RenderImage,
-    ScrollHandle, SharedString, canvas, div, img, prelude::*, px,
+    ClickEvent, Context, DispatchPhase, Div, FontWeight, HitboxBehavior, ImageSource, MouseButton, ObjectFit, RenderImage,
+    ScrollEvent, ScrollHandle, SharedString, TouchPhase, canvas, div, img, prelude::*, px,
 };
-use zn_ui_state::{AttachmentKind, ChildSummary, ItemDetail, classify_attachment};
-use zn_ui_theme::{ThemeTokens, icon, with_alpha};
+use web_time::Instant;
+use zn_ui_state::{
+    AttachmentKind, ChildSummary, ItemDetail, MenuAction, PopupMenuItem, ToastKind, classify_attachment,
+};
+use zn_ui_state::backend::menus_extra::ExtraAction;
+use zn_ui_theme::{ThemeTokens, icon, icon_button, with_alpha};
 
 use crate::ItemPaneView;
+use crate::header::{is_double_click, page_arrows, preview_pointer_probe, text_tooltip};
 use crate::sections::resolve_attachment_path_and_url;
+use crate::util::{file_manager_name, reveal_in_file_manager};
 
 /// How many of an item's attachments get a preview card.
 pub(crate) const MAX_PREVIEWS: usize = 6;
@@ -42,18 +49,14 @@ const MAX_PDF_BYTES: u64 = 256 * 1024 * 1024;
 /// Pages are drawn this many times wider than they are shown, so they stay sharp on dense screens.
 #[cfg(not(target_arch = "wasm32"))]
 const RENDER_OVERSAMPLE: f32 = 1.5;
-/// Widest a page is when "Fit to width" is off (a small thumbnail strip).
-const THUMB_STRIP_W: f32 = 240.0;
 const MIN_PAGE_W: f32 = 96.0;
 /// Widest a page gets when fitted to the pane (a US Letter page at 100%).
 const MAX_FIT_W: f32 = 816.0;
 /// Tallest the scrolling strip gets.
-const MAX_STRIP_H: f32 = 460.0;
-const MAX_STRIP_H_FIT: f32 = 720.0;
+const MAX_STRIP_H: f32 = 720.0;
 const MIN_STRIP_H: f32 = 80.0;
 /// Space either side of a page.
 const GUTTER: f32 = 10.0;
-const LABEL_H: f32 = 16.0;
 const ROW_GAP: f32 = 10.0;
 /// Pages drawn beyond the visible part of the strip, as a fraction of its height on each side.
 const OVERSCAN: f32 = 0.75;
@@ -83,7 +86,6 @@ pub const HEADER_MINIMAL_THRESHOLD_H: f32 = 158.0;
 pub const HEADER_DEFAULT_COMPACT_H: f32 = 240.0;
 pub const HEADER_STAGE_THRESHOLD_H: f32 = 324.0;
 pub const HEADER_DEFAULT_EXPANDED_H: f32 = 356.0;
-pub const HEADER_MAX_H: f32 = 630.0;
 /// Minimum item pane width (at scale 1.0) at which all 7 section tabs display text labels.
 pub const TAB_LABELS_MIN_WIDTH: f32 = 480.0;
 /// Default collapsed (compact portrait thumbnail) and expanded heights of the header preview stage.
@@ -108,16 +110,8 @@ pub(crate) const HEADER_PREVIEW_PAGE_GAP: f32 = 10.0;
 pub(crate) const HEADER_PREVIEW_BOTTOM_PAD_SINGLE: f32 = 10.0;
 pub(crate) const HEADER_PREVIEW_BOTTOM_PAD_MULTI: f32 = 38.0;
 
-/// "Fit to width", shared by every preview and remembered while the app runs (the earlier app
-/// kept it as a setting, on by default).
-static FIT_WIDTH: AtomicBool = AtomicBool::new(true);
-
-pub(crate) fn fit_width() -> bool {
-    FIT_WIDTH.load(Ordering::Relaxed)
-}
-
-const THUMB_W: f32 = 96.0;
-const THUMB_H: f32 = 124.0;
+/// Height of the picture of an image attachment.
+const IMAGE_H: f32 = 180.0;
 
 /// What a preview card shows for one attachment.
 #[derive(Clone)]
@@ -126,9 +120,9 @@ pub(crate) enum PreviewState {
     /// Being prepared in the background.
     Loading,
     /// A PDF: every page's size is known, the pages themselves are drawn as they are scrolled to.
-    Pdf { doc: Arc<PdfDoc>, size: u64 },
+    Pdf { doc: Arc<PdfDoc>, size: u64, modified: Option<SystemTime> },
     /// A picture file.
-    Image { path: PathBuf, size: u64 },
+    Image { path: PathBuf, size: u64, modified: Option<SystemTime> },
     /// A file Zinc does not draw (or cannot): name, type and size only.
     Card { kind: AttachmentKind, size: Option<u64> },
     /// The file is not on disk.
@@ -416,6 +410,13 @@ pub(crate) struct AttachmentPreviews {
     /// `AppState::attachment_files_revision` that the paths in `entries` belong to.
     files_revision: u64,
     pending: HashSet<String>,
+    /// Previews kept from before another item was selected. Their files are looked at again when they are shown.
+    recheck: HashSet<String>,
+    /// The files without a preview that were looked for since the item was selected, and those that are not there.
+    later_files: HashSet<String>,
+    later_missing: HashSet<String>,
+    /// Counts the selected items, so that an answer for an earlier one is ignored.
+    later_epoch: u64,
     /// Drawn PDF pages.
     pages: HashMap<PageKey, Arc<RenderImage>>,
     /// Evicted, replaced, or cleared page textures waiting to be dropped from the GPU atlas.
@@ -431,6 +432,10 @@ pub(crate) struct AttachmentPreviews {
     /// The strips that the last draw put in or near the visible part of the pane, by attachment
     /// key. Only their pages are made.
     strips_in_view: Rc<RefCell<HashSet<String>>>,
+    /// The PDF whose strip the pointer is over: it shows its button.
+    pub(crate) pointer_on_strip: Rc<RefCell<Option<String>>>,
+    /// The scroll movement that is going on, for each PDF's strip.
+    strip_scrolls: Rc<RefCell<HashMap<String, StripScroll>>>,
     /// Measured width of the top header preview stage (f32 bits).
     pub(crate) header_avail_bits: Arc<AtomicU32>,
     /// Measured height of the top header preview stage (f32 bits).
@@ -445,6 +450,10 @@ impl Default for AttachmentPreviews {
             entries: HashMap::new(),
             files_revision: 0,
             pending: HashSet::new(),
+            recheck: HashSet::new(),
+            later_files: HashSet::new(),
+            later_missing: HashSet::new(),
+            later_epoch: 0,
             pages: HashMap::new(),
             pending_gpu_drops: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -453,6 +462,8 @@ impl Default for AttachmentPreviews {
             avail_bits: Arc::new(AtomicU32::new(0)),
             layouts: RefCell::new(HashMap::new()),
             strips_in_view: Rc::default(),
+            pointer_on_strip: Rc::default(),
+            strip_scrolls: Rc::default(),
             header_avail_bits: Arc::new(AtomicU32::new(0)),
             header_avail_h_bits: Arc::new(AtomicU32::new(HEADER_PREVIEW_COLLAPSED_H.to_bits())),
             header_layout: RefCell::new(None),
@@ -468,10 +479,15 @@ pub(crate) struct PdfLayout {
     pub(crate) strip_h: f32,
 }
 
-pub(crate) fn pdf_layout(sizes: &[(f32, f32)], avail: f32, fit: bool) -> PdfLayout {
+/// The strip of a PDF with pages of these sizes. It is as high as its first page.
+pub(crate) fn pdf_layout(sizes: &[(f32, f32)], avail: f32) -> PdfLayout {
     // Steps of 8 pixels so resizing the pane redraws the pages only now and then.
     let stepped = ((avail - 2.0 * GUTTER) / 8.0).floor() * 8.0;
-    let page_w = stepped.clamp(MIN_PAGE_W, if fit { MAX_FIT_W } else { THUMB_STRIP_W });
+    let mut page_w = stepped.clamp(MIN_PAGE_W, MAX_FIT_W);
+    if let Some((w, h)) = sizes.first() {
+        let room = MAX_STRIP_H - 2.0 * ROW_GAP;
+        page_w = page_w.min((room * w / h.max(1.0)).floor()).max(1.0);
+    }
     let heights: Vec<f32> = sizes
         .iter()
         .map(|(w, h)| (page_w * h / w.max(1.0)).round().max(1.0))
@@ -480,13 +496,10 @@ pub(crate) fn pdf_layout(sizes: &[(f32, f32)], avail: f32, fit: bool) -> PdfLayo
     offsets.push(0.0);
     for h in &heights {
         let last = *offsets.last().unwrap_or(&0.0);
-        offsets.push(last + h + LABEL_H + ROW_GAP);
+        offsets.push(last + h + ROW_GAP);
     }
-    let total = *offsets.last().unwrap_or(&0.0);
     let first_h = heights.first().copied().unwrap_or(page_w * 1.294);
-    let strip_h = (first_h * 1.45)
-        .min((total + ROW_GAP).max(MIN_STRIP_H))
-        .min(if fit { MAX_STRIP_H_FIT } else { MAX_STRIP_H });
+    let strip_h = (first_h + 2.0 * ROW_GAP).clamp(MIN_STRIP_H, MAX_STRIP_H);
     PdfLayout { page_w, heights, offsets, strip_h: strip_h.round() }
 }
 
@@ -511,6 +524,59 @@ impl PdfLayout {
             }
         }
         lo
+    }
+
+    fn max_top(&self) -> f32 {
+        (self.total() + ROW_GAP - self.strip_h).max(0.0)
+    }
+
+    /// The page at the top of the strip, or the next one once that page takes less than half of its height, or of the
+    /// strip if the page is higher. At the end, the last one.
+    fn current_page(&self, top: f32) -> usize {
+        let last = self.heights.len().saturating_sub(1);
+        if top > 0.5 && top >= self.max_top() - 0.5 {
+            return last;
+        }
+        let page = self.page_at(top + 0.5);
+        let left = self.offsets[page] + self.heights.get(page).copied().unwrap_or(0.0) - top;
+        let height = self.heights.get(page).copied().unwrap_or(0.0);
+        if left < height.min(self.strip_h) / 2.0 { (page + 1).min(last) } else { page }
+    }
+
+    /// Where the page arrows move the strip, and where it stays while scrolling is locked: the top of each page, and
+    /// further down a page that is higher than the strip. Several short pages at the end can share one position.
+    fn stops(&self) -> Vec<f32> {
+        let mut stops = Vec::with_capacity(self.heights.len());
+        for page in 0..self.heights.len() {
+            let mut stop = self.page_top(page);
+            stops.push(stop);
+            // The gap below the page may stay out of view.
+            let end = (self.offsets[page + 1] + ROW_GAP - self.strip_h).min(self.max_top());
+            while end - stop > ROW_GAP {
+                stop = (stop + self.strip_h - 2.0 * ROW_GAP).min(end);
+                stops.push(stop);
+            }
+        }
+        stops
+    }
+
+    /// The stops before and after `top`.
+    fn arrow_tops(&self, top: f32) -> [f32; 2] {
+        let stops = self.stops();
+        [
+            stops.iter().copied().filter(|t| *t < top - 0.5).next_back().unwrap_or(0.0),
+            stops.iter().copied().find(|t| *t > top + 0.5).unwrap_or(self.max_top()),
+        ]
+    }
+
+    /// The stop that is closest to `top`.
+    fn nearest_stop(&self, top: f32) -> f32 {
+        self.stops().into_iter().min_by(|a, b| (a - top).abs().total_cmp(&(b - top).abs())).unwrap_or(0.0)
+    }
+
+    /// Where the strip is when page `i` is in it.
+    fn page_top(&self, i: usize) -> f32 {
+        self.offsets.get(i).copied().unwrap_or(0.0).min(self.max_top())
     }
 
     /// Pages `first..last` are in or near the visible part of the strip.
@@ -990,6 +1056,10 @@ impl AttachmentPreviews {
         self.files_revision = revision;
         self.entries.clear();
         self.pending.clear();
+        self.recheck.clear();
+        self.later_files.clear();
+        self.later_missing.clear();
+        self.later_epoch += 1;
         *self.header_layout.borrow_mut() = None;
         self.evict_pages_not_in_entries();
         #[cfg(not(target_arch = "wasm32"))]
@@ -997,17 +1067,22 @@ impl AttachmentPreviews {
         true
     }
 
-    /// Keep a preview that was read in the background, unless files were renamed or moved meanwhile.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn finish_load(&mut self, key: String, state: PreviewState, revision: u64) {
-        if self.files_revision == revision {
-            self.pending.remove(&key);
-            self.entries.insert(key, state);
+    /// Whether Zinc looked for the file of an attachment and did not find it.
+    fn is_gone(&self, att_key: &str) -> bool {
+        match self.entries.get(att_key) {
+            Some(state) => matches!(state, PreviewState::Missing),
+            None => self.later_missing.contains(att_key),
         }
     }
 
+    /// Whether the file of an attachment has to be read, or looked at again.
+    fn needs_load(&self, att_key: &str) -> bool {
+        !self.pending.contains(att_key) && (!self.entries.contains_key(att_key) || self.recheck.contains(att_key))
+    }
+
     /// Called when another item is selected: forget "not found" answers (the file may be back
-    /// by the time the item is shown again), keep the cache small, route any evicted page bitmaps
+    /// by the time the item is shown again), look at the other files again when they are shown (they
+    /// may be gone or replaced by then), keep the cache small, route any evicted page bitmaps
     /// to `pending_gpu_drops`, and reset queued preview page work for the previous item.
     pub(crate) fn on_item_switch(&mut self) {
         self.entries
@@ -1015,8 +1090,14 @@ impl AttachmentPreviews {
         if self.entries.len() > MAX_CACHED {
             self.entries.clear();
         }
+        self.recheck = self.entries.keys().cloned().collect();
+        self.later_files.clear();
+        self.later_missing.clear();
+        self.later_epoch += 1;
         *self.header_layout.borrow_mut() = None;
         self.strips_in_view.borrow_mut().clear();
+        self.pointer_on_strip.borrow_mut().take();
+        self.strip_scrolls.borrow_mut().clear();
         self.evict_pages_not_in_entries();
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -1038,7 +1119,7 @@ fn load_preview(path: Option<String>, kind: AttachmentKind) -> PreviewState {
     if !meta.is_file() {
         return PreviewState::Missing;
     }
-    let size = meta.len();
+    let (size, modified) = (meta.len(), meta.modified().ok());
     let path_buf = PathBuf::from(&path);
     match kind {
         AttachmentKind::Pdf if size <= MAX_PDF_BYTES => {
@@ -1048,16 +1129,66 @@ fn load_preview(path: Option<String>, kind: AttachmentKind) -> PreviewState {
                 Some(sizes) => PreviewState::Pdf {
                     doc: Arc::new(PdfDoc { path: path_buf, sizes }),
                     size,
+                    modified,
                 },
                 None => PreviewState::Card { kind, size: Some(size) },
             }
         }
-        AttachmentKind::Image => PreviewState::Image { path: path_buf, size },
+        AttachmentKind::Image => PreviewState::Image { path: path_buf, size, modified },
         _ => PreviewState::Card { kind, size: Some(size) },
     }
 }
 
 impl ItemPaneView {
+    /// Read the file of an attachment in the background and show its preview. A preview from an earlier visit stays
+    /// if the file still has the same size and modification time.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn load_attachment_preview(&mut self, key: String, path: Option<String>, kind: AttachmentKind, cx: &mut Context<Self>) {
+        let previews = &mut self.attachment_previews;
+        previews.pending.insert(key.clone());
+        previews.recheck.remove(&key);
+        let revision = previews.files_revision;
+        let known = match previews.entries.get(&key) {
+            Some(PreviewState::Pdf { size, modified, .. } | PreviewState::Image { size, modified, .. }) => Some((*size, *modified)),
+            _ => None,
+        };
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let state = cx
+                .background_executor()
+                .spawn(async move {
+                    let meta = path.as_ref().and_then(|p| std::fs::metadata(p).ok()).filter(|m| m.is_file());
+                    let same = known.is_some() && meta.map(|m| (m.len(), m.modified().ok())) == known;
+                    (!same).then(|| load_preview(path, kind))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                let previews = &mut view.attachment_previews;
+                if previews.files_revision != revision {
+                    // Files were renamed or moved meanwhile, so this read the old path.
+                    return;
+                }
+                previews.pending.remove(&key);
+                let Some(state) = state else {
+                    // The preview was dropped in the meantime: the next draw reads the file.
+                    if !previews.entries.contains_key(&key) {
+                        cx.notify();
+                    }
+                    return;
+                };
+                if let Some(old) = previews.entries.remove(&key) {
+                    previews.evict_pages_not_in_entries();
+                    // GPUI keeps the picture of a path.
+                    if let PreviewState::Image { path, .. } = old {
+                        gpui::ImageSource::from(path).remove_asset(cx);
+                    }
+                }
+                previews.entries.insert(key, state);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Ensure the top header preview's primary PDF/Image attachment is loaded and its currently
     /// displayed PDF page is rasterized on the background thread (even when the Files section is
     /// not open).
@@ -1072,14 +1203,18 @@ impl ItemPaneView {
         if !matches!(att.kind, AttachmentKind::Pdf | AttachmentKind::Image) {
             return;
         }
-        if !self.attachment_previews.entries.contains_key(&att.key)
-            && !self.attachment_previews.pending.contains(&att.key)
-        {
-            #[cfg(not(target_arch = "wasm32"))]
-            if !self.selection_settled {
-                self.header_preview_deferred = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        let wait = !self.selection_settled && self.attachment_previews.needs_load(&att.key);
+        #[cfg(target_arch = "wasm32")]
+        let wait = false;
+        if wait {
+            self.header_preview_deferred = true;
+            // The pages of an earlier visit are shown until the file has been looked at again.
+            if !self.attachment_previews.entries.contains_key(&att.key) {
                 return;
             }
+        }
+        if !wait && self.attachment_previews.needs_load(&att.key) {
             let (path, _url) = resolve_attachment_path_and_url(self, &att.key, cx);
             let hint = path.clone().unwrap_or_else(|| att.title.clone());
             let kind = classify_attachment(&att.content_type, Some(&hint));
@@ -1096,20 +1231,7 @@ impl ItemPaneView {
                         .entries
                         .insert(att.key.clone(), PreviewState::Card { kind, size: None });
                 } else {
-                    self.attachment_previews.pending.insert(att.key.clone());
-                    let revision = self.attachment_previews.files_revision;
-                    let key = att.key.clone();
-                    cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-                        let state = cx
-                            .background_executor()
-                            .spawn(async move { load_preview(path, kind) })
-                            .await;
-                        let _ = this.update(cx, |view, cx| {
-                            view.attachment_previews.finish_load(key, state, revision);
-                            cx.notify();
-                        });
-                    })
-                    .detach();
+                    self.load_attachment_preview(att.key.clone(), path, kind, cx);
                 }
             }
         }
@@ -1171,24 +1293,56 @@ impl ItemPaneView {
         }
     }
 
+    /// The files after the first `MAX_PREVIEWS` have no preview. Only look whether they are there.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn look_for_later_files(&mut self, mut keys: Vec<String>, cx: &mut Context<Self>) {
+        keys.retain(|key| self.attachment_previews.later_files.insert(key.clone()));
+        let files: Vec<_> = keys
+            .into_iter()
+            .filter_map(|key| resolve_attachment_path_and_url(self, &key, cx).0.map(|path| (key, path)))
+            .collect();
+        if files.is_empty() {
+            return;
+        }
+        let epoch = self.attachment_previews.later_epoch;
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let gone: Vec<String> = cx
+                .background_executor()
+                .spawn(async move {
+                    files.into_iter().filter(|(_, path)| !std::path::Path::new(path).is_file()).map(|(key, _)| key).collect()
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.attachment_previews.later_epoch == epoch && !gone.is_empty() {
+                    view.attachment_previews.later_missing.extend(gone);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Start making the previews of the selected item's attachments that are not made yet.
     pub(crate) fn ensure_attachment_previews(
         &mut self,
         detail: &ItemDetail,
         cx: &mut Context<Self>,
     ) {
-        let atts: Vec<ChildSummary> = detail
+        let mut atts: Vec<ChildSummary> = detail
             .children
             .iter()
-            .filter(|c| c.item_type == "attachment" && c.link_mode.as_deref() != Some("linked_url"))
-            .take(MAX_PREVIEWS)
+            .filter(|c| c.item_type == "attachment")
             .cloned()
             .collect();
+        zn_ui_state::attachment_kind::put_main_file_first(&mut atts);
+        // The same files as in `render_attachments_section`.
+        atts.retain(|c| c.link_mode.as_deref() != Some("linked_url"));
+        #[cfg(not(target_arch = "wasm32"))]
+        self.look_for_later_files(atts.iter().skip(MAX_PREVIEWS).map(|a| a.key.clone()).collect(), cx);
+        atts.truncate(MAX_PREVIEWS);
         let keys: Vec<String> = atts.iter().map(|a| a.key.clone()).collect();
         for att in atts {
-            if self.attachment_previews.entries.contains_key(&att.key)
-                || self.attachment_previews.pending.contains(&att.key)
-            {
+            if !self.attachment_previews.needs_load(&att.key) {
                 continue;
             }
             let (path, _url) = resolve_attachment_path_and_url(self, &att.key, cx);
@@ -1211,20 +1365,7 @@ impl ItemPaneView {
                         .insert(att.key.clone(), PreviewState::Card { kind, size: None });
                     continue;
                 }
-                self.attachment_previews.pending.insert(att.key.clone());
-                let revision = self.attachment_previews.files_revision;
-                let key = att.key.clone();
-                cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-                    let state = cx
-                        .background_executor()
-                        .spawn(async move { load_preview(path, kind) })
-                        .await;
-                    let _ = this.update(cx, |view, cx| {
-                        view.attachment_previews.finish_load(key, state, revision);
-                        cx.notify();
-                    });
-                })
-                .detach();
+                self.load_attachment_preview(att.key.clone(), path, kind, cx);
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -1240,7 +1381,6 @@ impl ItemPaneView {
     #[cfg(not(target_arch = "wasm32"))]
     fn ensure_pdf_pages(&mut self, keys: &[String], cx: &mut Context<Self>) {
         let avail = self.attachment_previews.avail();
-        let fit = fit_width();
         let mut visible_keys: HashSet<PageKey> = HashSet::new();
         let mut overscan_to_enqueue: Vec<PageKey> = Vec::new();
         let mut visible_to_enqueue: Vec<PageKey> = Vec::new();
@@ -1260,7 +1400,7 @@ impl ItemPaneView {
                 .entry(key.clone())
                 .or_insert_with(ScrollHandle::new)
                 .clone();
-            let lay = pdf_layout(&doc.sizes, avail, fit);
+            let lay = pdf_layout(&doc.sizes, avail);
             let top = scroll_top(&handle);
             let (first, last) = lay.visible(top);
             let (vis_first, vis_last) = lay.strict_visible(top);
@@ -1377,12 +1517,25 @@ impl ItemPaneView {
         .detach();
     }
 
-    /// Turn "Fit to width" on or off for every PDF preview; the strips go back to the top.
-    pub(crate) fn set_fit_width(&mut self, on: bool, cx: &mut Context<Self>) {
-        FIT_WIDTH.store(on, Ordering::Relaxed);
-        for h in self.attachment_previews.scrolls.values() {
-            h.set_offset(gpui::point(px(0.), px(0.)));
-        }
+    /// Shows the file of an attachment in the Finder, the Explorer or the file manager.
+    pub(crate) fn reveal_file(&mut self, path: Option<&str>, cx: &mut Context<Self>) {
+        let fm = file_manager_name();
+        let (title, detail, kind) = match path.map(|p| (p, reveal_in_file_manager(p))) {
+            Some((p, Ok(()))) => (format!("Revealed in {fm}"), Some(p.to_owned()), ToastKind::Info),
+            Some((_, Err(e))) => (format!("Could not open {fm}"), Some(e), ToastKind::Error),
+            None => ("No local file path on disk".to_owned(), None, ToastKind::Info),
+        };
+        self.state.update(cx, |s, cx| s.toast(title, detail, kind, cx));
+    }
+
+    /// Locks or unlocks scrolling in every PDF preview, and saves that. The arrows turn the pages in both cases.
+    pub(crate) fn set_lock_preview_scrolling(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.state.update(cx, |s, _| {
+            if s.lock_preview_scrolling != on {
+                s.lock_preview_scrolling = on;
+                s.save_prefs_now();
+            }
+        });
         cx.notify();
     }
 }
@@ -1406,13 +1559,8 @@ fn type_label(kind: AttachmentKind, att: &ChildSummary) -> String {
             Some(&att.title),
         ),
         AttachmentKind::Image => "Image".to_owned(),
-        AttachmentKind::Web => {
-            if att.title.to_ascii_lowercase().ends_with(".epub") {
-                "E-book".to_owned()
-            } else {
-                "Saved web page".to_owned()
-            }
-        }
+        // The icon shows that it is a web page or an e-book.
+        AttachmentKind::Web => String::new(),
         AttachmentKind::External => {
             let ext = std::path::Path::new(&att.title)
                 .extension()
@@ -1428,10 +1576,8 @@ fn type_label(kind: AttachmentKind, att: &ChildSummary) -> String {
 
 /// "PDF · 1.2 MB · 3 annotations" style line.
 fn join_meta(kind: &str, size: &str, annotations: i64) -> String {
-    let mut parts: Vec<String> = vec![kind.to_owned()];
-    if !size.is_empty() {
-        parts.push(size.to_owned());
-    }
+    let mut parts: Vec<String> =
+        [kind, size].into_iter().filter(|part| !part.is_empty()).map(str::to_owned).collect();
     if annotations > 0 {
         parts.push(if annotations == 1 {
             "1 annotation".to_owned()
@@ -1442,257 +1588,370 @@ fn join_meta(kind: &str, size: &str, annotations: i64) -> String {
     parts.join(" · ")
 }
 
-/// One preview card.
-pub(crate) fn render_preview_card(
+/// The first line of an attachment's card: its name, `meta` (such as the size), a button that shows the file in the
+/// file manager, and a menu.
+fn attachment_heading(
     view: &ItemPaneView,
     att: &ChildSummary,
-    parent_key: &str,
-    parent_title: &str,
+    line_icon: bool,
+    meta: String,
+    (parent_key, parent_title): (&str, &str),
     theme: &ThemeTokens,
     cx: &mut Context<ItemPaneView>,
 ) -> Div {
-    let state = view
-        .attachment_previews
-        .state(&att.key)
-        .cloned()
-        .unwrap_or(PreviewState::Loading);
-    let title = if att.title.trim().is_empty() {
-        "Attachment".to_owned()
-    } else {
-        att.title.clone()
-    };
-    let tab_title = if parent_title.is_empty() {
-        title.clone()
-    } else {
-        parent_title.to_owned()
-    };
-    let can_open = !matches!(state, PreviewState::Missing | PreviewState::Loading);
+    let title = attachment_title(att);
+    let is_url = att.link_mode.as_deref() == Some("linked_url");
+    let is_linked = att.link_mode.as_deref() == Some("linked_file");
+    let (path, url) = resolve_attachment_path_and_url(view, &att.key, cx);
+    let missing = is_missing(view, att, &path);
 
-    let open = |att_key: String, tab_title: String, parent_key: String| {
-        move |this: &mut ItemPaneView,
-              _ev: &ClickEvent,
-              _w: &mut gpui::Window,
-              cx: &mut Context<ItemPaneView>| {
-            this.state.update(cx, |s, cx| {
-                s.open_attachment_tab(&att_key, &tab_title, &parent_key, cx);
-            });
+    let open = if is_url {
+        url.map_or(MenuAction::Noop, |url| MenuAction::Extra(ExtraAction::OpenUrl(url)))
+    } else {
+        MenuAction::Extra(ExtraAction::OpenAttachment {
+            key: att.key.clone(),
+            title: if parent_title.is_empty() { title.clone() } else { parent_title.to_owned() },
+            parent_key: parent_key.to_owned(),
+        })
+    };
+    let entry = |label: &str, icon: &str, disabled: bool, action: MenuAction| PopupMenuItem::Action {
+        label: label.to_owned(),
+        icon: Some(icon.to_owned()),
+        shortcut: None,
+        checked: false,
+        danger: false,
+        disabled,
+        action,
+    };
+    let mut menu = vec![entry(
+        "Open",
+        if is_url { "external-link" } else { crate::util::reader_button_icon(att) },
+        matches!(open, MenuAction::Noop),
+        open,
+    )];
+    if !is_url {
+        let keys = vec![att.key.clone()];
+        menu.push(entry("Rename File…", "edit", missing, MenuAction::RenameAttachmentFile(keys.clone())));
+        menu.push(entry(
+            "Rename from Metadata",
+            "file-pen",
+            missing,
+            MenuAction::RenameAttachmentFromMetadata(keys.clone()),
+        ));
+        if is_linked {
+            menu.push(entry("Copy into Zinc", "file-input", missing, MenuAction::ConvertAttachmentToStored(keys)));
         }
-    };
-
-    if let PreviewState::Pdf { doc, size } = &state {
-        return render_pdf_card(
-            view,
-            att,
-            doc,
-            *size,
-            title,
-            (tab_title, parent_key.to_owned()),
-            theme,
-            cx,
-        );
     }
 
-    let note = |text: &'static str, color: gpui::Hsla| {
+    let (menu_key, menu_parent) = (att.key.clone(), parent_key.to_owned());
+
+    let badge = |text: &'static str, bg: gpui::Hsla, color: gpui::Hsla| {
         div()
-            .px(px(6.))
-            .text_size(px(10.5 * theme.scale))
+            .flex_none()
+            .rounded(px(theme.radius_sm))
+            .bg(bg)
+            .px(px(5.))
+            .py(px(1.))
+            .text_size(px(10. * theme.scale))
             .text_color(color)
-            .text_center()
+            .whitespace_nowrap()
             .child(text)
-            .into_any_element()
     };
-
-    let (thumb_content, meta, button_label): (AnyElement, String, Option<&'static str>) =
-        match &state {
-            PreviewState::Loading => (
-                note("Loading preview…", theme.muted_foreground),
-                "Preparing a preview".to_owned(),
-                None,
-            ),
-            PreviewState::Missing => (
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(icon("file", 22., with_alpha(theme.muted_foreground, 0.7)))
-                    .child(note("File not found", theme.destructive))
-                    .into_any_element(),
-                "File not found".to_owned(),
-                None,
-            ),
-            // A PDF has its own card (below), drawn before this point.
-            PreviewState::Pdf { .. } => (div().into_any_element(), String::new(), None),
-            PreviewState::Image { path, size } => {
-                let muted = theme.muted_foreground;
-                let scale = theme.scale;
-                (
-                    img(path.clone())
-                        .w(px(THUMB_W - 2.))
-                        .h(px(THUMB_H - 2.))
-                        .object_fit(ObjectFit::Contain)
-                        .with_fallback(move || {
-                            div()
-                                .px(px(6.))
-                                .text_size(px(10.5 * scale))
-                                .text_color(muted)
-                                .child("Preview unavailable")
-                                .into_any_element()
-                        })
-                        .into_any_element(),
-                    join_meta("Image", &size_text(*size), 0),
-                    Some("Open"),
-                )
-            }
-            PreviewState::Card { kind, size } => {
-                let label = type_label(*kind, att);
-                let (icon_name, _) =
-                    crate::util::attachment_icon_and_color(att, theme.muted_foreground);
-                (
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(icon(icon_name, 24., theme.muted_foreground))
-                        .child(
-                            div()
-                                .px(px(6.))
-                                .text_size(px(10.5 * theme.scale))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.muted_foreground)
-                                .text_center()
-                                .child(label.clone()),
-                        )
-                        .into_any_element(),
-                    join_meta(
-                        &label,
-                        &size.map(size_text).unwrap_or_default(),
-                        att.annotation_count,
-                    ),
-                    Some(if *kind == AttachmentKind::Pdf { "Open in Reader" } else { "Open" }),
-                )
-            }
-        };
-
-    let thumb = div()
-        .id(SharedString::from(format!("ip-att-preview-thumb-{}", att.key)))
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .w(px(THUMB_W))
-        .h(px(THUMB_H))
-        .rounded(px(theme.radius_sm))
-        .overflow_hidden()
-        .border_1()
-        .border_color(theme.border_soft)
-        .bg(theme.muted)
-        .child(thumb_content)
-        .when(can_open, |d| {
-            d.cursor_pointer().on_click(cx.listener(open(
-                att.key.clone(),
-                tab_title.clone(),
-                parent_key.to_owned(),
-            )))
-        });
-
-    let hover_primary = with_alpha(theme.primary, 0.9);
-    let open_button = button_label.filter(|_| can_open).map(|label| {
-        div()
-            .flex()
-            .child(
-                div()
-                    .id(SharedString::from(format!("ip-att-preview-open-{}", att.key)))
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .rounded(px(theme.radius_sm))
-                    .bg(theme.primary)
-                    .px(px(9.))
-                    .h(px(theme.fixed_height(24.)))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_primary))
-                    .on_click(cx.listener(open(
-                        att.key.clone(),
-                        tab_title.clone(),
-                        parent_key.to_owned(),
-                    )))
-                    .child(icon(
-                        crate::util::reader_button_icon(att),
-                        11.,
-                        theme.primary_foreground,
-                    ))
-                    .child(
-                        div()
-                            .text_size(px(11. * theme.scale))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.primary_foreground)
-                            .whitespace_nowrap()
-                            .child(label),
-                    ),
-            )
-    });
-
-    let info = div()
-        .flex()
-        .flex_col()
-        .flex_1()
-        .min_w_0()
-        .gap(px(4.))
-        .child(
-            div()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_size(px(12.5 * theme.scale))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.foreground)
-                .child(title),
-        )
-        .child(
-            div()
-                .text_size(px(11. * theme.scale))
-                .text_color(if matches!(state, PreviewState::Missing) {
-                    theme.destructive
-                } else {
-                    theme.muted_foreground
-                })
-                .child(meta),
-        )
-        .when_some(open_button, |d, b| d.child(b));
-
+    let (icon_name, icon_color) = crate::util::attachment_icon_and_color(att, theme.muted_foreground);
+    let button = |name: &str, icon_name: &'static str| {
+        icon_button(SharedString::from(format!("ip-att-{name}-{}", att.key)), icon_name, 22., 13., false, false, theme)
+    };
     div()
         .flex()
-        .items_start()
         .w_full()
-        .gap(px(10.))
+        .min_w_0()
+        .items_center()
+        .gap(px(6.))
+        .when(line_icon, |d| {
+            d.child(div().flex_none().when(missing, |d| d.opacity(0.4)).child(icon(icon_name, 15., icon_color)))
+        })
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(12.5 * theme.scale))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if missing { theme.muted_foreground } else { theme.foreground })
+                .when(missing, |d| d.line_through())
+                .child(title),
+        )
+        .when(is_linked, |d| d.child(badge("Linked File", theme.muted, theme.muted_foreground)))
+        .when(missing, |d| d.child(badge("Missing", theme.warning, theme.warning_foreground)))
+        .when(!meta.is_empty(), |d| {
+            d.child(
+                div()
+                    .debug_selector(|| format!("ip-att-size-{}", att.key))
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .text_size(px(11. * theme.scale))
+                    .text_color(theme.muted_foreground)
+                    .child(meta),
+            )
+        })
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .when(!is_url && !missing, |d| {
+                    d.child(
+                        button("reveal", "folder-open")
+                            .debug_selector(|| format!("ip-att-reveal-{}", att.key))
+                            .tooltip(text_tooltip(format!("Show in {}", file_manager_name())))
+                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                cx.stop_propagation();
+                                this.reveal_file(path.as_deref(), cx);
+                            })),
+                    )
+                })
+                .child(
+                    button("more", "ellipsis")
+                        .debug_selector(|| format!("ip-att-more-{}", att.key))
+                        .tooltip(text_tooltip("More actions"))
+                        .on_click(cx.listener(move |this, ev: &ClickEvent, _w, cx| {
+                            cx.stop_propagation();
+                            let at = ev.position();
+                            let at = gpui::point((at.x - px(196.)).max(px(8.)), at.y + px(12.));
+                            let mut menu = menu.clone();
+                            this.state.update(cx, |s, cx| {
+                                if missing
+                                    && let Some(PopupMenuItem::Action { disabled, .. }) = menu.first_mut()
+                                {
+                                    *disabled = !s.opens_without_file(&menu_key, &menu_parent);
+                                }
+                                s.open_popup_menu(at, 220.0, menu, cx);
+                            });
+                        })),
+                ),
+        )
+}
+
+fn attachment_title(att: &ChildSummary) -> String {
+    if att.title.trim().is_empty() { "Attachment".to_owned() } else { att.title.clone() }
+}
+
+/// The tooltip of the line with an attachment's name. It has the whole name, which can be cut off in the line.
+fn open_tooltip(att: &ChildSummary) -> impl Fn(&mut gpui::Window, &mut gpui::App) -> gpui::AnyView + 'static {
+    text_tooltip(format!("Double-click to open “{}”", attachment_title(att)))
+}
+
+/// Whether the file of an attachment is not on this computer.
+fn is_missing(view: &ItemPaneView, att: &ChildSummary, path: &Option<String>) -> bool {
+    att.link_mode.as_deref() != Some("linked_url")
+        && (view.attachment_previews.is_gone(&att.key)
+            || !(att.has_file || path.is_some()))
+}
+
+/// The card of one attachment: the pages of a PDF, a picture, or one line for anything else.
+pub(crate) fn render_attachment_card(
+    view: &ItemPaneView,
+    att: &ChildSummary,
+    with_preview: bool,
+    parent: (&str, &str),
+    theme: &ThemeTokens,
+    cx: &mut Context<ItemPaneView>,
+) -> Div {
+    let state = with_preview.then(|| view.attachment_previews.state(&att.key).cloned()).flatten();
+    if let Some(PreviewState::Pdf { doc, size, .. }) = &state {
+        return render_pdf_card(view, att, doc, *size, parent, theme, cx);
+    }
+    let (_, url) = resolve_attachment_path_and_url(view, &att.key, cx);
+    let is_url = att.link_mode.as_deref() == Some("linked_url");
+    let picture = match &state {
+        Some(PreviewState::Image { path, .. }) => Some(path.clone()),
+        _ => None,
+    };
+    let meta = match &state {
+        Some(PreviewState::Image { size, .. }) => join_meta("", &size_text(*size), 0),
+        Some(PreviewState::Card { kind, size }) => {
+            join_meta(&type_label(*kind, att), &size.map(size_text).unwrap_or_default(), att.annotation_count)
+        }
+        _ if is_url => "Web Link".to_owned(),
+        _ => join_meta("", "", att.annotation_count),
+    };
+    let heading = attachment_heading(view, att, true, meta, parent, theme, cx);
+
+    let (key, parent_key) = (att.key.clone(), parent.0.to_owned());
+    let tab_title = if parent.1.is_empty() { attachment_title(att) } else { parent.1.to_owned() };
+    let hover_bg = theme.accent;
+    let card = div()
+        .id(SharedString::from(format!("ip-att-main-{}", att.key)))
+        .debug_selector(|| format!("ip-att-main-{}", att.key))
+        .flex()
+        .flex_col()
+        .w_full()
+        .gap(px(8.))
         .rounded(px(theme.radius_md))
         .border_1()
         .border_color(theme.border)
         .bg(theme.card)
-        .p(px(10.))
-        .child(thumb)
-        .child(info)
+        .px(px(10.))
+        .py(px(if picture.is_some() { 10. } else { 5. }))
+        .child(heading)
+        .when_some(picture, |d, path| {
+            let (muted, scale) = (theme.muted_foreground, theme.scale);
+            d.child(
+                div()
+                    .flex()
+                    .w_full()
+                    .justify_center()
+                    .rounded(px(theme.radius_md))
+                    .overflow_hidden()
+                    .bg(theme.muted)
+                    .child(
+                        img(path).max_w_full().h(px(IMAGE_H)).object_fit(ObjectFit::Contain).with_fallback(move || {
+                            div()
+                                .p(px(6.))
+                                .text_size(px(10.5 * scale))
+                                .text_color(muted)
+                                .child("Preview unavailable")
+                                .into_any_element()
+                        }),
+                    ),
+            )
+        })
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .tooltip(open_tooltip(att))
+        // Also for a missing file: a saved web page opens at its address, and for others Zinc says where the file
+        // should be.
+        .on_click(cx.listener(move |this, ev: &ClickEvent, _w, cx| {
+            // The top part keeps its size. Otherwise the card moves before the second click.
+            cx.stop_propagation();
+            if !is_double_click(ev) {
+                return;
+            }
+            this.state.update(cx, |s, cx| {
+                if !is_url {
+                    s.open_attachment_tab(&key, &tab_title, &parent_key, cx);
+                } else if let Some(url) = &url {
+                    s.open_link(url, cx);
+                }
+            });
+        }));
+    held_card_frame(view, &att.key).child(card)
 }
 
-/// The card of a PDF: its title and size, "Fit to width" and "Open in Reader", and a strip that
-/// scrolls through all of its pages. Only the pages in or near view are put in the strip.
+/// The frame around the card of an attachment. If the pane holds this attachment at the top, it notes where the card is.
+fn held_card_frame(view: &ItemPaneView, key: &str) -> Div {
+    let held = view.held_attachment.borrow().as_deref() == Some(key);
+    let scroll = if view.only_section.is_some() { &view.panel_scroll } else { &view.body_scroll };
+    let (scroll, top) = (scroll.clone(), Rc::clone(&view.held_attachment_top));
+    div().relative().w_full().when(held, |d| {
+        d.child(
+            canvas(move |bounds, _, _| top.set(Some(f32::from(bounds.top() - scroll.offset().y))), |_, _, _, _| {})
+                .absolute()
+                .size_full(),
+        )
+    })
+}
+
+/// One scroll movement: from the first turn of the wheel or touch until the fingers lift or it pauses.
+#[derive(Default)]
+struct StripScroll {
+    last: Option<Instant>,
+    /// Whether the movement scrolls the strip. Unknown until it has a direction.
+    strip: Option<bool>,
+    /// Where the strip was before the current event.
+    from: gpui::Point<gpui::Pixels>,
+}
+
+/// A movement that pauses this long has ended.
+const SCROLL_PAUSE: Duration = Duration::from_millis(250);
+
+/// GPUI scrolls the strip and the pane around it with the same event. This lets each movement scroll only one of
+/// them: the strip if it starts over the strip and the strip can move that way, otherwise the pane. With `locked`
+/// it is always the pane.
+///
+/// Must come before the strip, so that it sees an event after the strip and before the pane.
+fn strip_scroll_owner(
+    key: String,
+    handle: &ScrollHandle,
+    locked: bool,
+    scrolls: Rc<RefCell<HashMap<String, StripScroll>>>,
+    pointer_on_strip: Rc<RefCell<Option<String>>>,
+) -> impl IntoElement + use<> {
+    let handle = handle.clone();
+    canvas(
+        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |_, hitbox, window, _| {
+            let view = window.current_view();
+            window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                let over = hitbox.should_handle_scroll(window);
+                let mut scrolls = scrolls.borrow_mut();
+                let scroll = scrolls.entry(key.clone()).or_default();
+                if phase == DispatchPhase::Capture {
+                    let now = cx.background_executor().now();
+                    let paused = scroll.last.is_none_or(|last| now.saturating_duration_since(last) > SCROLL_PAUSE);
+                    if paused || event.touch_phase == TouchPhase::Started {
+                        scroll.strip = None;
+                    }
+                    scroll.last = Some(now);
+                    scroll.from = handle.offset();
+                    let delta = event.delta.pixel_delta(window.line_height());
+                    let dy = f32::from(if delta.y == px(0.) { delta.x } else { delta.y });
+                    if scroll.strip.is_none() && dy != 0.0 {
+                        let (top, max) = (scroll_top(&handle), f32::from(handle.max_offset().y));
+                        let can_move = if dy < 0.0 { top < max - 0.5 } else { top > 0.5 };
+                        scroll.strip = Some(over && can_move && !locked);
+                    }
+                    let mut on_strip = pointer_on_strip.borrow_mut();
+                    if over != (on_strip.as_deref() == Some(key.as_str())) {
+                        *on_strip = over.then(|| key.clone());
+                        cx.notify(view);
+                    }
+                } else if over {
+                    match scroll.strip {
+                        Some(true) => cx.stop_propagation(),
+                        Some(false) => handle.set_offset(scroll.from),
+                        None => {}
+                    }
+                }
+            });
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+/// The card of a PDF: its title and size, and a strip that scrolls through all of its pages, with a
+/// button to lock scrolling, and page arrows, while the pointer is over it. Only the pages in or near view
+/// are put in the strip.
 #[allow(clippy::too_many_arguments)]
 fn render_pdf_card(
     view: &ItemPaneView,
     att: &ChildSummary,
     doc: &Arc<PdfDoc>,
     size: u64,
-    title: String,
-    (tab_title, parent_key): (String, String),
+    parent: (&str, &str),
     theme: &ThemeTokens,
     cx: &mut Context<ItemPaneView>,
 ) -> Div {
+    let parent_key = parent.0.to_owned();
+    let tab_title = if parent.1.is_empty() { attachment_title(att) } else { parent.1.to_owned() };
     let previews = &view.attachment_previews;
-    let fit = fit_width();
-    let lay = pdf_layout(&doc.sizes, previews.avail(), fit);
+    let locked = view.state.read(cx).lock_preview_scrolling;
+    let lay = pdf_layout(&doc.sizes, previews.avail());
     let handle = previews.scroll_handle(&att.key).unwrap_or_else(ScrollHandle::new);
-    let top = scroll_top(&handle);
+    let mut top = scroll_top(&handle);
+    if locked {
+        let stop = lay.nearest_stop(top);
+        if (top - stop).abs() > 0.5 {
+            top = stop;
+            handle.set_offset(gpui::point(px(0.), px(-top)));
+        }
+    }
+    let current_idx = lay.current_page(top);
     let (first, last) = lay.visible(top);
     let pages = doc.sizes.len();
     previews.layouts.borrow_mut().insert(
@@ -1700,13 +1959,17 @@ fn render_pdf_card(
         LayoutNote { page_w: lay.page_w, first, last, pages },
     );
     let w_px = lay.page_w as u32;
-    let current = (lay.page_at(top + lay.strip_h / 2.0) + 1).min(pages.max(1));
 
     let open = |att_key: String, tab_title: String, parent_key: String| {
         move |this: &mut ItemPaneView,
-              _ev: &ClickEvent,
+              ev: &ClickEvent,
               _w: &mut gpui::Window,
               cx: &mut Context<ItemPaneView>| {
+            // As in `render_attachment_card`.
+            cx.stop_propagation();
+            if !is_double_click(ev) {
+                return;
+            }
             this.state.update(cx, |s, cx| {
                 s.open_attachment_tab(&att_key, &tab_title, &parent_key, cx);
             });
@@ -1735,6 +1998,7 @@ fn render_pdf_card(
             .border_color(theme.border)
             .overflow_hidden()
             .cursor_pointer()
+            .tooltip(text_tooltip("Double-click to open in Reader"))
             .on_click(cx.listener(open(att.key.clone(), tab_title.clone(), parent_key.clone())))
             .when_some(image, |d, image| {
                 d.child(
@@ -1752,14 +2016,7 @@ fn render_pdf_card(
                 .flex_none()
                 .w_full()
                 .pb(px(ROW_GAP))
-                .child(page)
-                .child(
-                    div()
-                        .h(px(LABEL_H))
-                        .text_size(px(11. * theme.scale))
-                        .text_color(theme.muted_foreground)
-                        .child(format!("{}", i + 1)),
-                ),
+                .child(page),
         );
     }
     column = column.child(
@@ -1779,6 +2036,14 @@ fn render_pdf_card(
         .overflow_y_scroll()
         .track_scroll(&handle)
         .child(column);
+
+    let scroll_owner = strip_scroll_owner(
+        att.key.clone(),
+        &handle,
+        locked,
+        Rc::clone(&previews.strip_scrolls),
+        Rc::clone(&previews.pointer_on_strip),
+    );
 
     // Measures the width the strip has; the pages are made as wide as that (when fitting).
     // Also notes whether the strip is in view: its pages are made only then.
@@ -1811,60 +2076,73 @@ fn render_pdf_card(
     .absolute()
     .size_full();
 
-    let hover_primary = with_alpha(theme.primary, 0.9);
-    let hover_chip = with_alpha(theme.foreground, 0.06);
-    let (chip_border, chip_bg) = if fit {
-        (theme.primary, with_alpha(theme.primary, 0.12))
-    } else {
-        (theme.border, gpui::transparent_black())
-    };
-    let fit_chip = div()
-        .id(SharedString::from(format!("ip-att-preview-fit-{}", att.key)))
-        .flex()
-        .items_center()
-        .gap(px(4.))
-        .rounded(px(theme.radius_sm))
-        .border_1()
-        .border_color(chip_border)
-        .bg(chip_bg)
-        .px(px(8.))
-        .h(px(theme.fixed_height(24.)))
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover_chip))
-        .on_click(cx.listener(move |this, _ev, _w, cx| this.set_fit_width(!fit_width(), cx)))
-        .when(fit, |d| d.child(icon("check", 11., theme.primary)))
-        .child(
-            div()
-                .text_size(px(11. * theme.scale))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.foreground)
-                .whitespace_nowrap()
-                .child("Fit to width"),
-        );
-    let open_button = div()
-        .id(SharedString::from(format!("ip-att-preview-open-{}", att.key)))
-        .flex()
-        .items_center()
-        .gap(px(4.))
-        .rounded(px(theme.radius_sm))
-        .bg(theme.primary)
-        .px(px(9.))
-        .h(px(theme.fixed_height(24.)))
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover_primary))
-        .on_click(cx.listener(open(att.key.clone(), tab_title, parent_key)))
-        .child(icon("book-open", 11., theme.primary_foreground))
-        .child(
-            div()
-                .text_size(px(11. * theme.scale))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.primary_foreground)
-                .whitespace_nowrap()
-                .child("Open in Reader"),
-        );
+    let on_strip = Rc::clone(&previews.pointer_on_strip);
+    let show_controls = on_strip.borrow().as_deref() == Some(att.key.as_str());
+    let probe_key = att.key.clone();
+    let probe = preview_pointer_probe(
+        move |over| {
+            let mut on_strip = on_strip.borrow_mut();
+            let was = on_strip.as_deref() == Some(probe_key.as_str());
+            if over {
+                *on_strip = Some(probe_key.clone());
+            } else if was {
+                *on_strip = None;
+            }
+            over != was
+        },
+        cx,
+    );
+    let button_hover = theme.muted;
+    let lock_button = (show_controls && pages > 1).then(|| {
+        div()
+            .absolute()
+            .top(px(8.))
+            .right(px(8.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .id(SharedString::from(format!("ip-att-preview-lock-{}", att.key)))
+                    .debug_selector(|| format!("ip-att-preview-lock-{}", att.key))
+                    .flex()
+                    .size(px(24.))
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(theme.radius_md))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(with_alpha(theme.card, 0.94))
+                    .shadow(theme.sm_shadow())
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(button_hover))
+                    .tooltip(text_tooltip(if locked { "Unlock scrolling" } else { "Lock scrolling" }))
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        cx.stop_propagation();
+                        this.set_lock_preview_scrolling(!locked, cx);
+                    }))
+                    .child(icon(if locked { "lock" } else { "lock-open" }, 12., theme.foreground)),
+            )
+    });
 
-    let meta = join_meta("PDF", &size_text(size), att.annotation_count);
-    div()
+    let arrows = (show_controls && pages > 1).then(|| {
+        let page_tops = lay.arrow_tops(top);
+        let handle = handle.clone();
+        page_arrows(
+            format!("ip-att-preview-{}", att.key),
+            current_idx,
+            pages,
+            [page_tops[0] < top - 0.5, page_tops[1] > top + 0.5],
+            false,
+            theme,
+            cx.listener(move |_, delta: &isize, _, cx| {
+                let top = page_tops[usize::from(*delta > 0)];
+                handle.set_offset(gpui::point(px(0.), px(-top)));
+                cx.notify();
+            }),
+        )
+    });
+
+    let meta = join_meta("", &size_text(size), att.annotation_count);
+    let card = div()
         .flex()
         .flex_col()
         .w_full()
@@ -1876,39 +2154,16 @@ fn render_pdf_card(
         .p(px(10.))
         .child(
             div()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_size(px(12.5 * theme.scale))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.foreground)
-                .child(title),
+                .id(SharedString::from(format!("ip-att-main-{}", att.key)))
+                .debug_selector(|| format!("ip-att-main-{}", att.key))
+                .w_full()
+                .cursor_pointer()
+                .tooltip(open_tooltip(att))
+                .on_click(cx.listener(open(att.key.clone(), tab_title, parent_key)))
+                .child(attachment_heading(view, att, false, meta, parent, theme, cx)),
         )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .text_size(px(11. * theme.scale))
-                        .text_color(theme.muted_foreground)
-                        .child(meta),
-                )
-                .child(
-                    div()
-                        .text_size(px(11. * theme.scale))
-                        .text_color(theme.muted_foreground)
-                        .whitespace_nowrap()
-                        .child(if pages == 1 {
-                            "1 page".to_owned()
-                        } else {
-                            format!("Page {current} of {pages}")
-                        }),
-                ),
-        )
-        .child(div().flex().items_center().gap(px(6.)).child(fit_chip).child(open_button))
-        .child(div().relative().w_full().h(px(lay.strip_h)).child(measure).child(strip))
+        .child(div().relative().w_full().h(px(lay.strip_h)).child(measure).child(scroll_owner).child(strip).child(probe).children(lock_button).children(arrows));
+    held_card_frame(view, &att.key).child(card)
 }
 
 #[cfg(test)]
@@ -2419,6 +2674,59 @@ mod tests {
         assert!(!all_vis.queued_set.contains(&0));
         assert!(all_vis.queued_set.contains(&1));
         assert!(all_vis.queued_set.contains(&2));
+    }
+
+    #[test]
+    fn the_arrows_reach_every_page_of_a_pdf_with_short_pages() {
+        // A page in portrait format, then slides.
+        let mut sizes = vec![(612.0, 792.0)];
+        sizes.resize(9, (960.0, 540.0));
+        let lay = pdf_layout(&sizes, 420.0);
+        for page in 0..sizes.len() {
+            let top = lay.page_top(page);
+            if top < lay.max_top() - 0.5 {
+                assert_eq!(lay.current_page(top), page);
+            }
+        }
+        let mut top = 0.0;
+        let mut stops = vec![top];
+        while top < lay.max_top() - 0.5 {
+            top = lay.arrow_tops(top)[1];
+            assert!(top > stops[stops.len() - 1], "{stops:?}");
+            stops.push(top);
+        }
+        assert_eq!(lay.current_page(top), sizes.len() - 1);
+        while let Some(stop) = stops.pop() {
+            assert_eq!(top, stop);
+            top = lay.arrow_tops(top)[0];
+        }
+    }
+
+    #[test]
+    fn the_arrows_show_all_of_a_page_that_is_higher_than_the_strip() {
+        // A slide, then pages in portrait format.
+        let mut sizes = vec![(960.0, 540.0)];
+        sizes.resize(4, (612.0, 792.0));
+        let lay = pdf_layout(&sizes, 360.0);
+        assert!(lay.heights[1] > lay.strip_h);
+        let stops = lay.stops();
+        let mut seen = 0.0;
+        let mut last = 0;
+        for stop in &stops {
+            // Nothing between two stops is left out, and the page number is the page in view.
+            assert!(*stop <= seen, "{stops:?}");
+            seen = stop + lay.strip_h;
+            let page = lay.current_page(*stop);
+            assert!(page == last || page == last + 1, "page {page} after {last}");
+            assert!(lay.offsets[page] < seen && lay.offsets[page] + lay.heights[page] > *stop);
+            assert_eq!(lay.nearest_stop(stop + 3.0), *stop);
+            last = page;
+        }
+        assert_eq!(stops.last(), Some(&lay.max_top()));
+        assert_eq!(last, 3);
+        // Pages that differ by a few pixels get one stop each.
+        let lay = pdf_layout(&[(595.0, 842.0), (595.0, 850.0), (612.0, 792.0)], 360.0);
+        assert_eq!(lay.stops().len(), 3);
     }
 
     #[test]

@@ -242,6 +242,8 @@ impl AppState {
                 sidebar_width: self.sidebar_width,
                 itempane_width: self.itempane_width,
                 itempane_header_mode: self.itempane_header_mode,
+                itempane_header_height: self.itempane_header_height,
+                lock_preview_scrolling: self.lock_preview_scrolling,
                 cite_engine: self.cite_engine,
                 cite_paper_article_urls: self.cite_paper_article_urls,
                 cite_style: self.cite_style.clone(),
@@ -269,6 +271,11 @@ impl AppState {
                 item_section_order: crate::item_sections::section_order_to_ids(
                     &self.item_section_order,
                 ),
+                collapsed_itempane_sections: {
+                    let mut ids: Vec<String> = self.collapsed_itempane_sections.iter().cloned().collect();
+                    ids.sort();
+                    ids
+                },
                 show_menubar: self.show_menubar,
                 custom_titlebar: self.custom_titlebar,
                 library_section_open: self.library_section_open,

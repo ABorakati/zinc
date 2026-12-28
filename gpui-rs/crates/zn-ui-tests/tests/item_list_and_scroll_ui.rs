@@ -220,7 +220,14 @@ fn list_checkboxes_multi_select_and_select_all_in_cards_and_table(cx: &mut TestA
         assert_eq!(st.selected_keys, vec![k2.clone()]);
     });
 
-    // Select All selects all 3 items; invoking again deselects all.
+    // With some items selected, the box at the top deselects them.
+    state.update(vcx, |st, cx| st.toggle_select_all_items(cx));
+    state.read_with(vcx, |st, _| {
+        assert!(st.selected_keys.is_empty());
+        assert!(st.primary_selected.is_none());
+    });
+
+    // With none selected, it selects all 3 items; invoking again deselects all.
     state.update(vcx, |st, cx| st.toggle_select_all_items(cx));
     draw(vcx);
     state.read_with(vcx, |st, _| {

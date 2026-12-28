@@ -2554,14 +2554,15 @@ pub(crate) fn select_child_in_state(
         if open_right_for_note {
             st.right_open = true;
         }
-        st.collapsed_itempane_sections.remove("notes");
+        st.set_itempane_section_collapsed("notes", false);
         st.editing_note_key = Some(child_key.to_owned());
         st.pending_section_jump = Some((parent_key.to_owned(), "notes".into()));
     } else {
         st.editing_note_key = None;
         if st.right_open {
-            st.collapsed_itempane_sections.remove("attachments");
+            st.set_itempane_section_collapsed("attachments", false);
             st.pending_section_jump = Some((parent_key.to_owned(), "attachments".into()));
+            st.pending_attachment_jump = Some(child_key.to_owned());
         }
     }
     cx.notify();

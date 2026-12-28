@@ -1569,11 +1569,8 @@ pub fn render_plugin_section(
                 .on_click(cx.listener(move |this, _ev, _window, cx| {
                     let k = toggle_key.clone();
                     this.state.update(cx, |s, cx| {
-                        if s.collapsed_itempane_sections.contains(&k) {
-                            s.collapsed_itempane_sections.remove(&k);
-                        } else {
-                            s.collapsed_itempane_sections.insert(k);
-                        }
+                        let collapse = !s.collapsed_itempane_sections.contains(&k);
+                        s.set_itempane_section_collapsed(&k, collapse);
                         cx.notify();
                     });
                 }))

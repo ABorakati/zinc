@@ -9,13 +9,13 @@ use std::fs;
 use std::time::Duration;
 
 use gpui::{
-    AppContext as _, Entity, IntoElement, ScrollDelta, ScrollEvent, TestAppContext,
+    AppContext as _, Entity, IntoElement, Modifiers, TouchPhase, MouseButton, MouseDownEvent, MouseUpEvent, ScrollDelta, ScrollEvent, TestAppContext,
     VisualTestContext, point, px, size,
 };
 use zn_base::traits::{SqlBackend, SqlValue};
 use zn_db::db::libraries::USER_LIBRARY;
 use zn_ui_itempane::ItemPaneView;
-use zn_ui_state::{AppState, MenuAction};
+use zn_ui_state::{ActiveDialog, AppState, MenuAction, PopupMenuItem};
 use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture, find_repo_demo_pdf, seed_keys};
 
 const PARENT: &str = seed_keys::ITEM_LANCET;
@@ -203,8 +203,27 @@ impl Rig<'_> {
         self.cx.read(|cx| self.view.read(cx).test_pdf_preview_scroll(LONG))
     }
 
-    fn fit(&mut self, on: bool) {
-        self.view.update(self.cx, |v, cx| v.test_set_fit_width(on, cx));
+    fn double_click(&mut self, position: gpui::Point<gpui::Pixels>) {
+        let (button, modifiers) = (MouseButton::Left, Modifiers::default());
+        for click_count in 1..=2 {
+            self.cx.simulate_event(MouseDownEvent { position, modifiers, button, click_count, first_mouse: false });
+            self.cx.simulate_event(MouseUpEvent { position, modifiers, button, click_count });
+        }
+        self.settle();
+    }
+
+    /// Scrolls the pane to an element, and returns its middle.
+    fn show(&mut self, id: &'static str) -> gpui::Point<gpui::Pixels> {
+        let body = self.cx.debug_bounds("ip-scroll-body").expect("the pane");
+        let top = self.cx.debug_bounds(id).unwrap_or_else(|| panic!("{id}")).top();
+        let y = self.cx.read(|cx| self.view.read(cx).test_body_scroll_y());
+        self.cx.read(|cx| self.view.read(cx).test_scroll_body(y + f32::from(top - body.center().y)));
+        self.settle_n(3);
+        self.cx.debug_bounds(id).unwrap_or_else(|| panic!("{id}")).center()
+    }
+
+    fn lock_scrolling(&mut self, on: bool) {
+        self.view.update(self.cx, |v, cx| v.test_set_lock_preview_scrolling(on, cx));
         self.settle_n(8);
     }
 }
@@ -293,6 +312,169 @@ fn a_file_that_comes_back_is_previewed_the_next_time_the_item_is_shown(cx: &mut 
     assert_ne!(r.kind("ATTGONE1"), Some("missing"), "the file is there now");
 }
 
+/// Select another item, then the article again.
+fn leave_and_come_back(r: &mut Rig) {
+    r.state.update(r.cx, |s, cx| {
+        let idx = s.items.iter().position(|it| it.key == seed_keys::ITEM_NEJM).unwrap_or(0);
+        s.select_item(seed_keys::ITEM_NEJM.to_owned(), idx, false, false, cx);
+    });
+    r.settle();
+    r.select_article();
+    r.settle_n(4);
+}
+
+#[gpui::test]
+fn a_file_deleted_after_its_preview_was_made_is_missing_the_next_time(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    r.show_long_pdf();
+    assert_eq!(r.kind(LONG), Some("pdf"));
+    assert!(!r.cached().is_empty());
+    leave_and_come_back(&mut r);
+    assert_eq!(r.kind(LONG), Some("pdf"), "the file did not change");
+
+    let folder = r._fixture.dir.join("linked-files");
+    fs::remove_file(folder.join("long.pdf")).expect("delete the PDF");
+    fs::remove_file(folder.join("figure.png")).expect("delete the picture");
+    leave_and_come_back(&mut r);
+    assert_eq!(r.kind(LONG), Some("missing"));
+    assert_eq!(r.kind("ATTIMG01"), Some("missing"));
+    assert!(r.cached().is_empty(), "{:?}", r.cached());
+}
+
+#[gpui::test]
+fn a_replaced_file_gets_a_new_preview_the_next_time(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    r.show_long_pdf();
+    assert_eq!(r.strip().3, 6);
+    fs::write(r._fixture.dir.join("linked-files").join("long.pdf"), make_pdf(3)).expect("replace the PDF");
+    leave_and_come_back(&mut r);
+    r.show_long_pdf();
+    assert_eq!(r.strip().3, 3);
+
+    // Also a file of the same size: these pages are half as wide.
+    let before = r.strip().0;
+    let narrow = String::from_utf8(make_pdf(3)).unwrap().replace("612 792", "306 792");
+    fs::write(r._fixture.dir.join("linked-files").join("long.pdf"), narrow).expect("replace the PDF");
+    leave_and_come_back(&mut r);
+    r.show_long_pdf();
+    assert!(r.strip().0 < before, "{} px, before {before} px", r.strip().0);
+}
+
+#[gpui::test]
+fn a_replaced_picture_is_read_again(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let path = r._fixture.dir.join("linked-files").join("figure.png");
+    let source = gpui::Resource::Path(path.clone().into());
+    let width = |r: &mut Rig| {
+        r.settle_n(3);
+        let loaded = r.cx.update(|_, cx| cx.fetch_asset::<gpui::ImgResourceLoader>(&source));
+        let picture = loaded.expect("loaded").expect("a picture");
+        picture.size(0).width.0
+    };
+    assert_eq!(width(&mut r), 1);
+    image::RgbaImage::new(3, 2).save(&path).expect("replace the picture");
+    leave_and_come_back(&mut r);
+    assert_eq!(width(&mut r), 3);
+}
+
+#[gpui::test]
+fn a_file_without_a_preview_is_looked_for_too(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    for i in 0..8 {
+        let name = format!("more{i}.pdf");
+        let path = write_file(&r._fixture, &name, &make_pdf(1));
+        seed_attachment(&r._fixture, &format!("ATTMORE{i}"), "application/pdf", &name, &path);
+    }
+    leave_and_come_back(&mut r);
+    assert!(r.cx.debug_bounds("ip-att-reveal-ATTMORE7").is_some());
+    fs::remove_file(r._fixture.dir.join("linked-files").join("more7.pdf")).expect("delete the PDF");
+    leave_and_come_back(&mut r);
+    assert!(r.cx.debug_bounds("ip-att-main-ATTMORE7").is_some());
+    assert!(r.cx.debug_bounds("ip-att-reveal-ATTMORE7").is_none(), "it is missing");
+    assert!(r.cx.debug_bounds("ip-att-reveal-ATTMORE6").is_some());
+}
+
+#[gpui::test]
+fn a_saved_web_page_without_its_file_opens_at_the_address_of_its_item(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    fs::remove_file(r._fixture.dir.join("linked-files").join("saved.html")).expect("delete the page");
+    let open_is_on = |r: &mut Rig| {
+        leave_and_come_back(r);
+        let more = r.show("ip-att-more-ATTWEB01");
+        r.cx.simulate_click(more, Modifiers::default());
+        let menu = r.state.update(r.cx, |s, _| s.open_menu.take()).expect("the menu");
+        matches!(&menu.items[0], PopupMenuItem::Action { label, disabled: false, .. } if label == "Open")
+    };
+    let set = |r: &Rig, sql: &str| {
+        r._fixture.open_db().expect("db").execute(sql, &[text(PARENT)]).expect("update");
+    };
+    set(&r, "UPDATE items SET data = json_remove(data, '$.url') WHERE key = ?");
+    assert!(!open_is_on(&mut r), "no address");
+    set(&r, "UPDATE items SET data = json_set(data, '$.url', 'https://example.org/article') WHERE key = ?");
+    assert!(open_is_on(&mut r), "the address of the item");
+    // Without a type, the name of the file tells that it is a web page.
+    set(&r, "UPDATE attachments SET content_type = NULL WHERE item_key = 'ATTWEB01' AND ? != ''");
+    assert!(open_is_on(&mut r), "a page without a type");
+}
+
+#[gpui::test]
+fn a_held_attachment_that_is_removed_is_let_go(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let held = |r: &Rig| r.cx.read(|cx| r.view.read(cx).test_held_attachment());
+    jump_to(&mut r, "ATTWEB01");
+    assert_eq!(held(&r).as_deref(), Some("ATTWEB01"));
+    r.state.update(r.cx, |s, cx| s.run_menu_action(MenuAction::MoveItemsToTrash(vec!["ATTWEB01".into()]), cx));
+    r.settle_n(4);
+    assert!(r.cx.debug_bounds("ip-att-main-ATTWEB01").is_none(), "it is in the trash");
+    assert_eq!(held(&r), None);
+}
+
+/// What a click on an attachment below the item in the list asks the pane for.
+fn jump_to(r: &mut Rig, key: &str) {
+    r.state.update(r.cx, |s, cx| {
+        s.pending_section_jump = Some((PARENT.to_owned(), "attachments".into()));
+        s.pending_attachment_jump = Some(key.to_owned());
+        cx.notify();
+    });
+    r.settle_n(8);
+}
+
+#[gpui::test]
+fn a_jump_to_an_attachment_brings_its_card_to_the_top(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let from_top = |r: &mut Rig, id: &'static str| {
+        let body = r.cx.debug_bounds("ip-scroll-body").expect("the pane").top();
+        f32::from(r.cx.debug_bounds(id).unwrap_or_else(|| panic!("{id}")).top() - body)
+    };
+    let first = r.cx.read(|cx| {
+        let detail = r.state.read(cx).selected_detail.clone().expect("the item");
+        zn_ui_state::attachment_kind::primary_attachment(&detail.children).expect("the main file").key.clone()
+    });
+    assert_eq!(first, "ATTGONE1");
+    // Also the last card, which needs empty space below it, and back up.
+    for (key, id) in [
+        (LONG, "ip-att-main-ATTLONG1"),
+        ("ATTWEB01", "ip-att-main-ATTWEB01"),
+        ("ATTDOC01", "ip-att-main-ATTDOC01"),
+        ("ATTIMG01", "ip-att-main-ATTIMG01"),
+    ] {
+        jump_to(&mut r, key);
+        let y = from_top(&mut r, id);
+        assert!((0. ..30.).contains(&y), "{key} is {y} px below the top");
+        assert_eq!(r.cx.read(|cx| r.state.read(cx).active_itempane_section.clone()), "attachments");
+    }
+    // The first one keeps the heading of the section in view.
+    jump_to(&mut r, &first);
+    let y = from_top(&mut r, "ip-sec-head-attachments");
+    assert!(y.abs() < 2., "the heading is {y} px below the top");
+
+    // Scrolling lets go of it.
+    jump_to(&mut r, "ATTWEB01");
+    r.cx.read(|cx| r.view.read(cx).test_scroll_body(0.));
+    r.settle_n(3);
+    assert!(r.cx.read(|cx| r.view.read(cx).test_body_scroll_y()) < 1.);
+}
+
 #[gpui::test]
 fn the_pages_of_a_pdf_are_drawn_once_it_is_scrolled_into_view(cx: &mut TestAppContext) {
     let mut r = rig(cx);
@@ -337,7 +519,6 @@ fn a_collapsed_attachments_section_loads_its_files_when_it_is_opened(cx: &mut Te
 fn a_long_pdf_is_scrolled_through_and_only_nearby_pages_are_drawn(cx: &mut TestAppContext) {
     let mut r = rig(cx);
     r.show_long_pdf();
-    r.fit(true);
     assert_eq!(r.kind(LONG), Some("pdf"));
     let (_, first, last, pages) = r.strip();
     assert_eq!(pages, 6, "every page of the file is in the strip");
@@ -370,7 +551,6 @@ fn a_long_pdf_is_scrolled_through_and_only_nearby_pages_are_drawn(cx: &mut TestA
 fn the_pages_of_a_pdf_are_still_drawn_after_its_file_is_renamed(cx: &mut TestAppContext) {
     let mut r = rig(cx);
     r.show_long_pdf();
-    r.fit(true);
     assert!(r.cached().contains(&0) && !r.cached().contains(&5));
 
     r.state.update(r.cx, |s, cx| {
@@ -386,10 +566,9 @@ fn the_pages_of_a_pdf_are_still_drawn_after_its_file_is_renamed(cx: &mut TestApp
 }
 
 #[gpui::test]
-fn fit_to_width_makes_the_pages_as_wide_as_the_pane(cx: &mut TestAppContext) {
+fn the_pages_are_as_wide_as_the_pane(cx: &mut TestAppContext) {
     let mut r = rig(cx);
     r.show_long_pdf();
-    r.fit(true);
     let pane = r.pane_width();
     let (fitted, ..) = r.strip();
     assert!(
@@ -402,16 +581,329 @@ fn fit_to_width_makes_the_pages_as_wide_as_the_pane(cx: &mut TestAppContext) {
         "the drawn page ({bitmap}px) was made for the fitted width ({fitted}px)"
     );
 
-    // Off: small pages, drawn again at the smaller size.
-    r.fit(false);
-    let (small, ..) = r.strip();
-    assert_eq!(small, 240.0);
-    assert!(small < fitted);
-    let bitmap = r.bitmap_width(0).expect("first page drawn at the small width");
-    assert!((bitmap as f32 - small * 1.5).abs() <= 2.0, "got {bitmap}px for {small}px");
+    // The strip is as high as one page.
+    let strip = r.cx.debug_bounds("ip-att-preview-strip-ATTLONG1").expect("the strip").size;
+    let room = f32::from(strip.height) - fitted * 792.0 / 612.0;
+    assert!((0.0..30.0).contains(&room), "{room} px more than the page");
+}
 
-    // On again: back to the pane's width. The choice is remembered while the app runs.
-    r.fit(true);
-    assert_eq!(r.strip().0, fitted);
-    assert!(r.cx.read(|cx| r.view.read(cx).test_fit_width()));
+#[gpui::test]
+fn the_size_of_a_pdf_stays_beside_a_long_name(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    r.show_long_pdf();
+    let bounds = |r: &mut Rig| {
+        ["ip-att-size-ATTLONG1", "ip-att-preview-strip-ATTLONG1"].map(|id| r.cx.debug_bounds(id).expect(id))
+    };
+    let [size, strip] = bounds(&mut r);
+    assert!(size.size.width > px(20.) && size.right() < strip.right(), "{size:?}, {strip:?}");
+    assert!(strip.top() - size.bottom() < px(15.), "one line above the pages");
+
+    let db = r._fixture.open_db().expect("open db");
+    let title = "A long file name ".repeat(20);
+    db.execute(
+        "UPDATE items SET title = ?1, data = json_set(data, '$.title', ?1) WHERE key = ?2",
+        &[text(&title), text(LONG)],
+    )
+    .expect("rename");
+    drop(db);
+    r.state.update(r.cx, |s, cx| {
+        s.load_selected_detail_sync();
+        cx.notify();
+    });
+    r.settle_n(3);
+    assert_eq!(bounds(&mut r), [size, strip]);
+}
+
+#[gpui::test]
+fn a_file_opens_with_a_double_click(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    r.show_long_pdf();
+    let tabs = |r: &Rig| r.cx.read(|cx| r.state.read(cx).reader_tabs.len());
+    let page = r.cx.debug_bounds("ip-att-preview-strip-ATTLONG1").expect("the strip");
+    let page = point(page.center().x, page.top() + px(40.));
+    r.cx.simulate_click(page, Modifiers::default());
+    assert_eq!(tabs(&r), 0);
+    r.double_click(page);
+    assert_eq!(tabs(&r), 1);
+
+    // The line of a saved web page.
+    let row = r.show("ip-att-main-ATTWEB01");
+    r.cx.simulate_click(row, Modifiers::default());
+    assert_eq!(tabs(&r), 1);
+    r.double_click(row);
+    assert_eq!(tabs(&r), 2);
+
+    // The name of a PDF, above its pages.
+    r.state.update(r.cx, |s, cx| {
+        s.reader_tabs.clear();
+        cx.notify();
+    });
+    let name = r.show("ip-att-main-ATTLONG1");
+    r.cx.simulate_click(name, Modifiers::default());
+    assert_eq!(tabs(&r), 0);
+    r.double_click(name);
+    assert_eq!(tabs(&r), 1);
+
+    // A file that is gone: Zinc says so.
+    let toasts = |r: &Rig| r.cx.read(|cx| r.state.read(cx).toasts.iter().map(|t| t.title.clone()).collect::<Vec<_>>());
+    let gone = r.show("ip-att-main-ATTGONE1");
+    r.double_click(gone);
+    assert!(toasts(&r).iter().any(|t| t == "File not found"), "{:?}", toasts(&r));
+}
+
+#[gpui::test]
+fn the_first_click_on_a_file_does_not_move_it(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let view = r.view.clone();
+    r.cx.update(|_, cx| view.update(cx, |v, cx| v.test_expand_top_pane(cx)));
+    r.settle_n(4);
+    for id in ["ip-att-main-ATTWEB01", "ip-att-preview-strip-ATTLONG1"] {
+        let at = r.show(id);
+        let before = r.cx.debug_bounds(id);
+        r.cx.simulate_click(at, Modifiers::default());
+        r.settle_n(3);
+        assert_eq!(r.cx.debug_bounds(id), before, "{id}");
+    }
+}
+
+#[gpui::test]
+fn each_attachment_has_one_card_with_its_own_menu(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    // Eight files more, so that some get no preview.
+    for i in 0..8 {
+        let name = format!("more{i}.pdf");
+        let path = write_file(&r._fixture, &name, &make_pdf(1));
+        seed_attachment(&r._fixture, &format!("ATTMORE{i}"), "application/pdf", &name, &path);
+    }
+    r.state.update(r.cx, |s, cx| {
+        s.load_selected_detail_sync();
+        cx.notify();
+    });
+    r.settle_n(8);
+    let mut keys: Vec<String> = r.cx.read(|cx| {
+        let detail = r.state.read(cx).selected_detail.clone().expect("the item");
+        detail.children.iter().filter(|c| c.item_type == "attachment").map(|c| c.key.clone()).collect()
+    });
+    assert!(keys.len() >= 13, "{keys:?}");
+    // The main file comes first.
+    let main = r.cx.read(|cx| {
+        let detail = r.state.read(cx).selected_detail.clone().expect("the item");
+        zn_ui_state::attachment_kind::primary_attachment(&detail.children).expect("the main file").key.clone()
+    });
+    let main = keys.iter().position(|k| *k == main).expect("one of the attachments");
+    keys[..=main].rotate_right(1);
+    let mut last = px(-1e6);
+    for key in &keys {
+        let id = |name: &str| -> &'static str { format!("ip-att-{name}-{key}").leak() };
+        let more = r.show(id("more"));
+        let missing = key == "ATTGONE1";
+        assert_eq!(r.cx.debug_bounds(id("reveal")).is_none(), missing, "{key}");
+        // The cards are below each other.
+        let y = more.y + px(r.cx.read(|cx| r.view.read(cx).test_body_scroll_y()));
+        assert!(y > last, "{key}");
+        last = y;
+
+        r.cx.simulate_click(more, Modifiers::default());
+        let menu = r.state.update(r.cx, |s, _| s.open_menu.take()).expect("the menu");
+        let entries: Vec<(String, bool, String)> = menu
+            .items
+            .iter()
+            .map(|item| match item {
+                PopupMenuItem::Action { label, disabled, action, .. } => (label.clone(), *disabled, format!("{action:?}")),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let labels: Vec<&str> = entries.iter().map(|e| e.0.as_str()).collect();
+        // The files of this test are linked, the one of the fixture is stored.
+        let linked = !key.starts_with("ATT0");
+        let expected = ["Open", "Rename File…", "Rename from Metadata", "Copy into Zinc"];
+        assert_eq!(labels, expected[..if linked { 4 } else { 3 }], "{key}");
+        // Without the file on this computer, the entries are off.
+        assert!(entries.iter().all(|e| e.1 == missing), "{key}: {entries:?}");
+        assert!(entries.iter().all(|e| e.2.contains(key.as_str())), "{key}: {entries:?}");
+        r.settle();
+    }
+    assert_eq!(r.cx.read(|cx| r.state.read(cx).reader_tabs.len()), 0, "the buttons do not open the file");
+
+    // "Open" in the menu opens this file.
+    let more = r.show("ip-att-more-ATTMORE7");
+    r.cx.simulate_click(more, Modifiers::default());
+    r.state.update(r.cx, |s, cx| {
+        let PopupMenuItem::Action { action, .. } = s.open_menu.take().expect("the menu").items.remove(0) else {
+            panic!("no entry")
+        };
+        s.run_menu_action(action, cx);
+        assert_eq!(s.reader_tabs.len(), 1);
+        assert!(s.reader_tabs[0].file_path.as_deref().unwrap().ends_with("more7.pdf"));
+    });
+
+    // "Rename File…" asks with the current name of this file.
+    let more = r.show("ip-att-more-ATTMORE7");
+    r.cx.simulate_click(more, Modifiers::default());
+    r.state.update(r.cx, |s, cx| {
+        let PopupMenuItem::Action { action, .. } = s.open_menu.take().expect("the menu").items.remove(1) else {
+            panic!("no entry")
+        };
+        s.run_menu_action(action, cx);
+        match &s.open_dialog {
+            Some(ActiveDialog::RenameAttachmentFile { keys, current_name }) => {
+                assert_eq!((keys.as_slice(), current_name.as_str()), (["ATTMORE7".to_owned()].as_slice(), "more7.pdf"));
+            }
+            other => panic!("{other:?}"),
+        }
+    });
+}
+
+#[gpui::test]
+fn the_preview_under_the_pointer_has_a_button_to_lock_scrolling(cx: &mut TestAppContext) {
+    const LOCK: &str = "ip-att-preview-lock-ATTLONG1";
+    let mut r = rig(cx);
+    r.show_long_pdf();
+    let strip = r.cx.debug_bounds("ip-att-preview-strip-ATTLONG1").expect("the strip");
+    let above = point(strip.center().x, strip.top() - px(25.));
+    r.cx.simulate_mouse_move(above, None, Modifiers::default());
+    r.settle();
+    assert!(r.cx.debug_bounds(LOCK).is_none());
+
+    r.cx.simulate_mouse_move(point(strip.center().x, strip.top() + px(40.)), None, Modifiers::default());
+    r.settle();
+    let all = r.strip();
+    let button = r.cx.debug_bounds(LOCK).expect("the button").center();
+    r.cx.simulate_click(button, Modifiers::default());
+    r.settle_n(3);
+    assert_eq!(r.strip(), all, "the same page at the same size");
+    let saved = |r: &Rig| {
+        AppState::open(Some(r._fixture.db_path_str().unwrap().to_owned()), false).expect("open library").lock_preview_scrolling
+    };
+    assert!(saved(&r), "kept after a restart");
+    let button = r.cx.debug_bounds(LOCK).expect("the button").center();
+    r.cx.simulate_click(button, Modifiers::default());
+    r.settle_n(3);
+    assert_eq!(r.strip(), all);
+    assert!(!saved(&r));
+    assert_eq!(r.cx.read(|cx| r.state.read(cx).reader_tabs.len()), 0);
+
+    r.cx.simulate_mouse_move(above, None, Modifiers::default());
+    r.settle();
+    assert!(r.cx.debug_bounds(LOCK).is_none());
+}
+
+#[gpui::test]
+fn each_scroll_movement_moves_the_pdf_or_the_pane_but_not_both(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    r.show_long_pdf();
+    r.cx.update(|window, _| window.refresh());
+    r.settle_untouched();
+    let strip = r.cx.debug_bounds("ip-att-preview-strip-ATTLONG1").expect("the strip");
+    let on_pdf = point(strip.center().x, strip.top() + px(60.));
+    // Beside the strip, in the pane.
+    let beside = point(strip.left() - px(8.), on_pdf.y);
+    let scroll = |r: &mut Rig, position, dy: f32, touch_phase| {
+        let delta = ScrollDelta::Pixels(point(px(0.), px(dy)));
+        r.cx.simulate_event(ScrollEvent { position, delta, touch_phase, ..Default::default() });
+        // Not `settle`, which draws the pane a second time in the same window: it would scroll twice.
+        r.cx.run_until_parked();
+    };
+    let at = |r: &Rig| (r.scrolled(), r.cx.read(|cx| r.view.read(cx).test_body_scroll_y()));
+    let (_, pane) = at(&r);
+
+    scroll(&mut r, on_pdf, -50., TouchPhase::Started);
+    scroll(&mut r, on_pdf, -50., TouchPhase::Moved);
+    assert_eq!(at(&r), (100., pane));
+
+    // The end of the PDF stops this movement, and the next one scrolls the pane.
+    for _ in 0..12 {
+        scroll(&mut r, on_pdf, -600., TouchPhase::Moved);
+    }
+    let (end, still) = at(&r);
+    assert!(end > 1000. && still == pane, "{end}, {still}");
+    scroll(&mut r, on_pdf, -10., TouchPhase::Started);
+    assert_eq!(at(&r), (end, pane + 10.));
+    // It keeps scrolling the pane, also back.
+    scroll(&mut r, on_pdf, 20., TouchPhase::Moved);
+    assert_eq!(at(&r), (end, pane - 10.));
+
+    // A mouse wheel has no phases: a pause ends the movement.
+    r.settle_untouched();
+    scroll(&mut r, on_pdf, 30., TouchPhase::Moved);
+    assert_eq!(at(&r), (end - 30., pane - 10.));
+
+    // A movement that starts beside the PDF does not scroll it when the PDF comes under the pointer.
+    scroll(&mut r, beside, -5., TouchPhase::Started);
+    scroll(&mut r, on_pdf, -5., TouchPhase::Moved);
+    assert_eq!(at(&r), (end - 30., pane));
+
+    // With scrolling locked, only the pane scrolls.
+    r.lock_scrolling(true);
+    r.cx.update(|window, _| window.refresh());
+    r.settle_untouched();
+    let pane = at(&r).1;
+    let page = r.scrolled();
+    scroll(&mut r, on_pdf, 5., TouchPhase::Started);
+    assert_eq!(at(&r), (page, pane - 5.));
+}
+
+#[gpui::test]
+fn the_arrows_turn_the_pages_of_the_preview(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    r.show_long_pdf();
+    let strip = r.cx.debug_bounds("ip-att-preview-strip-ATTLONG1").expect("the strip");
+    let page_h = f32::from(strip.size.height) - 10.;
+    for locked in [false, true] {
+        r.lock_scrolling(locked);
+        r.scroll_to(0.0);
+        r.cx.simulate_mouse_move(strip.center(), None, Modifiers::default());
+        r.settle();
+        // Six pages: at the first and the last page, one arrow does nothing.
+        for (arrow, page) in [("prev", 0), ("next", 1), ("next", 2), ("prev", 1), ("next", 2), ("next", 3), ("next", 4), ("next", 5), ("next", 5)] {
+            let selector = if arrow == "prev" { "ip-att-preview-ATTLONG1-prev" } else { "ip-att-preview-ATTLONG1-next" };
+            let at = r.cx.debug_bounds(selector).expect("the arrow").center();
+            r.cx.simulate_click(at, Modifiers::default());
+            r.settle_n(2);
+            let off = r.scrolled() - page as f32 * page_h;
+            assert!(off.abs() < 1.0, "{arrow} to page {page}: {off} px off");
+        }
+    }
+    assert_eq!(r.cx.read(|cx| r.state.read(cx).reader_tabs.len()), 0);
+
+    // Locking keeps the page and puts it in place.
+    r.lock_scrolling(false);
+    r.scroll_to(2.0 * page_h + 60.0);
+    r.lock_scrolling(true);
+    assert!((r.scrolled() - 2.0 * page_h).abs() < 1.0, "{}", r.scrolled());
+}
+
+#[gpui::test]
+fn the_main_file_comes_first(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    // As the browser extension saves them: the web page before the PDF. A second PDF comes last.
+    let db = r._fixture.open_db().expect("open db");
+    db.execute("DELETE FROM items WHERE parent_key = ?1", &[text(PARENT)]).expect("no attachments");
+    drop(db);
+    for (i, (key, kind)) in [("PAGE", "text/html"), ("PDFONE", "application/pdf"), ("PDFTWO", "application/pdf")].iter().enumerate() {
+        let path = write_file(&r._fixture, key, &make_pdf(1));
+        seed_attachment(&r._fixture, key, kind, key, &path);
+        let db = r._fixture.open_db().expect("open db");
+        db.execute("UPDATE items SET date_added = ?1 WHERE key = ?2", &[text(&format!("2026-01-0{}", i + 1)), text(key)]).expect("date");
+    }
+    r.state.update(r.cx, |s, cx| {
+        s.load_selected_detail_sync();
+        s.item_children.clear();
+        s.expanded_items.clear();
+        s.toggle_item_children(PARENT, cx);
+        let list: Vec<&str> = s.item_children[PARENT].iter().map(|c| c.key.as_str()).collect();
+        assert_eq!(list, ["PDFONE", "PAGE", "PDFTWO"]);
+
+        // Also after an attachment is edited, moved to the Trash and restored.
+        let order = |s: &AppState| s.item_children[PARENT].iter().map(|c| c.key.clone()).collect::<Vec<_>>();
+        s.patch_item_field("PAGE", "title", "A new name".into(), cx);
+        assert_eq!(order(s), ["PDFONE", "PAGE", "PDFTWO"]);
+        s.set_items_deleted(&["PDFONE".to_owned()], true, cx);
+        assert_eq!(order(s), ["PDFTWO", "PAGE"]);
+        s.set_items_deleted(&["PDFONE".to_owned()], false, cx);
+        assert_eq!(order(s), ["PDFONE", "PAGE", "PDFTWO"]);
+    });
+    r.settle_n(8);
+    let tops = ["ip-att-more-PDFONE", "ip-att-more-PAGE", "ip-att-more-PDFTWO"].map(|id| r.cx.debug_bounds(id).expect(id).top());
+    assert!(tops[0] < tops[1] && tops[1] < tops[2], "{tops:?}");
 }

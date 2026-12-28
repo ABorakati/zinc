@@ -8,6 +8,7 @@ license.workspace = true
 zn-ui-reader = { path = "../zn-ui-reader" }
 gpui.workspace = true
 serde_json.workspace = true
+web-time = "1"
 zn-ui-theme = { path = "../zn-ui-theme" }
 zn-ui-state = { path = "../zn-ui-state" }
 zn-base.workspace = true

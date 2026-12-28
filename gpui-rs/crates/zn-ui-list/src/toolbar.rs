@@ -685,7 +685,6 @@ pub fn render_sort_bar(
     let st = state.read(cx);
     let group_by = st.group_by;
     let sort_levels = st.sort_levels.clone();
-    let total = st.total_items;
     let loaded_count = st.items.len();
     let selected_count = st.selected_keys.len();
     let show_checkboxes = st.show_list_checkboxes;
@@ -776,7 +775,7 @@ pub fn render_sort_bar(
 
     if is_cards && show_checkboxes && loaded_count > 0 {
         let state_sel_all = state.clone();
-        let tip = if all_selected {
+        let tip = if selected_count > 0 {
             "Deselect all"
         } else {
             "Select all"
@@ -1001,58 +1000,7 @@ pub fn render_sort_bar(
         left_controls = left_controls.child(pressable(add_lv_btn, theme, hover_accent, false));
     }
 
-    // Right cluster: Item / selection count + Customise button
-    let count_text: SharedString = if selected_count > 1 {
-        format!("{} selected", format_number(selected_count as i64)).into()
-    } else {
-        format!(
-            "{} {}",
-            format_number(total),
-            if total == 1 { "item" } else { "items" }
-        )
-        .into()
-    };
-
-    let mut right_controls = div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(6.))
-        .child(
-            div()
-                .flex_none()
-                .text_size(px(12. * theme.scale))
-                .text_color(theme.muted_foreground)
-                .whitespace_nowrap()
-                .child(count_text),
-        );
-
-    if selected_count > 1 {
-        let state_clr = state.clone();
-        right_controls = right_controls.child(
-            div()
-                .id("sortbar-clear-selection")
-                .debug_selector(|| "sortbar-clear-selection".into())
-                .flex()
-                .flex_none()
-                .h(px(22.))
-                .items_center()
-                .rounded(px(theme.radius_sm))
-                .px(px(6.))
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_wash))
-                .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                    state_clr.update(cx, |st, cx| st.clear_selection(cx));
-                })
-                .child(
-                    div()
-                        .text_size(px(11.5 * theme.scale))
-                        .text_color(theme.primary)
-                        .whitespace_nowrap()
-                        .child("Clear"),
-                ),
-        );
-    }
+    let mut right_controls = div().flex().flex_none().items_center();
 
     // Customise ghost button (Cards view)
     if is_cards {
@@ -1106,7 +1054,7 @@ pub fn render_sort_bar(
         .py(px(6.))
         .overflow_hidden()
         .child(left_controls)
-        .child(right_controls)
+        .when(is_cards, |d| d.child(right_controls))
 }
 
 /// Quiet Paper banner shown above the item list when viewing Duplicate Items.

@@ -525,6 +525,9 @@ pub fn load_children_for_parents(
             out.entry(parent_key.to_owned()).or_default().push(child);
         }
     }
+    for children in out.values_mut() {
+        crate::attachment_kind::put_main_file_first(children);
+    }
     out
 }
 
@@ -874,6 +877,18 @@ impl AppState {
             self.load_selected_detail_sync();
         }
         cx.notify();
+    }
+
+    /// Collapse or open a section of the item pane, and keep that for the next start.
+    pub fn set_itempane_section_collapsed(&mut self, id: &str, collapsed: bool) {
+        let changed = if collapsed {
+            self.collapsed_itempane_sections.insert(id.to_owned())
+        } else {
+            self.collapsed_itempane_sections.remove(id)
+        };
+        if changed {
+            self.save_prefs_now();
+        }
     }
 
     /// Opens or closes the sidebar Tags section, triggering a lazy on-demand tag load
@@ -1552,6 +1567,12 @@ impl AppState {
             self.spawn_wasm_hydration_if_needed(cx);
             cx.notify();
         }
+    }
+
+    /// The attachments and notes that the list shows below an item, the main file first.
+    pub(super) fn set_item_children(&mut self, parent_key: &str, mut children: Vec<ChildSummary>) {
+        crate::attachment_kind::put_main_file_first(&mut children);
+        self.item_children.insert(parent_key.to_owned(), children);
     }
 
     pub fn toggle_item_children(&mut self, key: &str, cx: &mut Context<Self>) {

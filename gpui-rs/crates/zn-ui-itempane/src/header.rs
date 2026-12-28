@@ -384,6 +384,9 @@ pub fn render_header(
     // Creators line (up to 6 + "+N more" pill that expands/collapses all authors inline)
     let creators_block = if show_creators && !authors.is_empty() {
         let extra = authors.len().saturating_sub(MAX_HEADER_AUTHORS);
+        // Beside the small preview the pill takes a line of its own, so the names get one line less.
+        let beside_preview = has_tall_preview && !is_minimal && !is_stage;
+        let author_lines = if beside_preview && extra > 0 { 1 } else { 2 };
         let header_expanded = view.header_authors_expanded && extra > 0;
         let shown: Vec<&str> = if header_expanded || extra == 0 {
             authors.iter().map(String::as_str).collect()
@@ -479,7 +482,7 @@ pub fn render_header(
                         .text_color(theme.secondary_foreground)
                         .when(authors_rtl, |d| d.text_right())
                         .when(!view.header_authors_expanded && !unclamp_non_tall, |d| {
-                            d.line_clamp(2).text_ellipsis()
+                            d.line_clamp(author_lines).text_ellipsis()
                         })
                         .child(authors_display),
                 )
@@ -1004,16 +1007,21 @@ pub fn render_header(
         .w_full()
         .px(px(pad_x))
         .pt(px(pad_top))
-        .pb(px(pad_bot))
+        .when(!compact_fill, |d| d.pb(px(pad_bot)))
         .when(stage_fill, |d| d.h(px(h)))
-        .when(compact_fill, |d| d.min_h(px(h)).justify_between())
         .when(fixed_h && !has_tall_preview, |d| d.min_h(px(h)))
         .when(
             !fixed_h && has_min_h && (has_tall_preview || view.header_height_custom),
             |d| d.min_h(px(h)),
         )
-        .child(upper_body)
-        .child(actions_row);
+        .child(upper_body);
+    // Beside the small preview the buttons stay in place below the text, and only the text scrolls.
+    let (inner_col, pinned_actions) = if compact_fill {
+        let row = div().flex_none().w_full().px(px(pad_x)).pb(px(pad_bot)).child(actions_row);
+        (inner_col, Some(row))
+    } else {
+        (inner_col.child(actions_row), None)
+    };
 
     let header_scroll_viewport = div()
         .id("ip-header-scroll")
@@ -1046,7 +1054,7 @@ pub fn render_header(
         .bg(theme.item_header_bg())
         .rounded_t(px(theme.radius_panel_inner()))
         .on_click(cx.listener(|this, _ev, _window, cx| {
-            this.expand_top_pane(cx);
+            this.click_top_pane(cx);
         }));
 
     if fixed_h {
@@ -1055,7 +1063,169 @@ pub fn render_header(
 
     root.child(header_h_probe)
         .child(header_scroll_viewport)
+        .children(pinned_actions)
         .child(header_scrollbar)
+}
+
+/// The second click of a double-click. The fourth counts too: the reader may double-click again at once.
+pub(crate) fn is_double_click(ev: &gpui::ClickEvent) -> bool {
+    ev.click_count() % 2 == 0
+}
+
+/// The arrows and the page number at the bottom of a PDF preview. `can` says which of the two arrows moves it, and
+/// `on_step` gets -1 or 1.
+pub(crate) fn page_arrows(
+    id: impl Into<SharedString>,
+    page_idx: usize,
+    total_pages: usize,
+    [can_prev, can_next]: [bool; 2],
+    is_compact: bool,
+    theme: &ThemeTokens,
+    on_step: impl Fn(&isize, &mut Window, &mut App) + 'static,
+) -> Div {
+    let id: SharedString = id.into();
+    let (prev_id, next_id) = (id.clone(), id.clone());
+    let on_prev = Rc::new(on_step);
+    let on_next = Rc::clone(&on_prev);
+    let pill_bg = with_alpha(theme.card, 0.95);
+    let hover_bg = theme.muted;
+    let prev_color = if can_prev {
+        theme.foreground
+    } else {
+        with_alpha(theme.muted_foreground, 0.4)
+    };
+    let next_color = if can_next {
+        theme.foreground
+    } else {
+        with_alpha(theme.muted_foreground, 0.4)
+    };
+    let arrow_sz = if is_compact { 18.0 } else { 20.0 };
+    let arrow_ic = if is_compact { 11.0 } else { 12.0 };
+
+    div()
+        .absolute()
+        .bottom(px(if is_compact { 6. } else { 8. }))
+        .left_0()
+        .right(px(if is_compact { 12. } else { 14. }))
+        .flex()
+        .justify_center()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(if is_compact { 1. } else { 2. }))
+                .rounded_full()
+                .border_1()
+                .border_color(theme.border)
+                .bg(pill_bg)
+                .shadow(theme.sm_shadow())
+                .px(px(if is_compact { 3. } else { 4. }))
+                .py(px(if is_compact { 1. } else { 2. }))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{id}-prev")))
+                        .debug_selector(move || format!("{prev_id}-prev"))
+                        .flex()
+                        .size(px(arrow_sz))
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .tooltip(text_tooltip("Previous page"))
+                        .when(can_prev, |d| {
+                            d.cursor_pointer().hover(move |s| s.bg(hover_bg))
+                        })
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_prev(&-1, window, cx);
+                        })
+                        .child(icon("chevron-left", arrow_ic, prev_color)),
+                )
+                .child(
+                    div()
+                        .px(px(if is_compact { 4. } else { 6. }))
+                        .text_size(px(
+                            (if is_compact { 10. } else { 11. })
+                                * theme.scale,
+                        ))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.foreground)
+                        .whitespace_nowrap()
+                        .child(format!("{} / {}", page_idx + 1, total_pages)),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{id}-next")))
+                        .debug_selector(move || format!("{next_id}-next"))
+                        .flex()
+                        .size(px(arrow_sz))
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .tooltip(text_tooltip("Next page"))
+                        .when(can_next, |d| {
+                            d.cursor_pointer().hover(move |s| s.bg(hover_bg))
+                        })
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_next(&1, window, cx);
+                        })
+                        .child(icon("chevron-right", arrow_ic, next_color)),
+                ),
+        )
+}
+
+fn header_preview_probe(view: &ItemPaneView, cx: &mut Context<ItemPaneView>) -> impl IntoElement {
+    let on_preview = Rc::clone(&view.pointer_on_preview);
+    preview_pointer_probe(move |over| on_preview.replace(over) != over, cx)
+}
+
+/// Tells `set` whether the pointer is over a preview; `set` says whether that is new. A tap on a touch screen comes without a mouse move, so presses count too. The
+/// hitbox also counts below the scrollbar, so the buttons stay there, but not below a dialog.
+pub(crate) fn preview_pointer_probe<F: Fn(bool) -> bool + 'static>(
+    set: F,
+    cx: &mut Context<ItemPaneView>,
+) -> impl IntoElement + use<F> {
+    let set = Rc::new(set);
+    let weak = cx.entity().downgrade();
+    canvas(
+        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |_, hitbox, window, _| {
+            let tell: Rc<dyn Fn(bool, &mut App)> = Rc::new(move |over, cx| {
+                if set(over) {
+                    let _ = weak.update(cx, |_, cx| cx.notify());
+                }
+            });
+            window.on_mouse_event({
+                let tell = Rc::clone(&tell);
+                let hitbox = hitbox.clone();
+                move |_: &MouseMoveEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        tell(hitbox.should_handle_scroll(window), cx);
+                    }
+                }
+            });
+            window.on_mouse_event({
+                let tell = Rc::clone(&tell);
+                move |_: &MouseDownEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        tell(hitbox.should_handle_scroll(window), cx);
+                    }
+                }
+            });
+            window.on_mouse_event(move |_: &gpui::MouseExitEvent, phase, _, cx| {
+                if phase == DispatchPhase::Capture {
+                    tell(false, cx);
+                }
+            });
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
 }
 
 /// Recessed Astra-style preview stage directly inside the Item Pane top header:
@@ -1195,15 +1365,10 @@ fn render_header_preview_stage(
                                 .bg(gpui::rgb(0xFFFFFF))
                                 .shadow(theme.sm_shadow())
                                 .cursor_pointer()
-                                .tooltip(text_tooltip(if expanded {
-                                    "Open in Reader"
-                                } else {
-                                    "Expand preview"
-                                }))
-                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                .tooltip(text_tooltip("Double-click to open in Reader"))
+                                .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
                                     cx.stop_propagation();
-                                    if !this.header_preview_expanded {
-                                        this.expand_top_pane(cx);
+                                    if !is_double_click(ev) {
                                         return;
                                     }
                                     this.state.update(cx, |s, cx| {
@@ -1296,10 +1461,36 @@ fn render_header_preview_stage(
                         let expand_bg = with_alpha(theme.card, 0.94);
                         let expand_hover = theme.card;
                         let expand_sz = if is_compact { 22.0 } else { 26.0 };
-                        let expand_btn = div()
+                        let show_controls = view.pointer_on_preview.get();
+                        let fit_btn = view.page_does_not_fit(page_idx, cx).then(|| {
+                            div()
+                                .id("ip-header-preview-fit")
+                                .debug_selector(|| "ip-header-preview-fit".into())
+                                .flex()
+                                .size(px(expand_sz))
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(theme.radius_md))
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(expand_bg)
+                                .shadow(theme.sm_shadow())
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(expand_hover))
+                                .tooltip(text_tooltip("Fit height to page"))
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.fit_height_to_page(cx);
+                                }))
+                                .child(icon("fit-height", 12., theme.foreground))
+                        });
+                        let expand_btn = show_controls.then(|| div()
                             .absolute()
                             .top(px(if is_compact { 5. } else { 8. }))
                             .right(px(if is_compact { 14. } else { 18. }))
+                            .flex()
+                            .gap(px(4.))
+                            .children(fit_btn)
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .child(
                                 div()
@@ -1324,9 +1515,9 @@ fn render_header_preview_stage(
                                     .on_click(cx.listener(|this, _ev, _window, cx| {
                                         cx.stop_propagation();
                                         if this.header_preview_expanded {
-                                            this.compact_top_pane(cx);
+                                            this.collapse_preview(cx);
                                         } else {
-                                            this.expand_top_pane(cx);
+                                            this.expand_preview(cx);
                                         }
                                     }))
                                     .child(icon(
@@ -1334,99 +1525,18 @@ fn render_header_preview_stage(
                                         if is_compact { 11. } else { 12. },
                                         theme.foreground,
                                     )),
-                            );
+                            ));
 
-                        let pager = (total_pages > 1).then(|| {
-                            let pill_bg = with_alpha(theme.card, 0.95);
-                            let hover_bg = theme.muted;
-                            let can_prev = page_idx > 0;
-                            let can_next = page_idx + 1 < total_pages;
-                            let prev_color = if can_prev {
-                                theme.foreground
-                            } else {
-                                with_alpha(theme.muted_foreground, 0.4)
-                            };
-                            let next_color = if can_next {
-                                theme.foreground
-                            } else {
-                                with_alpha(theme.muted_foreground, 0.4)
-                            };
-                            let arrow_sz = if is_compact { 18.0 } else { 20.0 };
-                            let arrow_ic = if is_compact { 11.0 } else { 12.0 };
-
-                            div()
-                                .absolute()
-                                .bottom(px(if is_compact { 6. } else { 8. }))
-                                .left_0()
-                                .right(px(if is_compact { 12. } else { 14. }))
-                                .flex()
-                                .justify_center()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(if is_compact { 1. } else { 2. }))
-                                        .rounded_full()
-                                        .border_1()
-                                        .border_color(theme.border)
-                                        .bg(pill_bg)
-                                        .shadow(theme.sm_shadow())
-                                        .px(px(if is_compact { 3. } else { 4. }))
-                                        .py(px(if is_compact { 1. } else { 2. }))
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation();
-                                        })
-                                        .child(
-                                            div()
-                                                .id("ip-header-preview-prev")
-                                                .debug_selector(|| "ip-header-preview-prev".into())
-                                                .flex()
-                                                .size(px(arrow_sz))
-                                                .items_center()
-                                                .justify_center()
-                                                .rounded_full()
-                                                .tooltip(text_tooltip("Previous page"))
-                                                .when(can_prev, |d| {
-                                                    d.cursor_pointer().hover(move |s| s.bg(hover_bg))
-                                                })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.step_header_preview_page(-1, cx);
-                                                }))
-                                                .child(icon("chevron-left", arrow_ic, prev_color)),
-                                        )
-                                        .child(
-                                            div()
-                                                .px(px(if is_compact { 4. } else { 6. }))
-                                                .text_size(px(
-                                                    (if is_compact { 10. } else { 11. })
-                                                        * theme.scale,
-                                                ))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(theme.foreground)
-                                                .whitespace_nowrap()
-                                                .child(format!("{} / {}", page_idx + 1, total_pages)),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("ip-header-preview-next")
-                                                .debug_selector(|| "ip-header-preview-next".into())
-                                                .flex()
-                                                .size(px(arrow_sz))
-                                                .items_center()
-                                                .justify_center()
-                                                .rounded_full()
-                                                .tooltip(text_tooltip("Next page"))
-                                                .when(can_next, |d| {
-                                                    d.cursor_pointer().hover(move |s| s.bg(hover_bg))
-                                                })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.step_header_preview_page(1, cx);
-                                                }))
-                                                .child(icon("chevron-right", arrow_ic, next_color)),
-                                        ),
-                                )
+                        let pager = (total_pages > 1 && show_controls).then(|| {
+                            page_arrows(
+                                "ip-header-preview",
+                                page_idx,
+                                total_pages,
+                                [page_idx > 0, page_idx + 1 < total_pages],
+                                is_compact,
+                                theme,
+                                cx.listener(|this, delta: &isize, _, cx| this.step_header_preview_page(*delta, cx)),
+                            )
                         });
 
                         let mut stage = div()
@@ -1452,9 +1562,10 @@ fn render_header_preview_stage(
                             stage
                                 .child(inertia_layer)
                                 .child(measure)
+                                .child(header_preview_probe(view, cx))
                                 .child(scroll_viewport)
                                 .child(scrollbar)
-                                .child(expand_btn)
+                                .children(expand_btn)
                                 .when_some(pager, |d, el| d.child(el)),
                         );
                     }
@@ -1530,10 +1641,10 @@ fn render_header_preview_stage(
                                     .p(px(8.))
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(hover_bg))
-                                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    .tooltip(text_tooltip("Double-click to open"))
+                                    .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
                                         cx.stop_propagation();
-                                        if !this.header_preview_expanded {
-                                            this.expand_top_pane(cx);
+                                        if !is_double_click(ev) {
                                             return;
                                         }
                                         this.state.update(cx, |s, cx| {
@@ -1595,8 +1706,12 @@ fn render_header_preview_stage(
                                 .py(px(9.))
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(hover_bg))
-                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                .tooltip(text_tooltip("Double-click to open"))
+                                .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
                                     cx.stop_propagation();
+                                    if !is_double_click(ev) {
+                                        return;
+                                    }
                                     this.state.update(cx, |s, cx| {
                                         s.open_attachment_tab(
                                             &open_key,
@@ -1675,10 +1790,10 @@ fn render_header_preview_stage(
                         .bg(theme.muted)
                         .p(px(if is_compact { 6. } else { 10. }))
                         .cursor_pointer()
-                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        .tooltip(text_tooltip("Double-click to open"))
+                        .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
                             cx.stop_propagation();
-                            if !this.header_preview_expanded {
-                                this.expand_top_pane(cx);
+                            if !is_double_click(ev) {
                                 return;
                             }
                             this.state.update(cx, |s, cx| {
@@ -1696,8 +1811,10 @@ fn render_header_preview_stage(
                             .rounded(px(theme.radius_lg))
                     };
 
+                    let show_controls = view.pointer_on_preview.get();
                     return Some(
                         box_el
+                            .child(header_preview_probe(view, cx))
                             .child(
                                 img(path)
                                     .size_full()
@@ -1712,7 +1829,7 @@ fn render_header_preview_stage(
                                             .into_any_element()
                                     }),
                             )
-                            .child(
+                            .children(show_controls.then(||
                                 div()
                                     .absolute()
                                     .top(px(if is_compact { 5. } else { 8. }))
@@ -1738,9 +1855,9 @@ fn render_header_preview_stage(
                                             .on_click(cx.listener(|this, _ev, _window, cx| {
                                                 cx.stop_propagation();
                                                 if this.header_preview_expanded {
-                                                    this.compact_top_pane(cx);
+                                                    this.collapse_preview(cx);
                                                 } else {
-                                                    this.expand_top_pane(cx);
+                                                    this.expand_preview(cx);
                                                 }
                                             }))
                                             .child(icon(
@@ -1749,7 +1866,7 @@ fn render_header_preview_stage(
                                                 theme.foreground,
                                             )),
                                     ),
-                            ),
+                            )),
                     );
                 }
             }
@@ -1800,9 +1917,12 @@ fn render_header_preview_stage(
                         .bg(theme.muted)
                         .p(px(8.))
                         .cursor_pointer()
-                        .tooltip(text_tooltip("Open saved web snapshot"))
-                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        .tooltip(text_tooltip("Double-click to open the snapshot"))
+                        .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
                             cx.stop_propagation();
+                            if !is_double_click(ev) {
+                                return;
+                            }
                             this.state.update(cx, |s, cx| {
                                 s.open_attachment_tab(&open_key, &open_title, &open_parent, cx);
                             });
@@ -1964,9 +2084,12 @@ fn render_header_preview_stage(
             .py(px(8.))
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
-            .tooltip(text_tooltip(format!("Open {domain_label}")))
-            .on_click(cx.listener(move |this, _ev, _window, cx| {
+            .tooltip(text_tooltip(format!("Double-click to open {domain_label}")))
+            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
                 cx.stop_propagation();
+                if !is_double_click(ev) {
+                    return;
+                }
                 let href = open_href.clone();
                 this.state.update(cx, |s, cx| {
                     s.open_link(&href, cx);
@@ -2326,6 +2449,7 @@ pub fn render_header_splitter(
                                 this.rendered_header_h.get().max(HEADER_MIN_H)
                             };
                             down_drag.set(Some((start_y, base_h)));
+                            this.header_splitter_moved.set(false);
                             cx.notify();
                         });
                     }
@@ -2344,12 +2468,16 @@ pub fn render_header_splitter(
                     if ev.dragging() {
                         let cur_y = f32::from(ev.position.y);
                         let _ = move_view.update(cx, |this, cx| {
+                            if !this.header_splitter_moved.get() && (cur_y - start_y).abs() < 2. {
+                                return;
+                            }
+                            this.header_splitter_moved.set(true);
                             this.set_header_height_from_drag(start_h + (cur_y - start_y), cx);
                         });
                         cx.stop_propagation();
                     } else {
                         move_drag.set(None);
-                        let _ = move_view.update(cx, |_, cx| cx.notify());
+                        let _ = move_view.update(cx, |this, cx| this.save_chosen_header_height(cx));
                     }
                 } else if hovered != move_hit.is_hovered(window) {
                     window.refresh();
@@ -2364,7 +2492,7 @@ pub fn render_header_splitter(
                     && up_drag.get().is_some()
                 {
                     up_drag.set(None);
-                    let _ = up_view.update(cx, |_, cx| cx.notify());
+                    let _ = up_view.update(cx, |this, cx| this.save_chosen_header_height(cx));
                     cx.stop_propagation();
                 }
             });
@@ -2456,6 +2584,7 @@ pub fn render_section_tabs(
         .children(visible_tabs.into_iter().map(|(id, label, icon_name)| {
             let active = active_section == id;
             let cnt = count_for(id);
+            let has_count = !matches!(id, "info" | "abstract");
             let border_color = if active {
                 theme.primary
             } else {
@@ -2475,6 +2604,7 @@ pub fn render_section_tabs(
             div()
                 .id(SharedString::from(format!("ip-tab-{id}")))
                 .debug_selector(move || format!("ip-tab-{id}"))
+                .relative()
                 .flex()
                 .h(px(40.))
                 .items_center()
@@ -2488,9 +2618,14 @@ pub fn render_section_tabs(
                 .hover(move |s| s.text_color(hover_fg).bg(hover_bg))
                 .when(!show_labels, |d| d.tooltip(text_tooltip(tooltip_text)))
                 .on_click(cx.listener(move |this, _ev, _window, cx| {
-                    this.jump_to_section(id, cx);
+                    this.click_section_tab(id, cx);
                 }))
-                .child(icon(icon_name, if show_labels { 13.5 } else { 15. }, fg))
+                .child(
+                    div()
+                        .debug_selector(move || format!("ip-tab-icon-{id}"))
+                        .flex_none()
+                        .child(icon(icon_name, if show_labels { 13.5 } else { 15. }, fg)),
+                )
                 .when(show_labels, |tab| {
                     tab.child(
                         div()
@@ -2506,14 +2641,29 @@ pub fn render_section_tabs(
                             .child(label),
                     )
                 })
-                .when(cnt > 0, |tab| {
-                    tab.child(
-                        div()
-                            .text_size(px(10.5 * theme.scale))
-                            .text_color(theme.muted_foreground)
-                            .whitespace_nowrap()
-                            .child(cnt.to_string()),
-                    )
+                // A number never moves the icons: it is drawn to the right of its icon, or has a place of its own after the label.
+                .when(cnt > 0 || (show_labels && has_count), |tab| {
+                    let number = div()
+                        .debug_selector(move || format!("ip-tab-count-{id}"))
+                        .text_size(px(10.5 * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .whitespace_nowrap()
+                        .when(cnt > 0, |d| d.child(cnt.to_string()));
+                    if show_labels {
+                        tab.child(number.flex_none().min_w(px(13. * theme.scale)))
+                    } else {
+                        tab.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left(gpui::relative(0.5))
+                                .ml(px(15. / 2. + 3.))
+                                .flex()
+                                .items_center()
+                                .child(number),
+                        )
+                    }
                 })
         }))
 }

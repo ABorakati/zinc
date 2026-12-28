@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use gpui::{
-    AppContext as _, Entity, IntoElement, TestAppContext, VisualTestContext, point, px, size,
+    AppContext as _, Entity, IntoElement, Modifiers, TestAppContext, VisualTestContext, point, px, size,
 };
 use zn_ui_itempane::ItemPaneView;
 use zn_ui_state::{AppState, ItemSection, MenuAction, SectionDestination, SectionMove};
@@ -171,6 +171,31 @@ fn collapsed_sections_stay_collapsed_when_sections_move(cx: &mut TestAppContext)
     assert_eq!(r.drawn()[0], Notes);
     let collapsed = r.cx.read(|cx| r.state.read(cx).collapsed_itempane_sections.contains("notes"));
     assert!(collapsed, "moving a section keeps it collapsed");
+}
+
+#[gpui::test]
+fn collapsed_sections_stay_collapsed_after_a_restart(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let after_restart = |r: &Rig| {
+        let mut ids: Vec<String> = open_state(&r.fixture).collapsed_itempane_sections.iter().cloned().collect();
+        ids.sort();
+        ids
+    };
+    assert!(after_restart(&r).is_empty());
+
+    // A click on a section's header collapses it.
+    for section in ["ip-sec-head-info", "ip-sec-head-abstract"] {
+        let header = r.cx.debug_bounds(section).unwrap_or_else(|| panic!("{section} is drawn"));
+        r.cx.simulate_click(header.center(), Modifiers::default());
+        r.settle();
+    }
+    assert_eq!(after_restart(&r), ["abstract", "info"]);
+
+    // A click on the section's tab opens it again.
+    let tab = r.cx.debug_bounds("ip-tab-abstract").expect("tab");
+    r.cx.simulate_click(tab.center(), Modifiers::default());
+    r.settle();
+    assert_eq!(after_restart(&r), ["info"]);
 }
 
 #[gpui::test]

@@ -227,14 +227,11 @@ impl ItemPaneView {
             .map_or(0.0, |h| f32::from(-h.offset().y))
     }
 
-    /// Choose "Fit to width" on or off, as clicking it does.
-    pub fn test_set_fit_width(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.set_fit_width(on, cx);
+    /// Lock or unlock scrolling in the PDF previews, as their button does.
+    pub fn test_set_lock_preview_scrolling(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.set_lock_preview_scrolling(on, cx);
     }
 
-    pub fn test_fit_width(&self) -> bool {
-        crate::previews::fit_width()
-    }
 }
 
 impl ItemPaneView {
@@ -249,8 +246,9 @@ impl ItemPaneView {
         self.move_creator_row(item_key, from, to, cx);
     }
 
-    /// Scroll the item pane body so `y` pixels are above the top of the viewport.
+    /// Scroll the item pane body, as the reader does, so `y` pixels are above the top of the viewport.
     pub fn test_scroll_body(&self, y: f32) {
+        self.section_anchor.borrow_mut().take();
         self.body_scroll
             .set_offset(gpui::point(gpui::px(0.), gpui::px(-y)));
     }
@@ -258,6 +256,21 @@ impl ItemPaneView {
     /// How far down the item pane body is currently scrolled, in pixels.
     pub fn test_body_scroll_y(&self) -> f32 {
         f32::from(-self.body_scroll.offset().y)
+    }
+
+    /// How far down a section in a panel of its own is scrolled, in pixels.
+    pub fn test_panel_scroll_y(&self) -> f32 {
+        f32::from(-self.panel_scroll.offset().y)
+    }
+
+    /// The attachment held at the top.
+    pub fn test_held_attachment(&self) -> Option<String> {
+        self.held_attachment.borrow().clone()
+    }
+
+    /// How far down the item pane body can be scrolled, in pixels.
+    pub fn test_body_max_scroll_y(&self) -> f32 {
+        f32::from(self.body_scroll.max_offset().y)
     }
 
     /// Measured vertical offset (relative to the top of the body viewport) of section child `index`.
@@ -275,7 +288,7 @@ impl ItemPaneView {
 
     /// Click a section tab by id.
     pub fn test_jump_to_section(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.jump_to_section(id, cx);
+        self.click_section_tab(id, cx);
     }
 
     /// Layout bounds of each child in the header's action button row from the last draw.
@@ -384,12 +397,17 @@ impl ItemPaneView {
 
     /// Expand the top header pane, as clicking or editing the top pane does.
     pub fn test_expand_top_pane(&mut self, cx: &mut Context<Self>) {
-        self.expand_top_pane(cx);
+        self.click_top_pane(cx);
+    }
+
+    /// Press the expand button on the preview.
+    pub fn test_expand_preview(&mut self, cx: &mut Context<Self>) {
+        self.expand_preview(cx);
     }
 
     /// Return the top header pane to default compact (`240px`), as clicking/editing below does.
     pub fn test_compact_top_pane(&mut self, cx: &mut Context<Self>) {
-        self.compact_top_pane(cx);
+        self.click_compact_top_pane(cx);
     }
 
     /// Reset the header height to default compact (`240px`), as double-clicking the splitter does.

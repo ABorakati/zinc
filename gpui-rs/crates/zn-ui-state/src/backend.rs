@@ -295,6 +295,7 @@ pub struct AppState {
     pub sidebar_width: f32,
     pub itempane_width: f32,
     pub itempane_header_mode: ItemPaneHeaderMode,
+    pub itempane_header_height: Option<f32>,
     pub collections_fraction: f32,
     pub library_section_open: bool,
     pub collections_section_open: bool,
@@ -408,6 +409,8 @@ pub struct AppState {
     // Item pane UI state
     pub active_itempane_section: String,
     pub collapsed_itempane_sections: HashSet<String>,
+    /// Whether the PDF previews in the item pane's Files section ignore scrolling; the arrows still turn their pages.
+    pub lock_preview_scrolling: bool,
     /// Order of the item pane's movable sections, top to bottom (all sections, saved with prefs).
     pub item_section_order: Vec<ItemSection>,
     /// Which entries the item right-click menu shows at the top level, and their order (saved with prefs).
@@ -431,6 +434,8 @@ pub struct AppState {
     /// An item and section id (for example, `"notes"`) the item pane should scroll to as soon as
     /// it shows that item. The pane clears it.
     pub pending_section_jump: Option<(String, String)>,
+    /// The attachment that `pending_section_jump` goes to, when it is for one of them and not for the whole section.
+    pub pending_attachment_jump: Option<String>,
 
     // Settings state
     pub settings_section: String,
@@ -1493,6 +1498,7 @@ impl AppState {
             sidebar_width: prefs.sidebar_width,
             itempane_width: prefs.itempane_width,
             itempane_header_mode: prefs.itempane_header_mode,
+            itempane_header_height: prefs.itempane_header_height.filter(|h| h.is_finite()),
             collections_fraction: 0.62,
             library_section_open: prefs.library_section_open,
             collections_section_open: prefs.collections_section_open,
@@ -1592,7 +1598,8 @@ impl AppState {
             },
             extra: extra_state,
             active_itempane_section: "info".into(),
-            collapsed_itempane_sections: HashSet::new(),
+            collapsed_itempane_sections: prefs.collapsed_itempane_sections.iter().cloned().collect(),
+            lock_preview_scrolling: prefs.lock_preview_scrolling,
             item_section_order: merge_section_order(&prefs.item_section_order),
             item_menu: crate::item_menu::ItemMenuLayout::from_prefs(
                 &prefs.item_menu_order,
@@ -1607,6 +1614,7 @@ impl AppState {
             pending_title_edit: None,
             pending_attach_form: None,
             pending_section_jump: None,
+            pending_attachment_jump: None,
             settings_section: "appearance".into(),
             settings_query: String::new(),
             theme_mode: prefs.theme_mode,
@@ -2759,18 +2767,17 @@ impl AppState {
         cx.notify();
     }
 
-    /// Select all loaded items in the current list, or clear the selection if all are already selected.
+    /// Clear the selection if any item is selected, otherwise select all loaded items in the current list.
     pub fn toggle_select_all_items(&mut self, cx: &mut Context<Self>) {
+        if !self.selected_keys.is_empty() {
+            self.clear_selection(cx);
+            return;
+        }
         if self.items.is_empty() {
             return;
         }
-        if self.all_items_selected() {
-            self.selected_keys.clear();
-            self.primary_selected = None;
-        } else {
-            self.selected_keys = self.items.iter().map(|it| it.key.clone()).collect();
-            self.primary_selected = self.selected_keys.first().cloned();
-        }
+        self.selected_keys = self.items.iter().map(|it| it.key.clone()).collect();
+        self.primary_selected = self.selected_keys.first().cloned();
         self.invalidate_selection_cache();
         self.editing_field = None;
         self.editing_note_key = None;
@@ -3431,8 +3438,7 @@ impl AppState {
             if parent_selected || parent_cached {
                 if let Ok(Some(parent_detail)) = get_item_detail(&*self.db, &parent_key) {
                     if parent_cached {
-                        self.item_children
-                            .insert(parent_key.clone(), parent_detail.children.clone());
+                        self.set_item_children(&parent_key, parent_detail.children.clone());
                         self.bump_items_revision();
                     }
                     if parent_selected {
@@ -4004,7 +4010,7 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         self.right_open = true;
-        self.collapsed_itempane_sections.remove("notes");
+        self.set_itempane_section_collapsed("notes", false);
         self.select_item(item_key.clone(), item_index, false, false, cx);
         let child_note_keys: Vec<String> = self
             .selected_detail
@@ -4161,10 +4167,11 @@ impl AppState {
                 if deleted {
                     if let Some(children) = self.item_children.get_mut(pk) {
                         children.retain(|ch| !key_set.contains(ch.key.as_str()));
+                        crate::attachment_kind::put_main_file_first(children);
                     }
                 } else if self.item_children.contains_key(pk) {
                     if let Ok(Some(det)) = get_item_detail(&*self.db, pk) {
-                        self.item_children.insert(pk.to_owned(), det.children);
+                        self.set_item_children(pk, det.children);
                     }
                 }
             }

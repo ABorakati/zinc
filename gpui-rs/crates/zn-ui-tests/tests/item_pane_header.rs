@@ -8,7 +8,7 @@ use std::fs;
 use std::time::Duration;
 
 use gpui::{
-    AppContext as _, Bounds, Entity, IntoElement, Modifiers, MouseButton, MouseDownEvent, Pixels,
+    AppContext as _, Bounds, Entity, IntoElement, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels,
     ScrollDelta, ScrollEvent, TestAppContext, TouchPhase, VisualTestContext, point, px, size,
 };
 use serde_json::{Map, Value, json};
@@ -596,6 +596,7 @@ fn header_pdf_preview_starts_at_top_scrolls_with_touchpad_and_scrollbar_and_step
     );
 
     // 3. Clicking next/previous arrows jumps directly to the TOP of the next/previous page.
+    r.hover_preview();
     let next_btn = r
         .cx
         .debug_bounds("ip-header-preview-next")
@@ -618,6 +619,7 @@ fn header_pdf_preview_starts_at_top_scrolls_with_touchpad_and_scrollbar_and_step
         "page 3 top edge must align with top of preview stage (inset={page2_top_inset})"
     );
 
+    r.hover_preview();
     let prev_btn = r
         .cx
         .debug_bounds("ip-header-preview-prev")
@@ -687,11 +689,23 @@ fn open_pdf_item_rig<'a>(
     width: f32,
     height: f32,
 ) -> Rig<'a> {
+    pdf_item_rig(cx, label, width, height, true)
+}
+
+fn pdf_item_rig<'a>(
+    cx: &'a mut TestAppContext,
+    label: &str,
+    width: f32,
+    height: f32,
+    file_exists: bool,
+) -> Rig<'a> {
     let fixture = TempLibraryFixture::empty(label).expect("empty fixture");
     let pdf_dir = fixture.dir.join("linked-files");
     fs::create_dir_all(&pdf_dir).expect("create linked-files dir");
     let pdf_path = pdf_dir.join("five_pages.pdf");
-    fs::write(&pdf_path, make_pdf(5)).expect("write five_pages.pdf");
+    if file_exists {
+        fs::write(&pdf_path, make_pdf(5)).expect("write five_pages.pdf");
+    }
     let pdf_path_str = pdf_path.to_string_lossy().into_owned();
 
     {
@@ -1138,6 +1152,7 @@ fn clicking_or_editing_either_half_expands_that_half(cx: &mut TestAppContext) {
     );
 
     // 3. Clicking collapse button `[↙]` returns cleanly to compact without re-expanding.
+    r.hover_preview();
     let collapse_btn = r
         .cx
         .debug_bounds("ip-header-preview-expand")
@@ -1152,8 +1167,8 @@ fn clicking_or_editing_either_half_expands_that_half(cx: &mut TestAppContext) {
     );
     assert!(!r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
 
-    // 4. Clicking the compact preview sheet expands the preview without opening a reader tab;
-    //    clicking the page sheet once already expanded opens it in the Reader tab.
+    // 4. One click on the page sheet does nothing, in compact and expanded mode. The button expands the preview
+    //    without opening a reader tab, and a double-click on the sheet opens the Reader tab.
     let tabs_before = r.cx.read(|cx| r.state.read(cx).reader_tabs.len());
     let compact_scroll = r
         .cx
@@ -1164,14 +1179,16 @@ fn clicking_or_editing_either_half_expands_that_half(cx: &mut TestAppContext) {
     for _ in 0..4 {
         r.settle_window();
     }
+    assert!(!r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
+    r.click("ip-header-preview-expand");
     assert!(
         r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()),
-        "clicking compact preview sheet must expand the top pane"
+        "the button must expand the top pane"
     );
     assert_eq!(
         r.cx.read(|cx| r.state.read(cx).reader_tabs.len()),
         tabs_before,
-        "expanding from compact preview click must not immediately open a reader tab"
+        "expanding the compact preview must not immediately open a reader tab"
     );
 
     let expanded_scroll = r
@@ -1179,19 +1196,25 @@ fn clicking_or_editing_either_half_expands_that_half(cx: &mut TestAppContext) {
         .debug_bounds("ip-header-preview-scroll")
         .expect("expanded preview scroll");
     let expanded_sheet_pt = point(expanded_scroll.center().x, expanded_scroll.top() + px(30.0));
-    r.cx.simulate_click(expanded_sheet_pt, Modifiers::default());
+    r.double_click(expanded_sheet_pt);
     for _ in 0..4 {
         r.settle_window();
     }
     assert_eq!(
         r.cx.read(|cx| r.state.read(cx).reader_tabs.len()),
         tabs_before + 1,
-        "clicking the page sheet while already expanded must open it in the Reader"
+        "a double-click on the page sheet while already expanded must open it in the Reader"
     );
 
-    // 5. Starting a header title edit from compact expands the top pane.
+    // 5. Starting a header title edit from compact expands the top pane. The clicks on the preview above chose a
+    //    height, which would stay; a reset gives it up.
     let v = r.view.clone();
-    r.cx.update(|_, cx| v.update(cx, |v, cx| v.test_compact_top_pane(cx)));
+    r.cx.update(|_, cx| {
+        v.update(cx, |v, cx| {
+            v.test_reset_header_height(cx);
+            v.test_compact_top_pane(cx);
+        })
+    });
     for _ in 0..2 {
         r.settle_window();
     }
@@ -1307,6 +1330,7 @@ fn dark_and_light_mode_parity_across_compact_expanded_splitter_and_accordions(
         r.settle_window();
 
         // Collapse to compact via `[↙]` button, then expand back via `[↗]` button.
+        r.hover_preview();
         let collapse_btn = r
             .cx
             .debug_bounds("ip-header-preview-expand")
@@ -1319,6 +1343,7 @@ fn dark_and_light_mode_parity_across_compact_expanded_splitter_and_accordions(
             !r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()),
             "{mode:?}: collapse button must return top pane to compact"
         );
+        r.hover_preview();
         let expand_btn = r
             .cx
             .debug_bounds("ip-header-preview-expand")
@@ -1332,7 +1357,11 @@ fn dark_and_light_mode_parity_across_compact_expanded_splitter_and_accordions(
             "{mode:?}: expand button must expand top pane"
         );
 
-        // Clicking an accordion section header both toggles collapse and returns top pane to compact.
+        // Clicking an accordion section header both toggles collapse and returns top pane to compact, unless the
+        // reader chose a height, as the click on the button above did.
+        let v = r.view.clone();
+        r.cx.update(|_, cx| v.update(cx, |v, cx| v.test_reset_header_height(cx)));
+        r.settle_window();
         let info_head = r
             .cx
             .debug_bounds("ip-sec-head-info")
@@ -1701,4 +1730,726 @@ fn top_and_bottom_panes_render_draggable_vertical_scrollbars_when_overflowing(
         r.cx.read(|cx| r.view.read(cx).test_header_scroll_y()) <= 1.5,
         "dragging top pane scrollbar back to top must return header to y=0"
     );
+}
+
+/// Three papers of very different length: a long abstract and many fields, a bare title, and one in between.
+fn uneven_papers_rig<'a>(cx: &'a mut TestAppContext, label: &str) -> Rig<'a> {
+    let fixture = TempLibraryFixture::empty(label).expect("empty fixture");
+    {
+        let db = fixture.open_db().expect("open db");
+        for (key, title, abstract_words) in [("LONGPAPR", "Long", 400), ("BAREPAPR", "Bare", 0), ("MIDPAPER", "Middle", 60)] {
+            let mut fields = Map::new();
+            fields.insert("itemType".into(), json!("journalArticle"));
+            fields.insert("title".into(), json!(title));
+            if abstract_words > 0 {
+                fields.insert("abstractNote".into(), json!("adherence ".repeat(abstract_words)));
+                fields.insert("volume".into(), json!("12"));
+            }
+            let options = CreateItemOptions { key: Some(key.to_owned()), now_iso: None };
+            create_item(&db, &fields, Some(1), options).map_err(|e| e.to_string()).expect("create item");
+        }
+    }
+    let mut r = open_rig(cx, fixture, 420.0, 760.0);
+    r.show("LONGPAPR");
+    r
+}
+
+impl Rig<'_> {
+    /// Selects an item and draws the window as the app does.
+    fn show(&mut self, key: &str) {
+        let key = key.to_owned();
+        self.state.update(self.cx, |s, cx| {
+            let idx = s.items.iter().position(|it| it.key == key).expect("item is listed");
+            s.select_item(key, idx, false, false, cx);
+        });
+        for _ in 0..8 {
+            self.settle_window();
+        }
+    }
+
+    fn double_click(&mut self, position: gpui::Point<Pixels>) {
+        let (button, modifiers) = (MouseButton::Left, Modifiers::default());
+        for click_count in 1..=2 {
+            self.cx.simulate_event(MouseDownEvent { position, modifiers, button, click_count, first_mouse: false });
+            self.cx.simulate_event(MouseUpEvent { position, modifiers, button, click_count });
+        }
+    }
+
+    /// Move the mouse over the preview, which shows its buttons.
+    fn hover_preview(&mut self) {
+        let preview = self.cx.debug_bounds("ip-header-preview").expect("preview");
+        self.cx.simulate_mouse_move(preview.center(), None, Modifiers::default());
+        self.settle_window();
+    }
+
+    fn click(&mut self, selector: &'static str) {
+        if selector.starts_with("ip-header-preview-") {
+            self.hover_preview();
+        }
+        let target = self.cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is drawn"));
+        self.cx.simulate_click(target.center(), Modifiers::default());
+        for _ in 0..4 {
+            self.settle_window();
+        }
+    }
+
+    fn wheel(&mut self, dy: f32) {
+        let body = self.cx.debug_bounds("ip-scroll-body").expect("ip-scroll-body");
+        self.cx.simulate_event(ScrollEvent {
+            position: body.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+            ..Default::default()
+        });
+        for _ in 0..4 {
+            self.settle_window();
+        }
+    }
+
+    fn scroll_y(&self) -> f32 {
+        self.cx.read(|cx| self.view.read(cx).test_body_scroll_y())
+    }
+
+    /// How far the top of a section is below the top of the scrolling part, as drawn.
+    fn section_y(&self, section: &str) -> f32 {
+        let index = self.cx.read(|cx| {
+            let sections = self.state.read(cx).item_pane_sections();
+            sections.iter().position(|s| s.id() == section).expect("section is shown")
+        });
+        let top = self.cx.read(|cx| self.view.read(cx).test_section_top_offset(index));
+        top.expect("section was measured") - self.scroll_y()
+    }
+}
+
+#[gpui::test]
+fn a_clicked_section_stays_on_top_while_moving_through_papers(cx: &mut TestAppContext) {
+    let mut r = uneven_papers_rig(cx, "section-anchor");
+    for (section, tab) in [("notes", "ip-tab-notes"), ("tags", "ip-tab-tags"), ("related", "ip-tab-related")] {
+        r.show("LONGPAPR");
+        let before = r.cx.debug_bounds(tab).expect("tab").top();
+        r.click(tab);
+        let moved = f32::from(r.cx.debug_bounds(tab).expect("tab").top() - before).abs();
+        assert!(moved <= 4.0, "the tabs moved {moved} px away from the pointer");
+        r.show("BAREPAPR");
+        let tab_y = r.cx.debug_bounds(tab).expect("tab").top();
+        for key in ["LONGPAPR", "BAREPAPR", "MIDPAPER", "LONGPAPR"] {
+            r.show(key);
+            let y = r.section_y(section);
+            assert!(y.abs() <= 1.0, "{section} of {key} is {y} px away from the top");
+            assert_eq!(r.active_section(), section, "{key}");
+            assert_eq!(r.cx.debug_bounds(tab).expect("tab").top(), tab_y, "the tabs moved for {key}");
+        }
+    }
+}
+
+#[gpui::test]
+fn the_next_paper_starts_with_the_highlighted_section(cx: &mut TestAppContext) {
+    let mut r = uneven_papers_rig(cx, "section-anchor-release");
+    r.click("ip-tab-tags");
+
+    // Nothing to scroll to below the tags, and a finger resting on the touchpad: the section stays.
+    r.wheel(-60.0);
+    r.wheel(0.0);
+    r.show("MIDPAPER");
+    assert!(r.section_y("tags").abs() <= 1.0);
+    r.show("LONGPAPR");
+
+    // The body moves by what the reader scrolled and not further, and the tabs stay where they are, also after
+    // a click in the body.
+    let before = r.scroll_y();
+    let tab_y = r.cx.debug_bounds("ip-tab-tags").expect("tab").top();
+    r.wheel(40.0);
+    assert!((r.scroll_y() - (before - 40.0)).abs() <= 1.0, "{} after {before}", r.scroll_y());
+    r.click("ip-scroll-body");
+    assert_eq!(r.cx.debug_bounds("ip-tab-tags").expect("tab").top(), tab_y);
+    // The empty space under the last section is gone once it is out of view.
+    r.wheel(5000.0);
+    r.wheel(-5000.0);
+    assert!(r.section_y("tags") > 100.0, "{}", r.section_y("tags"));
+
+    // After reading down through a long section, the next paper starts at the top of the same section.
+    r.wheel(5000.0);
+    r.wheel(-300.0);
+    assert_eq!(r.active_section(), "info");
+    assert!(r.section_y("info") < -200.0, "{}", r.section_y("info"));
+    r.show("BAREPAPR");
+    r.show("LONGPAPR");
+    assert!(r.section_y("info").abs() <= 1.0, "{}", r.section_y("info"));
+
+    // Scrolled on into the next section, that one is highlighted, and the next paper starts there.
+    r.wheel(-(r.section_y("abstract") + 100.0));
+    assert_eq!(r.active_section(), "abstract");
+    r.show("MIDPAPER");
+    assert!(r.section_y("abstract").abs() <= 1.0, "{}", r.section_y("abstract"));
+    assert_eq!(r.active_section(), "abstract");
+}
+
+#[gpui::test]
+fn a_section_opened_from_the_item_list_goes_to_the_top(cx: &mut TestAppContext) {
+    let mut r = uneven_papers_rig(cx, "section-anchor-jump");
+    r.state.update(r.cx, |s, cx| {
+        s.pending_section_jump = Some(("LONGPAPR".into(), "tags".into()));
+        cx.notify();
+    });
+    for _ in 0..4 {
+        r.settle_window();
+    }
+    assert!(r.section_y("tags").abs() <= 1.0, "{}", r.section_y("tags"));
+    assert_eq!(r.active_section(), "tags");
+}
+
+#[gpui::test]
+fn the_top_part_keeps_its_size_for_the_next_papers(cx: &mut TestAppContext) {
+    let mut r = open_pdf_item_rig(cx, "header-size-kept", 512.0, 820.0);
+    {
+        let db = r.fixture.open_db().expect("open db");
+        let mut fields = Map::new();
+        fields.insert("itemType".into(), json!("journalArticle"));
+        fields.insert("title".into(), json!("Without a PDF"));
+        let options = CreateItemOptions { key: Some("NOPDFPAP".to_owned()), now_iso: None };
+        create_item(&db, &fields, Some(1), options).map_err(|e| e.to_string()).expect("create item");
+    }
+    r.state.update(r.cx, |s, cx| {
+        s.reload_items_sync();
+        cx.notify();
+    });
+    let size = |r: &Rig| {
+        let expanded = r.cx.read(|cx| r.view.read(cx).test_is_header_expanded());
+        (r.cx.read(|cx| r.view.read(cx).test_header_height()), expanded)
+    };
+    let next_and_back = |r: &mut Rig| {
+        r.show("NOPDFPAP");
+        r.show(CUSTOM_KEY);
+    };
+    assert_eq!(size(&r), (HEADER_DEFAULT_EXPANDED_H, true));
+
+    r.click("ip-tab-notes");
+    next_and_back(&mut r);
+    assert_eq!(size(&r), (HEADER_DEFAULT_COMPACT_H, false), "small after a click on a tab");
+
+    // The top part stays small when the reader scrolls.
+    r.wheel(30.0);
+    next_and_back(&mut r);
+    assert_eq!(size(&r), (HEADER_DEFAULT_COMPACT_H, false), "small after scrolling");
+
+    r.click("ip-header-preview-expand");
+    let large = size(&r);
+    assert!(large.0 > HEADER_DEFAULT_EXPANDED_H && large.1, "{large:?}");
+    next_and_back(&mut r);
+    assert_eq!(size(&r), large, "large after a click on the preview");
+
+    // Made large by an edit on a paper without a preview, it is also large on the next one.
+    let v = r.view.clone();
+    r.cx.update(|_, cx| v.update(cx, |v, cx| v.test_reset_header_height(cx)));
+    r.click("ip-tab-notes");
+    r.show("NOPDFPAP");
+    let v = r.view.clone();
+    r.cx.update(|_, cx| v.update(cx, |v, cx| v.test_expand_top_pane(cx)));
+    r.show(CUSTOM_KEY);
+    assert_eq!(size(&r), (HEADER_DEFAULT_EXPANDED_H, true), "large from a paper without a preview");
+}
+
+#[gpui::test]
+fn the_body_follows_its_scrollbar_after_a_click_on_a_tab(cx: &mut TestAppContext) {
+    let mut r = uneven_papers_rig(cx, "section-anchor-scrollbar");
+    r.show("MIDPAPER");
+    r.click("ip-tab-related");
+    let strip = r.cx.read(|cx| r.view.read(cx).test_body_scrollbar_bounds()).expect("scrollbar");
+    // The thumb is at the end of its strip.
+    let mut at = point(strip.center().x, strip.bottom() - px(6.0));
+    r.cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+    r.settle_window();
+    let mut steps = Vec::new();
+    for _ in 0..4 {
+        let before = r.scroll_y();
+        at.y -= px(10.0);
+        r.cx.simulate_mouse_move(at, Some(MouseButton::Left), Modifiers::default());
+        r.settle_window();
+        r.settle_window();
+        steps.push(before - r.scroll_y());
+    }
+    assert!(steps[0] > 1.0, "{steps:?}");
+    assert!(steps.iter().all(|s| (s - steps[0]).abs() <= 1.0), "the same way for each 10 px: {steps:?}");
+
+    // Released at the top, outside the scrolling part: the empty space under the last section is gone.
+    r.cx.simulate_mouse_move(point(at.x, strip.top()), Some(MouseButton::Left), Modifiers::default());
+    r.settle_window();
+    r.cx.simulate_mouse_up(point(at.x, px(5.0)), MouseButton::Left, Modifiers::default());
+    let end = |r: &mut Rig| {
+        for _ in 0..4 {
+            r.settle_window();
+        }
+        r.cx.read(|cx| r.view.read(cx).test_body_max_scroll_y())
+    };
+    let released = end(&mut r);
+    r.wheel(-1.0);
+    let scrolled = end(&mut r);
+    assert!((released - scrolled).abs() <= 1.0, "{released} {scrolled}");
+}
+
+#[gpui::test]
+fn a_menu_command_does_not_change_the_top_part_of_the_next_papers(cx: &mut TestAppContext) {
+    let mut r = uneven_papers_rig(cx, "header-size-menu-command");
+    let size = |r: &Rig| {
+        let expanded = r.cx.read(|cx| r.view.read(cx).test_is_header_expanded());
+        (r.cx.read(|cx| r.view.read(cx).test_header_height()), expanded)
+    };
+    r.state.update(r.cx, |s, cx| {
+        s.itempane_header_mode = ItemPaneHeaderMode::Compact;
+        cx.notify();
+    });
+    r.show("BAREPAPR");
+    // As after "Duplicate Item": the title is opened for editing.
+    r.state.update(r.cx, |s, cx| {
+        s.pending_title_edit = Some("BAREPAPR".into());
+        cx.notify();
+    });
+    for _ in 0..4 {
+        r.settle_window();
+    }
+    assert!(size(&r).1, "large while the title is edited");
+    r.show("MIDPAPER");
+    assert_eq!(size(&r), (HEADER_DEFAULT_COMPACT_H, false));
+}
+
+#[gpui::test]
+fn moving_a_section_does_not_scroll_the_body(cx: &mut TestAppContext) {
+    let mut r = uneven_papers_rig(cx, "section-anchor-reorder");
+    assert_eq!(r.active_section(), "info");
+    assert_eq!(r.scroll_y(), 0.0);
+    r.state.update(r.cx, |s, cx| {
+        s.apply_section_move(zn_ui_state::ItemSection::Info, zn_ui_state::SectionMove::Down, cx);
+        cx.notify();
+    });
+    for _ in 0..4 {
+        r.settle_window();
+    }
+    assert!(r.section_y("info") > 1.0, "{}", r.section_y("info"));
+    assert_eq!(r.scroll_y(), 0.0);
+}
+
+#[gpui::test]
+fn a_chosen_height_changes_only_when_the_reader_changes_it(cx: &mut TestAppContext) {
+    let mut r = open_pdf_item_rig(cx, "header-dragged-height", 512.0, 1100.0);
+    let size = |r: &Rig| {
+        let expanded = r.cx.read(|cx| r.view.read(cx).test_is_header_expanded());
+        (r.cx.read(|cx| r.view.read(cx).test_header_height()), expanded)
+    };
+    let drag = |r: &mut Rig, dy: f32| {
+        let from = r.cx.debug_bounds("ip-header-splitter").expect("splitter").center();
+        let to = point(from.x, from.y + px(dy));
+        r.cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+        r.cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::default());
+        r.cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        for _ in 0..4 {
+            r.settle_window();
+        }
+    };
+    let saved = |r: &Rig| {
+        let state = AppState::open(Some(r.fixture.db_path_str().unwrap().to_owned()), false).expect("open library");
+        state.itempane_header_height
+    };
+
+    drag(&mut r, 400.0);
+    let tall = size(&r);
+    assert!(tall.0 > 700.0 && tall.1, "{tall:?}");
+    let drawn = f32::from(r.cx.debug_bounds("ip-header").expect("ip-header").size.height);
+    assert!((drawn - tall.0).abs() <= 1.0, "drawn {drawn} px high");
+
+    r.click("ip-scroll-body");
+    assert_eq!(size(&r), tall, "after a click below");
+    r.click("ip-tab-notes");
+    assert_eq!(size(&r), tall, "after a click on a tab");
+    assert!(r.section_y("notes").abs() <= 1.0, "{}", r.section_y("notes"));
+    let v = r.view.clone();
+    r.cx.update(|window, cx| v.update(cx, |v, cx| v.test_begin_field_edit("volume", "12", window, cx)));
+    r.settle_window();
+    assert_eq!(size(&r), tall, "while editing below");
+    assert_eq!(saved(&r), Some(tall.0));
+
+    // The button on the preview makes it small, and then large enough for the whole first page and not more.
+    r.click("ip-header-preview-expand");
+    assert_eq!(size(&r), (HEADER_DEFAULT_COMPACT_H, false));
+    assert_eq!(saved(&r), Some(HEADER_DEFAULT_COMPACT_H));
+    r.click("ip-header-preview-expand");
+    let page = size(&r);
+    let stage = r.cx.debug_bounds("ip-header-preview-scroll").expect("preview").size;
+    let page_h = (f32::from(stage.width) - 30.0) * 792.0 / 612.0;
+    let room = f32::from(stage.height) - page_h;
+    assert!((0.0..50.0).contains(&room), "{room} px more than the page needs, {stage:?}");
+    assert_eq!(saved(&r), Some(page.0));
+    r.click("ip-scroll-body");
+    assert_eq!(size(&r), page, "after a click below, once large again");
+
+    // In a lower window it takes what there is, and leaves room for the tabs and a section.
+    r.resize_window(512.0, 700.0);
+    let tabs = r.cx.debug_bounds("ip-section-tabs").expect("tabs");
+    assert!(f32::from(tabs.bottom()) <= 650.0, "{tabs:?}");
+    r.resize_window(512.0, 1100.0);
+    assert_eq!(size(&r), page);
+
+    // The usual pane width on a 1440 x 900 screen: the whole page still fits.
+    r.resize_window(389.0, 780.0);
+    r.click("ip-header-preview-expand");
+    r.click("ip-header-preview-expand");
+    let stage = r.cx.debug_bounds("ip-header-preview-scroll").expect("preview").size;
+    let page_h = (f32::from(stage.width) - 30.0) * 792.0 / 612.0;
+    assert!(f32::from(stage.height) >= page_h, "{stage:?} for a page {page_h} px high");
+    r.resize_window(512.0, 1100.0);
+    r.click("ip-header-preview-expand");
+    r.click("ip-header-preview-expand");
+    assert_eq!(size(&r), page);
+
+    // A small height stays too, also when the title above is clicked.
+    drag(&mut r, 170.0 - page.0);
+    let small = size(&r);
+    assert!((small.0 - 170.0).abs() <= 2.0 && !small.1, "{small:?}");
+    r.click("ip-header-title");
+    r.click("ip-scroll-body");
+    assert_eq!(size(&r), small);
+
+    // The next start of Zinc uses the saved height.
+    assert_eq!(saved(&r), Some(small.0));
+    let state = r.state.clone();
+    let next = r.cx.update(|_, cx| cx.new(|cx| ItemPaneView::new(state, cx)));
+    assert_eq!(r.cx.read(|cx| next.read(cx).test_header_height()), small.0);
+
+    // "Reset layout" and a double-click on the splitter give it up.
+    r.state.update(r.cx, |s, cx| {
+        s.itempane_header_height = None;
+        cx.notify();
+    });
+    r.settle_window();
+    assert_eq!(size(&r), (HEADER_DEFAULT_EXPANDED_H, true));
+    drag(&mut r, 100.0);
+    let v = r.view.clone();
+    r.cx.update(|_, cx| v.update(cx, |v, cx| v.test_reset_header_height(cx)));
+    r.settle_window();
+    assert_eq!(size(&r), (HEADER_DEFAULT_EXPANDED_H, true));
+    assert_eq!(saved(&r), None);
+}
+
+#[gpui::test]
+fn the_preview_shows_its_buttons_under_the_pointer_and_opens_with_a_double_click(cx: &mut TestAppContext) {
+    let mut r = open_pdf_item_rig(cx, "header-preview-buttons", 512.0, 1100.0);
+    let drawn = |r: &mut Rig| r.cx.debug_bounds("ip-header-preview-expand").is_some();
+    let tabs = |r: &Rig| r.cx.read(|cx| r.state.read(cx).reader_tabs.len());
+    // A chosen height, so that a click below does not make the preview small.
+    r.click("ip-header-preview-fit");
+    let below = r.cx.debug_bounds("ip-scroll-body").expect("body").center();
+    let page = r.cx.debug_bounds("ip-header-preview").expect("preview").center();
+    r.cx.simulate_mouse_move(below, None, Modifiers::default());
+    r.settle_window();
+    assert!(!drawn(&mut r));
+    assert!(r.cx.debug_bounds("ip-header-preview-next").is_none());
+
+    // The same for the small preview: the button makes it small and large again.
+    for expanded in [false, true] {
+        r.hover_preview();
+        assert!(drawn(&mut r));
+        r.cx.simulate_mouse_move(below, None, Modifiers::default());
+        r.settle_window();
+        assert!(!drawn(&mut r));
+        r.click("ip-header-preview-expand");
+        assert_eq!(r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()), expanded);
+    }
+    r.cx.simulate_mouse_move(below, None, Modifiers::default());
+    r.settle_window();
+
+    // A tap comes without a mouse move. It shows the buttons, and a tap elsewhere hides them.
+    r.cx.simulate_click(page, Modifiers::default());
+    r.settle_window();
+    assert!(drawn(&mut r));
+    r.cx.simulate_click(below, Modifiers::default());
+    r.settle_window();
+    r.settle_window();
+    assert!(!drawn(&mut r));
+    assert_eq!(tabs(&r), 0, "one click does not open the PDF");
+
+    // A double-click or a double tap opens it, also from the small preview, which keeps its size.
+    r.click("ip-header-preview-expand");
+    let small = r.cx.debug_bounds("ip-header-preview").expect("preview").center();
+    r.double_click(small);
+    r.settle_window();
+    assert_eq!(tabs(&r), 1);
+    assert!(!r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
+}
+
+#[gpui::test]
+fn the_fit_button_gives_the_page_the_height_it_needs(cx: &mut TestAppContext) {
+    let mut r = open_pdf_item_rig(cx, "header-preview-fit", 512.0, 1100.0);
+    let height = |r: &Rig| r.cx.read(|cx| r.view.read(cx).test_header_height());
+    let fit = |r: &mut Rig| {
+        r.hover_preview();
+        r.cx.debug_bounds("ip-header-preview-fit").is_some()
+    };
+    let drag = |r: &mut Rig, dy: f32| {
+        let from = r.cx.debug_bounds("ip-header-splitter").expect("splitter").center();
+        let to = point(from.x, from.y + px(dy));
+        r.cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+        r.cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::default());
+        r.cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        for _ in 0..4 {
+            r.settle_window();
+        }
+    };
+
+    // Too low: the page is cut off.
+    assert!(fit(&mut r));
+    r.click("ip-header-preview-fit");
+    let fitted = height(&r);
+    let stage = r.cx.debug_bounds("ip-header-preview-scroll").expect("preview").size;
+    let page_h = (f32::from(stage.width) - 30.0) * 792.0 / 612.0;
+    let room = f32::from(stage.height) - page_h;
+    assert!((0.0..50.0).contains(&room), "{room} px more than the page needs, {stage:?}");
+    assert!(!fit(&mut r), "nothing to do");
+
+    // Too high.
+    drag(&mut r, 80.0);
+    assert!(height(&r) > fitted + 60.0, "{}", height(&r));
+    assert!(fit(&mut r));
+    r.click("ip-header-preview-fit");
+    assert_eq!(height(&r), fitted);
+    let saved = AppState::open(Some(r.fixture.db_path_str().unwrap().to_owned()), false).expect("open library");
+    assert_eq!(saved.itempane_header_height, Some(fitted));
+
+    // The window has no more room.
+    r.resize_window(512.0, 650.0);
+    assert!(height(&r) < fitted);
+    assert!(!fit(&mut r));
+}
+
+#[gpui::test]
+fn a_click_on_the_card_of_a_missing_pdf_does_not_change_the_height(cx: &mut TestAppContext) {
+    let mut r = pdf_item_rig(cx, "header-missing-pdf", 512.0, 1100.0, false);
+    let expanded = |r: &Rig| r.cx.read(|cx| r.view.read(cx).test_is_header_expanded());
+    r.click("ip-scroll-body");
+    assert!(!expanded(&r));
+    // Otherwise the card moves before the second click of a double-click.
+    r.click("ip-header-preview");
+    assert!(!expanded(&r));
+    assert_eq!(r.cx.read(|cx| r.state.read(cx).itempane_header_height), None);
+}
+
+#[gpui::test]
+fn a_click_on_the_splitter_does_not_choose_a_height(cx: &mut TestAppContext) {
+    let mut r = open_pdf_item_rig(cx, "header-splitter-click", 512.0, 1100.0);
+    let at = r.cx.debug_bounds("ip-header-splitter").expect("splitter").center();
+    let chosen = |r: &Rig| r.cx.read(|cx| r.state.read(cx).itempane_header_height);
+    for (dy, is_chosen) in [(0.0, false), (1.0, false), (40.0, true)] {
+        let to = point(at.x, at.y + px(dy));
+        r.cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+        r.cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::default());
+        r.cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        r.settle_window();
+        assert_eq!(chosen(&r).is_some(), is_chosen, "moved by {dy} px");
+    }
+}
+
+#[gpui::test]
+fn the_page_is_not_fitted_while_the_title_is_edited(cx: &mut TestAppContext) {
+    let mut r = open_pdf_item_rig(cx, "header-fit-title-edit", 512.0, 1100.0);
+    let height = |r: &Rig| r.cx.read(|cx| r.view.read(cx).test_header_height());
+    let v = r.view.clone();
+    r.cx.update(|window, cx| v.update(cx, |v, cx| v.test_begin_field_edit("header:title", "Title", window, cx)));
+    for _ in 0..4 {
+        r.settle_window();
+    }
+    r.hover_preview();
+    assert!(r.cx.debug_bounds("ip-header-preview-fit").is_none());
+    let before = height(&r);
+    let v = r.view.clone();
+    r.cx.update(|_, cx| v.update(cx, |v, cx| v.test_expand_preview(cx)));
+    for _ in 0..6 {
+        r.settle_window();
+    }
+    assert_eq!(r.cx.read(|cx| r.state.read(cx).editing_field.clone()).as_deref(), Some("header:title"));
+    assert!(height(&r) <= before.max(HEADER_DEFAULT_EXPANDED_H) + 1.0, "{} after {before}", height(&r));
+}
+
+#[gpui::test]
+fn a_reset_ends_a_fit_that_has_not_finished(cx: &mut TestAppContext) {
+    let mut r = open_pdf_item_rig(cx, "header-fit-reset", 512.0, 1100.0);
+    let v = r.view.clone();
+    r.cx.update(|window, cx| v.update(cx, |v, cx| v.test_begin_field_edit("header:title", "Title", window, cx)));
+    for _ in 0..4 {
+        r.settle_window();
+    }
+    // The fit waits for the end of the edit.
+    let v = r.view.clone();
+    r.cx.update(|_, cx| v.update(cx, |v, cx| v.test_expand_preview(cx)));
+    for _ in 0..6 {
+        r.settle_window();
+    }
+    r.state.update(r.cx, |s, cx| {
+        s.itempane_header_height = None;
+        cx.notify();
+    });
+    r.settle_window();
+    r.state.update(r.cx, |s, cx| {
+        s.editing_field = None;
+        cx.notify();
+    });
+    for _ in 0..6 {
+        r.settle_window();
+    }
+    assert_eq!(r.cx.read(|cx| r.view.read(cx).test_header_height()), HEADER_DEFAULT_EXPANDED_H);
+    assert_eq!(r.cx.read(|cx| r.state.read(cx).itempane_header_height), None);
+}
+
+#[gpui::test]
+fn the_buttons_beside_the_small_preview_stay_in_place(cx: &mut TestAppContext) {
+    let mut r = open_pdf_item_rig(cx, "header-pinned-buttons", 390.0, 1100.0);
+    r.click("ip-header-preview-expand");
+    assert!(!r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
+    let header = |r: &mut Rig| r.cx.debug_bounds("ip-header").expect("header");
+    let buttons = |r: &Rig| r.cx.read(|cx| r.view.read(cx).test_action_row_bounds());
+    let overflow = |r: &Rig| r.cx.read(|cx| r.view.read(cx).test_header_max_scroll_y());
+    let set = |r: &mut Rig, title: &str, authors: usize| {
+        let creators: Vec<_> = (0..authors)
+            .map(|i| json!({ "creatorType": "author", "firstName": "Christopher", "lastName": format!("Chamberland{i}") }))
+            .collect();
+        let db = r.fixture.open_db().expect("open db");
+        db.execute(
+            "UPDATE items SET title = ?1, data = json_set(data, '$.title', ?1, '$.creators', json(?2)) WHERE key = ?3",
+            &[
+                SqlValue::Text(title.to_owned()),
+                SqlValue::Text(serde_json::to_string(&creators).unwrap()),
+                SqlValue::Text(CUSTOM_KEY.to_owned()),
+            ],
+        )
+        .expect("update item");
+        drop(db);
+        r.state.update(r.cx, |s, cx| {
+            s.load_selected_detail_sync();
+            cx.notify();
+        });
+        for _ in 0..4 {
+            r.settle_window();
+        }
+    };
+
+    set(&mut r, "Short", 1);
+    let (short_header, short_buttons) = (header(&mut r), buttons(&r));
+    assert!(short_buttons.len() >= 3, "{short_buttons:?}");
+
+    // Many authors: the "+N more" pill needs a line, and the text still fits.
+    let title = "Building a Fault-Tolerant Quantum Computer Using Concatenated Cat Codes and More";
+    set(&mut r, title, 16);
+    assert_eq!(r.cx.read(|cx| r.view.read(cx).test_rendered_header_more_label()).as_deref(), Some("+10 more"));
+    assert_eq!(overflow(&r), 0.0);
+    assert_eq!((header(&mut r), buttons(&r)), (short_header, short_buttons.clone()));
+
+    // Lower, some of the text no longer fits. Only the text scrolls, and the buttons stay at the bottom.
+    let below = short_header.bottom() - short_buttons[0].bottom();
+    let mut scrolled = false;
+    for _ in 0..8 {
+        let from = r.cx.debug_bounds("ip-header-splitter").expect("splitter").center();
+        let to = point(from.x, from.y - px(8.0));
+        r.cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+        r.cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::default());
+        r.cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        for _ in 0..4 {
+            r.settle_window();
+        }
+        scrolled |= overflow(&r) > 0.0;
+        // Below 190 px, the layout has 2 px less below the buttons.
+        let now = header(&mut r).bottom() - buttons(&r)[0].bottom();
+        assert!(now == below || now == below - px(2.), "{now:?}, {below:?}");
+    }
+    assert!(scrolled);
+}
+
+#[gpui::test]
+fn the_card_of_a_web_address_opens_with_a_double_click(cx: &mut TestAppContext) {
+    let mut r = pdf_item_rig(cx, "header-link-card", 512.0, 1100.0, false);
+    let db = r.fixture.open_db().expect("open db");
+    db.execute("DELETE FROM items WHERE parent_key = ?1", &[SqlValue::Text(CUSTOM_KEY.to_owned())]).expect("no PDF");
+    drop(db);
+    r.state.update(r.cx, |s, cx| {
+        s.load_selected_detail_sync();
+        cx.notify();
+    });
+    for _ in 0..4 {
+        r.settle_window();
+    }
+    // Without this, the test opens the browser of the computer it runs on.
+    let opened = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = opened.clone();
+    r.state.update(r.cx, |s, _| {
+        s.extra.url_open_hook = Some(std::sync::Arc::new(move |url: &str| {
+            log.lock().unwrap().push(url.to_owned());
+            Ok(())
+        }));
+    });
+    let card = r.cx.debug_bounds("ip-header-preview").expect("card").center();
+    r.cx.simulate_click(card, Modifiers::default());
+    assert!(opened.lock().unwrap().is_empty());
+    r.double_click(card);
+    assert_eq!(*opened.lock().unwrap(), ["https://doi.org/10.1097/TXD.0000000000001907"]);
+}
+
+#[gpui::test]
+fn the_numbers_on_the_section_tabs_do_not_move_the_icons(cx: &mut TestAppContext) {
+    const ICONS: [&str; 7] = [
+        "ip-tab-icon-info", "ip-tab-icon-abstract", "ip-tab-icon-notes", "ip-tab-icon-attachments",
+        "ip-tab-icon-collections", "ip-tab-icon-tags", "ip-tab-icon-related",
+    ];
+    let mut r = open_pdf_item_rig(cx, "header-tab-numbers", 390.0, 1100.0);
+    let icons = |r: &mut Rig| {
+        // Icons only, and with labels.
+        [390.0, 480.0].map(|width| {
+            r.resize_window(width, 1100.0);
+            for _ in 0..4 {
+                r.settle_window();
+            }
+            let last = r.cx.debug_bounds("ip-tab-related").expect("last tab");
+            assert!(last.right() <= px(width), "{last:?} in {width}");
+            ICONS.map(|icon| r.cx.debug_bounds(icon).expect("icon"))
+        })
+    };
+    let without = icons(&mut r);
+    let db = r.fixture.open_db().expect("open db");
+    let tags: Vec<_> = (0..12).map(|i| format!("tag {i}")).collect();
+    zn_db::db::tags::add_tags(&db, CUSTOM_KEY, &tags).expect("add tags");
+    drop(db);
+    r.state.update(r.cx, |s, cx| {
+        s.load_selected_detail_sync();
+        cx.notify();
+    });
+    let with = icons(&mut r);
+    assert!(r.cx.debug_bounds("ip-tab-count-tags").expect("the number").size.width > px(5.));
+    assert_eq!(without, with);
+}
+
+#[gpui::test]
+fn a_double_click_on_the_small_file_card_opens_the_file(cx: &mut TestAppContext) {
+    let mut r = pdf_item_rig(cx, "header-small-card", 512.0, 1100.0, false);
+    for (x, y) in [(0.1, 0.1), (0.9, 0.1), (0.1, 0.9), (0.9, 0.9)] {
+        r.state.update(r.cx, |s, cx| {
+            s.itempane_header_mode = ItemPaneHeaderMode::Compact;
+            cx.notify();
+        });
+        let v = r.view.clone();
+        r.cx.update(|_, cx| v.update(cx, |v, cx| v.test_compact_top_pane(cx)));
+        for _ in 0..4 {
+            r.settle_window();
+        }
+        assert!(!r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
+        let card = r.cx.debug_bounds("ip-header-preview").expect("card");
+        let at = point(card.left() + card.size.width * x, card.top() + card.size.height * y);
+        let asked = |r: &Rig| r.cx.read(|cx| (r.state.read(cx).reader_tabs.len(), r.state.read(cx).toasts.len()));
+        let before = asked(&r);
+        for click_count in 1..=2 {
+            let (button, modifiers) = (MouseButton::Left, Modifiers::default());
+            r.cx.simulate_event(MouseDownEvent { position: at, modifiers, button, click_count, first_mouse: false });
+            r.cx.simulate_event(MouseUpEvent { position: at, modifiers, button, click_count });
+            r.settle_window();
+            r.settle_window();
+        }
+        assert_ne!(asked(&r), before, "at {x}, {y} of {card:?}, then {:?}", r.cx.debug_bounds("ip-header-preview"));
+        r.state.update(r.cx, |s, _| {
+            s.reader_tabs.clear();
+            s.toasts.clear();
+        });
+    }
 }

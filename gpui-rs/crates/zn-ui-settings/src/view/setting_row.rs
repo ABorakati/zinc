@@ -1286,6 +1286,7 @@ impl SettingsView {
                     move |mode, _window, cx| {
                         state.update(cx, |s, cx| {
                             s.itempane_header_mode = mode;
+                            s.itempane_header_height = None;
                             s.save_prefs_now();
                             cx.notify();
                         });
@@ -1310,6 +1311,7 @@ impl SettingsView {
                         s.sidebar_width = 244.0;
                         s.itempane_width = 390.0;
                         s.itempane_header_mode = ItemPaneHeaderMode::Expanded;
+                        s.itempane_header_height = None;
                         s.collections_fraction = 0.62;
                         s.view_mode = ViewMode::Cards;
                         s.reset_card_defaults(cx);

@@ -6,7 +6,25 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Changed
+- **Moving through papers with one section in view (@alberti42):** each paper you select now starts at the top of the section whose tab is highlighted in the item pane, whether you clicked the tab or scrolled there. A click on a tab, such as **Tags** or **Related**, brings its section to the very top. Before, the last sections often stopped halfway, and each paper showed a different place.
+- **The top of the item pane keeps its size (@alberti42):** once you make the preview small or large, it stays so for the next papers. Before, it went back to its starting size with each paper.
+- **Your own height for the PDF preview (@alberti42):** the expand button on the preview in the item pane now shows the whole first page. A new button, **Fit height to page**, appears when a paper leaves too little or too much room for the page. Zinc keeps this height, or the one you drag the line below the preview to, when you click or edit below it, select other papers, or restart Zinc. A double-click on the line goes back to the standard height.
+- **The buttons no longer cover the PDF preview (@alberti42):** the buttons and page arrows on the preview appear when the mouse is over it, or after a tap on a touch screen.
+- **Double-click the preview to open it (@alberti42):** a PDF or an image in the item pane now opens in the reader with a double-click, as in the item list, and only the expand button makes the small preview large. Before, one click did this, also by accident.
+- **More room on small screens (@alberti42):** the number of items is shown once, in the status bar, instead of three times. The table no longer has a bar of its own at the bottom, and the sort levels have the whole width of their bar.
+- **The box at the top of the list deselects first (@alberti42):** when any item is selected, a click on it now deselects everything. Before, it selected all items first. This replaces the **Clear** button.
+- **Buttons and icons that stay in place (@alberti42):** beside the small preview, **Open PDF** and the other buttons no longer move down for papers with a long title or many authors, and the numbers on the section tabs no longer move their icons.
+- **Double-click to open files in the item pane (@alberti42):** snapshots, web addresses and the attachments under **Files** now open with a double-click, as in the item list.
+- **One card for each attachment (@alberti42):** the item pane listed attachments twice, first the previews and then the buttons. Now each attachment has one card with a button that shows the file in Finder, Explorer or your file manager, and a **More actions** menu. In that menu, **Rename File…** shows the name of the file, so that you can change it.
+- **The main file comes first (@alberti42):** the file that **Open PDF** opens is now the first attachment, in the item pane and in the list, also when a saved web page was added before it.
+- **Straight to the attachment you click (@alberti42):** a click on an attachment below a paper in the list now scrolls the item pane to that attachment. Before, it went to the beginning of the **Files** section.
+- **PDF preview under Files (@alberti42):** the preview is as high as one page, and arrows on it turn the pages. The name and the size of the file share one line. A padlock locks scrolling, so that scrolling over the preview moves only the item pane, and Zinc remembers it after a restart. The buttons **Fit to width** and **Open in Reader** are gone.
+- **Collapsed sections stay collapsed (@alberti42):** Zinc remembers which sections of the item pane you collapsed when you restart it. Before, all of them were open again.
+
 ### Fixed
+- **Scrolling a PDF preview (@alberti42):** scrolling over a PDF under **Files** moved the item pane at the same time. Each movement now scrolls only one of them.
+- **Files deleted while Zinc is open (@alberti42):** when you came back to a paper whose PDF had been deleted in the meantime, the item pane showed a blank page. It now says that the file is missing.
 - **Preview after renaming a file:** the preview of a PDF or picture in the item pane went blank after **Rename File…**, **Rename from Metadata** or a move, because it still looked for the old file.
 - **Files used by two attachments:** Zinc no longer renames or moves a file that an attachment in the Trash also uses. That attachment lost its file, so restoring it did not bring the file back.
 - **Timers of plugins (#65, @MDrueke):** when two plugins wait for a timer at the same time, both now get it. Before, the second plugin could take the place of the first one's timer, which then never came.

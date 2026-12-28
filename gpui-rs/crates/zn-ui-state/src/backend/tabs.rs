@@ -70,6 +70,30 @@ fn strip_note_html_preview(html: &str) -> String {
 }
 
 impl AppState {
+    /// Whether `open_attachment_tab` opens an attachment whose file is not on this computer: a saved web page at its
+    /// address, and in the demo library a PDF as the sample article. The browser version keeps its files elsewhere.
+    pub fn opens_without_file(&self, att_key: &str, item_key: &str) -> bool {
+        use crate::attachment_kind::{AttachmentKind, classify_attachment};
+        if cfg!(target_arch = "wasm32") {
+            return true;
+        }
+        let Ok(Some(detail)) = get_item_detail(&*self.db, att_key) else {
+            return false;
+        };
+        let text = |name: &str| detail.data.get(name).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+        let (path, _) = self.resolve_attachment_path_and_url(att_key);
+        let content_type = get_attachment_with_base(&*self.db, att_key, self.attachments_base_dir.as_deref())
+            .ok()
+            .flatten()
+            .and_then(|a| a.content_type)
+            .unwrap_or_default();
+        match classify_attachment(&content_type, path.or_else(|| text("filename")).as_deref()) {
+            AttachmentKind::Web => self.resolve_snapshot_url(att_key, item_key).is_some(),
+            AttachmentKind::Pdf => self.is_demo,
+            _ => false,
+        }
+    }
+
     pub fn open_attachment_tab(
         &mut self,
         att_key: &str,

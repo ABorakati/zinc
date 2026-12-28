@@ -1244,7 +1244,6 @@ pub(crate) fn render_table_view(
         row_key,
         is_empty,
         empty_msg,
-        footer_text,
         sort_levels,
         show_checkboxes,
         all_selected,
@@ -1270,25 +1269,11 @@ pub(crate) fn render_table_view(
             LibraryView::Duplicates => "No duplicate items".into(),
             _ => crate::empty_list_message(st),
         };
-        let footer_text = if st.selected_keys.len() > 1 {
-            format!(
-                "{} items · {} selected",
-                format_number(st.total_items),
-                format_number(st.selected_keys.len() as i64)
-            )
-        } else {
-            format!(
-                "{} {}",
-                format_number(st.total_items),
-                if st.total_items == 1 { "item" } else { "items" }
-            )
-        };
         (
             cols,
             key,
             is_empty,
             empty_msg,
-            footer_text,
             st.sort_levels.clone(),
             st.show_list_checkboxes,
             all_selected,
@@ -1439,23 +1424,6 @@ pub(crate) fn render_table_view(
             .into_any_element()
     };
 
-    let footer = div()
-        .flex()
-        .flex_none()
-        .h(px(30.))
-        .w_full()
-        .items_center()
-        .border_t_1()
-        .border_color(with_alpha(theme.border, 0.70))
-        .bg(with_alpha(theme.muted, 0.50))
-        .px(px(12.))
-        .child(
-            div()
-                .text_size(px(12. * theme.scale))
-                .text_color(theme.muted_foreground)
-                .child(footer_text),
-        );
-
     let mut table_area = div()
         .relative()
         .flex()
@@ -1479,7 +1447,6 @@ pub(crate) fn render_table_view(
         .min_h_0()
         .w_full()
         .child(table_area)
-        .child(footer)
         .into_any_element()
 }
 
@@ -1779,6 +1746,11 @@ fn render_table_header(
                 .border_r_1()
                 .border_color(with_alpha(theme.border, 0.40))
                 .cursor_pointer()
+                .tooltip(crate::cards::tag_tooltip(if all_selected || some_selected {
+                    "Deselect all"
+                } else {
+                    "Select all"
+                }))
                 .hover(move |s| s.bg(hover_bg))
                 .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
                     state_all.update(cx, |st, cx| st.toggle_select_all_items(cx));
