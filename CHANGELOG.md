@@ -30,6 +30,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Less battery use on Linux with X11 (#66, @MDrueke):** the shortcut that opens the citation picker from other apps no longer looks for key presses 25 times a second. It now waits for the key.
 
 ### Fixed
+- **Papers with a missing PDF and a good one:** **Open PDF**, a double-click and the preview now use the PDF that exists. Before, they used the one that was added first, even when its file was gone.
 - **Preview after renaming a file:** the preview of a PDF or picture in the item pane went blank after **Rename File…**, **Rename from Metadata** or a move, because it still looked for the old file.
 - **Files used by two attachments:** Zinc no longer renames or moves a file that an attachment in the Trash also uses. That attachment lost its file, so restoring it did not bring the file back.
 - **Timers of plugins (#65, @MDrueke):** when two plugins wait for a timer at the same time, both now get it. Before, the second plugin could take the place of the first one's timer, which then never came.

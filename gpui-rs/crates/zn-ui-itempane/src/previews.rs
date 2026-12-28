@@ -798,7 +798,8 @@ pub(crate) struct HeaderPreviewAttachment {
 }
 
 /// Pick the best attachment to preview in the Item Pane header:
-/// PDF > Image > Web Snapshot. Returns `None` if the item has no previewable attachment.
+/// PDF > Image > Web Snapshot, and of two files of one type the one that is on this computer.
+/// Returns `None` if the item has no previewable attachment.
 pub(crate) fn header_preview_attachment(detail: &ItemDetail) -> Option<HeaderPreviewAttachment> {
     let item_type = crate::util::data_str(detail, "itemType");
     if item_type == "attachment" {
@@ -829,7 +830,7 @@ pub(crate) fn header_preview_attachment(detail: &ItemDetail) -> Option<HeaderPre
         return None;
     }
 
-    let mut best: Option<(u8, HeaderPreviewAttachment)> = None;
+    let mut best: Option<((u8, bool), HeaderPreviewAttachment)> = None;
     for c in &detail.children {
         if c.item_type != "attachment" || c.link_mode.as_deref() == Some("linked_url") {
             continue;
@@ -842,6 +843,7 @@ pub(crate) fn header_preview_attachment(detail: &ItemDetail) -> Option<HeaderPre
             AttachmentKind::Web => 2,
             AttachmentKind::External => continue,
         };
+        let rank = (rank, !c.has_file);
         if best.as_ref().is_none_or(|(r, _)| rank < *r) {
             best = Some((
                 rank,
@@ -852,7 +854,7 @@ pub(crate) fn header_preview_attachment(detail: &ItemDetail) -> Option<HeaderPre
                     kind,
                 },
             ));
-            if rank == 0 {
+            if rank == (0, false) {
                 break;
             }
         }

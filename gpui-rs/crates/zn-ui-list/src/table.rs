@@ -2110,13 +2110,13 @@ fn render_table_row(
                         .filter(|it| it.key == key_click)
                         .or_else(|| st.items.iter().find(|it| it.key == key_click))
                         .map(|it| {
-                            if let Some(ref pa) = it.primary_attachment {
+                            if let Some(main) = st.main_file_to_open(it) {
                                 let title = if it.title.trim().is_empty() {
                                     "(untitled)".to_owned()
                                 } else {
                                     it.title.clone()
                                 };
-                                (Some((pa.key.clone(), title)), None)
+                                (Some((main, title)), None)
                             } else {
                                 (None, webpage_of(it))
                             }
@@ -2349,7 +2349,8 @@ fn render_table_row(
                             cx.stop_propagation();
                             state_att.update(cx, |st, cx| {
                                 if let Some(ref pa) = pa_opt {
-                                    st.open_attachment_tab(&pa.key, &title_att, &key_att, cx);
+                                    let main = st.main_file_of(&key_att);
+                                    st.open_attachment_tab(main.as_ref().unwrap_or(&pa.key), &title_att, &key_att, cx);
                                 } else {
                                     st.toggle_item_children(&key_att, cx);
                                 }

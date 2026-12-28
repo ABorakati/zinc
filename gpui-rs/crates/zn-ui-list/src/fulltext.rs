@@ -412,12 +412,7 @@ fn open_hit_pdf(
         return;
     }
 
-    if let Some(att_key) = st
-        .items
-        .iter()
-        .find(|i| i.key == item_key)
-        .and_then(|i| i.primary_attachment.as_ref().map(|p| p.key.clone()))
-    {
+    if let Some(att_key) = st.main_file_of(item_key) {
         st.open_attachment_tab(&att_key, hit_title, item_key, cx);
         return;
     }

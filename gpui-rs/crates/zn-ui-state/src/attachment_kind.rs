@@ -34,9 +34,9 @@ fn is_reader_content_type(ct: Option<&str>) -> bool {
 }
 
 /// The main file of an item, which "Open PDF" opens: a PDF first, then a file type of a plugin, an e-book and a
-/// saved web page.
+/// saved web page. Of two files of one type, the one that is on this computer.
 pub fn primary_attachment(children: &[ChildSummary]) -> Option<&ChildSummary> {
-    let mut best: Option<(u8, &ChildSummary)> = None;
+    let mut best: Option<((u8, bool), &ChildSummary)> = None;
     for c in children {
         if c.item_type != "attachment" {
             continue;
@@ -61,6 +61,7 @@ pub fn primary_attachment(children: &[ChildSummary]) -> Option<&ChildSummary> {
         } else {
             3
         };
+        let rank = (rank, !c.has_file);
         if best.map(|(r, _)| rank < r).unwrap_or(true) {
             best = Some((rank, c));
         }

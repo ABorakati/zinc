@@ -1677,8 +1677,8 @@ impl ItemsPaneView {
                 } else {
                     item.title.clone()
                 };
-                if let Some(ref pa) = item.primary_attachment {
-                    st.open_attachment_tab(&pa.key, &title, &item.key, cx);
+                if let Some(main) = st.main_file_to_open(&item) {
+                    st.open_attachment_tab(&main, &title, &item.key, cx);
                     return;
                 }
                 if let Some(att_key) = st.selected_detail.as_ref().and_then(|d| {
@@ -1999,12 +1999,7 @@ fn open_semantic_hit_pdf(
         return;
     }
 
-    if let Some(att_key) = st
-        .items
-        .iter()
-        .find(|i| i.key == item_key)
-        .and_then(|i| i.primary_attachment.as_ref().map(|p| p.key.clone()))
-    {
+    if let Some(att_key) = st.main_file_of(item_key) {
         st.open_attachment_tab(&att_key, hit_title, item_key, cx);
         return;
     }

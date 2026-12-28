@@ -851,7 +851,8 @@ fn summarize(db: &dyn SqlBackend, rows: &[SqlRow]) -> CoreResult<Vec<ItemSummary
         let key = r.get_str("key").unwrap_or("").to_owned();
         let kids = by_parent.get(key.as_str()).map(Vec::as_slice).unwrap_or(&[]);
         let mut attachment_count = 0i64;
-        let mut best_rank = 99u8;
+        // Of two files of one type, one that has a path: the other was never downloaded.
+        let mut best_rank = (99u8, false);
         let mut primary_key: Option<&str> = None;
         let mut primary_ct: Option<&str> = None;
         let mut primary_path: Option<&str> = None;
@@ -859,7 +860,7 @@ fn summarize(db: &dyn SqlBackend, rows: &[SqlRow]) -> CoreResult<Vec<ItemSummary
             if c.item_type == "attachment" {
                 attachment_count += 1;
                 if c.link_mode != Some("linked_url") {
-                    let rank = content_rank(c.content_type);
+                    let rank = (content_rank(c.content_type), c.path.is_none_or(str::is_empty));
                     if rank < best_rank {
                         best_rank = rank;
                         primary_key = Some(c.key);

@@ -185,13 +185,21 @@ pub(super) struct ListLoadOutcome {
 
 /// Run one [`ListLoadRequest`] against `db`. Pure with respect to `AppState`.
 pub(super) fn execute_list_load(db: &dyn SqlBackend, request: ListLoadRequest) -> ListLoadOutcome {
-    let result = filter_query::run_items_query(db, request.query);
+    let mut result = filter_query::run_items_query(db, request.query);
+    let (db_path, base_dir) = (request.db_path.as_str(), request.attachments_base_dir.as_deref());
+    if let filter_query::ItemsQueryResult::List { first_detail: Some(detail), .. } = &mut result {
+        find_files_to_choose_from(db, db_path, base_dir, &mut detail.children);
+    }
     let selected_detail_fetched = request.fetch_selected_detail && !request.select_first;
     let selected_detail = if selected_detail_fetched {
         request
             .primary_selected
             .as_deref()
             .and_then(|key| get_item_detail(db, key).ok().flatten())
+            .map(|mut detail| {
+                find_files_to_choose_from(db, db_path, base_dir, &mut detail.children);
+                detail
+            })
     } else {
         None
     };
@@ -211,7 +219,7 @@ pub(super) fn execute_list_load(db: &dyn SqlBackend, request: ListLoadRequest) -
         }
     };
     let children = read_children_of
-        .map(|keys| load_children_for_parents(db, &keys, request.attachments_base_dir.as_deref()));
+        .map(|keys| load_children_for_parents(db, db_path, &keys, base_dir));
     ListLoadOutcome {
         children,
         children_revision: request.children_revision,
@@ -505,6 +513,7 @@ fn load_sidebar_snapshot(db: &dyn SqlBackend, opts: &SidebarLoadOptions) -> Side
 /// (empty `Vec` when a parent has no non-deleted children) so callers can cache misses cleanly.
 pub fn load_children_for_parents(
     db: &dyn SqlBackend,
+    db_path: &str,
     parent_keys: &[String],
     base_dir: Option<&str>,
 ) -> HashMap<String, Vec<ChildSummary>> {
@@ -566,6 +575,7 @@ pub fn load_children_for_parents(
         }
     }
     for children in out.values_mut() {
+        find_files_to_choose_from(db, db_path, base_dir, children);
         crate::attachment_kind::put_main_file_first(children);
     }
     out
@@ -574,6 +584,7 @@ pub fn load_children_for_parents(
 impl AppState {
     /// Replace the attachments and notes that the list shows below an item, the main file first.
     pub(super) fn set_item_children(&mut self, key: &str, mut children: Vec<ChildSummary>) {
+        self.find_files(&mut children);
         crate::attachment_kind::put_main_file_first(&mut children);
         self.item_children.insert(key.to_owned(), children);
         self.note_children_change(key);
@@ -1506,7 +1517,11 @@ impl AppState {
 
     pub fn load_selected_detail_sync(&mut self) {
         if let Some(ref key) = self.primary_selected {
-            self.selected_detail = get_item_detail(&*self.db, key).ok().flatten();
+            let mut detail = get_item_detail(&*self.db, key).ok().flatten();
+            if let Some(detail) = &mut detail {
+                self.find_files(&mut detail.children);
+            }
+            self.selected_detail = detail;
         } else {
             self.selected_detail = None;
         }
@@ -1657,6 +1672,7 @@ impl AppState {
             if !self.item_children.contains_key(key) {
                 let loaded = load_children_for_parents(
                     &*self.db,
+                    &self.db_path,
                     &[key.to_owned()],
                     self.attachments_base_dir.as_deref(),
                 );
@@ -1714,6 +1730,7 @@ impl AppState {
                         let ro_db = RusqliteBackend::open_readonly(&db_path_bg).ok()?;
                         Some(load_children_for_parents(
                             &ro_db,
+                            &db_path_bg,
                             &missing_bg,
                             base_dir.as_deref(),
                         ))
@@ -1729,6 +1746,7 @@ impl AppState {
                     let children_map = loaded.unwrap_or_else(|| {
                         load_children_for_parents(
                             &*st.db,
+                            &st.db_path,
                             &missing,
                             st.attachments_base_dir.as_deref(),
                         )
@@ -1750,8 +1768,12 @@ impl AppState {
             return;
         }
 
-        let loaded =
-            load_children_for_parents(&*self.db, &missing, self.attachments_base_dir.as_deref());
+        let loaded = load_children_for_parents(
+            &*self.db,
+            &self.db_path,
+            &missing,
+            self.attachments_base_dir.as_deref(),
+        );
         self.item_children.extend(loaded);
         self.bump_items_revision();
         cx.notify();

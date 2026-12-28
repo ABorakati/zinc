@@ -84,11 +84,12 @@ struct Rig<'a> {
 }
 
 fn rig<'a>(cx: &'a mut TestAppContext) -> Rig<'a> {
-    rig_with_collapsed(cx, None)
+    rig_with(cx, None, false)
 }
 
-/// The item pane with the article selected; `collapsed` is a section that is closed from the start.
-fn rig_with_collapsed<'a>(cx: &'a mut TestAppContext, collapsed: Option<&str>) -> Rig<'a> {
+/// The item pane with the article selected; `collapsed` is a section that is closed from the start. `other_main`: the
+/// main file, shown at the top of the pane, is another PDF than [`LONG`], so that only the card of [`LONG`] reads it.
+fn rig_with<'a>(cx: &'a mut TestAppContext, collapsed: Option<&str>, other_main: bool) -> Rig<'a> {
     let fixture = TempLibraryFixture::seeded("attachment-previews").expect("fixture");
     let env = EnvIsolationGuard::enter(Some(&fixture));
 
@@ -106,6 +107,9 @@ fn rig_with_collapsed<'a>(cx: &'a mut TestAppContext, collapsed: Option<&str>) -
     );
     seed_attachment(&fixture, "ATTWEB01", "text/html", "saved.html", &page);
     seed_attachment(&fixture, "ATTGONE1", "application/pdf", "vanished.pdf", &gone);
+    if other_main {
+        write_file(&fixture, "vanished.pdf", &make_pdf(1));
+    }
     let long = write_file(&fixture, "long.pdf", &make_pdf(6));
     seed_attachment(&fixture, LONG, "application/pdf", "long.pdf", &long);
 
@@ -450,10 +454,10 @@ fn a_jump_to_an_attachment_brings_its_card_to_the_top(cx: &mut TestAppContext) {
         let detail = r.state.read(cx).selected_detail.clone().expect("the item");
         zn_ui_state::attachment_kind::primary_attachment(&detail.children).expect("the main file").key.clone()
     });
-    assert_eq!(first, "ATTGONE1");
+    assert_eq!(first, LONG, "the PDF that exists");
     // Also the last card, which needs empty space below it, and back up.
     for (key, id) in [
-        (LONG, "ip-att-main-ATTLONG1"),
+        ("ATTGONE1", "ip-att-main-ATTGONE1"),
         ("ATTWEB01", "ip-att-main-ATTWEB01"),
         ("ATTDOC01", "ip-att-main-ATTDOC01"),
         ("ATTIMG01", "ip-att-main-ATTIMG01"),
@@ -477,7 +481,7 @@ fn a_jump_to_an_attachment_brings_its_card_to_the_top(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn the_pages_of_a_pdf_are_drawn_once_it_is_scrolled_into_view(cx: &mut TestAppContext) {
-    let mut r = rig(cx);
+    let mut r = rig_with(cx, None, true);
     assert_eq!(r.kind(LONG), Some("pdf"));
     r.settle_untouched();
     assert!(r.cached().is_empty(), "drawn while out of view: {:?}", r.cached());
@@ -504,7 +508,7 @@ fn the_pages_of_a_pdf_are_drawn_once_it_is_scrolled_into_view(cx: &mut TestAppCo
 
 #[gpui::test]
 fn a_collapsed_attachments_section_loads_its_files_when_it_is_opened(cx: &mut TestAppContext) {
-    let mut r = rig_with_collapsed(cx, Some("attachments"));
+    let mut r = rig_with(cx, Some("attachments"), true);
     assert_eq!(r.kind(LONG), None, "loaded while collapsed");
 
     r.state.update(r.cx, |s, cx| {
@@ -988,5 +992,52 @@ fn deleting_the_main_file_permanently_puts_the_next_main_file_first(cx: &mut Tes
         assert_eq!(order(s), ["PDFONE", "PAGE", "PDFTWO"]);
         s.delete_permanently(&["PDFONE".to_owned()], cx);
         assert_eq!(order(s), ["PDFTWO", "PAGE"]);
+    });
+}
+
+/// The oldest PDF of the article is gone, and a newer one is there: **Open PDF**, the preview at the top and the first
+/// attachment in the list are the one that can be shown.
+#[gpui::test]
+fn a_pdf_that_exists_goes_before_an_older_one_that_is_gone(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let db = r._fixture.open_db().expect("open db");
+    db.execute("DELETE FROM items WHERE parent_key = ?1", &[text(PARENT)]).expect("no attachments");
+    drop(db);
+    let good = write_file(&r._fixture, "good.pdf", &make_pdf(2));
+    let gone = r._fixture.dir.join("linked-files").join("gone.pdf").to_string_lossy().into_owned();
+    seed_attachment(&r._fixture, "PDFGONE1", "application/pdf", "gone.pdf", &gone);
+    seed_attachment(&r._fixture, "PDFGOOD1", "application/pdf", "good.pdf", &good);
+    let db = r._fixture.open_db().expect("open db");
+    db.execute("UPDATE items SET date_added = '2026-02-01T00:00:00Z' WHERE key = 'PDFGOOD1'", &[]).expect("date");
+
+    for in_storage in [false, true] {
+        if in_storage {
+            // A file in the library's own folder, with no path recorded.
+            let folder = std::path::Path::new(r._fixture.db_path_str().unwrap()).parent().unwrap().join("storage/PDFGOOD1");
+            fs::create_dir_all(&folder).expect("storage folder");
+            fs::rename(&good, folder.join("good.pdf")).expect("move the file");
+            db.execute(
+                "UPDATE attachments SET path = NULL, link_mode = 'imported_file' WHERE item_key = 'PDFGOOD1'",
+                &[],
+            )
+            .expect("stored file");
+        }
+        r.state.update(r.cx, |s, cx| {
+            s.reload_items_sync();
+            s.load_selected_detail_sync();
+            s.item_children.clear();
+            s.expanded_items.clear();
+            s.toggle_item_children(PARENT, cx);
+            let first = s.item_children[PARENT].first().map(|c| c.key.clone());
+            assert_eq!(first.as_deref(), Some("PDFGOOD1"), "in the list, in_storage={in_storage}");
+            assert_eq!(s.main_file_of(PARENT).as_deref(), Some("PDFGOOD1"), "to open, in_storage={in_storage}");
+        });
+        r.select_article();
+        let shown = r.cx.read(|cx| r.view.read(cx).test_header_preview_page_top(0, cx));
+        assert!(shown.is_some(), "the preview at the top, in_storage={in_storage}");
+    }
+    r.state.update(r.cx, |s, cx| {
+        s.run_menu_action(MenuAction::OpenItemPrimary(PARENT.to_owned()), cx);
+        assert_eq!(s.active_tab, zn_ui_state::ActiveTab::Reader("PDFGOOD1".to_owned()));
     });
 }

@@ -4047,8 +4047,8 @@ fn open_primary_for_item(
         return;
     }
 
-    if let Some(ref pa) = item.primary_attachment {
-        st.open_attachment_replacing_new_tab(&pa.key, title, &item.key, tab_id, cx);
+    if let Some(main) = st.main_file_to_open(item) {
+        st.open_attachment_replacing_new_tab(&main, title, &item.key, tab_id, cx);
         return;
     }
 
@@ -4141,12 +4141,7 @@ fn open_semantic_hit(
         return;
     }
 
-    if let Some(att_key) = st
-        .items
-        .iter()
-        .find(|i| i.key == item_key)
-        .and_then(|i| i.primary_attachment.as_ref().map(|p| p.key.clone()))
-    {
+    if let Some(att_key) = st.main_file_of(item_key) {
         st.open_attachment_replacing_new_tab(&att_key, hit_title, item_key, tab_id, cx);
         return;
     }
@@ -4227,12 +4222,7 @@ fn open_fulltext_hit(
         return;
     }
 
-    if let Some(att_key) = st
-        .items
-        .iter()
-        .find(|i| i.key == hit.key)
-        .and_then(|i| i.primary_attachment.as_ref().map(|p| p.key.clone()))
-    {
+    if let Some(att_key) = st.main_file_of(&hit.key) {
         st.open_attachment_replacing_new_tab(&att_key, hit_title, &hit.key, tab_id, cx);
         return;
     }

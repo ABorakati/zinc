@@ -2922,8 +2922,7 @@ fn render_card_row(
                         .get(index)
                         .filter(|it| it.key == key_click)
                         .or_else(|| st.items.iter().find(|it| it.key == key_click))
-                        .and_then(|it| it.primary_attachment.as_ref())
-                        .map(|pa| pa.key.clone());
+                        .and_then(|it| st.main_file_to_open(it));
                     if let Some(pa_key) = pa_key {
                         st.open_attachment_tab(&pa_key, &title_dbl, &key_click, cx);
                     } else if let Some(url) = &webpage {
@@ -3251,7 +3250,8 @@ fn render_action_strip(
                     move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
                         cx.stop_propagation();
                         state_open.update(cx, |st, cx| {
-                            st.open_attachment_tab(&att_key, &it_title, &it_key, cx);
+                            let main = st.main_file_of(&it_key);
+                            st.open_attachment_tab(main.as_ref().unwrap_or(&att_key), &it_title, &it_key, cx);
                         });
                     },
                 ));

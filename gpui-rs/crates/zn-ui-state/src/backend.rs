@@ -3086,8 +3086,8 @@ impl AppState {
                 .map(|c| c.title.clone())
                 .unwrap_or_default();
             Some((wanted.to_owned(), att_title))
-        } else if let Some(pa) = item.and_then(|i| i.primary_attachment.as_ref()) {
-            Some((pa.key.clone(), String::new()))
+        } else if let Some(main) = item.and_then(|i| self.main_file_to_open(i)) {
+            Some((main, String::new()))
         } else if let Some(c) = detail.and_then(|d| readable_child_attachment(&d.children)) {
             Some((c.key.clone(), c.title.clone()))
         } else {
@@ -3495,6 +3495,8 @@ impl AppState {
                         self.bump_items_revision();
                     }
                     if parent_selected {
+                        let mut parent_detail = parent_detail;
+                        self.find_files(&mut parent_detail.children);
                         self.selected_detail = Some(parent_detail);
                     }
                 }
@@ -3507,6 +3509,8 @@ impl AppState {
 
         self.update_item_summary_in_place(key, &detail);
         if self.primary_selected.as_deref() == Some(key) {
+            let mut detail = detail;
+            self.find_files(&mut detail.children);
             self.selected_detail = Some(detail);
         }
         let affects_membership =
@@ -4612,6 +4616,32 @@ impl AppState {
                 false
             }
         }
+    }
+
+    /// [`find_files_to_choose_from`] in this library.
+    fn find_files(&self, children: &mut [ChildSummary]) {
+        find_files_to_choose_from(&*self.db, &self.db_path, self.attachments_base_dir.as_deref(), children);
+    }
+
+    /// The attachment to open for an item of the list. The list does not look at the disk, so when the item has several
+    /// files this may be another one than its `primary_attachment`: one of the same type that exists.
+    pub fn main_file_to_open(&self, item: &ItemSummary) -> Option<String> {
+        let main = item.primary_attachment.as_ref()?;
+        let other = (item.attachment_count > 1)
+            .then(|| get_item_detail(&*self.db, &item.key).ok().flatten())
+            .flatten()
+            .and_then(|mut detail| {
+                self.find_files(&mut detail.children);
+                crate::attachment_kind::primary_attachment(&detail.children)
+                    .filter(|c| c.content_type.as_deref() == Some(main.content_type.as_str()))
+                    .map(|c| c.key.clone())
+            });
+        Some(other.unwrap_or_else(|| main.key.clone()))
+    }
+
+    /// [`Self::main_file_to_open`] for the listed item `item_key`.
+    pub fn main_file_of(&self, item_key: &str) -> Option<String> {
+        self.items.iter().find(|i| i.key == item_key).and_then(|i| self.main_file_to_open(i))
     }
 
     /// The local file of attachment `att_key`, without its web address. Reads the item's fields
@@ -6517,8 +6547,8 @@ impl AppState {
             MenuAction::RestoreItems(keys) => self.set_items_deleted(&keys, false, cx),
             MenuAction::OpenItemPrimary(k) => {
                 if let Some(item) = self.items.iter().find(|i| i.key == k).cloned() {
-                    if let Some(att) = item.primary_attachment {
-                        self.open_attachment_tab(&att.key, &item.title, &item.key, cx);
+                    if let Some(att_key) = self.main_file_to_open(&item) {
+                        self.open_attachment_tab(&att_key, &item.title, &item.key, cx);
                     }
                 }
             }
@@ -8006,6 +8036,29 @@ fn resolve_attachment_path_in(
     resolve_attachment_path_in_checked(db, db_path, attachments_base_dir, att_key)
         .ok()
         .flatten()
+}
+
+/// Completes `has_file` for an item with several files, so that its main file is one that exists: a file can also be in
+/// the storage folder, or its path can be relative. The disk is asked only when there is a choice.
+fn find_files_to_choose_from(
+    db: &dyn SqlBackend,
+    db_path: &str,
+    attachments_base_dir: Option<&str>,
+    children: &mut [ChildSummary],
+) {
+    #[cfg(target_arch = "wasm32")]
+    let _ = (db, db_path, attachments_base_dir, children);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let is_file = |c: &ChildSummary| c.item_type == "attachment" && c.link_mode.as_deref() != Some("linked_url");
+        if children.iter().filter(|c| is_file(c)).count() < 2 {
+            return;
+        }
+        for child in children.iter_mut().filter(|c| is_file(c) && !c.has_file) {
+            let path = resolve_attachment_path_in(db, db_path, attachments_base_dir, &child.key);
+            child.has_file = zn_db::db::attachments::file_exists(path.as_deref());
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
