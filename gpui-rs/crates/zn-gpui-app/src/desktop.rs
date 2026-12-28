@@ -117,8 +117,66 @@ fn defer_in_active_window(cx: &mut App, f: impl FnOnce(&mut Window, &mut App) + 
     });
 }
 
+/// Minimize `window` and tell `state` that the main window is now in the tray, so watched
+/// documents wait until it is shown again. Shared by the close button and `HideApp`.
+fn minimize_main_window_to_tray_with(
+    window: &mut Window,
+    state: &gpui::Entity<AppState>,
+    minimize: impl FnOnce(&mut Window),
+    cx: &mut App,
+) {
+    minimize(window);
+    let open = open_main_window_count(cx);
+    state.update(cx, |st, _| st.set_main_windows(open, Some(true)));
+}
+
+fn minimize_main_window_to_tray(
+    window: &mut Window,
+    state: &gpui::Entity<AppState>,
+    cx: &mut App,
+) {
+    minimize_main_window_to_tray_with(window, state, |window| window.minimize_window(), cx);
+}
+
+/// Hide every main window on Windows and Linux: save pending edits, then send windows with an
+/// active tray icon through [`minimize_main_window_to_tray_with`] and minimize the rest so there
+/// is always a way back (including on Wayland).
+#[cfg(not(target_os = "macos"))]
+#[doc(hidden)]
+pub fn hide_all_main_windows_with(
+    cx: &mut App,
+    tray_active_for: impl Fn(&ZincApp) -> bool,
+    mut minimize: impl FnMut(&mut Window),
+) {
+    let windows: Vec<gpui::WindowHandle<ZincApp>> = cx
+        .windows()
+        .into_iter()
+        .filter_map(|w| w.downcast::<ZincApp>())
+        .collect();
+    for win in windows {
+        let _ = win.update(cx, |view, window, cx| {
+            view.flush_pending_edits(cx);
+            if tray_active_for(view) {
+                let state = view.state.clone();
+                minimize_main_window_to_tray_with(window, &state, &mut minimize, cx);
+            } else {
+                minimize(window);
+            }
+        });
+    }
+}
+
 pub fn register_window_menu_actions(cx: &mut App) {
-    cx.on_action(|_: &HideApp, cx| cx.hide());
+    cx.on_action(|_: &HideApp, cx| {
+        #[cfg(target_os = "macos")]
+        cx.hide();
+        #[cfg(not(target_os = "macos"))]
+        cx.defer(|cx| {
+            hide_all_main_windows_with(cx, ZincApp::has_active_tray, |window| {
+                window.minimize_window();
+            });
+        });
+    });
     cx.on_action(|_: &HideOtherApps, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAllApps, cx| cx.unhide_other_apps());
     cx.on_action(|_: &MinimizeActiveWindow, cx| {
@@ -1421,9 +1479,7 @@ fn wire_main_window(
                 let watching = !cfg!(target_os = "macos")
                     && state_close.read(cx).watches_while_closed();
                 let minimize_to_tray = |window: &mut Window, cx: &mut App| {
-                    window.minimize_window();
-                    let open = open_main_window_count(cx);
-                    state_close.update(cx, |st, _| st.set_main_windows(open, Some(true)));
+                    minimize_main_window_to_tray(window, &state_close, cx);
                 };
 
                 match bg_mode {
@@ -3792,6 +3848,44 @@ mod tests {
             crate::apply_app_shortcuts(cx, &shortcuts);
             assert_eq!(keys(&HideApp, cx), ["cmd-h"]);
             assert!(keys(&MinimizeActiveWindow, cx).is_empty());
+        });
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[gpui::test]
+    fn hide_and_minimize_keys_work_and_user_shortcuts_win(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let os = if cfg!(target_os = "windows") {
+                gpui::OperatingSystem::Windows
+            } else {
+                gpui::OperatingSystem::Linux
+            };
+            let keys = |action: &dyn gpui::Action, cx: &App| -> Vec<String> {
+                cx.key_bindings()
+                    .borrow()
+                    .bindings_for_action(action)
+                    .flat_map(|b| b.keystrokes())
+                    .map(|k| k.inner().unparse(os))
+                    .collect()
+            };
+            let mut shortcuts = zn_ui_state::ShortcutRegistry::new();
+            crate::apply_app_shortcuts(cx, &shortcuts);
+            assert_eq!(keys(&HideApp, cx), ["ctrl-h"]);
+            assert_eq!(keys(&MinimizeActiveWindow, cx), ["ctrl-m"]);
+            assert!(keys(&HideOtherApps, cx).is_empty());
+
+            // A key the person gives to one of Zinc's commands is theirs.
+            let saved = [("tabs.close".to_owned(), vec!["ctrl-m".to_owned()])].into();
+            shortcuts = zn_ui_state::ShortcutRegistry::from_overrides(&saved);
+            crate::apply_app_shortcuts(cx, &shortcuts);
+            assert_eq!(keys(&HideApp, cx), ["ctrl-h"]);
+            assert!(keys(&MinimizeActiveWindow, cx).is_empty());
+
+            let saved = [("tabs.close".to_owned(), vec!["ctrl-h".to_owned()])].into();
+            shortcuts = zn_ui_state::ShortcutRegistry::from_overrides(&saved);
+            crate::apply_app_shortcuts(cx, &shortcuts);
+            assert!(keys(&HideApp, cx).is_empty());
+            assert_eq!(keys(&MinimizeActiveWindow, cx), ["ctrl-m"]);
         });
     }
 

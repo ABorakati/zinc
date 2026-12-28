@@ -152,7 +152,7 @@ The defaults are Zotero's. Press `Ctrl+/` (or choose **Tools > Keyboard Shortcut
 | `Ctrl+,` | Settings |
 | `Ctrl+/` | Keyboard Shortcuts |
 
-On a Mac, `Cmd+H` hides Zinc, `Cmd+Option+H` hides the other apps, and `Cmd+M` minimizes the window. These keys are fixed, but if you give one of them to a command under Settings > Shortcuts, the command gets it.
+On a Mac, `Cmd+H` hides Zinc, `Cmd+Option+H` hides the other apps, and `Cmd+M` minimizes the window. On Windows and Linux, `Ctrl+H` minimizes all Zinc windows, and `Ctrl+M` minimizes only the one you are in. Zinc has no key there for hiding the other apps: Windows has `Win+Home` for that, and Linux desktops have their own. If you give any of these keys to a command under Settings > Shortcuts, the command gets it.
 
 You can change any of these under Settings > Shortcuts. Add by Identifier does not use `Ctrl+Shift+I`, because Zotero uses that key for Import.
 

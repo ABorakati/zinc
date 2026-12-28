@@ -1954,7 +1954,7 @@ pub const ALL_SHORTCUTS: &[ShortcutEntry] = &[
     ShortcutEntry {
         group: "Window / Layout",
         label: "Hide Zinc / hide the other apps",
-        keys: "Cmd+H / Cmd+Alt+H",
+        keys: "Cmd+H / Cmd+Option+H",
         keywords: "hide app others mac",
     },
     #[cfg(target_os = "macos")]
@@ -1963,6 +1963,20 @@ pub const ALL_SHORTCUTS: &[ShortcutEntry] = &[
         label: "Minimize the window",
         keys: "Cmd+M",
         keywords: "minimize dock window mac",
+    },
+    #[cfg(all(not(target_os = "macos"), not(target_arch = "wasm32")))]
+    ShortcutEntry {
+        group: "Window / Layout",
+        label: "Hide Zinc",
+        keys: "Ctrl+H",
+        keywords: "hide minimize tray window",
+    },
+    #[cfg(all(not(target_os = "macos"), not(target_arch = "wasm32")))]
+    ShortcutEntry {
+        group: "Window / Layout",
+        label: "Minimize the window",
+        keys: "Ctrl+M",
+        keywords: "minimize taskbar window",
     },
 ];
 

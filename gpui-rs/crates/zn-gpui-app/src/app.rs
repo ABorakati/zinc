@@ -137,14 +137,21 @@ pub fn app_key_bindings(registry: &ShortcutRegistry, cx: &App) -> Vec<KeyBinding
     out
 }
 
-/// The keys every Mac app has, without those the person gave to one of Zinc's commands.
-#[cfg(target_os = "macos")]
+/// Standard hide and minimize keys for this desktop OS, without those the person gave to one of
+/// Zinc's commands. `wasm32` gets none.
+#[cfg(not(target_arch = "wasm32"))]
 fn system_key_bindings(registry: &ShortcutRegistry, cx: &App) -> Vec<KeyBinding> {
-    use crate::desktop::{HideApp, HideOtherApps, MinimizeActiveWindow};
-    let keys: [(&str, Box<dyn Action>); 3] = [
+    use crate::desktop::{HideApp, MinimizeActiveWindow};
+    #[cfg(target_os = "macos")]
+    let keys: Vec<(&str, Box<dyn Action>)> = vec![
         ("cmd-h", Box::new(HideApp)),
-        ("alt-cmd-h", Box::new(HideOtherApps)),
+        ("alt-cmd-h", Box::new(crate::desktop::HideOtherApps)),
         ("cmd-m", Box::new(MinimizeActiveWindow)),
+    ];
+    #[cfg(not(target_os = "macos"))]
+    let keys: Vec<(&str, Box<dyn Action>)> = vec![
+        ("ctrl-h", Box::new(HideApp)),
+        ("ctrl-m", Box::new(MinimizeActiveWindow)),
     ];
     keys.into_iter()
         .filter(|(keys, _)| {
@@ -154,7 +161,7 @@ fn system_key_bindings(registry: &ShortcutRegistry, cx: &App) -> Vec<KeyBinding>
         .collect()
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_arch = "wasm32")]
 fn system_key_bindings(_registry: &ShortcutRegistry, _cx: &App) -> Vec<KeyBinding> {
     Vec::new()
 }
@@ -420,7 +427,7 @@ impl Render for StatusTooltip {
 const MAX_INACTIVE_PDF_LRU: usize = 8;
 
 pub struct ZincApp {
-    state: Entity<AppState>,
+    pub(crate) state: Entity<AppState>,
     top_bar: Entity<TopBarView>,
     sidebar: Entity<SidebarView>,
     items_pane: Entity<ItemsPaneView>,

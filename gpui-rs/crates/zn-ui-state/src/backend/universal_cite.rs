@@ -856,6 +856,12 @@ impl AppState {
         );
     }
 
+    /// Whether the main window is currently marked as minimized to the system tray.
+    #[doc(hidden)]
+    pub fn main_window_in_tray(&self) -> bool {
+        self.main_window_in_tray
+    }
+
     /// Tell how many main windows are open now and, when that changed, whether the first one is in
     /// the tray. Without one that anybody can see, documents the user did not allow to be refreshed
     /// then have to wait.
