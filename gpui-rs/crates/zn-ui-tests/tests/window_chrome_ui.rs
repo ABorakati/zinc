@@ -236,11 +236,21 @@ fn close_window_action_runs_close_request_before_removing_window(cx: &mut TestAp
         "CloseWindow action must keep the window open when close_request returns false"
     );
 
+    // "Close Window" in the menu bar runs the same checks.
+    r.cx.update(|window, cx| {
+        zn_gpui_app::desktop::register_window_menu_actions(cx);
+        window.activate_window();
+    });
+    r.focus_app();
+    r.cx.dispatch_action(zn_gpui_app::desktop::CloseActiveWindow);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(r.cx.windows().len(), 1);
+
     // 3. Flipping allow=true lets CloseWindow remove the window after running close_request.
     allow.store(true, Ordering::SeqCst);
     r.focus_app();
     r.cx.simulate_click(close_bounds.center(), Modifiers::default());
-    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
     assert!(
         r.cx.windows().is_empty(),
         "window must be removed once close_request returns true"

@@ -7,6 +7,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ## [Unreleased]
 
 ### Fixed
+- **Hide and minimize with the keyboard on macOS:** `Cmd+H` now hides Zinc, `Option+Cmd+H` hides the other apps, and `Cmd+M` minimizes the window. The menu entries were there, but had no shortcuts. **Minimize**, **Zoom** and **Close Window** in the menu bar did nothing and now work, and the menu bar shows a shortcut you change in Settings right away.
 - **Preview after renaming a file:** the preview of a PDF or picture in the item pane went blank after **Rename File…**, **Rename from Metadata** or a move, because it still looked for the old file.
 - **Files used by two attachments:** Zinc no longer renames or moves a file that an attachment in the Trash also uses. That attachment lost its file, so restoring it did not bring the file back.
 - **Timers of plugins (#65, @MDrueke):** when two plugins wait for a timer at the same time, both now get it. Before, the second plugin could take the place of the first one's timer, which then never came.

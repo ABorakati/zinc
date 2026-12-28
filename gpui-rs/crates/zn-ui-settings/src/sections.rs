@@ -1950,6 +1950,20 @@ pub const ALL_SHORTCUTS: &[ShortcutEntry] = &[
         keys: "Ctrl+Alt+N",
         keywords: "window new second",
     },
+    #[cfg(target_os = "macos")]
+    ShortcutEntry {
+        group: "Window / Layout",
+        label: "Hide Zinc / hide the other apps",
+        keys: "Cmd+H / Cmd+Alt+H",
+        keywords: "hide app others mac",
+    },
+    #[cfg(target_os = "macos")]
+    ShortcutEntry {
+        group: "Window / Layout",
+        label: "Minimize the window",
+        keys: "Cmd+M",
+        keywords: "minimize dock window mac",
+    },
 ];
 
 pub fn query_tokens(query: &str) -> Vec<String> {
