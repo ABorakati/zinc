@@ -19,7 +19,7 @@ Reviews here happen in spare time, so a pull request has to arrive with its own 
 3. **Zinc's own style and crates.** Look for an existing helper, component, theme colour or test fixture first, and match the file you are in. A second way to do something that already exists will be sent back. [`rust-policy.md`](.agents/rules/rust-policy.md) says which crate new code belongs in.
 4. **No new dependency without a reason.** Use what the workspace already has. If you need a new crate, say what it does, why the standard library or an existing crate is not enough, its licence, how many crates it pulls in, what it adds to the program's size, and whether it works on `wasm32`. The same goes for a new feature flag of a large crate.
 5. **Tests that fail without your change, and proof that the rest still passes.** Give the results of the whole test suite, and of the [proofs](#proofs) if you touch a rule or `unsafe` code that has one. See [Tests](#tests).
-6. **Numbers for anything about speed, memory or size.** See [Benchmarks](#benchmarks).
+6. **Benchmarks for anything that could affect speed, memory or size,** also when that is not the goal of the change. See [Benchmarks](#benchmarks).
 7. **Pictures for anything you can see.** See [Screenshots and recordings](#screenshots-and-recordings).
 8. **All three systems and the browser edition.** Zinc runs on Windows, macOS, Linux and `wasm32`. Say which ones you ran it on. If you change a file in `gpui-rs/third_party/`, update its [README](gpui-rs/third_party/README.md).
 
@@ -54,9 +54,22 @@ CI runs the proofs and Miri when the code they cover changes, and mutation tests
 
 ### Benchmarks
 
+A change needs benchmarks when it touches code that runs in one of these places. If you think it makes no difference, a run that shows so is enough:
+
+| What a user waits for | How to measure it |
+|---|---|
+| Opening Zinc, scrolling, selecting papers, typing in the search box | Windows: `bun scripts/ui-bench.ts --db big.sqlite old\zinc-gpui.exe new\zinc-gpui.exe --runs 5` ([more](docs/developer-guide/testing.md)). Linux: `gpui-rs/scripts/ui_perf_bench.py --compare` |
+| Loading the library, search, duplicates, opening and searching a PDF, Reading View | `zinc-bench --synthetic 12000` |
+| Start-up time and memory | `zinc-bench --exe <zinc-gpui> --runs 5` |
+| Citations and bibliographies, also in Word | `zinc-cite-bench` |
+| Upgrading a library | `zinc-upgrade-bench` |
+| Work while Zinc is idle | Wake-ups and processor time per second, with the window open and untouched |
+| Anything else, such as sync or import | Time the action itself, and say how |
+
 - Measure before and after on the same computer, with nothing else running, in an optimised build. Give the middle of at least five runs and the range, and the command you used.
 - **Use a large library.** Much of what is instant with 50 items is slow with 12,000: `zinc-bench --synthetic 12000` makes one up. See [Running benchmarks](docs/developer-guide/building.md#running-benchmarks-zn-bench).
-- A change that makes something slower or bigger can still be right. Say so and give the numbers.
+- Look for what got worse, not only for what got better. A change that makes something slower or bigger can still be right. Say so and give the numbers.
+- A change that is only about speed needs a difference that a user could notice, or a clearly smaller load on the processor or the disk. Otherwise the simpler code stays.
 
 ### Screenshots and recordings
 
