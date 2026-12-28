@@ -6674,6 +6674,13 @@ impl Window {
     /// Dispatch a mouse, keyboard, or touch event on the window.
     #[profiling::function]
     pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
+        if !matches!(
+            event,
+            PlatformInput::MouseExited(_)
+                | PlatformInput::FileDrop(FileDropEvent::Exited | FileDropEvent::Ended)
+        ) {
+            cx.notify_input();
+        }
         #[cfg(feature = "profiler")]
         self.window_profiler.begin_input(event.kind_name());
         let update_count_before = self.invalidator.update_count();

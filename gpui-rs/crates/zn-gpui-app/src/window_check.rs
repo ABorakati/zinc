@@ -76,7 +76,14 @@ impl WindowCheck {
             let (mut next, mut seen) = (Next::Soon, self.news.seen());
             loop {
                 self.wait(next, seen).await;
-                seen = self.news.seen();
+                let next_seen = self.news.seen();
+                if next_seen != seen {
+                    // News woke a resting window: watch before `check` runs.
+                    // The regular 5 s check leaves `resting` alone so idle stays quiet.
+                    self.resting.store(false, Ordering::SeqCst);
+                    stall_monitor::set_resting(false);
+                }
+                seen = next_seen;
                 next = cx.update(&mut check);
             }
         })
@@ -204,6 +211,113 @@ mod tests {
         app.next.set(Next::Often);
         app.within(MINUTE, cx);
         assert!(!resting(), "work is under way");
+    }
+
+    #[gpui::test]
+    fn news_ends_the_rest_before_check_runs(cx: &mut TestAppContext) {
+        let news = Arc::new(WakeSignal::default());
+        let times = Rc::new(Cell::new(0));
+        let resting_in_check = Rc::new(Cell::new(true));
+        let holder: Rc<std::cell::RefCell<Option<Arc<WindowCheck>>>> = Rc::default();
+        let (check, _task) = cx.update(|cx| {
+            let check = WindowCheck::new(Arc::clone(&news), cx);
+            *holder.borrow_mut() = Some(Arc::clone(&check));
+            let (times, resting_in_check, holder) = (
+                Rc::clone(&times),
+                Rc::clone(&resting_in_check),
+                Rc::clone(&holder),
+            );
+            let task = Arc::clone(&check).run(
+                move |_| {
+                    times.set(times.get() + 1);
+                    if let Some(c) = holder.borrow().as_ref() {
+                        resting_in_check.set(c.resting.load(Ordering::SeqCst));
+                    }
+                    Next::WhenUsed
+                },
+                cx,
+            );
+            (check, task)
+        });
+        let step = Duration::from_millis(10);
+        let advance = |time: Duration, cx: &mut TestAppContext| {
+            for _ in 0..time.as_millis() / step.as_millis() {
+                cx.executor().advance_clock(step);
+                cx.run_until_parked();
+            }
+        };
+        advance(MINUTE, cx);
+        assert!(check.resting.load(Ordering::SeqCst));
+
+        // A regular 5 s check leaves the monitor resting.
+        times.set(0);
+        resting_in_check.set(false);
+        for _ in 0..1000 {
+            if times.get() > 0 {
+                break;
+            }
+            cx.executor().advance_clock(step);
+            cx.run_until_parked();
+        }
+        assert!(times.get() > 0, "regular check should run");
+        assert!(resting_in_check.get(), "an idle check does not wake the monitor");
+        assert!(check.resting.load(Ordering::SeqCst));
+
+        // News wakes the monitor before check() runs, then rests again afterwards.
+        times.set(0);
+        resting_in_check.set(true);
+        news.raise();
+        cx.run_until_parked();
+        assert_eq!(times.get(), 1);
+        assert!(!resting_in_check.get(), "news wakes the monitor before check runs");
+        assert!(
+            check.resting.load(Ordering::SeqCst),
+            "and rests again when check returns WhenUsed"
+        );
+    }
+
+    #[gpui::test]
+    fn input_from_any_window_ends_the_rest(cx: &mut TestAppContext) {
+        let app = Checked::start(cx);
+        let resting = || app.check.resting.load(Ordering::SeqCst);
+        let second = cx.add_window(|_, _| gpui::EmptyView);
+        let _sub = cx.update(|cx| {
+            let check = Arc::clone(&app.check);
+            cx.observe_input(move || check.used())
+        });
+        app.within(MINUTE, cx);
+        assert!(resting());
+
+        // Leaving the window does not count as use.
+        cx.update(|cx| {
+            let _ = second.update(cx, |_, window, cx| {
+                window.dispatch_event(
+                    gpui::PlatformInput::MouseExited(gpui::MouseExitEvent::default()),
+                    cx,
+                )
+            });
+        });
+        cx.run_until_parked();
+        assert!(resting());
+
+        // A click in another window wakes the monitor even without changing AppState.
+        cx.update(|cx| {
+            let _ = second.update(cx, |_, window, cx| {
+                window.dispatch_event(
+                    gpui::PlatformInput::MouseDown(gpui::MouseDownEvent::default()),
+                    cx,
+                )
+            });
+        });
+        cx.run_until_parked();
+        assert!(!resting());
+
+        // A native menu action also counts as use.
+        app.within(MINUTE, cx);
+        assert!(resting());
+        cx.update(|cx| cx.dispatch_action(&gpui::NoAction));
+        cx.run_until_parked();
+        assert!(!resting());
     }
 
     #[gpui::test]

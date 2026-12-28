@@ -398,7 +398,7 @@ impl Render for StatusTooltip {
 const MAX_INACTIVE_PDF_LRU: usize = 8;
 
 pub struct ZincApp {
-    state: Entity<AppState>,
+    pub(crate) state: Entity<AppState>,
     top_bar: Entity<TopBarView>,
     sidebar: Entity<SidebarView>,
     items_pane: Entity<ItemsPaneView>,

@@ -2664,6 +2664,15 @@ fn finish_startup_with_state(
             let check_obs = window_check.clone();
             let check_scroll = window_check.clone();
             zn_ui_theme::on_scroll_activity(move || check_scroll.used());
+            let check_input = window_check.clone();
+            cx.observe_input(move || check_input.used()).detach();
+            let check_new_win = window_check.clone();
+            cx.observe_new(move |app: &mut ZincApp, _, cx| {
+                let check_obs = check_new_win.clone();
+                cx.observe(&app.state, move |_, _, _| check_obs.used())
+                    .detach();
+            })
+            .detach();
             cx.observe(&app_state, move |_state, cx| {
                 check_obs.used();
                 if panel_sync_scheduled.replace(true) {
@@ -3096,6 +3105,7 @@ pub fn run(first_picture_drawn: Option<extern "C" fn()>) {
             let quit_flag_app = explicit_quit.clone();
             cx.on_app_quit(move |_cx| {
                 quit_flag_app.store(true, std::sync::atomic::Ordering::SeqCst);
+                crate::stall_monitor::set_resting(false);
                 zn_ui_reader::session_and_ops::flush_reader_sessions_now();
                 async {}
             })
