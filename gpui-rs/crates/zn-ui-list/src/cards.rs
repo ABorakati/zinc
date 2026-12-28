@@ -3732,7 +3732,7 @@ fn render_card_child_row(
     let focus_c = focus_handle.clone();
     let sel_child_c = selected_child.clone();
     let (state_menu, focus_menu, sel_child_menu) = (state.clone(), focus_handle.clone(), selected_child.clone());
-    let (p_key_menu, child_menu) = (parent_key.to_owned(), child.clone());
+    let (p_key_menu, child_menu, child_open) = (parent_key.to_owned(), child.clone(), child.clone());
     let row_id: SharedString = format!("card-child-{parent_index}-{child_index}-{row_idx}").into();
 
     let kind_subtitle = if is_attachment {
@@ -3790,7 +3790,7 @@ fn render_card_child_row(
                     cx,
                 );
                 if ev.click_count() >= 2 && child_type == "attachment" {
-                    st.open_attachment_tab(&child_key, &child_title, &p_key, cx);
+                    st.open_child(&p_key, &child_title, &child_open, cx);
                 }
             });
         })
@@ -3864,7 +3864,7 @@ fn render_card_child_row(
 
     if is_attachment {
         let state_open = state.clone();
-        let open_key = child.key.clone();
+        let open_child = child.clone();
         let open_title = label;
         let open_parent = parent_key.to_owned();
         inner = inner.child(
@@ -3885,7 +3885,7 @@ fn render_card_child_row(
                 .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
                     cx.stop_propagation();
                     state_open.update(cx, |st, cx| {
-                        st.open_attachment_tab(&open_key, &open_title, &open_parent, cx);
+                        st.open_child(&open_parent, &open_title, &open_child, cx);
                     });
                 })
                 .child(icon(

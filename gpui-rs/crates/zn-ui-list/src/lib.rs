@@ -683,17 +683,19 @@ impl ItemsPaneView {
             .and_then(|(parent_key, child_key)| trash_keys::row_after_removal(st, parent_key, child_key));
     }
 
-    /// After "Move to Trash" in the menu of the selected attachment or note, selects its neighbour, also in the item pane.
+    /// When the selected attachment or note is gone, selects its neighbour in the list. The item pane follows only after
+    /// "Move to Trash" in the menu of that row: a removal in the item pane or by a sync leaves the pane where it is.
     fn select_after_removal(&self, state: &Entity<AppState>, cx: &mut App) {
         let before = self.selected_child_key();
         self.reconcile_selected_child(state.read(cx));
         let Some((parent_key, child_key)) = self.selected_child.borrow().clone() else {
             return;
         };
-        if before.as_ref() == Some(&child_key) {
+        if before.as_ref() == Some(&child_key) || state.read(cx).extra.trashed_child != before {
             return;
         }
         state.update(cx, |st, cx| {
+            st.extra.trashed_child = None;
             let kind = st.item_children[&parent_key].iter().find(|c| c.key == child_key).map(|c| c.item_type.clone());
             if let Some(kind) = kind
                 && let Some(at) = st.items.iter().position(|item| item.key == parent_key)
@@ -1229,10 +1231,14 @@ impl ItemsPaneView {
         );
         let child = self.selected_child.borrow().clone();
         self.state.update(cx, |st, cx| {
-            // The attachment or note selected below an item has a menu of its own, but not after Select All.
+            // The attachment or note selected below an item has a menu of its own, but not after Select All or while
+            // the list does not show it.
             if let Some((parent_key, child_key)) = child
                 && st.selected_keys.len() <= 1
+                && !st.fulltext_results_shown()
+                && !st.is_semantic_results_mode()
                 && let Some(index) = st.items.iter().position(|it| it.key == parent_key)
+                && visible_item_indices(st).contains(&index)
                 && let Some(child) = st
                     .item_children
                     .get(&parent_key)
@@ -1357,7 +1363,7 @@ impl ItemsPaneView {
                 };
                 if child.item_type == "attachment" {
                     let title = crate::groups::child_label(&child);
-                    st.open_attachment_tab(&child.key, &title, &parent_key, cx);
+                    st.open_child(&parent_key, &title, &child, cx);
                 } else if let Some(idx) = st.items.iter().position(|it| it.key == parent_key) {
                     let mode = st.view_mode;
                     st.editing_note_key = None;

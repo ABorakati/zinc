@@ -845,6 +845,7 @@ mod native {
                 })
                 .filter(|path| Path::new(path).exists())
                 .or_else(|| self.resolve_attachment_path_and_url(key).0)
+                .filter(|path| Path::new(path).exists())
             else {
                 self.toast(
                     "This attachment has no file on this computer",

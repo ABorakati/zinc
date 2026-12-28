@@ -19,7 +19,10 @@ fn entry(label: impl Into<String>, icon: &str, disabled: bool, action: MenuActio
         icon: Some(icon.to_owned()),
         shortcut: None,
         checked: false,
-        danger: matches!(action, MenuAction::MoveItemsToTrash(_) | MenuAction::ConfirmDeletePermanently(_)),
+        danger: matches!(
+            action,
+            MenuAction::Extra(ExtraAction::TrashChild(_)) | MenuAction::ConfirmDeletePermanently(_)
+        ),
         disabled,
         action,
     }
@@ -30,7 +33,6 @@ impl AppState {
     pub fn child_menu(&self, parent_key: &str, tab_title: &str, child: &ChildSummary) -> Vec<PopupMenuItem> {
         let in_trash = self.view == LibraryView::Trash;
         let read_only = self.is_active_library_readonly();
-        let keys = vec![child.key.clone()];
         let mut menu = Vec::new();
         if child.item_type == "attachment" {
             let (path, url) = self.resolve_attachment_path_and_url(&child.key);
@@ -43,9 +45,9 @@ impl AppState {
             menu.push(PopupMenuItem::Separator);
         }
         menu.push(if in_trash {
-            entry("Delete Permanently…", "trash-2", read_only, MenuAction::ConfirmDeletePermanently(keys))
+            entry("Delete Permanently…", "trash-2", read_only, MenuAction::ConfirmDeletePermanently(vec![child.key.clone()]))
         } else {
-            entry("Move to Trash", "trash-2", read_only, MenuAction::MoveItemsToTrash(keys))
+            entry("Move to Trash", "trash-2", read_only, MenuAction::Extra(ExtraAction::TrashChild(child.key.clone())))
         });
         menu
     }
@@ -59,7 +61,7 @@ impl AppState {
         path: Option<&str>,
         in_trash: bool,
     ) {
-        // The browser version keeps its files in a folder that only Zinc can read.
+        // The browser version keeps its files in a folder that only Zinc can read, and cannot rename or move them.
         let desktop = !cfg!(target_arch = "wasm32");
         let on_disk = path.is_some_and(|path| !desktop || Path::new(path).exists());
         let is_page = is_web_snapshot_content_type(child.content_type.as_deref().unwrap_or(""));
@@ -89,7 +91,7 @@ impl AppState {
                 MenuAction::ShowAttachmentFile(keys.clone()),
             ));
         }
-        if !in_trash {
+        if desktop && !in_trash {
             let disabled = !on_disk || self.is_active_library_readonly();
             menu.push(PopupMenuItem::Separator);
             menu.push(entry(
@@ -107,6 +109,17 @@ impl AppState {
             if child.link_mode.as_deref() == Some("linked_file") {
                 menu.push(entry("Move into Zinc", "file-input", disabled, MenuAction::ConvertAttachmentToStored(keys)));
             }
+        }
+    }
+
+    /// Open `child`, an attachment of `parent_key`: a web link in the browser, a file in a tab or in its default app.
+    pub fn open_child(&mut self, parent_key: &str, tab_title: &str, child: &ChildSummary, cx: &mut Context<Self>) {
+        if child.link_mode.as_deref() != Some("linked_url") {
+            self.open_attachment_tab(&child.key, tab_title, parent_key, cx);
+        } else if let Some(url) = self.resolve_attachment_path_and_url(&child.key).1 {
+            self.open_link(&url, cx);
+        } else {
+            self.toast("No attachment or link to open", None, ToastKind::Info, cx);
         }
     }
 

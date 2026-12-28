@@ -762,7 +762,26 @@ fn each_attachment_has_one_card_with_its_own_menu(cx: &mut TestAppContext) {
             }
             other => panic!("{other:?}"),
         }
+        s.open_dialog = None;
     });
+    r.settle();
+
+    // "Move to Trash" removes this attachment only.
+    let more = r.show("ip-att-more-ATTMORE7");
+    r.cx.simulate_click(more, Modifiers::default());
+    r.state.update(r.cx, |s, cx| {
+        let children = s.item_children.get(PARENT).map(Vec::len);
+        let menu = s.open_menu.take().expect("the menu").items;
+        let Some(PopupMenuItem::Action { label, action, .. }) = menu.into_iter().last() else { panic!("no entry") };
+        assert_eq!(label, "Move to Trash");
+        s.run_menu_action(action, cx);
+        assert!(s.items.iter().any(|i| i.key == PARENT));
+        if let Some(before) = children {
+            assert_eq!(s.item_children[PARENT].len(), before - 1);
+        }
+    });
+    r.settle();
+    assert!(r.cx.debug_bounds("ip-att-more-ATTMORE7").is_none(), "its card is gone");
 }
 
 #[gpui::test]

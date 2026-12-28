@@ -7,7 +7,7 @@ use gpui::{
 use zn_base::traits::{SqlBackend as _, SqlValue};
 use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 use zn_ui_list::ItemsPaneView;
-use zn_ui_state::{AppState, GroupBy, LibraryView, MenuAction, PopupMenuItem, ViewMode};
+use zn_ui_state::{AppState, GroupBy, LibraryView, MenuAction, PopupMenuItem, QuickSearchMode, ViewMode};
 
 const ITEM: &str = "PARENT01";
 
@@ -129,6 +129,28 @@ impl Rig<'_> {
         self.take_menu()
     }
 
+    /// The middle of the last row below the article.
+    fn last_row(&mut self, selector: &'static str) -> gpui::Point<gpui::Pixels> {
+        self.cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        self.cx.debug_bounds(selector).expect("the row").center()
+    }
+
+    /// The web addresses that Zinc opens in the browser from now on.
+    fn capture_urls(&mut self) -> Arc<Mutex<Vec<String>>> {
+        let opened: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = opened.clone();
+        self.state.update(self.cx, |s, _| {
+            s.extra.url_open_hook = Some(Arc::new(move |url: &str| {
+                seen.lock().unwrap().push(url.to_owned());
+                Ok(())
+            }));
+        });
+        opened
+    }
+
     fn run(&mut self, menu: Vec<(String, bool, MenuAction)>, label: &str) {
         let action = menu.into_iter().find(|e| e.0 == label).expect(label).2;
         self.state.update(self.cx, |s, cx| s.run_menu_action(action, cx));
@@ -142,16 +164,20 @@ fn usable(menu: &[(String, bool, MenuAction)]) -> Vec<(&str, bool)> {
 
 fn a_right_click_opens_the_menu_of_the_row(cx: &mut TestAppContext, mode: ViewMode, selector: &'static str) {
     let mut r = rig(cx, mode);
-    let last = r.children().pop().expect("a row");
     assert_eq!(r.selected(), None);
-    // The rows share their selector: this finds the last one.
-    let row = r.cx.debug_bounds(selector).expect("the row").center();
-    r.cx.simulate_mouse_down(row, MouseButton::Right, Modifiers::default());
-    r.cx.simulate_mouse_up(row, MouseButton::Right, Modifiers::default());
-    assert_eq!(r.selected().as_deref(), Some(last.as_str()));
-    let menu = r.take_menu();
-    assert!(menu.iter().all(|e| format!("{:?}", e.2).contains(&last)), "{menu:?}");
-    assert!(menu.iter().any(|e| e.0 == "Move to Trash"), "{menu:?}");
+    // The rows share their selector, which finds the last one: first the note, then an attachment.
+    for is_note in [true, false] {
+        let last = r.children().pop().expect("a row");
+        assert_eq!(last == "NOTE0001", is_note);
+        let row = r.last_row(selector);
+        r.cx.simulate_mouse_down(row, MouseButton::Right, Modifiers::default());
+        r.cx.simulate_mouse_up(row, MouseButton::Right, Modifiers::default());
+        assert_eq!(r.selected().as_deref(), Some(last.as_str()));
+        let menu = r.take_menu();
+        assert!(format!("{:?}", menu.last().expect("an entry").2).contains(&last), "{menu:?}");
+        assert_eq!(menu.iter().any(|e| e.0 == "Open"), !is_note, "{menu:?}");
+        r.run(menu, "Move to Trash");
+    }
 }
 
 #[gpui::test]
@@ -254,4 +280,140 @@ fn rename_file_asks_with_the_current_name(cx: &mut TestAppContext) {
         }
         other => panic!("{other:?}"),
     }
+}
+
+#[gpui::test]
+fn after_the_last_row_the_one_above_it_is_selected(cx: &mut TestAppContext) {
+    let mut r = rig(cx, ViewMode::Table);
+    let mut left = r.children();
+    r.select(&left[3].clone());
+    // One row after the other from the end, until the article has none.
+    while let Some(key) = left.pop() {
+        assert_eq!(r.selected().as_ref(), Some(&key));
+        let menu = r.menu_of(&key);
+        r.run(menu, "Move to Trash");
+        assert_eq!(r.selected().as_ref(), left.last());
+        r.cx.read(|cx| assert!(r.state.read(cx).items.iter().any(|i| i.key == ITEM)));
+    }
+}
+
+/// `Shift+F10` never opens the menu of a note that `hide` took out of the list.
+fn a_hidden_row_has_no_menu(cx: &mut TestAppContext, hide: fn(&mut AppState, &mut gpui::Context<AppState>)) {
+    let mut r = rig(cx, ViewMode::Table);
+    assert_eq!(usable(&r.menu_of("NOTE0001")), [("Move to Trash", true)]);
+    r.state.update(r.cx, |s, cx| {
+        hide(s, cx);
+        s.bump_items_revision();
+        cx.notify();
+    });
+    r.cx.run_until_parked();
+    r.cx.simulate_keystrokes("shift-f10");
+    r.cx.run_until_parked();
+    let menu = r.state.update(r.cx, |s, _| format!("{:?}", s.open_menu.take().map(|menu| menu.items)));
+    assert!(!menu.contains("NOTE0001"), "{menu}");
+}
+
+#[gpui::test]
+fn a_row_in_a_collapsed_group_has_no_menu(cx: &mut TestAppContext) {
+    a_hidden_row_has_no_menu(cx, |s, cx| {
+        s.set_group_by(GroupBy::ItemType, cx);
+        s.collapsed_groups.insert("journalArticle".to_owned());
+    });
+}
+
+#[gpui::test]
+fn a_row_behind_the_full_text_results_has_no_menu(cx: &mut TestAppContext) {
+    a_hidden_row_has_no_menu(cx, |s, _| {
+        s.qmode = QuickSearchMode::Fulltext;
+        s.filter_query = "paper".into();
+    });
+}
+
+#[gpui::test]
+fn a_removal_outside_the_menu_leaves_the_item_pane_in_place(cx: &mut TestAppContext) {
+    let mut r = rig(cx, ViewMode::Table);
+    let before = r.children();
+    r.select("NOTE0001");
+    r.state.update(r.cx, |s, cx| {
+        s.pending_section_jump = None;
+        s.pending_attachment_jump = None;
+        // The trash button of the note in the item pane.
+        s.set_items_deleted(&["NOTE0001".to_owned()], true, cx);
+    });
+    r.cx.run_until_parked();
+    assert_eq!(r.selected().as_ref(), Some(&before[2]), "the list selects the row above");
+    r.cx.read(|cx| {
+        let s = r.state.read(cx);
+        assert!(s.pending_section_jump.is_none() && s.pending_attachment_jump.is_none());
+    });
+}
+
+#[gpui::test]
+fn in_the_trash_the_menu_ends_with_delete_permanently(cx: &mut TestAppContext) {
+    let r = rig(cx, ViewMode::Table);
+    r.state.update(r.cx, |s, _| {
+        s.view = LibraryView::Trash;
+        let pdf = s.item_children[ITEM].iter().find(|c| c.key == "ATTPDF01").cloned().expect("the PDF");
+        let labels: Vec<String> = s
+            .child_menu(ITEM, "The PDF", &pdf)
+            .into_iter()
+            .filter_map(|item| match item {
+                PopupMenuItem::Action { label, .. } => Some(label),
+                _ => None,
+            })
+            .collect();
+        let show = format!("Show in {}", zn_ui_theme::platform::file_manager_name());
+        assert_eq!(labels, ["Open", "Open in Default App", show.as_str(), "Delete Permanently…"]);
+    });
+}
+
+fn a_web_link_opens_in_the_browser(cx: &mut TestAppContext, mode: ViewMode, selector: &'static str) {
+    let mut r = rig(cx, mode);
+    let opened = r.capture_urls();
+    r.select("ATTLINK1");
+    r.cx.simulate_keystrokes("enter");
+    r.cx.run_until_parked();
+    assert_eq!(*opened.lock().unwrap(), ["https://example.org/page"]);
+    // A double-click, on the last row.
+    for key in r.children().into_iter().filter(|key| key != "ATTLINK1").collect::<Vec<_>>() {
+        r.state.update(r.cx, |s, cx| s.set_items_deleted(&[key], true, cx));
+    }
+    r.cx.run_until_parked();
+    assert_eq!(r.children(), ["ATTLINK1"]);
+    let row = r.last_row(selector);
+    for click_count in [1, 2] {
+        r.cx.simulate_event(gpui::MouseDownEvent {
+            position: row,
+            button: MouseButton::Left,
+            click_count,
+            ..Default::default()
+        });
+        r.cx.simulate_event(gpui::MouseUpEvent {
+            position: row,
+            button: MouseButton::Left,
+            click_count,
+            ..Default::default()
+        });
+    }
+    r.cx.run_until_parked();
+    assert_eq!(opened.lock().unwrap().len(), 2);
+    r.cx.read(|cx| assert!(r.state.read(cx).reader_tabs.is_empty()));
+}
+
+#[gpui::test]
+fn a_web_link_opens_in_the_browser_from_a_table_row(cx: &mut TestAppContext) {
+    a_web_link_opens_in_the_browser(cx, ViewMode::Table, "table-child-row");
+}
+
+#[gpui::test]
+fn a_web_link_opens_in_the_browser_from_a_card_row(cx: &mut TestAppContext) {
+    a_web_link_opens_in_the_browser(cx, ViewMode::Cards, "card-child-row");
+}
+
+#[gpui::test]
+fn show_file_says_when_the_file_is_gone(cx: &mut TestAppContext) {
+    let r = rig(cx, ViewMode::Table);
+    r.state.update(r.cx, |s, cx| s.show_attachment_file(vec!["ATTGONE1".into()], cx));
+    let titles: Vec<String> = r.cx.read(|cx| r.state.read(cx).toasts.iter().map(|t| t.title.clone()).collect());
+    assert_eq!(titles, ["This attachment has no file on this computer"]);
 }

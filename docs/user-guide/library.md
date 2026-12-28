@@ -69,7 +69,7 @@ On a child row:
 
 - Click it to select it. The item pane shows that attachment or note.
 - Double-click it, or press `Enter`, to open it. A PDF, EPUB or snapshot opens in a reader tab. Any other file opens in its default app. A web link opens in your browser. An attachment with no file shows the message "No attachment or link to open". On a note, it selects the note's parent item.
-- Right-click it, or press `Shift+F10`, for its own menu:
+- Right-click it, or select it and press `Shift+F10` or the Menu key, for its own menu:
   - **Open** opens it as a double-click does.
   - **Open in Default App** opens the file in the app that your computer uses for it.
   - **Show in Finder** shows the file in its folder. On Windows the entry is **Show in Explorer**, on Linux **Show in Files**.
@@ -78,9 +78,11 @@ On a child row:
   - **Move into Zinc** is there for a linked file, and moves it into Zinc's own storage.
   - **Move to Trash** removes only this attachment or note. The item stays.
 
-  Without its file on this computer, an attachment has only **Move to Trash**. A saved web page can still be opened at its web address.
-
   A web link has only **Open** and **Move to Trash**, and a note only **Move to Trash**.
+
+  When the file of an attachment is not on this computer, the entries that need it are grey. **Open** still works for a saved web page: it opens its web address.
+
+  In the Trash, the last entry is **Delete Permanently…**, and the entries that rename or move a file are not there. The browser version cannot rename or move files, or open them in another app, so it does not have these entries.
 
 With the list focused, these keys work on the tree:
 

@@ -2563,7 +2563,7 @@ fn render_table_child_row(
     let focus_c = focus_handle.clone();
     let sel_child_c = selected_child.clone();
     let (state_menu, focus_menu, sel_child_menu) = (state.clone(), focus_handle.clone(), selected_child.clone());
-    let (p_key_menu, child_menu) = (parent_key.to_owned(), child.clone());
+    let (p_key_menu, child_menu, child_open) = (parent_key.to_owned(), child.clone(), child.clone());
 
     div()
         .id(("table-child-row", row_idx))
@@ -2614,7 +2614,7 @@ fn render_table_child_row(
                     cx,
                 );
                 if ev.click_count() >= 2 && child_type == "attachment" {
-                    st.open_attachment_tab(&child_key, &child_title, &p_key, cx);
+                    st.open_child(&p_key, &child_title, &child_open, cx);
                 }
             });
         })
