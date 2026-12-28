@@ -164,7 +164,7 @@ You can change any of these under Settings > Shortcuts. Add by Identifier does n
 | `+` and `-` | Open and close the attachments and notes under every item (see [Attachments and notes under an item](#attachments-and-notes-under-an-item)) |
 | `Enter` | Open the item's PDF, EPUB or snapshot |
 | `Ctrl+A` | Select all items |
-| `Delete` | Move to the Trash (asks first for several items). In a collection: remove from the collection; the items stay in the library. In the Trash: delete permanently. |
+| `Delete` | Move to the Trash (asks first for several items). With an attachment or a note selected below an item, only that one is moved. In a collection: remove from the collection; the items stay in the library. In the Trash: delete permanently. |
 | `Shift+Delete` | Move to the Trash without asking; in a collection, move to the Trash instead of removing from it |
 | `1` to `9` | Add the tag coloured at that position to the selected items, or remove it when they all have it |
 
@@ -190,7 +190,7 @@ The first group of the sidebar, **Library**, holds fixed views:
 | **My Library** | Every item that is not in the Trash. |
 | **Unfiled** | Items that are in no collection. |
 | **My Publications** | Items you have marked as your own work. |
-| **Trash** | Deleted items. |
+| **Trash** | Deleted items, and attachments and notes that were removed from an item. |
 | **Duplicate Items** | Opens the duplicate merge dialog. |
 
 ### Group libraries

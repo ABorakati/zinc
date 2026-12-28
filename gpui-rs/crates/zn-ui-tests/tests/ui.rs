@@ -19,6 +19,7 @@ mod connectors_and_wasm;
 mod creator_editing;
 mod dec_dialogs_reader_ui;
 mod dec_settings_integrations;
+mod delete_attachment;
 mod document_format_plugin;
 mod drop_files;
 mod duplicate_parent_pane;

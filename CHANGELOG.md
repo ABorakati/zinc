@@ -6,9 +6,6 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
-### Fixed
-- **Crash with some PDFs (@alberti42):** Zinc quit when a PDF in the reader had a line such as "Figure 3" at the very top or bottom of a page.
-
 ## [0.9.4] - 2026-12-28
 
 ### Added
@@ -33,6 +30,10 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Less battery use while idle on Linux (#60, @MDrueke):** idle background helper threads now exit instead of waking the processor four times a second.
 
 ### Fixed
+- **Deleting an attachment (#74, @alberti42):** with an attachment or a note selected below an item, `Delete` moved the whole item to the Trash, or took it out of the collection. It now moves only the attachment or the note to the Trash.
+- **Single attachments in the Trash (#74, @alberti42):** the Trash now shows attachments and notes that were removed from an item, so you can restore them. Before, they did not appear there, but **Empty Trash** still deleted them for good.
+- **Deleting with collapsed groups (#74, @alberti42):** `Delete` leaves selected items alone while their group is collapsed.
+- **Crash with some PDFs (#71, @alberti42):** Zinc quit when a PDF in the reader had a line such as "Figure 3" at the very top or bottom of a page.
 - **Folders on Mac and Linux:** plugins on a Mac are now in `~/Library/Application Support/zotero-next/plugins`, where Mac apps keep their files. Zinc moves the ones you have. Prepared plugin code and small pictures are now in your own cache folder on both systems.
 - **Dark mode at the start:** with the **System** theme on a dark computer, Zinc no longer shows a light window for a moment when it opens.
 - **Slow starts on a busy Windows PC:** Zinc could take many seconds to open its window while other programs kept the processor busy. It now gets a slightly higher priority until its window is on the screen.
@@ -51,7 +52,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Syncing when the file server disappears (#55, @alberti42):** Zinc tried every remaining attachment file in turn and waited for each one. It now stops after three failed connections in a row, and the next sync continues with the missing files.
 
 ### Contributors
-- **Andrea Alberti (@alberti42):** automatic zotero.org sync (#63), WebDAV attachment storage (#55), sync progress (#54), zotero.org sync settings, large files, and import queue fixes (#53), and fixing debug PDF indexing crashes (#61).
+- **Andrea Alberti (@alberti42):** automatic zotero.org sync (#63), WebDAV attachment storage (#55), sync progress (#54), zotero.org sync settings, large files, and import queue fixes (#53), fixing debug PDF indexing crashes (#61), a reader crash (#71), and deleting single attachments and notes (#74).
 - **Moritz Drüke (@MDrueke):** faster search typing (#51) and idle CPU reductions for Word (#57), web translators (#58), plugins (#59), and Linux background threads (#60).
 - **Long Sebastian W (@letrangerj):** PDF text selection API for plugins (#56).
 

@@ -410,7 +410,12 @@ fn build_filter(db: &dyn SqlBackend, opts: &ListOptions) -> CoreResult<FilterSql
     }
 
     let mut where_parts: Vec<String> = vec![
-        "i.parent_key IS NULL".into(),
+        if opts.trash {
+            // Also an attachment or a note whose item is not in the Trash, as Empty Trash (`trashed_keys`).
+            "NOT EXISTS (SELECT 1 FROM items p WHERE p.key = i.parent_key AND p.deleted = 1)".into()
+        } else {
+            "i.parent_key IS NULL".into()
+        },
         "i.item_type <> 'annotation'".into(),
         format!("i.deleted = {}", if opts.trash { 1 } else { 0 }),
         format!("i.library_id = {library}"),
@@ -481,18 +486,21 @@ fn build_filter(db: &dyn SqlBackend, opts: &ListOptions) -> CoreResult<FilterSql
         .as_deref()
         .is_some_and(|m| m != "titleCreatorYear");
     let mut indexed_quick = false;
+    // The quick search tables have no attachments and notes, which the Trash also lists.
+    let use_index = !opts.trash;
     if let Some(q) = q_nonempty {
         if extended_qmode {
             let everything = opts.qmode.as_deref() == Some("everything");
+            let quick_all = use_index && has_quick_all(db)?;
             let (sql, qparams, all_indexed) =
-                quick_search_extended(q, everything, has_quick_all(db)?, has_tag_trigram(db)?);
+                quick_search_extended(q, everything, quick_all, has_tag_trigram(db)?);
             indexed_quick = all_indexed;
             if sql != "1" {
                 where_parts.push(sql);
                 params.extend(qparams);
             }
         } else {
-            let trigram = has_quick_index(db)?;
+            let trigram = use_index && has_quick_index(db)?;
             // True while every term is a trigram lookup, which never reads the item rows.
             indexed_quick = trigram;
             // Cap terms so a pathological query cannot build an unbounded WHERE.
@@ -2827,6 +2835,33 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    /// The quick search tables have only whole items, so a search in the Trash must not use them.
+    #[test]
+    fn a_search_in_the_trash_finds_attachments_and_notes_of_items() {
+        let db = open_mem();
+        assert!(has_quick_index(&db).unwrap() && has_quick_all(&db).unwrap());
+        create_with_key(&db, json!({"itemType": "journalArticle", "title": "An article"}), "ARTICLE1");
+        create_with_key(&db, json!({"itemType": "attachment", "title": "Published version", "parentItem": "ARTICLE1"}), "ATTACHM1");
+        create_with_key(&db, json!({"itemType": "journalArticle", "title": "Published elsewhere"}), "ARTICLE2");
+        db.execute("UPDATE items SET deleted = 1 WHERE key IN ('ATTACHM1', 'ARTICLE2')", &[]).unwrap();
+        let find = |q: &str, qmode: &str| {
+            let opts = ListOptions {
+                trash: true,
+                q: Some(q.into()),
+                qmode: Some(qmode.into()),
+                ..Default::default()
+            };
+            let mut keys: Vec<String> = list_items(&db, &opts).unwrap().items.into_iter().map(|i| i.key).collect();
+            keys.sort_unstable();
+            keys
+        };
+        for qmode in ["titleCreatorYear", "fields", "everything"] {
+            assert_eq!(find("Published", qmode), ["ARTICLE2", "ATTACHM1"], "{qmode}");
+            assert_eq!(find("Published version", qmode), ["ATTACHM1"], "{qmode}");
+            assert!(find("nothing like this", qmode).is_empty(), "{qmode}");
+        }
     }
 
     fn build_fixture() -> RusqliteBackend {
