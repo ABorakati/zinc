@@ -28,6 +28,7 @@ use gpui::{
     Role, ScrollStrategy, StatefulInteractiveElement, Styled, StyledText, Subscription,
     UniformListScrollHandle, Window, div, point, px,
 };
+use zn_ui_state::backend::child_menu::CHILD_MENU_W;
 use zn_ui_state::{
     ActiveAdvancedSearch, ActiveTab, AppState, CardDensity, CardTileMode, CardViewConfig,
     CitationCopy, GroupBy, LibraryView, MenuAction, PopupMenuItem, QuickSearchMode, SortLevel,
@@ -476,6 +477,8 @@ pub struct ItemsPaneView {
     last_inertia_view_mode: Option<ViewMode>,
     /// Selected child row `(parent_key, child_key)` under an expanded item, if any.
     pub(crate) selected_child: Rc<RefCell<Option<(String, String)>>>,
+    /// The key and the type of the attachment or note to select if the one in `selected_child` is removed.
+    child_after_removal: RefCell<Option<(String, String)>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -546,6 +549,7 @@ impl ItemsPaneView {
 
         let sub_state = cx.observe(&state, move |this, st_entity, cx| {
             hot_call(|| {
+                this.select_after_removal(&st_entity, cx);
                 let (query, qmode, has_prewarms) = {
                     let st = st_entity.read(cx);
                     (
@@ -641,6 +645,7 @@ impl ItemsPaneView {
             inertia: ScrollInertia::new(),
             last_inertia_view_mode: None,
             selected_child: Rc::new(RefCell::new(None)),
+            child_after_removal: RefCell::new(None),
             _subscriptions: vec![sub_input, sub_state],
         }
     }
@@ -653,20 +658,58 @@ impl ItemsPaneView {
             .map(|(_, child_key)| child_key.clone())
     }
 
-    /// Drops any stale child selection when its parent collapsed, changed selection, or lost the child.
+    /// Drops any stale child selection when its parent collapsed or changed selection. When the child itself was
+    /// removed, its neighbour is selected, so that the next Delete does not remove the item.
     fn reconcile_selected_child(&self, st: &AppState) {
         let mut slot = self.selected_child.borrow_mut();
-        let valid = slot.as_ref().is_some_and(|(parent_key, child_key)| {
-            st.primary_selected.as_deref() == Some(parent_key.as_str())
-                && st.expanded_items.contains(parent_key)
-                && st
-                    .item_children
-                    .get(parent_key)
-                    .is_some_and(|kids| kids.iter().any(|c| c.key == *child_key))
+        let mut after_removal = self.child_after_removal.borrow_mut();
+        let is_child = |parent_key: &str, key: &str| {
+            st.item_children.get(parent_key).is_some_and(|kids| kids.iter().any(|c| c.key == key))
+        };
+        *slot = slot.take().and_then(|(parent_key, child_key)| {
+            if st.primary_selected.as_deref() != Some(parent_key.as_str())
+                || !st.expanded_items.contains(&parent_key)
+            {
+                return None;
+            }
+            if is_child(&parent_key, &child_key) {
+                return Some((parent_key, child_key));
+            }
+            let (next, _) = after_removal.take().filter(|(key, _)| is_child(&parent_key, key))?;
+            Some((parent_key, next))
         });
-        if !valid {
-            *slot = None;
+        *after_removal = slot
+            .as_ref()
+            .and_then(|(parent_key, child_key)| trash_keys::row_after_removal(st, parent_key, child_key));
+    }
+
+    /// When the selected attachment or note is gone, selects its neighbour in the list. The item pane follows only after
+    /// "Move to Trash" in the menu of that row: a removal in the item pane or by a sync leaves the pane where it is.
+    fn select_after_removal(&self, state: &Entity<AppState>, cx: &mut App) {
+        let before = self.selected_child_key();
+        let trashed = state.read(cx).extra.trashed_child.clone();
+        if trashed.is_some() {
+            state.update(cx, |st, _| st.extra.trashed_child = None);
         }
+        self.reconcile_selected_child(state.read(cx));
+        let Some((parent_key, child_key)) = self.selected_child.borrow().clone() else {
+            return;
+        };
+        if before.as_ref() == Some(&child_key) || trashed != before {
+            return;
+        }
+        state.update(cx, |st, cx| {
+            let kind = st
+                .item_children
+                .get(&parent_key)
+                .and_then(|kids| kids.iter().find(|c| c.key == child_key))
+                .map(|c| c.item_type.clone());
+            if let Some(kind) = kind
+                && let Some(at) = st.items.iter().position(|item| item.key == parent_key)
+            {
+                select_child_in_state(st, at, &parent_key, &child_key, &kind, false, cx);
+            }
+        });
     }
 
     /// Record active scroll motion so thumbnail/favicon background work, hover glow animations,
@@ -1193,7 +1236,26 @@ impl ItemsPaneView {
             px((f32::from(vp.width) * 0.45).clamp(120., 520.)),
             px((f32::from(vp.height) * 0.30).clamp(120., 360.)),
         );
+        let child = self.selected_child.borrow().clone();
         self.state.update(cx, |st, cx| {
+            // The attachment or note selected below an item has a menu of its own, but not after Select All or while
+            // the list does not show it.
+            if let Some((parent_key, child_key)) = child
+                && st.selected_keys.len() <= 1
+                && !st.fulltext_results_shown()
+                && !st.is_semantic_results_mode()
+                && let Some(index) = st.items.iter().position(|it| it.key == parent_key)
+                && visible_item_indices(st).contains(&index)
+                && let Some(child) = st
+                    .item_children
+                    .get(&parent_key)
+                    .and_then(|children| children.iter().find(|c| c.key == child_key))
+                    .cloned()
+            {
+                open_child_menu(st, index, &parent_key, &child, pos, cx);
+                highlight_first_entry(st);
+                return;
+            }
             let item = st
                 .primary_selected
                 .as_deref()
@@ -1203,19 +1265,24 @@ impl ItemsPaneView {
             let Some(item) = item else {
                 return;
             };
+            let Some(index) = st.items.iter().position(|it| it.key == item.key) else {
+                return;
+            };
+            // No menu for an item that a collapsed group or search results hide, as with Delete.
+            let shown = if st.fulltext_results_shown() || st.is_semantic_results_mode() {
+                st.delete_target_keys().contains(&item.key)
+            } else {
+                visible_item_indices(st).contains(&index)
+            };
+            if !shown {
+                return;
+            }
             if !st.is_selected(&item.key) {
-                if let Some(idx) = st.items.iter().position(|it| it.key == item.key) {
-                    st.select_item(item.key.clone(), idx, false, false, cx);
-                }
+                st.select_item(item.key.clone(), index, false, false, cx);
             }
             let menu = item_context_menu(st, &item);
             st.open_popup_menu(pos, 236., menu, cx);
-            if let Some(open) = st.open_menu.as_mut() {
-                open.highlight = open
-                    .items
-                    .iter()
-                    .position(|it| matches!(it, PopupMenuItem::Action { disabled: false, .. }));
-            }
+            highlight_first_entry(st);
             cx.notify();
         });
     }
@@ -1313,7 +1380,7 @@ impl ItemsPaneView {
                 };
                 if child.item_type == "attachment" {
                     let title = crate::groups::child_label(&child);
-                    st.open_attachment_tab(&child.key, &title, &parent_key, cx);
+                    st.open_child(&parent_key, &title, &child, cx);
                 } else if let Some(idx) = st.items.iter().position(|it| it.key == parent_key) {
                     let mode = st.view_mode;
                     st.editing_note_key = None;
@@ -2564,6 +2631,29 @@ pub(crate) fn select_child_in_state(
         }
     }
     cx.notify();
+}
+
+/// Select an attachment or a note below an item and open its menu.
+pub(crate) fn open_child_menu(
+    st: &mut AppState,
+    parent_index: usize,
+    parent_key: &str,
+    child: &zn_ui_state::ChildSummary,
+    position: Point<Pixels>,
+    cx: &mut Context<AppState>,
+) {
+    select_child_in_state(st, parent_index, parent_key, &child.key, &child.item_type, false, cx);
+    let trash = MenuAction::Extra(zn_ui_state::backend::menus_extra::ExtraAction::TrashChild(child.key.clone()));
+    let menu = st.child_menu(parent_key, &crate::groups::child_label(child), child, trash);
+    st.open_popup_menu(position, CHILD_MENU_W, menu, cx);
+}
+
+/// A menu opened with the keyboard starts at its first entry.
+fn highlight_first_entry(st: &mut AppState) {
+    if let Some(open) = st.open_menu.as_mut() {
+        open.highlight =
+            open.items.iter().position(|it| matches!(it, PopupMenuItem::Action { disabled: false, .. }));
+    }
 }
 
 fn visible_item_indices(st: &AppState) -> Vec<usize> {

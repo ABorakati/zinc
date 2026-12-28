@@ -68,7 +68,21 @@ A child row shows an icon and a title. The icon tells the kind: PDF, EPUB, snaps
 On a child row:
 
 - Click it to select it. The item pane shows that attachment or note.
-- Double-click it, or press `Enter`, to open it. A PDF, EPUB or snapshot opens in a reader tab. Any other file opens in its default app. A web link opens in your browser. An attachment with no file shows the message "No attachment or link to open". On a note, it selects the note's parent item.
+- Double-click it, or press `Enter`, to open it. A PDF, EPUB or snapshot opens in a reader tab. Any other file opens in its default app. A web link opens in your browser. If the file is not on this computer, Zinc says "File not found". On a note, it selects the note's parent item.
+- Right-click it, or select it and press `Shift+F10` or the Menu key, for its own menu:
+  - **Open** opens it as a double-click does.
+  - **Open in Default App** opens the file in the app that your computer uses for it.
+  - **Show in Finder** shows the file in its folder. On Windows the entry is **Show in Explorer**, on Linux **Show in Files**.
+  - **Rename File…** shows the name of the file, so that you can change it.
+  - **Rename from Metadata** names the file after its item.
+  - **Move into Zinc** is there for a linked file, and moves it into Zinc's own storage.
+  - **Move to Trash** removes only this attachment or note. The item stays.
+
+  A web link has only **Open** and **Move to Trash**, and a note only **Move to Trash**.
+
+  When the file of an attachment is not on this computer, the entries that need it are grey. **Open** still works for a saved web page: it opens its web address. In a read-only library, the entries that rename, move or delete are grey.
+
+  In the Trash, the last entry is **Delete Permanently…**, and the entries that rename or move a file are not there. The browser version cannot rename or move files, or open them in another app, so it does not have these entries.
 
 With the list focused, these keys work on the tree:
 
@@ -295,7 +309,7 @@ Selecting several items opens a **Batch Edit Metadata** card in the item pane wh
 When an item's main attachment is a PDF, you can preview its pages both in the item pane header (scrollable with `< 1 / N >` navigation) and at the top of the **Files** section as thumbnails. The preview does not open the full reader, so it appears quickly, and only the pages you scroll to are drawn. Double-click a page to open the PDF in a reader tab. In the **Files** section, the arrows on the preview turn the pages, and a padlock locks scrolling: scrolling over the preview then moves only the item pane. Zinc keeps that choice after a restart. The arrows and the padlock appear when the mouse is over the preview, or after a tap on a touch screen.
 
 - EPUBs, snapshots and links get no PDF page preview (web items and snapshots show compact source preview cards in the header instead). Double-click a card, or an attachment in the **Files** section, to open it.
-- In the **Files** section, each attachment has a folder button, which shows the file in Finder, Explorer or your file manager, and a **More actions** menu with **Open**, **Rename File…** (shows the name of the file, so that you can change it), **Rename from Metadata** and, for a linked file, **Move into Zinc**. The file that **Open PDF** opens comes first.
+- In the **Files** section, each attachment has a folder button, which shows the file in Finder, Explorer or your file manager, and a **More actions** menu with the same entries as a right-click on the attachment in the list (see [Attachments and notes under an item](#attachments-and-notes-under-an-item)). The file that **Open PDF** opens comes first.
 - Click an attachment below an item in the list to scroll the item pane to it.
 - An attachment whose file is not on this computer is crossed out and labelled **Missing**. Zinc looks again each time you select the item.
 - A large file, or one that is only in the cloud (for example OneDrive "online-only"), can take several seconds to load.

@@ -46,6 +46,9 @@ pub struct ExtraState {
     pub locate_adding: bool,
     /// A reader tab that should open on this sidebar tab: `(attachment key, tab id)`.
     pub pending_reader_sidebar: Option<(String, String)>,
+    /// The attachment or note that the menu of its row in the list has just moved to the Trash: the item pane then
+    /// follows to its neighbour.
+    pub trashed_child: Option<String>,
     #[doc(hidden)]
     pub url_open_hook: Option<UrlOpenHook>,
     #[doc(hidden)]
@@ -130,6 +133,10 @@ pub enum ExtraAction {
         title: String,
         parent_key: String,
     },
+    /// Open the file of one attachment in the app that the computer uses for it.
+    OpenInDefaultApp(String),
+    /// Move one attachment or note to the Trash, from the menu of its row in the list.
+    TrashChild(String),
     AddToCollection {
         keys: Vec<String>,
         collection: String,
@@ -918,6 +925,11 @@ impl AppState {
             }
             ExtraAction::OpenAttachment { key, title, parent_key } => {
                 self.open_attachment_tab(&key, &title, &parent_key, cx);
+            }
+            ExtraAction::OpenInDefaultApp(key) => self.open_attachment_in_default_app(&key, cx),
+            ExtraAction::TrashChild(key) => {
+                self.extra.trashed_child = Some(key.clone());
+                self.confirm_move_to_trash(vec![key], cx);
             }
             ExtraAction::AddToCollection { keys, collection } => {
                 self.add_items_to_collection(&keys, &collection, cx);

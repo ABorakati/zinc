@@ -712,18 +712,24 @@ fn each_attachment_has_one_card_with_its_own_menu(cx: &mut TestAppContext) {
         let entries: Vec<(String, bool, String)> = menu
             .items
             .iter()
-            .map(|item| match item {
-                PopupMenuItem::Action { label, disabled, action, .. } => (label.clone(), *disabled, format!("{action:?}")),
-                other => panic!("{other:?}"),
+            .filter_map(|item| match item {
+                PopupMenuItem::Action { label, disabled, action, .. } => Some((label.clone(), *disabled, format!("{action:?}"))),
+                _ => None,
             })
             .collect();
         let labels: Vec<&str> = entries.iter().map(|e| e.0.as_str()).collect();
         // The files of this test are linked, the one of the fixture is stored.
         let linked = !key.starts_with("ATT0");
-        let expected = ["Open", "Rename File…", "Rename from Metadata", "Move into Zinc"];
-        assert_eq!(labels, expected[..if linked { 4 } else { 3 }], "{key}");
-        // Without the file on this computer, the entries are off.
-        assert!(entries.iter().all(|e| e.1 == missing), "{key}: {entries:?}");
+        let show = format!("Show in {}", zn_ui_theme::platform::file_manager_name());
+        let mut expected = vec!["Open", "Open in Default App", &show, "Rename File…", "Rename from Metadata", "Move into Zinc", "Move to Trash"];
+        if !linked {
+            expected.remove(5);
+        }
+        assert_eq!(labels, expected, "{key}");
+        // Without the file on this computer, only "Move to Trash" is on.
+        let off: Vec<bool> = entries.iter().map(|e| e.1).collect();
+        let (trash, rest) = off.split_last().expect("entries");
+        assert!(!trash && rest.iter().all(|off| *off == missing), "{key}: {entries:?}");
         assert!(entries.iter().all(|e| e.2.contains(key.as_str())), "{key}: {entries:?}");
         r.settle();
     }
@@ -745,17 +751,39 @@ fn each_attachment_has_one_card_with_its_own_menu(cx: &mut TestAppContext) {
     let more = r.show("ip-att-more-ATTMORE7");
     r.cx.simulate_click(more, Modifiers::default());
     r.state.update(r.cx, |s, cx| {
-        let PopupMenuItem::Action { action, .. } = s.open_menu.take().expect("the menu").items.remove(1) else {
-            panic!("no entry")
-        };
-        s.run_menu_action(action, cx);
+        let action = s.open_menu.take().expect("the menu").items.into_iter().find_map(|item| match item {
+            PopupMenuItem::Action { label, action, .. } if label == "Rename File…" => Some(action),
+            _ => None,
+        });
+        s.run_menu_action(action.expect("the entry"), cx);
         match &s.open_dialog {
             Some(ActiveDialog::RenameAttachmentFile { keys, current_name }) => {
                 assert_eq!((keys.as_slice(), current_name.as_str()), (["ATTMORE7".to_owned()].as_slice(), "more7.pdf"));
             }
             other => panic!("{other:?}"),
         }
+        s.open_dialog = None;
     });
+    r.settle();
+
+    // "Move to Trash" removes this attachment only.
+    let more = r.show("ip-att-more-ATTMORE7");
+    r.cx.simulate_click(more, Modifiers::default());
+    r.state.update(r.cx, |s, cx| {
+        let children = s.item_children.get(PARENT).map(Vec::len);
+        let menu = s.open_menu.take().expect("the menu").items;
+        let Some(PopupMenuItem::Action { label, action, .. }) = menu.into_iter().last() else { panic!("no entry") };
+        assert_eq!(label, "Move to Trash");
+        // Only the menu in the list makes the item pane go to the next attachment.
+        assert!(matches!(action, MenuAction::MoveItemsToTrash(_)), "{action:?}");
+        s.run_menu_action(action, cx);
+        assert!(s.items.iter().any(|i| i.key == PARENT));
+        if let Some(before) = children {
+            assert_eq!(s.item_children[PARENT].len(), before - 1);
+        }
+    });
+    r.settle();
+    assert!(r.cx.debug_bounds("ip-att-more-ATTMORE7").is_none(), "its card is gone");
 }
 
 #[gpui::test]
@@ -772,9 +800,9 @@ fn the_card_menu_hides_file_actions_in_trash_and_disables_them_in_readonly_libra
                 .expect("the menu")
                 .items
                 .into_iter()
-                .map(|item| match item {
-                    PopupMenuItem::Action { label, disabled, .. } => (label, disabled),
-                    other => panic!("{other:?}"),
+                .filter_map(|item| match item {
+                    PopupMenuItem::Action { label, disabled, .. } => Some((label, disabled)),
+                    _ => None,
                 })
                 .collect()
         })
@@ -786,8 +814,17 @@ fn the_card_menu_hides_file_actions_in_trash_and_disables_them_in_readonly_libra
         cx.notify();
     });
     r.settle_n(2);
+    let show = format!("Show in {}", zn_ui_theme::platform::file_manager_name());
     let trash_entries = menu_entries(&mut r);
-    assert_eq!(trash_entries, vec![("Open".to_owned(), false)]);
+    assert_eq!(
+        trash_entries,
+        vec![
+            ("Open".to_owned(), false),
+            ("Open in Default App".to_owned(), false),
+            (show.clone(), false),
+            ("Delete Permanently…".to_owned(), false),
+        ]
+    );
 
     // In a read-only group library, they remain visible but disabled.
     r.state.update(r.cx, |s, cx| {
@@ -810,9 +847,12 @@ fn the_card_menu_hides_file_actions_in_trash_and_disables_them_in_readonly_libra
         readonly_entries,
         vec![
             ("Open".to_owned(), false),
+            ("Open in Default App".to_owned(), false),
+            (show, false),
             ("Rename File…".to_owned(), true),
             ("Rename from Metadata".to_owned(), true),
             ("Move into Zinc".to_owned(), true),
+            ("Move to Trash".to_owned(), true),
         ]
     );
 }

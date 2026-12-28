@@ -821,29 +821,34 @@ mod native {
             );
         }
 
+        /// The file that "Show File" shows for `keys`: the first one that is on this computer.
+        pub fn file_to_show(&self, keys: &[String]) -> Option<String> {
+            let cfg = read_config(self.attachment_db_file());
+            let z_base = zotero_base_pref(None);
+            keys.iter().find_map(|key| {
+                self.db
+                    .query_rows(
+                        "SELECT path FROM attachments WHERE item_key = ?",
+                        &[zn_base::traits::SqlValue::Text(key.clone())],
+                    )
+                    .unwrap_or_default()
+                    .first()
+                    .and_then(|r| r.get_str("path"))
+                    .and_then(|raw| zn_db::files::storage::resolve_stored_path(&cfg, z_base.as_deref(), Some(raw)))
+                    .filter(|path| Path::new(path).exists())
+                    .or_else(|| self.resolve_attachment_path_and_url(key).0)
+                    .filter(|path| Path::new(path).exists())
+            })
+        }
+
         /// "Show File": open the folder that holds the attachment.
         pub fn show_attachment_file(&mut self, keys: Vec<String>, cx: &mut Context<Self>) {
             let keys = attachment_keys(&*self.db, &keys);
-            let Some(key) = keys.first() else {
+            if keys.is_empty() {
                 self.toast("This item has no file to show", None, ToastKind::Info, cx);
                 return;
-            };
-            let cfg = read_config(self.attachment_db_file());
-            let z_base = zotero_base_pref(None);
-            let rows = self
-                .db
-                .query_rows(
-                    "SELECT path FROM attachments WHERE item_key = ?",
-                    &[zn_base::traits::SqlValue::Text(key.clone())],
-                )
-                .unwrap_or_default();
-            let Some(path) = rows
-                .first()
-                .and_then(|r| r.get_str("path"))
-                .and_then(|raw| {
-                    zn_db::files::storage::resolve_stored_path(&cfg, z_base.as_deref(), Some(raw))
-                })
-            else {
+            }
+            let Some(path) = self.file_to_show(&keys) else {
                 self.toast(
                     "This attachment has no file on this computer",
                     None,
