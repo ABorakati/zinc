@@ -149,7 +149,7 @@ fn universal_picker_opens_without_lifting_main_window_and_cycles_all_five_format
         let fh = picker_ref.read(cx).input_focus_handle(cx);
         window.focus(&fh, cx);
     });
-    vcx.simulate_keystrokes("ctrl-a backspace");
+    vcx.simulate_keystrokes("cmd-a backspace");
     vcx.simulate_input("smith");
     draw_view(vcx, &picker, 580., 560.);
     click_selector(vcx, &picker, "integration-result-0", 580., 560.);
