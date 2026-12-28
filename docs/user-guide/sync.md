@@ -7,6 +7,12 @@ Zinc can keep its library in step with your Zotero library in two ways. Use one 
 | **Local Zotero** (default) | Reads the Zotero data folder on this computer (`zotero.sqlite` and `storage/`), found through Zotero's profile (see [Folders](first-run.md#folders)). Can optionally write your changes back. | Zotero installed on this computer. No account. |
 | **zotero.org** | Talks to your zotero.org library directly over the Zotero Web API. | A zotero.org API key. |
 
+## Before you start
+
+Syncing changes libraries on both sides, and going back to a Zinc backup does not undo changes on zotero.org. Make a backup of your Zotero library first: close Zotero, then copy the whole Zotero data folder to another place. Settings > Sync > Zotero data folder shows where it is.
+
+The first time a library syncs with zotero.org or with Zotero on this computer, Zinc reminds you of this and says how many changes are waiting to be sent. Nothing syncs, also not automatically, until you click **I have a backup, sync**. Writing into Zotero is then off, even when you allowed it long ago; turn it on again with **Write changes into Zotero**.
+
 ## Using both together
 
 With both on, Zinc, Zotero on this computer and zotero.org stay in step. The two syncs take turns, and changes from all three sides are combined (see [Conflicts](#conflicts)).
@@ -47,7 +53,7 @@ To sync straight with zotero.org:
 
 1. Create an API key at `https://www.zotero.org/settings/keys` with library read/write access and file access.
 2. In the **zotero.org account** row, paste the key and click **Connect**. The key is checked with zotero.org, and the row then shows "Connected as <username> (user <id>)". The paste field masks what you type.
-3. Click **Sync now** to start the first sync. While it runs, point at **Syncing…** in the status bar to see how many items or files are done. Your items appear when all of them have arrived, which can take several minutes for a large library, so keep Zinc open until then. The attachment files follow. **Sync now** in the **zotero.org status** row runs one on demand.
+3. Click **Sync now** to start the first sync, and confirm that you have a backup. While it runs, point at **Syncing…** in the status bar to see how many items or files are done. Your items appear when all of them have arrived, which can take several minutes for a large library, so keep Zinc open until then. The attachment files follow. **Sync now** in the **zotero.org status** row runs one on demand.
 
 **Where the key is kept.** On Windows and macOS the API key is stored in the operating system's secret store: Windows Credential Manager or the macOS Keychain. On Linux it is a file in Zinc's settings folder that only your user account can read (mode 0600); the file is not encrypted. The key is never kept in the library database, logs or the app's API responses. After you click Connect the field is cleared and the key is never shown again. **Remove key** forgets it; **Replace key** swaps it for a different one. If the key is read-only the row says so (sending changes needs write access); if it has no file access, attachment files cannot be synced with zotero.org.
 

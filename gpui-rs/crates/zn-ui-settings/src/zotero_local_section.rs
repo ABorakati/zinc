@@ -110,7 +110,7 @@ impl ZoteroLocalSection {
             .child(
                 toggle_switch("settings-zotero-local-on", on, theme).on_click(
                     move |_ev, _window, cx| {
-                        state.update(cx, |s, cx| s.set_zotero_local_sync(!on, cx));
+                        state.update(cx, |s, cx| s.switch_zotero_local_sync(!on, cx));
                     },
                 ),
             )

@@ -17,7 +17,7 @@ use zn_base::traits::{HttpBackend, HttpRequest, HttpResponse};
 use zn_services::ZoteroSyncConfig;
 use zn_sync::websync::state::{get_state, set_state};
 use zn_ui_state::{
-    ActiveDialog, AppState, MemoryZoteroKeyStore, MenuAction, SyncConflictChoice, SyncFileStorage,
+    ActiveDialog, AppState, MemoryZoteroKeyStore, MenuAction, SyncConflictChoice, SyncFileStorage, SyncPartner,
     SyncFilesMode, WebDavCheck,
     ZoteroKeyStore as _,
 };
@@ -1009,8 +1009,48 @@ fn linked_library_with(
     let state = open_state(cx, fixture, store, &server);
     state.update(cx, |st, _| st.web_sync.http_hook = Some(zotero.clone()));
     connect(cx, &state, "test-key", false);
-    state.update(cx, |st, _| st.toasts.clear());
+    state.update(cx, |st, _| {
+        st.toasts.clear();
+        st.db().execute("INSERT INTO sync_state(name, value) VALUES('first_sync_accepted:zotero_org', '1')", &[]).unwrap();
+    });
     state
+}
+
+/// A library's first sync says what it can do and asks for a backup. Until the person agrees nothing
+/// is sent, and a library that an older Zinc synced does not go on by itself either.
+#[gpui::test]
+fn the_first_sync_warns_and_asks_for_a_backup(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::seeded("sync-first-warning").expect("fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let zotero = Arc::new(CalmZotero::default());
+    let state = linked_library(cx, &fixture, &zotero);
+    sync_now(cx, &state);
+    state.update(cx, |st, _| {
+        st.db().execute("DELETE FROM sync_state WHERE name LIKE 'first_sync_accepted%'", &[]).unwrap();
+    });
+    retitle(cx, &state, "Waiting");
+    let before = zotero.syncs();
+    pass(cx, &state, 400);
+    assert_eq!(zotero.syncs(), before, "no automatic sync before the warning");
+
+    state.update(cx, |st, cx| {
+        st.run_menu_action(MenuAction::SyncNow, cx);
+        assert!(matches!(st.open_dialog, Some(ActiveDialog::ConfirmFirstSync(SyncPartner::ZoteroOrg))));
+        assert!(!st.web_sync.is_running());
+        let says = st.first_sync_warning(SyncPartner::ZoteroOrg);
+        assert!(says.contains("Make a backup first") && says.contains("1 change made in Zinc is waiting"), "{says}");
+        st.open_dialog = None;
+    });
+    pass(cx, &state, 400);
+    assert_eq!(zotero.syncs(), before, "Cancel sends nothing");
+
+    state.update(cx, |st, cx| st.accept_first_sync(SyncPartner::ZoteroOrg, cx));
+    wait_for_sync(cx, &state, "the end of the sync", |st| !st.web_sync.is_running());
+    assert_eq!(zotero.syncs(), before + 1);
+    assert!(zotero.sent().contains("Waiting"));
+    state.update(cx, |st, _| st.toasts.clear());
+    sync_now(cx, &state);
+    assert!(cx.read(|cx| state.read(cx).open_dialog.is_none()), "asked once");
 }
 
 /// After the first sync by hand, Zinc syncs every few minutes and after a change, without messages.

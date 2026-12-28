@@ -26,7 +26,7 @@ use zn_sync::sync::protocol::{EntityType, WriteOp, ZoteroWrite, ZoteroWriteFile,
 use zn_sync::zotero_db::names::ZoteroDbOptions;
 use zn_sync::zotero_db::writer::ZoteroDbWriter;
 use zn_ui_state::{
-    check_zotero_folder, locate_zotero_folders_under, AppState, MenuAction, SyncState,
+    check_zotero_folder, locate_zotero_folders_under, ActiveDialog, AppState, SyncPartner, MenuAction, SyncState,
     ZoteroFolderSource, ZoteroLocalJob, ZoteroLocalReport, ZoteroLocalState,
 };
 use zn_test_fixtures::TempLibraryFixture;
@@ -1258,8 +1258,17 @@ fn the_app_reads_on_start_writes_after_edits_and_remembers_its_settings(cx: &mut
             "the folder in use did not change"
         );
 
+        // the switch warns first, and an old permission to write does not come back with it
+        state.update(cx, |app, cx| {
+            app.db().execute("INSERT OR REPLACE INTO sync_state(name, value) VALUES('enabled', '1')", &[]).unwrap();
+            app.switch_zotero_local_sync(true, cx);
+            assert!(matches!(app.open_dialog, Some(ActiveDialog::ConfirmFirstSync(SyncPartner::LocalZotero))));
+            assert!(!app.zotero_local_view().on, "nothing starts before the answer");
+            assert!(app.first_sync_warning(SyncPartner::LocalZotero).contains(&zdir), "it names the folder to copy");
+        });
+
         // turn it on: Zotero's library is read right away
-        state.update(cx, |app, cx| app.set_zotero_local_sync(true, cx));
+        state.update(cx, |app, cx| app.accept_first_sync(SyncPartner::LocalZotero, cx));
         assert!(state.read(cx).zotero_local_view().on);
         wait_for("the first read", || {
             poll(cx);

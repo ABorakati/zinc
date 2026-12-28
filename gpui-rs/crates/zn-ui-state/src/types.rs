@@ -1042,6 +1042,14 @@ pub enum BulkEdit {
     MoveToTrash,
 }
 
+/// Whom a library is kept in step with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncPartner {
+    ZoteroOrg,
+    /// Zotero on this computer.
+    LocalZotero,
+}
+
 #[derive(Debug, Clone)]
 pub enum ActiveDialog {
     NewCollection {
@@ -1062,6 +1070,8 @@ pub enum ActiveDialog {
     ConfirmEmptyTrash {
         count: i64,
     },
+    /// What a library's first sync can do, and the advice to make a backup.
+    ConfirmFirstSync(SyncPartner),
     /// A permanent delete, collection removal or automatic-tag clean-up waiting to be accepted.
     TrashConfirm(crate::backend::trash_files::TrashConfirm),
     /// A question while items are being added: the item is already in the library, which of several found items to add,

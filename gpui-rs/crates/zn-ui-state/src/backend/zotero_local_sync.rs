@@ -45,7 +45,7 @@ use zn_sync::websync::state::{SyncModeName, get_state, set_state, set_sync_mode,
 use zn_sync::zotero_db::load::create_zotero_backends;
 use zn_sync::zotero_db::names::{ZoteroDbOptions, find_zotero_data_dir, is_zotero_process_running};
 
-use crate::types::{SyncState, ToastKind};
+use crate::types::{SyncPartner, SyncState, ToastKind};
 
 use super::AppState;
 
@@ -1000,6 +1000,14 @@ impl AppState {
         }
     }
 
+    /// The switch "Sync with Zotero on this computer". The first time in a library it asks first.
+    pub fn switch_zotero_local_sync(&mut self, on: bool, cx: &mut Context<Self>) {
+        let can_start = on && !self.zotero_local.on && self.zotero_local_db_file().is_some();
+        if !can_start || !self.asks_before_first_sync(SyncPartner::LocalZotero, cx) {
+            self.set_zotero_local_sync(on, cx);
+        }
+    }
+
     /// "Sync with Zotero on this computer": on starts reading Zotero's library at once and keeps
     /// reading; off stops. A sync with zotero.org goes on beside it.
     pub fn set_zotero_local_sync(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -1308,12 +1316,14 @@ impl AppState {
 
     /// "Sync with zotero.org too".
     pub fn also_sync_with_zotero_org(&mut self, cx: &mut Context<Self>) {
+        if self.asks_before_first_sync(SyncPartner::ZoteroOrg, cx) {
+            return;
+        }
         if let Err(e) = set_sync_mode(&*self.db, SyncModeName::ZoteroOrg) {
             self.toast("Could not change the sync setting", Some(e.to_string()), ToastKind::Error, cx);
             return;
         }
-        let config = self.web_sync_config(self.zotero_api_key().unwrap_or_default());
-        self.start_web_sync(config, cx);
+        self.sync_with_zotero_org(cx);
     }
 
     /// Pick up what the background thread has done. Called from the app's regular poll.

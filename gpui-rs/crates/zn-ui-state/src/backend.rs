@@ -6439,8 +6439,7 @@ impl AppState {
                 if self.zotero_local_sync_now(cx) && !self.syncs_with_zotero_org() {
                     return;
                 }
-                let config = self.web_sync_config(self.zotero_api_key().unwrap_or_default());
-                self.start_web_sync(config, cx);
+                self.sync_with_zotero_org(cx);
             }
             MenuAction::RebuildSearchIndex => self.maintain_search_index(true, cx),
             MenuAction::IndexMissingFiles => self.maintain_search_index(false, cx),

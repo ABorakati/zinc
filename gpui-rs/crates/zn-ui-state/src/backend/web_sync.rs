@@ -22,7 +22,7 @@ use gpui::Context;
 use zn_base::traits::HttpBackend;
 use zn_services::{FullSyncSummary, ZoteroSyncConfig};
 
-use crate::types::{SyncState, ToastKind};
+use crate::types::{SyncPartner, SyncState, ToastKind};
 
 use super::AppState;
 use super::sync_account::{SyncFileStorage, SyncFilesMode};
@@ -365,6 +365,100 @@ impl AppState {
         self.begin_web_sync(config, false, cx)
     }
 
+    /// "Sync now" for zotero.org. The first time in a library it asks first: see
+    /// [`Self::first_sync_warning`].
+    pub(super) fn sync_with_zotero_org(&mut self, cx: &mut Context<Self>) {
+        let config = self.web_sync_config(self.zotero_api_key().unwrap_or_default());
+        let can_start = !self.web_sync.running && precheck(&config, &self.db_path, self.is_demo).is_ok();
+        if can_start && self.asks_before_first_sync(SyncPartner::ZoteroOrg, cx) {
+            return;
+        }
+        self.start_web_sync(config, cx);
+    }
+
+    /// Shows the warning unless it was accepted in this library before.
+    pub(super) fn asks_before_first_sync(&mut self, partner: SyncPartner, cx: &mut Context<Self>) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.first_sync_is_accepted(partner) {
+            self.open_dialog = Some(crate::types::ActiveDialog::ConfirmFirstSync(partner));
+            cx.notify();
+            return true;
+        }
+        let _ = (partner, cx);
+        false
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn first_sync_is_accepted(&self, partner: SyncPartner) -> bool {
+        matches!(zn_sync::websync::state::get_state(&*self.db, first_sync_key(partner)), Ok(Some(_)))
+    }
+
+    /// What the person is told before a library's first sync with `partner`.
+    pub fn first_sync_warning(&self, partner: SyncPartner) -> String {
+        #[cfg(not(target_arch = "wasm32"))]
+        let folder = Some(self.zotero_local_view())
+            .filter(|v| v.folder_found && !v.data_dir.is_empty())
+            .map(|v| format!(" ({})", v.data_dir))
+            .unwrap_or_default();
+        #[cfg(target_arch = "wasm32")]
+        let folder = "";
+        let backup = format!(
+            "Make a backup first: close Zotero, then copy the whole Zotero data folder{folder} to another place."
+        );
+        match partner {
+            SyncPartner::ZoteroOrg => {
+                let waiting = self
+                    .db
+                    .query_rows("SELECT count(DISTINCT type || key) AS n FROM sync_outbox WHERE library_id = 1", &[])
+                    .ok()
+                    .and_then(|rows| rows.first()?.get_i64("n"))
+                    .unwrap_or(0);
+                let sends = if !self.zotero_sync_account().settings.push {
+                    "Sending is off, so for now this only changes your library in Zinc.".to_owned()
+                } else {
+                    let now = match waiting {
+                        0 => String::new(),
+                        1 => " 1 change made in Zinc is waiting and will be sent now.".to_owned(),
+                        n => format!(" {n} changes made in Zinc are waiting and will be sent now."),
+                    };
+                    format!("What you change or delete in Zinc is also changed or deleted on zotero.org, and then in Zotero on all your computers.{now}")
+                };
+                format!(
+                    "{sends}\n\nZinc copies its own library before it syncs, but going back to that copy does not undo changes on zotero.org.\n\n{backup}"
+                )
+            }
+            SyncPartner::LocalZotero => format!(
+                "Changes and deletions made in Zotero will also be made in your library in Zinc. Zinc copies its library first, so you can go back.\n\nZinc only reads Zotero's library. Writing into it is a separate switch, and it starts off.\n\n{backup}"
+            ),
+        }
+    }
+
+    /// The person read the warning and goes on.
+    pub fn accept_first_sync(&mut self, partner: SyncPartner, cx: &mut Context<Self>) {
+        self.open_dialog = None;
+        #[cfg(target_arch = "wasm32")]
+        let _ = partner;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use zn_sync::websync::state::{SyncModeName, set_state, set_sync_mode};
+
+            let saved = set_state(&*self.db, first_sync_key(partner), Some("1")).and_then(|()| match partner {
+                SyncPartner::ZoteroOrg => set_sync_mode(&*self.db, SyncModeName::ZoteroOrg),
+                // Allowed long ago, perhaps: what waits since then must not be written unseen.
+                SyncPartner::LocalZotero => set_state(&*self.db, "enabled", None),
+            });
+            if let Err(e) = saved {
+                self.toast("Could not start syncing", Some(e.to_string()), ToastKind::Error, cx);
+                return;
+            }
+            match partner {
+                SyncPartner::ZoteroOrg => self.sync_with_zotero_org(cx),
+                SyncPartner::LocalZotero => self.set_zotero_local_sync(true, cx),
+            }
+        }
+        cx.notify();
+    }
+
     /// What an empty library says while its first sync fetches the items, scoped to the library
     /// currently being synced.
     pub fn first_items_message(&self) -> Option<String> {
@@ -425,6 +519,15 @@ impl AppState {
         _cx: &mut Context<Self>,
     ) -> bool {
         false
+    }
+}
+
+/// `sync_state` key: the warning before the first sync was accepted.
+#[cfg(not(target_arch = "wasm32"))]
+fn first_sync_key(partner: SyncPartner) -> &'static str {
+    match partner {
+        SyncPartner::ZoteroOrg => "first_sync_accepted:zotero_org",
+        SyncPartner::LocalZotero => "first_sync_accepted:local_zotero",
     }
 }
 

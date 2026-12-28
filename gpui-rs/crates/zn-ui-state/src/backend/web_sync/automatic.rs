@@ -12,7 +12,7 @@ use zn_sync::websync::state::{SyncModeName, get_state, sync_mode};
 
 use super::super::AppState;
 use super::{WebSyncError, WebSyncErrorKind, precheck};
-use crate::types::SyncState;
+use crate::types::{SyncPartner, SyncState};
 
 /// Lets the window and the list appear first.
 const START_DELAY: Duration = Duration::from_secs(5);
@@ -230,6 +230,7 @@ impl AppState {
         matches!(sync_mode(&*self.db), Ok(SyncModeName::ZoteroOrg))
             && number("web_user_id") == Some(account.user_id)
             && number("web_library_version").is_some()
+            && self.first_sync_is_accepted(SyncPartner::ZoteroOrg)
     }
 
     pub(super) fn note_sync_start(&mut self) {

@@ -13,7 +13,7 @@ use gpui::{
     WeakEntity, Window, div, px, relative, rgba,
 };
 use zn_ui_state::{
-    ActiveDialog, ActiveTab, AppState, COLLECTION_ICONS, COLLECTION_PALETTE, CardDensity,
+    ActiveDialog, ActiveTab, AppState, SyncPartner, COLLECTION_ICONS, COLLECTION_PALETTE, CardDensity,
     CardTileMode, ConflictResolution, MenuAction, NotificationEntry, OpenMenu,
     PendingExternalAttachment, PendingUpdateNotificationAction, PopupMenuItem, SyncConflictChoice,
     SyncState, TOAST_VISIBLE_LIMIT, ToastKind, ToastMessage, UpdateNotificationPhase, ViewMode,
@@ -1391,6 +1391,8 @@ impl OverlayHostView {
             Some(ActiveDialog::ConfirmProgramOpen(_) | ActiveDialog::ConfirmClientPairing(_)) => {
                 true
             }
+            // To be read, not to be skipped with Enter.
+            Some(ActiveDialog::ConfirmFirstSync(_)) => true,
             Some(ActiveDialog::ConfirmDeleteTag { tag }) => {
                 self.state.update(cx, |st, cx| {
                     st.open_dialog = None;
@@ -2300,7 +2302,8 @@ impl OverlayHostView {
             | ActiveDialog::AddByIdentifier
             | ActiveDialog::RenameAttachmentFile { .. }
             | ActiveDialog::ConfirmMoveAttachments { .. }
-            | ActiveDialog::ConfirmConvertToStored { .. } => 440.,
+            | ActiveDialog::ConfirmConvertToStored { .. }
+            | ActiveDialog::ConfirmFirstSync(_) => 440.,
             ActiveDialog::ImportFile
             | ActiveDialog::ExportLibrary { .. }
             | ActiveDialog::CollectionStylePicker { .. } => 480.,
@@ -2369,6 +2372,25 @@ impl OverlayHostView {
                             st.open_dialog = None;
                             st.empty_trash(cx);
                         });
+                    }),
+                    cx,
+                )
+                .into_any_element()
+            }
+            ActiveDialog::ConfirmFirstSync(partner) => {
+                let partner = *partner;
+                let title = match partner {
+                    SyncPartner::ZoteroOrg => "Before you sync with zotero.org",
+                    SyncPartner::LocalZotero => "Before you sync with Zotero on this computer",
+                };
+                self.render_question_dialog(
+                    title,
+                    self.state.read(cx).first_sync_warning(partner),
+                    "I have a backup, sync",
+                    ButtonVariant::Primary,
+                    theme,
+                    cx.listener(move |this, _, _, cx| {
+                        this.state.update(cx, |st, cx| st.accept_first_sync(partner, cx));
                     }),
                     cx,
                 )
@@ -3514,6 +3536,20 @@ impl OverlayHostView {
         on_confirm: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        self.render_question_dialog(title, body, confirm_label, ButtonVariant::Danger, theme, on_confirm, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_question_dialog(
+        &self,
+        title: &str,
+        body: String,
+        confirm_label: &str,
+        confirm: ButtonVariant,
+        theme: &ThemeTokens,
+        on_confirm: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         div()
             .flex()
             .flex_col()
@@ -3544,7 +3580,7 @@ impl OverlayHostView {
                             "dialog-confirm-danger",
                             confirm_label.to_owned(),
                             None,
-                            ButtonVariant::Danger,
+                            confirm,
                             30.,
                             theme,
                         )
@@ -7475,6 +7511,7 @@ fn dialog_title(title: &str, theme: &ThemeTokens) -> impl IntoElement {
 fn dialog_a11y_role_and_label(dialog: &ActiveDialog) -> (Role, String) {
     match dialog {
         ActiveDialog::ConfirmEmptyTrash { .. } => (Role::AlertDialog, "Empty Trash?".into()),
+        ActiveDialog::ConfirmFirstSync(_) => (Role::AlertDialog, "Before you sync".into()),
         ActiveDialog::ConfirmDeleteCollection { name, .. } => (
             Role::AlertDialog,
             format!("Delete collection \"{name}\"?"),
@@ -8305,6 +8342,7 @@ fn dialog_identity_tag(dialog: &ActiveDialog) -> String {
         ActiveDialog::AddByIdentifier => "add-id".into(),
         ActiveDialog::TagColorPicker { tag } => format!("tag-color:{tag}"),
         ActiveDialog::ConfirmEmptyTrash { count } => format!("empty-trash:{count}"),
+        ActiveDialog::ConfirmFirstSync(partner) => format!("first-sync:{partner:?}"),
         ActiveDialog::ConfirmDeleteCollection { key, .. } => format!("del-col:{key}"),
         ActiveDialog::ConfirmDeleteCollectionAndItems { key, .. } => {
             format!("del-col-items:{key}")
