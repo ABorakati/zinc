@@ -20,33 +20,47 @@ struct WaitingCall {
 #[derive(PartialEq)]
 struct SortAsked {
     rows_revision: u64,
+    /// `ExtendRegistry::column_reg_revision` when the request was made.
+    reg_rev: u64,
     levels: Vec<SortLevel>,
     /// `ExtendRegistry::column_cells_revision` of each plugin column among the levels.
     cells: Vec<u64>,
+}
+
+/// Queue, running call, and retry backoff of one plugin's columns.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct PluginColumnQueue {
+    /// Calls to make. The last one is next, so the rows on screen come before older requests.
+    waiting: Vec<WaitingCall>,
+    calling: bool,
+    /// When to ask again after a call that failed or invalidated its column while running.
+    retry_at: Option<u64>,
+    /// Consecutive failures or self-invalidations, used for the growing retry pause.
+    failures: u32,
+    /// Set when the plugin does not export `extend-handlers.on-column-values`; cleared on restart.
+    missing_export: bool,
+    /// `ExtendRegistry::plugin_epoch` that this queue state belongs to.
+    epoch: u64,
+    /// This plugin's columns and items last asked for to show them.
+    shown: (Vec<String>, Vec<String>),
 }
 
 #[derive(Default)]
 pub(super) struct PluginColumnsState {
     #[cfg(not(target_arch = "wasm32"))]
     registry: zn_wasm_runtime::SharedExtendRegistry,
-    /// Calls to make. The last one is next, so the rows on screen come before older requests.
     #[cfg(not(target_arch = "wasm32"))]
-    waiting: Vec<WaitingCall>,
-    #[cfg(not(target_arch = "wasm32"))]
-    calling: bool,
+    queues: HashMap<String, PluginColumnQueue>,
     #[cfg(not(target_arch = "wasm32"))]
     seen_revision: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    seen_reg_rev: u64,
     /// What each item looked like when a plugin was last asked about it.
     #[cfg(not(target_arch = "wasm32"))]
     asked: HashMap<String, u64>,
     #[cfg(not(target_arch = "wasm32"))]
     sort_asked: Option<SortAsked>,
-    /// The columns and items last asked for to show them.
-    #[cfg(not(target_arch = "wasm32"))]
-    shown: (Vec<String>, Vec<String>),
-    /// When to ask again after a call that failed.
-    #[cfg(not(target_arch = "wasm32"))]
-    retry_at: Option<u64>,
     /// Position of each item as the database sorted the list.
     #[cfg(not(target_arch = "wasm32"))]
     db_order: HashMap<String, usize>,
@@ -84,6 +98,11 @@ impl AppState {
         !column.in_picker || self.visible_columns.contains(&column.id)
     }
 
+    /// Whether a sort level has a column right now (all built-in keys, plus registered plugin columns).
+    pub fn has_sort_column(&self, key: &str) -> bool {
+        !is_plugin_column_id(key) || self.plugin_column(key).is_some()
+    }
+
     /// The name of a sort level.
     pub fn sort_key_label(&self, key: &str) -> String {
         self.plugin_column(key)
@@ -110,14 +129,45 @@ impl AppState {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
+    use std::collections::HashSet;
     use std::ops::Range;
 
     use super::*;
     use zn_wasm_runtime::host_extend::{
-        Cell, ColumnAlign, ExtendRegistry, RETRY_MS, SortMode, compare_cells,
-        parse_plugin_column_id, plugin_column_id,
+        Cell, ColumnAlign, ExtendRegistry, InvalidationTarget, MAX_COLUMN_CACHE_ENTRIES, RETRY_MS,
+        SortMode, compare_cells, parse_plugin_column_id, plugin_column_id,
     };
     use zn_wasm_runtime::monotonic_now_ms;
+
+    /// Longest pause between retries of a failing or self-invalidating plugin column (5 minutes).
+    const MAX_RETRY_MS: u64 = 300_000;
+
+    fn retry_delay_ms(failures: u32) -> u64 {
+        let shift = failures.saturating_sub(1).min(10);
+        RETRY_MS.saturating_mul(1u64 << shift).min(MAX_RETRY_MS)
+    }
+
+    fn month_prefix(s: &str) -> &str {
+        if s.len() >= 7 && s.is_char_boundary(7) {
+            &s[..7]
+        } else {
+            s
+        }
+    }
+
+    fn item_month<'a>(item: &'a ItemSummary, key: &str) -> &'a str {
+        let raw = match key {
+            "dateAdded" => item.date_added.as_str(),
+            "dateModified" => item
+                .fields
+                .as_ref()
+                .and_then(|f| f.get("dateModified"))
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            _ => return "",
+        };
+        month_prefix(raw)
+    }
 
     fn item_fingerprint(item: &ItemSummary) -> u64 {
         use std::hash::{Hash, Hasher};
@@ -186,13 +236,22 @@ mod native {
         registry: &ExtendRegistry,
         items: &[ItemSummary],
         levels: &[SortLevel],
+        group_by: GroupBy,
         mut order: Vec<usize>,
     ) -> Vec<usize> {
         let mut runs = vec![0..order.len()];
-        for level in levels {
+        for (idx, level) in levels.iter().enumerate() {
             if !is_plugin_column_id(&level.key) {
+                let is_date_group = idx == 0
+                    && group_by.api_key() == Some(level.key.as_str())
+                    && matches!(group_by, GroupBy::DateAdded | GroupBy::DateModified);
                 runs = split_runs(runs, |a, b| {
-                    same_db_value(&items[order[a]], &items[order[b]], &level.key)
+                    let (ia, ib) = (&items[order[a]], &items[order[b]]);
+                    if is_date_group {
+                        item_month(ia, &level.key) == item_month(ib, &level.key)
+                    } else {
+                        same_db_value(ia, ib, &level.key)
+                    }
                 });
                 continue;
             }
@@ -288,7 +347,6 @@ mod native {
             }
             let keys = self.current_item_keys(rows.iter().copied());
             self.ask_plugins(&shown, &keys, false, cx);
-            self.plugin_columns.shown = (shown, keys);
         }
 
         /// The keys of these rows. Items that changed since a plugin was asked about them are marked, so that their
@@ -319,6 +377,48 @@ mod native {
             keys
         }
 
+        /// The call itself checks this again: while the plugin host is busy the answer here is yes, because a question
+        /// that is not asked now is not asked later.
+        fn can_read_library(&self, plugin: &str) -> bool {
+            self.plugin_host
+                .try_lock()
+                .map_or(true, |runtime| runtime.require_permission(plugin, "library.read").is_ok())
+        }
+
+        fn drop_plugin_calls(&mut self, plugin: &str) {
+            let Some(queue) = self.plugin_columns.queues.get_mut(plugin) else {
+                return;
+            };
+            let mut registry = self.plugin_columns.registry.lock();
+            for call in queue.waiting.drain(..) {
+                registry.drop_column_fetch(&call.fetch);
+            }
+        }
+
+        fn any_sort_plugin_busy(&self) -> bool {
+            self.sort_levels
+                .iter()
+                .filter_map(|l| parse_plugin_column_id(&l.key))
+                .any(|(plugin, _)| {
+                    self.plugin_columns
+                        .queues
+                        .get(plugin)
+                        .is_some_and(|q| q.calling || !q.waiting.is_empty())
+                })
+        }
+
+        fn any_sort_plugin_calling(&self) -> bool {
+            self.sort_levels
+                .iter()
+                .filter_map(|l| parse_plugin_column_id(&l.key))
+                .any(|(plugin, _)| {
+                    self.plugin_columns
+                        .queues
+                        .get(plugin)
+                        .is_some_and(|q| q.calling)
+                })
+        }
+
         fn ask_plugins(
             &mut self,
             column_ids: &[String],
@@ -326,43 +426,133 @@ mod native {
             for_sorting: bool,
             cx: &mut Context<Self>,
         ) {
-            let now = monotonic_now_ms();
-            let mut calls: Vec<WaitingCall> = Vec::new();
-            {
-                let mut registry = self.plugin_columns.registry.lock();
-                for (plugin, data_key) in
-                    column_ids.iter().filter_map(|id| parse_plugin_column_id(id))
-                {
-                    calls.extend(
-                        registry
-                            .request_column_values(plugin, data_key, keys, now)
-                            .into_iter()
-                            .map(|fetch| WaitingCall { fetch, for_sorting }),
-                    );
+            let mut by_plugin: Vec<(String, Vec<String>)> = Vec::new();
+            for id in column_ids {
+                let Some((plugin, _)) = parse_plugin_column_id(id) else {
+                    continue;
+                };
+                if let Some((_, list)) = by_plugin.iter_mut().find(|(p, _)| p == plugin) {
+                    list.push(id.clone());
+                } else {
+                    by_plugin.push((plugin.to_owned(), vec![id.clone()]));
                 }
             }
-            if calls.is_empty() {
-                return;
+
+            let now = monotonic_now_ms();
+            let mut to_start: Vec<String> = Vec::new();
+            for (plugin, cols) in by_plugin {
+                if !self.can_read_library(&plugin) {
+                    continue;
+                }
+                let epoch = self.plugin_columns.registry.lock().plugin_epoch(&plugin);
+                let mut stale_calls: Vec<WaitingCall> = Vec::new();
+                {
+                    let queue = self.plugin_columns.queues.entry(plugin.clone()).or_default();
+                    if queue.epoch != epoch {
+                        stale_calls = std::mem::take(&mut queue.waiting);
+                        queue.epoch = epoch;
+                        queue.failures = 0;
+                        queue.retry_at = None;
+                        queue.missing_export = false;
+                    }
+                    if queue.missing_export || queue.retry_at.is_some_and(|at| now < at) {
+                        if !for_sorting {
+                            queue.shown = (cols, keys.to_vec());
+                        }
+                        if !stale_calls.is_empty() {
+                            let mut registry = self.plugin_columns.registry.lock();
+                            for call in stale_calls {
+                                registry.drop_column_fetch(&call.fetch);
+                            }
+                        }
+                        continue;
+                    }
+                }
+                let mut calls: Vec<WaitingCall> = Vec::new();
+                {
+                    let mut registry = self.plugin_columns.registry.lock();
+                    for call in stale_calls {
+                        registry.drop_column_fetch(&call.fetch);
+                    }
+                    for (p, data_key) in cols.iter().filter_map(|id| parse_plugin_column_id(id)) {
+                        calls.extend(
+                            registry
+                                .request_column_values(p, data_key, keys, now)
+                                .into_iter()
+                                .map(|fetch| WaitingCall { fetch, for_sorting }),
+                        );
+                    }
+                }
+                let queue = self.plugin_columns.queues.entry(plugin.clone()).or_default();
+                if !for_sorting {
+                    queue.shown = (cols, keys.to_vec());
+                }
+                if calls.is_empty() {
+                    continue;
+                }
+                calls.reverse();
+                let at = if for_sorting { 0 } else { queue.waiting.len() };
+                queue.waiting.splice(at..at, calls);
+                to_start.push(plugin);
             }
-            calls.reverse();
-            let waiting = &mut self.plugin_columns.waiting;
-            let at = if for_sorting { 0 } else { waiting.len() };
-            waiting.splice(at..at, calls);
-            self.call_waiting_plugins(cx);
+
+            for plugin in to_start {
+                self.call_waiting_plugins(&plugin, cx);
+            }
         }
 
-        fn call_waiting_plugins(&mut self, cx: &mut Context<Self>) {
-            if std::mem::replace(&mut self.plugin_columns.calling, true) {
+        fn call_waiting_plugins(&mut self, plugin: &str, cx: &mut Context<Self>) {
+            let queue = self
+                .plugin_columns
+                .queues
+                .entry(plugin.to_owned())
+                .or_default();
+            if std::mem::replace(&mut queue.calling, true) {
                 return;
             }
+            let plugin = plugin.to_owned();
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                 loop {
                     let next = this.update(cx, |st, _| {
-                        let next = st.plugin_columns.waiting.pop();
-                        st.plugin_columns.calling = next.is_some();
-                        next.map(|call| (Arc::clone(&st.plugin_host), call.fetch))
+                        let now = monotonic_now_ms();
+                        let registered: HashSet<String> = st
+                            .plugins
+                            .columns
+                            .iter()
+                            .map(|c| c.id.clone())
+                            .collect();
+                        let mut registry = st.plugin_columns.registry.lock();
+                        let queue = st.plugin_columns.queues.entry(plugin.clone()).or_default();
+                        if queue.missing_export || queue.retry_at.is_some_and(|at| now < at) {
+                            queue.calling = false;
+                            return None;
+                        }
+                        let next = loop {
+                            let Some(call) = queue.waiting.pop() else {
+                                break None;
+                            };
+                            let col_id = plugin_column_id(&call.fetch.plugin, &call.fetch.id);
+                            if registered.contains(&col_id) {
+                                break Some(call);
+                            }
+                            registry.drop_column_fetch(&call.fetch);
+                        };
+                        queue.calling = next.is_some();
+                        next.map(|call| {
+                            let inv_before = registry.invalidation_rev(
+                                InvalidationTarget::Column,
+                                &call.fetch.plugin,
+                                &call.fetch.id,
+                            );
+                            (
+                                Arc::clone(&st.plugin_host),
+                                call.fetch,
+                                call.for_sorting,
+                                inv_before,
+                            )
+                        })
                     });
-                    let Ok(Some((host, fetch))) = next else {
+                    let Ok(Some((host, fetch, for_sorting, inv_before))) = next else {
                         break;
                     };
                     let (fetch, answer) = cx
@@ -372,22 +562,67 @@ mod native {
                             (fetch, answer)
                         })
                         .await;
-                    let stored = this.update(cx, |st, cx| {
+                    let keep_going = this.update(cx, |st, cx| {
                         let now = monotonic_now_ms();
-                        let answered =
-                            st.plugin_columns.registry.lock().complete_fetch(&fetch, answer, now);
-                        if !answered {
-                            st.plugin_columns.retry_at = Some(now + RETRY_MS);
+                        let missing_export = answer
+                            .as_ref()
+                            .is_err_and(|e| e.starts_with("the plugin has no "));
+                        let not_running = answer.as_ref().is_err_and(|e| {
+                            matches!(
+                                e.as_str(),
+                                "the plugin is not running" | "the plugin host is gone"
+                            )
+                        });
+                        let (answered, inv_after) = {
+                            let mut registry = st.plugin_columns.registry.lock();
+                            let answered = registry.complete_fetch(&fetch, answer, now);
+                            let inv_after = registry.invalidation_rev(
+                                InvalidationTarget::Column,
+                                &fetch.plugin,
+                                &fetch.id,
+                            );
+                            (answered, inv_after)
+                        };
+                        let drop_rest = {
+                            let queue =
+                                st.plugin_columns.queues.entry(plugin.clone()).or_default();
+                            if missing_export {
+                                queue.missing_export = true;
+                                queue.retry_at = None;
+                                true
+                            } else if not_running {
+                                true
+                            } else if !answered || inv_after != inv_before {
+                                queue.failures = queue.failures.saturating_add(1);
+                                queue.retry_at = Some(now + retry_delay_ms(queue.failures));
+                                true
+                            } else {
+                                queue.failures = 0;
+                                queue.retry_at = None;
+                                false
+                            }
+                        };
+                        if drop_rest {
+                            st.drop_plugin_calls(&plugin);
                         }
                         st.drop_outdated_sort_calls();
-                        if st.plugin_columns.waiting.is_empty()
-                            && st.plugin_columns.sort_asked.is_some()
-                        {
-                            st.sort_items_by_plugin_columns(false);
+                        let more = st.plugin_columns.queues.get_mut(&plugin).is_some_and(|q| {
+                            let more = !q.waiting.is_empty()
+                                && !q.missing_export
+                                && q.retry_at.is_none_or(|at| now >= at);
+                            q.calling = more;
+                            more
+                        });
+                        let mut changed = answered && !for_sorting && inv_after == inv_before;
+                        if !st.any_sort_plugin_busy() && st.plugin_columns.sort_asked.is_some() {
+                            changed |= st.sort_items_by_plugin_columns(false);
                         }
-                        cx.notify();
+                        if changed {
+                            cx.notify();
+                        }
+                        more
                     });
-                    if stored.is_err() {
+                    if !matches!(keep_going, Ok(true)) {
                         break;
                     }
                 }
@@ -403,6 +638,7 @@ mod native {
             let registry = self.plugin_columns.registry.lock();
             Some(SortAsked {
                 rows_revision: self.list_rows_revision(),
+                reg_rev: registry.column_reg_revision(),
                 levels: self.sort_levels.clone(),
                 cells: self
                     .sort_levels
@@ -414,51 +650,124 @@ mod native {
         }
 
         /// Drops the waiting calls for sorting when the list or its sort levels are no longer the ones they were made
-        /// for.
+        /// for, and any waiting calls for columns that are no longer registered.
         fn drop_outdated_sort_calls(&mut self) {
-            let Some(asked) = &self.plugin_columns.sort_asked else {
-                return;
-            };
-            if asked.rows_revision == self.list_rows_revision()
-                && asked.levels == self.sort_levels
-            {
-                return;
-            }
-            self.plugin_columns.sort_asked = None;
-            let mut registry = self.plugin_columns.registry.lock();
-            self.plugin_columns.waiting.retain(|call| {
-                if call.for_sorting {
-                    registry.drop_column_fetch(&call.fetch);
-                }
-                !call.for_sorting
+            let outdated_sort = self.plugin_columns.sort_asked.as_ref().is_some_and(|asked| {
+                asked.rows_revision != self.list_rows_revision()
+                    || asked.levels != self.sort_levels
             });
+            if outdated_sort {
+                self.plugin_columns.sort_asked = None;
+            }
+            let registered: HashSet<String> = self
+                .plugins
+                .columns
+                .iter()
+                .map(|c| c.id.clone())
+                .collect();
+            let mut registry = self.plugin_columns.registry.lock();
+            for queue in self.plugin_columns.queues.values_mut() {
+                queue.waiting.retain(|call| {
+                    let col_id = plugin_column_id(&call.fetch.plugin, &call.fetch.id);
+                    let drop = (outdated_sort && call.for_sorting) || !registered.contains(&col_id);
+                    if drop {
+                        registry.drop_column_fetch(&call.fetch);
+                    }
+                    !drop
+                });
+            }
         }
 
         /// Draws the list again after a plugin changed its columns, and keeps the values that the sort order needs up
         /// to date.
         pub(in crate::backend) fn poll_plugin_columns(&mut self, cx: &mut Context<Self>) {
-            let revision = self.plugin_cells_revision();
-            if std::mem::replace(&mut self.plugin_columns.seen_revision, revision) != revision {
+            let (revision, reg_rev) = {
+                let registry = self.plugin_columns.registry.lock();
+                (registry.revision(), registry.column_reg_revision())
+            };
+            let mut notify = false;
+            if std::mem::replace(&mut self.plugin_columns.seen_reg_rev, reg_rev) != reg_rev {
                 let registry = self.plugin_columns.registry.clone();
                 self.plugins.columns = self.take_plugin_columns(registry);
+                let live_plugins: HashSet<String> = self
+                    .plugins
+                    .columns
+                    .iter()
+                    .map(|c| c.plugin_id.clone())
+                    .collect();
+                let mut registry = self.plugin_columns.registry.lock();
+                self.plugin_columns.queues.retain(|plugin, queue| {
+                    let epoch = registry.plugin_epoch(plugin);
+                    let keep = live_plugins.contains(plugin) && queue.epoch == epoch;
+                    if !keep {
+                        for call in queue.waiting.drain(..) {
+                            registry.drop_column_fetch(&call.fetch);
+                        }
+                    }
+                    keep
+                });
+                notify = true;
+            }
+            if std::mem::replace(&mut self.plugin_columns.seen_revision, revision) != revision {
+                let has_visible = self
+                    .plugins
+                    .columns
+                    .iter()
+                    .any(|c| self.shows_plugin_column(c));
+                if has_visible || self.sorts_by_plugin_column() {
+                    notify = true;
+                }
+            }
+            if notify {
                 cx.notify();
             }
-            if self.plugins.columns.is_empty() {
-                return;
-            }
             self.drop_outdated_sort_calls();
-            if self.plugin_columns.calling || self.library_still_loading() {
+            if self.plugins.columns.is_empty() || self.library_still_loading() {
                 return;
             }
-            if self.plugin_columns.retry_at.is_some_and(|at| monotonic_now_ms() >= at) {
-                self.plugin_columns.retry_at = None;
-                self.plugin_columns.sort_asked = None;
-                let (shown, keys) = std::mem::take(&mut self.plugin_columns.shown);
-                self.ask_plugins(&shown, &keys, false, cx);
-                self.plugin_columns.shown = (shown, keys);
+            if self.plugin_columns.asked.len() > MAX_COLUMN_CACHE_ENTRIES
+                || self.plugin_columns.registry.lock().max_column_cache_len()
+                    > MAX_COLUMN_CACHE_ENTRIES
+            {
+                let keep: HashSet<&str> = self.items.iter().map(|i| i.key.as_str()).collect();
+                self.plugin_columns
+                    .asked
+                    .retain(|k, _| keep.contains(k.as_str()));
+                self.plugin_columns
+                    .registry
+                    .lock()
+                    .prune_column_caches(&keep, MAX_COLUMN_CACHE_ENTRIES);
+            }
+            let now = monotonic_now_ms();
+            let due: Vec<(String, Vec<String>, Vec<String>)> = self
+                .plugin_columns
+                .queues
+                .iter_mut()
+                .filter(|(_, q)| {
+                    !q.calling && !q.missing_export && q.retry_at.is_some_and(|at| now >= at)
+                })
+                .map(|(plugin, q)| {
+                    q.retry_at = None;
+                    (plugin.clone(), q.shown.0.clone(), q.shown.1.clone())
+                })
+                .collect();
+            for (plugin, cols, keys) in due {
+                if self
+                    .sort_levels
+                    .iter()
+                    .any(|l| parse_plugin_column_id(&l.key).is_some_and(|(p, _)| p == plugin))
+                {
+                    self.plugin_columns.sort_asked = None;
+                }
+                if !cols.is_empty() && !keys.is_empty() {
+                    self.ask_plugins(&cols, &keys, false, cx);
+                }
             }
             let wanted = self.sort_wanted();
             if wanted.is_none() || wanted == self.plugin_columns.sort_asked {
+                return;
+            }
+            if self.any_sort_plugin_calling() {
                 return;
             }
             let columns: Vec<String> = self
@@ -470,7 +779,7 @@ mod native {
             let keys = self.current_item_keys(0..self.items.len());
             self.ask_plugins(&columns, &keys, true, cx);
             // Values may be known already, for example when the plugins started after the list was loaded.
-            if !self.plugin_columns.calling && self.sort_items_by_plugin_columns(false) {
+            if !self.any_sort_plugin_busy() && self.sort_items_by_plugin_columns(false) {
                 cx.notify();
             }
             self.plugin_columns.sort_asked = self.sort_wanted();
@@ -513,6 +822,7 @@ mod native {
                 &self.plugin_columns.registry.lock(),
                 &self.items,
                 &self.sort_levels,
+                self.group_by,
                 order,
             );
             if order.iter().enumerate().all(|(pos, &i)| pos == i) {

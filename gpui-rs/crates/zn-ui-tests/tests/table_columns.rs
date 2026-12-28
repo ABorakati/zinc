@@ -621,10 +621,36 @@ fn a_plugin_column_that_the_menu_does_not_offer_is_always_shown(cx: &mut TestApp
     assert_eq!(r.header_bounds().len(), shown_before);
 }
 
+/// Installs a minimal manifest-only plugin into the isolated test host with the given capabilities.
+fn install_test_plugin(r: &mut Rig, id: &str, capabilities: &[&str]) {
+    let dir = r.fixture.dir.join(format!("pkg-{id}"));
+    let dist = dir.join("dist");
+    std::fs::create_dir_all(&dist).expect("create test plugin dir");
+    let manifest = serde_json::json!({
+        "manifest_version": 1,
+        "id": id,
+        "name": id,
+        "version": "1.0.0",
+        "description": "Test plugin",
+        "author": "Zinc Test",
+        "license": "MIT",
+        "zinc": { "api_version": "0.1" },
+        "main": { "wasm": "dist/plugin.wasm", "world": "plugin", "language": "rust" },
+        "activation_events": ["onStartup"],
+        "permissions": { "capabilities": capabilities },
+    });
+    std::fs::write(dir.join("manifest.json"), manifest.to_string()).expect("manifest");
+    std::fs::write(dist.join("plugin.wasm"), b"\0asm\x01\0\0\0").expect("wasm");
+    r.state
+        .update(r.cx, |st, cx| st.install_plugin_from_path(&dir, cx))
+        .expect("install test plugin");
+}
+
 #[gpui::test]
 fn calls_for_an_earlier_sort_order_are_dropped(cx: &mut TestAppContext) {
     let mut r = rig(cx);
     r.wait_for_full_load();
+    install_test_plugin(&mut r, "cols@zinc.test", &["library.read"]);
     let registry = register_rating_column(&mut r, true);
     let keys = item_keys(&r);
     let to_ask = || {
@@ -644,6 +670,137 @@ fn calls_for_an_earlier_sort_order_are_dropped(cx: &mut TestAppContext) {
         st.sort_levels = by_title;
         st.poll_service_events(cx);
         assert_eq!(to_ask(), ITEMS, "the calls that had not started were dropped");
+    });
+}
+
+#[gpui::test]
+fn a_plugin_without_library_read_is_not_asked_for_column_values(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    r.wait_for_full_load();
+    install_test_plugin(&mut r, "cols@zinc.test", &[]);
+    let registry = register_rating_column(&mut r, false);
+    let keys = item_keys(&r);
+    r.state.update(r.cx, |st, cx| {
+        st.sort_levels = vec![zn_ui_state::SortLevel {
+            key: RATING.into(),
+            dir: zn_ui_state::SortDir::Desc,
+        }];
+        st.poll_service_events(cx);
+    });
+    let mut registry = registry.lock();
+    let calls = registry.request_column_values("cols@zinc.test", "rating", &keys, 0);
+    let pending: usize = calls.iter().map(|c| c.keys.len()).sum();
+    assert_eq!(pending, ITEMS, "no item keys may be sent without library.read");
+}
+
+#[gpui::test]
+fn a_plugin_column_sorts_inside_date_added_and_date_modified_groups(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let keys = item_keys(&r);
+    // Give every item a distinct second inside one of two months so exact timestamp equality never holds.
+    {
+        use zn_base::traits::{SqlBackend, SqlValue};
+        let db = r.fixture.open_db().expect("open temp db");
+        for (idx, key) in keys.iter().enumerate() {
+            let month = if idx % 2 == 0 { "2025-03" } else { "2025-04" };
+            let day = (idx % 28) + 1;
+            let sec = idx % 60;
+            let ts = format!("{month}-{day:02}T10:00:{sec:02}Z");
+            db.execute(
+                "UPDATE items SET date_added = ?, date_modified = ?, data = json_set(data, '$.dateModified', ?) WHERE key = ?",
+                &[
+                    SqlValue::Text(ts.clone()),
+                    SqlValue::Text(ts.clone()),
+                    SqlValue::Text(ts),
+                    SqlValue::Text(key.clone()),
+                ],
+            )
+            .expect("update timestamps");
+        }
+    }
+    let registry = register_rating_column(&mut r, true);
+    let value = |key: &str| keys.iter().position(|k| k == key).unwrap() * 7 % ITEMS;
+    answer_rating(&registry, &keys, value);
+
+    for group_by in [GroupBy::DateAdded, GroupBy::DateModified] {
+        r.state.update(r.cx, |st, cx| {
+            st.set_group_by(group_by, cx);
+        });
+        r.wait_for_full_load();
+        r.state.update(r.cx, |st, cx| {
+            let mut levels = st.sort_levels[..1].to_vec();
+            levels.push(zn_ui_state::SortLevel {
+                key: RATING.into(),
+                dir: zn_ui_state::SortDir::Asc,
+            });
+            st.set_sort_levels(levels, cx);
+        });
+        r.wait_for_full_load();
+        r.settle();
+        let months: Vec<String> = r.cx.read(|cx| {
+            r.state
+                .read(cx)
+                .items
+                .iter()
+                .map(|i| {
+                    let s = if group_by == GroupBy::DateAdded {
+                        i.date_added.as_str()
+                    } else {
+                        i.fields
+                            .as_ref()
+                            .and_then(|f| f.get("dateModified"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                    };
+                    s.chars().take(7).collect()
+                })
+                .collect()
+        });
+        let order = item_keys(&r);
+        for i in 1..order.len() {
+            if months[i] == months[i - 1] {
+                assert!(
+                    value(&order[i]) >= value(&order[i - 1]),
+                    "{group_by:?}: item {} ({}) before {} ({}) inside month {}",
+                    order[i - 1],
+                    value(&order[i - 1]),
+                    order[i],
+                    value(&order[i]),
+                    months[i]
+                );
+            }
+        }
+    }
+}
+
+#[gpui::test]
+fn a_removed_plugin_column_is_hidden_from_the_sort_bar(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let registry = register_rating_column(&mut r, true);
+    r.state.update(r.cx, |st, cx| {
+        st.set_sort_levels(
+            vec![
+                zn_ui_state::SortLevel {
+                    key: RATING.into(),
+                    dir: zn_ui_state::SortDir::Desc,
+                },
+                zn_ui_state::SortLevel {
+                    key: "title".into(),
+                    dir: zn_ui_state::SortDir::Asc,
+                },
+            ],
+            cx,
+        );
+        assert!(st.has_sort_column(RATING));
+    });
+    registry.clear_plugin("cols@zinc.test");
+    r.state
+        .update(r.cx, |st, cx| st.poll_service_events(cx));
+    r.settle();
+    r.cx.read(|cx| {
+        let st = r.state.read(cx);
+        assert!(!st.has_sort_column(RATING));
+        assert!(st.has_sort_column("title"));
     });
 }
 

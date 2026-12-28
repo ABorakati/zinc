@@ -850,9 +850,14 @@ pub fn render_sort_bar(
                 }),
         );
 
-    let level_count = sort_levels.len();
-    for (idx, level) in sort_levels.iter().enumerate() {
-        if idx > 0 {
+    let visible_levels: Vec<_> = sort_levels
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| st.has_sort_column(&l.key))
+        .collect();
+    let level_count = visible_levels.len();
+    for (display_idx, &(idx, level)) in visible_levels.iter().enumerate() {
+        if display_idx > 0 {
             left_controls = left_controls.child(
                 div()
                     .flex_none()
@@ -880,7 +885,7 @@ pub fn render_sort_bar(
                     .text_size(px(12. * theme.scale))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(with_alpha(theme.foreground, 0.90))
-                    .child(format!("{}", idx + 1)),
+                    .child(format!("{}", display_idx + 1)),
             )
             .child(
                 div()

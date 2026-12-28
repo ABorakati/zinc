@@ -82,6 +82,7 @@ fn answering() -> MutexGuard<'static, HashSet<usize>> {
 struct Answering(usize);
 
 impl Answering {
+    #[cfg(test)]
     fn new(component: &SharedComponent) -> Self {
         let address = Arc::as_ptr(component) as usize;
         answering().insert(address);
@@ -95,17 +96,31 @@ impl Drop for Answering {
     }
 }
 
+/// Holds a plugin instance lock together with its [`ANSWERING`] marker.
+/// Field order guarantees `handle` unlocks before `_answering` removes the marker.
+struct AnsweringGuard<'a> {
+    handle: MutexGuard<'a, ComponentInstanceHandle>,
+    _answering: Answering,
+}
+
+/// Tries to lock `component` and list it in [`ANSWERING`] atomically with respect to
+/// [`may_wait_for_user`]. Never blocks and never sleeps.
+fn lock_answering(component: &SharedComponent) -> Option<AnsweringGuard<'_>> {
+    let mut set = answering();
+    let handle = idle(component)?;
+    let address = Arc::as_ptr(component) as usize;
+    set.insert(address);
+    Some(AnsweringGuard {
+        handle,
+        _answering: Answering(address),
+    })
+}
+
 /// Whether the instance is busy with a call that may wait for the user. A call that answers the app does not count.
 fn may_wait_for_user(component: &SharedComponent) -> bool {
     let address = Arc::as_ptr(component) as usize;
-    // An answering call takes the instance just before it is listed, and lets go of it just after.
-    for pause_ms in [1, 1, 0] {
-        if idle(component).is_some() || answering().contains(&address) {
-            return false;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(pause_ms));
-    }
-    true
+    let set = answering();
+    idle(component).is_none() && !set.contains(&address)
 }
 /// Wall-clock budget of one lifecycle hook.
 pub const LIFECYCLE_CALL_DEADLINE_MS: u64 = 10_000;
@@ -1185,7 +1200,7 @@ impl PluginHostRuntime {
                 else {
                     continue;
                 };
-                if may_wait_for_user(&component) {
+                if idle(&component).is_none() {
                     continue;
                 }
                 let ctx = context_for(&plugin_id);
@@ -1205,15 +1220,14 @@ impl PluginHostRuntime {
             let engine = engine.clone();
             queue_worker_job(move || {
                 let outcome = {
-                    if may_wait_for_user(&component) {
+                    let Some(mut handle) = idle(&component) else {
                         let _ = tx.send((
                             plugin_id,
                             menu_id,
                             Err("plugin is busy".to_owned()),
                         ));
                         return;
-                    }
-                    let mut handle = component.lock().unwrap_or_else(|e| e.into_inner());
+                    };
                     if !handle.has_export("extend-handlers", "on-menu-showing") {
                         return;
                     }
@@ -1271,6 +1285,11 @@ impl PluginHostRuntime {
     ) -> Result<Value, String> {
         let (component, engine) = {
             let runtime = host.lock().map_err(|_| "the plugin host is gone".to_owned())?;
+            if call.func == "on-column-values" {
+                runtime
+                    .require_permission(&call.plugin, "library.read")
+                    .map_err(|e| format!("permission denied: {e}"))?;
+            }
             let component = runtime
                 .plugins
                 .get(&call.plugin)
@@ -1285,9 +1304,9 @@ impl PluginHostRuntime {
         };
         let result = {
             let give_up = std::time::Instant::now() + std::time::Duration::from_millis(CALL_WAIT_MS);
-            let mut handle = loop {
-                if let Some(handle) = idle(&component) {
-                    break handle;
+            let mut guard = loop {
+                if let Some(guard) = lock_answering(&component) {
+                    break guard;
                 }
                 if std::time::Instant::now() >= give_up {
                     return Err("the plugin is busy".to_owned());
@@ -1298,19 +1317,18 @@ impl PluginHostRuntime {
             if Arc::strong_count(&component) == 1 {
                 return Err("the plugin is not running".to_owned());
             }
-            let _answering = Answering::new(&component);
-            if !handle.has_export(call.interface, call.func) {
+            if !guard.handle.has_export(call.interface, call.func) {
                 return Err(format!("the plugin has no {}.{}", call.interface, call.func));
             }
             match &engine {
-                Some(eng) => handle.call_export_within(
+                Some(eng) => guard.handle.call_export_within(
                     call.interface,
                     call.func,
                     &call.args,
                     eng,
                     UI_CALL_DEADLINE_MS,
                 ),
-                None => handle.call_export(call.interface, call.func, &call.args),
+                None => guard.handle.call_export(call.interface, call.func, &call.args),
             }
         };
         let message = match result {
@@ -1880,5 +1898,139 @@ mod tests {
             crate::host_extend::MENU_SHOWING_WAIT_MS,
         );
         assert_eq!(count, 0);
+    }
+
+    fn test_record(id: &str, component: Option<SharedComponent>) -> LoadedPluginRecord {
+        let manifest: PluginManifest = serde_json::from_value(json!({
+            "id": id,
+            "name": id,
+            "version": "1.0.0",
+        }))
+        .expect("manifest");
+        let declared = declared_permissions(&manifest);
+        LoadedPluginRecord {
+            summary: PluginSummary {
+                id: id.to_owned(),
+                name: id.to_owned(),
+                version: "1.0.0".to_owned(),
+                enabled: true,
+                description: None,
+                author: None,
+                language: None,
+                world: "plugin".to_owned(),
+                permissions: Vec::new(),
+                declared_permissions: declared,
+                aot_cached: false,
+                wasm_path: None,
+                cwasm_path: None,
+                plugin_dir: PathBuf::new(),
+                is_sample: false,
+                pending_approval: Vec::new(),
+            },
+            manifest,
+            raw_manifest: json!({}),
+            static_contributions: Vec::new(),
+            static_mcp_tools: Vec::new(),
+            web_extractor: None,
+            document_format: None,
+            default_prefs: BTreeMap::new(),
+            user_prefs: BTreeMap::new(),
+            grants: Grants::default(),
+            mcp_exposed: false,
+            ui_trees: BTreeMap::new(),
+            wit_ui_trees: BTreeMap::new(),
+            ui_instances: BTreeMap::new(),
+            last_status_note: None,
+            component,
+            requested_enabled: true,
+        }
+    }
+
+    #[test]
+    fn refresh_menu_showing_off_lock_skips_plugin_answering_a_column_call() {
+        let sandbox = WasmSandboxEngine::new().expect("engine");
+        let component = Component::new(sandbox.engine(), gate_component()).expect("compile");
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let gate: Arc<dyn ComponentImportDispatcher> = Arc::new(Gate {
+            entered: entered_tx,
+            release: Mutex::new(release_rx),
+        });
+        let instance: SharedComponent = Arc::new(Mutex::new(
+            sandbox
+                .instantiate_component("busy-col@zinc.test", &component, SandboxPolicy::default(), gate)
+                .expect("instance"),
+        ));
+        let mut runtime = PluginHostRuntime::empty();
+        runtime
+            .extend_registry()
+            .call(
+                "busy-col@zinc.test",
+                "register-menu",
+                &[json!({
+                    "menuId": "m",
+                    "target": "library-item",
+                    "entries": [{
+                        "id": "e",
+                        "kind": "item",
+                        "label": { "tag": "plain", "val": "E" },
+                        "hooks": { "showing": true },
+                    }],
+                })],
+                &|_| true,
+            )
+            .expect("handled")
+            .expect("registered");
+        runtime.plugins.insert(
+            "busy-col@zinc.test".to_owned(),
+            test_record("busy-col@zinc.test", Some(Arc::clone(&instance))),
+        );
+        let host = Arc::new(Mutex::new(runtime));
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut guard = lock_answering(&instance).expect("lock");
+                guard
+                    .handle
+                    .call_export("test:deadline/guest", "wait", &[])
+            });
+            entered
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("guest entered host call");
+            let start = std::time::Instant::now();
+            let count = PluginHostRuntime::refresh_menu_showing_off_lock(
+                &host,
+                &[crate::host_extend::MenuTarget::LibraryItem],
+                |_| json!({}),
+                crate::host_extend::MENU_SHOWING_WAIT_MS,
+            );
+            let elapsed = start.elapsed();
+            release.send(()).expect("release");
+            assert_eq!(count, 0, "busy plugin must be skipped");
+            assert!(
+                elapsed < std::time::Duration::from_millis(500),
+                "opening a menu must not wait on a busy column call: {elapsed:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn call_plugin_off_lock_requires_library_read_for_column_values() {
+        let mut runtime = PluginHostRuntime::empty();
+        runtime
+            .plugins
+            .insert("no-read@zinc.test".to_owned(), test_record("no-read@zinc.test", None));
+        let host = Arc::new(Mutex::new(runtime));
+        let call = crate::host_extend::PluginCall {
+            plugin: "no-read@zinc.test".to_owned(),
+            interface: crate::host_extend::HANDLERS_INTERFACE,
+            func: "on-column-values",
+            args: vec![json!("c"), json!(["ITEM1"])],
+        };
+        let err = PluginHostRuntime::call_plugin_off_lock(&host, &call).unwrap_err();
+        assert!(
+            err.contains("permission denied") && err.contains("library.read"),
+            "unexpected error: {err}"
+        );
     }
 }

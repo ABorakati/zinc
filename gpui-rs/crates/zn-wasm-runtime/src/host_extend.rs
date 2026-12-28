@@ -64,6 +64,24 @@ pub const SORT_BATCH: usize = 1000;
 pub const MENU_SHOWING_WAIT_MS: u64 = 120;
 /// A failed batch is asked for again no sooner than this.
 pub const RETRY_MS: u64 = 5_000;
+/// Most columns one plugin may register.
+pub const MAX_COLUMNS_PER_PLUGIN: usize = 32;
+/// Most UTF-8 bytes in a column `data_key`.
+pub const MAX_COLUMN_KEY_BYTES: usize = 64;
+/// Most UTF-8 bytes in a column label.
+pub const MAX_COLUMN_LABEL_BYTES: usize = 128;
+/// Most UTF-8 bytes in a cell's text.
+pub const MAX_CELL_TEXT_BYTES: usize = 1_024;
+/// Most chips in one chip cell.
+pub const MAX_CELL_CHIPS: usize = 16;
+/// Most UTF-8 bytes in one chip's text.
+pub const MAX_CHIP_TEXT_BYTES: usize = 64;
+/// Most UTF-8 bytes in a cell's tooltip.
+pub const MAX_CELL_TOOLTIP_BYTES: usize = 1_024;
+/// Most UTF-8 bytes in a text `sort_key`.
+pub const MAX_CELL_SORT_KEY_BYTES: usize = 256;
+/// Most cached entries kept in one column's cache before rows no longer listed are dropped.
+pub const MAX_COLUMN_CACHE_ENTRIES: usize = 20_000;
 
 /// Every `extend` function [`ExtendRegistry::call`] answers. Anything else returns `None`.
 pub const HANDLED_FUNCTIONS: &[&str] = &[
@@ -110,6 +128,41 @@ fn conflict(message: impl Into<String>) -> ComponentImportError {
 
 fn not_found(message: impl Into<String>) -> ComponentImportError {
     ComponentImportError::not_found(message)
+}
+
+fn limit_exceeded(message: impl Into<String>) -> ComponentImportError {
+    ComponentImportError::limit_exceeded(message)
+}
+
+fn truncate_utf8(s: &mut String, max_bytes: usize) {
+    if s.len() <= max_bytes {
+        return;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+}
+
+fn clamp_cell(mut cell: Cell) -> Cell {
+    match &mut cell.body {
+        CellBody::Text(t) => truncate_utf8(t, MAX_CELL_TEXT_BYTES),
+        CellBody::Chips(chips) => {
+            chips.truncate(MAX_CELL_CHIPS);
+            for chip in chips {
+                truncate_utf8(&mut chip.text, MAX_CHIP_TEXT_BYTES);
+            }
+        }
+        CellBody::Icon(_) | CellBody::Bar(_) | CellBody::Rating(_) => {}
+    }
+    if let Some(tooltip) = &mut cell.tooltip {
+        truncate_utf8(tooltip, MAX_CELL_TOOLTIP_BYTES);
+    }
+    if let Some(SortKey::Text(k)) = &mut cell.sort_key {
+        truncate_utf8(k, MAX_CELL_SORT_KEY_BYTES);
+    }
+    cell
 }
 
 fn arg<'a>(args: &'a [Value], index: usize, what: &str) -> Result<&'a Value, ComponentImportError> {
@@ -1360,6 +1413,16 @@ impl<V> BatchCache<V> {
         self.slots.clear();
     }
 
+    /// Number of cached slots.
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Whether the cache has no slots.
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
     /// The keys among `wanted` that need a plugin call (unknown, stale, or failed long enough ago), in `batch`-sized
     /// chunks. They are marked loading, so a repeated request does not ask twice.
     pub fn request(&mut self, wanted: &[String], now_ms: u64, batch: usize) -> Vec<Vec<String>> {
@@ -1599,6 +1662,8 @@ pub struct ExtendRegistry {
     decoration_cache: HashMap<Key, BatchCache<Decoration>>,
     info_cache: HashMap<Key, BatchCache<InfoRowValue>>,
     invalidations: HashMap<(InvalidationKind, String, String), u64>,
+    column_reg_rev: u64,
+    plugin_epochs: HashMap<String, u64>,
 }
 
 impl ExtendRegistry {
@@ -1835,6 +1900,16 @@ impl ExtendRegistry {
                 reg.data_key
             )));
         }
+        if reg.data_key.len() > MAX_COLUMN_KEY_BYTES {
+            return Err(limit_exceeded(format!(
+                "column id is longer than {MAX_COLUMN_KEY_BYTES} bytes"
+            )));
+        }
+        if reg.label.text().len() > MAX_COLUMN_LABEL_BYTES {
+            return Err(limit_exceeded(format!(
+                "column label is longer than {MAX_COLUMN_LABEL_BYTES} bytes"
+            )));
+        }
         Ok(())
     }
 
@@ -1845,13 +1920,28 @@ impl ExtendRegistry {
         reg: ColumnRegistration,
     ) -> Result<(), ComponentImportError> {
         Self::check_column(&reg)?;
+        if self.columns.lookup(plugin, &reg.data_key).is_none()
+            && self
+                .columns
+                .list()
+                .iter()
+                .filter(|c| c.plugin == plugin)
+                .count()
+                >= MAX_COLUMNS_PER_PLUGIN
+        {
+            return Err(limit_exceeded(format!(
+                "a plugin can register at most {MAX_COLUMNS_PER_PLUGIN} columns"
+            )));
+        }
         let id = reg.data_key.clone();
         self.columns.add(plugin, &id, reg, "column")?;
+        self.column_reg_rev += 1;
         self.touch();
         Ok(())
     }
 
-    /// `register-columns`: all or none. Nothing is registered when one id repeats or is taken.
+    /// `register-columns`: all or none. Nothing is registered when one id repeats or is taken,
+    /// or when the plugin would exceed [`MAX_COLUMNS_PER_PLUGIN`].
     pub fn register_columns(
         &mut self,
         plugin: &str,
@@ -1869,9 +1959,24 @@ impl ExtendRegistry {
                 )));
             }
         }
+        let existing = self
+            .columns
+            .list()
+            .iter()
+            .filter(|c| c.plugin == plugin)
+            .count();
+        if existing.saturating_add(regs.len()) > MAX_COLUMNS_PER_PLUGIN {
+            return Err(limit_exceeded(format!(
+                "a plugin can register at most {MAX_COLUMNS_PER_PLUGIN} columns"
+            )));
+        }
+        let added = !regs.is_empty();
         for r in regs {
             let id = r.data_key.clone();
             self.columns.add(plugin, &id, r, "column")?;
+        }
+        if added {
+            self.column_reg_rev += 1;
         }
         self.touch();
         Ok(())
@@ -2147,7 +2252,11 @@ impl ExtendRegistry {
             }
             RegistrationKind::Column => {
                 self.cells.remove(&k);
-                self.columns.remove(plugin, id)
+                let removed = self.columns.remove(plugin, id);
+                if removed {
+                    self.column_reg_rev += 1;
+                }
+                removed
             }
             RegistrationKind::RowStyle => {
                 self.row_style_cache.remove(&k);
@@ -2212,14 +2321,21 @@ impl ExtendRegistry {
         self.info_cache.retain(|k, _| k.0 != plugin);
         self.invalidations.retain(|k, _| k.1 != plugin);
         self.subscriptions.remove(plugin);
+        self.column_reg_rev += 1;
+        *self.plugin_epochs.entry(plugin.to_owned()).or_insert(0) += 1;
         self.touch();
     }
 
     /// Remove everything every plugin registered (host restart).
     pub fn clear_all(&mut self) {
         let revision = self.revision + 1;
+        let column_reg_rev = self.column_reg_rev + 1;
+        let mut plugin_epochs = std::mem::take(&mut self.plugin_epochs);
+        plugin_epochs.values_mut().for_each(|epoch| *epoch += 1);
         *self = Self::default();
+        self.plugin_epochs = plugin_epochs;
         self.revision = revision;
+        self.column_reg_rev = column_reg_rev;
     }
 
     // ---- the dispatcher entry point ----
@@ -2738,6 +2854,33 @@ impl ExtendRegistry {
             .map_or(0, BatchCache::revision)
     }
 
+    /// Changes whenever a plugin column is registered, unregistered, or cleared.
+    pub fn column_reg_revision(&self) -> u64 {
+        self.column_reg_rev
+    }
+
+    /// Incremented whenever [`ExtendRegistry::clear_plugin`] runs for `plugin`.
+    pub fn plugin_epoch(&self, plugin: &str) -> u64 {
+        self.plugin_epochs.get(plugin).copied().unwrap_or(0)
+    }
+
+    /// Entry count of the largest column cell cache.
+    pub fn max_column_cache_len(&self) -> usize {
+        self.cells.values().map(BatchCache::len).max().unwrap_or(0)
+    }
+
+    /// Drop cached values for rows not in `keep` from any column cache with more than `max_entries` slots.
+    /// In-flight (`Loading`) slots are kept so pending answers still land cleanly.
+    pub fn prune_column_caches(&mut self, keep: &HashSet<&str>, max_entries: usize) {
+        for cache in self.cells.values_mut() {
+            if cache.slots.len() > max_entries {
+                cache
+                    .slots
+                    .retain(|k, s| matches!(s.state, SlotState::Loading(_)) || keep.contains(k.as_str()));
+            }
+        }
+    }
+
     fn request_columns(
         &mut self,
         plugin: &str,
@@ -2960,7 +3103,9 @@ impl ExtendRegistry {
         let parsed = result.and_then(unwrap_wit_result);
         let answered = match fetch.kind {
             FetchKind::ColumnValues => {
-                let values = parsed.and_then(parse_list::<Cell>);
+                let values = parsed
+                    .and_then(parse_list::<Cell>)
+                    .map(|list| list.into_iter().map(|c| c.map(clamp_cell)).collect());
                 finish_fetch(
                     self.cells.get_mut(&k),
                     "on-column-values",
@@ -4451,5 +4596,112 @@ mod tests {
                 "handled names are kebab-case: {f}"
             );
         }
+    }
+
+    #[test]
+    fn column_limits_refuse_excess_registrations_and_long_ids_or_labels() {
+        let mut r = ExtendRegistry::new();
+        let long_key = "k".repeat(MAX_COLUMN_KEY_BYTES + 1);
+        let err = call(&mut r, P, "register-column", vec![column(&long_key)]).unwrap_err();
+        assert_eq!(tag_of(&err), "limit-exceeded");
+
+        let long_label = json!({
+            "dataKey": "lbl",
+            "label": plain(&"l".repeat(MAX_COLUMN_LABEL_BYTES + 1)),
+            "trees": [],
+            "sort": "text",
+            "align": "start",
+        });
+        let err = call(&mut r, P, "register-column", vec![long_label]).unwrap_err();
+        assert_eq!(tag_of(&err), "limit-exceeded");
+
+        for i in 0..MAX_COLUMNS_PER_PLUGIN {
+            call(&mut r, P, "register-column", vec![column(&format!("c{i}"))]).unwrap();
+        }
+        let err = call(&mut r, P, "register-column", vec![column("over")]).unwrap_err();
+        assert_eq!(tag_of(&err), "limit-exceeded");
+
+        // All-or-none batch limit for a second plugin.
+        let batch: Vec<Value> = (0..=MAX_COLUMNS_PER_PLUGIN)
+            .map(|i| column(&format!("b{i}")))
+            .collect();
+        let err = call(&mut r, OTHER, "register-columns", vec![Value::Array(batch)]).unwrap_err();
+        assert_eq!(tag_of(&err), "limit-exceeded");
+        assert!(
+            r.columns().list().iter().all(|c| c.plugin != OTHER),
+            "rejected batch must register nothing"
+        );
+    }
+
+    #[test]
+    fn cell_payloads_are_shortened_on_utf8_boundaries() {
+        let mut r = ExtendRegistry::new();
+        call(&mut r, P, "register-column", vec![column("c")]).unwrap();
+        let ks = vec!["A".to_owned(), "B".to_owned()];
+        let f = r.request_column_values(P, "c", &ks, 0).remove(0);
+        let long_text = "é".repeat(MAX_CELL_TEXT_BYTES); // 2 bytes per char
+        let long_tooltip = "中".repeat(MAX_CELL_TOOLTIP_BYTES); // 3 bytes per char
+        let long_sort = "é".repeat(MAX_CELL_SORT_KEY_BYTES);
+        let chips: Vec<Value> = (0..MAX_CELL_CHIPS + 5)
+            .map(|_| json!({ "text": "é".repeat(MAX_CHIP_TEXT_BYTES) }))
+            .collect();
+        let answer = json!([
+            {
+                "body": { "tag": "text", "val": long_text },
+                "tooltip": long_tooltip,
+                "style": "normal",
+                "sortKey": { "tag": "text", "val": long_sort },
+            },
+            {
+                "body": { "tag": "chips", "val": chips },
+                "style": "normal",
+            },
+        ]);
+        assert!(r.complete_fetch(&f, Ok(answer), 1));
+
+        let a = r.column_cell(P, "c", "A").unwrap();
+        assert!(a.text().len() <= MAX_CELL_TEXT_BYTES);
+        assert!(a.tooltip.as_deref().unwrap().len() <= MAX_CELL_TOOLTIP_BYTES);
+        match a.sort_key.as_ref().unwrap() {
+            SortKey::Text(s) => assert!(s.len() <= MAX_CELL_SORT_KEY_BYTES),
+            SortKey::Number(_) => panic!("expected text sort key"),
+        }
+        let b = r.column_cell(P, "c", "B").unwrap();
+        match &b.body {
+            CellBody::Chips(list) => {
+                assert_eq!(list.len(), MAX_CELL_CHIPS);
+                assert!(list.iter().all(|c| c.text.len() <= MAX_CHIP_TEXT_BYTES));
+            }
+            _ => panic!("expected chips"),
+        }
+    }
+
+    #[test]
+    fn prune_column_caches_drops_unlisted_keys_and_tracks_reg_rev_and_epoch() {
+        let mut r = ExtendRegistry::new();
+        let reg0 = r.column_reg_revision();
+        let epoch0 = r.plugin_epoch(P);
+        call(&mut r, P, "register-column", vec![column("c")]).unwrap();
+        assert!(r.column_reg_revision() > reg0);
+
+        let ks = keys("K", 6);
+        let f = r.request_column_values(P, "c", &ks, 0).remove(0);
+        let vals: Vec<String> = (0..6).map(|i| i.to_string()).collect();
+        r.complete_fetch(&f, Ok(text_cells(&vals)), 1);
+        assert_eq!(r.max_column_cache_len(), 6);
+
+        let keep: HashSet<&str> = ["K0000", "K0003"].into_iter().collect();
+        r.prune_column_caches(&keep, 3);
+        assert_eq!(r.max_column_cache_len(), 2);
+        assert!(r.column_cell(P, "c", "K0000").is_some());
+        assert!(r.column_cell(P, "c", "K0001").is_none());
+        assert!(r.column_cell(P, "c", "K0003").is_some());
+
+        let reg1 = r.column_reg_revision();
+        call(&mut r, P, "unregister", vec![json!("column"), json!("c")]).unwrap();
+        assert!(r.column_reg_revision() > reg1);
+
+        r.clear_plugin(P);
+        assert!(r.plugin_epoch(P) > epoch0);
     }
 }
