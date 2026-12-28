@@ -1458,6 +1458,12 @@ impl AppState {
         let window_news = Arc::<WakeSignal>::default();
         #[cfg(not(target_arch = "wasm32"))]
         services.activity().tell_with(Arc::clone(&window_news));
+        #[cfg(not(target_arch = "wasm32"))]
+        plugin_host
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .plugin_ui_host()
+            .tell_with(Some(Arc::clone(&window_news)));
         let mut state = Self {
             db,
             db_path,
@@ -2613,6 +2619,8 @@ impl AppState {
                 let mut ph = PluginHostRuntime::discover();
                 ph.set_plugin_reader_host(reader_host);
                 ph.set_pump_signal(pump_signal);
+                ph.plugin_ui_host()
+                    .tell_with(Some(Arc::clone(&window_news)));
                 ph.set_host_context(build_plugin_host_context(
                     &db_path,
                     is_demo,

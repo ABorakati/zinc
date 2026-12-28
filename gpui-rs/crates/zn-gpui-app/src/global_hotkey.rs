@@ -777,6 +777,12 @@ mod linux {
                 Err(_) => break,
             }
         }
+        let connection = shared
+            .x11_wait
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        drop(connection);
         Ok(())
     }
 
@@ -833,13 +839,19 @@ mod linux {
 
         shared.set_status(x11_grab_status(spec, wayland_reason));
 
-        wait_for_presses(&conn, keycode, shared).map_err(|e| e.to_string())?;
+        let result = wait_for_presses(&conn, keycode, shared);
 
         for extra in extra_masks {
             let mask = ModMask::from(base_mask | extra);
             let _ = conn.ungrab_key(keycode, root, mask);
         }
         let _ = conn.flush();
+        if let Err(err) = result {
+            log::debug!("zinc global-hotkey: X11 GrabKey listener failed: {err}");
+            shared.set_status(GlobalHotkeyStatus::Unavailable {
+                reason: format!("Could not listen for {} ({err})", spec.display()),
+            });
+        }
         Ok(())
     }
 }
@@ -1489,5 +1501,33 @@ mod tests {
         linux::end_x11_wait(&shared);
         assert!(within(Duration::from_secs(10), &|| listener.is_finished()));
         listener.join().expect("listener").expect("connection");
+    }
+
+    #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
+    #[test]
+    fn the_x11_listener_releases_its_socket_when_the_server_closes() {
+        use x11rb::rust_connection::{DefaultStream, RustConnection};
+
+        let (server, client) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        let (stream, _) = DefaultStream::from_unix_stream(client).expect("stream");
+        let setup = x11rb::protocol::xproto::Setup {
+            resource_id_mask: 0x1f_ffff,
+            ..Default::default()
+        };
+        let conn = RustConnection::for_connected_stream(stream, setup).expect("connection");
+        let shared = Arc::new(SharedHotkeyState::new(
+            GlobalHotkeyStatus::Unavailable { reason: String::new() },
+            Arc::new(WakeSignal::default()),
+        ));
+        drop(server);
+        linux::wait_for_presses(&conn, 54, &shared).expect("wait returns on disconnect");
+        assert!(
+            shared
+                .x11_wait
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none(),
+            "x11_wait must be cleared when wait_for_presses exits"
+        );
     }
 }

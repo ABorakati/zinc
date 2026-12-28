@@ -46,6 +46,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use serde_json::{json, Map, Number, Value};
+use zn_base::wake_signal::WakeSignal;
 
 use crate::host_bridge::substitute_fluent_vars;
 use crate::plugin_ui::{WitPatchSet, WitUiEvent, WitUiTree};
@@ -1145,6 +1146,8 @@ struct State {
     responder: Option<Arc<dyn UiResponder>>,
     measurer: Option<TextMeasurer>,
     blocking_timeout: Duration,
+    /// Raised when a question for the user is queued, so an idle window wakes up at once.
+    news: Option<Arc<WakeSignal>>,
 }
 
 impl State {
@@ -1241,6 +1244,7 @@ impl PluginUiHost {
             responder: None,
             measurer: None,
             blocking_timeout: DEFAULT_BLOCKING_TIMEOUT,
+            news: None,
         };
         Self {
             shared: Arc::new(Shared {
@@ -1284,6 +1288,12 @@ impl PluginUiHost {
     /// Answer blocking actions inline (see [`UiResponder`]). `None` removes it.
     pub fn set_responder(&self, responder: Option<Arc<dyn UiResponder>>) {
         self.lock().responder = responder;
+    }
+
+    /// Raises `news` whenever a question for the user (`alert`, `confirm`, `prompt`, or
+    /// `popup-menu`) is queued.
+    pub fn tell_with(&self, news: Option<Arc<WakeSignal>>) {
+        self.lock().news = news;
     }
 
     /// How long a blocking call waits for the user. Zero never waits (see the module docs).
@@ -2125,8 +2135,16 @@ impl PluginUiHost {
         );
         st.actions.push_back(action);
         st.changed();
+        let news = st.news.clone();
         if !waiting {
+            drop(st);
+            if let Some(news) = news {
+                news.raise();
+            }
             return kind.dismissed();
+        }
+        if let Some(news) = news {
+            news.raise();
         }
         let (mut st, _timed_out) = crate::sandbox::while_waiting_for_user(|| {
             self.shared
@@ -4245,5 +4263,53 @@ mod tests {
         assert!(host
             .surface_since(next.revision)
             .is_some_and(|s| s.dialogs.is_empty()));
+    }
+
+    #[test]
+    fn a_queued_question_raises_the_wake_signal() {
+        let host = PluginUiHost::new();
+        let news = Arc::new(WakeSignal::default());
+        host.tell_with(Some(Arc::clone(&news)));
+
+        let seen = news.seen();
+        call_ok(&host, "alert", &[plain("t"), plain("m"), json!("info")]);
+        assert_ne!(news.seen(), seen, "alert wakes the window");
+        let alert_id = host
+            .surface_since(0)
+            .and_then(|s| s.request)
+            .and_then(|a| a.request_id())
+            .expect("alert request");
+        assert!(host.answer(alert_id, UiAnswer::Ack));
+
+        let seen = news.seen();
+        let host_bg = host.clone();
+        let confirm = thread::spawn(move || {
+            let spec = json!({ "title": plain("t"), "message": plain("m"), "destructive": false });
+            host_bg.interactive(P, || call_ok(&host_bg, "confirm", &[spec]))
+        });
+        let start = Instant::now();
+        let request = loop {
+            if news.seen() != seen
+                && let Some(id) = host
+                    .surface_since(0)
+                    .and_then(|s| s.request)
+                    .and_then(|a| a.request_id())
+            {
+                break id;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "confirm did not wake the window");
+            thread::sleep(Duration::from_millis(2));
+        };
+        assert!(host.answer(
+            request,
+            UiAnswer::Confirm {
+                accepted: true,
+                checkbox: false,
+            },
+        ));
+        assert_eq!(
+            confirm.join().expect("confirm thread"),
+            json!({ "accepted": true, "checkbox": false })
+        );
     }
 }

@@ -577,12 +577,37 @@ impl WatchedFolderService {
         )
     }
 
+    /// Start the watched-folder service telling `activity` whenever a file is ready to import.
+    pub(crate) fn start_telling(
+        settings: WatchedFoldersSettings,
+        index_path: Option<PathBuf>,
+        activity: Arc<EngineActivity>,
+    ) -> Self {
+        Self::start_inner(
+            settings,
+            index_path,
+            DEFAULT_WATCH_POLL_INTERVAL,
+            DEFAULT_SETTLE_DURATION,
+            Some(activity),
+        )
+    }
+
     /// Start the watched-folder service with explicit poll and settle timings (useful in tests).
     pub fn start_with_timings(
         settings: WatchedFoldersSettings,
         index_path: Option<PathBuf>,
         poll_interval: Duration,
         settle_duration: Duration,
+    ) -> Self {
+        Self::start_inner(settings, index_path, poll_interval, settle_duration, None)
+    }
+
+    fn start_inner(
+        settings: WatchedFoldersSettings,
+        index_path: Option<PathBuf>,
+        poll_interval: Duration,
+        settle_duration: Duration,
+        activity: Option<Arc<EngineActivity>>,
     ) -> Self {
         let mut index = index_path
             .as_deref()
@@ -618,7 +643,7 @@ impl WatchedFolderService {
                 scan_now: None,
                 pending: HashMap::new(),
                 stopped: false,
-                activity: None,
+                activity,
             }),
             Condvar::new(),
         ));
@@ -631,12 +656,6 @@ impl WatchedFolderService {
         };
         svc.ensure_thread_running();
         svc
-    }
-
-    /// Tells `activity` when files are ready to import.
-    pub(crate) fn tell(&self, activity: Arc<EngineActivity>) {
-        let (lock, _) = &*self.shared;
-        lock.lock().unwrap_or_else(|e| e.into_inner()).activity = Some(activity);
     }
 
     fn ensure_thread_running(&mut self) {
@@ -1533,6 +1552,42 @@ mod tests {
 
         mgr.stop_watched_folders();
         assert!(!mgr.watched_folders_running());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_inner_knows_whom_to_tell_before_the_thread_runs() {
+        let dir = temp_dir("start-telling");
+        let watch_dir = dir.join("inbox");
+        fs::create_dir_all(&watch_dir).unwrap();
+        fs::write(watch_dir.join("first.pdf"), minimal_pdf_bytes("first")).unwrap();
+
+        let mut folder = WatchedFolderConfig::new("f1", watch_dir.to_string_lossy().into_owned());
+        folder.import_existing = true;
+        let settings = WatchedFoldersSettings {
+            enabled: true,
+            folders: vec![folder],
+        };
+        let activity = Arc::new(EngineActivity::default());
+        let news = Arc::new(zn_base::wake_signal::WakeSignal::default());
+        activity.tell_with(Arc::clone(&news));
+        let seen = news.seen();
+
+        let mut svc = WatchedFolderService::start_inner(
+            settings,
+            None,
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+            Some(activity),
+        );
+        let candidates = wait_for_candidates(&svc, 1, Duration::from_secs(2));
+        assert_eq!(candidates.len(), 1);
+        assert_ne!(
+            news.seen(),
+            seen,
+            "the watcher must tell activity as soon as the first file is ready"
+        );
+        svc.stop();
         let _ = fs::remove_dir_all(&dir);
     }
 }
