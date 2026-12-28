@@ -410,6 +410,8 @@ pub(crate) struct AttachmentPreviews {
     /// `AppState::attachment_files_revision` that the paths in `entries` belong to.
     files_revision: u64,
     pending: HashSet<String>,
+    /// Previews kept from before another item was selected. Their files are looked at again when they are shown.
+    recheck: HashSet<String>,
     /// Drawn PDF pages.
     pages: HashMap<PageKey, Arc<RenderImage>>,
     /// Evicted, replaced, or cleared page textures waiting to be dropped from the GPU atlas.
@@ -443,6 +445,7 @@ impl Default for AttachmentPreviews {
             entries: HashMap::new(),
             files_revision: 0,
             pending: HashSet::new(),
+            recheck: HashSet::new(),
             pages: HashMap::new(),
             pending_gpu_drops: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -1045,6 +1048,7 @@ impl AttachmentPreviews {
         self.files_revision = revision;
         self.entries.clear();
         self.pending.clear();
+        self.recheck.clear();
         *self.header_layout.borrow_mut() = None;
         self.evict_pages_not_in_entries();
         #[cfg(not(target_arch = "wasm32"))]
@@ -1052,17 +1056,14 @@ impl AttachmentPreviews {
         true
     }
 
-    /// Keep a preview that was read in the background, unless files were renamed or moved meanwhile.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn finish_load(&mut self, key: String, state: PreviewState, revision: u64) {
-        if self.files_revision == revision {
-            self.pending.remove(&key);
-            self.entries.insert(key, state);
-        }
+    /// Whether the file of an attachment has to be read, or looked at again.
+    fn needs_load(&self, att_key: &str) -> bool {
+        !self.pending.contains(att_key) && (!self.entries.contains_key(att_key) || self.recheck.contains(att_key))
     }
 
     /// Called when another item is selected: forget "not found" answers (the file may be back
-    /// by the time the item is shown again), keep the cache small, route any evicted page bitmaps
+    /// by the time the item is shown again), look at the other files again when they are shown (they
+    /// may be gone or replaced by then), keep the cache small, route any evicted page bitmaps
     /// to `pending_gpu_drops`, and reset queued preview page work for the previous item.
     pub(crate) fn on_item_switch(&mut self) {
         self.entries
@@ -1070,6 +1071,7 @@ impl AttachmentPreviews {
         if self.entries.len() > MAX_CACHED {
             self.entries.clear();
         }
+        self.recheck = self.entries.keys().cloned().collect();
         *self.header_layout.borrow_mut() = None;
         self.strips_in_view.borrow_mut().clear();
         self.pointer_on_strip.borrow_mut().take();
@@ -1115,6 +1117,47 @@ fn load_preview(path: Option<String>, kind: AttachmentKind) -> PreviewState {
 }
 
 impl ItemPaneView {
+    /// Read the file of an attachment in the background and show its preview. A preview from an earlier visit stays
+    /// if the file still has the same size.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn load_attachment_preview(&mut self, key: String, path: Option<String>, kind: AttachmentKind, cx: &mut Context<Self>) {
+        let previews = &mut self.attachment_previews;
+        previews.pending.insert(key.clone());
+        previews.recheck.remove(&key);
+        let revision = previews.files_revision;
+        let known = match previews.entries.get(&key) {
+            Some(PreviewState::Pdf { size, .. } | PreviewState::Image { size, .. }) => Some(*size),
+            _ => None,
+        };
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let state = cx
+                .background_executor()
+                .spawn(async move {
+                    let size = path.as_ref().and_then(|p| std::fs::metadata(p).ok()).filter(|m| m.is_file()).map(|m| m.len());
+                    let same = known.is_some() && size == known;
+                    (!same).then(|| load_preview(path, kind))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                let previews = &mut view.attachment_previews;
+                if previews.files_revision != revision {
+                    // Files were renamed or moved meanwhile, so this read the old path.
+                    return;
+                }
+                previews.pending.remove(&key);
+                let Some(state) = state else {
+                    return;
+                };
+                if previews.entries.remove(&key).is_some() {
+                    previews.evict_pages_not_in_entries();
+                }
+                previews.entries.insert(key, state);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Ensure the top header preview's primary PDF/Image attachment is loaded and its currently
     /// displayed PDF page is rasterized on the background thread (even when the Files section is
     /// not open).
@@ -1129,14 +1172,18 @@ impl ItemPaneView {
         if !matches!(att.kind, AttachmentKind::Pdf | AttachmentKind::Image) {
             return;
         }
-        if !self.attachment_previews.entries.contains_key(&att.key)
-            && !self.attachment_previews.pending.contains(&att.key)
-        {
-            #[cfg(not(target_arch = "wasm32"))]
-            if !self.selection_settled {
-                self.header_preview_deferred = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        let wait = !self.selection_settled && self.attachment_previews.needs_load(&att.key);
+        #[cfg(target_arch = "wasm32")]
+        let wait = false;
+        if wait {
+            self.header_preview_deferred = true;
+            // The pages of an earlier visit are shown until the file has been looked at again.
+            if !self.attachment_previews.entries.contains_key(&att.key) {
                 return;
             }
+        }
+        if !wait && self.attachment_previews.needs_load(&att.key) {
             let (path, _url) = resolve_attachment_path_and_url(self, &att.key, cx);
             let hint = path.clone().unwrap_or_else(|| att.title.clone());
             let kind = classify_attachment(&att.content_type, Some(&hint));
@@ -1153,20 +1200,7 @@ impl ItemPaneView {
                         .entries
                         .insert(att.key.clone(), PreviewState::Card { kind, size: None });
                 } else {
-                    self.attachment_previews.pending.insert(att.key.clone());
-                    let revision = self.attachment_previews.files_revision;
-                    let key = att.key.clone();
-                    cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-                        let state = cx
-                            .background_executor()
-                            .spawn(async move { load_preview(path, kind) })
-                            .await;
-                        let _ = this.update(cx, |view, cx| {
-                            view.attachment_previews.finish_load(key, state, revision);
-                            cx.notify();
-                        });
-                    })
-                    .detach();
+                    self.load_attachment_preview(att.key.clone(), path, kind, cx);
                 }
             }
         }
@@ -1246,9 +1280,7 @@ impl ItemPaneView {
         atts.truncate(MAX_PREVIEWS);
         let keys: Vec<String> = atts.iter().map(|a| a.key.clone()).collect();
         for att in atts {
-            if self.attachment_previews.entries.contains_key(&att.key)
-                || self.attachment_previews.pending.contains(&att.key)
-            {
+            if !self.attachment_previews.needs_load(&att.key) {
                 continue;
             }
             let (path, _url) = resolve_attachment_path_and_url(self, &att.key, cx);
@@ -1271,20 +1303,7 @@ impl ItemPaneView {
                         .insert(att.key.clone(), PreviewState::Card { kind, size: None });
                     continue;
                 }
-                self.attachment_previews.pending.insert(att.key.clone());
-                let revision = self.attachment_previews.files_revision;
-                let key = att.key.clone();
-                cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-                    let state = cx
-                        .background_executor()
-                        .spawn(async move { load_preview(path, kind) })
-                        .await;
-                    let _ = this.update(cx, |view, cx| {
-                        view.attachment_previews.finish_load(key, state, revision);
-                        cx.notify();
-                    });
-                })
-                .detach();
+                self.load_attachment_preview(att.key.clone(), path, kind, cx);
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -1524,6 +1543,9 @@ fn attachment_heading(
     let (path, url) = resolve_attachment_path_and_url(view, &att.key, cx);
     let missing = is_missing(view, att, &path);
 
+    // A saved web page without its file opens at its address.
+    let is_page = zn_ui_theme::is_web_snapshot_content_type(att.content_type.as_deref().unwrap_or(""));
+    let can_open = if is_url { url.is_some() } else { !missing || (is_page && url.is_some()) };
     let open = if is_url {
         url.map_or(MenuAction::Noop, |url| MenuAction::Extra(ExtraAction::OpenUrl(url)))
     } else {
@@ -1545,7 +1567,7 @@ fn attachment_heading(
     let mut menu = vec![entry(
         "Open",
         if is_url { "external-link" } else { crate::util::reader_button_icon(att) },
-        matches!(open, MenuAction::Noop),
+        !can_open,
         open,
     )];
     if !is_url {
@@ -1553,11 +1575,11 @@ fn attachment_heading(
         menu.push(entry(
             "Rename from Metadata",
             "file-pen",
-            false,
+            missing,
             MenuAction::RenameAttachmentFromMetadata(keys.clone()),
         ));
         if is_linked {
-            menu.push(entry("Copy into Zinc", "file-input", false, MenuAction::ConvertAttachmentToStored(keys)));
+            menu.push(entry("Copy into Zinc", "file-input", missing, MenuAction::ConvertAttachmentToStored(keys)));
         }
     }
 
@@ -1746,7 +1768,21 @@ pub(crate) fn render_attachment_card(
                 }
             });
         }));
-    div().w_full().child(card)
+    held_card_frame(view, &att.key).child(card)
+}
+
+/// The frame around the card of an attachment. If the pane holds this attachment at the top, it notes where the card is.
+fn held_card_frame(view: &ItemPaneView, key: &str) -> Div {
+    let held = view.held_attachment.borrow().as_deref() == Some(key);
+    let scroll = if view.only_section.is_some() { &view.panel_scroll } else { &view.body_scroll };
+    let (scroll, top) = (scroll.clone(), Rc::clone(&view.held_attachment_top));
+    div().relative().w_full().when(held, |d| {
+        d.child(
+            canvas(move |bounds, _, _| top.set(Some(f32::from(bounds.top() - scroll.offset().y))), |_, _, _, _| {})
+                .absolute()
+                .size_full(),
+        )
+    })
 }
 
 /// One scroll movement: from the first turn of the wheel or touch until the fingers lift or it pauses.
@@ -2037,7 +2073,7 @@ fn render_pdf_card(
     });
 
     let meta = join_meta("", &size_text(size), att.annotation_count);
-    div()
+    let card = div()
         .flex()
         .flex_col()
         .w_full()
@@ -2057,7 +2093,8 @@ fn render_pdf_card(
                 .on_click(cx.listener(open(att.key.clone(), tab_title, parent_key)))
                 .child(attachment_heading(view, att, false, meta, parent, theme, cx)),
         )
-        .child(div().relative().w_full().h(px(lay.strip_h)).child(measure).child(scroll_owner).child(strip).child(probe).children(lock_button).children(arrows))
+        .child(div().relative().w_full().h(px(lay.strip_h)).child(measure).child(scroll_owner).child(strip).child(probe).children(lock_button).children(arrows));
+    held_card_frame(view, &att.key).child(card)
 }
 
 #[cfg(test)]

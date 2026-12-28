@@ -292,6 +292,8 @@ When an item's main attachment is a PDF, you can preview its pages both in the i
 
 - EPUBs, snapshots and links get no PDF page preview (web items and snapshots show compact source preview cards in the header instead). Double-click a card, or an attachment in the **Files** section, to open it.
 - In the **Files** section, each attachment has a folder button, which shows the file in Finder, Explorer or your file manager, and a **More actions** menu with **Open**, **Rename from Metadata** and, for a linked file, **Copy into Zinc**. The file that **Open PDF** opens comes first.
+- Click an attachment below an item in the list to scroll the item pane to it.
+- An attachment whose file is not on this computer is crossed out and labelled **Missing**. Zinc looks again each time you select the item.
 - A large file, or one that is only in the cloud (for example OneDrive "online-only"), can take several seconds to load.
 - Moving quickly through the list with the arrow keys does not load each PDF. The preview waits until you stop on an item. Pages you saw recently show again at once.
 - Both the top preview pane and the bottom metadata pane have draggable vertical scrollbars.

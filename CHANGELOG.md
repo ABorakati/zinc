@@ -18,11 +18,13 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Double-click to open files in the item pane (@alberti42):** snapshots, web addresses and the attachments under **Files** now open with a double-click, as in the item list.
 - **One card for each attachment (@alberti42):** the item pane listed attachments twice, first the previews and then the buttons. Now each attachment has one card with a button that shows the file in Finder, Explorer or your file manager, and a **More actions** menu.
 - **The main file comes first (@alberti42):** the file that **Open PDF** opens is now the first attachment, in the item pane and in the list, also when a saved web page was added before it.
+- **Straight to the attachment you click (@alberti42):** a click on an attachment below a paper in the list now scrolls the item pane to that attachment. Before, it went to the beginning of the **Files** section.
 - **PDF preview under Files (@alberti42):** the preview is as high as one page, and arrows on it turn the pages. The name and the size of the file share one line. A padlock locks scrolling, so that scrolling over the preview moves only the item pane, and Zinc remembers it after a restart. The buttons **Fit to width** and **Open in Reader** are gone.
 - **Collapsed sections stay collapsed (@alberti42):** Zinc remembers which sections of the item pane you collapsed when you restart it. Before, all of them were open again.
 
 ### Fixed
 - **Scrolling a PDF preview (@alberti42):** scrolling over a PDF under **Files** moved the item pane at the same time. Each movement now scrolls only one of them.
+- **Files deleted while Zinc is open (@alberti42):** when you came back to a paper whose PDF had been deleted in the meantime, the item pane showed a blank page. It now says that the file is missing.
 - **Preview after renaming a file:** the preview of a PDF or picture in the item pane went blank after **Rename File…**, **Rename from Metadata** or a move, because it still looked for the old file.
 - **Files used by two attachments:** Zinc no longer renames or moves a file that an attachment in the Trash also uses. That attachment lost its file, so restoring it did not bring the file back.
 - **Timers of plugins (#65, @MDrueke):** when two plugins wait for a timer at the same time, both now get it. Before, the second plugin could take the place of the first one's timer, which then never came.

@@ -312,6 +312,92 @@ fn a_file_that_comes_back_is_previewed_the_next_time_the_item_is_shown(cx: &mut 
     assert_ne!(r.kind("ATTGONE1"), Some("missing"), "the file is there now");
 }
 
+/// Select another item, then the article again.
+fn leave_and_come_back(r: &mut Rig) {
+    r.state.update(r.cx, |s, cx| {
+        let idx = s.items.iter().position(|it| it.key == seed_keys::ITEM_NEJM).unwrap_or(0);
+        s.select_item(seed_keys::ITEM_NEJM.to_owned(), idx, false, false, cx);
+    });
+    r.settle();
+    r.select_article();
+    r.settle_n(4);
+}
+
+#[gpui::test]
+fn a_file_deleted_after_its_preview_was_made_is_missing_the_next_time(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    r.show_long_pdf();
+    assert_eq!(r.kind(LONG), Some("pdf"));
+    assert!(!r.cached().is_empty());
+    leave_and_come_back(&mut r);
+    assert_eq!(r.kind(LONG), Some("pdf"), "the file did not change");
+
+    let folder = r._fixture.dir.join("linked-files");
+    fs::remove_file(folder.join("long.pdf")).expect("delete the PDF");
+    fs::remove_file(folder.join("figure.png")).expect("delete the picture");
+    leave_and_come_back(&mut r);
+    assert_eq!(r.kind(LONG), Some("missing"));
+    assert_eq!(r.kind("ATTIMG01"), Some("missing"));
+    assert!(r.cached().is_empty(), "{:?}", r.cached());
+}
+
+#[gpui::test]
+fn a_replaced_file_gets_a_new_preview_the_next_time(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    r.show_long_pdf();
+    assert_eq!(r.strip().3, 6);
+    fs::write(r._fixture.dir.join("linked-files").join("long.pdf"), make_pdf(3)).expect("replace the PDF");
+    leave_and_come_back(&mut r);
+    r.show_long_pdf();
+    assert_eq!(r.strip().3, 3);
+}
+
+/// What a click on an attachment below the item in the list asks the pane for.
+fn jump_to(r: &mut Rig, key: &str) {
+    r.state.update(r.cx, |s, cx| {
+        s.pending_section_jump = Some((PARENT.to_owned(), "attachments".into()));
+        s.pending_attachment_jump = Some(key.to_owned());
+        cx.notify();
+    });
+    r.settle_n(8);
+}
+
+#[gpui::test]
+fn a_jump_to_an_attachment_brings_its_card_to_the_top(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let from_top = |r: &mut Rig, id: &'static str| {
+        let body = r.cx.debug_bounds("ip-scroll-body").expect("the pane").top();
+        f32::from(r.cx.debug_bounds(id).unwrap_or_else(|| panic!("{id}")).top() - body)
+    };
+    let first = r.cx.read(|cx| {
+        let detail = r.state.read(cx).selected_detail.clone().expect("the item");
+        zn_ui_state::attachment_kind::primary_attachment(&detail.children).expect("the main file").key.clone()
+    });
+    assert_eq!(first, "ATTGONE1");
+    // Also the last card, which needs empty space below it, and back up.
+    for (key, id) in [
+        (LONG, "ip-att-main-ATTLONG1"),
+        ("ATTWEB01", "ip-att-main-ATTWEB01"),
+        ("ATTDOC01", "ip-att-main-ATTDOC01"),
+        ("ATTIMG01", "ip-att-main-ATTIMG01"),
+    ] {
+        jump_to(&mut r, key);
+        let y = from_top(&mut r, id);
+        assert!((0. ..30.).contains(&y), "{key} is {y} px below the top");
+        assert_eq!(r.cx.read(|cx| r.state.read(cx).active_itempane_section.clone()), "attachments");
+    }
+    // The first one keeps the heading of the section in view.
+    jump_to(&mut r, &first);
+    let y = from_top(&mut r, "ip-sec-head-attachments");
+    assert!(y.abs() < 2., "the heading is {y} px below the top");
+
+    // Scrolling lets go of it.
+    jump_to(&mut r, "ATTWEB01");
+    r.cx.read(|cx| r.view.read(cx).test_scroll_body(0.));
+    r.settle_n(3);
+    assert!(r.cx.read(|cx| r.view.read(cx).test_body_scroll_y()) < 1.);
+}
+
 #[gpui::test]
 fn the_pages_of_a_pdf_are_drawn_once_it_is_scrolled_into_view(cx: &mut TestAppContext) {
     let mut r = rig(cx);
@@ -555,7 +641,8 @@ fn each_attachment_has_one_card_with_its_own_menu(cx: &mut TestAppContext) {
         let linked = !key.starts_with("ATT0");
         let expected = ["Open", "Rename from Metadata", "Copy into Zinc"];
         assert_eq!(labels, expected[..if linked { 3 } else { 2 }], "{key}");
-        assert!(entries.iter().all(|e| !e.1), "{key}");
+        // Without the file on this computer, the entries are off.
+        assert!(entries.iter().all(|e| e.1 == missing), "{key}: {entries:?}");
         assert!(entries.iter().all(|e| e.2.contains(key.as_str())), "{key}: {entries:?}");
         r.settle();
     }

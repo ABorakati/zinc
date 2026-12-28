@@ -434,6 +434,8 @@ pub struct AppState {
     /// An item and section id (for example, `"notes"`) the item pane should scroll to as soon as
     /// it shows that item. The pane clears it.
     pub pending_section_jump: Option<(String, String)>,
+    /// The attachment that `pending_section_jump` goes to, when it is for one of them and not for the whole section.
+    pub pending_attachment_jump: Option<String>,
 
     // Settings state
     pub settings_section: String,
@@ -1612,6 +1614,7 @@ impl AppState {
             pending_title_edit: None,
             pending_attach_form: None,
             pending_section_jump: None,
+            pending_attachment_jump: None,
             settings_section: "appearance".into(),
             settings_query: String::new(),
             theme_mode: prefs.theme_mode,

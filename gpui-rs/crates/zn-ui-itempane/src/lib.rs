@@ -245,6 +245,10 @@ pub struct ItemPaneView {
     pub(crate) section_anchor: Rc<RefCell<Option<String>>>,
     /// The order of the sections when `section_anchor` was first drawn. A new order ends the anchor.
     pub(crate) section_anchor_order: Option<Vec<ItemSection>>,
+    /// The attachment held at the top instead of the beginning of its section.
+    pub(crate) held_attachment: Rc<RefCell<Option<String>>>,
+    /// Where its card was drawn last, as if the body was not scrolled.
+    pub(crate) held_attachment_top: Rc<Cell<Option<f32>>>,
     /// Empty space under the last section, so that a short last section can reach the top too.
     pub(crate) body_tail_space: Rc<Cell<f32>>,
     /// While the reader drags the scrollbar, `body_tail_space` stays. Otherwise the thumb would move away from the pointer.
@@ -494,6 +498,8 @@ impl ItemPaneView {
             scroll_spy_last_y: Rc::new(Cell::new(None)),
             section_anchor: Rc::new(RefCell::new(None)),
             section_anchor_order: None,
+            held_attachment: Rc::default(),
+            held_attachment_top: Rc::default(),
             body_tail_space: Rc::new(Cell::new(0.)),
             body_tail_frozen: Rc::new(Cell::new(false)),
             attachment_previews: previews::AttachmentPreviews::default(),
@@ -1522,9 +1528,28 @@ impl ItemPaneView {
     fn hold_section(&mut self, id: &str, cx: &gpui::App) {
         *self.section_anchor.borrow_mut() = Some(id.to_owned());
         self.section_anchor_order = None;
+        self.held_attachment.borrow_mut().take();
+        self.held_attachment_top.set(None);
         self.body_tail_frozen.set(false);
         let is_first = self.state.read(cx).item_pane_sections().first().is_some_and(|s| s.id() == id);
         self.body_tail_space.set(if is_first { 0. } else { self.pane_size.get().1 });
+    }
+
+    /// Hold the card of an attachment at the top, after its section was brought there. For the first attachment the
+    /// section stays at the top, with its heading and buttons.
+    fn hold_attachment(&mut self, key: String, cx: &gpui::App) {
+        let mut atts: Vec<_> = {
+            let s = self.state.read(cx);
+            let children = s.selected_detail.iter().flat_map(|d| &d.children);
+            children.filter(|c| c.item_type == "attachment").cloned().collect()
+        };
+        zn_ui_state::attachment_kind::put_main_file_first(&mut atts);
+        let later = atts.iter().skip(1).any(|a| a.key == key);
+        if later {
+            self.body_tail_space.set(self.pane_size.get().1);
+        }
+        *self.held_attachment.borrow_mut() = later.then_some(key);
+        self.held_attachment_top.set(None);
     }
 
     /// Bring a section to the top for this item.
@@ -1608,14 +1633,24 @@ impl ItemPaneView {
         };
         if !shown {
             if selected.as_deref() != Some(key.as_str()) {
-                self.state.update(cx, |s, _| s.pending_section_jump = None);
+                self.state.update(cx, |s, _| {
+                    s.pending_section_jump = None;
+                    s.pending_attachment_jump = None;
+                });
             }
             return;
         }
-        self.state.update(cx, |s, _| s.pending_section_jump = None);
+        let attachment = self.state.update(cx, |s, _| {
+            s.pending_section_jump = None;
+            s.pending_attachment_jump.take().filter(|_| section_id == ItemSection::Attachments.id())
+        });
         if self.only_section.is_none() {
             self.jump_to_section(&section_id, cx);
-        } else {
+        }
+        if let Some(key) = attachment {
+            self.hold_attachment(key, cx);
+        }
+        if self.only_section.is_some() {
             self.state.update(cx, |s, cx| {
                 s.set_itempane_section_collapsed(&section_id, false);
                 cx.notify();
@@ -2761,6 +2796,20 @@ impl ItemPaneView {
                     self.first_section = Some(only);
                     self.rendered_sections.push(only);
                     let section = self.render_one_section(only, &detail, &theme, cx);
+                    let held_top = self.held_attachment_top.get();
+                    if let Some(top) = held_top {
+                        scroll_to_card(&self.panel_scroll, top);
+                    }
+                    let drawn_top = Rc::clone(&self.held_attachment_top);
+                    let weak_view = cx.entity().downgrade();
+                    let release = {
+                        let (key, top) = (Rc::clone(&self.held_attachment), Rc::clone(&self.held_attachment_top));
+                        move || {
+                            key.borrow_mut().take();
+                            top.set(None);
+                        }
+                    };
+                    let release_by_bar = release.clone();
                     div()
                         .relative()
                         .flex()
@@ -2770,6 +2819,15 @@ impl ItemPaneView {
                         .overflow_hidden()
                         .child(
                             div()
+                                .on_children_prepainted(move |_, _, cx| {
+                                    if card_moved(held_top, drawn_top.get()) {
+                                        let weak_view = weak_view.clone();
+                                        cx.defer(move |cx| {
+                                            let _ = weak_view.update(cx, |_, cx| cx.notify());
+                                        });
+                                    }
+                                })
+                                .on_scroll(move |_, _, _| release())
                                 .id("ip-panel-body")
                                 .flex()
                                 .flex_col()
@@ -2785,7 +2843,7 @@ impl ItemPaneView {
                             &self.panel_scroll,
                             None,
                             theme.muted_foreground,
-                            |_, _| {},
+                            move |_, _| release_by_bar(),
                         ))
                 }
                 _ => render_section_panel_hint(only, multi_count > 1, &theme),
@@ -2813,7 +2871,10 @@ impl ItemPaneView {
                     .borrow()
                     .as_ref()
                     .and_then(|id| order.iter().position(|s| s.id() == id));
-                if let Some(idx) = anchor_idx {
+                let held_top = self.held_attachment_top.get().filter(|_| anchor_idx.is_some());
+                if let Some(top) = held_top {
+                    scroll_to_card(&self.body_scroll, top);
+                } else if let Some(idx) = anchor_idx {
                     self.body_scroll.scroll_to_top_of_item(idx);
                 }
 
@@ -2844,6 +2905,7 @@ impl ItemPaneView {
                 let spy_last_y = Rc::clone(&self.scroll_spy_last_y);
                 let tail_space = Rc::clone(&self.body_tail_space);
                 let tail_frozen = Rc::clone(&self.body_tail_frozen);
+                let drawn_top = Rc::clone(&self.held_attachment_top);
                 let weak_view = cx.entity().downgrade();
 
                 let sections: Vec<gpui::AnyElement> = order
@@ -2893,8 +2955,9 @@ impl ItemPaneView {
                                 if anchor_idx.is_none() && tail_frozen.get() {
                                     return;
                                 }
-                                let needed = needed_tail_space(&spy_handle, anchor_idx, tail_space.get());
-                                if (needed - tail_space.get()).abs() > 0.5 {
+                                let card_top = drawn_top.get().filter(|_| anchor_idx.is_some());
+                                let needed = needed_tail_space(&spy_handle, anchor_idx, card_top, tail_space.get());
+                                if (needed - tail_space.get()).abs() > 0.5 || card_moved(held_top, card_top) {
                                     tail_space.set(needed);
                                     let weak_view = weak_view.clone();
                                     cx.defer(move |cx| {
@@ -3099,14 +3162,32 @@ pub(crate) fn should_autosave_snapshot(field: &str, typed: &str, initial: &str) 
     }
 }
 
+/// The space above an attachment held at the top.
+const HELD_CARD_GAP: f32 = 8.;
+
+/// Scroll so that a card drawn at `top` (without scrolling) is at the top.
+fn scroll_to_card(handle: &ScrollHandle, top: f32) {
+    let y = (top - HELD_CARD_GAP - f32::from(handle.bounds().top())).max(0.);
+    handle.set_offset(gpui::point(px(0.), px(-y)));
+}
+
+/// Whether the held attachment is not where the last draw expected it, so that the body has to scroll again.
+fn card_moved(expected: Option<f32>, drawn: Option<f32>) -> bool {
+    drawn.is_some_and(|y| expected.is_none_or(|before| (before - y).abs() > 0.5))
+}
+
 /// How much empty space the end of the body needs, so that the held section can reach the top. Without a held
 /// section the space only shrinks, by what the reader has scrolled away from, so the body does not jump.
-fn needed_tail_space(handle: &ScrollHandle, anchor_idx: Option<usize>, current: f32) -> f32 {
+/// `card_top` is where the held attachment is, if there is one.
+fn needed_tail_space(handle: &ScrollHandle, anchor_idx: Option<usize>, card_top: Option<f32>, current: f32) -> f32 {
     let viewport = handle.bounds();
     let Some(tail) = handle.children_count().checked_sub(1).and_then(|ix| handle.bounds_for_item(ix)) else {
         return current;
     };
     let top_of = |y: f32| (f32::from(viewport.size.height) - (f32::from(tail.top()) - y)).max(0.);
+    if let Some(top) = card_top {
+        return top_of(top - HELD_CARD_GAP);
+    }
     // The first section is at the top without any scrolling.
     if anchor_idx == Some(0) {
         return 0.;
