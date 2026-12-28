@@ -478,7 +478,7 @@ pub(crate) fn normalized_path_cmp_key(path: &str) -> String {
     }
 }
 
-fn is_windows_reserved_filename(s: &str) -> bool {
+pub(crate) fn is_windows_reserved_filename(s: &str) -> bool {
     let stem = s.split('.').next().unwrap_or("");
     matches!(
         stem.to_ascii_lowercase().as_str(),
@@ -2126,7 +2126,7 @@ pub fn ext_allowed(name: &str, allowed: &[String]) -> bool {
     allowed.iter().any(|a| a == &bare)
 }
 
-fn fit_name(dir: &str, name: &str) -> String {
+pub fn fit_name(dir: &str, name: &str) -> String {
     let room = 250isize - (dir.chars().count() as isize) - 1;
     let name_len = name.chars().count() as isize;
     if name_len <= room || room < 24 {
@@ -2440,6 +2440,52 @@ pub fn same_on_disk(a: &str, b: &str) -> bool {
     file_id(a).is_some_and(|a| file_id(b) == Some(a))
 }
 
+/// Whether `from` and `to` name the very same directory entry (such as a capitalization-only
+/// rename on a case-insensitive filesystem), as opposed to a symlink, hardlink, or separate file.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn is_same_dir_entry(from: &str, to: &str) -> bool {
+    let Ok(from_meta) = std::fs::symlink_metadata(from) else {
+        return false;
+    };
+    let Ok(to_meta) = std::fs::symlink_metadata(to) else {
+        return false;
+    };
+    let (from_name, to_name) = (path_basename(from), path_basename(to));
+    if from_name == to_name {
+        return same_on_disk(&path_dirname(from), &path_dirname(to));
+    }
+    if from_name.to_lowercase() != to_name.to_lowercase() {
+        return false;
+    }
+    if from_meta.file_type().is_symlink() != to_meta.file_type().is_symlink() {
+        return false;
+    }
+    if !same_on_disk(&path_dirname(from), &path_dirname(to)) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (from_meta.dev(), from_meta.ino()) != (to_meta.dev(), to_meta.ino()) {
+            return false;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if !same_on_disk(from, to) {
+            return false;
+        }
+    }
+    // On a case-sensitive directory, two hardlinks or symlinks can share both inode and folded
+    // name. A separate directory entry has `to_name` literally present in `read_dir`.
+    let Ok(entries) = std::fs::read_dir(path_dirname(from)) else {
+        return false;
+    };
+    !entries
+        .filter_map(Result::ok)
+        .any(|e| e.file_name().as_os_str() == std::ffi::OsStr::new(to_name))
+}
+
 #[derive(PartialEq, Eq, Hash)]
 enum FileRef {
     OnDisk(FileId),
@@ -2532,23 +2578,37 @@ pub fn rename_file(from: &str, to: &str) -> CoreResult<()> {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn place_copy(from: &str, to_in: &str) -> CoreResult<(String, bool)> {
+    place_copy_inner(from, to_in, false)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn place_copy_inner(from: &str, to_in: &str, exclusive: bool) -> CoreResult<(String, bool)> {
     let dir = path_dirname(to_in);
     if !dir.is_empty() {
         std::fs::create_dir_all(&dir).map_err(|e| CoreError::Io(e.to_string()))?;
+    }
+    let mut to = to_in.to_owned();
+    if exclusive {
+        match std::fs::symlink_metadata(&to) {
+            Ok(_) => return Err(CoreError::http(409, "target name already exists")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(CoreError::Io(e.to_string())),
+        }
     }
     let src_hash = sha256_file(from)?;
     let src_len = std::fs::metadata(from)
         .map_err(|e| CoreError::Io(e.to_string()))?
         .len();
-    let mut to = to_in.to_owned();
-    if Path::new(&to).exists() {
-        let dst_len = std::fs::metadata(&to).map(|m| m.len()).unwrap_or(u64::MAX);
-        if dst_len != src_len || sha256_file(&to).unwrap_or_default() != src_hash {
-            to = join_path(&dir, &[&unique_name(&dir, path_basename(to_in), None)]);
+    if !exclusive {
+        if Path::new(&to).exists() {
+            let dst_len = std::fs::metadata(&to).map(|m| m.len()).unwrap_or(u64::MAX);
+            if dst_len != src_len || sha256_file(&to).unwrap_or_default() != src_hash {
+                to = join_path(&dir, &[&unique_name(&dir, path_basename(to_in), None)]);
+            }
         }
-    }
-    if Path::new(&to).exists() {
-        return Ok((to, false));
+        if Path::new(&to).exists() {
+            return Ok((to, false));
+        }
     }
     let tmp = format!("{to}.zn-part");
     let _ = std::fs::remove_file(&tmp);
@@ -2569,8 +2629,26 @@ pub fn place_copy(from: &str, to_in: &str) -> CoreResult<(String, bool)> {
                 .set_modified(mtime);
             let _ = f.set_times(times);
         }
-        std::fs::rename(&tmp, &to).map_err(|e| CoreError::Io(e.to_string()))?;
-        Ok(())
+        if exclusive {
+            match std::fs::hard_link(&tmp, &to) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    Ok(())
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    Err(CoreError::http(409, "target name already exists"))
+                }
+                Err(_) => match std::fs::symlink_metadata(&to) {
+                    Ok(_) => Err(CoreError::http(409, "target name already exists")),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        std::fs::rename(&tmp, &to).map_err(|e| CoreError::Io(e.to_string()))
+                    }
+                    Err(e) => Err(CoreError::Io(e.to_string())),
+                },
+            }
+        } else {
+            std::fs::rename(&tmp, &to).map_err(|e| CoreError::Io(e.to_string()))
+        }
     })();
     if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -3133,6 +3211,9 @@ pub struct MoveHooks<'a> {
     pub before_commit: Option<&'a dyn Fn(&MoveItem) -> CoreResult<()>>,
     pub is_online_only: Option<&'a dyn Fn(&str) -> bool>,
     pub is_file_locked: Option<&'a dyn Fn(&str) -> bool>,
+    /// Refuse to place a file over any existing entry (including links and identical-content
+    /// files), allowing only a rename that changes capitalization of the same directory entry.
+    pub refuse_existing: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3221,7 +3302,7 @@ fn commit_move(
         data.insert("title".to_owned(), Value::String(title.clone()));
     }
     data.insert("dateModified".to_owned(), Value::String(now.clone()));
-    let stored = if linked {
+    let mut stored = if linked {
         stored_form_for_new_link(cfg, zotero_base, to)
     } else {
         to.to_owned()
@@ -3235,7 +3316,8 @@ fn commit_move(
         )?;
         let cur = cur_rows.first();
         let cur_mode = cur.and_then(|r| r.get_str("link_mode")).unwrap_or("");
-        let cur_path = cur.and_then(|r| resolve_stored_path(cfg, zotero_base, r.get_str("path")));
+        let cur_raw = cur.and_then(|r| r.get_str("path"));
+        let cur_path = cur_raw.and_then(|p| resolve_stored_path(cfg, zotero_base, Some(p)));
         let same_path = cur_path
             .as_deref()
             .is_some_and(|cp| normalized_path_cmp_key(cp) == normalized_path_cmp_key(&item.from));
@@ -3244,6 +3326,11 @@ fn commit_move(
                 "the attachment changed while it was being moved; the original was kept"
                     .to_owned(),
             ));
+        }
+        // Keep a linked file's relative form when it was already stored relative to the base dir.
+        if linked && cur_raw.is_some_and(|p| p.starts_with(RELATIVE_PREFIX)) {
+            stored = to_stored_path(cfg, zotero_base, to);
+            data.insert("path".to_owned(), Value::String(stored.clone()));
         }
         if let Some(expected) = source_stamp {
             let now_stamp = file_stamp(&item.from);
@@ -3359,21 +3446,46 @@ pub fn run_move(
             }
 
             let source_stamp = file_stamp(&item.from);
-            let (to, was_created) = place_copy(&item.from, &item.to)?;
-            if was_created {
-                created = Some(to.clone());
-            }
+            let (to, same) = if hooks.refuse_existing {
+                match std::fs::symlink_metadata(&item.to) {
+                    Ok(_) => {
+                        if !is_same_dir_entry(&item.from, &item.to) {
+                            return Err(CoreError::http(409, "target name already exists"));
+                        }
+                        let rename = path_basename(&item.from) != path_basename(&item.to);
+                        if rename {
+                            std::fs::rename(&item.from, &item.to)
+                                .map_err(|e| CoreError::Io(e.to_string()))?;
+                        }
+                        (item.to.clone(), Some(rename))
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        let (to, was_created) = place_copy_inner(&item.from, &item.to, true)?;
+                        if was_created {
+                            created = Some(to.clone());
+                        }
+                        (to, None)
+                    }
+                    Err(e) => return Err(CoreError::Io(e.to_string())),
+                }
+            } else {
+                let (to, was_created) = place_copy(&item.from, &item.to)?;
+                if was_created {
+                    created = Some(to.clone());
+                }
+                // A target that was already there may be the source itself.
+                let same = if was_created || item.copy_only {
+                    None
+                } else {
+                    rename_if_same_file(&item.from, &to)?
+                };
+                (to, same)
+            };
             if item.copy_only {
                 report.copied += 1;
                 report.bytes += item.size;
                 return Ok(());
             }
-            // A target that was already there may be the source itself.
-            let same = if was_created {
-                None
-            } else {
-                rename_if_same_file(&item.from, &to)?
-            };
             let committed = hooks
                 .after_copy
                 .map_or(Ok(()), |after_copy| after_copy(item))

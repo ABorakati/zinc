@@ -45,8 +45,8 @@ use zn_db::db::libraries::{
 };
 use zn_db::db::rusqlite_backend::RusqliteBackend;
 use zn_db::files::storage::{
-    MoveHooks, MoveItem, NativeFs, RELATIVE_PREFIX, is_online_only, own_storage_dir,
-    path_basename, path_extname, run_move, same_on_disk,
+    MoveHooks, MoveItem, NativeFs, RELATIVE_PREFIX, fit_name, is_online_only, is_same_dir_entry,
+    own_storage_dir, path_basename, path_dirname, path_extname, run_move,
 };
 use zn_db::files::zotmoov::{plan_rename, requested_file_name};
 use zn_ops::changes::{BatchChange, BatchError, BatchOptions, BatchResult, run_batch_with_fs};
@@ -1629,7 +1629,9 @@ fn rename_file(
     let plan = plan_rename(db, Some(db_path), None, &[key.to_owned()], Some(new_name))
         .map_err(core_err_to_import_err)?;
     let wanted_for = |from: &str| {
-        requested_file_name(new_name, path_extname(from)).map_err(core_err_to_import_err)
+        requested_file_name(new_name, path_extname(from))
+            .map(|name| fit_name(&path_dirname(from), &name))
+            .map_err(core_err_to_import_err)
     };
     let Some(item) = plan.items.first() else {
         let Some(skip) = plan.skipped.first() else {
@@ -1641,9 +1643,8 @@ fn rename_file(
         if !Path::new(&skip.path).is_file() {
             return Err(ComponentImportError::not_found("the attachment file is missing"));
         }
-        let wanted = wanted_for(&skip.path)?;
-        if wanted == path_basename(&skip.path) {
-            return Ok(json!(wanted));
+        if skip.reason == "the file already has this name" {
+            return Ok(json!(path_basename(&skip.path)));
         }
         return Err(ComponentImportError::wit("read-only", skip.reason.as_str()));
     };
@@ -1652,7 +1653,7 @@ fn rename_file(
         || ComponentImportError::wit("conflict", format!("a file named {wanted} is already there"));
     let target = Path::new(&item.from).with_file_name(&wanted);
     let is_taken = fs::symlink_metadata(&target).is_ok()
-        && !same_on_disk(&item.from, &target.to_string_lossy());
+        && !is_same_dir_entry(&item.from, &target.to_string_lossy());
     if is_taken || path_basename(&item.to) != wanted {
         return Err(conflict());
     }
@@ -1684,12 +1685,18 @@ fn rename_file(
         )?;
         Ok(())
     };
-    let hooks = MoveHooks { before_commit: Some(&before_commit), ..Default::default() };
+    let hooks = MoveHooks {
+        before_commit: Some(&before_commit),
+        refuse_existing: true,
+        ..Default::default()
+    };
     let report = run_move(db, Some(db_path), None, &plan, hooks).map_err(core_err_to_import_err)?;
     if report.moved == 1 {
         return Ok(json!(wanted));
     }
-    if taken_meanwhile.get() {
+    if taken_meanwhile.get()
+        || report.failed.first().is_some_and(|f| f.error.starts_with("HTTP 409:"))
+    {
         return Err(conflict());
     }
     // Another program has the file open.
@@ -4834,6 +4841,21 @@ mod tests {
             assert_eq!(fs::read(file.with_file_name("Taken.pdf")).unwrap(), contents);
             assert_eq!(fs::read_dir(file.parent().unwrap()).unwrap().count(), 2);
         }
+        // Also when the other name is a hard link (or symlink) to this file.
+        let hard = file.with_file_name("Hard.pdf");
+        fs::hard_link(&renamed, &hard).unwrap();
+        assert_eq!(tag(rename(&host, "ATT00001", "Hard.pdf")), "conflict");
+        assert!(renamed.is_file() && hard.is_file());
+        fs::remove_file(&hard).unwrap();
+        #[cfg(unix)]
+        {
+            let sym = file.with_file_name("Sym.pdf");
+            std::os::unix::fs::symlink(&renamed, &sym).unwrap();
+            assert_eq!(tag(rename(&host, "ATT00001", "Sym.pdf")), "conflict");
+            assert!(fs::symlink_metadata(&sym).unwrap().file_type().is_symlink());
+            assert!(!fs::symlink_metadata(&renamed).unwrap().file_type().is_symlink());
+            fs::remove_file(&sym).unwrap();
+        }
         assert_eq!(tag(rename(&host, "ATT00001", "  ")), "invalid-argument");
         // A paper's key does not rename the files below it.
         assert_eq!(tag(rename(&host, "AAAA1111", "Paper.pdf")), "not-found");
@@ -4922,6 +4944,26 @@ mod tests {
             .unwrap();
         assert_eq!(name, "New.pdf");
         assert!(papers.join("New.pdf").is_file() && !papers.join("old.pdf").exists());
+        let (stored_path, data_path) = host
+            .ctx
+            .with_db(false, |db| {
+                let att = db
+                    .query_rows("SELECT path FROM attachments WHERE item_key = 'ATT00001'", &[])
+                    .map_err(core_err_to_import_err)?;
+                let item = db
+                    .query_rows(
+                        "SELECT json_extract(data, '$.path') AS path FROM items WHERE key = 'ATT00001'",
+                        &[],
+                    )
+                    .map_err(core_err_to_import_err)?;
+                Ok((
+                    att[0].get_str("path").unwrap().to_owned(),
+                    item[0].get_str("path").unwrap().to_owned(),
+                ))
+            })
+            .unwrap();
+        assert_eq!(stored_path, "attachments:New.pdf");
+        assert_eq!(data_path, "attachments:New.pdf");
     }
 
     #[test]
@@ -4937,6 +4979,14 @@ mod tests {
             .unwrap_err();
         assert_eq!(error["tag"], "read-only");
         assert!(file.is_file());
+        // Asking for its own name or an empty name still fails with read-only.
+        let own_name = file.file_name().unwrap().to_str().unwrap().to_owned();
+        for requested in [own_name.as_str(), "   "] {
+            let error = host
+                .call("attachments", "rename-file", json!(["ATT00001", requested, false]))
+                .unwrap_err();
+            assert_eq!(error["tag"], "read-only");
+        }
     }
 
     #[test]
