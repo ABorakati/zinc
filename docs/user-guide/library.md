@@ -152,6 +152,8 @@ The defaults are Zotero's. Press `Ctrl+/` (or choose **Tools > Keyboard Shortcut
 | `Ctrl+,` | Settings |
 | `Ctrl+/` | Keyboard Shortcuts |
 
+On a Mac, `Cmd+H` hides Zinc, `Cmd+Option+H` hides the other apps, and `Cmd+M` minimizes the window. These keys are fixed, but if you give one of them to a command under Settings > Shortcuts, the command gets it.
+
 You can change any of these under Settings > Shortcuts. Add by Identifier does not use `Ctrl+Shift+I`, because Zotero uses that key for Import.
 
 **In the item list** (click an item first):

@@ -50,7 +50,7 @@ actions!(
 );
 
 /// Native application menu bar (displayed natively in the macOS menu bar via `cx.set_menus`).
-fn build_app_menus() -> Vec<Menu> {
+pub(crate) fn build_app_menus() -> Vec<Menu> {
     vec![
         Menu::new("Zinc").items(vec![
             MenuItem::action("Settings…", OpenSettings),
@@ -107,24 +107,31 @@ fn build_app_menus() -> Vec<Menu> {
     ]
 }
 
-fn register_window_menu_actions(cx: &mut App) {
+/// Run `f` on the active main window once the action has been handled: until then GPUI holds that
+/// window, and updating it fails. Dialogs and the citation windows are left alone.
+fn defer_in_active_window(cx: &mut App, f: impl FnOnce(&mut Window, &mut App) + 'static) {
+    cx.defer(move |cx| {
+        if let Some(win) = cx.active_window().and_then(|w| w.downcast::<ZincApp>()) {
+            let _ = win.update(cx, |_, window, cx| f(window, cx));
+        }
+    });
+}
+
+pub fn register_window_menu_actions(cx: &mut App) {
     cx.on_action(|_: &HideApp, cx| cx.hide());
     cx.on_action(|_: &HideOtherApps, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAllApps, cx| cx.unhide_other_apps());
     cx.on_action(|_: &MinimizeActiveWindow, cx| {
-        if let Some(win) = cx.active_window() {
-            let _ = win.update(cx, |_, window, _| window.minimize_window());
-        }
+        defer_in_active_window(cx, |window, _| window.minimize_window());
     });
     cx.on_action(|_: &ZoomActiveWindow, cx| {
-        if let Some(win) = cx.active_window() {
-            let _ = win.update(cx, |_, window, _| window.zoom_window());
-        }
+        defer_in_active_window(cx, |window, _| window.zoom_window());
     });
     cx.on_action(|_: &CloseActiveWindow, cx| {
-        if let Some(win) = cx.active_window() {
-            let _ = win.update(cx, |_, window, _| window.remove_window());
-        }
+        // As the window's own close button does, which saves notes first.
+        defer_in_active_window(cx, |window, cx| {
+            window.dispatch_action(Box::new(zn_ui_theme::CloseWindow), cx);
+        });
     });
 }
 
@@ -3758,6 +3765,34 @@ mod tests {
                 "missing Edit menu item {expected}"
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn the_app_and_window_menus_have_the_keys_of_every_mac_app(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let keys = |action: &dyn gpui::Action, cx: &App| -> Vec<String> {
+                cx.key_bindings()
+                    .borrow()
+                    .bindings_for_action(action)
+                    .flat_map(|b| b.keystrokes())
+                    .map(|k| k.inner().unparse(gpui::OperatingSystem::Mac))
+                    .collect()
+            };
+            let mut shortcuts = zn_ui_state::ShortcutRegistry::new();
+            crate::apply_app_shortcuts(cx, &shortcuts);
+            assert_eq!(keys(&HideApp, cx), ["cmd-h"]);
+            assert_eq!(keys(&HideOtherApps, cx), ["alt-cmd-h"]);
+            assert_eq!(keys(&MinimizeActiveWindow, cx), ["cmd-m"]);
+
+            // A key the person gives to one of Zinc's commands is theirs.
+            let saved = [("tabs.close".to_owned(), vec!["ctrl-m".to_owned()])].into();
+            shortcuts = zn_ui_state::ShortcutRegistry::from_overrides(&saved);
+            assert!(shortcuts.is_customised("tabs.close"));
+            crate::apply_app_shortcuts(cx, &shortcuts);
+            assert_eq!(keys(&HideApp, cx), ["cmd-h"]);
+            assert!(keys(&MinimizeActiveWindow, cx).is_empty());
+        });
     }
 
     #[test]

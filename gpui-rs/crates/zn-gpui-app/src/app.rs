@@ -122,7 +122,7 @@ fn action_for_command(id: &str) -> Option<Box<dyn Action>> {
 /// Key bindings for the app's own actions, from the shortcuts now in force. Uses Cmd on macOS and
 /// Ctrl elsewhere. Escape (close the open dialog or menu) is fixed.
 pub fn app_key_bindings(registry: &ShortcutRegistry, cx: &App) -> Vec<KeyBinding> {
-    let mut out = Vec::new();
+    let mut out = system_key_bindings(registry, cx);
     for id in ACTION_COMMANDS {
         for keys in registry.gpui_keystrokes(id) {
             let Some(action) = action_for_command(id) else {
@@ -135,6 +135,28 @@ pub fn app_key_bindings(registry: &ShortcutRegistry, cx: &App) -> Vec<KeyBinding
     }
     out.push(KeyBinding::new("escape", DismissOverlay, None));
     out
+}
+
+/// The keys every Mac app has, without those the person gave to one of Zinc's commands.
+#[cfg(target_os = "macos")]
+fn system_key_bindings(registry: &ShortcutRegistry, cx: &App) -> Vec<KeyBinding> {
+    use crate::desktop::{HideApp, HideOtherApps, MinimizeActiveWindow};
+    let keys: [(&str, Box<dyn Action>); 3] = [
+        ("cmd-h", Box::new(HideApp)),
+        ("alt-cmd-h", Box::new(HideOtherApps)),
+        ("cmd-m", Box::new(MinimizeActiveWindow)),
+    ];
+    keys.into_iter()
+        .filter(|(keys, _)| {
+            gpui::Keystroke::parse(keys).is_ok_and(|k| registry.command_for(&k).is_none())
+        })
+        .filter_map(|(keys, action)| KeyBinding::load(keys, action, None, false, None, cx).ok())
+        .collect()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn system_key_bindings(_registry: &ShortcutRegistry, _cx: &App) -> Vec<KeyBinding> {
+    Vec::new()
 }
 
 /// Rebuild every key binding from scratch. GPUI cannot remove single bindings, so this clears the
@@ -1346,6 +1368,9 @@ impl ZincApp {
                     this.applied_shortcuts_revision = revision;
                     let shortcuts = state.read(cx).shortcuts.clone();
                     apply_app_shortcuts(cx, &shortcuts);
+                    // The Mac menu bar shows the shortcuts that were in force when it was set.
+                    #[cfg(target_os = "macos")]
+                    cx.set_menus(crate::desktop::build_app_menus());
                 }
                 this.sync_reader_views(&state, cx);
                 if !state.read(cx).pending_section_moves.is_empty() {
