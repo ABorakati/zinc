@@ -7,6 +7,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ## [Unreleased]
 
 ### Added
+- **Custom columns:** plugins can add their own columns to the Classic view, for example with a rating or a number of citations. Choose them under **Plugin Columns** in the column menu, drag them where you want them, and click a header to sort.
 - **Chinese title sample plugin** (#73, @Durees) lets you review a local Ollama translation and save it in Extra while keeping the original title.
 
 ### Changed

@@ -167,6 +167,8 @@ mod plugin_events;
 pub use plugin_events::PLUGIN_TIMER_DEADLINE_MS;
 #[cfg(not(target_arch = "wasm32"))]
 pub use zn_wasm_runtime::{EventOutcome, PluginEventReport};
+mod plugin_columns;
+pub use plugin_columns::is_plugin_column_id;
 pub mod menus_extra;
 mod proxies;
 mod read_state;
@@ -274,6 +276,7 @@ pub struct AppState {
     /// A background render of those sections is running.
     #[cfg(not(target_arch = "wasm32"))]
     plugin_sections_rendering: bool,
+    plugin_columns: plugin_columns::PluginColumnsState,
     services: ServicesManager,
 
     // Tabs & layout
@@ -1495,6 +1498,7 @@ impl AppState {
             plugin_sections_stale: false,
             #[cfg(not(target_arch = "wasm32"))]
             plugin_sections_rendering: false,
+            plugin_columns: Default::default(),
             services,
             active_tab: ActiveTab::Library,
             reader_tabs: Vec::new(),
@@ -4915,8 +4919,9 @@ impl AppState {
             })
             .collect();
         let contributions = ph.contributions();
+        #[cfg(not(target_arch = "wasm32"))]
+        let extend_registry = ph.extend_registry();
         let mut menus = Vec::new();
-        let mut columns = Vec::new();
         let mut sections = Vec::new();
         let mut reader_buttons = Vec::new();
         for c in contributions {
@@ -4933,12 +4938,6 @@ impl AppState {
                         .and_then(Value::as_str)
                         .unwrap_or("tools")
                         .to_owned(),
-                }),
-                ContributionKind::Column => columns.push(PluginColumnDef {
-                    plugin_id: c.plugin_id,
-                    id: c.id,
-                    label,
-                    width: 110.0,
                 }),
                 ContributionKind::ItemPaneSection => {
                     // What is on screen stays until the plugin has rendered again
@@ -4973,6 +4972,10 @@ impl AppState {
             }
         }
         drop(ph);
+        #[cfg(not(target_arch = "wasm32"))]
+        let columns = self.take_plugin_columns(extend_registry);
+        #[cfg(target_arch = "wasm32")]
+        let columns = Vec::new();
         self.plugin_sections_stale = !sections.is_empty();
         self.plugins = PluginUiRegistry {
             plugins,
@@ -5906,6 +5909,8 @@ impl AppState {
         if self.plugin_sections_stale {
             self.refresh_plugin_sections(cx);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.poll_plugin_columns(cx);
 
         // 1b. Pick up what syncing with Zotero on this computer has done (before the file watcher
         // below, so the library writes of that background thread are not reported as outside changes).
@@ -6389,7 +6394,7 @@ impl AppState {
             }
             MenuAction::AddSortLevel { key } => {
                 if self.sort_levels.len() < 4 && !self.sort_levels.iter().any(|l| l.key == key) {
-                    let dir = SortLevel::default_dir_for(&key);
+                    let dir = self.default_sort_dir(&key);
                     self.sort_levels.push(SortLevel { key, dir });
                     self.reload_items_async_or_sync(cx);
                     self.save_prefs_now();
