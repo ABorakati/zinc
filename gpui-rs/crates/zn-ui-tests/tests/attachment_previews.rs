@@ -969,7 +969,7 @@ fn the_main_file_comes_first(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn deleting_the_main_file_permanently_puts_the_next_main_file_first(cx: &mut TestAppContext) {
-    let mut r = rig(cx);
+    let r = rig(cx);
     let db = r._fixture.open_db().expect("open db");
     db.execute("DELETE FROM items WHERE parent_key = ?1", &[text(PARENT)]).expect("no attachments");
     drop(db);

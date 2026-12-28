@@ -2047,9 +2047,12 @@ fn selecting_a_short_paper_with_a_detached_active_section_shows_top(cx: &mut Tes
         r.settle_window();
     }
     assert_eq!(r.scroll_y(), 0.0);
-    assert_eq!(r.cx.read(|cx| r.view.read(cx).test_body_max_scroll_y()), 0.0);
     assert!(r.section_y("info").abs() <= 1.0, "{}", r.section_y("info"));
     assert_eq!(r.active_section(), "info");
+    // No empty space is left below the last section: the first section never has any.
+    let height = r.cx.read(|cx| r.view.read(cx).test_body_max_scroll_y());
+    r.click("ip-tab-info");
+    assert_eq!(r.cx.read(|cx| r.view.read(cx).test_body_max_scroll_y()), height);
 }
 
 #[gpui::test]
@@ -2089,7 +2092,7 @@ fn changing_header_mode_with_an_item_switch_clears_kept_header(cx: &mut TestAppC
         r.settle_window();
     }
     let from = r.cx.debug_bounds("ip-header-splitter").expect("splitter").center();
-    let to = point(from.x, from.y + px(100.0));
+    let to = point(from.x, from.y + px(400.0));
     r.cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
     r.cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::default());
     r.cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
@@ -2113,6 +2116,13 @@ fn changing_header_mode_with_an_item_switch_clears_kept_header(cx: &mut TestAppC
 #[gpui::test]
 fn expanding_preview_in_a_short_pane_does_not_save_a_height(cx: &mut TestAppContext) {
     let mut r = open_pdf_item_rig(cx, "header-short-pane-expand", 512.0, 460.0);
+    r.state.update(r.cx, |s, cx| {
+        s.itempane_header_mode = ItemPaneHeaderMode::Compact;
+        cx.notify();
+    });
+    for _ in 0..4 {
+        r.settle_window();
+    }
     assert!(r.cx.read(|cx| r.view.read(cx).test_pane_size().1) < 464.0);
     assert!(!r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
     r.click("ip-header-preview-expand");

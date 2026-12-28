@@ -608,3 +608,43 @@ fn a_verified_copy_keeps_the_bytes_and_a_copy_that_does_not_match_is_removed() {
         "the original changed"
     );
 }
+
+#[test]
+fn a_verified_copy_streams_without_buffering_the_whole_file() {
+    struct StreamingOnlyFs;
+    impl FsBackend for StreamingOnlyFs {
+        fn read_bytes(&self, _path: &str) -> CoreResult<Vec<u8>> {
+            panic!("copy_verified_with must not read the whole file into memory");
+        }
+        fn write_bytes(&self, _path: &str, _data: &[u8]) -> CoreResult<()> {
+            panic!("copy_verified_with must not write the whole file from memory");
+        }
+        fn exists(&self, path: &str) -> bool {
+            NativeFs.exists(path)
+        }
+        fn remove_file(&self, path: &str) -> CoreResult<()> {
+            NativeFs.remove_file(path)
+        }
+        fn create_dir_all(&self, path: &str) -> CoreResult<()> {
+            NativeFs.create_dir_all(path)
+        }
+        fn read_dir(&self, path: &str) -> CoreResult<Vec<String>> {
+            NativeFs.read_dir(path)
+        }
+        fn file_size(&self, path: &str) -> CoreResult<u64> {
+            NativeFs.file_size(path)
+        }
+        fn copy_file_verified(&self, from: &str, to: &str) -> Option<CoreResult<()>> {
+            NativeFs.copy_file_verified(from, to)
+        }
+    }
+
+    let tmp = TempDir::new("zn-streaming-copy");
+    let data: Vec<u8> = (0u8..=255).cycle().take(200 * 1024).collect();
+    let from = tmp.write("src/big.bin", &data);
+    let dst = tmp.join("dst/big.bin");
+    std::fs::create_dir_all(tmp.0.join("dst")).unwrap();
+    copy_verified_with(&StreamingOnlyFs, &from, &dst).unwrap();
+    assert_eq!(std::fs::read(&dst).unwrap(), data);
+    assert!(!Path::new(&format!("{dst}.zn-part")).exists());
+}

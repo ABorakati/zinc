@@ -736,6 +736,16 @@ pub enum TableColumnAction {
     FitColumnsToWindow,
 }
 
+/// The form for a new attachment in the item pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachForm {
+    /// Copies a file into the library.
+    StoredFile,
+    /// Keeps only the path of a file.
+    LinkedFile,
+    WebLink,
+}
+
 #[derive(Debug, Clone)]
 pub enum MenuAction {
     /// A menu entry a plugin added. `context` is what the menu was opened on.

@@ -205,6 +205,11 @@ pub trait FsBackend {
     fn create_dir_all(&self, path: &str) -> CoreResult<()>;
     fn read_dir(&self, path: &str) -> CoreResult<Vec<String>>;
     fn file_size(&self, path: &str) -> CoreResult<u64>;
+    /// Copies `from` to `to`, checking that the copy matches the original.
+    /// Returns `None` if this backend does not implement a direct copy.
+    fn copy_file_verified(&self, _from: &str, _to: &str) -> Option<CoreResult<()>> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

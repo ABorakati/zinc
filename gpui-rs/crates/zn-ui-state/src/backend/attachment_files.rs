@@ -13,7 +13,9 @@ mod native {
     use super::{AttachmentFilesJob, AttachmentFilesOutcome};
 
     use gpui::{AsyncApp, Context, WeakEntity};
+    use serde_json::{Map, Value};
     use zn_base::error::CoreResult;
+    use zn_db::db::items::patch_item;
     use zn_db::db::libraries::USER_LIBRARY;
     use zn_db::db::rusqlite_backend::RusqliteBackend;
     use zn_db::files::storage::{
@@ -862,6 +864,17 @@ mod native {
             parent_keys: Vec<String>,
             cx: &mut Context<Self>,
         ) {
+            self.auto_organize_keeping_title(parent_keys, None, cx);
+        }
+
+        /// The same for one attachment whose title the person typed: `typed` is its key and that title,
+        /// which stays when the file gets another name.
+        pub(crate) fn auto_organize_keeping_title(
+            &mut self,
+            parent_keys: Vec<String>,
+            typed: Option<(String, String)>,
+            cx: &mut Context<Self>,
+        ) {
             let Some(db_path) = self.attachment_db_file().map(str::to_owned) else {
                 return;
             };
@@ -869,9 +882,15 @@ mod native {
             if !(view.rename || (view.auto && view.dir.is_some())) {
                 return;
             }
-            let job = cx
-                .background_executor()
-                .spawn(async move { job_auto_organize(db_path, parent_keys) });
+            let job = cx.background_executor().spawn(async move {
+                let summary = job_auto_organize(db_path.clone(), parent_keys)?;
+                if let Some((key, title)) = typed {
+                    let db = RusqliteBackend::open_existing(&db_path)?;
+                    let patch = Map::from_iter([("title".to_owned(), Value::String(title))]);
+                    patch_item(&db, &key, &patch)?;
+                }
+                CoreResult::Ok(summary)
+            });
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                 let result = job.await;
                 let _ = this.update(cx, |state, cx| {

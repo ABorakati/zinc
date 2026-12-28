@@ -91,6 +91,10 @@ pub(crate) struct WatchedFoldersRuntime {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl WatchedFoldersRuntime {
+    pub(crate) fn is_importing(&self) -> bool {
+        self.worker_busy || !self.queue.is_empty()
+    }
+
     pub(crate) fn push_activity(&mut self, entry: WatchedImportActivity) {
         self.activity.insert(0, entry);
         if self.activity.len() > WATCHED_ACTIVITY_LIMIT {

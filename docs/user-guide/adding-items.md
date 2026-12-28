@@ -8,9 +8,6 @@ There are several ways to get a reference into the library. The **Add** button i
 | **Add from URL…** | none | Captures metadata and PDFs from a web page using Zinc's built-in Rust extractor, WASM site extractors, or optional Zotero translators. |
 | **New Item…** | `Ctrl+Shift+N` | Creates an empty item of a type you pick. |
 | **New Standalone Note** | `Ctrl+Shift+O` | Creates a note that has no parent item (see [Notes](notes-and-web-tabs.md)). |
-| **Add Attachment: Stored File…** | none | Copies a file into the library. |
-| **Add Attachment: Link to File…** | none | Links to a file where it already is. |
-| **Add Attachment: Link to URI…** | none | Attaches a web address. |
 
 New items go into the collection you have selected, or into **My Library** when no collection is selected.
 
@@ -60,15 +57,15 @@ Choose **Add > Add from URL…**, paste the address of an article, book, video, 
 
 **New Item…** shows a searchable list of item types. Pick one and an empty item is created in the current collection and selected, ready to fill in on the item pane.
 
-Right-click an item for the same actions on that item: **Add Note**, and **Add Attachment** with **Stored File…**, **Link to File…** or **Link to URI…**. **Duplicate Item** copies the item's fields, creators, tags and collections (not its attachments, notes or annotations). **Duplicate Item** and **Create Parent Item…** are also in the **…** (More) menu at the top of the item pane. After one item is duplicated, or a new parent item is created, its title opens for editing so you can rename it right away.
+Right-click an item to add something below it: **Add Note**, and **Add Attachment** with **Attach File…**, **Link to File…** or **Attach Link to URI…**. The section **Attachments** of the item pane has buttons for the same: **Attach File…**, **Link to File…** and **Attach Web Link…**. **Duplicate Item** copies the item's fields, creators, tags and collections (not its attachments, notes or annotations). **Duplicate Item** and **Create Parent Item…** are also in the **…** (More) menu at the top of the item pane. After one item is duplicated, or a new parent item is created, its title opens for editing so you can rename it right away.
 
-- **Stored File**: a copy of the file is kept in the library's storage folder.
-- **Link to File**: you give the full path (or use **Browse…**); the file stays where it is.
-- **Link to URI**: an address and an optional title.
+- **Attach File**: a copy of the file is kept in the library's storage folder, and is synced with the library. The original stays where it is. You give the full path (or use **Browse…**).
+- **Link to File**: you give the full path (or use **Browse…**); the file stays where it is, and is not synced.
+- **Attach Link to URI**: an address and an optional title.
 
 ## Retrieve Metadata for PDF
 
-When you add a standalone PDF (by dropping it, or with **Stored File…**), the app tries to identify it: it looks for a DOI or arXiv ID in the first pages, and otherwise searches by the likely title. If it finds the work it creates a parent item and moves the PDF under it; if the work is already in your library the PDF is attached to that item. A small panel at the bottom-left of the window shows each PDF as waiting, looking up, "Parent item created", "Attached to existing item", or "No match found".
+When you add a standalone PDF (by dropping it), the app tries to identify it: it looks for a DOI or arXiv ID in the first pages, and otherwise searches by the likely title. If it finds the work it creates a parent item and moves the PDF under it; if the work is already in your library the PDF is attached to that item. A small panel at the bottom-left of the window shows each PDF as waiting, looking up, "Parent item created", "Attached to existing item", or "No match found".
 
 This is on by default. You can run it yourself on a standalone PDF with **Retrieve Metadata for PDF** in the item menu. For a standalone attachment or note that is not a PDF, use **Create Parent Item…**, which asks for a DOI, ISBN, PMID or arXiv ID, or lets you create an empty parent of an item type you choose.
 

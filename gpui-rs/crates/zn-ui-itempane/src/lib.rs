@@ -40,7 +40,7 @@ use gpui::{
 use serde_json::{Map, Value, json};
 use zn_db::db::items::{CreateItemOptions, add_related, create_item, remove_related};
 use zn_ui_state::{
-    AppState, ItemPaneHeaderMode, ItemSection, LibraryView, MenuAction, PopupMenuItem,
+    AppState, AttachForm, ItemPaneHeaderMode, ItemSection, LibraryView, MenuAction, PopupMenuItem,
     SectionDestination, ToastKind,
 };
 use zn_ui_theme::{
@@ -113,13 +113,6 @@ pub(crate) enum NoteFormatAction {
     Citation,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AttachFormMode {
-    None,
-    LocalFile,
-    LinkedUrl,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CachedHeaderFavicon {
     pub(crate) url: String,
@@ -189,7 +182,7 @@ pub struct ItemPaneView {
     pub(crate) header_preview_scrollbar_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     #[cfg(not(target_arch = "wasm32"))]
     header_site_icon_wait: Option<(String, gpui::Task<()>)>,
-    pub(crate) attach_form_mode: AttachFormMode,
+    pub(crate) attach_form: Option<AttachForm>,
     pub(crate) adding_related: bool,
     /// Library items found for what is typed in the "Add Related" picker.
     pub(crate) related_results: Vec<zn_ui_state::RelatedItem>,
@@ -463,7 +456,7 @@ impl ItemPaneView {
             header_preview_scrollbar_bounds: Rc::new(RefCell::new(None)),
             #[cfg(not(target_arch = "wasm32"))]
             header_site_icon_wait: None,
-            attach_form_mode: AttachFormMode::None,
+            attach_form: None,
             adding_related: false,
             related_results: Vec::new(),
             type_picker_open: false,
@@ -604,7 +597,7 @@ impl ItemPaneView {
             // The next item starts with the section whose tab is highlighted.
             let highlighted = state.read(cx).active_itempane_section.clone();
             self.hold_section(&highlighted, cx);
-            self.attach_form_mode = AttachFormMode::None;
+            self.attach_form = None;
             self.adding_related = false;
             self.related_results.clear();
             self.type_picker_open = false;
@@ -898,7 +891,7 @@ impl ItemPaneView {
         match event {
             TextInputEvent::Submit(_) => self.submit_attach_form(cx),
             TextInputEvent::Cancel => {
-                self.attach_form_mode = AttachFormMode::None;
+                self.attach_form = None;
                 cx.notify();
             }
             TextInputEvent::Changed(_) => {}
@@ -1607,9 +1600,9 @@ impl ItemPaneView {
     /// web address). A request for an item that is no longer the selected one is dropped. The pane that shows the
     /// Attachments section answers.
     fn open_pending_attach_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (key, file, shown, selected) = {
+        let (key, form, shown, selected) = {
             let s = self.state.read(cx);
-            let Some((key, file)) = s.pending_attach_form.clone() else {
+            let Some((key, form)) = s.pending_attach_form.clone() else {
                 return;
             };
             let here = match self.only_section {
@@ -1623,7 +1616,7 @@ impl ItemPaneView {
                 .selected_detail
                 .as_ref()
                 .is_some_and(|d| s.selected_keys.len() <= 1 && data_str(d, "key") == key);
-            (key, file, shown, s.primary_selected.clone())
+            (key, form, shown, s.primary_selected.clone())
         };
         if !shown {
             if selected.as_deref() != Some(key.as_str()) {
@@ -1635,13 +1628,8 @@ impl ItemPaneView {
         if self.only_section.is_none() {
             self.jump_to_section(ItemSection::Attachments.id(), cx);
         }
-        let mode = if file {
-            AttachFormMode::LocalFile
-        } else {
-            AttachFormMode::LinkedUrl
-        };
-        if self.attach_form_mode != mode {
-            self.open_attach_form(mode, window, cx);
+        if self.attach_form != Some(form) {
+            self.open_attach_form(form, window, cx);
         }
     }
 
@@ -1959,35 +1947,47 @@ impl ItemPaneView {
 
     pub(crate) fn open_attach_form(
         &mut self,
-        mode: AttachFormMode,
+        form: AttachForm,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.attach_form_mode == mode {
-            self.attach_form_mode = AttachFormMode::None;
+        if self.attach_form == Some(form) {
+            self.attach_form = None;
             cx.notify();
             return;
         }
-        self.attach_form_mode = mode;
-        let path_ph = match mode {
-            AttachFormMode::LocalFile => "Full path to local file (e.g. C:\\Papers\\study.pdf)…",
-            AttachFormMode::LinkedUrl => "https://example.org/paper.pdf",
-            AttachFormMode::None => "",
+        // A path stays when the user changes between a copy and a link.
+        let is_file = |form| matches!(form, AttachForm::StoredFile | AttachForm::LinkedFile);
+        let keep_text = is_file(form) && self.attach_form.is_some_and(is_file);
+        self.attach_form = Some(form);
+        let path_ph = match form {
+            AttachForm::StoredFile | AttachForm::LinkedFile => "Full path to local file (e.g. C:\\Papers\\study.pdf)…",
+            AttachForm::WebLink => "https://example.org/paper.pdf",
         };
         self.attach_path_input.update(cx, |inp, cx| {
             inp.set_placeholder(path_ph, cx);
-            inp.set_text("", cx);
+            if !keep_text {
+                inp.set_text("", cx);
+            }
         });
-        self.attach_title_input.update(cx, |inp, cx| {
-            inp.set_text("", cx);
-        });
+        if !keep_text {
+            self.attach_title_input.update(cx, |inp, cx| {
+                inp.set_text("", cx);
+            });
+        }
         let fh = self.attach_path_input.read(cx).focus_handle(cx);
         window.focus(&fh, cx);
         cx.notify();
     }
 
     pub(crate) fn submit_attach_form(&mut self, cx: &mut Context<Self>) {
-        let mode = self.attach_form_mode;
+        let Some(mut form) = self.attach_form else {
+            return;
+        };
+        if form == AttachForm::StoredFile && self.state.read(cx).is_demo {
+            // The demo library has no folder for files.
+            form = AttachForm::LinkedFile;
+        }
         let raw_target = self.attach_path_input.read(cx).text().trim().to_owned();
         let raw_title = self.attach_title_input.read(cx).text().trim().to_owned();
         if raw_target.is_empty() {
@@ -2005,8 +2005,17 @@ impl ItemPaneView {
             return;
         };
 
-        match mode {
-            AttachFormMode::LocalFile => {
+        match form {
+            AttachForm::StoredFile => {
+                let title = (!raw_title.is_empty()).then_some(raw_title);
+                let started =
+                    self.state.update(cx, |s, cx| s.attach_stored_file(parent_key, raw_target, title, cx));
+                if !started {
+                    // The form stays, so that the path can be corrected.
+                    return;
+                }
+            }
+            AttachForm::LinkedFile => {
                 let p = Path::new(&raw_target);
                 #[cfg(not(target_arch = "wasm32"))]
                 let exists = p.is_file();
@@ -2065,7 +2074,7 @@ impl ItemPaneView {
                     }
                 });
             }
-            AttachFormMode::LinkedUrl => {
+            AttachForm::WebLink => {
                 let url = if raw_target.starts_with("http://") || raw_target.starts_with("https://")
                 {
                     raw_target
@@ -2112,10 +2121,9 @@ impl ItemPaneView {
                     }
                 });
             }
-            AttachFormMode::None => {}
         }
 
-        self.attach_form_mode = AttachFormMode::None;
+        self.attach_form = None;
         self.attach_path_input
             .update(cx, |inp, cx| inp.set_text("", cx));
         self.attach_title_input
@@ -2487,7 +2495,9 @@ impl ItemPaneView {
         if self.selected_has_tall_preview(cx)
             && self.max_header_height() < previews::HEADER_STAGE_THRESHOLD_H
         {
+            // Too low for the whole page: use the room there is, but do not keep that as the chosen height.
             self.header_fit_page = 0;
+            self.expand_top_pane(cx);
             return;
         }
         self.header_expanded_height = previews::HEADER_DEFAULT_EXPANDED_H;
@@ -3378,7 +3388,7 @@ struct ItemPaneObserveSnapshot {
     editing_field: Option<String>,
     editing_note_key: Option<String>,
     pending_title_edit: Option<String>,
-    pending_attach_form: Option<(String, bool)>,
+    pending_attach_form: Option<(String, AttachForm)>,
     pending_section_jump: Option<(String, String)>,
     native_note_editor: bool,
     library_id: i64,

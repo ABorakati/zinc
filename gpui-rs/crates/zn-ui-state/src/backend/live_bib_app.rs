@@ -134,6 +134,11 @@ impl LiveBibAppState {
         }
     }
 
+    /// Whether the app has to look for changes in a `.bib` file, or does not know yet.
+    pub(crate) fn is_active(&self) -> bool {
+        self.session.is_some() || self.cached_has_bidirectional != Some(false)
+    }
+
     pub(crate) fn invalidate_bidirectional_cache(&mut self) {
         self.cached_has_bidirectional = None;
     }

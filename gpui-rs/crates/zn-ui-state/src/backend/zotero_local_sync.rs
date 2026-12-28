@@ -31,6 +31,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use gpui::{AsyncApp, Context, SharedString, WeakEntity};
 use zn_base::error::{CoreError, CoreResult};
 use zn_base::traits::{SqlBackend, SqlValue};
+use zn_base::wake_signal::WakeSignal;
 use zn_db::db::rusqlite_backend::RusqliteBackend;
 use zn_db::files::storage::{
     DataDirInfo, FilesConfigPatch, LocateOptions, LocateResult, NativeFs, inspect_data_dir,
@@ -437,13 +438,25 @@ struct SnapshotCopy {
     fatal: Option<String>,
 }
 
-#[derive(Default)]
 struct Shared {
     snap: Mutex<Snapshot>,
     stopped: AtomicBool,
+    news: Arc<WakeSignal>,
 }
 
 impl Shared {
+    fn new(news: Arc<WakeSignal>) -> Self {
+        Self {
+            snap: Mutex::new(Snapshot::default()),
+            stopped: AtomicBool::new(false),
+            news,
+        }
+    }
+
+    fn tell(&self) {
+        self.news.raise();
+    }
+
     fn lock(&self) -> MutexGuard<'_, Snapshot> {
         self.snap.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -461,22 +474,31 @@ impl Shared {
     }
 
     fn set_busy(&self, busy: bool) {
-        let mut s = self.lock();
-        s.busy = busy;
-        s.revision += 1;
+        {
+            let mut s = self.lock();
+            s.busy = busy;
+            s.revision += 1;
+        }
+        self.tell();
     }
 
     fn note_error(&self, error: Option<String>) {
-        let mut s = self.lock();
-        s.op_error = error;
-        s.revision += 1;
+        {
+            let mut s = self.lock();
+            s.op_error = error;
+            s.revision += 1;
+        }
+        self.tell();
     }
 
     fn fail(&self, message: String) {
-        let mut s = self.lock();
-        s.fatal = Some(message);
-        s.busy = false;
-        s.revision += 1;
+        {
+            let mut s = self.lock();
+            s.fatal = Some(message);
+            s.busy = false;
+            s.revision += 1;
+        }
+        self.tell();
     }
 
     /// Store what the engine reports now.
@@ -489,14 +511,17 @@ impl Shared {
             .conflicts(db)
             .map(|v| v.into_iter().map(ZoteroLocalConflict::from).collect())
             .unwrap_or_default();
-        let mut s = self.lock();
-        if let Some(mut st) = status {
-            st.busy = busy;
-            s.status = Some(st);
+        {
+            let mut s = self.lock();
+            if let Some(mut st) = status {
+                st.busy = busy;
+                s.status = Some(st);
+            }
+            s.conflicts = conflicts;
+            s.busy = busy;
+            s.revision += 1;
         }
-        s.conflicts = conflicts;
-        s.busy = busy;
-        s.revision += 1;
+        self.tell();
     }
 }
 
@@ -636,6 +661,7 @@ struct WorkerConfig {
     db_path: String,
     data_dir: String,
     probe: Option<fn() -> bool>,
+    news: Arc<WakeSignal>,
 }
 
 /// The background thread that keeps the library and Zotero in step.
@@ -647,7 +673,7 @@ struct Worker {
 impl Worker {
     fn start(cfg: WorkerConfig) -> Result<Self, String> {
         let (tx, rx) = mpsc::channel();
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared::new(Arc::clone(&cfg.news)));
         let thread_shared = Arc::clone(&shared);
         std::thread::Builder::new()
             .name("zn-zotero-local-sync".to_owned())
@@ -882,6 +908,16 @@ impl Default for LocalSyncUi {
     }
 }
 
+impl LocalSyncUi {
+    pub(crate) fn is_active(&self) -> bool {
+        let Some(worker) = self.worker.as_ref() else {
+            return false;
+        };
+        let s = worker.shared.lock();
+        s.busy || s.revision != self.revision
+    }
+}
+
 /// What the person asked a job to do (used by the app's own thread and by tests).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ZoteroLocalJob {
@@ -953,6 +989,7 @@ impl AppState {
             db_path: self.db_path.clone(),
             data_dir: self.zotero_local.data_dir.clone(),
             probe: self.zotero_local.running_probe,
+            news: Arc::clone(&self.window_news),
         };
         match Worker::start(cfg) {
             Ok(worker) => {
@@ -1602,5 +1639,51 @@ mod tests {
         assert_ne!(s1, s2);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_sync_counts_as_active_only_while_busy_or_unseen_and_raises_news() {
+        let news = Arc::new(WakeSignal::default());
+        let shared = Arc::new(Shared::new(Arc::clone(&news)));
+        let (tx, _rx) = mpsc::channel();
+        let mut ui = LocalSyncUi {
+            worker: Some(Worker {
+                tx,
+                shared: Arc::clone(&shared),
+            }),
+            ..Default::default()
+        };
+        assert!(
+            !ui.is_active(),
+            "an idle worker with nothing new does not keep the window awake"
+        );
+
+        let seen = news.seen();
+        shared.set_busy(true);
+        assert_ne!(news.seen(), seen, "starting work wakes the window");
+        assert!(ui.is_active());
+
+        ui.revision = shared.copy().revision;
+        assert!(
+            ui.is_active(),
+            "still active while busy even after the revision is seen"
+        );
+
+        let seen = news.seen();
+        shared.note_error(Some("busy".to_owned()));
+        assert_ne!(news.seen(), seen, "noting an error wakes the window");
+        let seen = news.seen();
+        shared.fail("stopped".to_owned());
+        assert_ne!(news.seen(), seen, "a fatal error wakes the window");
+        assert!(
+            ui.is_active(),
+            "unseen revision keeps the worker active until polled"
+        );
+
+        ui.revision = shared.copy().revision;
+        assert!(
+            !ui.is_active(),
+            "idle again once busy is false and the revision is seen"
+        );
     }
 }

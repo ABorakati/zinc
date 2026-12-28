@@ -803,6 +803,7 @@ impl ServicesManager {
                 db_path.into(),
                 DEFAULT_POLL_INTERVAL,
                 &self.db_self_write_state,
+                Arc::clone(self.activity()),
             ));
             self.ui_selection
                 .set_self_writes(self.db_self_write_state.clone());
@@ -883,7 +884,15 @@ impl ServicesManager {
         if let Some(ref mut watcher) = self.watched_folder {
             watcher.reconfigure(settings);
         } else if settings.has_active_folders() {
-            self.watched_folder = Some(WatchedFolderService::start(settings, index_path));
+            #[cfg(not(target_arch = "wasm32"))]
+            let watcher = WatchedFolderService::start_telling(
+                settings,
+                index_path,
+                Arc::clone(self.activity()),
+            );
+            #[cfg(target_arch = "wasm32")]
+            let watcher = WatchedFolderService::start(settings, index_path);
+            self.watched_folder = Some(watcher);
         }
     }
 
@@ -898,6 +907,13 @@ impl ServicesManager {
             watcher.reconfigure(settings);
             watcher.trigger_scan_now(folder_id);
         } else if !settings.folders.is_empty() {
+            #[cfg(not(target_arch = "wasm32"))]
+            let mut watcher = WatchedFolderService::start_telling(
+                settings,
+                index_path,
+                Arc::clone(self.activity()),
+            );
+            #[cfg(target_arch = "wasm32")]
             let mut watcher = WatchedFolderService::start(settings, index_path);
             watcher.trigger_scan_now(folder_id);
             self.watched_folder = Some(watcher);

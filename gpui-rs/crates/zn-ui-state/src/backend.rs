@@ -19,6 +19,8 @@ use serde_json::{Map, Value, json};
 #[cfg(target_arch = "wasm32")]
 use zn_base::traits::Clock;
 use zn_base::traits::SqlBackend;
+#[cfg(not(target_arch = "wasm32"))]
+use zn_base::wake_signal::WakeSignal;
 use zn_cite_format::{CiteOutputFormat, CiteRuntimeEngine};
 use zn_cite_runtime::{CiteRuntime, EnginePreviewOutput, ThreeEnginePreview};
 #[cfg(not(target_arch = "wasm32"))]
@@ -134,6 +136,7 @@ pub use add_identifier::AppPageResolver;
 pub(crate) mod add_items_full;
 pub(crate) mod attachment_files;
 mod bulk_edit;
+mod attach_file;
 #[cfg(not(target_arch = "wasm32"))]
 mod drop_files;
 mod fulltext_attach;
@@ -261,6 +264,9 @@ pub struct AppState {
     /// Wakes the event pump, whichever `plugin_host` raises it.
     #[cfg(not(target_arch = "wasm32"))]
     plugin_pump_signal: Arc<zn_wasm_runtime::PumpSignal>,
+    /// See [`Self::window_news`].
+    #[cfg(not(target_arch = "wasm32"))]
+    window_news: Arc<WakeSignal>,
     /// The plugin list could not be read because a plugin was running; try again.
     plugins_ui_stale: bool,
     /// The item pane sections of plugins have to be rendered again.
@@ -428,9 +434,9 @@ pub struct AppState {
     /// An item whose title the item pane should open for editing as soon as it shows that item (set after Duplicate
     /// Item and Create Parent Item, so the new item can be named right away). The pane clears it.
     pub pending_title_edit: Option<String>,
-    /// An item whose attach form (`true`: a local file, `false`: a web address) the item pane should open as soon as
-    /// it shows that item ("Add Attachment" in the item menu). The pane clears it.
-    pub pending_attach_form: Option<(String, bool)>,
+    /// An item, and the attach form that the item pane should open as soon as it shows that item ("Add Attachment" in
+    /// the item menu). The pane clears it.
+    pub pending_attach_form: Option<(String, AttachForm)>,
     /// An item and section id (for example, `"notes"`) the item pane should scroll to as soon as
     /// it shows that item. The pane clears it.
     pub pending_section_jump: Option<(String, String)>,
@@ -1456,6 +1462,16 @@ impl AppState {
             let host = plugin_host.lock().unwrap_or_else(|e| e.into_inner());
             (host.plugin_reader_host(), host.pump_signal())
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        let window_news = Arc::<WakeSignal>::default();
+        #[cfg(not(target_arch = "wasm32"))]
+        services.activity().tell_with(Arc::clone(&window_news));
+        #[cfg(not(target_arch = "wasm32"))]
+        plugin_host
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .plugin_ui_host()
+            .tell_with(Some(Arc::clone(&window_news)));
         let mut state = Self {
             db,
             db_path,
@@ -1473,6 +1489,8 @@ impl AppState {
             plugin_reader_host,
             #[cfg(not(target_arch = "wasm32"))]
             plugin_pump_signal,
+            #[cfg(not(target_arch = "wasm32"))]
+            window_news,
             plugins_ui_stale: false,
             plugin_sections_stale: false,
             #[cfg(not(target_arch = "wasm32"))]
@@ -2570,6 +2588,33 @@ impl AppState {
         }
     }
 
+    /// Raised when something waits for [`Self::poll_service_events`], such as a request of the
+    /// browser or of Word.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn window_news(&self) -> Arc<WakeSignal> {
+        Arc::clone(&self.window_news)
+    }
+
+    /// Whether something is under way that [`Self::poll_service_events`] has to follow closely
+    /// because it does not raise [`Self::window_news`] itself.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn needs_frequent_polls(&self) -> bool {
+        let api_port = self.service_status.api_port;
+        self.services.activity().idle_for().is_zero()
+            // Another Zinc holds the port. Its dialogs are shown here, until the port is free.
+            || (api_port != 0 && api_port != zn_engine_ctl::configured_api_port())
+            || self.services.is_watching_documents()
+            || self.web_sync.is_running()
+            || self.zotero_local.is_active()
+            || self.watched_folders_rt.is_importing()
+            || self.fulltext_progress.active
+            || self.live_bib.is_active()
+            || self.bbt.makes_keys()
+            || self.plugins_ui_stale
+            || self.plugin_sections_stale
+            || self.services_rt.pending_reveal_after_load.is_some()
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn spawn_background_services(&mut self) {
         let db_path = self.db_path.clone();
@@ -2580,6 +2625,7 @@ impl AppState {
         let db_self_write_state = self.services.share_db_self_write_state();
         let reader_host = self.plugin_reader_host.clone();
         let pump_signal = Arc::clone(&self.plugin_pump_signal);
+        let window_news = Arc::clone(&self.window_news);
         let (tx, rx) = mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("zn-bg-services".into())
@@ -2589,6 +2635,8 @@ impl AppState {
                 let mut ph = PluginHostRuntime::discover();
                 ph.set_plugin_reader_host(reader_host);
                 ph.set_pump_signal(pump_signal);
+                ph.plugin_ui_host()
+                    .tell_with(Some(Arc::clone(&window_news)));
                 ph.set_host_context(build_plugin_host_context(
                     &db_path,
                     is_demo,
@@ -2601,6 +2649,7 @@ impl AppState {
                 let plugin_host = Arc::new(Mutex::new(ph));
                 let mut services = ServicesManager::new();
                 services.attach_db_self_write_state(db_self_write_state);
+                services.activity().tell_with(window_news);
                 services
                     .set_plugin_mcp_bridge(Some(make_plugin_mcp_bridge(Arc::clone(&plugin_host))));
                 services.set_cite_runtime(Arc::clone(&cite_runtime));
@@ -4172,6 +4221,7 @@ impl AppState {
                     if let Some(children) = self.item_children.get_mut(pk) {
                         children.retain(|ch| !key_set.contains(ch.key.as_str()));
                         crate::attachment_kind::put_main_file_first(children);
+                        self.note_children_change(pk);
                     }
                 } else if self.item_children.contains_key(pk) {
                     if let Ok(Some(det)) = get_item_detail(&*self.db, pk) {
