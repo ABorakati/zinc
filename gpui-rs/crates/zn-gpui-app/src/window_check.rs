@@ -4,16 +4,17 @@
 //! Whoever leaves something raises a [`WakeSignal`], so the window sees it at once. Between
 //! that, the window keeps looking, often while something is going on and rarely otherwise.
 
-use std::cell::Cell;
 use std::future::poll_fn;
 use std::pin::Pin;
-use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use gpui::{App, AsyncApp, BackgroundExecutor, Task};
 use zn_base::wake_signal::WakeSignal;
+
+use crate::stall_monitor;
 
 /// Between two checks while the app starts or a dialog for Word is open. Checks are never closer.
 const SOON: Duration = Duration::from_millis(50);
@@ -36,33 +37,38 @@ pub(crate) enum Next {
 pub(crate) struct WindowCheck {
     news: Arc<WakeSignal>,
     executor: BackgroundExecutor,
-    last_use: Cell<Instant>,
-    /// Waiting for longer than [`OFTEN`].
-    resting: Cell<bool>,
+    last_use: Mutex<Instant>,
+    /// Nobody uses the app and no work is under way: checking rarely.
+    resting: AtomicBool,
 }
 
 impl WindowCheck {
-    pub(crate) fn new(news: Arc<WakeSignal>, cx: &App) -> Rc<Self> {
+    pub(crate) fn new(news: Arc<WakeSignal>, cx: &App) -> Arc<Self> {
         let executor = cx.background_executor().clone();
-        Rc::new(Self {
+        Arc::new(Self {
             news,
-            last_use: Cell::new(executor.now()),
+            last_use: Mutex::new(executor.now()),
             executor,
-            resting: Cell::new(false),
+            resting: AtomicBool::new(false),
         })
     }
 
-    /// The app changed: it is in use, so check often for a while.
+    /// The app changed or was scrolled: it is in use, so check often for a while.
     pub(crate) fn used(&self) {
-        self.last_use.set(self.executor.now());
-        if self.resting.get() {
+        *self.last_use.lock().unwrap_or_else(PoisonError::into_inner) = self.executor.now();
+        if self.resting.swap(false, Ordering::SeqCst) {
+            stall_monitor::set_resting(false);
             self.news.raise();
         }
     }
 
+    fn last_use(&self) -> Instant {
+        *self.last_use.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Runs `check` for as long as the returned task is kept.
     pub(crate) fn run(
-        self: Rc<Self>,
+        self: Arc<Self>,
         mut check: impl FnMut(&mut App) -> Next + 'static,
         cx: &App,
     ) -> Task<()> {
@@ -70,7 +76,14 @@ impl WindowCheck {
             let (mut next, mut seen) = (Next::Soon, self.news.seen());
             loop {
                 self.wait(next, seen).await;
-                seen = self.news.seen();
+                let next_seen = self.news.seen();
+                if next_seen != seen {
+                    // News woke a resting window: watch before `check` runs.
+                    // The regular 5 s check leaves `resting` alone so idle stays quiet.
+                    self.resting.store(false, Ordering::SeqCst);
+                    stall_monitor::set_resting(false);
+                }
+                seen = next_seen;
                 next = cx.update(&mut check);
             }
         })
@@ -81,17 +94,18 @@ impl WindowCheck {
         let delay = match next {
             Next::Soon => SOON,
             Next::Often => OFTEN,
-            Next::WhenUsed if start.duration_since(self.last_use.get()) < IN_USE => OFTEN,
+            Next::WhenUsed if start.duration_since(self.last_use()) < IN_USE => OFTEN,
             Next::WhenUsed => RARELY,
         };
-        self.resting.set(delay > OFTEN);
+        let resting = delay > OFTEN;
+        self.resting.store(resting, Ordering::SeqCst);
+        stall_monitor::set_resting(resting);
         let mut timer = self.executor.timer(delay);
         poll_fn(|cx| match Pin::new(&mut timer).poll(cx) {
             Poll::Ready(()) => Poll::Ready(()),
             Poll::Pending => self.news.poll_since(seen, cx),
         })
         .await;
-        self.resting.set(false);
         let waited = self.executor.now().duration_since(start);
         self.executor.timer(SOON.saturating_sub(waited)).await;
     }
@@ -99,12 +113,15 @@ impl WindowCheck {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
     use gpui::TestAppContext;
 
     use super::*;
 
     struct Checked {
-        check: Rc<WindowCheck>,
+        check: Arc<WindowCheck>,
         news: Arc<WakeSignal>,
         times: Rc<Cell<usize>>,
         next: Rc<Cell<Next>>,
@@ -122,7 +139,7 @@ mod tests {
                     times.set(times.get() + 1);
                     next.get()
                 };
-                (Rc::clone(&check), Rc::clone(&check).run(run, cx))
+                (Arc::clone(&check), Arc::clone(&check).run(run, cx))
             });
             Self { check, news, times, next, _task: task }
         }
@@ -177,6 +194,134 @@ mod tests {
     }
 
     #[gpui::test]
+    fn only_use_ends_the_rest_of_the_stall_monitor(cx: &mut TestAppContext) {
+        let app = Checked::start(cx);
+        let resting = || app.check.resting.load(Ordering::SeqCst);
+        app.within(IN_USE / 2, cx);
+        assert!(!resting(), "the start counts as use");
+        app.within(MINUTE, cx);
+        for _ in 0..70 {
+            app.within(Duration::from_millis(100), cx);
+            assert!(resting(), "a check now and then is no use");
+        }
+        app.check.used();
+        assert!(!resting(), "at once, so that the first stall is seen");
+        app.within(IN_USE / 2, cx);
+        assert!(!resting());
+        app.next.set(Next::Often);
+        app.within(MINUTE, cx);
+        assert!(!resting(), "work is under way");
+    }
+
+    #[gpui::test]
+    fn news_ends_the_rest_before_check_runs(cx: &mut TestAppContext) {
+        let news = Arc::new(WakeSignal::default());
+        let times = Rc::new(Cell::new(0));
+        let resting_in_check = Rc::new(Cell::new(true));
+        let holder: Rc<std::cell::RefCell<Option<Arc<WindowCheck>>>> = Rc::default();
+        let (check, _task) = cx.update(|cx| {
+            let check = WindowCheck::new(Arc::clone(&news), cx);
+            *holder.borrow_mut() = Some(Arc::clone(&check));
+            let (times, resting_in_check, holder) = (
+                Rc::clone(&times),
+                Rc::clone(&resting_in_check),
+                Rc::clone(&holder),
+            );
+            let task = Arc::clone(&check).run(
+                move |_| {
+                    times.set(times.get() + 1);
+                    if let Some(c) = holder.borrow().as_ref() {
+                        resting_in_check.set(c.resting.load(Ordering::SeqCst));
+                    }
+                    Next::WhenUsed
+                },
+                cx,
+            );
+            (check, task)
+        });
+        let step = Duration::from_millis(10);
+        let advance = |time: Duration, cx: &mut TestAppContext| {
+            for _ in 0..time.as_millis() / step.as_millis() {
+                cx.executor().advance_clock(step);
+                cx.run_until_parked();
+            }
+        };
+        advance(MINUTE, cx);
+        assert!(check.resting.load(Ordering::SeqCst));
+
+        // A regular 5 s check leaves the monitor resting.
+        times.set(0);
+        resting_in_check.set(false);
+        for _ in 0..1000 {
+            if times.get() > 0 {
+                break;
+            }
+            cx.executor().advance_clock(step);
+            cx.run_until_parked();
+        }
+        assert!(times.get() > 0, "regular check should run");
+        assert!(resting_in_check.get(), "an idle check does not wake the monitor");
+        assert!(check.resting.load(Ordering::SeqCst));
+
+        // News wakes the monitor before check() runs, then rests again afterwards.
+        times.set(0);
+        resting_in_check.set(true);
+        news.raise();
+        // Two checks are never closer than this.
+        advance(SOON, cx);
+        assert_eq!(times.get(), 1);
+        assert!(!resting_in_check.get(), "news wakes the monitor before check runs");
+        assert!(
+            check.resting.load(Ordering::SeqCst),
+            "and rests again when check returns WhenUsed"
+        );
+    }
+
+    #[gpui::test]
+    fn input_from_any_window_ends_the_rest(cx: &mut TestAppContext) {
+        let app = Checked::start(cx);
+        let resting = || app.check.resting.load(Ordering::SeqCst);
+        let second = cx.add_window(|_, _| gpui::EmptyView);
+        let _sub = cx.update(|cx| {
+            let check = Arc::clone(&app.check);
+            cx.observe_input(move || check.used())
+        });
+        app.within(MINUTE, cx);
+        assert!(resting());
+
+        // Leaving the window does not count as use.
+        cx.update(|cx| {
+            let _ = second.update(cx, |_, window, cx| {
+                window.dispatch_event(
+                    gpui::PlatformInput::MouseExited(gpui::MouseExitEvent::default()),
+                    cx,
+                )
+            });
+        });
+        cx.run_until_parked();
+        assert!(resting());
+
+        // A click in another window wakes the monitor even without changing AppState.
+        cx.update(|cx| {
+            let _ = second.update(cx, |_, window, cx| {
+                window.dispatch_event(
+                    gpui::PlatformInput::MouseDown(gpui::MouseDownEvent::default()),
+                    cx,
+                )
+            });
+        });
+        cx.run_until_parked();
+        assert!(!resting());
+
+        // A native menu action also counts as use.
+        app.within(MINUTE, cx);
+        assert!(resting());
+        cx.update(|cx| cx.dispatch_action(&gpui::NoAction));
+        cx.run_until_parked();
+        assert!(!resting());
+    }
+
+    #[gpui::test]
     fn a_flood_of_requests_does_not_keep_the_window_busy(cx: &mut TestAppContext) {
         let app = Checked::start(cx);
         app.within(MINUTE, cx);
@@ -195,7 +340,7 @@ mod tests {
         let times = Rc::new(Cell::new(0));
         let _task = cx.update(|cx| {
             let check = WindowCheck::new(Arc::clone(&news), cx);
-            check.last_use.set(check.executor.now() - IN_USE);
+            *check.last_use.lock().unwrap() = check.executor.now() - IN_USE;
             let (news, times) = (Arc::clone(&news), Rc::clone(&times));
             check.run(
                 move |_| {

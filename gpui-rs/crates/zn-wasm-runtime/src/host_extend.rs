@@ -64,6 +64,24 @@ pub const SORT_BATCH: usize = 1000;
 pub const MENU_SHOWING_WAIT_MS: u64 = 120;
 /// A failed batch is asked for again no sooner than this.
 pub const RETRY_MS: u64 = 5_000;
+/// Most columns one plugin may register.
+pub const MAX_COLUMNS_PER_PLUGIN: usize = 32;
+/// Most UTF-8 bytes in a column `data_key`.
+pub const MAX_COLUMN_KEY_BYTES: usize = 64;
+/// Most UTF-8 bytes in a column label.
+pub const MAX_COLUMN_LABEL_BYTES: usize = 128;
+/// Most UTF-8 bytes in a cell's text.
+pub const MAX_CELL_TEXT_BYTES: usize = 1_024;
+/// Most chips in one chip cell.
+pub const MAX_CELL_CHIPS: usize = 16;
+/// Most UTF-8 bytes in one chip's text.
+pub const MAX_CHIP_TEXT_BYTES: usize = 64;
+/// Most UTF-8 bytes in a cell's tooltip.
+pub const MAX_CELL_TOOLTIP_BYTES: usize = 1_024;
+/// Most UTF-8 bytes in a text `sort_key`.
+pub const MAX_CELL_SORT_KEY_BYTES: usize = 256;
+/// Most cached entries kept in one column's cache before rows no longer listed are dropped.
+pub const MAX_COLUMN_CACHE_ENTRIES: usize = 20_000;
 
 /// Every `extend` function [`ExtendRegistry::call`] answers. Anything else returns `None`.
 pub const HANDLED_FUNCTIONS: &[&str] = &[
@@ -110,6 +128,41 @@ fn conflict(message: impl Into<String>) -> ComponentImportError {
 
 fn not_found(message: impl Into<String>) -> ComponentImportError {
     ComponentImportError::not_found(message)
+}
+
+fn limit_exceeded(message: impl Into<String>) -> ComponentImportError {
+    ComponentImportError::limit_exceeded(message)
+}
+
+fn truncate_utf8(s: &mut String, max_bytes: usize) {
+    if s.len() <= max_bytes {
+        return;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+}
+
+fn clamp_cell(mut cell: Cell) -> Cell {
+    match &mut cell.body {
+        CellBody::Text(t) => truncate_utf8(t, MAX_CELL_TEXT_BYTES),
+        CellBody::Chips(chips) => {
+            chips.truncate(MAX_CELL_CHIPS);
+            for chip in chips {
+                truncate_utf8(&mut chip.text, MAX_CHIP_TEXT_BYTES);
+            }
+        }
+        CellBody::Icon(_) | CellBody::Bar(_) | CellBody::Rating(_) => {}
+    }
+    if let Some(tooltip) = &mut cell.tooltip {
+        truncate_utf8(tooltip, MAX_CELL_TOOLTIP_BYTES);
+    }
+    if let Some(SortKey::Text(k)) = &mut cell.sort_key {
+        truncate_utf8(k, MAX_CELL_SORT_KEY_BYTES);
+    }
+    cell
 }
 
 fn arg<'a>(args: &'a [Value], index: usize, what: &str) -> Result<&'a Value, ComponentImportError> {
@@ -866,6 +919,9 @@ impl InfoRowRegistration {
 // Columns, cells, row styles, decorations, virtual collections
 // ---------------------------------------------------------------------------------------------------------------------
 
+/// Zotero's name for the library list.
+const ZOTERO_MAIN_TREE: &str = "item-tree-main-default";
+
 /// `extend.column-registration`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -906,12 +962,15 @@ pub struct ColumnRegistration {
 }
 
 impl ColumnRegistration {
-    /// True when the column is offered in item list `tree` (`main` for the library list).
+    /// True when the column is offered in item list `tree` (`main` for the library list). The SDKs register columns
+    /// with [`ZOTERO_MAIN_TREE`].
     pub fn offered_in(&self, tree: &str) -> bool {
         if self.trees.is_empty() {
             return tree == "main";
         }
-        self.trees.iter().any(|t| t == tree || t == "*")
+        self.trees
+            .iter()
+            .any(|t| t == tree || t == "*" || (tree == "main" && t == ZOTERO_MAIN_TREE))
     }
 
     /// Width in px: `width`, or `flex` x 160, or 120.
@@ -1281,7 +1340,8 @@ impl PluginCall {
 enum SlotState {
     Fresh,
     Stale,
-    Loading,
+    /// Asked for by the request with this generation.
+    Loading(u64),
     /// Failed at this time (ms).
     Failed(u64),
 }
@@ -1300,6 +1360,14 @@ pub struct BatchCache<V> {
     slots: HashMap<String, Slot<V>>,
     calls: usize,
     call_sizes: Vec<usize>,
+    generation: u64,
+    revision: u64,
+}
+
+/// A number that is higher than every number given before, also for a cache that replaces an earlier one.
+fn next_count() -> u64 {
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl<V> Default for BatchCache<V> {
@@ -1308,6 +1376,8 @@ impl<V> Default for BatchCache<V> {
             slots: HashMap::new(),
             calls: 0,
             call_sizes: Vec::new(),
+            generation: 0,
+            revision: 0,
         }
     }
 }
@@ -1316,6 +1386,16 @@ impl<V> BatchCache<V> {
     /// The cached value, if any (also while a refresh is loading).
     pub fn get(&self, key: &str) -> Option<&V> {
         self.slots.get(key).and_then(|s| s.value.as_ref())
+    }
+
+    /// The generation of the last [`BatchCache::request`] that asked for keys.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Changes when an answer is stored or keys become stale.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Number of calls requested so far.
@@ -1333,6 +1413,16 @@ impl<V> BatchCache<V> {
         self.slots.clear();
     }
 
+    /// Number of cached slots.
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Whether the cache has no slots.
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
     /// The keys among `wanted` that need a plugin call (unknown, stale, or failed long enough ago), in `batch`-sized
     /// chunks. They are marked loading, so a repeated request does not ask twice.
     pub fn request(&mut self, wanted: &[String], now_ms: u64, batch: usize) -> Vec<Vec<String>> {
@@ -1347,22 +1437,26 @@ impl<V> BatchCache<V> {
                 Some(s) => match s.state {
                     SlotState::Stale => true,
                     SlotState::Failed(at) => now_ms.saturating_sub(at) >= RETRY_MS,
-                    SlotState::Fresh | SlotState::Loading => false,
+                    SlotState::Fresh | SlotState::Loading(_) => false,
                 },
             };
             if due {
                 need.push(k.clone());
             }
         }
+        if !need.is_empty() {
+            self.generation = next_count();
+        }
+        let loading = SlotState::Loading(self.generation);
         for k in &need {
             match self.slots.get_mut(k) {
-                Some(s) => s.state = SlotState::Loading,
+                Some(s) => s.state = loading,
                 None => {
                     self.slots.insert(
                         k.clone(),
                         Slot {
                             value: None,
-                            state: SlotState::Loading,
+                            state: loading,
                         },
                     );
                 }
@@ -1376,26 +1470,49 @@ impl<V> BatchCache<V> {
 
     /// Store the answer of one call. `values` is one entry per key in the same order, or `None` when the call
     /// failed, was too slow or answered with the wrong number of entries: the keys then keep their last good value
-    /// and are asked for again after [`RETRY_MS`]. Keys invalidated while the call ran are skipped.
-    pub fn fill(&mut self, keys: &[String], values: Option<Vec<Option<V>>>, now_ms: u64) {
+    /// and are asked for again after [`RETRY_MS`]. Keys invalidated while the call ran are skipped, also when a newer
+    /// request asked for them again: only the answer with the newest `generation` counts. Returns whether the call
+    /// gave values.
+    pub fn fill(
+        &mut self,
+        keys: &[String],
+        values: Option<Vec<Option<V>>>,
+        generation: u64,
+        now_ms: u64,
+    ) -> bool {
+        let loading = SlotState::Loading(generation);
         match values {
             Some(values) if values.len() == keys.len() => {
                 for (k, v) in keys.iter().zip(values) {
                     if let Some(s) = self.slots.get_mut(k) {
-                        if s.state == SlotState::Loading {
+                        if s.state == loading {
                             s.value = v;
                             s.state = SlotState::Fresh;
+                            self.revision = next_count();
                         }
                     }
                 }
+                true
             }
             _ => {
                 for k in keys {
                     if let Some(s) = self.slots.get_mut(k) {
-                        if s.state == SlotState::Loading {
+                        if s.state == loading {
                             s.state = SlotState::Failed(now_ms);
                         }
                     }
+                }
+                false
+            }
+        }
+    }
+
+    /// The call for these keys is not made after all.
+    pub fn drop_request(&mut self, keys: &[String], generation: u64) {
+        for k in keys {
+            if let Some(s) = self.slots.get_mut(k) {
+                if s.state == SlotState::Loading(generation) {
+                    s.state = SlotState::Stale;
                 }
             }
         }
@@ -1403,6 +1520,7 @@ impl<V> BatchCache<V> {
 
     /// Mark these keys (all when `None`) stale: they are asked for again, the old value stays visible until then.
     pub fn invalidate(&mut self, keys: Option<&[String]>) {
+        self.revision = next_count();
         match keys {
             None => {
                 for s in self.slots.values_mut() {
@@ -1438,6 +1556,8 @@ pub struct PendingFetch {
     /// The data key, style id, decoration id or row id of the registration.
     pub id: String,
     pub keys: Vec<String>,
+    /// Which request of the keys this is ([`BatchCache::generation`]).
+    pub generation: u64,
     pub call: PluginCall,
 }
 
@@ -1487,22 +1607,18 @@ fn parse_list<T: DeserializeOwned>(v: Value) -> Result<Vec<Option<T>>, String> {
 
 fn finish_fetch<V>(
     cache: Option<&mut BatchCache<V>>,
-    plugin: &str,
     what: &str,
-    keys: &[String],
+    fetch: &PendingFetch,
     values: Result<Vec<Option<V>>, String>,
     now_ms: u64,
-) {
+) -> bool {
     let Some(cache) = cache else {
-        return;
+        return true;
     };
-    match values {
-        Ok(v) => cache.fill(keys, Some(v), now_ms),
-        Err(e) => {
-            log::warn!("plugin {plugin}: {what} failed: {e}");
-            cache.fill(keys, None, now_ms);
-        }
-    }
+    let values = values
+        .inspect_err(|e| log::warn!("plugin {}: {what} failed: {e}", fetch.plugin))
+        .ok();
+    cache.fill(&fetch.keys, values, fetch.generation, now_ms)
 }
 
 /// Parse the answer of `on-menu-showing`: a list of `entry-patch`.
@@ -1546,6 +1662,8 @@ pub struct ExtendRegistry {
     decoration_cache: HashMap<Key, BatchCache<Decoration>>,
     info_cache: HashMap<Key, BatchCache<InfoRowValue>>,
     invalidations: HashMap<(InvalidationKind, String, String), u64>,
+    column_reg_rev: u64,
+    plugin_epochs: HashMap<String, u64>,
 }
 
 impl ExtendRegistry {
@@ -1782,6 +1900,16 @@ impl ExtendRegistry {
                 reg.data_key
             )));
         }
+        if reg.data_key.len() > MAX_COLUMN_KEY_BYTES {
+            return Err(limit_exceeded(format!(
+                "column id is longer than {MAX_COLUMN_KEY_BYTES} bytes"
+            )));
+        }
+        if reg.label.text().len() > MAX_COLUMN_LABEL_BYTES {
+            return Err(limit_exceeded(format!(
+                "column label is longer than {MAX_COLUMN_LABEL_BYTES} bytes"
+            )));
+        }
         Ok(())
     }
 
@@ -1792,13 +1920,28 @@ impl ExtendRegistry {
         reg: ColumnRegistration,
     ) -> Result<(), ComponentImportError> {
         Self::check_column(&reg)?;
+        if self.columns.lookup(plugin, &reg.data_key).is_none()
+            && self
+                .columns
+                .list()
+                .iter()
+                .filter(|c| c.plugin == plugin)
+                .count()
+                >= MAX_COLUMNS_PER_PLUGIN
+        {
+            return Err(limit_exceeded(format!(
+                "a plugin can register at most {MAX_COLUMNS_PER_PLUGIN} columns"
+            )));
+        }
         let id = reg.data_key.clone();
         self.columns.add(plugin, &id, reg, "column")?;
+        self.column_reg_rev += 1;
         self.touch();
         Ok(())
     }
 
-    /// `register-columns`: all or none. Nothing is registered when one id repeats or is taken.
+    /// `register-columns`: all or none. Nothing is registered when one id repeats or is taken,
+    /// or when the plugin would exceed [`MAX_COLUMNS_PER_PLUGIN`].
     pub fn register_columns(
         &mut self,
         plugin: &str,
@@ -1816,9 +1959,24 @@ impl ExtendRegistry {
                 )));
             }
         }
+        let existing = self
+            .columns
+            .list()
+            .iter()
+            .filter(|c| c.plugin == plugin)
+            .count();
+        if existing.saturating_add(regs.len()) > MAX_COLUMNS_PER_PLUGIN {
+            return Err(limit_exceeded(format!(
+                "a plugin can register at most {MAX_COLUMNS_PER_PLUGIN} columns"
+            )));
+        }
+        let added = !regs.is_empty();
         for r in regs {
             let id = r.data_key.clone();
             self.columns.add(plugin, &id, r, "column")?;
+        }
+        if added {
+            self.column_reg_rev += 1;
         }
         self.touch();
         Ok(())
@@ -2094,7 +2252,11 @@ impl ExtendRegistry {
             }
             RegistrationKind::Column => {
                 self.cells.remove(&k);
-                self.columns.remove(plugin, id)
+                let removed = self.columns.remove(plugin, id);
+                if removed {
+                    self.column_reg_rev += 1;
+                }
+                removed
             }
             RegistrationKind::RowStyle => {
                 self.row_style_cache.remove(&k);
@@ -2159,14 +2321,21 @@ impl ExtendRegistry {
         self.info_cache.retain(|k, _| k.0 != plugin);
         self.invalidations.retain(|k, _| k.1 != plugin);
         self.subscriptions.remove(plugin);
+        self.column_reg_rev += 1;
+        *self.plugin_epochs.entry(plugin.to_owned()).or_insert(0) += 1;
         self.touch();
     }
 
     /// Remove everything every plugin registered (host restart).
     pub fn clear_all(&mut self) {
         let revision = self.revision + 1;
+        let column_reg_rev = self.column_reg_rev + 1;
+        let mut plugin_epochs = std::mem::take(&mut self.plugin_epochs);
+        plugin_epochs.values_mut().for_each(|epoch| *epoch += 1);
         *self = Self::default();
+        self.plugin_epochs = plugin_epochs;
         self.revision = revision;
+        self.column_reg_rev = column_reg_rev;
     }
 
     // ---- the dispatcher entry point ----
@@ -2616,6 +2785,7 @@ impl ExtendRegistry {
         self.info_rows.lookup(plugin, row_id)?;
         let cache = self.info_cache.entry(key(plugin, row_id)).or_default();
         let batches = cache.request(&[item_key.to_owned()], now_ms, 1);
+        let generation = cache.generation();
         let keys = batches.into_iter().next()?;
         let call = PluginCall::new(
             plugin,
@@ -2627,6 +2797,7 @@ impl ExtendRegistry {
             plugin: plugin.to_owned(),
             id: row_id.to_owned(),
             keys,
+            generation,
             call,
         })
     }
@@ -2676,6 +2847,40 @@ impl ExtendRegistry {
         self.cells.get(&key(plugin, data_key))?.get(item_key)
     }
 
+    /// Changes when a cell of this column got an answer or became stale. 0 before the plugin was asked.
+    pub fn column_cells_revision(&self, plugin: &str, data_key: &str) -> u64 {
+        self.cells
+            .get(&key(plugin, data_key))
+            .map_or(0, BatchCache::revision)
+    }
+
+    /// Changes whenever a plugin column is registered, unregistered, or cleared.
+    pub fn column_reg_revision(&self) -> u64 {
+        self.column_reg_rev
+    }
+
+    /// Incremented whenever [`ExtendRegistry::clear_plugin`] runs for `plugin`.
+    pub fn plugin_epoch(&self, plugin: &str) -> u64 {
+        self.plugin_epochs.get(plugin).copied().unwrap_or(0)
+    }
+
+    /// Entry count of the largest column cell cache.
+    pub fn max_column_cache_len(&self) -> usize {
+        self.cells.values().map(BatchCache::len).max().unwrap_or(0)
+    }
+
+    /// Drop cached values for rows not in `keep` from any column cache with more than `max_entries` slots.
+    /// In-flight (`Loading`) slots are kept so pending answers still land cleanly.
+    pub fn prune_column_caches(&mut self, keep: &HashSet<&str>, max_entries: usize) {
+        for cache in self.cells.values_mut() {
+            if cache.slots.len() > max_entries {
+                cache
+                    .slots
+                    .retain(|k, s| matches!(s.state, SlotState::Loading(_)) || keep.contains(k.as_str()));
+            }
+        }
+    }
+
     fn request_columns(
         &mut self,
         plugin: &str,
@@ -2688,8 +2893,9 @@ impl ExtendRegistry {
             return Vec::new();
         }
         let cache = self.cells.entry(key(plugin, data_key)).or_default();
-        cache
-            .request(wanted, now_ms, batch)
+        let batches = cache.request(wanted, now_ms, batch);
+        let generation = cache.generation();
+        batches
             .into_iter()
             .map(|keys| {
                 let call = PluginCall::new(
@@ -2702,6 +2908,7 @@ impl ExtendRegistry {
                     plugin: plugin.to_owned(),
                     id: data_key.to_owned(),
                     keys,
+                    generation,
                     call,
                 }
             })
@@ -2789,6 +2996,7 @@ impl ExtendRegistry {
                     plugin: plugin.clone(),
                     id: style_id.clone(),
                     keys,
+                    generation: cache.generation(),
                     call,
                 });
             }
@@ -2848,6 +3056,7 @@ impl ExtendRegistry {
                     plugin: plugin.clone(),
                     id: decoration_id.clone(),
                     keys,
+                    generation: cache.generation(),
                     call,
                 });
             }
@@ -2889,42 +3098,41 @@ impl ExtendRegistry {
         fetch: &PendingFetch,
         result: Result<Value, String>,
         now_ms: u64,
-    ) {
+    ) -> bool {
         let k = key(&fetch.plugin, &fetch.id);
         let parsed = result.and_then(unwrap_wit_result);
-        match fetch.kind {
+        let answered = match fetch.kind {
             FetchKind::ColumnValues => {
-                let values = parsed.and_then(parse_list::<Cell>);
+                let values = parsed
+                    .and_then(parse_list::<Cell>)
+                    .map(|list| list.into_iter().map(|c| c.map(clamp_cell)).collect());
                 finish_fetch(
                     self.cells.get_mut(&k),
-                    &fetch.plugin,
                     "on-column-values",
-                    &fetch.keys,
+                    fetch,
                     values,
                     now_ms,
-                );
+                )
             }
             FetchKind::RowStyles => {
                 let values = parsed.and_then(parse_list::<RowStyle>);
                 finish_fetch(
                     self.row_style_cache.get_mut(&k),
-                    &fetch.plugin,
                     "on-row-styles",
-                    &fetch.keys,
+                    fetch,
                     values,
                     now_ms,
-                );
+                )
             }
             FetchKind::CollectionDecorations => {
                 let values = parsed.and_then(parse_list::<Decoration>);
                 finish_fetch(
                     self.decoration_cache.get_mut(&k),
-                    &fetch.plugin,
                     "on-collection-decorations",
-                    &fetch.keys,
+                    fetch,
                     values,
                     now_ms,
-                );
+                )
             }
             FetchKind::InfoRow => {
                 let values = parsed.and_then(|v| {
@@ -2934,15 +3142,22 @@ impl ExtendRegistry {
                 });
                 finish_fetch(
                     self.info_cache.get_mut(&k),
-                    &fetch.plugin,
                     "on-info-row-get",
-                    &fetch.keys,
+                    fetch,
                     values,
                     now_ms,
-                );
+                )
             }
-        }
+        };
         self.touch();
+        answered
+    }
+
+    /// The app does not make this call for column values after all; its keys are asked for again when they are needed.
+    pub fn drop_column_fetch(&mut self, fetch: &PendingFetch) {
+        if let Some(cache) = self.cells.get_mut(&key(&fetch.plugin, &fetch.id)) {
+            cache.drop_request(&fetch.keys, fetch.generation);
+        }
     }
 }
 
@@ -3248,6 +3463,10 @@ mod tests {
         assert_eq!(icon_name(c.icon.as_ref().unwrap()).as_deref(), Some("star"));
         assert!(c.offered_in("main") && !c.offered_in("other"));
         assert_eq!(r.picker_columns("main").len(), 1);
+        // The name both plugin SDKs give the library list.
+        let mut sdk = c.clone();
+        sdk.trees = vec!["item-tree-main-default".into()];
+        assert!(sdk.offered_in("main") && !sdk.offered_in("other"));
         assert!(r.column_by_id(&plugin_column_id(P, "score")).is_some());
     }
 
@@ -3418,6 +3637,34 @@ mod tests {
             "the late answer is dropped"
         );
         assert_eq!(r.request_column_values(P, "c", &ks, 2).len(), 1);
+    }
+
+    #[test]
+    fn only_the_answer_to_the_newest_request_counts() {
+        let mut r = ExtendRegistry::new();
+        call(&mut r, P, "register-column", vec![column("c")]).unwrap();
+        let ks = vec!["A".to_owned()];
+        let before_edit = r.request_column_values(P, "c", &ks, 0).remove(0);
+        r.items_changed(Some(&ks));
+        let after_edit = r.request_column_values(P, "c", &ks, 1).remove(0);
+        let revision = r.column_cells_revision(P, "c");
+        assert!(r.complete_fetch(&before_edit, Ok(text_cells(&["old".to_owned()])), 2));
+        assert!(r.column_cell(P, "c", "A").is_none());
+        assert_eq!(r.column_cells_revision(P, "c"), revision);
+        assert!(r.complete_fetch(&after_edit, Ok(text_cells(&["new".to_owned()])), 3));
+        assert_eq!(r.column_cell(P, "c", "A").unwrap().text(), "new");
+        assert_ne!(r.column_cells_revision(P, "c"), revision);
+    }
+
+    #[test]
+    fn a_dropped_call_is_asked_for_again() {
+        let mut r = ExtendRegistry::new();
+        call(&mut r, P, "register-column", vec![column("c")]).unwrap();
+        let ks = vec!["A".to_owned()];
+        let fetch = r.request_column_values(P, "c", &ks, 0).remove(0);
+        assert!(r.request_column_values(P, "c", &ks, 0).is_empty());
+        r.drop_column_fetch(&fetch);
+        assert_eq!(r.request_column_values(P, "c", &ks, 0).len(), 1);
     }
 
     #[test]
@@ -4349,5 +4596,112 @@ mod tests {
                 "handled names are kebab-case: {f}"
             );
         }
+    }
+
+    #[test]
+    fn column_limits_refuse_excess_registrations_and_long_ids_or_labels() {
+        let mut r = ExtendRegistry::new();
+        let long_key = "k".repeat(MAX_COLUMN_KEY_BYTES + 1);
+        let err = call(&mut r, P, "register-column", vec![column(&long_key)]).unwrap_err();
+        assert_eq!(tag_of(&err), "limit-exceeded");
+
+        let long_label = json!({
+            "dataKey": "lbl",
+            "label": plain(&"l".repeat(MAX_COLUMN_LABEL_BYTES + 1)),
+            "trees": [],
+            "sort": "text",
+            "align": "start",
+        });
+        let err = call(&mut r, P, "register-column", vec![long_label]).unwrap_err();
+        assert_eq!(tag_of(&err), "limit-exceeded");
+
+        for i in 0..MAX_COLUMNS_PER_PLUGIN {
+            call(&mut r, P, "register-column", vec![column(&format!("c{i}"))]).unwrap();
+        }
+        let err = call(&mut r, P, "register-column", vec![column("over")]).unwrap_err();
+        assert_eq!(tag_of(&err), "limit-exceeded");
+
+        // All-or-none batch limit for a second plugin.
+        let batch: Vec<Value> = (0..=MAX_COLUMNS_PER_PLUGIN)
+            .map(|i| column(&format!("b{i}")))
+            .collect();
+        let err = call(&mut r, OTHER, "register-columns", vec![Value::Array(batch)]).unwrap_err();
+        assert_eq!(tag_of(&err), "limit-exceeded");
+        assert!(
+            r.columns().list().iter().all(|c| c.plugin != OTHER),
+            "rejected batch must register nothing"
+        );
+    }
+
+    #[test]
+    fn cell_payloads_are_shortened_on_utf8_boundaries() {
+        let mut r = ExtendRegistry::new();
+        call(&mut r, P, "register-column", vec![column("c")]).unwrap();
+        let ks = vec!["A".to_owned(), "B".to_owned()];
+        let f = r.request_column_values(P, "c", &ks, 0).remove(0);
+        let long_text = "é".repeat(MAX_CELL_TEXT_BYTES); // 2 bytes per char
+        let long_tooltip = "中".repeat(MAX_CELL_TOOLTIP_BYTES); // 3 bytes per char
+        let long_sort = "é".repeat(MAX_CELL_SORT_KEY_BYTES);
+        let chips: Vec<Value> = (0..MAX_CELL_CHIPS + 5)
+            .map(|_| json!({ "text": "é".repeat(MAX_CHIP_TEXT_BYTES) }))
+            .collect();
+        let answer = json!([
+            {
+                "body": { "tag": "text", "val": long_text },
+                "tooltip": long_tooltip,
+                "style": "normal",
+                "sortKey": { "tag": "text", "val": long_sort },
+            },
+            {
+                "body": { "tag": "chips", "val": chips },
+                "style": "normal",
+            },
+        ]);
+        assert!(r.complete_fetch(&f, Ok(answer), 1));
+
+        let a = r.column_cell(P, "c", "A").unwrap();
+        assert!(a.text().len() <= MAX_CELL_TEXT_BYTES);
+        assert!(a.tooltip.as_deref().unwrap().len() <= MAX_CELL_TOOLTIP_BYTES);
+        match a.sort_key.as_ref().unwrap() {
+            SortKey::Text(s) => assert!(s.len() <= MAX_CELL_SORT_KEY_BYTES),
+            SortKey::Number(_) => panic!("expected text sort key"),
+        }
+        let b = r.column_cell(P, "c", "B").unwrap();
+        match &b.body {
+            CellBody::Chips(list) => {
+                assert_eq!(list.len(), MAX_CELL_CHIPS);
+                assert!(list.iter().all(|c| c.text.len() <= MAX_CHIP_TEXT_BYTES));
+            }
+            _ => panic!("expected chips"),
+        }
+    }
+
+    #[test]
+    fn prune_column_caches_drops_unlisted_keys_and_tracks_reg_rev_and_epoch() {
+        let mut r = ExtendRegistry::new();
+        let reg0 = r.column_reg_revision();
+        let epoch0 = r.plugin_epoch(P);
+        call(&mut r, P, "register-column", vec![column("c")]).unwrap();
+        assert!(r.column_reg_revision() > reg0);
+
+        let ks = keys("K", 6);
+        let f = r.request_column_values(P, "c", &ks, 0).remove(0);
+        let vals: Vec<String> = (0..6).map(|i| i.to_string()).collect();
+        r.complete_fetch(&f, Ok(text_cells(&vals)), 1);
+        assert_eq!(r.max_column_cache_len(), 6);
+
+        let keep: HashSet<&str> = ["K0000", "K0003"].into_iter().collect();
+        r.prune_column_caches(&keep, 3);
+        assert_eq!(r.max_column_cache_len(), 2);
+        assert!(r.column_cell(P, "c", "K0000").is_some());
+        assert!(r.column_cell(P, "c", "K0001").is_none());
+        assert!(r.column_cell(P, "c", "K0003").is_some());
+
+        let reg1 = r.column_reg_revision();
+        call(&mut r, P, "unregister", vec![json!("column"), json!("c")]).unwrap();
+        assert!(r.column_reg_revision() > reg1);
+
+        r.clear_plugin(P);
+        assert!(r.plugin_epoch(P) > epoch0);
     }
 }

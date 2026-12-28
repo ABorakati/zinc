@@ -98,7 +98,7 @@ trait method for each is in parentheses (Rust) and the export name in brackets (
 | What | Register | Callback |
 |---|---|---|
 | Menu entries (item, collection, menubar, tab, ...) | `extend.register-menu(menu-registration)` | `on-menu-command` [`extendHandlers.onMenuCommand`], `on-menu-showing` for dynamic entries |
-| Item list column | `extend.register-column` | `on-column-values(data-key, keys)` returns one `cell` per key |
+| Item list column | `extend.register-column` | `on-column-values(data-key, keys)` returns one `cell` per key. Requires `library.read` (since it receives item keys). The user chooses the column in the column menu; the app asks for the rows on screen, and for all rows of the list, up to 200 keys per call, when the list is sorted by the column. It asks again when the item itself changes; call `extend.invalidate-columns` when a value depends on something else, for example on annotations. A column with `show-in-picker: false` is not in the column menu and is always shown. `ui.confirm`, `ui.prompt` and `ui.popup-menu` answer "dismissed" inside this call. It shows every cell body as text (`icon` stays blank) |
 | Item pane section | `extend.register-section` | `ui-events.mount(instance, ctx)` with `ctx.view == pane-id`, returns a tree; events come to `on-event` (Rust `on_ui_event`) |
 | Settings pane | `extend.register-pref-pane` with `setting-row`s bound to prefs (no callback needed) | `on-pref-action` for buttons |
 | Toolbar button, shortcut, tab, banner, side panel | `register-toolbar-button`, `register-shortcut`, `open-tab`, `show-banner`, `register-side-panel` | `on-toolbar-click`, `on-shortcut`, ... |

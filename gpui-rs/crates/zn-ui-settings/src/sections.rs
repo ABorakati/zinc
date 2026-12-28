@@ -1950,6 +1950,34 @@ pub const ALL_SHORTCUTS: &[ShortcutEntry] = &[
         keys: "Ctrl+Alt+N",
         keywords: "window new second",
     },
+    #[cfg(target_os = "macos")]
+    ShortcutEntry {
+        group: "Window / Layout",
+        label: "Hide Zinc / hide the other apps",
+        keys: "Cmd+H / Cmd+Option+H",
+        keywords: "hide app others mac",
+    },
+    #[cfg(target_os = "macos")]
+    ShortcutEntry {
+        group: "Window / Layout",
+        label: "Minimize the window",
+        keys: "Cmd+M",
+        keywords: "minimize dock window mac",
+    },
+    #[cfg(all(not(target_os = "macos"), not(target_arch = "wasm32")))]
+    ShortcutEntry {
+        group: "Window / Layout",
+        label: "Hide Zinc",
+        keys: "Ctrl+H",
+        keywords: "hide minimize tray window",
+    },
+    #[cfg(all(not(target_os = "macos"), not(target_arch = "wasm32")))]
+    ShortcutEntry {
+        group: "Window / Layout",
+        label: "Minimize the window",
+        keys: "Ctrl+M",
+        keywords: "minimize taskbar window",
+    },
 ];
 
 pub fn query_tokens(query: &str) -> Vec<String> {

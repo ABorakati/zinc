@@ -608,8 +608,10 @@ interface attachments {
   /// is given). Used by plugins that rotate, compress or OCR a PDF.
   replace-file: func(key: item-key, data: list<u8>, filename: option<string>) -> result<_, error>;
 
-  /// Rename the file of an attachment (Item.renameAttachmentFile). Returns the name used. With `overwrite` false
-  /// a taken name fails with `conflict`.
+  /// Rename the file of an attachment (Item.renameAttachmentFile). The extension stays, characters that no file
+  /// name can have are taken out, and a long name is cut. Returns the name used. A taken name fails with `conflict`,
+  /// and a file that Zinc leaves alone (in Zotero's folder, shared, in a group library) with `read-only`.
+  /// `overwrite` true is not supported yet: `unavailable`.
   rename-file: func(key: item-key, new-name: string, overwrite: bool) -> result<string, error>;
 
   record rename-outcome {

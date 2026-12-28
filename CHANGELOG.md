@@ -7,6 +7,9 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ## [Unreleased]
 
 ### Added
+- **Hide and minimize with the keyboard (#79, @alberti42):** on Windows and Linux, `Ctrl+H` minimizes all Zinc windows and `Ctrl+M` the one you are in. On a Mac, `Cmd+H` hides Zinc, `Option+Cmd+H` hides the other apps, and `Cmd+M` minimizes the window.
+- **Custom columns (#77, @alberti42):** plugins can add their own columns to the Classic view, for example with a rating or a number of citations. Choose them under **Plugin Columns** in the column menu, drag them where you want them, and click a header to sort.
+- **Plugins can rename files (#78, @alberti42):** a plugin that you allow to change files can give the file of an attachment a new name (`attachments.rename-file`). Files that Zinc leaves alone, such as those in Zotero's own folder, keep their names.
 - **Chinese title sample plugin** (#73, @Durees) lets you review a local Ollama translation and save it in Extra while keeping the original title.
 
 ### Changed
@@ -30,6 +33,8 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Less battery use on Linux with X11 (#66, @MDrueke):** the shortcut that opens the citation picker from other apps no longer looks for key presses 25 times a second. It now waits for the key.
 
 ### Fixed
+- **Long file names (#78, @alberti42):** renaming a file failed when the new name was long and in a script such as Chinese or Japanese. Zinc now shortens the name.
+- **Window menu on a Mac (#79, @alberti42):** **Minimize**, **Zoom** and **Close Window** in the menu bar did nothing and now work, and the menu bar shows a shortcut you change in Settings right away.
 - **Papers with a missing PDF and a good one:** **Open PDF**, a double-click and the preview now use the PDF that exists. Before, they used the one that was added first, even when its file was gone.
 - **Preview after renaming a file:** the preview of a PDF or picture in the item pane went blank after **Rename File…**, **Rename from Metadata** or a move, because it still looked for the old file.
 - **Files used by two attachments:** Zinc no longer renames or moves a file that an attachment in the Trash also uses. That attachment lost its file, so restoring it did not bring the file back.

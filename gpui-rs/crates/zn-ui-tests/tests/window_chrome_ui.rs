@@ -236,15 +236,79 @@ fn close_window_action_runs_close_request_before_removing_window(cx: &mut TestAp
         "CloseWindow action must keep the window open when close_request returns false"
     );
 
+    // "Close Window" in the menu bar runs the same checks.
+    r.cx.update(|window, cx| {
+        zn_gpui_app::desktop::register_window_menu_actions(cx);
+        window.activate_window();
+    });
+    r.focus_app();
+    r.cx.dispatch_action(zn_gpui_app::desktop::CloseActiveWindow);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(r.cx.windows().len(), 1);
+
     // 3. Flipping allow=true lets CloseWindow remove the window after running close_request.
     allow.store(true, Ordering::SeqCst);
     r.focus_app();
     r.cx.simulate_click(close_bounds.center(), Modifiers::default());
-    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
     assert!(
         r.cx.windows().is_empty(),
         "window must be removed once close_request returns true"
     );
+}
+
+#[cfg(not(target_os = "macos"))]
+#[gpui::test]
+fn hide_app_minimizes_every_main_window_and_marks_tray_only_when_active(cx: &mut TestAppContext) {
+    let fixture1 = TempLibraryFixture::empty("window-chrome-hide-1").expect("temp fixture 1");
+    let _env = EnvIsolationGuard::enter(Some(&fixture1));
+    let app_state1 = AppState::open(Some(fixture1.db_path_str().unwrap().to_owned()), false)
+        .expect("open temp library 1");
+    cx.update(|cx| cx.set_global(app_state1.build_theme_tokens()));
+    let state1 = cx.update(|cx| cx.new(|_| app_state1));
+    let s1 = state1.clone();
+    let _w1 = cx
+        .open_window(size(px(WINDOW_W), px(WINDOW_H)), move |_, cx| ZincApp::new(s1, cx));
+
+    let fixture2 = TempLibraryFixture::empty("window-chrome-hide-2").expect("temp fixture 2");
+    let app_state2 = AppState::open(Some(fixture2.db_path_str().unwrap().to_owned()), false)
+        .expect("open temp library 2");
+    let state2 = cx.update(|cx| cx.new(|_| app_state2));
+    let s2 = state2.clone();
+    let _w2 = cx
+        .open_window(size(px(WINDOW_W), px(WINDOW_H)), move |_, cx| ZincApp::new(s2, cx));
+
+    let minimized = Arc::new(AtomicUsize::new(0));
+    cx.update(|cx| {
+        let m = Arc::clone(&minimized);
+        zn_gpui_app::desktop::hide_all_main_windows_with(
+            cx,
+            |_| false,
+            move |_| {
+                m.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+    });
+    assert_eq!(minimized.load(Ordering::SeqCst), 2);
+    assert_eq!(cx.windows().len(), 2, "windows must stay restorable");
+    assert!(!cx.read(|cx| state1.read(cx).main_window_in_tray()));
+    assert!(!cx.read(|cx| state2.read(cx).main_window_in_tray()));
+
+    minimized.store(0, Ordering::SeqCst);
+    cx.update(|cx| {
+        let m = Arc::clone(&minimized);
+        zn_gpui_app::desktop::hide_all_main_windows_with(
+            cx,
+            |_| true,
+            move |_| {
+                m.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+    });
+    assert_eq!(minimized.load(Ordering::SeqCst), 2);
+    assert_eq!(cx.windows().len(), 2, "windows must stay restorable");
+    assert!(cx.read(|cx| state1.read(cx).main_window_in_tray()));
+    assert!(cx.read(|cx| state2.read(cx).main_window_in_tray()));
 }
 
 #[gpui::test]

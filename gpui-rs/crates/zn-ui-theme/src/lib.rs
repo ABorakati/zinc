@@ -26,6 +26,8 @@ pub use glass::{
     SCROLL_ACTIVITY_SUPPRESS_MS, glass_panel, glow_layer, glow_layer_rounded, is_scroll_active,
     notify_scroll_activity, pressable, sidebar_glow_layer,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use glass::on_scroll_activity;
 pub use gpui;
 pub use overscroll::{
     ElasticScroll, MAX_STRETCH, Overscroll, ScrollEdges, WheelRoute, elastic_listener,

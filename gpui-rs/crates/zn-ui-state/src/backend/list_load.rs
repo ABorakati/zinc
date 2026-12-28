@@ -689,6 +689,11 @@ impl AppState {
                     self.items = items;
                 }
                 self.groups = groups;
+                let first_before = self.items.first().map(|i| i.key.clone());
+                self.sort_loaded_items_by_plugin_columns();
+                if self.items.first().map(|i| &i.key) != first_before.as_ref() {
+                    first_detail_loaded = None;
+                }
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     if outcome.hydrate_remaining
@@ -1376,6 +1381,9 @@ impl AppState {
         if disconnected {
             self.list_load.bg_hydrate_rx = None;
             self.list_load.bg_hydrate_cancel = None;
+            if !out_of_step {
+                self.sort_loaded_items_by_plugin_columns();
+            }
         }
         if out_of_step {
             self.list_load.cancel_hydration();
@@ -1500,17 +1508,21 @@ impl AppState {
                 opts.qmode = self.qmode.db_qmode().map(str::to_owned);
             }
         }
-        if let Some(first) = self.sort_levels.first() {
+        // The database cannot sort by the columns of plugins (see `plugin_columns`).
+        let mut levels = self
+            .sort_levels
+            .iter()
+            .filter(|l| !is_plugin_column_id(&l.key));
+        if let Some(first) = levels.next() {
             opts.sort = Some(first.key.clone());
             opts.dir = Some(first.dir.as_str().to_owned());
-        }
-        if self.sort_levels.len() > 1 {
-            let then = self.sort_levels[1..]
-                .iter()
+            let then = levels
                 .map(|l| format!("{}:{}", l.key, l.dir.as_str()))
                 .collect::<Vec<_>>()
                 .join(",");
-            opts.then = Some(then);
+            if !then.is_empty() {
+                opts.then = Some(then);
+            }
         }
         opts
     }

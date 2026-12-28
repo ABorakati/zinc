@@ -1,6 +1,6 @@
 use zn_ui_state::{
     AppState, ExtraAction, GroupBy, ItemMenuEntry, ItemSummary, LibraryView, MenuAction,
-    PopupMenuItem, QuickSearchMode, SortLevel,
+    PluginColumnDef, PopupMenuItem, QuickSearchMode, SortLevel,
 };
 
 use crate::groups::{field_str, is_regular, is_starred, open_icon, open_label};
@@ -1046,6 +1046,7 @@ fn item_menu_entry_items(
 
 pub fn column_picker_menu(
     visible_columns: &[String],
+    plugin_columns: &[PluginColumnDef],
     clicked_column: Option<&str>,
 ) -> Vec<PopupMenuItem> {
     let mut out = Vec::new();
@@ -1095,6 +1096,22 @@ pub fn column_picker_menu(
             id == "title",
             MenuAction::ToggleColumn(toggle_id),
         ));
+    }
+    let mut plugin_columns = plugin_columns.iter().filter(|c| c.in_picker).peekable();
+    if plugin_columns.peek().is_some() {
+        out.push(PopupMenuItem::Separator);
+        out.push(PopupMenuItem::Heading("Plugin Columns".into()));
+        for column in plugin_columns {
+            out.push(action_item(
+                &column.label,
+                None,
+                None,
+                visible_columns.contains(&column.id),
+                false,
+                false,
+                MenuAction::ToggleColumn(column.id.clone()),
+            ));
+        }
     }
     out.push(PopupMenuItem::Separator);
     out.push(action_item(

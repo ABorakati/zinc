@@ -466,6 +466,7 @@ pub(crate) type KeystrokeObserver =
     Box<dyn FnMut(&KeystrokeEvent, &mut Window, &mut App) -> bool + 'static>;
 type QuitHandler = Box<dyn FnOnce(&mut App) -> LocalBoxFuture<'static, ()> + 'static>;
 type WindowClosedHandler = Box<dyn FnMut(&mut App, WindowId)>;
+type InputObserver = Box<dyn FnMut() + 'static>;
 type ReleaseListener = Box<dyn FnOnce(&mut dyn Any, &mut App) + 'static>;
 type NewEntityListener = Box<dyn FnMut(AnyEntity, &mut Option<&mut Window>, &mut App) + 'static>;
 
@@ -1010,6 +1011,7 @@ pub struct App {
     pub(crate) quit_observers: SingleSubscriberSet<QuitHandler>,
     pub(crate) restart_observers: SingleSubscriberSet<Handler>,
     pub(crate) window_closed_observers: SingleSubscriberSet<WindowClosedHandler>,
+    pub(crate) input_observers: SingleSubscriberSet<InputObserver>,
 
     /// Per-App element arena. This isolates element allocations between different
     /// App instances (important for tests where multiple Apps run concurrently).
@@ -1166,6 +1168,7 @@ impl App {
                 restart_path: None,
                 restart_arguments: Vec::new(),
                 window_closed_observers: SingleSubscriberSet::new(),
+                input_observers: SingleSubscriberSet::new(),
                 layout_id_buffer: Default::default(),
                 propagate_event: true,
                 prompt_builder: Some(PromptBuilder::Default),
@@ -3136,6 +3139,18 @@ impl App {
         self.window_closed_observers.insert(Box::new(on_closed))
     }
 
+    /// Zinc: register a callback run before input or actions are dispatched in any window.
+    pub fn observe_input(&self, on_input: impl FnMut() + 'static) -> Subscription {
+        self.input_observers.insert(Box::new(on_input))
+    }
+
+    pub(crate) fn notify_input(&self) {
+        self.input_observers.clone().retain(|callback| {
+            callback();
+            true
+        });
+    }
+
     pub(crate) fn clear_pending_keystrokes(&mut self) {
         for window in self.windows() {
             window
@@ -3202,6 +3217,7 @@ impl App {
     /// Dispatch an action to the currently active window or global action handler
     /// See [`crate::Action`] for more information on how actions work
     pub fn dispatch_action(&mut self, action: &dyn Action) {
+        self.notify_input();
         if let Some(active_window) = self.active_window() {
             active_window
                 .update(self, |_, window, cx| {

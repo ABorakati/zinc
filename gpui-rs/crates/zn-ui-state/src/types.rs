@@ -361,13 +361,17 @@ impl SortLevel {
     }
 
     pub fn dir_label(&self) -> &'static str {
-        if Self::is_numeric(&self.key) {
-            match self.dir {
+        Self::dir_label_for(self.dir, Self::is_numeric(&self.key))
+    }
+
+    pub fn dir_label_for(dir: SortDir, numeric: bool) -> &'static str {
+        if numeric {
+            match dir {
                 SortDir::Asc => "↑",
                 SortDir::Desc => "↓",
             }
         } else {
-            match self.dir {
+            match dir {
                 SortDir::Asc => "A–Z",
                 SortDir::Desc => "Z–A",
             }
@@ -423,12 +427,29 @@ pub struct PluginMenuEntry {
     pub location: String, // "tools" | "item" | "collection"
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PluginColumnAlign {
+    #[default]
+    Start,
+    Center,
+    End,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PluginColumnDef {
     pub plugin_id: String,
+    /// The column id in `visible_columns` and the key of a sort level: `plugin:<plugin id>:<data key>`.
     pub id: String,
     pub label: String,
     pub width: f32,
+    pub align: PluginColumnAlign,
+    pub sortable: bool,
+    /// Sorted as numbers.
+    pub numeric: bool,
+    /// The first click on the header sorts descending.
+    pub sort_reverse: bool,
+    /// Listed in the column menu.
+    pub in_picker: bool,
 }
 
 #[derive(Debug, Clone, Default)]

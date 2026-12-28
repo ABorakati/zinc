@@ -44,6 +44,8 @@ In the **List** (Cards) view, every card uses the **Folio Split** layout:
 
 **Customising columns.** In the Classic view the column picker follows Zotero's list: Title, Creator, Item Type, Date, Year, Publisher, Publication, Journal Abbr, Language, Accessed, Library Catalog, Call Number, Rights, Date Added, Date Modified, Archive, Loc. in Archive, Place, Volume, Edition, Number, Pages, Issue, Series, Section, Short Title, Extra, Citation Key, Attachments, Notes and DOI, plus any other field the item schema defines. The default columns are Title, Creator, Year, Publication, Date Added and Attachments.
 
+Plugins can add columns of their own, for example with a rating or a number of citations. The column menu lists them under **Plugin Columns**. They are hidden until you choose them, and you can move and resize them like the other columns. A click on the header sorts the list if the plugin allows it. When the list is grouped by first author or by whether an item has a PDF, these columns do not sort inside the groups.
+
 ### Grouping and sorting
 
 The bar under the toolbar controls both:
@@ -151,6 +153,8 @@ The defaults are Zotero's. Press `Ctrl+/` (or choose **Tools > Keyboard Shortcut
 | `Ctrl+W` | Close the current tab |
 | `Ctrl+,` | Settings |
 | `Ctrl+/` | Keyboard Shortcuts |
+
+On a Mac, `Cmd+H` hides Zinc, `Cmd+Option+H` hides the other apps, and `Cmd+M` minimizes the window. On Windows and Linux, `Ctrl+H` minimizes all Zinc windows, and `Ctrl+M` minimizes only the one you are in. Zinc has no key there for hiding the other apps: Windows has `Win+Home` for that, and Linux desktops have their own. If you give any of these keys to a command under Settings > Shortcuts, the command gets it.
 
 You can change any of these under Settings > Shortcuts. Add by Identifier does not use `Ctrl+Shift+I`, because Zotero uses that key for Import.
 

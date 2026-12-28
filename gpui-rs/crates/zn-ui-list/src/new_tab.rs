@@ -2098,8 +2098,17 @@ impl NewTabView {
     ) -> impl IntoElement + use<> {
         let st = self.state.read(cx);
         let group_by = st.group_by;
-        let primary_sort = st.sort_levels.first().cloned();
-        let sort_count = st.sort_levels.len();
+        let primary_sort = st
+            .sort_levels
+            .iter()
+            .enumerate()
+            .find(|(_, l)| st.has_sort_column(&l.key))
+            .map(|(i, l)| (i, l.clone()));
+        let sort_count = st
+            .sort_levels
+            .iter()
+            .filter(|l| st.has_sort_column(&l.key))
+            .count();
         let visible_count = st
             .items
             .iter()
@@ -2192,12 +2201,12 @@ impl NewTabView {
             )
             .child(group_chip);
 
-        if let Some(level) = primary_sort {
-            let locked = group_by != GroupBy::None;
+        if let Some((primary_idx, level)) = primary_sort {
+            let locked = primary_idx == 0 && group_by != GroupBy::None;
             let removable = !locked && sort_count > 1;
             let key = level.key.clone();
             let dir = level.dir;
-            let dir_label = level.dir_label();
+            let dir_label = st.sort_dir_label(&level);
 
             let mut field_part = div()
                 .id("new-tab-sort-field")
@@ -2212,7 +2221,7 @@ impl NewTabView {
                         .text_size(px(11.8 * theme.scale))
                         .text_color(with_alpha(theme.foreground, 0.90))
                         .whitespace_nowrap()
-                        .child(SortLevel::key_label(&key)),
+                        .child(st.sort_key_label(&key)),
                 );
             if !locked {
                 let state_lv = self.state.clone();
@@ -2221,7 +2230,7 @@ impl NewTabView {
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_accent))
                     .on_click(move |ev: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                        let items = sort_level_menu(0, &key_c, removable);
+                        let items = sort_level_menu(primary_idx, &key_c, removable);
                         state_lv.update(cx, |st, cx| {
                             st.open_popup_menu(ev.position(), 208., items, cx);
                         });
@@ -2247,7 +2256,7 @@ impl NewTabView {
                     state_dir.update(cx, |st, cx| {
                         st.run_menu_action(
                             MenuAction::SetSortLevel {
-                                index: 0,
+                                index: primary_idx,
                                 key: key_dir.clone(),
                                 dir: next_dir,
                             },

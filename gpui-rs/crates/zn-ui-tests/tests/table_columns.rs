@@ -460,3 +460,376 @@ fn autofit_this_column_changes_width_and_saves_it(cx: &mut TestAppContext) {
         );
     }
 }
+
+const RATING: &str = "plugin:cols@zinc.test:rating";
+
+/// Registers a "Rating" column as a running plugin does.
+fn register_rating_column(r: &mut Rig, show_in_picker: bool) -> zn_wasm_runtime::SharedExtendRegistry {
+    let registry = r.cx.read(|cx| r.state.read(cx).plugin_extend_registry());
+    registry
+        .call(
+            "cols@zinc.test",
+            "register-column",
+            &[serde_json::json!({
+                "dataKey": "rating",
+                "label": { "tag": "plain", "val": "Rating" },
+                "sort": "number",
+                "sortReverse": true,
+                "showInPicker": show_in_picker,
+                "width": 90,
+            })],
+            &|_| true,
+        )
+        .expect("known import")
+        .expect("registered");
+    r.settle();
+    r.state
+        .update(r.cx, |st, cx| st.poll_service_events(cx));
+    r.settle();
+    registry
+}
+
+/// The plugin's answer: `cell` gives the number for the item at a position of `keys`.
+fn answer_rating(
+    registry: &zn_wasm_runtime::SharedExtendRegistry,
+    keys: &[String],
+    cell: impl Fn(&str) -> usize,
+) {
+    let mut registry = registry.lock();
+    for fetch in registry.request_column_values("cols@zinc.test", "rating", keys, 0) {
+        let cells: Vec<_> = fetch
+            .keys
+            .iter()
+            .map(|k| serde_json::json!({ "body": { "tag": "text", "val": cell(k).to_string() } }))
+            .collect();
+        registry.complete_fetch(&fetch, Ok(serde_json::json!(cells)), 0);
+    }
+}
+
+fn item_keys(r: &Rig) -> Vec<String> {
+    r.cx.read(|cx| r.state.read(cx).items.iter().map(|i| i.key.clone()).collect())
+}
+
+#[gpui::test]
+fn a_plugin_column_is_chosen_in_the_column_menu_and_sorts_the_list(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    r.state.update(r.cx, |st, cx| st.set_group_by(GroupBy::None, cx));
+    r.wait_for_full_load();
+    r.settle();
+    let shown_before = r.header_bounds().len();
+    let registry = register_rating_column(&mut r, true);
+    assert_eq!(r.header_bounds().len(), shown_before, "hidden until it is chosen");
+
+    // The values differ from every order the database knows: position 7 * n modulo the number of items.
+    let keys = item_keys(&r);
+    let value = {
+        let keys = keys.clone();
+        move |key: &str| {
+            let pos = keys.iter().position(|k| k == key).unwrap();
+            pos * 7 % ITEMS / 2
+        }
+    };
+    answer_rating(&registry, &keys, &value);
+
+    let header = r.header_bounds()[1];
+    r.cx.simulate_mouse_down(header.center(), MouseButton::Right, Modifiers::default());
+    r.settle();
+    let offered = r.cx.read(|cx| {
+        let menu = r.state.read(cx).open_menu.as_ref().expect("column menu opened");
+        menu.items.iter().find_map(|item| match item {
+            PopupMenuItem::Action { label, checked, action, .. } if label == "Rating" => {
+                Some((*checked, action.clone()))
+            }
+            _ => None,
+        })
+    });
+    let (checked, action) = offered.expect("the menu lists the plugin's column");
+    assert!(!checked);
+    r.state.update(r.cx, |st, cx| st.run_menu_action(action, cx));
+    r.settle();
+    assert_eq!(r.header_bounds().len(), shown_before + 1);
+    assert_eq!(
+        r.cx.read(|cx| r.state.read(cx).plugin_cell_text(RATING, &keys[1])),
+        value(&keys[1]).to_string()
+    );
+
+    // A click on the header: descending first, as the plugin asked.
+    let header = *r.header_bounds().last().unwrap();
+    r.cx.simulate_click(header.center(), Modifiers::default());
+    r.wait_for_full_load();
+    r.settle();
+    let values: Vec<usize> = item_keys(&r).iter().map(|k| value(k)).collect();
+    assert!(values.is_sorted_by(|a, b| a >= b), "{values:?}");
+    r.cx.read(|cx| {
+        let st = r.state.read(cx);
+        assert_eq!(st.sort_key_label(&st.sort_levels[0].key), "Rating");
+        assert_eq!(st.sort_dir_label(&st.sort_levels[0]), "↓");
+    });
+
+    // Items with the same value keep the order of the next sort level.
+    r.state.update(r.cx, |st, cx| {
+        let mut levels = st.sort_levels[..1].to_vec();
+        levels.push(zn_ui_state::SortLevel {
+            key: "title".into(),
+            dir: zn_ui_state::SortDir::Desc,
+        });
+        st.set_sort_levels(levels, cx);
+    });
+    r.wait_for_full_load();
+    r.cx.read(|cx| {
+        let items = &r.state.read(cx).items;
+        assert_eq!(items.len(), ITEMS);
+        assert!(items.windows(2).all(|w| {
+            let (a, b) = (value(&w[0].key), value(&w[1].key));
+            a > b || (a == b && w[0].title.to_lowercase() >= w[1].title.to_lowercase())
+        }));
+    });
+
+    // New values move the rows without a new list load.
+    registry
+        .lock()
+        .invalidate_columns("cols@zinc.test", Some("rating"), None);
+    let top = keys[3].clone();
+    answer_rating(&registry, &keys, |k| if k == top { 1000 } else { value(k) });
+    r.state
+        .update(r.cx, |st, cx| st.poll_service_events(cx));
+    r.settle();
+    assert_eq!(item_keys(&r)[0], top);
+
+    // Without the plugin the column is gone and the list still loads.
+    registry.clear_plugin("cols@zinc.test");
+    r.state.update(r.cx, |st, cx| {
+        st.poll_service_events(cx);
+        st.reload_items_sync();
+    });
+    r.wait_for_full_load();
+    r.settle();
+    assert_eq!(r.header_bounds().len(), shown_before);
+    assert_eq!(item_keys(&r).len(), ITEMS);
+}
+
+#[gpui::test]
+fn a_plugin_column_that_the_menu_does_not_offer_is_always_shown(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let shown_before = r.header_bounds().len();
+    let registry = register_rating_column(&mut r, false);
+    assert_eq!(r.header_bounds().len(), shown_before + 1);
+    registry.clear_plugin("cols@zinc.test");
+    r.state
+        .update(r.cx, |st, cx| st.poll_service_events(cx));
+    r.settle();
+    assert_eq!(r.header_bounds().len(), shown_before);
+}
+
+/// Installs a minimal manifest-only plugin into the isolated test host with the given capabilities.
+fn install_test_plugin(r: &mut Rig, id: &str, capabilities: &[&str]) {
+    let dir = r.fixture.dir.join(format!("pkg-{id}"));
+    let dist = dir.join("dist");
+    std::fs::create_dir_all(&dist).expect("create test plugin dir");
+    let manifest = serde_json::json!({
+        "manifest_version": 1,
+        "id": id,
+        "name": id,
+        "version": "1.0.0",
+        "description": "Test plugin",
+        "author": "Zinc Test",
+        "license": "MIT",
+        "zinc": { "api_version": "0.1" },
+        "main": { "wasm": "dist/plugin.wasm", "world": "plugin", "language": "rust" },
+        "activation_events": ["onStartup"],
+        "permissions": { "capabilities": capabilities },
+    });
+    std::fs::write(dir.join("manifest.json"), manifest.to_string()).expect("manifest");
+    std::fs::write(dist.join("plugin.wasm"), b"\0asm\x01\0\0\0").expect("wasm");
+    r.state
+        .update(r.cx, |st, cx| st.install_plugin_from_path(&dir, cx))
+        .expect("install test plugin");
+}
+
+#[gpui::test]
+fn calls_for_an_earlier_sort_order_are_dropped(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    r.wait_for_full_load();
+    install_test_plugin(&mut r, "cols@zinc.test", &["library.read"]);
+    let registry = register_rating_column(&mut r, true);
+    let keys = item_keys(&r);
+    let to_ask = || {
+        let mut registry = registry.lock();
+        let calls = registry.request_column_values("cols@zinc.test", "rating", &keys, 0);
+        calls.iter().for_each(|call| registry.drop_column_fetch(call));
+        calls.iter().map(|call| call.keys.len()).sum::<usize>()
+    };
+    r.state.update(r.cx, |st, cx| {
+        let by_title = st.sort_levels.clone();
+        st.sort_levels = vec![zn_ui_state::SortLevel {
+            key: RATING.into(),
+            dir: zn_ui_state::SortDir::Desc,
+        }];
+        st.poll_service_events(cx);
+        assert_eq!(to_ask(), 0, "every item was asked for");
+        st.sort_levels = by_title;
+        st.poll_service_events(cx);
+        assert_eq!(to_ask(), ITEMS, "the calls that had not started were dropped");
+    });
+}
+
+#[gpui::test]
+fn a_plugin_without_library_read_is_not_asked_for_column_values(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    r.wait_for_full_load();
+    install_test_plugin(&mut r, "cols@zinc.test", &[]);
+    let registry = register_rating_column(&mut r, false);
+    let keys = item_keys(&r);
+    r.state.update(r.cx, |st, cx| {
+        st.sort_levels = vec![zn_ui_state::SortLevel {
+            key: RATING.into(),
+            dir: zn_ui_state::SortDir::Desc,
+        }];
+        st.poll_service_events(cx);
+    });
+    let mut registry = registry.lock();
+    let calls = registry.request_column_values("cols@zinc.test", "rating", &keys, 0);
+    let pending: usize = calls.iter().map(|c| c.keys.len()).sum();
+    assert_eq!(pending, ITEMS, "no item keys may be sent without library.read");
+}
+
+#[gpui::test]
+fn a_plugin_column_sorts_inside_date_added_and_date_modified_groups(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let keys = item_keys(&r);
+    // Give every item a distinct second inside one of two months so exact timestamp equality never holds.
+    {
+        use zn_base::traits::{SqlBackend, SqlValue};
+        let db = r.fixture.open_db().expect("open temp db");
+        for (idx, key) in keys.iter().enumerate() {
+            let month = if idx % 2 == 0 { "2025-03" } else { "2025-04" };
+            let day = (idx % 28) + 1;
+            let sec = idx % 60;
+            let ts = format!("{month}-{day:02}T10:00:{sec:02}Z");
+            db.execute(
+                "UPDATE items SET date_added = ?, date_modified = ?, data = json_set(data, '$.dateModified', ?) WHERE key = ?",
+                &[
+                    SqlValue::Text(ts.clone()),
+                    SqlValue::Text(ts.clone()),
+                    SqlValue::Text(ts),
+                    SqlValue::Text(key.clone()),
+                ],
+            )
+            .expect("update timestamps");
+        }
+    }
+    let registry = register_rating_column(&mut r, true);
+    let value = |key: &str| keys.iter().position(|k| k == key).unwrap() * 7 % ITEMS;
+    answer_rating(&registry, &keys, value);
+
+    for group_by in [GroupBy::DateAdded, GroupBy::DateModified] {
+        r.state.update(r.cx, |st, cx| {
+            st.set_group_by(group_by, cx);
+        });
+        r.wait_for_full_load();
+        r.state.update(r.cx, |st, cx| {
+            let mut levels = st.sort_levels[..1].to_vec();
+            levels.push(zn_ui_state::SortLevel {
+                key: RATING.into(),
+                dir: zn_ui_state::SortDir::Asc,
+            });
+            st.set_sort_levels(levels, cx);
+        });
+        r.wait_for_full_load();
+        r.settle();
+        let months: Vec<String> = r.cx.read(|cx| {
+            r.state
+                .read(cx)
+                .items
+                .iter()
+                .map(|i| {
+                    let s = if group_by == GroupBy::DateAdded {
+                        i.date_added.as_str()
+                    } else {
+                        i.fields
+                            .as_ref()
+                            .and_then(|f| f.get("dateModified"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                    };
+                    s.chars().take(7).collect()
+                })
+                .collect()
+        });
+        let order = item_keys(&r);
+        for i in 1..order.len() {
+            if months[i] == months[i - 1] {
+                assert!(
+                    value(&order[i]) >= value(&order[i - 1]),
+                    "{group_by:?}: item {} ({}) before {} ({}) inside month {}",
+                    order[i - 1],
+                    value(&order[i - 1]),
+                    order[i],
+                    value(&order[i]),
+                    months[i]
+                );
+            }
+        }
+    }
+}
+
+#[gpui::test]
+fn a_removed_plugin_column_is_hidden_from_the_sort_bar(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let registry = register_rating_column(&mut r, true);
+    r.state.update(r.cx, |st, cx| {
+        st.set_sort_levels(
+            vec![
+                zn_ui_state::SortLevel {
+                    key: RATING.into(),
+                    dir: zn_ui_state::SortDir::Desc,
+                },
+                zn_ui_state::SortLevel {
+                    key: "title".into(),
+                    dir: zn_ui_state::SortDir::Asc,
+                },
+            ],
+            cx,
+        );
+        assert!(st.has_sort_column(RATING));
+    });
+    registry.clear_plugin("cols@zinc.test");
+    r.state
+        .update(r.cx, |st, cx| st.poll_service_events(cx));
+    r.settle();
+    r.cx.read(|cx| {
+        let st = r.state.read(cx);
+        assert!(!st.has_sort_column(RATING));
+        assert!(st.has_sort_column("title"));
+    });
+}
+
+#[gpui::test]
+fn a_plugin_column_sorts_inside_the_groups(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let registry = register_rating_column(&mut r, true);
+    let keys = item_keys(&r);
+    let value = |key: &str| keys.iter().position(|k| k == key).unwrap() * 7 % ITEMS;
+    answer_rating(&registry, &keys, value);
+    let years = |r: &Rig| -> Vec<Option<i64>> {
+        r.cx.read(|cx| r.state.read(cx).items.iter().map(|i| i.year.map(i64::from)).collect())
+    };
+    let years_before = years(&r);
+    r.state.update(r.cx, |st, cx| {
+        let mut levels = st.sort_levels[..1].to_vec();
+        levels.push(zn_ui_state::SortLevel {
+            key: RATING.into(),
+            dir: zn_ui_state::SortDir::Asc,
+        });
+        st.set_sort_levels(levels, cx);
+    });
+    r.wait_for_full_load();
+    r.settle();
+    assert_eq!(years(&r), years_before, "the groups stay as they are");
+    let order = item_keys(&r);
+    for i in 1..order.len() {
+        if years_before[i] == years_before[i - 1] {
+            assert!(value(&order[i]) >= value(&order[i - 1]));
+        }
+    }
+}

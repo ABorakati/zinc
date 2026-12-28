@@ -9,10 +9,10 @@ use zn_base::error::CoreResult;
 use zn_base::traits::{FsBackend, SqlBackend, SqlValue};
 
 use super::storage::{
-    copy_verified_with, delete_managed_files_with, managed_linked_files, plan_relocate,
-    resolve_stored_path, resolve_stored_path_with_base, run_move, stored_form_for_new_link,
-    to_stored_path, to_stored_path_with_base, FilesConfig, MoveHooks, MoveItem, MovePlan,
-    MoveTarget, NativeFs, RelocateOptions, StorageConfig, RELATIVE_PREFIX,
+    copy_verified_with, delete_managed_files_with, is_same_dir_entry, managed_linked_files,
+    plan_relocate, resolve_stored_path, resolve_stored_path_with_base, run_move,
+    stored_form_for_new_link, to_stored_path, to_stored_path_with_base, FilesConfig, MoveHooks,
+    MoveItem, MovePlan, MoveTarget, NativeFs, RelocateOptions, StorageConfig, RELATIVE_PREFIX,
 };
 use super::zotmoov::{plan_rename_with, run_rename};
 use crate::db::rusqlite_backend::RusqliteBackend;
@@ -448,6 +448,119 @@ fn a_capitalization_only_rename_keeps_the_file_and_changes_its_name_on_disk() {
     assert_eq!(folder_names(&tmp.join("files")), ["Paper.pdf"]);
     assert_eq!(std::fs::read(tmp.join("files/Paper.pdf")).unwrap(), b"only copy");
     assert!(attachment_path(&db, "ATTCASE2").ends_with("Paper.pdf"));
+}
+
+#[test]
+fn refuse_existing_rejects_same_content_files_and_links_without_touching_them() {
+    let make_plan = |key: &str, from: &str, to: &str| MovePlan {
+        target: MoveTarget {
+            dir: Path::new(to).parent().unwrap().to_string_lossy().into_owned(),
+            subfolder: String::new(),
+            linked: true,
+        },
+        items: vec![MoveItem {
+            key: key.to_owned(),
+            kind: "linked".to_owned(),
+            from_mode: "linked_file".to_owned(),
+            from: from.to_owned(),
+            to: to.to_owned(),
+            size: 9,
+            becomes_linked: false,
+            copy_only: false,
+            to_own: false,
+            title: None,
+            tag: None,
+        }],
+        count: 1,
+        total_bytes: 9,
+        skipped: Vec::new(),
+        online_only: 0,
+        sample: Vec::new(),
+    };
+    let hooks = || MoveHooks {
+        refuse_existing: true,
+        ..Default::default()
+    };
+
+    // Identical-content file already at target (simulates the TOCTOU race).
+    {
+        let tmp = TempDir::new("zn-refuse-same-bytes");
+        let from = tmp.write("old.pdf", b"same-data");
+        let taken = tmp.write("Taken.pdf", b"same-data");
+        let db = library();
+        add_linked(&db, "ATTSAME1", &from);
+        let report = run_move(&db, None, None, &make_plan("ATTSAME1", &from, &taken), hooks()).unwrap();
+        assert_eq!(report.moved, 0);
+        assert!(report.failed[0].error.starts_with("HTTP 409:"), "{:?}", report.failed);
+        assert_eq!(std::fs::read(&from).unwrap(), b"same-data");
+        assert_eq!(std::fs::read(&taken).unwrap(), b"same-data");
+        assert_eq!(attachment_path(&db, "ATTSAME1"), from);
+    }
+
+    // Hardlink already at target pointing to source.
+    {
+        let tmp = TempDir::new("zn-refuse-hardlink");
+        let from = tmp.write("old.pdf", b"same-data");
+        let taken = tmp.join("Taken.pdf");
+        std::fs::hard_link(&from, &taken).unwrap();
+        assert!(!is_same_dir_entry(&from, &taken));
+        let db = library();
+        add_linked(&db, "ATTHARD1", &from);
+        let report = run_move(&db, None, None, &make_plan("ATTHARD1", &from, &taken), hooks()).unwrap();
+        assert_eq!(report.moved, 0);
+        assert!(report.failed[0].error.starts_with("HTTP 409:"), "{:?}", report.failed);
+        assert!(Path::new(&from).exists() && Path::new(&taken).exists());
+        assert_eq!(attachment_path(&db, "ATTHARD1"), from);
+    }
+
+    #[cfg(unix)]
+    {
+        // Symlink target pointing to source.
+        let tmp = TempDir::new("zn-refuse-symlink");
+        let from = tmp.write("old.pdf", b"same-data");
+        let taken = tmp.join("Taken.pdf");
+        std::os::unix::fs::symlink(&from, &taken).unwrap();
+        assert!(!is_same_dir_entry(&from, &taken));
+        let db = library();
+        add_linked(&db, "ATTSYM01", &from);
+        let report = run_move(&db, None, None, &make_plan("ATTSYM01", &from, &taken), hooks()).unwrap();
+        assert_eq!(report.moved, 0);
+        assert!(report.failed[0].error.starts_with("HTTP 409:"), "{:?}", report.failed);
+        assert!(std::fs::symlink_metadata(&taken).unwrap().file_type().is_symlink());
+        assert!(!std::fs::symlink_metadata(&from).unwrap().file_type().is_symlink());
+        assert_eq!(attachment_path(&db, "ATTSYM01"), from);
+
+        // Two symlinks pointing to the same real file.
+        let tmp2 = TempDir::new("zn-refuse-two-symlinks");
+        let real = tmp2.write("real.pdf", b"same-data");
+        let link_a = tmp2.join("a.pdf");
+        let link_b = tmp2.join("b.pdf");
+        std::os::unix::fs::symlink(&real, &link_a).unwrap();
+        std::os::unix::fs::symlink(&real, &link_b).unwrap();
+        assert!(!is_same_dir_entry(&link_a, &link_b));
+        let db2 = library();
+        add_linked(&db2, "ATTSYM02", &link_a);
+        let report = run_move(&db2, None, None, &make_plan("ATTSYM02", &link_a, &link_b), hooks()).unwrap();
+        assert_eq!(report.moved, 0);
+        assert!(report.failed[0].error.starts_with("HTTP 409:"), "{:?}", report.failed);
+        assert!(std::fs::symlink_metadata(&link_a).unwrap().file_type().is_symlink());
+        assert!(std::fs::symlink_metadata(&link_b).unwrap().file_type().is_symlink());
+        assert_eq!(attachment_path(&db2, "ATTSYM02"), link_a);
+    }
+
+    // Capitalization-only rename still works.
+    {
+        let tmp = TempDir::new("zn-refuse-case-only");
+        let from = tmp.write("paper.pdf", b"only copy");
+        let to = tmp.join("Paper.pdf");
+        let db = library();
+        add_linked(&db, "ATTCASE3", &from);
+        let report = run_move(&db, None, None, &make_plan("ATTCASE3", &from, &to), hooks()).unwrap();
+        assert_eq!(report.moved, 1, "{:?}", report.failed);
+        assert_eq!(folder_names(&tmp.0.to_string_lossy()), ["Paper.pdf"]);
+        assert_eq!(std::fs::read(&to).unwrap(), b"only copy");
+        assert_eq!(attachment_path(&db, "ATTCASE3"), to);
+    }
 }
 
 #[test]

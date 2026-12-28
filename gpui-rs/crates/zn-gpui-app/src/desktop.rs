@@ -50,7 +50,7 @@ actions!(
 );
 
 /// Native application menu bar (displayed natively in the macOS menu bar via `cx.set_menus`).
-fn build_app_menus() -> Vec<Menu> {
+pub(crate) fn build_app_menus() -> Vec<Menu> {
     vec![
         Menu::new("Zinc").items(vec![
             MenuItem::action("Settings…", OpenSettings),
@@ -107,24 +107,89 @@ fn build_app_menus() -> Vec<Menu> {
     ]
 }
 
-fn register_window_menu_actions(cx: &mut App) {
-    cx.on_action(|_: &HideApp, cx| cx.hide());
+/// Run `f` on the active main window once the action has been handled: until then GPUI holds that
+/// window, and updating it fails. Dialogs and the citation windows are left alone.
+fn defer_in_active_window(cx: &mut App, f: impl FnOnce(&mut Window, &mut App) + 'static) {
+    cx.defer(move |cx| {
+        if let Some(win) = cx.active_window().and_then(|w| w.downcast::<ZincApp>()) {
+            let _ = win.update(cx, |_, window, cx| f(window, cx));
+        }
+    });
+}
+
+/// Minimize `window` and tell `state` that the main window is now in the tray, so watched
+/// documents wait until it is shown again. Shared by the close button and `HideApp`.
+fn minimize_main_window_to_tray_with(
+    window: &mut Window,
+    state: &gpui::Entity<AppState>,
+    minimize: impl FnOnce(&mut Window),
+    cx: &mut App,
+) {
+    minimize(window);
+    let open = open_main_window_count(cx);
+    state.update(cx, |st, _| st.set_main_windows(open, Some(true)));
+}
+
+fn minimize_main_window_to_tray(
+    window: &mut Window,
+    state: &gpui::Entity<AppState>,
+    cx: &mut App,
+) {
+    minimize_main_window_to_tray_with(window, state, |window| window.minimize_window(), cx);
+}
+
+/// Hide every main window on Windows and Linux: save pending edits, then send windows with an
+/// active tray icon through [`minimize_main_window_to_tray_with`] and minimize the rest so there
+/// is always a way back (including on Wayland).
+#[cfg(not(target_os = "macos"))]
+#[doc(hidden)]
+pub fn hide_all_main_windows_with(
+    cx: &mut App,
+    tray_active_for: impl Fn(&ZincApp) -> bool,
+    mut minimize: impl FnMut(&mut Window),
+) {
+    let windows: Vec<gpui::WindowHandle<ZincApp>> = cx
+        .windows()
+        .into_iter()
+        .filter_map(|w| w.downcast::<ZincApp>())
+        .collect();
+    for win in windows {
+        let _ = win.update(cx, |view, window, cx| {
+            view.flush_pending_edits(cx);
+            if tray_active_for(view) {
+                let state = view.state.clone();
+                minimize_main_window_to_tray_with(window, &state, &mut minimize, cx);
+            } else {
+                minimize(window);
+            }
+        });
+    }
+}
+
+pub fn register_window_menu_actions(cx: &mut App) {
+    cx.on_action(|_: &HideApp, cx| {
+        #[cfg(target_os = "macos")]
+        cx.hide();
+        #[cfg(not(target_os = "macos"))]
+        cx.defer(|cx| {
+            hide_all_main_windows_with(cx, ZincApp::has_active_tray, |window| {
+                window.minimize_window();
+            });
+        });
+    });
     cx.on_action(|_: &HideOtherApps, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAllApps, cx| cx.unhide_other_apps());
     cx.on_action(|_: &MinimizeActiveWindow, cx| {
-        if let Some(win) = cx.active_window() {
-            let _ = win.update(cx, |_, window, _| window.minimize_window());
-        }
+        defer_in_active_window(cx, |window, _| window.minimize_window());
     });
     cx.on_action(|_: &ZoomActiveWindow, cx| {
-        if let Some(win) = cx.active_window() {
-            let _ = win.update(cx, |_, window, _| window.zoom_window());
-        }
+        defer_in_active_window(cx, |window, _| window.zoom_window());
     });
     cx.on_action(|_: &CloseActiveWindow, cx| {
-        if let Some(win) = cx.active_window() {
-            let _ = win.update(cx, |_, window, _| window.remove_window());
-        }
+        // As the window's own close button does, which saves notes first.
+        defer_in_active_window(cx, |window, cx| {
+            window.dispatch_action(Box::new(zn_ui_theme::CloseWindow), cx);
+        });
     });
 }
 
@@ -1414,9 +1479,7 @@ fn wire_main_window(
                 let watching = !cfg!(target_os = "macos")
                     && state_close.read(cx).watches_while_closed();
                 let minimize_to_tray = |window: &mut Window, cx: &mut App| {
-                    window.minimize_window();
-                    let open = open_main_window_count(cx);
-                    state_close.update(cx, |st, _| st.set_main_windows(open, Some(true)));
+                    minimize_main_window_to_tray(window, &state_close, cx);
                 };
 
                 match bg_mode {
@@ -1964,77 +2027,6 @@ use velopack_hooks::{
     velopack_finish_setup, velopack_windows_after_install, velopack_windows_after_update,
     velopack_windows_before_uninstall,
 };
-
-/// Lightweight UI foreground stall monitor that probes GPUI's foreground executor from a
-/// background thread and logs stalls `>= 100 ms` via `log::warn!` to `zinc.log`.
-///
-/// GPUI's built-in `App::start_hang_monitor` requires `gpui`'s optional `profiler` feature
-/// (not enabled in default desktop builds), so this monitor provides zero-dependency stall
-/// visibility across Windows, macOS, and Linux.
-fn start_ui_stall_monitor(
-    cx: &App,
-    quit_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) {
-    let fg = cx.foreground_executor().to_send();
-    let _ = std::thread::Builder::new()
-        .name("zinc-stall-monitor".into())
-        .spawn(move || {
-            use std::sync::{Arc, Condvar, Mutex};
-            use std::time::{Duration, Instant};
-
-            const PROBE_INTERVAL: Duration = Duration::from_millis(500);
-            const STALL_THRESHOLD: Duration = Duration::from_millis(100);
-            // Ignore multi-minute jumps caused by OS sleep/hibernate or a paused debugger.
-            const MAX_REPORTED_STALL: Duration = Duration::from_secs(30);
-
-            let gate = Arc::new((Mutex::new(0u64), Condvar::new()));
-            let mut seq = 0u64;
-
-            while !quit_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                std::thread::sleep(PROBE_INTERVAL);
-                if quit_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                    break;
-                }
-                seq = seq.wrapping_add(1);
-                let target = seq;
-                let sent_at = Instant::now();
-                let gate_fg = Arc::clone(&gate);
-                fg.spawn(async move {
-                    let (lock, cvar) = &*gate_fg;
-                    if let Ok(mut seen) = lock.lock() {
-                        *seen = target;
-                        cvar.notify_one();
-                    }
-                })
-                .detach();
-
-                let (lock, cvar) = &*gate;
-                let Ok(mut seen) = lock.lock() else {
-                    break;
-                };
-                while *seen != target && !quit_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                    let (guard, timeout) =
-                        match cvar.wait_timeout(seen, Duration::from_millis(200)) {
-                            Ok(pair) => pair,
-                            Err(_) => return,
-                        };
-                    seen = guard;
-                    if timeout.timed_out() && sent_at.elapsed() >= MAX_REPORTED_STALL {
-                        break;
-                    }
-                }
-                if *seen == target {
-                    let elapsed = sent_at.elapsed();
-                    if elapsed >= STALL_THRESHOLD && elapsed < MAX_REPORTED_STALL {
-                        log::warn!(
-                            "[zinc-stall] UI foreground stall detected: {:.1} ms",
-                            elapsed.as_secs_f64() * 1000.0
-                        );
-                    }
-                }
-            }
-        });
-}
 
 struct StartupLaunchContext {
     launch: LaunchArgs,
@@ -2733,6 +2725,17 @@ fn finish_startup_with_state(
             let panel_sync_scheduled = std::rc::Rc::new(std::cell::Cell::new(false));
             let window_check = WindowCheck::new(app_state.read(cx).window_news(), cx);
             let check_obs = window_check.clone();
+            let check_scroll = window_check.clone();
+            zn_ui_theme::on_scroll_activity(move || check_scroll.used());
+            let check_input = window_check.clone();
+            cx.observe_input(move || check_input.used()).detach();
+            let check_new_win = window_check.clone();
+            cx.observe_new(move |app: &mut ZincApp, _, cx| {
+                let check_obs = check_new_win.clone();
+                cx.observe(&app.state, move |_, _, _| check_obs.used())
+                    .detach();
+            })
+            .detach();
             cx.observe(&app_state, move |_state, cx| {
                 check_obs.used();
                 if panel_sync_scheduled.replace(true) {
@@ -3165,12 +3168,13 @@ pub fn run(first_picture_drawn: Option<extern "C" fn()>) {
             let quit_flag_app = explicit_quit.clone();
             cx.on_app_quit(move |_cx| {
                 quit_flag_app.store(true, std::sync::atomic::Ordering::SeqCst);
+                crate::stall_monitor::set_resting(false);
                 zn_ui_reader::session_and_ops::flush_reader_sessions_now();
                 async {}
             })
             .detach();
             if !is_automation {
-                start_ui_stall_monitor(cx, explicit_quit.clone());
+                crate::stall_monitor::start(cx, explicit_quit.clone());
             }
 
             // No library configured (and no --demo / standalone .bib): show the first-run page
@@ -3758,6 +3762,72 @@ mod tests {
                 "missing Edit menu item {expected}"
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn the_app_and_window_menus_have_the_keys_of_every_mac_app(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let keys = |action: &dyn gpui::Action, cx: &App| -> Vec<String> {
+                cx.key_bindings()
+                    .borrow()
+                    .bindings_for_action(action)
+                    .flat_map(|b| b.keystrokes())
+                    .map(|k| k.inner().unparse(gpui::OperatingSystem::Mac))
+                    .collect()
+            };
+            let mut shortcuts = zn_ui_state::ShortcutRegistry::new();
+            crate::apply_app_shortcuts(cx, &shortcuts);
+            assert_eq!(keys(&HideApp, cx), ["cmd-h"]);
+            assert_eq!(keys(&HideOtherApps, cx), ["alt-cmd-h"]);
+            assert_eq!(keys(&MinimizeActiveWindow, cx), ["cmd-m"]);
+
+            // A key the person gives to one of Zinc's commands is theirs.
+            let saved = [("tabs.close".to_owned(), vec!["ctrl-m".to_owned()])].into();
+            shortcuts = zn_ui_state::ShortcutRegistry::from_overrides(&saved);
+            assert!(shortcuts.is_customised("tabs.close"));
+            crate::apply_app_shortcuts(cx, &shortcuts);
+            assert_eq!(keys(&HideApp, cx), ["cmd-h"]);
+            assert!(keys(&MinimizeActiveWindow, cx).is_empty());
+        });
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[gpui::test]
+    fn hide_and_minimize_keys_work_and_user_shortcuts_win(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let os = if cfg!(target_os = "windows") {
+                gpui::OperatingSystem::Windows
+            } else {
+                gpui::OperatingSystem::Linux
+            };
+            let keys = |action: &dyn gpui::Action, cx: &App| -> Vec<String> {
+                cx.key_bindings()
+                    .borrow()
+                    .bindings_for_action(action)
+                    .flat_map(|b| b.keystrokes())
+                    .map(|k| k.inner().unparse(os))
+                    .collect()
+            };
+            let mut shortcuts = zn_ui_state::ShortcutRegistry::new();
+            crate::apply_app_shortcuts(cx, &shortcuts);
+            assert_eq!(keys(&HideApp, cx), ["ctrl-h"]);
+            assert_eq!(keys(&MinimizeActiveWindow, cx), ["ctrl-m"]);
+            assert!(keys(&HideOtherApps, cx).is_empty());
+
+            // A key the person gives to one of Zinc's commands is theirs.
+            let saved = [("tabs.close".to_owned(), vec!["ctrl-m".to_owned()])].into();
+            shortcuts = zn_ui_state::ShortcutRegistry::from_overrides(&saved);
+            crate::apply_app_shortcuts(cx, &shortcuts);
+            assert_eq!(keys(&HideApp, cx), ["ctrl-h"]);
+            assert!(keys(&MinimizeActiveWindow, cx).is_empty());
+
+            let saved = [("tabs.close".to_owned(), vec!["ctrl-h".to_owned()])].into();
+            shortcuts = zn_ui_state::ShortcutRegistry::from_overrides(&saved);
+            crate::apply_app_shortcuts(cx, &shortcuts);
+            assert!(keys(&HideApp, cx).is_empty());
+            assert_eq!(keys(&MinimizeActiveWindow, cx), ["ctrl-m"]);
+        });
     }
 
     #[test]

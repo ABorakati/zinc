@@ -201,15 +201,19 @@ fn item_field_str<'a>(item: &'a ItemSummary, key: &str) -> &'a str {
     }
 }
 
-fn cmp_item_by_level(a: &ItemSummary, b: &ItemSummary, level: &SortLevel) -> std::cmp::Ordering {
-    let ord = match level.key.as_str() {
+pub(super) fn cmp_item_by_key(a: &ItemSummary, b: &ItemSummary, key: &str) -> std::cmp::Ordering {
+    match key {
         "year" => a.year.cmp(&b.year),
         "attachmentCount" => a.attachment_count.cmp(&b.attachment_count),
         "noteCount" => a.note_count.cmp(&b.note_count),
         other => item_field_str(a, other)
             .to_lowercase()
             .cmp(&item_field_str(b, other).to_lowercase()),
-    };
+    }
+}
+
+fn cmp_item_by_level(a: &ItemSummary, b: &ItemSummary, level: &SortLevel) -> std::cmp::Ordering {
+    let ord = cmp_item_by_key(a, b, &level.key);
     match level.dir {
         SortDir::Asc => ord,
         SortDir::Desc => ord.reverse(),
@@ -280,7 +284,9 @@ impl AppState {
         #[cfg(target_arch = "wasm32")]
         let (load_everything, first_limit) = (false, WASM_FIRST_PAGE_ITEMS);
         #[cfg(not(target_arch = "wasm32"))]
-        let (load_everything, first_limit) = if !self.background_reads_ok() {
+        let (load_everything, first_limit) = if !self.background_reads_ok()
+            || self.sorts_by_plugin_column()
+        {
             (true, ITEM_PAGE_SIZE)
         } else {
             (false, FIRST_PAGE_ITEMS)

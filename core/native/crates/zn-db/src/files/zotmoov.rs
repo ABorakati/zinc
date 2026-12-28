@@ -9,8 +9,8 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::files::storage::{
     FileUses, FilesConfig, MoveItem, MovePlan, MoveSample, MoveSkip, MoveTarget, RelocateOptions,
-    StorageView, ext_allowed, is_inside, now_iso_utc, plan_relocate, resolve_stored_path,
-    safe_filename, stored_form_for_new_link,
+    StorageView, ext_allowed, is_inside, is_windows_reserved_filename, now_iso_utc, plan_relocate,
+    resolve_stored_path, safe_filename, stored_form_for_new_link,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::files::storage::{MoveReport, own_storage_dir, planned_name, storage_view};
@@ -130,35 +130,6 @@ pub struct PatternOptions {
     pub strip_diacritics: bool,
 }
 
-fn is_windows_reserved_stem(s: &str) -> bool {
-    let lower = s.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "con"
-            | "prn"
-            | "aux"
-            | "nul"
-            | "com1"
-            | "com2"
-            | "com3"
-            | "com4"
-            | "com5"
-            | "com6"
-            | "com7"
-            | "com8"
-            | "com9"
-            | "lpt1"
-            | "lpt2"
-            | "lpt3"
-            | "lpt4"
-            | "lpt5"
-            | "lpt6"
-            | "lpt7"
-            | "lpt8"
-            | "lpt9"
-    )
-}
-
 pub fn strip_accents(s: &str) -> String {
     s.nfd()
         .filter(|&c| !('\u{0300}'..='\u{036f}').contains(&c))
@@ -198,7 +169,7 @@ pub fn clean_segment(s: &str, max: usize) -> String {
             .trim_end_matches(|c: char| c == '.' || c.is_whitespace())
             .to_owned();
     }
-    if is_windows_reserved_stem(&out) {
+    if is_windows_reserved_filename(&out) {
         out = format!("_{out}");
     }
     out
@@ -235,7 +206,7 @@ pub fn sanitize_file_name(s: &str, keep_dots: bool) -> String {
             .trim_matches(|c: char| c == '.' || c.is_whitespace())
             .to_owned()
     };
-    if is_windows_reserved_stem(&out) {
+    if is_windows_reserved_filename(&out) {
         out = format!("_{out}");
     }
     out
@@ -1111,6 +1082,32 @@ pub fn run_organize(
 
 // ---------------------------------------------------------------- rename files
 
+/// The name a file gets when the user or a plugin asks for `typed`: cleaned of characters a file name cannot
+/// have, and with the extension `ext` (`.pdf`) of the file, which a rename never changes. macOS and Linux allow 255
+/// bytes; the name leaves room for ` (2)` and for the `.zn-part` of a copy.
+pub fn requested_file_name(typed: &str, ext: &str) -> CoreResult<String> {
+    let typed = typed.trim();
+    if typed.is_empty() {
+        return Err(CoreError::http(400, "enter a file name"));
+    }
+    let bare = if !ext.is_empty()
+        && typed
+            .get(typed.len().saturating_sub(ext.len())..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(ext))
+    {
+        &typed[..typed.len() - ext.len()]
+    } else {
+        typed
+    };
+    let mut cleaned = clean_segment(bare, 150);
+    cleaned.truncate(cleaned.floor_char_boundary(235_usize.saturating_sub(ext.len())));
+    cleaned.truncate(cleaned.trim_end_matches(|c: char| c == '.' || c.is_whitespace()).len());
+    if cleaned.is_empty() {
+        return Err(CoreError::http(400, "that is not a usable file name"));
+    }
+    Ok(format!("{cleaned}{ext}"))
+}
+
 /// `new_name`: a name typed by the user (`None` = from the configured pattern).
 #[allow(clippy::too_many_arguments)]
 pub fn plan_rename_with(
@@ -1227,27 +1224,8 @@ pub fn plan_rename_with(
         let dir = crate::files::storage::path_dirname(&from);
         let current = crate::files::storage::path_basename(&from).to_owned();
         let ext = crate::files::storage::path_extname(&from);
-        let stem = match new_name {
-            Some(typed) => {
-                let typed = typed.trim();
-                if typed.is_empty() {
-                    return Err(CoreError::http(400, "enter a file name"));
-                }
-                let bare = if !ext.is_empty()
-                    && typed
-                        .get(typed.len().saturating_sub(ext.len())..)
-                        .is_some_and(|tail| tail.eq_ignore_ascii_case(ext))
-                {
-                    &typed[..typed.len() - ext.len()]
-                } else {
-                    typed
-                };
-                let cleaned = clean_segment(bare, 150);
-                if cleaned.is_empty() {
-                    return Err(CoreError::http(400, "that is not a usable file name"));
-                }
-                cleaned
-            }
+        let name = match new_name {
+            Some(typed) => requested_file_name(typed, ext)?,
             None => {
                 let pattern_base = if s.file_pattern.is_empty() {
                     None
@@ -1283,10 +1261,10 @@ pub fn plan_rename_with(
                     );
                     continue;
                 };
-                base
+                format!("{base}{ext}")
             }
         };
-        let name = format!("{stem}{ext}");
+        let name = crate::files::storage::fit_name(&dir, &name);
         if name == current {
             push_skip("the file already has this name", &from);
             continue;
@@ -1836,6 +1814,64 @@ mod tests {
     use super::*;
     use crate::db::rusqlite_backend::RusqliteBackend;
     use serde_json::json;
+
+    #[test]
+    fn a_requested_name_fits_into_a_file_name() {
+        let long = "\u{6f22}".repeat(150);
+        let name = requested_file_name(&long, ".pdf").unwrap();
+        assert!(name.len() <= 235 && name.ends_with(".pdf"), "{}", name.len());
+        assert!(long.starts_with(name.trim_end_matches(".pdf")));
+        assert_eq!(requested_file_name("Paper.PDF", ".pdf").unwrap(), "Paper.pdf");
+        // A name that is cut after a full stop and a space does not end with them.
+        let start = format!("{}x", "\u{6f22}".repeat(76));
+        let name = requested_file_name(&format!("{start}. {start}"), ".pdf").unwrap();
+        assert_eq!(name, format!("{start}.pdf"));
+    }
+
+    #[test]
+    fn reserved_names_with_dot_suffix_are_prefixed() {
+        assert_eq!(requested_file_name("CON.2024.pdf", ".pdf").unwrap(), "_CON.2024.pdf");
+        assert_eq!(requested_file_name("NUL.notes", ".pdf").unwrap(), "_NUL.notes.pdf");
+        assert_eq!(requested_file_name("COM1.draft.pdf", ".pdf").unwrap(), "_COM1.draft.pdf");
+        assert_eq!(requested_file_name("congress.pdf", ".pdf").unwrap(), "congress.pdf");
+        assert_eq!(sanitize_file_name("CON.2024", true), "_CON.2024");
+    }
+
+    #[test]
+    fn rename_plan_shortens_long_names_for_deep_directories() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let deep_dir = format!("/tmp/{}", "d".repeat(150));
+        let from = format!("{deep_dir}/old.pdf");
+        db.execute(
+            "INSERT INTO items(key, item_type, title, data, date_added, date_modified)
+             VALUES('ATTLONG1', 'attachment', 'old.pdf', '{\"key\":\"ATTLONG1\",\"itemType\":\"attachment\"}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            &[],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO attachments(item_key, link_mode, content_type, path) VALUES('ATTLONG1', 'linked_file', 'application/pdf', ?)",
+            &[SqlValue::Text(from.clone())],
+        )
+        .unwrap();
+        let typed = format!("{}.pdf", "a".repeat(150));
+        let expected = crate::files::storage::fit_name(&deep_dir, &typed);
+        assert!(expected.chars().count() < typed.chars().count());
+        let plan = plan_rename_with(
+            &db,
+            &FilesConfig::default(),
+            None,
+            None,
+            &["ATTLONG1".to_owned()],
+            Some(&typed),
+            &|p| p == from,
+            &|_| 128,
+        )
+        .unwrap();
+        assert_eq!(plan.count, 1);
+        assert_eq!(crate::files::storage::path_basename(&plan.items[0].to), expected);
+        assert!(plan.items[0].to.chars().count() <= 250);
+        assert!(plan.items[0].to.ends_with(".pdf"));
+    }
 
     #[test]
     fn pattern_validation() {

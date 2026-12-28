@@ -248,6 +248,9 @@ impl ListObserveSnapshot {
                 c.label.hash(&mut h);
                 c.width.to_bits().hash(&mut h);
             }
+            if !st.plugins.columns.is_empty() {
+                st.plugin_cells_revision().hash(&mut h);
+            }
             st.plugins.plugins.len().hash(&mut h);
             for p in &st.plugins.plugins {
                 p.id.hash(&mut h);
