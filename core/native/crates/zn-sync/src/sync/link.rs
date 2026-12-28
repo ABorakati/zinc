@@ -201,8 +201,14 @@ pub(crate) fn preview(
         set_quiet(db, "suppress", true)?;
         return Ok(Some(Decision::ApplyMerged(merged)));
     }
+    let sent = FOR_ZOTERO_ORG.pristine(db, kind, key)?;
+    let in_step = server_version(db, kind, key)? == Some(version);
     let seen = before.unwrap_or_else(|| ours.clone());
     let base = match cached {
+        // Both have the same version from zotero.org. What differs, apart from our own unsent changes, is
+        // what Zotero changed or took back.
+        _ if in_step && !unsent => ours.clone(),
+        _ if in_step && sent.is_some() => sent.clone().unwrap_or_default(),
         // Zotero has synced since Zinc last looked. What it got from zotero.org is no change of Zotero.
         Some(cached) if seen.get("version").and_then(Value::as_i64) != Some(version) => {
             let mut base = complete(cached, Some(&ours));
@@ -214,7 +220,6 @@ pub(crate) fn preview(
         }
         _ => seen,
     };
-    let sent = FOR_ZOTERO_ORG.pristine(db, kind, key)?;
     // Whether the same field was changed here too shows when both changes are on zotero.org.
     let prefer = if unsent { Side::Local } else { Side::Remote };
     let mut merged = reconcile(merge_kind, Some(&base), &ours, theirs, prefer).merged;

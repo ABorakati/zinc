@@ -15,7 +15,7 @@ use zn_base::traits::{SqlBackend, SqlRow, SqlValue};
 use zn_db::db::rusqlite_backend::RusqliteBackend;
 use zn_sync::websync::state::set_state;
 
-use super::{USER, World, seeds, zotero_service, web_client};
+use super::{USER, World, each_history, zotero_service, web_client};
 
 /// The paper that gets the tag "meanwhile" from an edit during a sync.
 pub const EDITED: &str = "ITEM0000";
@@ -555,14 +555,14 @@ fn a_killed_program_leaves_a_sound_library() {
 /// Long random histories in which most syncs meet a fault.
 #[test]
 fn no_edit_is_lost_when_syncs_fail() {
-    for (seed, account) in seeds(6) {
+    each_history(6, |seed, account| {
         super::no_edit_is_lost(World::with(seed * 7919, account, Library::in_file()), seed, account);
-    }
+    });
 }
 
 #[test]
 fn all_three_agree_after_syncs_that_fail() {
-    for (seed, account) in seeds(6) {
+    each_history(6, |seed, account| {
         super::all_three_agree(World::with(seed * 104_729, account, Library::in_file()), seed, account);
-    }
+    });
 }

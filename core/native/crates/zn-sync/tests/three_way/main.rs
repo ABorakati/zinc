@@ -885,9 +885,17 @@ impl World {
                 let [zinc, zotero, server] = self.views();
                 for (name, side) in [("Zinc", &zinc), ("Zotero", &zotero)] {
                     for key in side.keys().chain(server.keys()) {
-                        // Zotero's own sync is between Zotero and zotero.org alone.
-                        let own = name == "Zotero" && self.zotero.borrow().account.is_some();
-                        let remade = &self.server.lock().unwrap().remade;
+                        // Zotero's own sync is between Zotero and zotero.org alone. Zinc shows what Zotero has,
+                        // also a paper that zotero.org dropped from a remade folder without telling.
+                        let own = self.zotero.borrow().account.is_some();
+                        let mut remade = self.server.lock().unwrap().remade.clone();
+                        if name == "Zinc" {
+                            let lists = |side: &BTreeMap<String, Value>, c: &String| {
+                                let list = side.get(key).and_then(|d| d.get("collections")?.as_array());
+                                list.is_some_and(|l| l.contains(&json!(c)))
+                            };
+                            remade.retain(|c| lists(&zotero, c) && !lists(&server, c));
+                        }
                         let seen = |side: &BTreeMap<String, Value>| {
                             let mut data = side.get(key).cloned();
                             if own && let Some(list) = data.as_mut().and_then(|d| d.get_mut("collections")?.as_array_mut()) {
@@ -929,12 +937,19 @@ fn seeds(n: u64) -> impl Iterator<Item = (u64, Option<i64>)> {
     (from..=to).flat_map(|seed| [(seed, Some(USER)), (seed, None)])
 }
 
+/// Runs every history, also after one that fails, so that a long run names all of them.
+fn each_history(n: u64, run: impl Fn(u64, Option<i64>)) {
+    let fails = |(seed, account): &(u64, Option<i64>)| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(*seed, *account))).is_err()
+    };
+    let failed: Vec<_> = seeds(n).filter(fails).collect();
+    assert!(failed.is_empty(), "{} histories failed: {failed:?}", failed.len());
+}
+
 /// Each side has a field and a tag of its own, so no edit contradicts another: all must survive.
 #[test]
 fn edits_on_all_three_sides_all_survive() {
-    for (seed, account) in seeds(25) {
-        no_edit_is_lost(World::new(seed * 7919, account), seed, account);
-    }
+    each_history(25, |seed, account| no_edit_is_lost(World::new(seed * 7919, account), seed, account));
 }
 
 fn no_edit_is_lost(mut world: World, seed: u64, account: Option<i64>) {
@@ -982,9 +997,7 @@ fn no_edit_is_lost(mut world: World, seed: u64, account: Option<i64>) {
 /// Anything goes, including contradictions, trash and deletions: all three must still agree.
 #[test]
 fn any_mix_of_changes_ends_with_three_equal_libraries() {
-    for (seed, account) in seeds(40) {
-        all_three_agree(World::new(seed * 104_729, account), seed, account);
-    }
+    each_history(40, |seed, account| all_three_agree(World::new(seed * 104_729, account), seed, account));
 }
 
 fn all_three_agree(mut world: World, seed: u64, account: Option<i64>) {
