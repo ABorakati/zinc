@@ -21,6 +21,8 @@ pub mod upgrade_window;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod win_native;
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod window_check;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod window_frame;
 pub mod window_open;
 

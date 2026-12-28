@@ -5700,7 +5700,8 @@ impl ZincApp {
                 word_port_active,
                 tooltip: crate::tray::format_tray_tooltip(zotero_port_active, word_port_active),
             };
-            match crate::tray::SystemTrayHandle::start(initial_status) {
+            let news = self.state.read(cx).window_news();
+            match crate::tray::SystemTrayHandle::start(initial_status, news) {
                 Ok(handle) => {
                     self.tray = Some(handle);
                     self.last_tray_ports = Some((zotero_port_active, word_port_active));
@@ -5780,8 +5781,10 @@ impl ZincApp {
                     .is_none_or(|h| h.shortcut() != hk_shortcut);
                 if need_restart {
                     self.stop_global_hotkey();
-                    self.global_hotkey =
-                        Some(crate::global_hotkey::GlobalHotkeyHandle::start(&hk_shortcut));
+                    self.global_hotkey = Some(crate::global_hotkey::GlobalHotkeyHandle::start(
+                        &hk_shortcut,
+                        self.state.read(cx).window_news(),
+                    ));
                 }
                 if let Some(ref hk) = self.global_hotkey {
                     let status_text = hk.status().summary();

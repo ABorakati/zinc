@@ -35,6 +35,9 @@ use std::thread::{self, JoinHandle};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(not(target_arch = "wasm32"))]
+use zn_engine_ctl::engine_activity::EngineActivity;
+
 /// Default background scan cadence for watched folders.
 pub const DEFAULT_WATCH_POLL_INTERVAL: Duration = Duration::from_millis(750);
 
@@ -534,6 +537,8 @@ struct SharedState {
     /// Per-file settle state across poll ticks.
     pending: HashMap<PathBuf, PendingSettle>,
     stopped: bool,
+    /// Told about every file that is ready.
+    activity: Option<Arc<EngineActivity>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -613,6 +618,7 @@ impl WatchedFolderService {
                 scan_now: None,
                 pending: HashMap::new(),
                 stopped: false,
+                activity: None,
             }),
             Condvar::new(),
         ));
@@ -625,6 +631,12 @@ impl WatchedFolderService {
         };
         svc.ensure_thread_running();
         svc
+    }
+
+    /// Tells `activity` when files are ready to import.
+    pub(crate) fn tell(&self, activity: Arc<EngineActivity>) {
+        let (lock, _) = &*self.shared;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).activity = Some(activity);
     }
 
     fn ensure_thread_running(&mut self) {
@@ -1113,6 +1125,9 @@ fn watcher_loop(
                 file_action: folder.file_action,
                 auto_retrieve_metadata: folder.auto_retrieve_metadata,
             });
+            if let Some(activity) = &st.activity {
+                activity.tell();
+            }
         }
     }
 }

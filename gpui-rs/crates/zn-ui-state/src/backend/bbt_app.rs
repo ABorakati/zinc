@@ -143,6 +143,11 @@ pub struct BbtAppState {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl BbtAppState {
+    /// Whether keys are being made or refreshed for the whole library.
+    pub(crate) fn makes_keys(&self) -> bool {
+        self.refreshing_keys || self.backfill_rx.is_some()
+    }
+
     pub(crate) fn invalidate_caches(&mut self) {
         self.cached_has_auto_exports = None;
         self.cached_auto_pin_enabled = None;

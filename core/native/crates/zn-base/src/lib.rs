@@ -6,3 +6,4 @@ pub mod schema_l10n;
 pub mod traits;
 pub mod types;
 pub mod util;
+pub mod wake_signal;

@@ -1,8 +1,10 @@
 //! What keeps an on-demand engine (`--serve --on-demand`) running.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+use zn_base::wake_signal::WakeSignal;
 
 /// When the engine last did something, and how many things it is doing now.
 ///
@@ -14,6 +16,8 @@ pub struct EngineActivity {
     /// Milliseconds after `origin`.
     last: AtomicU64,
     holds: AtomicUsize,
+    /// Wakes the loop that looks at what the servers and watchers leave for it.
+    news: OnceLock<Arc<WakeSignal>>,
 }
 
 impl Default for EngineActivity {
@@ -22,6 +26,7 @@ impl Default for EngineActivity {
             origin: Instant::now(),
             last: AtomicU64::new(0),
             holds: AtomicUsize::new(0),
+            news: OnceLock::new(),
         }
     }
 }
@@ -37,7 +42,20 @@ impl EngineActivity {
     #[must_use = "the engine is only busy while the hold is alive"]
     pub fn hold(self: &Arc<Self>) -> BusyHold {
         self.holds.fetch_add(1, Ordering::SeqCst);
+        self.tell();
         BusyHold(Arc::clone(self))
+    }
+
+    /// Raises `news` from now on whenever something begins or ends. Only the first call counts.
+    pub fn tell_with(&self, news: Arc<WakeSignal>) {
+        let _ = self.news.set(news);
+    }
+
+    /// Wakes the loop that looks at what the servers and watchers leave for it.
+    pub fn tell(&self) {
+        if let Some(news) = self.news.get() {
+            news.raise();
+        }
     }
 
     /// Time since the last activity ended; zero while something is held.
@@ -60,6 +78,7 @@ impl Drop for BusyHold {
         // The clock restarts before the hold ends, so no reader sees the old idle time.
         self.0.touch();
         self.0.holds.fetch_sub(1, Ordering::SeqCst);
+        self.0.tell();
     }
 }
 
@@ -84,5 +103,18 @@ mod tests {
         assert!(activity.idle_for() >= Duration::from_millis(50));
         activity.touch();
         assert!(activity.idle_for() < Duration::from_millis(50));
+    }
+
+    #[test]
+    fn a_request_wakes_the_loop_when_it_begins_and_when_it_ends() {
+        let activity = Arc::new(EngineActivity::default());
+        let news = Arc::new(WakeSignal::default());
+        activity.tell_with(Arc::clone(&news));
+        let seen = news.seen();
+        let hold = activity.hold();
+        let begun = news.seen();
+        assert_ne!(begun, seen);
+        drop(hold);
+        assert_ne!(news.seen(), begun);
     }
 }

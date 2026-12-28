@@ -14,8 +14,7 @@
 //! re-arms intervals, and a plugin that is stopped or fails loses every timer.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::task::{Context, Poll, Waker};
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use serde_json::{json, Value};
@@ -430,47 +429,7 @@ fn normalize_wit_enum(raw: &str) -> String {
 
 /// Tells the app's event pump that there is something new for it: a timer, a queued event, a
 /// call that has to wait, or a failure. The pump sleeps until then.
-#[derive(Debug, Default)]
-pub struct PumpSignal(Mutex<PumpSignalState>);
-
-#[derive(Debug, Default)]
-struct PumpSignalState {
-    version: u64,
-    pump: Option<Waker>,
-}
-
-impl PumpSignal {
-    fn lock(&self) -> std::sync::MutexGuard<'_, PumpSignalState> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Wakes the pump, or advances the generation so the next [`Self::poll_since`] returns ready.
-    pub fn raise(&self) {
-        let pump = {
-            let mut state = self.lock();
-            state.version = state.version.wrapping_add(1);
-            state.pump.take()
-        };
-        if let Some(pump) = pump {
-            pump.wake();
-        }
-    }
-
-    /// Returns the current signal generation, to pass to [`Self::poll_since`] after running work.
-    pub fn seen(&self) -> u64 {
-        self.lock().version
-    }
-
-    /// Ready once the signal has been raised since `seen`. Only one pump can wait at a time.
-    pub fn poll_since(&self, seen: u64, cx: &mut Context<'_>) -> Poll<()> {
-        let mut state = self.lock();
-        if state.version != seen {
-            return Poll::Ready(());
-        }
-        state.pump = Some(cx.waker().clone());
-        Poll::Pending
-    }
-}
+pub use zn_base::wake_signal::WakeSignal as PumpSignal;
 
 /// The event bus: subscriptions, timers, failures and the queue of pending events.
 #[derive(Debug)]
@@ -1211,6 +1170,8 @@ fn event_is_from(event: &Value, plugin: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::task::{Context, Waker};
+
     use super::*;
 
     fn hook_event(plugin: &str) -> PluginEvent {

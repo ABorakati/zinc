@@ -16,6 +16,9 @@ use std::time::Duration;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::SystemTime;
 
+#[cfg(not(target_arch = "wasm32"))]
+use zn_engine_ctl::engine_activity::EngineActivity;
+
 /// Default polling interval for external SQLite database modifications.
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -206,6 +209,7 @@ impl DbChangeWatcher {
             interval,
             Arc::new(AtomicUsize::new(0)),
             Arc::new(AtomicU64::new(0)),
+            Arc::default(),
         )
     }
 
@@ -214,12 +218,14 @@ impl DbChangeWatcher {
         db_path: PathBuf,
         interval: Duration,
         state: &DbSelfWriteState,
+        activity: Arc<EngineActivity>,
     ) -> Self {
         let watcher = Self::start_with_leases(
             db_path,
             interval,
             Arc::clone(&state.leases),
             Arc::clone(&state.epoch),
+            activity,
         );
         state.bind_watcher(Some(Arc::clone(&watcher.shared)));
         watcher
@@ -230,6 +236,7 @@ impl DbChangeWatcher {
         interval: Duration,
         leases: Arc<AtomicUsize>,
         epoch: Arc<AtomicU64>,
+        activity: Arc<EngineActivity>,
     ) -> Self {
         let wal_path = wal_path_for(&db_path);
         let initial = snapshot_db(&db_path, &wal_path);
@@ -250,6 +257,7 @@ impl DbChangeWatcher {
             .name("zn-db-watcher".to_owned())
             .spawn(move || {
                 let (lock, cvar) = &*stop_bg;
+                let mut untold = false;
                 loop {
                     let guard = match lock.lock() {
                         Ok(g) => g,
@@ -267,6 +275,10 @@ impl DbChangeWatcher {
                     }
                     drop(guard);
 
+                    // Not at once: a change can turn out to be Zinc's own a moment later.
+                    if std::mem::take(&mut untold) && shared_bg.changed.load(Ordering::Acquire) {
+                        activity.tell();
+                    }
                     let epoch_before = shared_bg.epoch.load(Ordering::Acquire);
                     if shared_bg.leases.load(Ordering::Acquire) > 0 {
                         continue;
@@ -281,6 +293,7 @@ impl DbChangeWatcher {
                         if *last != current {
                             *last = current;
                             shared_bg.changed.store(true, Ordering::Release);
+                            untold = true;
                         }
                     }
                 }

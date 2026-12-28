@@ -10,6 +10,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use zn_base::wake_signal::WakeSignal;
+
 /// User-triggered actions emitted by the platform system tray icon or context menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
@@ -43,15 +45,18 @@ pub fn format_tray_tooltip(zotero_port_active: bool, word_port_active: bool) -> 
 
 struct SharedTrayState {
     commands: Mutex<Vec<TrayCommand>>,
+    /// Raised for every command.
+    news: Arc<WakeSignal>,
     status: Mutex<TrayStatus>,
     active: AtomicBool,
     stop: AtomicBool,
 }
 
 impl SharedTrayState {
-    fn new(initial_status: TrayStatus) -> Self {
+    fn new(initial_status: TrayStatus, news: Arc<WakeSignal>) -> Self {
         Self {
             commands: Mutex::new(Vec::new()),
+            news,
             status: Mutex::new(initial_status),
             active: AtomicBool::new(false),
             stop: AtomicBool::new(false),
@@ -59,8 +64,8 @@ impl SharedTrayState {
     }
 
     fn push_command(&self, cmd: TrayCommand) {
-        let mut guard = self.commands.lock().unwrap_or_else(|e| e.into_inner());
-        guard.push(cmd);
+        self.commands.lock().unwrap_or_else(|e| e.into_inner()).push(cmd);
+        self.news.raise();
     }
 
     fn drain_commands(&self) -> Vec<TrayCommand> {
@@ -102,8 +107,9 @@ pub struct SystemTrayHandle {
 impl SystemTrayHandle {
     /// Start the platform system tray icon on a background thread.
     /// Returns `Ok(handle)` if started, or `Err(reason)` if the desktop environment has no tray.
-    pub fn start(initial_status: TrayStatus) -> anyhow::Result<Self> {
-        let shared = Arc::new(SharedTrayState::new(initial_status));
+    /// Raises `news` for every command.
+    pub fn start(initial_status: TrayStatus, news: Arc<WakeSignal>) -> anyhow::Result<Self> {
+        let shared = Arc::new(SharedTrayState::new(initial_status, news));
 
         #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
         let backend = linux::start(Arc::clone(&shared))?;
@@ -1512,7 +1518,7 @@ mod tests {
             zotero_port_active: true,
             word_port_active: true,
             tooltip: format_tray_tooltip(true, true),
-        });
+        }, Arc::default());
 
         assert!(state.drain_commands().is_empty());
 
@@ -1537,7 +1543,7 @@ mod tests {
             zotero_port_active: false,
             word_port_active: false,
             tooltip: format_tray_tooltip(false, false),
-        });
+        }, Arc::default());
         assert_eq!(state.current_tooltip(), format_tray_tooltip(false, false));
 
         let next = format_tray_tooltip(true, false);
@@ -1561,7 +1567,7 @@ mod tests {
             zotero_port_active: true,
             word_port_active: true,
             tooltip: tooltip.clone(),
-        }));
+        }, Arc::default()));
         let menu = linux::DbusMenu {
             shared: Arc::clone(&state),
             revision: Arc::new(AtomicU32::new(1)),
@@ -1666,7 +1672,7 @@ mod tests {
             zotero_port_active: true,
             word_port_active: true,
             tooltip: format_tray_tooltip(true, true),
-        }));
+        }, Arc::default()));
         let menu = linux::DbusMenu {
             shared: Arc::clone(&state),
             revision: Arc::new(AtomicU32::new(1)),
