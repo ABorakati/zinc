@@ -269,3 +269,40 @@ fn resetting_the_layout_puts_every_section_back_in_the_default_order(cx: &mut Te
     let app2 = r.cx.update(|_, cx| cx.new(|cx| ZincApp::new(st2, cx)));
     assert_eq!(r.cx.read(|cx| app2.read(cx).test_layout()), default_layout());
 }
+
+#[gpui::test]
+fn a_click_on_an_attachment_scrolls_the_panel_of_the_files(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let main = r.cx.read(|cx| {
+        let detail = r.state.read(cx).selected_detail.clone().expect("the item");
+        zn_ui_state::attachment_kind::primary_attachment(&detail.children).expect("the main file").key.clone()
+    });
+    let db = r.fixture.open_db().expect("db");
+    for n in 0..30 {
+        let link = json!({
+            "itemType": "attachment", "parentItem": seed_keys::ITEM_LANCET, "linkMode": "linked_url",
+            "title": format!("Link {n}"), "url": format!("https://example.org/{n}"),
+        });
+        let options = zn_db::db::items::CreateItemOptions { key: Some(format!("LINKS{n:03}")), now_iso: None };
+        zn_db::db::items::create_item(&db, link.as_object().unwrap(), Some(1), options).expect("link");
+    }
+    r.state.update(r.cx, |s, cx| {
+        s.load_selected_detail_sync();
+        cx.notify();
+    });
+    r.drop_below_item_list(Attachments);
+    let panel = r.panel(Attachments).expect("the panel");
+    let mut scrolled_to = |key: &str| {
+        r.state.update(r.cx, |s, cx| {
+            s.pending_section_jump = Some((seed_keys::ITEM_LANCET.to_owned(), "attachments".into()));
+            s.pending_attachment_jump = Some(key.to_owned());
+            cx.notify();
+        });
+        for _ in 0..4 {
+            r.settle();
+        }
+        r.cx.read(|cx| panel.read(cx).test_panel_scroll_y())
+    };
+    assert!(scrolled_to("LINKS009") > 100.);
+    assert_eq!(scrolled_to(&main), 0., "the first one shows the beginning");
+}

@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -120,9 +120,9 @@ pub(crate) enum PreviewState {
     /// Being prepared in the background.
     Loading,
     /// A PDF: every page's size is known, the pages themselves are drawn as they are scrolled to.
-    Pdf { doc: Arc<PdfDoc>, size: u64 },
+    Pdf { doc: Arc<PdfDoc>, size: u64, modified: Option<SystemTime> },
     /// A picture file.
-    Image { path: PathBuf, size: u64 },
+    Image { path: PathBuf, size: u64, modified: Option<SystemTime> },
     /// A file Zinc does not draw (or cannot): name, type and size only.
     Card { kind: AttachmentKind, size: Option<u64> },
     /// The file is not on disk.
@@ -412,6 +412,11 @@ pub(crate) struct AttachmentPreviews {
     pending: HashSet<String>,
     /// Previews kept from before another item was selected. Their files are looked at again when they are shown.
     recheck: HashSet<String>,
+    /// The files without a preview that were looked for since the item was selected, and those that are not there.
+    later_files: HashSet<String>,
+    later_missing: HashSet<String>,
+    /// Counts the selected items, so that an answer for an earlier one is ignored.
+    later_epoch: u64,
     /// Drawn PDF pages.
     pages: HashMap<PageKey, Arc<RenderImage>>,
     /// Evicted, replaced, or cleared page textures waiting to be dropped from the GPU atlas.
@@ -446,6 +451,9 @@ impl Default for AttachmentPreviews {
             files_revision: 0,
             pending: HashSet::new(),
             recheck: HashSet::new(),
+            later_files: HashSet::new(),
+            later_missing: HashSet::new(),
+            later_epoch: 0,
             pages: HashMap::new(),
             pending_gpu_drops: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -1049,11 +1057,22 @@ impl AttachmentPreviews {
         self.entries.clear();
         self.pending.clear();
         self.recheck.clear();
+        self.later_files.clear();
+        self.later_missing.clear();
+        self.later_epoch += 1;
         *self.header_layout.borrow_mut() = None;
         self.evict_pages_not_in_entries();
         #[cfg(not(target_arch = "wasm32"))]
         self.page_queue.reset_item();
         true
+    }
+
+    /// Whether Zinc looked for the file of an attachment and did not find it.
+    fn is_gone(&self, att_key: &str) -> bool {
+        match self.entries.get(att_key) {
+            Some(state) => matches!(state, PreviewState::Missing),
+            None => self.later_missing.contains(att_key),
+        }
     }
 
     /// Whether the file of an attachment has to be read, or looked at again.
@@ -1072,6 +1091,9 @@ impl AttachmentPreviews {
             self.entries.clear();
         }
         self.recheck = self.entries.keys().cloned().collect();
+        self.later_files.clear();
+        self.later_missing.clear();
+        self.later_epoch += 1;
         *self.header_layout.borrow_mut() = None;
         self.strips_in_view.borrow_mut().clear();
         self.pointer_on_strip.borrow_mut().take();
@@ -1097,7 +1119,7 @@ fn load_preview(path: Option<String>, kind: AttachmentKind) -> PreviewState {
     if !meta.is_file() {
         return PreviewState::Missing;
     }
-    let size = meta.len();
+    let (size, modified) = (meta.len(), meta.modified().ok());
     let path_buf = PathBuf::from(&path);
     match kind {
         AttachmentKind::Pdf if size <= MAX_PDF_BYTES => {
@@ -1107,18 +1129,19 @@ fn load_preview(path: Option<String>, kind: AttachmentKind) -> PreviewState {
                 Some(sizes) => PreviewState::Pdf {
                     doc: Arc::new(PdfDoc { path: path_buf, sizes }),
                     size,
+                    modified,
                 },
                 None => PreviewState::Card { kind, size: Some(size) },
             }
         }
-        AttachmentKind::Image => PreviewState::Image { path: path_buf, size },
+        AttachmentKind::Image => PreviewState::Image { path: path_buf, size, modified },
         _ => PreviewState::Card { kind, size: Some(size) },
     }
 }
 
 impl ItemPaneView {
     /// Read the file of an attachment in the background and show its preview. A preview from an earlier visit stays
-    /// if the file still has the same size.
+    /// if the file still has the same size and modification time.
     #[cfg(not(target_arch = "wasm32"))]
     fn load_attachment_preview(&mut self, key: String, path: Option<String>, kind: AttachmentKind, cx: &mut Context<Self>) {
         let previews = &mut self.attachment_previews;
@@ -1126,15 +1149,15 @@ impl ItemPaneView {
         previews.recheck.remove(&key);
         let revision = previews.files_revision;
         let known = match previews.entries.get(&key) {
-            Some(PreviewState::Pdf { size, .. } | PreviewState::Image { size, .. }) => Some(*size),
+            Some(PreviewState::Pdf { size, modified, .. } | PreviewState::Image { size, modified, .. }) => Some((*size, *modified)),
             _ => None,
         };
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let state = cx
                 .background_executor()
                 .spawn(async move {
-                    let size = path.as_ref().and_then(|p| std::fs::metadata(p).ok()).filter(|m| m.is_file()).map(|m| m.len());
-                    let same = known.is_some() && size == known;
+                    let meta = path.as_ref().and_then(|p| std::fs::metadata(p).ok()).filter(|m| m.is_file());
+                    let same = known.is_some() && meta.map(|m| (m.len(), m.modified().ok())) == known;
                     (!same).then(|| load_preview(path, kind))
                 })
                 .await;
@@ -1146,10 +1169,18 @@ impl ItemPaneView {
                 }
                 previews.pending.remove(&key);
                 let Some(state) = state else {
+                    // The preview was dropped in the meantime: the next draw reads the file.
+                    if !previews.entries.contains_key(&key) {
+                        cx.notify();
+                    }
                     return;
                 };
-                if previews.entries.remove(&key).is_some() {
+                if let Some(old) = previews.entries.remove(&key) {
                     previews.evict_pages_not_in_entries();
+                    // GPUI keeps the picture of a path.
+                    if let PreviewState::Image { path, .. } = old {
+                        gpui::ImageSource::from(path).remove_asset(cx);
+                    }
                 }
                 previews.entries.insert(key, state);
                 cx.notify();
@@ -1262,6 +1293,35 @@ impl ItemPaneView {
         }
     }
 
+    /// The files after the first `MAX_PREVIEWS` have no preview. Only look whether they are there.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn look_for_later_files(&mut self, mut keys: Vec<String>, cx: &mut Context<Self>) {
+        keys.retain(|key| self.attachment_previews.later_files.insert(key.clone()));
+        let files: Vec<_> = keys
+            .into_iter()
+            .filter_map(|key| resolve_attachment_path_and_url(self, &key, cx).0.map(|path| (key, path)))
+            .collect();
+        if files.is_empty() {
+            return;
+        }
+        let epoch = self.attachment_previews.later_epoch;
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let gone: Vec<String> = cx
+                .background_executor()
+                .spawn(async move {
+                    files.into_iter().filter(|(_, path)| !std::path::Path::new(path).is_file()).map(|(key, _)| key).collect()
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.attachment_previews.later_epoch == epoch && !gone.is_empty() {
+                    view.attachment_previews.later_missing.extend(gone);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Start making the previews of the selected item's attachments that are not made yet.
     pub(crate) fn ensure_attachment_previews(
         &mut self,
@@ -1277,6 +1337,8 @@ impl ItemPaneView {
         zn_ui_state::attachment_kind::put_main_file_first(&mut atts);
         // The same files as in `render_attachments_section`.
         atts.retain(|c| c.link_mode.as_deref() != Some("linked_url"));
+        #[cfg(not(target_arch = "wasm32"))]
+        self.look_for_later_files(atts.iter().skip(MAX_PREVIEWS).map(|a| a.key.clone()).collect(), cx);
         atts.truncate(MAX_PREVIEWS);
         let keys: Vec<String> = atts.iter().map(|a| a.key.clone()).collect();
         for att in atts {
@@ -1543,9 +1605,6 @@ fn attachment_heading(
     let (path, url) = resolve_attachment_path_and_url(view, &att.key, cx);
     let missing = is_missing(view, att, &path);
 
-    // A saved web page without its file opens at its address.
-    let is_page = zn_ui_theme::is_web_snapshot_content_type(att.content_type.as_deref().unwrap_or(""));
-    let can_open = if is_url { url.is_some() } else { !missing || (is_page && url.is_some()) };
     let open = if is_url {
         url.map_or(MenuAction::Noop, |url| MenuAction::Extra(ExtraAction::OpenUrl(url)))
     } else {
@@ -1567,7 +1626,7 @@ fn attachment_heading(
     let mut menu = vec![entry(
         "Open",
         if is_url { "external-link" } else { crate::util::reader_button_icon(att) },
-        !can_open,
+        matches!(open, MenuAction::Noop),
         open,
     )];
     if !is_url {
@@ -1583,6 +1642,8 @@ fn attachment_heading(
             menu.push(entry("Copy into Zinc", "file-input", missing, MenuAction::ConvertAttachmentToStored(keys)));
         }
     }
+
+    let (menu_key, menu_parent) = (att.key.clone(), parent_key.to_owned());
 
     let badge = |text: &'static str, bg: gpui::Hsla, color: gpui::Hsla| {
         div()
@@ -1659,8 +1720,15 @@ fn attachment_heading(
                             cx.stop_propagation();
                             let at = ev.position();
                             let at = gpui::point((at.x - px(196.)).max(px(8.)), at.y + px(12.));
-                            let menu = menu.clone();
-                            this.state.update(cx, |s, cx| s.open_popup_menu(at, 220.0, menu, cx));
+                            let mut menu = menu.clone();
+                            this.state.update(cx, |s, cx| {
+                                if missing
+                                    && let Some(PopupMenuItem::Action { disabled, .. }) = menu.first_mut()
+                                {
+                                    *disabled = !s.opens_without_file(&menu_key, &menu_parent);
+                                }
+                                s.open_popup_menu(at, 220.0, menu, cx);
+                            });
                         })),
                 ),
         )
@@ -1678,7 +1746,7 @@ fn open_tooltip(att: &ChildSummary) -> impl Fn(&mut gpui::Window, &mut gpui::App
 /// Whether the file of an attachment is not on this computer.
 fn is_missing(view: &ItemPaneView, att: &ChildSummary, path: &Option<String>) -> bool {
     att.link_mode.as_deref() != Some("linked_url")
-        && (matches!(view.attachment_previews.state(&att.key), Some(PreviewState::Missing))
+        && (view.attachment_previews.is_gone(&att.key)
             || !(att.has_file || path.is_some()))
 }
 
@@ -1692,7 +1760,7 @@ pub(crate) fn render_attachment_card(
     cx: &mut Context<ItemPaneView>,
 ) -> Div {
     let state = with_preview.then(|| view.attachment_previews.state(&att.key).cloned()).flatten();
-    if let Some(PreviewState::Pdf { doc, size }) = &state {
+    if let Some(PreviewState::Pdf { doc, size, .. }) = &state {
         return render_pdf_card(view, att, doc, *size, parent, theme, cx);
     }
     let (_, url) = resolve_attachment_path_and_url(view, &att.key, cx);

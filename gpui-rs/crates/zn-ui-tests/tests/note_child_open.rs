@@ -72,7 +72,7 @@ fn child_attachment_is_shown(cx: &mut TestAppContext, mode: ViewMode, selector: 
     let fixture = TempLibraryFixture::empty("child-attachment-shown").expect("fixture");
     {
         let db = fixture.open_db().expect("db");
-        let mut add = |key: &str, data: serde_json::Value| {
+        let add = |key: &str, data: serde_json::Value| {
             let options = CreateItemOptions { key: Some(key.into()), now_iso: None };
             create_item(&db, data.as_object().unwrap(), Some(1), options).expect("item");
         };

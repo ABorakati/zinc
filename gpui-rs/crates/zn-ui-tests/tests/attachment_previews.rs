@@ -350,6 +350,83 @@ fn a_replaced_file_gets_a_new_preview_the_next_time(cx: &mut TestAppContext) {
     leave_and_come_back(&mut r);
     r.show_long_pdf();
     assert_eq!(r.strip().3, 3);
+
+    // Also a file of the same size: these pages are half as wide.
+    let before = r.strip().0;
+    let narrow = String::from_utf8(make_pdf(3)).unwrap().replace("612 792", "306 792");
+    fs::write(r._fixture.dir.join("linked-files").join("long.pdf"), narrow).expect("replace the PDF");
+    leave_and_come_back(&mut r);
+    r.show_long_pdf();
+    assert!(r.strip().0 < before, "{} px, before {before} px", r.strip().0);
+}
+
+#[gpui::test]
+fn a_replaced_picture_is_read_again(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let path = r._fixture.dir.join("linked-files").join("figure.png");
+    let source = gpui::Resource::Path(path.clone().into());
+    let width = |r: &mut Rig| {
+        r.settle_n(3);
+        let loaded = r.cx.update(|_, cx| cx.fetch_asset::<gpui::ImgResourceLoader>(&source));
+        let picture = loaded.expect("loaded").expect("a picture");
+        picture.size(0).width.0
+    };
+    assert_eq!(width(&mut r), 1);
+    image::RgbaImage::new(3, 2).save(&path).expect("replace the picture");
+    leave_and_come_back(&mut r);
+    assert_eq!(width(&mut r), 3);
+}
+
+#[gpui::test]
+fn a_file_without_a_preview_is_looked_for_too(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    for i in 0..8 {
+        let name = format!("more{i}.pdf");
+        let path = write_file(&r._fixture, &name, &make_pdf(1));
+        seed_attachment(&r._fixture, &format!("ATTMORE{i}"), "application/pdf", &name, &path);
+    }
+    leave_and_come_back(&mut r);
+    assert!(r.cx.debug_bounds("ip-att-reveal-ATTMORE7").is_some());
+    fs::remove_file(r._fixture.dir.join("linked-files").join("more7.pdf")).expect("delete the PDF");
+    leave_and_come_back(&mut r);
+    assert!(r.cx.debug_bounds("ip-att-main-ATTMORE7").is_some());
+    assert!(r.cx.debug_bounds("ip-att-reveal-ATTMORE7").is_none(), "it is missing");
+    assert!(r.cx.debug_bounds("ip-att-reveal-ATTMORE6").is_some());
+}
+
+#[gpui::test]
+fn a_saved_web_page_without_its_file_opens_at_the_address_of_its_item(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    fs::remove_file(r._fixture.dir.join("linked-files").join("saved.html")).expect("delete the page");
+    let open_is_on = |r: &mut Rig| {
+        leave_and_come_back(r);
+        let more = r.show("ip-att-more-ATTWEB01");
+        r.cx.simulate_click(more, Modifiers::default());
+        let menu = r.state.update(r.cx, |s, _| s.open_menu.take()).expect("the menu");
+        matches!(&menu.items[0], PopupMenuItem::Action { label, disabled: false, .. } if label == "Open")
+    };
+    let set = |r: &Rig, sql: &str| {
+        r._fixture.open_db().expect("db").execute(sql, &[text(PARENT)]).expect("update");
+    };
+    set(&r, "UPDATE items SET data = json_remove(data, '$.url') WHERE key = ?");
+    assert!(!open_is_on(&mut r), "no address");
+    set(&r, "UPDATE items SET data = json_set(data, '$.url', 'https://example.org/article') WHERE key = ?");
+    assert!(open_is_on(&mut r), "the address of the item");
+    // Without a type, the name of the file tells that it is a web page.
+    set(&r, "UPDATE attachments SET content_type = NULL WHERE item_key = 'ATTWEB01' AND ? != ''");
+    assert!(open_is_on(&mut r), "a page without a type");
+}
+
+#[gpui::test]
+fn a_held_attachment_that_is_removed_is_let_go(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let held = |r: &Rig| r.cx.read(|cx| r.view.read(cx).test_held_attachment());
+    jump_to(&mut r, "ATTWEB01");
+    assert_eq!(held(&r).as_deref(), Some("ATTWEB01"));
+    r.state.update(r.cx, |s, cx| s.run_menu_action(MenuAction::MoveItemsToTrash(vec!["ATTWEB01".into()]), cx));
+    r.settle_n(4);
+    assert!(r.cx.debug_bounds("ip-att-main-ATTWEB01").is_none(), "it is in the trash");
+    assert_eq!(held(&r), None);
 }
 
 /// What a click on an attachment below the item in the list asks the pane for.

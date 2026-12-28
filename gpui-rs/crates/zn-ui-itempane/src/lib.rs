@@ -1550,6 +1550,23 @@ impl ItemPaneView {
         }
         *self.held_attachment.borrow_mut() = later.then_some(key);
         self.held_attachment_top.set(None);
+        if !later && self.only_section.is_some() {
+            self.panel_scroll.set_offset(gpui::point(px(0.), px(0.)));
+        }
+    }
+
+    /// Stop holding an attachment that is no longer below the item, for example because it was moved to the trash. The
+    /// pane stays where it is.
+    fn release_removed_attachment(&mut self, cx: &gpui::App) {
+        let gone = match (&*self.held_attachment.borrow(), &self.state.read(cx).selected_detail) {
+            (Some(key), Some(detail)) => !detail.children.iter().any(|c| c.key == *key),
+            _ => false,
+        };
+        if gone {
+            self.held_attachment.borrow_mut().take();
+            self.held_attachment_top.set(None);
+            self.section_anchor.borrow_mut().take();
+        }
     }
 
     /// Bring a section to the top for this item.
@@ -2766,6 +2783,7 @@ impl ItemPaneView {
         self.open_pending_title_edit(window, cx);
         self.open_pending_attach_form(window, cx);
         self.open_pending_section_jump(cx);
+        self.release_removed_attachment(cx);
         let theme = cx.global::<ThemeTokens>().clone();
         let elastic = self.elastic.clone();
         let stretch = elastic.frame(self.state.read(cx).elastic_scrolling, window, cx);

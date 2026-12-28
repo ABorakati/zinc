@@ -258,6 +258,16 @@ impl ItemPaneView {
         f32::from(-self.body_scroll.offset().y)
     }
 
+    /// How far down a section in a panel of its own is scrolled, in pixels.
+    pub fn test_panel_scroll_y(&self) -> f32 {
+        f32::from(-self.panel_scroll.offset().y)
+    }
+
+    /// The attachment held at the top.
+    pub fn test_held_attachment(&self) -> Option<String> {
+        self.held_attachment.borrow().clone()
+    }
+
     /// How far down the item pane body can be scrolled, in pixels.
     pub fn test_body_max_scroll_y(&self) -> f32 {
         f32::from(self.body_scroll.max_offset().y)
