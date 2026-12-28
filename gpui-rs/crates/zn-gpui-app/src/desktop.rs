@@ -715,6 +715,9 @@ fn run_headless_daemon(args: ServeArgs) -> ! {
         let started = std::time::Instant::now();
         let left = idle_limit.map(|limit| limit.saturating_sub(services.activity().idle_for()));
         news.wait_since(seen, DAEMON_CHECK.min(left.unwrap_or(DAEMON_CHECK)));
+        if services.handoff_requested() {
+            break;
+        }
         // However many requests come in.
         std::thread::sleep(DAEMON_PAUSE.saturating_sub(started.elapsed()));
     }

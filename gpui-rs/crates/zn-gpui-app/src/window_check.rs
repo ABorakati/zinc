@@ -6,8 +6,8 @@
 
 use std::future::poll_fn;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
@@ -37,7 +37,9 @@ pub(crate) enum Next {
 pub(crate) struct WindowCheck {
     news: Arc<WakeSignal>,
     executor: BackgroundExecutor,
-    last_use: Mutex<Instant>,
+    origin: Instant,
+    /// `0` means unused/expired; otherwise milliseconds since `origin` plus `1`.
+    last_use_ms: AtomicU64,
     /// Nobody uses the app and no work is under way: checking rarely.
     resting: AtomicBool,
 }
@@ -45,25 +47,37 @@ pub(crate) struct WindowCheck {
 impl WindowCheck {
     pub(crate) fn new(news: Arc<WakeSignal>, cx: &App) -> Arc<Self> {
         let executor = cx.background_executor().clone();
+        let origin = executor.now();
         Arc::new(Self {
             news,
-            last_use: Mutex::new(executor.now()),
+            origin,
+            last_use_ms: AtomicU64::new(1),
             executor,
             resting: AtomicBool::new(false),
         })
     }
 
+    fn now_ms(&self, now: Instant) -> u64 {
+        (now.duration_since(self.origin).as_millis() as u64).saturating_add(1)
+    }
+
     /// The app changed or was scrolled: it is in use, so check often for a while.
     pub(crate) fn used(&self) {
-        *self.last_use.lock().unwrap_or_else(PoisonError::into_inner) = self.executor.now();
-        if self.resting.swap(false, Ordering::SeqCst) {
+        let stamp = self.now_ms(self.executor.now());
+        self.last_use_ms.store(stamp, Ordering::Release);
+        if self.resting.load(Ordering::Relaxed) && self.resting.swap(false, Ordering::SeqCst) {
             stall_monitor::set_resting(false);
             self.news.raise();
         }
     }
 
-    fn last_use(&self) -> Instant {
-        *self.last_use.lock().unwrap_or_else(PoisonError::into_inner)
+    fn in_use(&self, now: Instant) -> bool {
+        let last = self.last_use_ms.load(Ordering::Acquire);
+        if last == 0 {
+            return false;
+        }
+        let elapsed_ms = self.now_ms(now).saturating_sub(last);
+        elapsed_ms < IN_USE.as_millis() as u64
     }
 
     /// Runs `check` for as long as the returned task is kept.
@@ -87,7 +101,7 @@ impl WindowCheck {
         let delay = match next {
             Next::Soon => SOON,
             Next::Often => OFTEN,
-            Next::WhenUsed if start.duration_since(self.last_use()) < IN_USE => OFTEN,
+            Next::WhenUsed if self.in_use(start) => OFTEN,
             Next::WhenUsed => RARELY,
         };
         let resting = delay > OFTEN;
@@ -225,7 +239,7 @@ mod tests {
         let times = Rc::new(Cell::new(0));
         let _task = cx.update(|cx| {
             let check = WindowCheck::new(Arc::clone(&news), cx);
-            *check.last_use.lock().unwrap() = check.executor.now() - IN_USE;
+            check.last_use_ms.store(0, Ordering::Release);
             let (news, times) = (Arc::clone(&news), Rc::clone(&times));
             check.run(
                 move |_| {
