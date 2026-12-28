@@ -17,7 +17,7 @@ use zn_db::db::items::{CreateItemOptions, create_item, get_item_detail};
 use zn_db::db::libraries::USER_LIBRARY;
 use zn_ui_itempane::{
     HEADER_DEFAULT_COMPACT_H, HEADER_DEFAULT_EXPANDED_H, HEADER_MINIMAL_THRESHOLD_H,
-    HEADER_STAGE_THRESHOLD_H, ItemPaneView,
+    HEADER_MIN_H, HEADER_STAGE_THRESHOLD_H, ItemPaneView,
 };
 use zn_ui_state::{AppState, ItemPaneHeaderMode};
 use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture, seed_keys};
@@ -2025,6 +2025,122 @@ fn moving_a_section_does_not_scroll_the_body(cx: &mut TestAppContext) {
     }
     assert!(r.section_y("info") > 1.0, "{}", r.section_y("info"));
     assert_eq!(r.scroll_y(), 0.0);
+    assert_eq!(r.active_section(), "abstract");
+}
+
+#[gpui::test]
+fn selecting_a_short_paper_with_a_detached_active_section_shows_top(cx: &mut TestAppContext) {
+    let mut r = uneven_papers_rig(cx, "section-anchor-detached-short");
+    r.click("ip-tab-tags");
+    assert_eq!(r.active_section(), "tags");
+    assert!(r.scroll_y() > 0.0);
+
+    r.state.update(r.cx, |s, cx| {
+        s.detached_sections.push(zn_ui_state::ItemSection::Tags);
+        s.detached_sections.push(zn_ui_state::ItemSection::Notes);
+        s.detached_sections.push(zn_ui_state::ItemSection::Collections);
+        s.detached_sections.push(zn_ui_state::ItemSection::Related);
+        let idx = s.items.iter().position(|it| it.key == "BAREPAPR").expect("item is listed");
+        s.select_item("BAREPAPR".to_owned(), idx, false, false, cx);
+    });
+    for _ in 0..8 {
+        r.settle_window();
+    }
+    assert_eq!(r.scroll_y(), 0.0);
+    assert_eq!(r.cx.read(|cx| r.view.read(cx).test_body_max_scroll_y()), 0.0);
+    assert!(r.section_y("info").abs() <= 1.0, "{}", r.section_y("info"));
+    assert_eq!(r.active_section(), "info");
+}
+
+#[gpui::test]
+fn releasing_scrollbar_outside_window_shrinks_tail_space(cx: &mut TestAppContext) {
+    let mut r = uneven_papers_rig(cx, "section-anchor-scrollbar-release-move");
+    r.show("MIDPAPER");
+    r.click("ip-tab-related");
+    let strip = r.cx.read(|cx| r.view.read(cx).test_body_scrollbar_bounds()).expect("scrollbar");
+    let from = point(strip.center().x, strip.bottom() - px(6.0));
+    r.cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+    r.settle_window();
+    let top = point(strip.center().x, strip.top());
+    r.cx.simulate_mouse_move(top, Some(MouseButton::Left), Modifiers::default());
+    r.settle_window();
+    // Simulate pointer returning with left button already released outside the window.
+    r.cx.simulate_mouse_move(top, None, Modifiers::default());
+    let end = |r: &mut Rig| {
+        for _ in 0..4 {
+            r.settle_window();
+        }
+        r.cx.read(|cx| r.view.read(cx).test_body_max_scroll_y())
+    };
+    let released = end(&mut r);
+    r.wheel(-1.0);
+    let scrolled = end(&mut r);
+    assert!((released - scrolled).abs() <= 1.0, "{released} {scrolled}");
+}
+
+#[gpui::test]
+fn changing_header_mode_with_an_item_switch_clears_kept_header(cx: &mut TestAppContext) {
+    let mut r = uneven_papers_rig(cx, "header-mode-switch-with-item");
+    r.state.update(r.cx, |s, cx| {
+        s.itempane_header_mode = ItemPaneHeaderMode::Expanded;
+        cx.notify();
+    });
+    for _ in 0..4 {
+        r.settle_window();
+    }
+    let from = r.cx.debug_bounds("ip-header-splitter").expect("splitter").center();
+    let to = point(from.x, from.y + px(100.0));
+    r.cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+    r.cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::default());
+    r.cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+    for _ in 0..4 {
+        r.settle_window();
+    }
+    assert!(r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
+
+    r.state.update(r.cx, |s, cx| {
+        s.itempane_header_mode = ItemPaneHeaderMode::Compact;
+        let idx = s.items.iter().position(|it| it.key == "MIDPAPER").expect("item is listed");
+        s.select_item("MIDPAPER".to_owned(), idx, false, false, cx);
+    });
+    for _ in 0..8 {
+        r.settle_window();
+    }
+    assert!(!r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
+    assert_eq!(r.cx.read(|cx| r.view.read(cx).test_header_height()), HEADER_DEFAULT_COMPACT_H);
+}
+
+#[gpui::test]
+fn expanding_preview_in_a_short_pane_does_not_save_a_height(cx: &mut TestAppContext) {
+    let mut r = open_pdf_item_rig(cx, "header-short-pane-expand", 512.0, 460.0);
+    assert!(r.cx.read(|cx| r.view.read(cx).test_pane_size().1) < 464.0);
+    assert!(!r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
+    r.click("ip-header-preview-expand");
+    for _ in 0..8 {
+        r.settle_window();
+    }
+    assert_eq!(r.cx.read(|cx| r.state.read(cx).itempane_header_height), None);
+    let saved = AppState::open(Some(r.fixture.db_path_str().unwrap().to_owned()), false).expect("open library");
+    assert_eq!(saved.itempane_header_height, None);
+}
+
+#[gpui::test]
+fn out_of_range_saved_header_height_is_clamped_on_load(cx: &mut TestAppContext) {
+    let _ = cx;
+    let fixture = TempLibraryFixture::empty("header-height-clamp").expect("empty fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let prefs_file = zn_ui_state::backend::prefs_path().expect("prefs path");
+    if let Some(parent) = prefs_file.parent() {
+        fs::create_dir_all(parent).expect("create prefs dir");
+    }
+    for raw in [-500.0_f32, 10.0_f32] {
+        fs::write(&prefs_file, format!("{{\"itempane_header_height\": {raw}}}")).expect("write prefs");
+        let state = AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false).expect("open library");
+        assert_eq!(state.itempane_header_height, Some(HEADER_MIN_H), "raw={raw}");
+        state.save_prefs_now();
+        let persisted: Value = serde_json::from_str(&fs::read_to_string(&prefs_file).expect("read prefs")).expect("parse prefs");
+        assert_eq!(persisted["itempane_header_height"].as_f64(), Some(HEADER_MIN_H as f64), "raw={raw}");
+    }
 }
 
 #[gpui::test]

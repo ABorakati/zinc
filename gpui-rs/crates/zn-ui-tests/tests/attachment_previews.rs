@@ -716,7 +716,7 @@ fn each_attachment_has_one_card_with_its_own_menu(cx: &mut TestAppContext) {
         let labels: Vec<&str> = entries.iter().map(|e| e.0.as_str()).collect();
         // The files of this test are linked, the one of the fixture is stored.
         let linked = !key.starts_with("ATT0");
-        let expected = ["Open", "Rename File…", "Rename from Metadata", "Copy into Zinc"];
+        let expected = ["Open", "Rename File…", "Rename from Metadata", "Move into Zinc"];
         assert_eq!(labels, expected[..if linked { 4 } else { 3 }], "{key}");
         // Without the file on this computer, the entries are off.
         assert!(entries.iter().all(|e| e.1 == missing), "{key}: {entries:?}");
@@ -752,6 +752,65 @@ fn each_attachment_has_one_card_with_its_own_menu(cx: &mut TestAppContext) {
             other => panic!("{other:?}"),
         }
     });
+}
+
+#[gpui::test]
+fn the_card_menu_hides_file_actions_in_trash_and_disables_them_in_readonly_libraries(
+    cx: &mut TestAppContext,
+) {
+    let mut r = rig(cx);
+    let menu_entries = |r: &mut Rig| -> Vec<(String, bool)> {
+        let more = r.show("ip-att-more-ATTIMG01");
+        r.cx.simulate_click(more, Modifiers::default());
+        r.state.update(r.cx, |s, _| {
+            s.open_menu
+                .take()
+                .expect("the menu")
+                .items
+                .into_iter()
+                .map(|item| match item {
+                    PopupMenuItem::Action { label, disabled, .. } => (label, disabled),
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        })
+    };
+
+    // In the Trash, the file-modifying actions are hidden.
+    r.state.update(r.cx, |s, cx| {
+        s.view = zn_ui_state::LibraryView::Trash;
+        cx.notify();
+    });
+    r.settle_n(2);
+    let trash_entries = menu_entries(&mut r);
+    assert_eq!(trash_entries, vec![("Open".to_owned(), false)]);
+
+    // In a read-only group library, they remain visible but disabled.
+    r.state.update(r.cx, |s, cx| {
+        s.view = zn_ui_state::LibraryView::MyLibrary;
+        s.libraries.push(zn_db::db::libraries::Library {
+            id: 42,
+            library_type: zn_db::db::libraries::LibraryType::Group,
+            group_id: Some(9001),
+            name: "Read-only Group".into(),
+            editable: false,
+            files_editable: false,
+            removed: false,
+        });
+        s.library_id = 42;
+        cx.notify();
+    });
+    r.settle_n(2);
+    let readonly_entries = menu_entries(&mut r);
+    assert_eq!(
+        readonly_entries,
+        vec![
+            ("Open".to_owned(), false),
+            ("Rename File…".to_owned(), true),
+            ("Rename from Metadata".to_owned(), true),
+            ("Move into Zinc".to_owned(), true),
+        ]
+    );
 }
 
 #[gpui::test]
@@ -906,4 +965,28 @@ fn the_main_file_comes_first(cx: &mut TestAppContext) {
     r.settle_n(8);
     let tops = ["ip-att-more-PDFONE", "ip-att-more-PAGE", "ip-att-more-PDFTWO"].map(|id| r.cx.debug_bounds(id).expect(id).top());
     assert!(tops[0] < tops[1] && tops[1] < tops[2], "{tops:?}");
+}
+
+#[gpui::test]
+fn deleting_the_main_file_permanently_puts_the_next_main_file_first(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let db = r._fixture.open_db().expect("open db");
+    db.execute("DELETE FROM items WHERE parent_key = ?1", &[text(PARENT)]).expect("no attachments");
+    drop(db);
+    for (i, (key, kind)) in [("PAGE", "text/html"), ("PDFONE", "application/pdf"), ("PDFTWO", "application/pdf")].iter().enumerate() {
+        let path = write_file(&r._fixture, key, &make_pdf(1));
+        seed_attachment(&r._fixture, key, kind, key, &path);
+        let db = r._fixture.open_db().expect("open db");
+        db.execute("UPDATE items SET date_added = ?1 WHERE key = ?2", &[text(&format!("2026-01-0{}", i + 1)), text(key)]).expect("date");
+    }
+    r.state.update(r.cx, |s, cx| {
+        s.load_selected_detail_sync();
+        s.item_children.clear();
+        s.expanded_items.clear();
+        s.toggle_item_children(PARENT, cx);
+        let order = |s: &AppState| s.item_children[PARENT].iter().map(|c| c.key.clone()).collect::<Vec<_>>();
+        assert_eq!(order(s), ["PDFONE", "PAGE", "PDFTWO"]);
+        s.delete_permanently(&["PDFONE".to_owned()], cx);
+        assert_eq!(order(s), ["PDFTWO", "PAGE"]);
+    });
 }

@@ -578,7 +578,10 @@ impl ItemPaneView {
             self.note_color_panel = NoteColorPanel::None;
             self.expanded_creators = false;
             self.header_authors_expanded = false;
-            self.last_header_mode = cur_mode;
+            if cur_mode != self.last_header_mode {
+                self.last_header_mode = cur_mode;
+                self.kept_header = None;
+            }
             self.header_fit_page = 0;
             self.pointer_on_preview.set(false);
             self.apply_header_size_to_next_item(cx);
@@ -1526,13 +1529,31 @@ impl ItemPaneView {
     /// Hold a section at the top from the next draw on. Every section but the first may need empty space below the
     /// last one for that. The next draw reduces the space to what the section needs.
     fn hold_section(&mut self, id: &str, cx: &gpui::App) {
-        *self.section_anchor.borrow_mut() = Some(id.to_owned());
         self.section_anchor_order = None;
         self.held_attachment.borrow_mut().take();
         self.held_attachment_top.set(None);
         self.body_tail_frozen.set(false);
-        let is_first = self.state.read(cx).item_pane_sections().first().is_some_and(|s| s.id() == id);
-        self.body_tail_space.set(if is_first { 0. } else { self.pane_size.get().1 });
+        let pos = self
+            .state
+            .read(cx)
+            .item_pane_sections()
+            .iter()
+            .position(|s| s.id() == id);
+        match pos {
+            Some(0) => {
+                *self.section_anchor.borrow_mut() = Some(id.to_owned());
+                self.body_tail_space.set(0.);
+            }
+            Some(_) => {
+                *self.section_anchor.borrow_mut() = Some(id.to_owned());
+                self.body_tail_space.set(self.pane_size.get().1);
+            }
+            None => {
+                self.section_anchor.borrow_mut().take();
+                self.body_tail_space.set(0.);
+                self.body_scroll.set_offset(gpui::point(px(0.), px(0.)));
+            }
+        }
     }
 
     /// Hold the card of an attachment at the top, after its section was brought there. For the first attachment the
@@ -2463,6 +2484,12 @@ impl ItemPaneView {
 
     /// The expand button on the preview: show the whole first page of a PDF.
     pub(crate) fn expand_preview(&mut self, cx: &mut Context<Self>) {
+        if self.selected_has_tall_preview(cx)
+            && self.max_header_height() < previews::HEADER_STAGE_THRESHOLD_H
+        {
+            self.header_fit_page = 0;
+            return;
+        }
         self.header_expanded_height = previews::HEADER_DEFAULT_EXPANDED_H;
         self.expand_top_pane(cx);
         self.keep_header_size(false, true);
@@ -2470,7 +2497,7 @@ impl ItemPaneView {
             let s = self.state.read(cx);
             s.selected_detail.as_ref().is_some_and(|d| self.header_preview_pdf_layout(d).is_some())
         };
-        self.header_fit_page = if has_page { 4 } else { 0 };
+        self.header_fit_page = if self.header_preview_expanded && has_page { 4 } else { 0 };
         self.header_fit_page_index = 0;
         self.save_chosen_header_height(cx);
     }
@@ -2479,7 +2506,10 @@ impl ItemPaneView {
     /// or all authors are shown: the top part then has the height of its content, and says nothing about the page.
     fn header_height_for_page(&self, page: usize, cx: &gpui::App) -> Option<f32> {
         let s = self.state.read(cx);
-        if self.header_authors_expanded || s.editing_field.as_deref() == Some("header:title") {
+        if !self.header_preview_expanded
+            || self.header_authors_expanded
+            || s.editing_field.as_deref() == Some("header:title")
+        {
             return None;
         }
         let (_, layout) = self.header_preview_pdf_layout(s.selected_detail.as_ref()?)?;
@@ -2862,6 +2892,7 @@ impl ItemPaneView {
                             None,
                             theme.muted_foreground,
                             move |_, _| release_by_bar(),
+                            || {},
                         ))
                 }
                 _ => render_section_panel_hint(only, multi_count > 1, &theme),
@@ -2881,6 +2912,7 @@ impl ItemPaneView {
 
                 if self.section_anchor_order.as_ref().is_some_and(|before| *before != order) {
                     self.section_anchor.borrow_mut().take();
+                    self.scroll_spy_last_y.set(None);
                 }
                 self.section_anchor_order = Some(order.clone());
                 // Again in every frame, because what is above the section can change its height.
@@ -3028,6 +3060,10 @@ impl ItemPaneView {
                                 tail_frozen.set(true);
                                 elastic.reset();
                             }
+                        },
+                        {
+                            let tail_frozen = Rc::clone(&self.body_tail_frozen);
+                            move || tail_frozen.set(false)
                         },
                     )))
             }
@@ -3883,7 +3919,7 @@ mod pane_tests {
         state.update(cx, |s, cx| {
             let items = s.open_menu.take().expect("the menu").items;
             let action = items.into_iter().find_map(|item| match item {
-                zn_ui_state::PopupMenuItem::Action { label, action, .. } if label == "Copy into Zinc" => Some(action),
+                zn_ui_state::PopupMenuItem::Action { label, action, .. } if label == "Move into Zinc" => Some(action),
                 _ => None,
             });
             s.run_menu_action(action.expect("the entry"), cx);

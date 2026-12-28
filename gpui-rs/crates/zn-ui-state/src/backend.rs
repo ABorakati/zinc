@@ -1498,7 +1498,11 @@ impl AppState {
             sidebar_width: prefs.sidebar_width,
             itempane_width: prefs.itempane_width,
             itempane_header_mode: prefs.itempane_header_mode,
-            itempane_header_height: prefs.itempane_header_height.filter(|h| h.is_finite()),
+            itempane_header_height: prefs
+                .itempane_header_height
+                .filter(|h| h.is_finite())
+                // Match zn-ui-itempane's HEADER_MIN_H.
+                .map(|h| h.max(110.0)),
             collections_fraction: 0.62,
             library_section_open: prefs.library_section_open,
             collections_section_open: prefs.collections_section_open,

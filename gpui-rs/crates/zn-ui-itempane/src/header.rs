@@ -1041,6 +1041,7 @@ pub fn render_header(
         Some(Rc::clone(&view.header_scrollbar_bounds)),
         theme.muted_foreground,
         |_, _| {},
+        || {},
     );
 
     let mut root = div()
@@ -2180,9 +2181,11 @@ pub(crate) fn pane_vertical_scrollbar(
     recorded_bounds: Option<Rc<RefCell<Option<Bounds<Pixels>>>>>,
     ink: Hsla,
     on_scroll: impl Fn(&mut Window, &mut App) + 'static,
+    on_end: impl Fn() + 'static,
 ) -> AnyElement {
     let handle = handle.clone();
     let on_scroll: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(on_scroll);
+    let on_end: Rc<dyn Fn()> = Rc::new(on_end);
     canvas(
         move |_, window, _| {
             let bounds = handle.bounds();
@@ -2270,6 +2273,7 @@ pub(crate) fn pane_vertical_scrollbar(
 
             let moving = drag.clone();
             let move_on_scroll = Rc::clone(&on_scroll);
+            let move_on_end = Rc::clone(&on_end);
             window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
                 if phase != DispatchPhase::Capture {
                     return;
@@ -2282,6 +2286,7 @@ pub(crate) fn pane_vertical_scrollbar(
                         cx.stop_propagation();
                     } else {
                         moving.write(cx, None);
+                        move_on_end();
                     }
                     cx.notify(view);
                 } else if hovered != hit.is_hovered(window) {
@@ -2295,6 +2300,7 @@ pub(crate) fn pane_vertical_scrollbar(
                     && drag.read(cx).is_some()
                 {
                     drag.write(cx, None);
+                    on_end();
                     cx.notify(view);
                     cx.stop_propagation();
                 }
@@ -2327,6 +2333,7 @@ fn header_preview_scrollbar(
             inertia.cancel();
             jump_pending.set(false);
         },
+        || {},
     )
 }
 

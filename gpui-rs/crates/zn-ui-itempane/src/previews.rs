@@ -29,7 +29,7 @@ use gpui::{
 };
 use web_time::Instant;
 use zn_ui_state::{
-    AttachmentKind, ChildSummary, ItemDetail, MenuAction, PopupMenuItem, ToastKind, classify_attachment,
+    AttachmentKind, ChildSummary, ItemDetail, LibraryView, MenuAction, PopupMenuItem, ToastKind, classify_attachment,
 };
 use zn_ui_state::backend::menus_extra::ExtraAction;
 use zn_ui_theme::{ThemeTokens, icon, icon_button, with_alpha};
@@ -1141,7 +1141,7 @@ fn load_preview(path: Option<String>, kind: AttachmentKind) -> PreviewState {
 
 impl ItemPaneView {
     /// Read the file of an attachment in the background and show its preview. A preview from an earlier visit stays
-    /// if the file still has the same size and modification time.
+    /// if the file still has the same path, size and modification time.
     #[cfg(not(target_arch = "wasm32"))]
     fn load_attachment_preview(&mut self, key: String, path: Option<String>, kind: AttachmentKind, cx: &mut Context<Self>) {
         let previews = &mut self.attachment_previews;
@@ -1149,15 +1149,19 @@ impl ItemPaneView {
         previews.recheck.remove(&key);
         let revision = previews.files_revision;
         let known = match previews.entries.get(&key) {
-            Some(PreviewState::Pdf { size, modified, .. } | PreviewState::Image { size, modified, .. }) => Some((*size, *modified)),
+            Some(PreviewState::Pdf { doc, size, modified }) => Some((doc.path.clone(), *size, *modified)),
+            Some(PreviewState::Image { path, size, modified }) => Some((path.clone(), *size, *modified)),
             _ => None,
         };
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let state = cx
                 .background_executor()
                 .spawn(async move {
-                    let meta = path.as_ref().and_then(|p| std::fs::metadata(p).ok()).filter(|m| m.is_file());
-                    let same = known.is_some() && meta.map(|m| (m.len(), m.modified().ok())) == known;
+                    let found = path.as_ref().and_then(|p| {
+                        let meta = std::fs::metadata(p).ok().filter(std::fs::Metadata::is_file)?;
+                        Some((PathBuf::from(p), meta.len(), meta.modified().ok()))
+                    });
+                    let same = known.is_some() && found == known;
                     (!same).then(|| load_preview(path, kind))
                 })
                 .await;
@@ -1629,17 +1633,22 @@ fn attachment_heading(
         matches!(open, MenuAction::Noop),
         open,
     )];
-    if !is_url {
+    let (in_trash, readonly) = {
+        let s = view.state.read(cx);
+        (s.view == LibraryView::Trash, s.is_active_library_readonly())
+    };
+    if !is_url && !in_trash {
         let keys = vec![att.key.clone()];
-        menu.push(entry("Rename File…", "edit", missing, MenuAction::RenameAttachmentFile(keys.clone())));
+        let disabled = missing || readonly;
+        menu.push(entry("Rename File…", "edit", disabled, MenuAction::RenameAttachmentFile(keys.clone())));
         menu.push(entry(
             "Rename from Metadata",
             "file-pen",
-            missing,
+            disabled,
             MenuAction::RenameAttachmentFromMetadata(keys.clone()),
         ));
         if is_linked {
-            menu.push(entry("Copy into Zinc", "file-input", missing, MenuAction::ConvertAttachmentToStored(keys)));
+            menu.push(entry("Move into Zinc", "file-input", disabled, MenuAction::ConvertAttachmentToStored(keys)));
         }
     }
 
@@ -1701,7 +1710,7 @@ fn attachment_heading(
                 .flex()
                 .flex_none()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .when(!is_url && !missing, |d| {
+                .when(!cfg!(target_arch = "wasm32") && !is_url && !missing, |d| {
                     d.child(
                         button("reveal", "folder-open")
                             .debug_selector(|| format!("ip-att-reveal-{}", att.key))
@@ -1745,6 +1754,10 @@ fn open_tooltip(att: &ChildSummary) -> impl Fn(&mut gpui::Window, &mut gpui::App
 
 /// Whether the file of an attachment is not on this computer.
 fn is_missing(view: &ItemPaneView, att: &ChildSummary, path: &Option<String>) -> bool {
+    // The browser build keeps files out of the local filesystem, so path checks do not apply.
+    if cfg!(target_arch = "wasm32") {
+        return false;
+    }
     att.link_mode.as_deref() != Some("linked_url")
         && (view.attachment_previews.is_gone(&att.key)
             || !(att.has_file || path.is_some()))
@@ -1897,6 +1910,7 @@ fn strip_scroll_owner(
                     scroll.last = Some(now);
                     scroll.from = handle.offset();
                     let delta = event.delta.pixel_delta(window.line_height());
+                    // GPUI also scrolls a column by a sideways delta, such as that of Shift and the mouse wheel.
                     let dy = f32::from(if delta.y == px(0.) { delta.x } else { delta.y });
                     if scroll.strip.is_none() && dy != 0.0 {
                         let (top, max) = (scroll_top(&handle), f32::from(handle.max_offset().y));
