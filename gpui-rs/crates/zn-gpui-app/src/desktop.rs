@@ -1329,7 +1329,10 @@ fn wire_main_window(
     app_state.update(cx, |s, _| s.set_main_windows(open, Some(false)));
     let _ = window.update(cx, |_view, window, cx| {
         let state = app_state.clone();
+        zn_wasm_runtime::set_app_in_focus(window.is_window_active());
         cx.observe_window_activation(window, move |_, window, cx| {
+            // Later, because the window that takes over may not be active yet.
+            cx.defer(|cx| zn_wasm_runtime::set_app_in_focus(cx.active_window().is_some()));
             if window.is_window_active() {
                 let open = open_main_window_count(cx);
                 state.update(cx, |s, _| s.set_main_windows(open, Some(false)));

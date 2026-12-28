@@ -16,6 +16,7 @@ use zn_db::db::libraries::{
     mark_groups_removed, set_library_owner, upsert_group_library,
 };
 use zn_base::error::{CoreError, CoreResult};
+use zn_db::files::replace::is_whole_pdf;
 use zn_db::files::storage::{
     FilesConfig, config_file_for, db_file_of, join_rel, path_basename, path_dirname, path_extname,
     read_config_from_str,
@@ -389,6 +390,20 @@ pub(super) fn put_file(fs: &dyn FsBackend, path: &str, data: &[u8]) -> CoreResul
     fs.write_bytes(path, data)
 }
 
+const DAMAGED_PDF: &str = "the new file is a damaged PDF; the one here was kept";
+
+/// A PDF that can be read is not replaced by one that cannot, even when that is what was uploaded.
+pub(super) fn keep_whole_pdf(ctx: &FilesContext<'_>, a: &ImportedAttachment, new: &[u8]) -> CoreResult<()> {
+    if !path_extname(&a.filename).eq_ignore_ascii_case(".pdf") || is_whole_pdf(new) {
+        return Ok(());
+    }
+    let here = a.path.as_deref().filter(|p| ctx.fs.exists(p)).map(|p| ctx.fs.read_bytes(p)).transpose()?;
+    if here.is_some_and(|old| is_whole_pdf(&old)) {
+        return Err(CoreError::InvalidInput(DAMAGED_PDF.to_owned()));
+    }
+    Ok(())
+}
+
 pub fn download_one(
     ctx: &FilesContext<'_>,
     a: &ImportedAttachment,
@@ -459,6 +474,9 @@ pub fn download_one(
                     "downloaded file does not match its checksum".to_owned(),
                 ));
             }
+        }
+        if conflict_copy.is_none() {
+            keep_whole_pdf(ctx, a, &bytes)?;
         }
         put_file(ctx.fs, &target, &bytes)?;
         if conflict_copy.is_none() && !a.snapshot {
@@ -892,8 +910,23 @@ pub fn reconcile_files(ctx: &FilesContext<'_>, upload: bool) -> CoreResult<Recon
             let local_changed = local != b.md5;
             let remote_changed = remote != b.md5;
             if remote_changed && !local_changed {
-                download_one(ctx, a, None)?;
-                out.downloaded += 1;
+                let refused = format!("web_file_damaged:{}", a.key);
+                if get_state(ctx.db, &refused)?.as_deref() == Some(remote.as_str()) {
+                    return Ok(());
+                }
+                match download_one(ctx, a, None) {
+                    Err(CoreError::InvalidInput(why)) if why == DAMAGED_PDF => {
+                        if conflict_once(ctx.db, &a.key, &local, &remote, Some(&why), None)? {
+                            out.conflicts += 1;
+                        }
+                        // Not fetched again at every sync.
+                        set_state(ctx.db, &refused, Some(&remote))?;
+                    }
+                    done => {
+                        done?;
+                        out.downloaded += 1;
+                    }
+                }
             } else if local_changed && !remote_changed {
                 if upload {
                     upload_file(ctx, a, Some(&remote))?;

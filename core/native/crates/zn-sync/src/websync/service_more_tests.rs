@@ -796,18 +796,22 @@ fn download_missing_writes_into_storage_rejects_a_wrong_md5_and_a_second_run_is_
 
 /// A synced attachment: both sides hold `v1`, the file base is recorded.
 fn synced_attachment(r: &Rig, v1: &[u8]) {
+    synced_attachment_named(r, "one.txt", v1);
+}
+
+fn synced_attachment_named(r: &Rig, name: &str, v1: &[u8]) {
     std::fs::create_dir_all(r.tmp.join("storage/ATT00001")).unwrap();
     r.put("item", "PARENT01", json!({ "title": "P" }));
     r.put(
         "item",
         "ATT00001",
-        attachment_fields("PARENT01", "one.txt", v1),
+        attachment_fields("PARENT01", name, v1),
     );
     {
         let mut st = r.http.state.lock().unwrap();
         st.files.insert("ATT00001".into(), v1.to_vec());
     }
-    std::fs::write(r.tmp.join("storage/ATT00001/one.txt"), v1).unwrap();
+    std::fs::write(r.tmp.join("storage/ATT00001").join(name), v1).unwrap();
     r.connect();
     r.svc
         .set_options(&r.db, None, Some(FilesMode::Sync))
@@ -847,6 +851,32 @@ fn a_server_replacement_reaches_an_unchanged_local_copy() {
         .filter(|e| e.file_name().to_string_lossy().contains(".conflict-"))
         .count();
     assert_eq!(copies, 0);
+}
+
+#[test]
+fn a_damaged_pdf_on_the_server_does_not_replace_a_good_one() {
+    let r = Rig::new("damaged-pdf");
+    let good = b"%PDF-1.7\ngood\nstartxref\n0\n%%EOF\n";
+    synced_attachment_named(&r, "one.pdf", good);
+    let on_server = |bytes: &[u8]| {
+        r.put("item", "ATT00001", attachment_fields("PARENT01", "one.pdf", bytes));
+        r.http.state.lock().unwrap().files.insert("ATT00001".into(), bytes.to_vec());
+    };
+    let here = || std::fs::read(r.tmp.join("storage/ATT00001/one.pdf")).unwrap();
+
+    on_server(b"%PDF-1.7\ncut o");
+    let spy = Spy::new(&r.http);
+    r.sync_now(&spy);
+    r.sync_now(&spy);
+    assert_eq!(here(), good);
+    assert_eq!(r.status().conflicts, 1, "the person is told once");
+    let fetched = spy.calls().iter().filter(|(m, u, _)| m == "GET" && u.ends_with("/items/ATT00001/file")).count();
+    assert_eq!(fetched, 1, "and it is not fetched at every sync");
+
+    let repaired = b"%PDF-1.7\nrepaired\nstartxref\n0\n%%EOF\n";
+    on_server(repaired);
+    r.sync_now(&spy);
+    assert_eq!(here(), repaired);
 }
 
 #[test]

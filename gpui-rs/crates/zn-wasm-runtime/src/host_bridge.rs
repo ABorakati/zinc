@@ -92,6 +92,20 @@ const MAX_OPEN_STREAMS_PER_PLUGIN: usize = 16;
 
 type HostResult<T = Value> = Result<T, ComponentImportError>;
 
+/// Whether one of this program's windows has the focus. The app keeps it up to date.
+static APP_IN_FOCUS: AtomicBool = AtomicBool::new(false);
+/// Held by the tests that change it.
+#[cfg(test)]
+pub(crate) static FOCUS_IN_TESTS: Mutex<()> = Mutex::new(());
+
+pub fn set_app_in_focus(focused: bool) {
+    APP_IN_FOCUS.store(focused, Ordering::Relaxed);
+}
+
+fn app_in_focus() -> bool {
+    APP_IN_FOCUS.load(Ordering::Relaxed)
+}
+
 /// Clipboard payload exchanged across `zinc:plugin/clipboard` (`lifecycle.wit`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClipboardContent {
@@ -169,7 +183,7 @@ pub struct PluginHostContext {
     pub shell_open_handler: Option<Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>>,
     /// Optional clipboard bridge for `clipboard.read` / `clipboard.write`.
     pub clipboard_backend: Option<Arc<dyn PluginClipboardBackend>>,
-    /// Optional confirmation gate called once per session on first `clipboard.read`.
+    /// Asks the user at a plugin's first `clipboard.read` of a session. Without it nothing is read.
     pub clipboard_confirm_handler: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
     /// Plugins that already had clipboard read confirmed in this session.
     clipboard_read_confirmed: Arc<Mutex<HashSet<String>>>,
@@ -3845,20 +3859,27 @@ fn handle_clipboard(
         }
         "read" => {
             require_any_cap(meta.grants, &["clipboard.read"])?;
-            if let Some(confirm) = &ctx.clipboard_confirm_handler {
-                let already_confirmed = ctx
-                    .clipboard_read_confirmed
-                    .lock()
-                    .map(|set| set.contains(meta.plugin_id))
-                    .unwrap_or(false);
-                if !already_confirmed {
-                    if !confirm(meta.plugin_id) {
-                        return Err(ComponentImportError::permission_denied("clipboard.read"));
-                    }
-                    if let Ok(mut set) = ctx.clipboard_read_confirmed.lock() {
-                        set.insert(meta.plugin_id.to_owned());
-                    }
+            // What was copied can be a password. A plugin may not look while the user is in another app.
+            let in_focus = || {
+                if app_in_focus() {
+                    return Ok(());
                 }
+                Err(ComponentImportError::unavailable("the clipboard can only be read while a Zinc window is in focus"))
+            };
+            in_focus()?;
+            let already_confirmed = ctx
+                .clipboard_read_confirmed
+                .lock()
+                .is_ok_and(|set| set.contains(meta.plugin_id));
+            if !already_confirmed {
+                let confirm = ctx.clipboard_confirm_handler.as_ref();
+                if !confirm.is_some_and(|confirm| confirm(meta.plugin_id)) {
+                    return Err(ComponentImportError::permission_denied("clipboard.read"));
+                }
+                if let Ok(mut set) = ctx.clipboard_read_confirmed.lock() {
+                    set.insert(meta.plugin_id.to_owned());
+                }
+                in_focus()?;
             }
             let content = if let Some(backend) = &ctx.clipboard_backend {
                 backend.read().map_err(internal)?
@@ -4867,7 +4888,20 @@ mod tests {
             json!([{ "text": "hello", "html": "<b>hello</b>" }]),
         )
         .unwrap();
+        let refused = |host: &Host| host.call("clipboard", "read", json!([])).unwrap_err()["tag"].clone();
+        let _focus = FOCUS_IN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(refused(&host), "unavailable", "no Zinc window is in focus");
+        set_app_in_focus(true);
+        let answers = host.ctx.clipboard_confirm_handler.take();
+        assert_eq!(refused(&host), "permission-denied", "nobody can be asked");
+        host.ctx.clipboard_confirm_handler = Some(Arc::new(|_| false));
+        assert_eq!(refused(&host), "permission-denied", "the user said no");
+        host.ctx.clipboard_confirm_handler = answers;
         let read = host.call("clipboard", "read", json!([])).unwrap();
+        host.ctx.clipboard_confirm_handler = Some(Arc::new(|_| panic!("asked twice")));
+        host.call("clipboard", "read", json!([])).unwrap();
+        set_app_in_focus(false);
+        assert_eq!(refused(&host), "unavailable", "also after the user agreed");
         assert_eq!(read["text"], "hello");
         assert_eq!(read["html"], "<b>hello</b>");
 

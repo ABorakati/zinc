@@ -15,7 +15,7 @@ use zn_db::files::storage::{join_rel, path_basename, path_dirname};
 
 use crate::import::resolve_files::md5_bytes;
 use crate::websync::service::{
-    FilesContext, ImportedAttachment, file_mtime_ms, percent_decode_lossy, put_file, set_attachment_path,
+    FilesContext, ImportedAttachment, file_mtime_ms, keep_whole_pdf, percent_decode_lossy, put_file, set_attachment_path,
     record_file_base, set_file_base, set_item_file, without_outbox,
 };
 use crate::websync::webdav::{FileProperties, WebDavStorage};
@@ -124,6 +124,7 @@ pub(super) fn download_from_webdav(
         return Ok(size);
     }
 
+    keep_whole_pdf(ctx, a, &main.data)?;
     let dir = join_rel(ctx.storage_dir, &a.key);
     let target = join_rel(&dir, &a.filename);
     let main_target = entry_target(&dir, &a.filename);

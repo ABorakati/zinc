@@ -283,14 +283,14 @@ failure, either the original or its backup survives even if undo fails.
 Limits (one attachment, distinct scratch names, process stops, no power-loss
 guarantees, no proof of archive completeness or annotation/file consistency):
 
-- A changed remote PDF is broken but matches its recorded checksum. With
+- (Now refused by `is_whole_pdf` when the file lacks a start or an end.) A changed remote PDF is broken but matches its recorded checksum. With
   one good local copy, reconciliation calls `websync/service.rs:895,463,389`.
   `zn-db/src/files/storage.rs:3429` truncates the target. Stop there or finish
   writing bad bytes. Neither copy works. With a good server only local access fails.
 - Stage A (`zotero_db/writer.rs:2394`), edit the source to B, commit the new
   path, unlink the source (`sync/build.rs:656-666,700-703`). The only B is
   lost. This requires a concurrent edit and does not destroy A.
-- Submit `%PDF-abc` as the only PDF's replacement. It passes the length and
+- (Now refused by `is_whole_pdf`.) Submit `%PDF-abc` as the only PDF's replacement. It passed the length and
   prefix test (`zn-db/src/files/replace.rs:122-126`). Rename at 420 destroys
   the usable file. With annotations, commit and cleanup at 443-446 remove
   its backup too. A matching signature does not imply readable content.

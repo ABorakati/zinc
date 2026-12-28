@@ -39,7 +39,7 @@ use crate::host_bridge::{
 };
 use crate::host_extend::SharedExtendRegistry;
 use crate::host_reader::{dispatch_reader_import, PluginReaderHost};
-use crate::host_ui::{dispatch_ui_import, PluginUiHost};
+use crate::host_ui::{dispatch_ui_import, ConfirmRequest, PluginUiHost};
 use crate::plugin_ui::{
     build_manifest_fallback_tree, default_mcp_input_schema, normalize_reader_event_kind,
     prefixed_mcp_tool_name, validate_mcp_tool_def, PluginMcpToolAnnotations, PluginMcpToolDef,
@@ -361,7 +361,7 @@ impl InProcessHostDispatcher {
         );
 
         if is_host_bridge_call {
-            let (ctx, grants, manifest, plugin_dir, fallback_secrets_dir) = {
+            let (mut ctx, grants, manifest, plugin_dir, fallback_secrets_dir, ui_host) = {
                 let mut st = self.state.lock().map_err(|_| {
                     ComponentImportError::Trap("host import state poisoned".to_owned())
                 })?;
@@ -380,8 +380,25 @@ impl InProcessHostDispatcher {
                     st.manifests.get(plugin_id).cloned(),
                     st.plugin_dirs.get(plugin_id).cloned(),
                     st.secrets_dir.clone(),
+                    st.ui_host.clone(),
                 )
             };
+            if sh == "clipboard" && fk == "read" && ctx.clipboard_confirm_handler.is_none() {
+                let name = manifest.as_ref().map_or_else(|| plugin_id.to_owned(), |m| m.name.clone());
+                ctx = ctx.with_clipboard_confirm_handler(move |plugin| {
+                    let question = ConfirmRequest {
+                        title: "Let this plugin read what you copied?".to_owned(),
+                        message: format!(
+                            "{name} wants to read the clipboard. If you allow it, it can do so until you close Zinc, while a Zinc window is in front."
+                        ),
+                        accept_label: Some("Allow".to_owned()),
+                        cancel_label: Some("Don't allow".to_owned()),
+                        destructive: false,
+                        checkbox_label: None,
+                    };
+                    ui_host.confirm(plugin, question).0
+                });
+            }
             let meta = HostCallMeta {
                 plugin_id,
                 grants: grants.as_ref(),
@@ -4892,6 +4909,56 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("zn-wasm-runtime-{tag}-{nanos}"));
         fs::create_dir_all(&dir).expect("create temp dir");
         dir
+    }
+
+    #[test]
+    fn a_plugin_asks_before_it_reads_the_clipboard() {
+        use crate::host_bridge::{set_app_in_focus, ClipboardContent, FOCUS_IN_TESTS, PluginClipboardBackend};
+        use crate::host_ui::{UiAction, UiAnswer};
+
+        struct Copied;
+        impl PluginClipboardBackend for Copied {
+            fn read(&self) -> std::result::Result<ClipboardContent, String> {
+                Ok(ClipboardContent { text: Some("copied".to_owned()), ..Default::default() })
+            }
+            fn write(&self, _: &ClipboardContent) -> std::result::Result<(), String> {
+                Ok(())
+            }
+        }
+        let _focus = FOCUS_IN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        set_app_in_focus(true);
+        let ui = PluginUiHost::new();
+        let state = SharedImportState {
+            grants: HashMap::from([(
+                "p".to_owned(),
+                Grants { capabilities: vec!["clipboard.read".to_owned()], ..Default::default() },
+            )]),
+            host_context: Some(PluginHostContext::in_memory().with_clipboard_backend(Arc::new(Copied))),
+            ui_host: ui.clone(),
+            ..Default::default()
+        };
+        let dispatcher = InProcessHostDispatcher { state: Arc::new(Mutex::new(state)) };
+        let read = || dispatcher.call_import("p", "clipboard", "read", &[]);
+        assert!(read().is_err(), "nobody can answer in a call that may not wait");
+
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let answer = |accepted: bool| {
+            let asked = asked.clone();
+            ui.set_responder(Some(Arc::new(move |_: &str, action: &UiAction| match action {
+                UiAction::Confirm { confirm, .. } => {
+                    asked.lock().unwrap().push(confirm.message.clone());
+                    Some(UiAnswer::Confirm { accepted, checkbox: false })
+                }
+                _ => None,
+            })));
+        };
+        answer(false);
+        assert!(read().is_err());
+        answer(true);
+        assert_eq!(read().unwrap()["text"], "copied");
+        assert_eq!(read().unwrap()["text"], "copied");
+        set_app_in_focus(false);
+        assert_eq!(asked.lock().unwrap().len(), 2, "no question once it is allowed");
     }
 
     #[test]

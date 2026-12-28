@@ -119,9 +119,24 @@ pub fn parse_replace_json_body(json_text: &str) -> CoreResult<(Vec<u8>, Vec<u32>
     Ok((body, deleted_pages))
 }
 
+/// Whether `bytes` start as a PDF and end with the pointer to its table of contents, without which
+/// a reader has to guess. A file that was cut off, or that only looks like a PDF, does not.
+pub fn is_whole_pdf(bytes: &[u8]) -> bool {
+    const START: &[u8] = b"startxref";
+    let head = &bytes[..bytes.len().min(1024)];
+    let tail = &bytes[bytes.len().saturating_sub(2048)..];
+    let Some(at) = tail.windows(START.len()).rposition(|w| w == START) else {
+        return false;
+    };
+    let offset = tail[at + START.len()..].trim_ascii_start();
+    let digits = offset.iter().take_while(|b| b.is_ascii_digit()).count();
+    let offset = std::str::from_utf8(&offset[..digits]).ok().and_then(|n| n.parse::<usize>().ok());
+    head.windows(5).any(|w| w == b"%PDF-") && offset.is_some_and(|n| n < bytes.len())
+}
+
 pub fn validate_pdf_bytes(body: &[u8]) -> CoreResult<()> {
-    if body.len() < 8 || &body[..5] != b"%PDF-" {
-        return Err(CoreError::http(400, "the body is not a PDF"));
+    if !is_whole_pdf(body) {
+        return Err(CoreError::http(400, "the body is not a complete PDF"));
     }
     Ok(())
 }
@@ -556,10 +571,19 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_only_starts_like_a_pdf_is_refused() {
+        let whole = b"%PDF-1.7\n1 0 obj<<>>endobj\nxref\n0 0\ntrailer<<>>\nstartxref\n28\n%%EOF\n";
+        assert!(is_whole_pdf(whole));
+        for bad in [&b"%PDF-abc"[..], b"", &whole[..whole.len() - 12], b"startxref\n0\n%%EOF", b"%PDF-1.7\nstartxref\n99999\n%%EOF"] {
+            assert!(!is_whole_pdf(bad) && validate_pdf_bytes(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn atomic_page_deletion_updates_file_and_annotations_together() {
         let tmp = TempDir::new();
         let (db, db_file, key, pdf_path) = setup_pdf_with_annotations(&tmp.0);
-        let new_pdf = b"%PDF-1.4\nshorter%%EOF\n";
+        let new_pdf = b"%PDF-1.4\nshorter\nstartxref\n0\n%%EOF\n";
         let res = replace_attachment_file_bytes(
             &db,
             Some(&db_file),
@@ -604,7 +628,7 @@ mod tests {
             Some(&db_file),
             None,
             &key,
-            b"%PDF-1.4\nshorter%%EOF\n",
+            b"%PDF-1.4\nshorter\nstartxref\n0\n%%EOF\n",
             &[1],
             ReplaceHooks::default(),
         )
@@ -643,7 +667,7 @@ mod tests {
             Some(&db_file),
             None,
             &key,
-            b"%PDF-1.4\nshorter%%EOF\n",
+            b"%PDF-1.4\nshorter\nstartxref\n0\n%%EOF\n",
             &[1],
             ReplaceHooks {
                 after_annotations_before_swap: Some(&hook),

@@ -77,6 +77,8 @@ pub use host_bridge::{
     PluginHostContext, EXTENDED_HOST_CAPABILITIES, FORBIDDEN_PLUGIN_PORTS,
 };
 #[cfg(not(target_arch = "wasm32"))]
+pub use host_bridge::set_app_in_focus;
+#[cfg(not(target_arch = "wasm32"))]
 pub use host_extend::{ExtendRegistry, SharedExtendRegistry};
 #[cfg(not(target_arch = "wasm32"))]
 pub use host_reader::{
