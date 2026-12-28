@@ -15,7 +15,7 @@ use gpui::{
 use zn_base::traits::{SqlBackend, SqlValue};
 use zn_db::db::libraries::USER_LIBRARY;
 use zn_ui_itempane::ItemPaneView;
-use zn_ui_state::AppState;
+use zn_ui_state::{AppState, MenuAction};
 use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture, find_repo_demo_pdf, seed_keys};
 
 const PARENT: &str = seed_keys::ITEM_LANCET;
@@ -363,6 +363,26 @@ fn a_long_pdf_is_scrolled_through_and_only_nearby_pages_are_drawn(cx: &mut TestA
     // And back to the top.
     r.scroll_to(0.0);
     assert_eq!(r.strip().1, 0);
+}
+
+/// The preview reads the pages by the path of the file, which a rename changes.
+#[gpui::test]
+fn the_pages_of_a_pdf_are_still_drawn_after_its_file_is_renamed(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    r.show_long_pdf();
+    r.fit(true);
+    assert!(r.cached().contains(&0) && !r.cached().contains(&5));
+
+    r.state.update(r.cx, |s, cx| {
+        s.run_menu_action(MenuAction::RenameAttachmentFromMetadata(vec![LONG.to_owned()]), cx);
+    });
+    r.settle_n(8);
+    let folder = r._fixture.dir.join("linked-files");
+    assert!(!folder.join("long.pdf").exists(), "the file has its new name");
+    assert!(folder.join("figure.png").exists(), "only that file is renamed");
+
+    r.scroll_to(100_000.0);
+    assert!(r.cached().contains(&5), "the last page is drawn: {:?}", r.cached());
 }
 
 #[gpui::test]

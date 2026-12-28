@@ -2847,9 +2847,9 @@ pub fn plan_relocate(
         .map(|ks| ks.iter().map(String::as_str).collect());
 
     let rows = db.query_rows(
-        "SELECT a.item_key AS key, a.link_mode, a.path, a.content_type, i.parent_key, i.library_id
+        "SELECT a.item_key AS key, a.link_mode, a.path, a.content_type, i.parent_key, i.library_id, i.deleted
          FROM attachments a JOIN items i ON i.key = a.item_key
-         WHERE i.deleted = 0 AND a.link_mode IN ('imported_file', 'imported_url', 'linked_file') AND a.path IS NOT NULL
+         WHERE a.link_mode IN ('imported_file', 'imported_url', 'linked_file') AND a.path IS NOT NULL
          ORDER BY i.date_added, i.key",
         &[],
     )?;
@@ -2872,6 +2872,7 @@ pub fn plan_relocate(
         sample: Vec::new(),
     };
 
+    // Also the attachments in the Trash: they can be restored, and then need their file.
     let mut uses = FileUses::default();
     let mut resolved: HashMap<String, Option<String>> = HashMap::new();
     for r in &rows {
@@ -2886,6 +2887,9 @@ pub fn plan_relocate(
     let mut taken = HashSet::new();
     for r in &rows {
         let key = r.get_str("key").unwrap_or("");
+        if r.get_i64("deleted") == Some(1) {
+            continue;
+        }
         if let Some(w) = &wanted
             && !w.contains(key)
         {

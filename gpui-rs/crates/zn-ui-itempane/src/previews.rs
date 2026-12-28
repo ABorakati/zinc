@@ -413,6 +413,8 @@ pub(crate) struct LayoutNote {
 /// Previews already made (or being made), by attachment key.
 pub(crate) struct AttachmentPreviews {
     entries: HashMap<String, PreviewState>,
+    /// `AppState::attachment_files_revision` that the paths in `entries` belong to.
+    files_revision: u64,
     pending: HashSet<String>,
     /// Drawn PDF pages.
     pages: HashMap<PageKey, Arc<RenderImage>>,
@@ -441,6 +443,7 @@ impl Default for AttachmentPreviews {
     fn default() -> Self {
         Self {
             entries: HashMap::new(),
+            files_revision: 0,
             pending: HashSet::new(),
             pages: HashMap::new(),
             pending_gpu_drops: Vec::new(),
@@ -978,6 +981,31 @@ impl AttachmentPreviews {
         self.entries.get(att_key)
     }
 
+    /// Forget every preview when Zinc renamed or moved files: each one reads its file by the old path. Returns
+    /// whether there is something to draw again.
+    pub(crate) fn follow_files(&mut self, revision: u64) -> bool {
+        if self.files_revision == revision {
+            return false;
+        }
+        self.files_revision = revision;
+        self.entries.clear();
+        self.pending.clear();
+        *self.header_layout.borrow_mut() = None;
+        self.evict_pages_not_in_entries();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.page_queue.reset_item();
+        true
+    }
+
+    /// Keep a preview that was read in the background, unless files were renamed or moved meanwhile.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_load(&mut self, key: String, state: PreviewState, revision: u64) {
+        if self.files_revision == revision {
+            self.pending.remove(&key);
+            self.entries.insert(key, state);
+        }
+    }
+
     /// Called when another item is selected: forget "not found" answers (the file may be back
     /// by the time the item is shown again), keep the cache small, route any evicted page bitmaps
     /// to `pending_gpu_drops`, and reset queued preview page work for the previous item.
@@ -1069,6 +1097,7 @@ impl ItemPaneView {
                         .insert(att.key.clone(), PreviewState::Card { kind, size: None });
                 } else {
                     self.attachment_previews.pending.insert(att.key.clone());
+                    let revision = self.attachment_previews.files_revision;
                     let key = att.key.clone();
                     cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                         let state = cx
@@ -1076,8 +1105,7 @@ impl ItemPaneView {
                             .spawn(async move { load_preview(path, kind) })
                             .await;
                         let _ = this.update(cx, |view, cx| {
-                            view.attachment_previews.pending.remove(&key);
-                            view.attachment_previews.entries.insert(key, state);
+                            view.attachment_previews.finish_load(key, state, revision);
                             cx.notify();
                         });
                     })
@@ -1184,6 +1212,7 @@ impl ItemPaneView {
                     continue;
                 }
                 self.attachment_previews.pending.insert(att.key.clone());
+                let revision = self.attachment_previews.files_revision;
                 let key = att.key.clone();
                 cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                     let state = cx
@@ -1191,8 +1220,7 @@ impl ItemPaneView {
                         .spawn(async move { load_preview(path, kind) })
                         .await;
                     let _ = this.update(cx, |view, cx| {
-                        view.attachment_previews.pending.remove(&key);
-                        view.attachment_previews.entries.insert(key, state);
+                        view.attachment_previews.finish_load(key, state, revision);
                         cx.notify();
                     });
                 })

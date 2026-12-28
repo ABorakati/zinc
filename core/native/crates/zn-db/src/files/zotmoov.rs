@@ -1136,13 +1136,14 @@ pub fn plan_rename_with(
     }
 
     let rows = db.query_rows(
-        "SELECT a.item_key AS key, a.link_mode, a.path, a.content_type, i.parent_key, i.library_id
+        "SELECT a.item_key AS key, a.link_mode, a.path, a.content_type, i.parent_key, i.library_id, i.deleted
          FROM attachments a JOIN items i ON i.key = a.item_key
-         WHERE i.deleted = 0 AND a.link_mode IN ('imported_file', 'imported_url', 'linked_file') AND a.path IS NOT NULL
+         WHERE a.link_mode IN ('imported_file', 'imported_url', 'linked_file') AND a.path IS NOT NULL
          ORDER BY i.date_added, i.key",
         &[],
     )?;
 
+    // Also the attachments in the Trash: they can be restored, and then need their file.
     let mut uses = FileUses::default();
     for r in &rows {
         if let Some(path) = resolve_stored_path(cfg, zotero_base, r.get_str("path")) {
@@ -1167,7 +1168,7 @@ pub fn plan_rename_with(
 
     for r in &rows {
         let key = r.get_str("key").unwrap_or("");
-        if !wanted.contains(key) {
+        if !wanted.contains(key) || r.get_i64("deleted") == Some(1) {
             continue;
         }
         let link_mode = r.get_str("link_mode").unwrap_or("");

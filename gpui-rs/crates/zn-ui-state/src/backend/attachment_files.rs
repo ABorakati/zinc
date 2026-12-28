@@ -410,6 +410,7 @@ mod native {
                     let (heading, description, kind) = match result {
                         Ok(summary) => {
                             if summary.done > 0 {
+                                state.attachment_files_revision += 1;
                                 state.services.acknowledge_db_self_write();
                                 state.reload_all_sync();
                                 state.load_selected_detail_sync();
@@ -880,6 +881,7 @@ mod native {
                     if summary.done == 0 {
                         return;
                     }
+                    state.attachment_files_revision += 1;
                     state.services.acknowledge_db_self_write();
                     state.reload_all_sync();
                     state.load_selected_detail_sync();

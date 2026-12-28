@@ -392,6 +392,8 @@ pub struct AppState {
     selection_set_cache: RefCell<SelectionSetCache>,
     pub primary_selected: Option<String>,
     pub focus_index: usize,
+    /// Goes up when Zinc has renamed or moved attachment files, so that nobody keeps using an old path.
+    pub attachment_files_revision: u64,
     pub expanded_items: HashSet<String>,
     pub item_children: HashMap<String, Vec<ChildSummary>>,
     pub selected_detail: Option<ItemDetail>,
@@ -1573,6 +1575,7 @@ impl AppState {
             selection_set_cache: RefCell::new(SelectionSetCache::default()),
             primary_selected: None,
             focus_index: 0,
+            attachment_files_revision: 0,
             expanded_items: HashSet::new(),
             item_children: HashMap::new(),
             selected_detail: None,

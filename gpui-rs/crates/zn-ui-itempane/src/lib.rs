@@ -501,7 +501,8 @@ impl ItemPaneView {
         let new_item = cur_key != self.last_item_key;
         let multi_changed = multi_select != self.was_multi_select;
         let switching_item = new_item || multi_changed;
-        let mut should_notify = switching_item;
+        let files_moved = self.attachment_previews.follow_files(state.read(cx).attachment_files_revision);
+        let mut should_notify = switching_item || files_moved;
         if switching_item {
             let prev_key = self.last_item_key.clone();
             // Auto-save any pending field or creator edit for `self.last_item_key` BEFORE switching items.

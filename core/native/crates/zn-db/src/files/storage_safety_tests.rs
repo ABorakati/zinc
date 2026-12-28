@@ -553,6 +553,42 @@ fn attachments_reaching_one_file_through_a_linked_folder_are_not_moved_or_rename
     }
 }
 
+/// Restoring it from the Trash must find its file.
+#[test]
+fn a_file_that_an_attachment_in_the_trash_also_uses_is_not_moved_or_renamed() {
+    let tmp = TempDir::new("zn-shared-trash");
+    let file = tmp.write("paper.pdf", b"only copy");
+    let db = library();
+    add_linked(&db, "ATTLIVE1", &file);
+    add_linked(&db, "ATTGONE1", &file);
+    db.execute("UPDATE items SET deleted = 1 WHERE key = 'ATTGONE1'", &[]).unwrap();
+    let exists = |p: &str| Path::new(p).exists();
+    let size = |p: &str| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    let rename = |key: &str| {
+        let keys = [key.to_owned()];
+        plan_rename_with(&db, &FilesConfig::default(), None, None, &keys, Some("Renamed"), &exists, &size)
+    };
+    let relocate = plan_relocate(
+        &db,
+        &config(&tmp.join("elsewhere"), None, None),
+        None,
+        None,
+        &RelocateOptions::default(),
+        &exists,
+        &|_| false,
+        &size,
+    );
+
+    for plan in [rename("ATTLIVE1").unwrap(), relocate.unwrap()] {
+        assert_eq!(plan.count, 0);
+        assert_eq!(plan.skipped.len(), 1, "the one in the Trash is not listed");
+        assert_eq!(plan.skipped[0].reason, "the same file is used by another attachment");
+    }
+
+    db.execute("DELETE FROM items WHERE key = 'ATTGONE1'", &[]).unwrap();
+    assert_eq!(rename("ATTLIVE1").unwrap().count, 1);
+}
+
 #[test]
 fn a_verified_copy_keeps_the_bytes_and_a_copy_that_does_not_match_is_removed() {
     let tmp = TempDir::new("zn-verified-copy");
