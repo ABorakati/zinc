@@ -661,7 +661,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn percent_decode_component(input: &str) -> String {
+pub fn percent_decode_component(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;

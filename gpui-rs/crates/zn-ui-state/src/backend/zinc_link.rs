@@ -2,10 +2,15 @@
 //!
 //! - `zinc://select/library/items/<KEY>` selects an item;
 //! - `zinc://open-pdf/library/items/<KEY>?page=<N>` opens a file, or the main file of an item;
-//! - `groups/<ID>` in place of `library` names a group library.
+//! - `groups/<ID>` in place of `library` names a group library;
+//! - `@<citation key>` can stand in place of `<KEY>`, as with Better BibTeX for Zotero, which also
+//!   allows `zinc://select/items/@<citation key>`.
 
 use gpui::{ClipboardItem, Context};
 use zn_base::traits::{SqlBackend, SqlValue};
+use zn_db::db::libraries::USER_LIBRARY;
+use zn_doc_cite::universal_cite::percent_decode_component;
+use zn_services::bbt_service::items_for_citekey;
 
 use crate::attachment_kind::{AttachmentKind, classify_attachment};
 use crate::types::{ActiveTab, LibraryView, ToastKind};
@@ -13,16 +18,23 @@ use crate::types::{ActiveTab, LibraryView, ToastKind};
 use super::AppState;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkItem {
+    /// A key is unique in the whole library file.
+    Key(String),
+    /// A citation key belongs to one library: a group, or My Library.
+    CitationKey { key: String, group: Option<i64> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZincLink {
-    pub key: String,
+    pub item: LinkItem,
     /// Open the file, not only select the item.
     pub open: bool,
     /// The page to open, counted from 1.
     pub page: Option<usize>,
 }
 
-/// Reads a `zinc://` link. The library in it is only checked for its form: a key is unique in the
-/// whole library file.
+/// Reads a `zinc://` link.
 pub fn parse_zinc_link(link: &str) -> Option<ZincLink> {
     let link = link.trim();
     let (scheme, rest) = link.split_once("://")?;
@@ -32,9 +44,10 @@ pub fn parse_zinc_link(link: &str) -> Option<ZincLink> {
     let rest = rest.split('#').next()?;
     let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
     let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
-    let (action, key) = match parts.as_slice() {
-        [action, "library", "items", key] => (*action, *key),
-        [action, "groups", group, "items", key] if group.parse::<u64>().is_ok() => (*action, *key),
+    let (action, group, key) = match parts.as_slice() {
+        [action, "library", "items", key] => (*action, None, *key),
+        [action, "groups", group, "items", key] => (*action, Some(group.parse().ok()?), *key),
+        [action, "items", key] => (*action, None, *key),
         _ => return None,
     };
     let open = match action {
@@ -42,19 +55,44 @@ pub fn parse_zinc_link(link: &str) -> Option<ZincLink> {
         "open-pdf" => true,
         _ => return None,
     };
-    if key.is_empty() || key.len() > 64 || !key.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        return None;
-    }
+    let key = percent_decode_component(key);
+    let item = match key.strip_prefix('@') {
+        Some("") => return None,
+        Some(key) => LinkItem::CitationKey {
+            key: key.to_owned(),
+            group,
+        },
+        // The short form without a library is for citation keys only.
+        None if parts.len() == 3 => return None,
+        None if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric()) => return None,
+        None => LinkItem::Key(key),
+    };
     let page = query
         .split('&')
         .find_map(|pair| pair.strip_prefix("page="))
         .and_then(|page| page.parse().ok())
         .filter(|page| open && *page > 0);
     Some(ZincLink {
-        key: key.to_owned(),
+        item,
         open,
         page,
     })
+}
+
+/// The key of the item with this citation key. Of several, a pinned citation key goes first.
+fn item_with_citation_key(db: &dyn SqlBackend, key: &str, group: Option<i64>) -> Option<String> {
+    let library_id = match group {
+        None => USER_LIBRARY,
+        Some(group) => db
+            .query_rows(
+                "SELECT id FROM libraries WHERE type = 'group' AND group_id = ?",
+                &[SqlValue::Integer(group)],
+            )
+            .ok()?
+            .first()?
+            .get_i64("id")?,
+    };
+    items_for_citekey(db, key, library_id).ok()?.into_iter().next()
 }
 
 /// The item a link points at, and the item in the list it belongs to.
@@ -113,7 +151,17 @@ impl AppState {
             );
             return;
         };
-        let Some(target) = link_target(self.db(), &wanted.key) else {
+        let key = match &wanted.item {
+            LinkItem::Key(key) => Some(key.clone()),
+            LinkItem::CitationKey { key, group } => {
+                let found = item_with_citation_key(self.db(), key, *group);
+                // The lookup first stores citation keys that are not made yet.
+                self.services.acknowledge_db_self_write();
+                found
+            }
+        };
+        let Some((key, target)) = key.and_then(|key| Some((key.clone(), link_target(self.db(), &key)?)))
+        else {
             self.toast(
                 "The item of this link is not in your library",
                 Some(link.chars().take(200).collect()),
@@ -132,7 +180,7 @@ impl AppState {
             .map(|(key, _)| key.clone());
         let open = wanted.open.then(|| match &file {
             Some(file) => file.clone(),
-            None if target.root == wanted.key && self.is_attachment(&target.root) => {
+            None if target.root == key && self.is_attachment(&target.root) => {
                 target.root.clone()
             }
             None => "primary".to_owned(),
@@ -221,10 +269,26 @@ mod tests {
 
     fn link(key: &str, open: bool, page: Option<usize>) -> Option<ZincLink> {
         Some(ZincLink {
-            key: key.into(),
+            item: LinkItem::Key(key.into()),
             open,
             page,
         })
+    }
+
+    #[test]
+    fn reads_citation_keys() {
+        for (text, wanted, wanted_group) in [
+            ("zinc://select/library/items/@miller2025", "miller2025", None),
+            ("zinc://select/items/@miller2025", "miller2025", None),
+            ("zinc://select/items/%40miller%3A2025", "miller:2025", None),
+            ("zinc://open-pdf/groups/42/items/@m%C3%BCller_2025?page=2", "müller_2025", Some(42)),
+        ] {
+            let item = LinkItem::CitationKey {
+                key: wanted.into(),
+                group: wanted_group,
+            };
+            assert_eq!(parse_zinc_link(text).map(|link| link.item), Some(item), "{text}");
+        }
     }
 
     #[test]
@@ -258,6 +322,8 @@ mod tests {
             "zinc://select/groups/x/items/ABCD1234",
             "zinc://select/library/collections/ABCD1234",
             "zinc://delete/library/items/ABCD1234",
+            "zinc://select/items/ABCD1234",
+            "zinc://select/items/@",
         ] {
             assert_eq!(parse_zinc_link(text), None, "{text}");
         }

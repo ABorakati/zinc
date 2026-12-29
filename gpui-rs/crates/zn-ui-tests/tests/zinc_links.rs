@@ -177,6 +177,22 @@ fn a_link_into_a_group_library_switches_to_it_and_back(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+fn a_link_with_a_citation_key_finds_the_paper(cx: &mut TestAppContext) {
+    let mut r = rig(cx, ViewMode::Cards);
+    r.state.update(r.cx, |s, cx| s.bbt_pin_citekey(PAPER, Some("miller2025"), cx));
+    look_elsewhere(&mut r);
+    open(&mut r, "zinc://select/items/@miller2025");
+    assert_eq!(read(&r, |s| s.selected_keys.clone()), [PAPER]);
+
+    open(&mut r, "zinc://open-pdf/library/items/@miller2025?page=2");
+    assert_eq!(read(&r, |s| s.active_tab.clone()), ActiveTab::Reader(PDF.into()));
+
+    // It belongs to My Library, not to a group.
+    open(&mut r, "zinc://select/groups/77/items/@miller2025");
+    assert_eq!(last_toast(&r).as_deref(), Some("The item of this link is not in your library"));
+}
+
+#[gpui::test]
 fn copy_link_gives_one_link_per_line(cx: &mut TestAppContext) {
     let r = rig(cx, ViewMode::Cards);
     r.state.update(r.cx, |s, cx| {
