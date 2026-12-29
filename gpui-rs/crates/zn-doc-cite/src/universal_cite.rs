@@ -636,7 +636,7 @@ fn combine_locator_and_suffix(
     }
 }
 
-fn percent_encode_component(input: &str) -> String {
+pub fn percent_encode_component(input: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(input.len());
     for &b in input.as_bytes() {
@@ -661,7 +661,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn percent_decode_component(input: &str) -> String {
+pub fn percent_decode_component(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;

@@ -48,6 +48,10 @@ pub struct ExtraState {
     pub locate_adding: bool,
     /// A reader tab that should open on this sidebar tab: `(attachment key, tab id)`.
     pub pending_reader_sidebar: Option<(String, String)>,
+    /// A reader tab that should go to this annotation: `(attachment key, annotation key)`.
+    pub pending_reader_annotation: Option<(String, String)>,
+    /// The file or note of a `zinc://` link, shown once its paper is selected: the paper, the child and its type.
+    pub(super) pending_link_child: Option<(String, String, String)>,
     /// The attachment or note that the menu of its row in the list has just moved to the Trash: the item pane then
     /// follows to its neighbour.
     pub trashed_child: Option<String>,

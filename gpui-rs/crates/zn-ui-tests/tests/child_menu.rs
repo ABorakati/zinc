@@ -200,6 +200,7 @@ fn each_kind_of_child_has_its_own_entries(cx: &mut TestAppContext) {
             ("Open", on_disk),
             ("Open in Default App", on_disk),
             (show.as_str(), on_disk),
+            ("Copy Link", true),
             ("Rename File…", on_disk),
             ("Rename from Metadata", on_disk),
             ("Move into Zinc", on_disk),
@@ -208,8 +209,8 @@ fn each_kind_of_child_has_its_own_entries(cx: &mut TestAppContext) {
     };
     assert_eq!(usable(&r.menu_of("ATTPDF01")), file(true));
     assert_eq!(usable(&r.menu_of("ATTGONE1")), file(false));
-    assert_eq!(usable(&r.menu_of("ATTLINK1")), [("Open", true), ("Move to Trash", true)]);
-    assert_eq!(usable(&r.menu_of("NOTE0001")), [("Move to Trash", true)]);
+    assert_eq!(usable(&r.menu_of("ATTLINK1")), [("Open", true), ("Copy Link", true), ("Move to Trash", true)]);
+    assert_eq!(usable(&r.menu_of("NOTE0001")), [("Copy Link", true), ("Move to Trash", true)]);
 }
 
 #[gpui::test]
@@ -502,7 +503,7 @@ fn a_file_that_zinc_leaves_alone_can_be_opened_but_not_renamed(cx: &mut TestAppC
 fn an_attachment_without_an_address_or_a_file_says_so(cx: &mut TestAppContext) {
     let mut r = rig(cx, ViewMode::Table);
     change_library(&r, "UPDATE attachments SET url = '  ' WHERE item_key = 'ATTLINK1'");
-    assert_eq!(usable(&r.menu_of("ATTLINK1")), [("Open", false), ("Move to Trash", true)]);
+    assert_eq!(usable(&r.menu_of("ATTLINK1")), [("Open", false), ("Copy Link", true), ("Move to Trash", true)]);
 
     // The file went away while the menu was open.
     r.state.update(r.cx, |s, cx| {

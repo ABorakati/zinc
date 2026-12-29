@@ -98,6 +98,7 @@ mod webview_open_reentrancy;
 mod whats_new_ui;
 mod window_chrome_ui;
 mod zotero_local_sync;
+mod zinc_links;
 
 /// Run a test body with a genuine `&mut gpui::App` backed by `#[gpui::test]`'s `TestAppContext`,
 /// serialized via [`zn_test_fixtures::EnvIsolationGuard`].

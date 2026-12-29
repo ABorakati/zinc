@@ -14,6 +14,7 @@ use crate::{
     sync_native_window_theme, win_native, window_frame,
     window_open::Attempt,
 };
+use crate::link_inbox::LinkInbox;
 use crate::window_check::{Next, WindowCheck};
 use zn_ui_state::{
     ActiveDialog, AppState, MenuAction, ToastKind, ViewMode,
@@ -350,6 +351,8 @@ impl zn_mcp::mcp::plugin_tools::PluginToolProvider for StdioPluginToolProvider {
 struct LaunchArgs {
     db_path: Option<String>,
     initial_bib_path: Option<PathBuf>,
+    /// A `zinc://` link to open. Windows and Linux start Zinc with it.
+    link: Option<String>,
     demo: bool,
     open_reader: bool,
     reading_view: bool,
@@ -373,6 +376,7 @@ where
     let mut out = LaunchArgs {
         db_path: None,
         initial_bib_path: None,
+        link: None,
         demo: false,
         open_reader: false,
         reading_view: false,
@@ -432,7 +436,12 @@ where
                 }
             }
             other => {
-                if !other.starts_with('-')
+                if other
+                    .get(..7)
+                    .is_some_and(|scheme| scheme.eq_ignore_ascii_case("zinc://"))
+                {
+                    out.link = Some(other.to_owned());
+                } else if !other.starts_with('-')
                     && Path::new(other)
                         .extension()
                         .and_then(|e| e.to_str())
@@ -2063,6 +2072,8 @@ struct StartupLaunchContext {
     /// The app `--cite-picker` was called from.
     source_app: Option<String>,
     first_picture_drawn: Option<extern "C" fn()>,
+    /// `zinc://` links to open: the one Zinc was started with, and those macOS sends later.
+    links: std::sync::Arc<LinkInbox>,
 }
 
 /// Ends the start when `window` asks for its second frame: the first one is on screen then.
@@ -2188,6 +2199,7 @@ fn finish_startup_with_state(
         started_at,
         source_app,
         first_picture_drawn,
+        links,
     } = ctx;
 
     // Register only the bundled fonts needed for the active UI font choice + heading
@@ -2652,6 +2664,22 @@ fn finish_startup_with_state(
                     reopening: None,
                 });
             }
+            let state = app_state.clone();
+            cx.spawn(async move |cx| {
+                loop {
+                    let links = links.take().await;
+                    cx.update(|cx| {
+                        // On a Mac the window may be closed.
+                        reopen_main_window(cx);
+                        state.update(cx, |s, cx| {
+                            for link in links {
+                                s.open_zinc_link(&link, cx);
+                            }
+                        });
+                    });
+                }
+            })
+            .detach();
 
             // Wire live `subsecond` hot-reload handler via an atomic generation counter
             // polled lightly on GPUI's foreground executor so patches trigger immediate repaints.
@@ -3087,7 +3115,7 @@ pub fn run(first_picture_drawn: Option<extern "C" fn()>) {
                 let raise = |port: u16| {
                     !launch.tray && {
                         win_native::allow_foreground_handover();
-                        single_instance::request_show_window(port)
+                        single_instance::request_show_window(port, launch.link.as_deref())
                     }
                 };
                 match single_instance::claim(dir.clone(), library, wait, raise) {
@@ -3167,11 +3195,16 @@ pub fn run(first_picture_drawn: Option<extern "C" fn()>) {
     if !launch.tray {
         win_native::begin_start_priority();
     }
-    with_dock_reopen(
+    let links = std::sync::Arc::<LinkInbox>::default();
+    links.put(launch.link.clone());
+    let app = with_dock_reopen(
         gpui_platform::application()
             .with_assets(ely_core::Assets::before(ZincAssets::discover())),
-    )
-        .run(move |cx: &mut App| {
+    );
+    // macOS sends the links here, also the one that started Zinc.
+    let inbox = links.clone();
+    app.on_open_urls(move |urls| inbox.put(urls));
+    app.run(move |cx: &mut App| {
             telemetry::trace_mark("gpui_ready", "");
             // The main window ends it with its first picture. This is for the other windows and for
             // a start that shows none.
@@ -3239,6 +3272,7 @@ pub fn run(first_picture_drawn: Option<extern "C" fn()>) {
                 started_at: app_started_at,
                 source_app,
                 first_picture_drawn,
+                links,
             };
             let library = StartupLibrary {
                 resolved_db_path,
@@ -3996,6 +4030,11 @@ mod tests {
 
     #[test]
     fn parse_args_recognizes_bib_flag_and_positional_bib_path() {
+        let link = "zinc://select/library/items/ABCD1234";
+        let linked = parse_args_from([link, "x"].into_iter().map(str::to_owned));
+        assert_eq!(linked.link.as_deref(), Some(link));
+        assert!(linked.initial_bib_path.is_none());
+
         let positional = parse_args_from(["refs.bib"].into_iter().map(str::to_owned));
         assert_eq!(
             positional.initial_bib_path.as_deref(),

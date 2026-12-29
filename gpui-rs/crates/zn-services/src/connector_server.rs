@@ -1080,6 +1080,8 @@ pub struct UiSelectionState {
     open_cite_picker_requested: AtomicBool,
     /// Set by `POST /api/internal/show-window` when a second launch asks for this window.
     show_window_requested: AtomicBool,
+    /// `zinc://` links that later starts of Zinc handed over with `POST /api/internal/show-window`.
+    links_to_open: Mutex<Vec<String>>,
     /// Set by `POST /api/translators/sync` when the browser extension or local client requests
     /// an optional Zotero translator sync on Desktop.
     translator_sync_requested: AtomicBool,
@@ -1135,6 +1137,7 @@ impl Default for UiSelectionState {
             handoff_requested: AtomicBool::new(false),
             open_cite_picker_requested: AtomicBool::new(false),
             show_window_requested: AtomicBool::new(false),
+            links_to_open: Mutex::default(),
             translator_sync_requested: AtomicBool::new(false),
             sparse_webpage_saved: AtomicBool::new(false),
             #[cfg(not(target_arch = "wasm32"))]
@@ -1564,6 +1567,21 @@ impl UiSelectionState {
     /// Consume a pending request to show the window.
     pub fn take_show_window_requested(&self) -> bool {
         self.show_window_requested.swap(false, Ordering::SeqCst)
+    }
+
+    /// Keep a `zinc://` link for the window to open.
+    pub fn request_open_link(&self, link: &str) {
+        if let Ok(mut links) = self.links_to_open.lock() {
+            links.push(link.to_owned());
+        }
+    }
+
+    /// Consume the links waiting for the window.
+    pub fn take_links_to_open(&self) -> Vec<String> {
+        self.links_to_open
+            .lock()
+            .map(|mut links| std::mem::take(&mut *links))
+            .unwrap_or_default()
     }
 
     /// Update the live optional Zotero translators status snapshot served by
@@ -3184,6 +3202,10 @@ fn route_request(
             let shown = !ui_selection.is_daemon();
             if shown {
                 ui_selection.request_show_window();
+                let body = serde_json::from_slice::<Value>(req.body.as_deref().unwrap_or(&[]));
+                if let Some(link) = body.ok().as_ref().and_then(|b| b["link"].as_str()) {
+                    ui_selection.request_open_link(link);
+                }
             }
             return json_resp(200, &json!({ "shown": shown }));
         }
@@ -7327,6 +7349,19 @@ mod reader_tests {
         assert!(!ui.take_show_window_requested());
         assert_eq!(show_window(false)["shown"], true);
         assert!(ui.take_show_window_requested());
+        assert!(ui.take_links_to_open().is_empty());
+
+        // A later start with a link hands it over.
+        let link = "zinc://select/library/items/ABCD1234";
+        let response = agent
+            .post(&format!("{base}/api/internal/show-window"))
+            .header("Authorization", &auth)
+            .content_type("application/json")
+            .send(&json!({ "link": link }).to_string())
+            .expect("POST show-window with a link");
+        assert_eq!(response.status().as_u16(), 200);
+        assert!(ui.take_show_window_requested());
+        assert_eq!(ui.take_links_to_open(), [link]);
 
         // Daemon role: GET /api/internal/role -> "daemon", POST /api/internal/handoff -> 200
         ui.set_is_daemon(true);

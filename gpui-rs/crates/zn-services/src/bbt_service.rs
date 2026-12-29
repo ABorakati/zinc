@@ -157,7 +157,7 @@ impl BbtHost for AppBbtHost<'_> {
 /// The cite tools fill these in, so they use the same keys as the app and the exports.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use zn_zport::bbt_rpc::fill_stored_citation_keys;
-pub use zn_zport::bbt_rpc::get_key_infos;
+pub use zn_zport::bbt_rpc::{get_key_infos, items_for_citekey};
 
 const REGULAR_ITEM_FILTER: &str =
     "i.parent_key IS NULL AND i.item_type NOT IN ('note', 'attachment', 'annotation')";

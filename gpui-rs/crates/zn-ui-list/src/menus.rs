@@ -942,6 +942,20 @@ fn item_menu_entry_items(
                 ));
             }
         }
+        // Links open the desktop app, which does not know the library of the browser edition.
+        ItemMenuEntry::CopyLink => {
+            if cfg!(not(target_arch = "wasm32")) {
+                out.push(action_item(
+                    if keys.len() > 1 { "Copy Links" } else { "Copy Link" },
+                    Some("link"),
+                    None,
+                    false,
+                    false,
+                    false,
+                    MenuAction::CopyLinks(keys.to_vec()),
+                ));
+            }
+        }
         ItemMenuEntry::CitationKey => {
             if is_regular(item) {
                 out.push(action_item(

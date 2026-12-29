@@ -152,8 +152,9 @@ fn library_id(library: &str) -> u64 {
 }
 
 /// Ask the Zinc listening on `127.0.0.1:{port}` to bring its window to the front. `true` only when
-/// an app with a window says it will (a background service says no).
-pub fn request_show_window(port: u16) -> bool {
+/// an app with a window says it will (a background service says no). It also opens `link`, a
+/// `zinc://` link this start was given.
+pub fn request_show_window(port: u16, link: Option<&str>) -> bool {
     let address = SocketAddr::from(([127, 0, 0, 1], port));
     let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_millis(300)) else {
         return false;
@@ -165,8 +166,12 @@ pub fn request_show_window(port: u16) -> bool {
     let auth_header = zn_engine_ctl::local_auth::load_token()
         .map(|tok| format!("Authorization: Bearer {tok}\r\n"))
         .unwrap_or_default();
+    let body = link
+        .map(|link| serde_json::json!({ "link": link }).to_string())
+        .unwrap_or_default();
     let request = format!(
-        "POST /api/internal/show-window HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth_header}Content-Length: 0\r\nConnection: close\r\n\r\n"
+        "POST /api/internal/show-window HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
     );
     if stream.write_all(request.as_bytes()).is_err() {
         return false;
@@ -265,6 +270,31 @@ mod tests {
     }
 
     #[test]
+    fn a_second_start_hands_its_link_over() {
+        let Ok(listener) = TcpListener::bind(("127.0.0.1", 0)) else {
+            panic!("no loopback port");
+        };
+        let Ok(address) = listener.local_addr() else {
+            panic!("no local address");
+        };
+        let server = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return String::new();
+            };
+            let mut request = [0u8; 2048];
+            let read = stream.read(&mut request).unwrap_or(0);
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\n\r\n{{\"shown\":true}}");
+            String::from_utf8_lossy(&request[..read]).into_owned()
+        });
+        let link = "zinc://select/library/items/ABCD1234";
+        assert!(request_show_window(address.port(), Some(link)));
+        let request = server.join().unwrap_or_default();
+        let body = format!(r#"{{"link":"{link}"}}"#);
+        assert!(request.ends_with(&format!("\r\n\r\n{body}")), "{request}");
+        assert!(request.contains(&format!("Content-Length: {}\r\n", body.len())));
+    }
+
+    #[test]
     fn only_an_app_that_says_yes_counts_as_raised() {
         for (body, raised) in [(r#"{"shown":true}"#, true), (r#"{"shown":false}"#, false)] {
             let Ok(listener) = TcpListener::bind(("127.0.0.1", 0)) else {
@@ -285,7 +315,7 @@ mod tests {
                     body.len()
                 );
             });
-            assert_eq!(request_show_window(address.port()), raised);
+            assert_eq!(request_show_window(address.port(), None), raised);
             assert!(server.join().is_ok());
         }
     }

@@ -73,12 +73,13 @@ On a child row:
   - **Open** opens it as a double-click does.
   - **Open in Default App** opens the file in the app that your computer uses for it. The menu of the paper has it too, for its main file. If you [open PDFs in another app](reader.md#open-pdfs-in-another-app), there is also **Open in Zinc**.
   - **Show in Finder** shows the file in its folder. On Windows the entry is **Show in Explorer**, on Linux **Show in Files**.
+  - **Copy Link** copies a [link](#links-to-papers) that opens this file. The link of a web link or a note shows it in the item pane.
   - **Rename File…** shows the name of the file, so that you can change it.
   - **Rename from Metadata** names the file after its item.
   - **Move into Zinc** is there for a linked file, and moves it into Zinc's own storage.
   - **Move to Trash** removes only this attachment or note. The item stays.
 
-  A web link has only **Open** and **Move to Trash**, and a note only **Move to Trash**.
+  A web link has only **Open**, **Copy Link** and **Move to Trash**, and a note only **Copy Link** and **Move to Trash**.
 
   When the file of an attachment is not on this computer, the entries that need it are grey. **Open** still works for a saved web page: it opens its web address. In a read-only library, the entries that rename, move or delete are grey.
 
@@ -138,10 +139,36 @@ Right-click an item (or a selection) for the menu — nested entries such as **A
 - **Open**, and **Locate** (see [Locate engines](locate-engines.md));
 - **Find Full Text** and **Find Full Text (open access only)** (see [Find Full Text](find-full-text.md));
 - **Mark as Read** and **Mark as Unread**;
-- **Show in collection…**, **Add to collection** (prepends up to 5 **Recently Used** collections with full folder paths), **Relate Items** / **Unrelate Items** (with two or more items selected), **Copy DOI**;
+- **Show in collection…**, **Add to collection** (prepends up to 5 **Recently Used** collections with full folder paths), **Relate Items** / **Unrelate Items** (with two or more items selected), **Copy DOI**, **Copy Link** (see [Links to papers](#links-to-papers));
 - **Show in My Publications** or **Remove from My Publications**;
 - entries for adding notes and attachments, **Duplicate Item**, **Merge Items…** (with two or more items selected), **Copy Bibliography**, **Copy Citation**, **Retrieve Metadata for PDF**, **Create Parent Item…** and **Rename File from Parent Metadata** where they apply;
 - **Move to Trash**.
+
+### Links to papers
+
+A link that starts with `zinc://` opens a paper or a collection in Zinc from another program, for example from your notes. Right-click a paper and choose **Copy Link** to get its link. With several papers selected, you get one link per line.
+
+| Link | What it does |
+|---|---|
+| `zinc://select/library/items/ABCD1234` | selects the paper |
+| `zinc://open-file/library/items/ABCD1234` | opens its main file, usually the PDF |
+| `zinc://open-file/library/items/ABCD1234?page=3` | opens it at page 3 |
+| `zinc://open-file/library/items/ABCD1234?annotation=EFGH5678` | opens it at a highlight or another annotation |
+| `zinc://select/library/collections/CDEF3456` | shows a collection |
+| `zinc://select/library/collections/CDEF3456/items/ABCD1234` | selects the paper in this collection |
+| `zinc://select/library/searches/GHJK4567` | shows a saved search |
+
+- `ABCD1234` stands for the key of the paper. The key of an attachment works too.
+- `@` and the citation key can stand in place of `ABCD1234`, for example `zinc://select/library/items/@miller2025`. Such a link stops working when the citation key changes; the key in **Copy Link** never changes.
+- `library/` can be left out: `zinc://select/items/ABCD1234`.
+- To get the link of one file of a paper, right-click the file below the paper, or press **More actions** in the item pane, and choose **Copy Link**.
+- To get the link of a collection or a saved search, right-click it in the sidebar and choose **Copy Link**. When a paper is no longer in the collection of its link, Zinc selects it in the whole library.
+- For a page or a passage, use the link of the file or of a highlight. The link of the paper opens its main file, which can change: when you add the published version to a preprint, page 3 may show something else. The links of the preprint's file and of its highlights keep working as long as you keep the file.
+- To get the link of a highlight, click the highlight in the PDF, then the link button next to **Delete**. The link keeps working when you change the colour or the comment. If you delete the highlight, the link only opens the PDF.
+- The page is counted from the first page of the PDF, not the number printed on it. Files without pages, such as books in EPUB format and saved web pages, open without going to a page.
+- For a paper in a group library, the link has `groups/` and the number of the group in place of `library`.
+- Zotero's links work with `zinc` in place of `zotero`, because papers synced through zotero.org have the same key in both apps. Zotero writes `open-pdf` instead of `open-file`; Zinc accepts `open-pdf` only for these links. Links to saved searches are the exception: saved searches are not synced, and have another key in each app.
+- `zotero://` links in other programs still open Zotero.
 
 ### Keyboard shortcuts
 
@@ -250,6 +277,7 @@ Right-click a collection for its menu:
 | **Icon** | Replaces the folder with one of a set of icons (book, star, flask, microscope and so on), or **Folder (default)**. |
 | **Move to section** | Puts a top-level collection in a named section (see below). |
 | **Move to top level** | Appears on subcollections. |
+| **Copy Link** | Copies a [link](#links-to-papers) that shows the collection. |
 | **Delete…** | Deletes the collection only; the items inside stay in your library. |
 
 ### Sections, sorting and grouping
@@ -279,7 +307,7 @@ The palette is Zotero's tag palette. Colours are stored in the library database.
 
 **Tools > Advanced Search…** (`Ctrl+Shift+F`) opens a redesigned condition builder supporting **nested `ALL`/`ANY` condition groups**, **result levels** (**Top-Level Items**, **Attachments**, **Annotations**, **Notes**), and valueless **`is empty` / `is not empty`** operators alongside standard text, date, tag, collection, annotation, and attachment conditions. Clicking **Open in Advanced Search** from a structured quick search pre-fills the equivalent conditions automatically. Options let you search subcollections, include items in the Trash, include parent and child items of matches, and show only top-level items.
 
-Give the search a name and click **Save** to keep it. Saved searches appear in the **Saved Searches** group of the sidebar (the **+** in its header opens a new search). It is a group of its own, not part of **Library**, so it shows whether or not **Library** is open. The group reads "No saved searches" until you save one. You can hide or move it under [Settings > Appearance > Sidebars](settings.md#sidebars). Right-click one for **Edit Search…**, **Rename** or **Delete…**. Deleting a saved search never deletes items.
+Give the search a name and click **Save** to keep it. Saved searches appear in the **Saved Searches** group of the sidebar (the **+** in its header opens a new search). It is a group of its own, not part of **Library**, so it shows whether or not **Library** is open. The group reads "No saved searches" until you save one. You can hide or move it under [Settings > Appearance > Sidebars](settings.md#sidebars). Right-click one for **Edit Search…**, **Rename**, **Copy Link** or **Delete…**. Deleting a saved search never deletes items.
 
 ## The item pane
 

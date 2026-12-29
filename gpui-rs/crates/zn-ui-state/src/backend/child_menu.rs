@@ -49,10 +49,13 @@ impl AppState {
             if child.link_mode.as_deref() == Some("linked_url") {
                 let open = url.filter(|url| !url.trim().is_empty()).map_or(MenuAction::Noop, |url| MenuAction::Extra(ExtraAction::OpenUrl(url)));
                 menu.push(entry("Open", "external-link", matches!(open, MenuAction::Noop), open));
+                self.push_copy_link(&mut menu, &child.key, in_trash);
             } else {
                 self.push_file_entries(&mut menu, parent_key, tab_title, child, path.as_deref(), in_trash);
             }
             menu.push(PopupMenuItem::Separator);
+        } else {
+            self.push_copy_link(&mut menu, &child.key, in_trash);
         }
         menu.push(if in_trash {
             entry("Delete Permanently…", "trash-2", read_only, MenuAction::ConfirmDeletePermanently(vec![child.key.clone()]))
@@ -60,6 +63,13 @@ impl AppState {
             entry("Move to Trash", "trash-2", read_only, trash)
         });
         menu
+    }
+
+    /// The browser version does not open `zinc://` links, and a link into the Trash leads nowhere.
+    fn push_copy_link(&self, menu: &mut Vec<PopupMenuItem>, key: &str, in_trash: bool) {
+        if !cfg!(target_arch = "wasm32") && !in_trash {
+            menu.push(entry("Copy Link", "link", false, MenuAction::CopyLinks(vec![key.to_owned()])));
+        }
     }
 
     fn push_file_entries(
@@ -119,6 +129,7 @@ impl AppState {
                 MenuAction::ShowAttachmentFile(keys.clone()),
             ));
         }
+        self.push_copy_link(menu, &child.key, in_trash);
         if desktop && !in_trash {
             let disabled = !on_disk || !self.can_change_file(&child.key);
             menu.push(PopupMenuItem::Separator);

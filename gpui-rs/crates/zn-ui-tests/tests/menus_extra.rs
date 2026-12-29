@@ -1142,6 +1142,7 @@ fn everything_the_old_menu_offered_is_still_reachable(cx: &mut TestAppContext) {
             "Copy Bibliography",
             "Drag / Quick Copy Citation",
             "Copy DOI",
+            "Copy Link",
             "Mark as Read",
             "Mark as Unread",
             "Show in collection… ›",
