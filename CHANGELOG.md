@@ -8,6 +8,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 - **Open PDFs in another app:** **Settings > Reader > Open PDFs with** opens them in your computer's default app or an app you choose, instead of Zinc's reader. **Open in Default App** is now in the right-click menu of a paper too.
+- **PDF selection events for plugins:** plugins with reader permission can subscribe to completed text selections and clear events, for dictionaries and other reader tools.
 - **Hide and minimize with the keyboard (#79, @alberti42):** on Windows and Linux, `Ctrl+H` minimizes all Zinc windows and `Ctrl+M` the one you are in. On a Mac, `Cmd+H` hides Zinc, `Option+Cmd+H` hides the other apps, and `Cmd+M` minimizes the window.
 - **Custom columns (#77, @alberti42):** plugins can add their own columns to the Classic view, for example with a rating or a number of citations. Choose them under **Plugin Columns** in the column menu, drag them where you want them, and click a header to sort.
 - **Plugins can rename files (#78, @alberti42):** a plugin that you allow to change files can give the file of an attachment a new name (`attachments.rename-file`). Files that Zinc leaves alone, such as those in Zotero's own folder, keep their names.

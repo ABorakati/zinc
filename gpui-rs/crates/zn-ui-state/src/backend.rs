@@ -265,6 +265,9 @@ pub struct AppState {
     plugin_host: Arc<Mutex<PluginHostRuntime>>,
     #[cfg(not(target_arch = "wasm32"))]
     plugin_reader_host: zn_wasm_runtime::PluginReaderHost,
+    /// Event bus of the current runtime, separately locked so pointer input never waits for guest code.
+    #[cfg(not(target_arch = "wasm32"))]
+    plugin_reader_event_bus: Arc<Mutex<zn_wasm_runtime::PluginEventBus>>,
     /// Wakes the event pump, whichever `plugin_host` raises it.
     #[cfg(not(target_arch = "wasm32"))]
     plugin_pump_signal: Arc<zn_wasm_runtime::PumpSignal>,
@@ -849,6 +852,7 @@ impl Drop for AppState {
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) struct BgServicesReady {
     plugin_host: Arc<Mutex<PluginHostRuntime>>,
+    plugin_reader_event_bus: Arc<Mutex<zn_wasm_runtime::PluginEventBus>>,
     services: ServicesManager,
 }
 
@@ -1465,9 +1469,13 @@ impl AppState {
             prefs.graphics_mode != GraphicsMode::Cpu && prefs.onnx_gpu,
         );
         #[cfg(not(target_arch = "wasm32"))]
-        let (plugin_reader_host, plugin_pump_signal) = {
+        let (plugin_reader_host, plugin_reader_event_bus, plugin_pump_signal) = {
             let host = plugin_host.lock().unwrap_or_else(|e| e.into_inner());
-            (host.plugin_reader_host(), host.pump_signal())
+            (
+                host.plugin_reader_host(),
+                host.event_bus(),
+                host.pump_signal(),
+            )
         };
         #[cfg(not(target_arch = "wasm32"))]
         let window_news = Arc::<WakeSignal>::default();
@@ -1494,6 +1502,8 @@ impl AppState {
             plugin_host,
             #[cfg(not(target_arch = "wasm32"))]
             plugin_reader_host,
+            #[cfg(not(target_arch = "wasm32"))]
+            plugin_reader_event_bus,
             #[cfg(not(target_arch = "wasm32"))]
             plugin_pump_signal,
             #[cfg(not(target_arch = "wasm32"))]
@@ -2655,6 +2665,7 @@ impl AppState {
                 let _ = ph.start_enabled_plugins();
                 // File types that plugins open in the reader (DjVu, ...), kept current from now on.
                 ph.publish_document_formats();
+                let plugin_reader_event_bus = ph.event_bus();
                 let plugin_host = Arc::new(Mutex::new(ph));
                 let mut services = ServicesManager::new();
                 services.attach_db_self_write_state(db_self_write_state);
@@ -2670,6 +2681,7 @@ impl AppState {
                 }
                 let _ = tx.send(BgServicesReady {
                     plugin_host,
+                    plugin_reader_event_bus,
                     services,
                 });
             });
@@ -2687,6 +2699,7 @@ impl AppState {
             Ok(ready) => {
                 self.services_rt.bg_services_rx = None;
                 self.plugin_host = ready.plugin_host;
+                self.plugin_reader_event_bus = ready.plugin_reader_event_bus;
                 // Its plugins may have set timers while the pump still served the old host.
                 self.plugin_pump_signal.raise();
                 self.services = ready.services;

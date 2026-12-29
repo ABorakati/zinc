@@ -847,6 +847,21 @@ impl InProcessHostDispatcher {
                             .collect()
                     })
                     .unwrap_or_default();
+                // reader-events.on-reader-event uses the typed event bus rather than the
+                // older JSON hook dispatcher. Keep both registries in step.
+                {
+                    let mut bus = st
+                        .event_bus
+                        .lock()
+                        .map_err(|_| ComponentImportError::Trap("event bus poisoned".into()))?;
+                    if kinds.is_empty() {
+                        // The WIT list replaces the previous list; an empty list subscribes
+                        // to no events. Do not turn an unsubscribe into a text subscription.
+                        bus.forget_reader_subscription(plugin_id);
+                    } else {
+                        bus.subscribe_reader(plugin_id, kinds.clone());
+                    }
+                }
                 st.reader_subscriptions.insert(plugin_id.to_owned(), kinds);
                 Ok(Value::Null)
             }
@@ -1500,6 +1515,12 @@ impl PluginHostRuntime {
             .with_context(|| format!("unknown plugin id: {id}"))?;
         rec.grants = grants.clone();
         if let Ok(mut st) = self.shared_imports.lock() {
+            if !evaluate_permission_check(&flatten_grants(&grants), "reader.read") {
+                st.reader_subscriptions.remove(id);
+                if let Ok(mut bus) = st.event_bus.lock() {
+                    bus.forget_reader_subscription(id);
+                }
+            }
             st.grants.insert(id.to_owned(), grants);
         }
         self.sync_grant_record(id);
@@ -1550,6 +1571,12 @@ impl PluginHostRuntime {
         }
         let updated = rec.grants.clone();
         if let Ok(mut st) = self.shared_imports.lock() {
+            if !evaluate_permission_check(&flatten_grants(&updated), "reader.read") {
+                st.reader_subscriptions.remove(id);
+                if let Ok(mut bus) = st.event_bus.lock() {
+                    bus.forget_reader_subscription(id);
+                }
+            }
             st.grants.insert(id.to_owned(), updated);
         }
         self.sync_grant_record(id);
@@ -6470,6 +6497,71 @@ mod tests {
             .expect("sha256");
         let hash_bytes = base64_decode(digest["$bytes"].as_str().unwrap()).unwrap();
         assert_eq!(hash_bytes.len(), 32);
+    }
+
+    #[test]
+    fn reader_event_subscription_import_filters_and_replaces_and_requires_permission() {
+        let tmp = temp_test_dir("reader-events");
+        let id = "reader-event-probe@zinc.test";
+        let dir = tmp.join("installed").join(id);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("manifest.json"), json!({
+            "manifest_version": 1,
+            "id": id,
+            "name": "Reader event probe",
+            "version": "1.0.0",
+            "zinc": { "api_version": "0.1" },
+            "main": { "wasm": "plugin.wasm", "world": "plugin-reader", "language": "rust" },
+            "permissions": { "capabilities": ["reader.read"] }
+        }).to_string()).unwrap();
+        let mut host = PluginHostRuntime::discover_with_options(
+            &[(tmp.clone(), false)], tmp.join("cache"), Some(tmp.join("state.json")),
+        ).expect("discover");
+        assert!(host.call_host_import(id, "reader", "subscribe", &[json!(["selection-changed"])]).is_err());
+        host.grant_permission(id, "reader.read").unwrap();
+        host.call_host_import(id, "reader", "subscribe", &[json!(["selection-changed"])])
+            .expect("subscribe");
+        let selection = PluginEvent::ReaderEvent {
+            kind: "selection-changed".into(),
+            event: json!({"tag":"selection-changed","val":{"reader":"PDF00001","selection":null}}),
+        };
+        let page = PluginEvent::ReaderEvent {
+            kind: "page-changed".into(),
+            event: json!({"tag":"page-changed","val":{"reader":"PDF00001","pageIndex":0,"pageLabel":"1"}}),
+        };
+        let bus = host.event_bus();
+        let original = bus.lock().unwrap().deliveries(&selection);
+        assert_eq!(original.len(), 1, "real reader.subscribe adds a typed callback");
+        assert_eq!(original[0].callback(), "reader-events.on-reader-event");
+        assert!(bus.lock().unwrap().deliveries(&page).is_empty());
+        host.call_host_import(id, "reader", "subscribe", &[json!(["page-changed"])])
+            .expect("replace subscription");
+        assert!(bus.lock().unwrap().deliveries(&selection).is_empty());
+        assert_eq!(bus.lock().unwrap().deliveries(&page).len(), 1);
+        host.call_host_import(id, "reader", "subscribe", &[json!(["selection-changed"])])
+            .expect("subscribe again");
+        host.call_host_import(id, "reader", "subscribe", &[json!(["selection-changed"])])
+            .expect("replace, not append");
+        assert_eq!(bus.lock().unwrap().deliveries(&selection).len(), 1);
+        host.call_host_import(id, "reader", "subscribe", &[json!([])])
+            .expect("unsubscribe all");
+        assert!(bus.lock().unwrap().deliveries(&selection).is_empty());
+        host.call_host_import(id, "reader", "subscribe", &[json!(["selection-changed"])])
+            .expect("subscribe again");
+        host.revoke_permission(id, "reader.read").unwrap();
+        assert!(host.call_host_import(id, "reader", "subscribe", &[json!(["selection-changed"])]).is_err());
+        assert!(bus.lock().unwrap().deliveries(&selection).is_empty(), "revocation cancels the subscription");
+        // Even a delivery already prepared before revocation must pass the live permission
+        // check. Simulate a stale registry entry to exercise both dispatch paths.
+        bus.lock().unwrap().subscribe_reader(id, vec!["selection-changed".into()]);
+        let reports = host.dispatch_plugin_event(selection.clone());
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].skipped_reason().is_some_and(|r| r.contains("reader permission")));
+        let shared = Arc::new(Mutex::new(host));
+        let reports = PluginHostRuntime::dispatch_event_off_lock(&shared, selection);
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].skipped_reason().is_some_and(|r| r.contains("reader permission")));
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

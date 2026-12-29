@@ -5153,7 +5153,14 @@ impl ReaderView {
         if changes_annotations && self.refuse_locked_annotations(cx) {
             return;
         }
-        self.clear_plugin_pdf_selection(cx);
+        if changes_annotations {
+            self.clear_plugin_pdf_selection(cx);
+        } else {
+            #[cfg(not(target_arch = "wasm32"))]
+            self.state
+                .read(cx)
+                .begin_plugin_pdf_selection(&self.attachment_key);
+        }
 
         if self.active_tool == Some(AnnotationTool::Eraser) {
             if self.erase_ink_with_undo(page_index, ux, uy, 0.022, cx) {
@@ -5442,7 +5449,9 @@ impl ReaderView {
             sel.rects = rects;
             sel.text = text;
         }
-        if !synthetic_text {
+        if synthetic_text {
+            self.clear_plugin_pdf_selection(cx);
+        } else {
             self.publish_plugin_pdf_selection(cx);
         }
         cx.notify();
@@ -5458,9 +5467,11 @@ impl ReaderView {
                 && !sel.rects.is_empty()
                 && !sel.text.trim().is_empty()
         }) else {
+            self.clear_plugin_pdf_selection(cx);
             return;
         };
         if self.reading_view || self.doc.as_ref().is_none_or(|doc| doc.is_plugin_document()) {
+            self.clear_plugin_pdf_selection(cx);
             return;
         }
         let (_, color_hex) = ZOTERO_COLORS[self.tool_color_idx % ZOTERO_COLORS.len()];
