@@ -14,12 +14,15 @@
 //!   fabricate accepted transcript messages, agents, sign-in state, or library edits.
 
 pub mod contract;
+pub mod diagram;
+pub mod math;
 pub mod rich_markdown;
 pub mod scrollbar;
 pub mod security;
 mod selection;
 pub mod sidebar;
 pub mod widget;
+pub mod widgets;
 
 pub use contract::{
     ActiveTurnState, AddonDownloadView, AddonSetupPhase, AddonSetupView, AgentAuthStatus,

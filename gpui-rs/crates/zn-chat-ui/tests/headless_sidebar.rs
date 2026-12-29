@@ -1659,7 +1659,7 @@ fn rich_markdown_preserves_lists_bold_tables_and_streaming_safety() {
     };
     assert_eq!(items.len(), 2);
     // First list item starts with Bold "Score in the text:" and contains a Citation.
-    let MdBlock::Paragraph(p0) = &items[0][0] else {
+    let MdBlock::Paragraph(p0) = &items[0].blocks[0] else {
         panic!("first item must hold Paragraph: {:?}", items[0]);
     };
     assert!(
@@ -1670,13 +1670,16 @@ fn rich_markdown_preserves_lists_bold_tables_and_streaming_safety() {
 
     // Second list item contains a nested List with Emphasis, inline Code, and Figure citation.
     assert!(
-        items[1].iter().any(|b| matches!(b, MdBlock::List { .. })),
+        items[1]
+            .blocks
+            .iter()
+            .any(|b| matches!(b, MdBlock::List { .. })),
         "second item must contain nested List: {:?}",
         items[1]
     );
 
     // Second block is a Table whose body cell contains the Table 2 citation chip.
-    let MdBlock::Table { head, rows } = &blocks[1] else {
+    let MdBlock::Table { head, rows, .. } = &blocks[1] else {
         panic!("second block must be Table: {:?}", blocks[1]);
     };
     assert_eq!(head.len(), 2);
@@ -2644,4 +2647,421 @@ fn scrolled_up_transcript_does_not_jump_while_streaming(cx: &mut TestAppContext)
         assert!(!view.read(cx).is_transcript_scrolled_away());
     })
     .unwrap();
+}
+
+#[test]
+fn math_delimiters_prices_and_security_angle_brackets() {
+    use zn_chat_ui::rich_markdown::{
+        MdBlock, MdInline, parse_safe_markdown_ast, trim_incomplete_streaming_cite,
+    };
+    use zn_chat_ui::{BlockedImageLog, sanitize_untrusted_markdown};
+
+    let trusted = TrustedCitations::from_keys(["ABCD1234"]);
+    let log = BlockedImageLog::new(8);
+
+    // Inline and display math in both $ and \( / \[ forms, plus inequality `<`.
+    let math_doc = "Inline $a < b$ and \\(x_i + y_i\\).\n\n$$\n\\sum_{i=1}^n x_i < 1\n$$\n\n\\[\n\\frac{a}{b}\n\\]\n\nCode `$not_math$` and `\\(also_not\\)`.\n\n```python\nx = \"\\(still_code\\)\"\n```";
+    let blocks = parse_safe_markdown_ast(math_doc, &trusted, &log);
+    assert!(
+        blocks.iter().any(|b| matches!(
+            b,
+            MdBlock::Paragraph(inl)
+                if inl.iter().any(|n| matches!(n, MdInline::InlineMath(t) if t == "a < b"))
+                && inl.iter().any(|n| matches!(n, MdInline::InlineMath(t) if t == "x_i + y_i"))
+        )),
+        "expected inline math nodes: {blocks:?}"
+    );
+    let display_math: Vec<&str> = blocks
+        .iter()
+        .filter_map(|b| match b {
+            MdBlock::DisplayMath(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(display_math, vec!["\\sum_{i=1}^n x_i < 1", "\\frac{a}{b}"]);
+    // Inline code and fenced code never become math.
+    assert!(
+        blocks.iter().any(|b| matches!(
+            b,
+            MdBlock::Paragraph(inl)
+                if inl.iter().any(|n| matches!(n, MdInline::Code(c) if c == "$not_math$"))
+                && inl.iter().any(|n| matches!(n, MdInline::Code(c) if c == "\\(also_not\\)"))
+        )),
+        "code spans must stay code: {blocks:?}"
+    );
+    assert!(
+        blocks.iter().any(|b| matches!(
+            b,
+            MdBlock::CodeBlock { lang: Some(l), code, closed: true }
+                if l == "python" && code.contains("\\(still_code\\)")
+        )),
+        "fenced code must stay code: {blocks:?}"
+    );
+
+    // Real paper sentences with currency prices must stay plain text, even alongside math.
+    let price_sentences = [
+        ("Costs ranged from $10 to $20 per sample.", vec![]),
+        ("Prices were $10-$20 ($30-$40 in hospital).", vec![]),
+        ("Annual budgets grew from $1.5M to $2.3M.", vec![]),
+        (
+            "The median cost was $450 ($320–$610) with $p < 0.05$.",
+            vec!["p < 0.05"],
+        ),
+        (
+            "Treatment costs $100 per patient ($p < 0.05$).",
+            vec!["p < 0.05"],
+        ),
+        (
+            "The drug costs $50/month and achieves $p < 0.001$.",
+            vec!["p < 0.001"],
+        ),
+        (
+            "Threshold $10^{-3}$ molar and $0 < p < 1$ and $2\\pi r$ stayed valid.",
+            vec!["10^{-3}", "0 < p < 1", "2\\pi r"],
+        ),
+    ];
+    for (sentence, expected_math) in price_sentences {
+        let ast = parse_safe_markdown_ast(sentence, &trusted, &log);
+        let mut found = Vec::new();
+        for b in &ast {
+            if let MdBlock::Paragraph(inlines) = b {
+                for node in inlines {
+                    if let MdInline::InlineMath(t) = node {
+                        found.push(t.as_str());
+                    }
+                }
+            }
+        }
+        assert_eq!(found, expected_math, "failed on sentence: {sentence:?}");
+    }
+
+    // security.rs must not escape `<` inside closed formulas, while still escaping HTML outside.
+    let mixed = "Formula $a < b$, display $$c < d$$, parens \\(e < f\\), and <script>alert(1)</script> plus unclosed $<img src=x>";
+    let sanitized = sanitize_untrusted_markdown(mixed, &trusted, &log);
+    assert!(sanitized.contains("$a < b$"), "got: {sanitized}");
+    assert!(sanitized.contains("$$c < d$$"), "got: {sanitized}");
+    assert!(sanitized.contains("\\(e < f\\)"), "got: {sanitized}");
+    assert!(sanitized.contains("\\<script>"), "got: {sanitized}");
+    assert!(
+        sanitized.contains("$\\<img src=x>"),
+        "unclosed math must still escape HTML: {sanitized}"
+    );
+
+    // Multi-line display math in security.rs preserves `<`, unclosed multi-line still escapes.
+    let ml_closed = "$$\na < b\n$$\n<script>x</script>";
+    let ml_sanitized = sanitize_untrusted_markdown(ml_closed, &trusted, &log);
+    assert!(ml_sanitized.contains("a < b"), "got: {ml_sanitized}");
+    assert!(ml_sanitized.contains("\\<script>"), "got: {ml_sanitized}");
+
+    let ml_unclosed = "$$\n<script>x</script>";
+    let ml_unclosed_san = sanitize_untrusted_markdown(ml_unclosed, &trusted, &log);
+    assert!(
+        ml_unclosed_san.contains("\\<script>"),
+        "unclosed display block must escape HTML: {ml_unclosed_san}"
+    );
+
+    // Streaming cite trimmer must preserve `cite:` inside fenced `zinc-ui` blocks.
+    let fenced_widget = "Intro cite:LEAK9999 text\n\n```zinc-ui\n{\"cite\":\"cite:ABCD1234#p=2\"}\n```";
+    let trimmed = trim_incomplete_streaming_cite(fenced_widget);
+    assert!(!trimmed.contains("LEAK9999"), "bare cite leaked: {trimmed}");
+    assert!(
+        trimmed.contains("\"cite\":\"cite:ABCD1234#p=2\""),
+        "widget cite stripped: {trimmed}"
+    );
+}
+
+#[test]
+fn code_block_fence_closure_task_lists_alignment_and_hostile_inputs() {
+    use zn_chat_ui::BlockedImageLog;
+    use zn_chat_ui::rich_markdown::{MdBlock, TableAlign, parse_safe_markdown_ast};
+
+    let trusted = TrustedCitations::from_keys(["ABCD1234"]);
+    let log = BlockedImageLog::new(8);
+
+    // Closed vs unclosed mermaid and zinc-ui blocks.
+    let open_mermaid = "Before\n\n```mermaid\nflowchart LR\n  A --> B";
+    let ast_open = parse_safe_markdown_ast(open_mermaid, &trusted, &log);
+    assert!(
+        matches!(
+            ast_open.last(),
+            Some(MdBlock::CodeBlock { lang: Some(l), closed: false, .. }) if l == "mermaid"
+        ),
+        "unclosed mermaid must have closed=false: {ast_open:?}"
+    );
+
+    let closed_mermaid = "Before\n\n```mermaid\nflowchart LR\n  A --> B\n```";
+    let ast_closed = parse_safe_markdown_ast(closed_mermaid, &trusted, &log);
+    assert!(
+        matches!(
+            ast_closed.last(),
+            Some(MdBlock::CodeBlock { lang: Some(l), closed: true, .. }) if l == "mermaid"
+        ),
+        "closed mermaid must have closed=true: {ast_closed:?}"
+    );
+
+    // Four-backtick fence containing three backticks is still unclosed.
+    let four_tick = "````zinc-ui\n{\"a\":1}\n```";
+    let ast_four = parse_safe_markdown_ast(four_tick, &trusted, &log);
+    assert!(
+        matches!(
+            ast_four.first(),
+            Some(MdBlock::CodeBlock { lang: Some(l), closed: false, .. }) if l == "zinc-ui"
+        ),
+        "4-backtick fence closed by 3 backticks must stay unclosed: {ast_four:?}"
+    );
+
+    // Task lists, headings 1..4, table alignments, inert non-citation links, and hostile HTML.
+    let full = "# H1\n## H2\n### H3\n#### H4\n\n- [x] Done\n- [ ] Todo\n\n| L | C | R |\n|:---|:---:|---:|\n| a | b | 1 |\n\n[External](https://evil.invalid) <img src=x onerror=alert(1)> ![img](data:image/png;base64,AA==)";
+    let ast = parse_safe_markdown_ast(full, &trusted, &log);
+    assert_eq!(log.total_blocked(), 1);
+    assert!(ast.iter().any(|b| matches!(
+        b,
+        MdBlock::List { items, .. }
+            if items.len() == 2 && items[0].task == Some(true) && items[1].task == Some(false)
+    )));
+    assert!(ast.iter().any(|b| matches!(
+        b,
+        MdBlock::Table { alignments, .. }
+            if alignments == &[TableAlign::Left, TableAlign::Center, TableAlign::Right]
+    )));
+    let debug = format!("{ast:?}");
+    assert!(!debug.contains("evil.invalid"));
+    assert!(!debug.contains("onerror"));
+    assert!(debug.contains("External"));
+
+    // Unfinished math / broken input never panics.
+    for broken in [
+        "$$\\frac{1}{",
+        "\\(x + ",
+        "\\[\\begin{matrix}",
+        "$$$$",
+        "$<script>alert(1)</script>$",
+        "```mermaid\n",
+        "```zinc-ui\n{not json",
+    ] {
+        let _ = parse_safe_markdown_ast(broken, &trusted, &log);
+    }
+}
+
+#[gpui::test]
+fn rich_answers_render_consistently_copy_correctly_and_host_widgets(cx: &mut TestAppContext) {
+    let mut snap = connected_snapshot(Some("claude-code"));
+    snap.citation_previews = BTreeMap::from([(
+        "cite:ABCD1234#p=4".to_owned(),
+        CitationPreview {
+            short_label: "Vaswani 2017, p. 4".into(),
+            paper_title: "Attention is all you need".into(),
+            section: None,
+            page_label: Some("p. 4".into()),
+            quote: None,
+            kind: CitationKind::Page,
+        },
+    )]);
+    let rich_md = concat!(
+        "# Findings\n\n",
+        "Result $p < 0.05$ with price $10 to $20.\n\n",
+        "$$\nE = mc^2\n$$\n\n",
+        "```mermaid\nflowchart LR\n  A --> B\n```\n\n",
+        "```zinc-ui\n{\"type\":\"choices\",\"items\":[\"Next\"]}\n```"
+    );
+    snap.messages = vec![ChatMessageSpec {
+        id: "rich-1".into(),
+        role: ChatRole::Assistant,
+        sender: "AI".into(),
+        markdown: rich_md.into(),
+        status: ChatStreamStatus::Complete,
+        tool_calls: vec![],
+        quotes: vec![],
+    }];
+
+    let (cx, view, heard) = open_hosted(cx, snap);
+    // Select all and copy from an answer with NO citations yet (proves rich_markdown handles it).
+    let row = row_bounds(cx, &view);
+    click(cx, (f32::from(row.left()) + 6., f32::from(row.top()) + 10.));
+    keys(cx, "secondary-a secondary-c");
+    let copied = clipboard(cx).unwrap_or_default();
+    assert!(copied.contains("$p < 0.05$"), "inline math copy: {copied:?}");
+    assert!(copied.contains("$10 to $20"), "price copy: {copied:?}");
+    assert!(
+        copied.contains("$$\nE = mc^2\n$$"),
+        "display math copy: {copied:?}"
+    );
+    assert!(
+        copied.contains("```mermaid\nflowchart LR\n  A --> B\n```"),
+        "diagram fenced copy: {copied:?}"
+    );
+
+    // Streaming a citation into an answer keeps rendering and copying seamlessly.
+    view.update(cx, |v, cx| {
+        v.push_message(
+            ChatMessageSpec::new("stream-rich", ChatRole::Assistant, "AI", "Start $x = 1$")
+                .with_status(ChatStreamStatus::Streaming),
+            cx,
+        )
+        .unwrap();
+    });
+    cx.run_until_parked();
+    view.update(cx, |v, cx| {
+        v.append_stream_chunk(
+            "stream-rich",
+            " and [Vaswani 2017, p. 4](cite:ABCD1234#p=4).\n\n```mermaid\nflowchart TD\n  A --> B",
+            cx,
+        )
+        .unwrap();
+    });
+    cx.run_until_parked();
+    // Unresolved citations include any trusted URI not in citation_previews.
+    view.update(cx, |v, cx| {
+        v.append_stream_chunk("stream-rich", "\n```\n\nAlso [New](cite:ABCD1234#p=9).", cx)
+            .unwrap();
+        v.set_message_status("stream-rich", ChatStreamStatus::Complete, cx)
+            .unwrap();
+    });
+    cx.run_until_parked();
+    let unresolved = view.read_with(cx, |v, _| v.unresolved_citation_uris());
+    assert_eq!(unresolved, vec!["cite:ABCD1234#p=9".to_owned()]);
+
+    // WidgetHost: `emit` goes through the same path as citation clicks (and rejects untrusted),
+    // while `reply` puts text in the composer and focuses it without sending.
+    let host = cx.update(|window, cx| view.update(cx, |v, cx| v.widget_host_for_test(window, cx)));
+    cx.update(|_, cx| {
+        // Untrusted citation is rejected fail-closed.
+        (host.emit)(
+            ChatSidebarEvent::OpenCitation {
+                target: zn_chat_ui::SafeCitationTarget {
+                    item_key: "UNTRUST1".into(),
+                    locator: None,
+                },
+            },
+            cx,
+        );
+        // Trusted citation goes through the exact event sink + queue path.
+        (host.emit)(
+            ChatSidebarEvent::OpenCitation {
+                target: zn_chat_ui::SafeCitationTarget {
+                    item_key: "ABCD1234".into(),
+                    locator: Some("p=4".into()),
+                },
+            },
+            cx,
+        );
+        (host.reply)("Compare these cohorts".to_owned(), cx);
+    });
+    cx.run_until_parked();
+
+    let emitted = view.read_with(cx, |v, _| v.drain_events());
+    assert_eq!(emitted.len(), 1);
+    assert!(matches!(
+        &emitted[0].event,
+        ChatSidebarEvent::OpenCitation { target } if target.canonical_uri() == "cite:ABCD1234#p=4"
+    ));
+    assert_eq!(composer_text(cx, &view), "Compare these cohorts");
+    cx.update(|window, cx| {
+        assert!(
+            view.read(cx).composer().read(cx).focus().is_focused(window),
+            "widget reply must focus the message box without sending"
+        );
+    });
+    // No SubmitPrompt was emitted by reply.
+    assert!(
+        !emitted
+            .iter()
+            .any(|e| matches!(e.event, ChatSidebarEvent::SubmitPrompt { .. }))
+    );
+    assert!(heard.borrow().is_empty(), "{:?}", heard.borrow());
+}
+
+#[gpui::test]
+fn cached_parsing_avoids_reparsing_2000_word_answer_when_unchanged(cx: &mut TestAppContext) {
+    use std::time::Instant;
+    use zn_chat_ui::BlockedImageLog;
+    use zn_chat_ui::rich_markdown::parse_safe_markdown_ast;
+
+    cx.update(ely_core::init_for_tests);
+
+    // Build a realistic ~2,000-word research answer with headings, math, lists, table, citations.
+    let mut long_answer = String::from("# Systematic Review Synthesis\n\n");
+    for section in 1..=20 {
+        long_answer.push_str(&format!(
+            "## Section {section}: Cohort Analysis\n\n\
+             Across hospital cohort {section}, transformer models achieved consistent grading \
+             agreement with $p < 0.05$ and $\\kappa_{{{section}}} = 0.91$ \
+             ([Vaswani 2017, p. 4](cite:ABCD1234#p=4)). Per-slide preparation costs ranged from \
+             $10 to $20 across centers, with total reagent spending around $450 ($320–$610) \
+             per batch. External validation confirmed low calibration drift across staining \
+             protocols and scanners without requiring manual region annotations.\n\n\
+             - [x] Verified sample count and inclusion criteria for site {section}\n\
+             - [ ] Audited stain normalization variance across batches\n\
+               - Recorded confidence intervals and slide resolution metrics\n\n\
+             | Metric | Train | Val | Test | Note |\n\
+             |:---|---:|---:|---:|:---|\n\
+             | Kappa | 0.94 | 0.92 | 0.91 | Stable |\n\n"
+        ));
+    }
+    let words = long_answer.split_whitespace().count();
+    assert!(words >= 1900, "expected ~2000 words, got {words}");
+
+    let trusted = TrustedCitations::from_keys(["ABCD1234"]);
+    let log = BlockedImageLog::new(8);
+    let iterations = 50usize;
+
+    // Before: parsing the 2,000-word answer on every pass.
+    let t_before = Instant::now();
+    for _ in 0..iterations {
+        let blocks = parse_safe_markdown_ast(&long_answer, &trusted, &log);
+        std::hint::black_box(blocks);
+    }
+    let before_elapsed = t_before.elapsed();
+
+    // After: ChatSidebarView caches parsed blocks per message across unchanged snapshots/draws.
+    let mut snap = connected_snapshot(Some("claude-code"));
+    snap.messages = vec![ChatMessageSpec::new(
+        "long-1",
+        ChatRole::Assistant,
+        "AI",
+        long_answer.clone(),
+    )];
+    let (handle, view) = open_sidebar(
+        cx,
+        size(px(360.), px(640.)),
+        ChatSidebarConfig {
+            initial_snapshot: snap.clone(),
+            ..Default::default()
+        },
+    );
+    let parses_initial = view.read_with(cx, |v, _| v.parse_count_for_test());
+    assert_eq!(parses_initial, 1);
+
+    let t_after = Instant::now();
+    cx.update_window(handle.into(), |_, window, cx| {
+        for rev in 2..=(iterations as u64 + 1) {
+            let mut next = snap.clone();
+            next.rev = rev;
+            view.update(cx, |v, cx| v.apply_snapshot(next, window, cx).unwrap());
+        }
+    })
+    .unwrap();
+    let after_elapsed = t_after.elapsed();
+
+    let parses_after = view.read_with(cx, |v, _| v.parse_count_for_test());
+    assert_eq!(
+        parses_after, 1,
+        "unchanged 2,000-word answer must not be re-parsed across snapshots"
+    );
+    // Changing the answer text triggers exactly one new parse.
+    cx.update_window(handle.into(), |_, window, cx| {
+        let mut changed = snap.clone();
+        changed.rev = 999;
+        changed.messages[0].markdown.push_str("\n\nFinal note.");
+        view.update(cx, |v, cx| v.apply_snapshot(changed, window, cx).unwrap());
+    })
+    .unwrap();
+    assert_eq!(view.read_with(cx, |v, _| v.parse_count_for_test()), 2);
+    eprintln!(
+        "2000-word answer ({words} words, {iterations} passes): uncached={:.2}ms ({:.3}ms/pass), cached_apply_snapshot={:.2}ms ({:.3}ms/pass), parses={parses_after}",
+        before_elapsed.as_secs_f64() * 1000.0,
+        before_elapsed.as_secs_f64() * 1000.0 / iterations as f64,
+        after_elapsed.as_secs_f64() * 1000.0,
+        after_elapsed.as_secs_f64() * 1000.0 / iterations as f64,
+    );
 }
