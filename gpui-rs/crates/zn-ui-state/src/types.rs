@@ -825,6 +825,8 @@ pub enum MenuAction {
     CopyCitation(String),
     CopyBibliography(String),
     CopyDoi(String),
+    /// Put the `zinc://` links of these items on the clipboard, one per line.
+    CopyLinks(Vec<String>),
     ToggleStar(String),
     MoveItemsToTrash(Vec<String>),
     RestoreItems(Vec<String>),

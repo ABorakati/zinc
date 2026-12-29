@@ -35,6 +35,7 @@ pub enum ItemMenuEntry {
     CopyBibliography,
     QuickCopy,
     CopyDoi,
+    CopyLink,
     CitationKey,
     CreateBibliography,
     Export,
@@ -70,6 +71,7 @@ impl ItemMenuEntry {
         Self::CopyBibliography,
         Self::QuickCopy,
         Self::CopyDoi,
+        Self::CopyLink,
         Self::CitationKey,
         Self::CreateBibliography,
         Self::Export,
@@ -105,6 +107,7 @@ impl ItemMenuEntry {
             Self::CopyBibliography => "copy_bibliography",
             Self::QuickCopy => "quick_copy",
             Self::CopyDoi => "copy_doi",
+            Self::CopyLink => "copy_link",
             Self::CitationKey => "citation_key",
             Self::CreateBibliography => "create_bibliography",
             Self::Export => "export",
@@ -145,6 +148,7 @@ impl ItemMenuEntry {
             Self::CopyBibliography => "Copy Bibliography",
             Self::QuickCopy => "Drag / Quick Copy Citation",
             Self::CopyDoi => "Copy DOI",
+            Self::CopyLink => "Copy Link",
             Self::CitationKey => "Citation key (pin, copy, refresh)",
             Self::CreateBibliography => "Create Bibliography from Items",
             Self::Export => "Export Item",
@@ -176,6 +180,7 @@ impl ItemMenuEntry {
             | Self::CopyBibliography
             | Self::QuickCopy
             | Self::CopyDoi
+            | Self::CopyLink
             | Self::CitationKey
             | Self::CreateBibliography
             | Self::Export

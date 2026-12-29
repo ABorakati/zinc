@@ -532,6 +532,11 @@ impl ServicesManager {
         self.ui_selection.take_show_window_requested()
     }
 
+    /// Consume the `zinc://` links that later starts of Zinc handed over.
+    pub fn take_links_to_open(&self) -> Vec<String> {
+        self.ui_selection.take_links_to_open()
+    }
+
     /// Returns `true` when an interactive word-processor integration transaction is currently in
     /// progress (or has a pending dialog / parked response command), without advancing
     /// `last_poll_ms` as if a UI had polled.

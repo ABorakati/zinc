@@ -138,6 +138,7 @@ pub(crate) mod attachment_files;
 mod bulk_edit;
 mod attach_file;
 mod pdf_app;
+pub mod zinc_link;
 #[cfg(not(target_arch = "wasm32"))]
 mod drop_files;
 mod fulltext_attach;
@@ -6176,6 +6177,10 @@ impl AppState {
             self.services_rt.pending_reveal_activate = true;
             should_notify = true;
         }
+        for link in self.services.take_links_to_open() {
+            self.open_zinc_link(&link, cx);
+            should_notify = true;
+        }
         if self.services.take_translator_sync_requested() {
             if !self.translator_sync_busy {
                 self.sync_optional_zotero_translators(cx);
@@ -6732,6 +6737,7 @@ impl AppState {
                 cx.write_to_clipboard(ClipboardItem::new_string(doi.clone()));
                 self.toast("Copied DOI", Some(doi), ToastKind::Success, cx);
             }
+            MenuAction::CopyLinks(keys) => self.copy_zinc_links(&keys, cx),
             MenuAction::ToggleStar(k) => self.toggle_star(&k, cx),
             MenuAction::MoveItemsToTrash(keys) => self.confirm_move_to_trash(keys, cx),
             MenuAction::ConfirmDeletePermanently(keys) => {

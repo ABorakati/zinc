@@ -138,10 +138,25 @@ Right-click an item (or a selection) for the menu — nested entries such as **A
 - **Open**, and **Locate** (see [Locate engines](locate-engines.md));
 - **Find Full Text** and **Find Full Text (open access only)** (see [Find Full Text](find-full-text.md));
 - **Mark as Read** and **Mark as Unread**;
-- **Show in collection…**, **Add to collection** (prepends up to 5 **Recently Used** collections with full folder paths), **Relate Items** / **Unrelate Items** (with two or more items selected), **Copy DOI**;
+- **Show in collection…**, **Add to collection** (prepends up to 5 **Recently Used** collections with full folder paths), **Relate Items** / **Unrelate Items** (with two or more items selected), **Copy DOI**, **Copy Link** (see [Links to papers](#links-to-papers));
 - **Show in My Publications** or **Remove from My Publications**;
 - entries for adding notes and attachments, **Duplicate Item**, **Merge Items…** (with two or more items selected), **Copy Bibliography**, **Copy Citation**, **Retrieve Metadata for PDF**, **Create Parent Item…** and **Rename File from Parent Metadata** where they apply;
 - **Move to Trash**.
+
+### Links to papers
+
+A link that starts with `zinc://` opens a paper in Zinc from another program, for example from your notes. Right-click a paper and choose **Copy Link** to get its link. With several papers selected, you get one link per line.
+
+| Link | What it does |
+|---|---|
+| `zinc://select/library/items/ABCD1234` | selects the paper |
+| `zinc://open-pdf/library/items/ABCD1234` | opens its PDF |
+| `zinc://open-pdf/library/items/ABCD1234?page=3` | opens its PDF at page 3 |
+
+- `ABCD1234` stands for the key of the paper. The key of an attachment works too.
+- For a paper in a group library, the link has `groups/` and the number of the group in place of `library`.
+- These are Zotero's links with `zinc` in place of `zotero`. Papers synced through zotero.org have the same key in both apps, so you can turn a Zotero link into a Zinc link by changing this word.
+- `zotero://` links in other programs still open Zotero.
 
 ### Keyboard shortcuts
 
