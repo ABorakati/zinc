@@ -6282,8 +6282,10 @@ impl AppState {
 
         // 2. Check outside-DB-change file watcher.
         if !self.is_standalone_bib() && self.services.external_db_changed() {
+            // Asked now: a change during the reload can say something else.
+            let outside = self.services.db_changed_outside();
             self.reload_changed_library(cx);
-            if self.services.db_changed_outside() {
+            if outside {
                 self.toast("Library updated externally", None, ToastKind::Info, cx);
             }
         }

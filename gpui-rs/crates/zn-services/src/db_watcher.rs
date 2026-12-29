@@ -76,6 +76,8 @@ pub(crate) struct DbWatcherShared {
     changed: AtomicBool,
     /// Another program had a part in the last change that was noticed.
     outside: AtomicBool,
+    /// A plugin changed the library. Kept apart from `changed`, which Zinc's own writes clear.
+    plugin_changed: AtomicBool,
     leases: Arc<AtomicUsize>,
     epoch: Arc<AtomicU64>,
     plugin_writes: Arc<AtomicU64>,
@@ -112,8 +114,9 @@ impl DbSelfWriteState {
         }
     }
 
-    /// A plugin writes through its own connection, but it is part of Zinc. Add 1 before a plugin writes and 1
-    /// after it: the list is then loaded again, and the change does not count as one of another program.
+    /// A plugin writes through its own connection, but it is part of Zinc: the list is loaded again after its
+    /// change, and the change does not count as one of another program. The low 32 bits hold how many plugins
+    /// write now, the high 32 bits how many changes they finished.
     pub fn plugin_writes(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.plugin_writes)
     }
@@ -261,6 +264,7 @@ impl DbChangeWatcher {
             last_stamp: Mutex::new(initial),
             changed: AtomicBool::new(false),
             outside: AtomicBool::new(false),
+            plugin_changed: AtomicBool::new(false),
             leases,
             epoch,
             plugin_writes,
@@ -275,7 +279,7 @@ impl DbChangeWatcher {
             .spawn(move || {
                 let (lock, cvar) = &*stop_bg;
                 let mut untold = false;
-                let mut plugin_writes_seen = 0;
+                let mut plugin_changes_seen = shared_bg.plugin_writes.load(Ordering::Acquire) >> 32;
                 loop {
                     let guard = match lock.lock() {
                         Ok(g) => g,
@@ -297,16 +301,24 @@ impl DbChangeWatcher {
                     if std::mem::take(&mut untold) && shared_bg.changed.load(Ordering::Acquire) {
                         activity.tell();
                     }
+                    // Read before the file: a change counted here is in the stamp below.
+                    let plugin_writes = shared_bg.plugin_writes.load(Ordering::Acquire);
+                    let plugin_done = plugin_writes >> 32 != plugin_changes_seen;
+                    if plugin_done {
+                        plugin_changes_seen = plugin_writes >> 32;
+                        shared_bg.plugin_changed.store(true, Ordering::Release);
+                        activity.tell();
+                    }
                     let epoch_before = shared_bg.epoch.load(Ordering::Acquire);
                     if shared_bg.leases.load(Ordering::Acquire) > 0 {
                         continue;
                     }
-                    let plugin_writes_before = shared_bg.plugin_writes.load(Ordering::Acquire);
                     let current = snapshot_db(&shared_bg.db_path, &shared_bg.wal_path);
-                    let plugin_writes = shared_bg.plugin_writes.load(Ordering::Acquire);
-                    // An odd number: a plugin is writing now.
-                    let by_plugin = plugin_writes != plugin_writes_seen || plugin_writes % 2 == 1;
-                    plugin_writes_seen = plugin_writes_before;
+                    let writes_after = shared_bg.plugin_writes.load(Ordering::Acquire);
+                    let by_plugin = plugin_done
+                        || writes_after >> 32 != plugin_changes_seen
+                        || plugin_writes as u32 != 0
+                        || writes_after as u32 != 0;
                     if let Ok(mut last) = shared_bg.last_stamp.lock() {
                         if shared_bg.leases.load(Ordering::Acquire) > 0
                             || shared_bg.epoch.load(Ordering::Acquire) != epoch_before
@@ -358,13 +370,16 @@ impl DbChangeWatcher {
         }
     }
 
-    /// Returns `true` if an external process modified the database since the last call,
+    /// Returns `true` if an external process or a plugin modified the database since the last call,
     /// resetting the dirty flag.
     pub fn take_changed(&self) -> bool {
-        if self.shared.leases.load(Ordering::Acquire) > 0 {
-            return false;
+        let by_plugin = self.shared.plugin_changed.swap(false, Ordering::AcqRel);
+        let changed = self.shared.leases.load(Ordering::Acquire) == 0
+            && self.shared.changed.swap(false, Ordering::AcqRel);
+        if by_plugin && !changed {
+            self.shared.outside.store(false, Ordering::Release);
         }
-        self.shared.changed.swap(false, Ordering::AcqRel)
+        by_plugin || changed
     }
 
     /// Whether another program had a part in the change that [`Self::take_changed`] reported, and not only plugins.
@@ -627,18 +642,37 @@ mod tests {
             panic!("the change was not noticed");
         };
 
+        const DONE: u64 = (1 << 32) - 1;
         writes.fetch_add(1, Ordering::AcqRel);
         write();
         assert!(!noticed(), "a plugin that is still writing");
-        write();
-        assert!(!noticed(), "the same plugin writes on");
-        write();
         writes.fetch_add(1, Ordering::AcqRel);
-        assert!(!noticed(), "and is done");
+        thread::sleep(tick * 8);
+        write();
+        assert!(!noticed(), "two plugins that write at the same time");
+        writes.fetch_sub(1, Ordering::AcqRel);
+        write();
+        writes.fetch_add(DONE, Ordering::AcqRel);
+        assert!(!noticed(), "and are done");
+        thread::sleep(tick * 8);
+        watcher.take_changed();
+
+        // Zinc writes while the plugin does, for example the citation key check after a click.
+        let own = state.begin();
+        writes.fetch_add(1, Ordering::AcqRel);
+        write();
+        writes.fetch_add(DONE, Ordering::AcqRel);
+        drop(own);
+        watcher.acknowledge_self_write();
+        assert!(!noticed(), "Zinc's own write does not hide a plugin's change");
+        thread::sleep(tick * 8);
+        assert!(!watcher.take_changed(), "it is reported once");
 
         // A plugin opens the library but changes nothing.
-        writes.fetch_add(2, Ordering::AcqRel);
+        writes.fetch_add(1, Ordering::AcqRel);
+        writes.fetch_sub(1, Ordering::AcqRel);
         thread::sleep(tick * 8);
+        assert!(!watcher.take_changed(), "nothing changed");
         write();
         assert!(noticed(), "another program's change is not hidden by it");
 

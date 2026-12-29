@@ -291,7 +291,8 @@ with `quick-xml >= 0.41` (see `typst/citationberg#49`) and a compatible
 `[patch.crates-io]` in `gpui-rs/Cargo.toml`. It connects GPUI's windows to VoiceOver and other
 accessibility programs. `CHANGELOG.md`, `Cargo.lock` and `Cargo.toml.orig` are left out.
 
-- **`src/subclass.rs`.** This is the unchanged file of `accesskit_macos` `0.27.2`. AccessKit swaps the
+- **`src/subclass.rs`.** This is the file of `accesskit_macos` `0.27.2`, except that a view
+  which AppKit already observes gets no VoiceOver support instead of a panic (GPUI shows a window first). AccessKit swaps the
   class of a window's view, and AppKit does the same when it watches the view (key-value observing).
   When a window closed, `0.26.3` put the old class back; AppKit then found its observer missing and aborted
   Zinc. `0.27.2` keeps the class if AppKit has swapped it too.

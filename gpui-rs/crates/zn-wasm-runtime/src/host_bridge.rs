@@ -199,24 +199,42 @@ pub struct PluginHostContext {
     streams: Arc<Mutex<StreamRegistry>>,
     /// Default Quick Copy citation style id when `cite.format` leaves `style` empty.
     pub default_cite_style: Arc<Mutex<String>>,
-    /// Goes up by one when a plugin opens the library to change it, and again when it is done, so that the app
-    /// can tell these changes from those of another program.
+    /// How many plugins have the library open to change it (low 32 bits) and how many changes they finished
+    /// (high 32 bits), so that the app can tell these changes from those of another program.
     pub library_writes: Arc<AtomicU64>,
 }
 
 /// Counts the start and the end of a change (`PluginHostContext::library_writes`).
-struct LibraryWrite<'a>(&'a AtomicU64);
+struct LibraryWrite<'a> {
+    count: &'a AtomicU64,
+    changed: bool,
+}
 
 impl<'a> LibraryWrite<'a> {
     fn begin(count: &'a AtomicU64) -> Self {
         count.fetch_add(1, Ordering::AcqRel);
-        Self(count)
+        Self { count, changed: false }
+    }
+
+    /// Runs `f` and notes whether it changed any row.
+    fn watch<T>(write: Option<&mut Self>, db: &RusqliteBackend, f: impl FnOnce(&RusqliteBackend) -> T) -> T {
+        let Some(write) = write else { return f(db) };
+        let rows = || {
+            let rows = db.query_rows("SELECT total_changes() AS n", &[]).ok()?;
+            rows.first()?.get_i64("n")
+        };
+        let before = rows();
+        let result = f(db);
+        write.changed = before.is_none() || rows() != before;
+        result
     }
 }
 
 impl Drop for LibraryWrite<'_> {
     fn drop(&mut self) {
-        self.0.fetch_add(1, Ordering::AcqRel);
+        // One writer fewer and, after a change, one change more.
+        let change = if self.changed { 1 << 32 } else { 0_u64 };
+        self.count.fetch_add(change.wrapping_sub(1), Ordering::AcqRel);
     }
 }
 
@@ -380,7 +398,8 @@ impl PluginHostContext {
     where
         F: FnOnce(&RusqliteBackend) -> Result<T, ComponentImportError>,
     {
-        let _write = writable.then(|| LibraryWrite::begin(&self.library_writes));
+        // Declared before the connection, so that it counts the change after the connection is closed.
+        let mut write = writable.then(|| LibraryWrite::begin(&self.library_writes));
         if let Some(path) = &self.db_path {
             let path_str = path.to_string_lossy();
             let db = if !writable && path.is_file() {
@@ -395,7 +414,7 @@ impl PluginHostContext {
                 RusqliteBackend::open_library(&path_str)
                     .map_err(|e| ComponentImportError::wit("internal", format!("init db: {e}")))?
             };
-            return f(&db);
+            return LibraryWrite::watch(write.as_mut(), &db, f);
         }
 
         let mut guard = self
@@ -410,7 +429,7 @@ impl PluginHostContext {
         let db = guard
             .as_ref()
             .ok_or_else(|| ComponentImportError::wit("internal", "in-memory db missing"))?;
-        f(db)
+        LibraryWrite::watch(write.as_mut(), db, f)
     }
 
     fn load_secrets_map(&self, plugin_id: &str, dir: Option<&Path>) -> BTreeMap<String, String> {

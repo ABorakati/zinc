@@ -228,23 +228,19 @@ impl SubclassingAdapter {
         // A previous adapter may have left its subclass on the view,
         // if key-value observing had subclassed it in turn.
         let installed = installed_subclass(unsafe { &*view });
-        if installed.is_none() {
-            // Key-value observing crashes when it adds or removes an observer
-            // while our subclass sits on top of its own.
+        // Zinc: key-value observing crashes when it adds or removes an observer
+        // while our subclass sits on top of its own. GPUI shows a window before it
+        // creates the adapter, so AppKit can already observe the view. The window
+        // then goes without VoiceOver; upstream panics here.
+        let observed = installed.is_none() && {
             let reported_class: &AnyClass = unsafe { msg_send![view, class] };
-            let actual_class = runtime_class(unsafe { &*view });
-            if !std::ptr::eq(reported_class, actual_class) {
-                panic!(
-                    "view {view:?} is already observed with key-value observing (its class {} reports itself as {}); create the subclassing adapter before anything observes the view",
-                    actual_class.name(),
-                    reported_class.name()
-                );
-            }
-        }
+            !std::ptr::eq(reported_class, runtime_class(unsafe { &*view }))
+        };
         let adapter = unsafe { Adapter::new(view as *mut c_void, false, action_handler) };
         let (prev_class, subclass) = installed.unwrap_or_else(|| {
             let prev_class = runtime_class(unsafe { &*view });
-            (prev_class, subclass_of(prev_class))
+            let subclass = if observed { prev_class } else { subclass_of(prev_class) };
+            (prev_class, subclass)
         });
         let associated = AssociatedObject::new(adapter, activation_handler, prev_class);
         unsafe {
@@ -258,7 +254,7 @@ impl SubclassingAdapter {
         // SAFETY: Changing the view's class is only safe because
         // the subclass doesn't add any instance variables;
         // it uses an associated object instead.
-        if installed.is_none() {
+        if installed.is_none() && !observed {
             unsafe { object_setClass(view as *mut _, (subclass as *const AnyClass).cast()) };
         }
         Self {

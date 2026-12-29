@@ -13,10 +13,13 @@ fn main() {
     // How cargo-nextest asks for the names of the tests.
     if has("--list") {
         println!("a_view_can_be_unobserved_after_accesskit_has_left_it: test");
+        println!("a_view_that_is_already_observed_does_not_stop_the_app: test");
         return;
     }
     #[cfg(target_os = "macos")]
-    mac::a_view_can_be_unobserved_after_accesskit_has_left_it();
+    for observed_first in [false, true] {
+        mac::a_view_can_be_unobserved(observed_first);
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -40,22 +43,31 @@ mod mac {
         fn do_action(&mut self, _request: ActionRequest) {}
     }
 
-    pub fn a_view_can_be_unobserved_after_accesskit_has_left_it() {
+    /// `observed_first`: AppKit already watches the view when AccessKit gets it, because the window is on screen.
+    pub fn a_view_can_be_unobserved(observed_first: bool) {
         // SAFETY: plain objects that only this test uses. The view is in no window.
         unsafe {
             let view: Retained<AnyObject> = msg_send![class!(NSView), new];
             let observer: Retained<AnyObject> = msg_send![class!(NSObject), new];
             // The property named in the crash reports.
             let property = NSString::from_str("nextResponder");
+            let observe = || {
+                let _: () = msg_send![
+                    &*view,
+                    addObserver: &*observer,
+                    forKeyPath: &*property,
+                    options: 0_usize,
+                    context: std::ptr::null_mut::<std::ffi::c_void>()
+                ];
+            };
+            if observed_first {
+                observe();
+            }
             let adapter =
                 SubclassingAdapter::new(Retained::as_ptr(&view) as *mut _, Nothing, Nothing);
-            let _: () = msg_send![
-                &*view,
-                addObserver: &*observer,
-                forKeyPath: &*property,
-                options: 0_usize,
-                context: std::ptr::null_mut::<std::ffi::c_void>()
-            ];
+            if !observed_first {
+                observe();
+            }
             drop(adapter);
 
             // The class without the helper must still answer.
