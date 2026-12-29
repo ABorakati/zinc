@@ -525,6 +525,18 @@ fn fuzz_bbt_extra_citation_key_parse_and_strip_agree() {
 }
 
 #[test]
+fn fuzz_live_messages_of_zotero_org_never_panic() {
+    use zn_http_fetch::live_updates::{LiveNews, news_in};
+    run_fuzz_target("fuzz_live_messages_of_zotero_org_never_panic", |rng, _| {
+        let version = rng.next_u64() as i64;
+        let topic = format!("/{}/{}", rng.choose(&["users", "groups", ""]), rng.next_u64());
+        let message = format!(r#"{{"event":"topicUpdated","topic":"{topic}","version":{version}}}"#);
+        assert_eq!(news_in(&message), Some(LiveNews::Changed { topic, version }));
+        let _ = news_in(&rng.mutate_utf8(&message, 200));
+    });
+}
+
+#[test]
 fn fuzz_sync_http_date_parser_stays_in_range() {
     use zn_sync::websync::client::parse_http_or_iso_date_ms;
     const MONTHS: &[&str] = &["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
