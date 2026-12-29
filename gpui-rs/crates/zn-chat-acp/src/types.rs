@@ -1,10 +1,11 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
-    ClientCapabilities, FileSystemCapabilities, HttpHeader, InitializeResponse, McpServer,
-    McpServerHttp, McpServerSse, McpServerStdio, PermissionOption, PermissionOptionKind,
+    AuthCapabilities, ClientCapabilities, FileSystemCapabilities, HttpHeader, InitializeResponse,
+    McpServer, McpServerHttp, McpServerSse, McpServerStdio, PermissionOption, PermissionOptionKind,
     SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
     SessionConfigSelectOptions, SessionModeState, StopReason,
 };
@@ -44,6 +45,13 @@ impl ClientConfig {
     /// Build official ACP v1 `ClientCapabilities` from explicit grants
     /// (fs read/write and terminal strictly disabled by default).
     pub fn to_client_capabilities(&self) -> ClientCapabilities {
+        self.to_client_capabilities_with_auth_terminal(false)
+    }
+
+    pub(crate) fn to_client_capabilities_with_auth_terminal(
+        &self,
+        allow_auth_terminal: bool,
+    ) -> ClientCapabilities {
         let mut fs = FileSystemCapabilities::new();
         fs.read_text_file = self.capabilities.allow_fs_read;
         fs.write_text_file = self.capabilities.allow_fs_write;
@@ -51,6 +59,7 @@ impl ClientConfig {
         let mut caps = ClientCapabilities::new();
         caps.fs = fs;
         caps.terminal = self.capabilities.allow_terminal;
+        caps.auth = AuthCapabilities::new().terminal(allow_auth_terminal);
         caps
     }
 }
@@ -160,6 +169,10 @@ pub struct AuthMethodSummary {
     pub name: String,
     pub description: Option<String>,
     pub kind: AuthKind,
+    /// Additional arguments for [`AuthKind::TerminalInteractive`].
+    pub args: Vec<String>,
+    /// Additional environment overrides for [`AuthKind::TerminalInteractive`].
+    pub env: BTreeMap<String, String>,
 }
 
 /// Generic MCP server descriptor mapped onto official ACP v1 `McpServer`.
@@ -221,6 +234,84 @@ impl McpServerSpec {
                         .env(envs),
                 )
             }
+        }
+    }
+}
+
+/// One part of a user prompt sent over ACP.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PromptPart {
+    Text(String),
+    Image {
+        mime_type: String,
+        data_base64: String,
+    },
+    File {
+        path: PathBuf,
+        mime_type: Option<String>,
+    },
+}
+
+/// Convert a filesystem path to an RFC 8089 `file://` URI with proper
+/// percent-encoding for spaces, non-ASCII UTF-8 bytes, and Windows drive/UNC paths.
+pub fn path_to_file_uri(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = match raw.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest,
+        _ => raw.as_ref(),
+    };
+
+    // Windows UNC path: \\server\share\...
+    if let Some(unc) = stripped.strip_prefix(r"\\") {
+        let mut parts = unc.split(['\\', '/']).filter(|s| !s.is_empty());
+        let host = parts.next().unwrap_or_default();
+        let mut out = format!("file://{host}");
+        for seg in parts {
+            out.push('/');
+            percent_encode_segment(seg, &mut out);
+        }
+        return out;
+    }
+
+    // Windows drive path: C:\... or C:/...
+    let bytes = stripped.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let drive = (bytes[0] as char).to_ascii_uppercase();
+        let rest = stripped[2..].trim_start_matches(['\\', '/']);
+        let mut out = format!("file:///{drive}:");
+        for seg in rest.split(['\\', '/']).filter(|s| !s.is_empty()) {
+            out.push('/');
+            percent_encode_segment(seg, &mut out);
+        }
+        if out.len() == "file:///C:".len() {
+            out.push('/');
+        }
+        return out;
+    }
+
+    // POSIX absolute or relative path
+    let mut out = String::from("file://");
+    let normalized = stripped.replace('\\', "/");
+    for seg in normalized.split('/').filter(|s| !s.is_empty()) {
+        out.push('/');
+        percent_encode_segment(seg, &mut out);
+    }
+    if out.len() == "file://".len() {
+        out.push('/');
+    }
+    out
+}
+
+fn percent_encode_segment(seg: &str, out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for &b in seg.as_bytes() {
+        let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~');
+        if unreserved {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
         }
     }
 }
@@ -469,7 +560,7 @@ pub enum SessionEvent {
     },
     AuthRequired {
         message: String,
-        guidance: Vec<AuthGuidance>,
+        methods: Vec<AuthMethodSummary>,
     },
     MessageChunk(String),
     ThoughtChunk(String),

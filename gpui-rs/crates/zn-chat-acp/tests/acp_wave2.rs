@@ -15,9 +15,9 @@ use serde_json::{Value, json};
 use zn_chat_acp::{
     AcpCommandSpec, AcpError, AuthKind, ClientCapabilityGrants, ClientConfig,
     ConfigOptionKindSummary, McpEnforcement, McpServerSpec, PermissionDecision, PermissionPolicy,
-    RedactedSecret, SessionConfigValue, SessionEvent, SessionEventReceiver, SessionLaunchConfig,
-    build_auth_guidance, connect_with_byte_streams, spawn_session_worker,
-    spawn_session_worker_with_streams,
+    PromptPart, RedactedSecret, SessionConfigValue, SessionEvent, SessionEventReceiver,
+    SessionLaunchConfig, build_auth_guidance, connect_with_byte_streams, path_to_file_uri,
+    spawn_session_worker, spawn_session_worker_with_streams,
 };
 
 // ---------------------------------------------------------------------------
@@ -296,6 +296,7 @@ fn command_spec_validation_rejects_bad_inputs() {
 
     let _ = std::fs::remove_dir_all(&cwd);
 }
+
 // ---------------------------------------------------------------------------
 
 
@@ -565,6 +566,7 @@ fn worker_streams_dynamic_models_modes_and_scoped_mcp() {
     agent_thread.join().expect("agent thread");
     let _ = std::fs::remove_dir_all(&cwd);
 }
+
 // ---------------------------------------------------------------------------
 
 
@@ -643,6 +645,7 @@ fn default_deny_cancels_all_permissions() {
     agent_thread.join().unwrap();
     let _ = std::fs::remove_dir_all(&cwd);
 }
+
 // ---------------------------------------------------------------------------
 
 
@@ -778,6 +781,7 @@ fn ask_host_rejects_unoffered_option_and_cancels_pending_on_cancel() {
     agent_thread.join().unwrap();
     let _ = std::fs::remove_dir_all(&cwd);
 }
+
 // ---------------------------------------------------------------------------
 
 
@@ -861,15 +865,18 @@ fn strict_mcp_enforcement_and_auth_guidance_without_tokens() {
         matches!(e, SessionEvent::AuthRequired { .. })
     });
     match auth_ev {
-        SessionEvent::AuthRequired { message, guidance } => {
+        SessionEvent::AuthRequired { message, methods } => {
             assert!(message.contains("Please sign in"));
-            assert_eq!(guidance.len(), 1);
-            assert!(!guidance[0].handles_credentials);
+            assert_eq!(methods.len(), 1);
+            assert_eq!(methods[0].id, "oauth-personal");
+            assert_eq!(methods[0].name, "Continue with Google");
+            assert_eq!(methods[0].kind, AuthKind::AgentAuthenticate);
         }
         _ => unreachable!(),
     }
     let report = handle.join().unwrap();
-    assert!(report.error.is_some());
+    // Worker stays alive waiting for authenticate and shuts down cleanly on join().
+    assert!(report.error.is_none(), "unexpected error: {:?}", report.error);
     agent_thread2.join().unwrap();
     let _ = std::fs::remove_dir_all(&cwd);
 
@@ -879,6 +886,134 @@ fn strict_mcp_enforcement_and_auth_guidance_without_tokens() {
     assert!(!format!("{secret}").contains("super-secret-token"));
     assert!(build_auth_guidance(&[]).is_empty());
 }
+
+#[test]
+fn stdio_fixture_authenticate_success_refusal_cancel_and_env_filtering() {
+    let fixture = fixture_exe_path();
+    let cwd = temp_dir("stdio-auth");
+
+    // 1. Success: AuthRequired keeps process alive, authenticate succeeds, session/new retries.
+    let mut spec = AcpCommandSpec::new(&fixture, &cwd);
+    spec.argv = vec!["--serve-acp".to_string()];
+    spec.env_overrides
+        .insert("ZN_TEST_AUTH_MODE".to_string(), "mixed-auth".to_string());
+    let mut handle = spawn_session_worker(SessionLaunchConfig {
+        command: spec,
+        client: ClientConfig::default(),
+        mcp_servers: vec![],
+    })
+    .unwrap();
+    let mut events = handle.take_events().unwrap();
+    match recv_until(&mut events, Duration::from_secs(5), |e| {
+        matches!(e, SessionEvent::AuthRequired { .. })
+    }) {
+        SessionEvent::AuthRequired { methods, .. } => {
+            // Env-var method is left out because an interactive method exists.
+            assert_eq!(methods.len(), 1);
+            assert_eq!(methods[0].id, "fixture-agent-login");
+        }
+        _ => unreachable!(),
+    }
+    handle.authenticate("fixture-agent-login").unwrap();
+    match recv_until(&mut events, Duration::from_secs(5), |e| {
+        matches!(e, SessionEvent::SessionReady { .. })
+    }) {
+        SessionEvent::SessionReady { session_id, .. } => {
+            assert_eq!(session_id, "sess-stdio-1");
+        }
+        _ => unreachable!(),
+    }
+    assert!(handle.join().unwrap().error.is_none());
+
+    // 2. Refusal: reports ControlError and keeps the process alive.
+    let mut spec = AcpCommandSpec::new(&fixture, &cwd);
+    spec.argv = vec!["--serve-acp".to_string()];
+    spec.env_overrides
+        .insert("ZN_TEST_AUTH_MODE".to_string(), "refuse-auth".to_string());
+    let mut handle = spawn_session_worker(SessionLaunchConfig {
+        command: spec,
+        client: ClientConfig::default(),
+        mcp_servers: vec![],
+    })
+    .unwrap();
+    let mut events = handle.take_events().unwrap();
+    let _ = recv_until(&mut events, Duration::from_secs(5), |e| {
+        matches!(e, SessionEvent::AuthRequired { .. })
+    });
+    handle.authenticate("fixture-agent-login").unwrap();
+    match recv_until(&mut events, Duration::from_secs(5), |e| {
+        matches!(e, SessionEvent::ControlError { .. })
+    }) {
+        SessionEvent::ControlError {
+            operation,
+            code,
+            message,
+        } => {
+            assert_eq!(operation, "authenticate");
+            assert_eq!(code, Some(-32001));
+            assert!(message.contains("refused"), "{message}");
+        }
+        _ => unreachable!(),
+    }
+    assert!(handle.join().unwrap().error.is_none());
+
+    // 3. Cancel while authenticate is waiting.
+    let mut spec = AcpCommandSpec::new(&fixture, &cwd);
+    spec.argv = vec!["--serve-acp".to_string()];
+    spec.env_overrides
+        .insert("ZN_TEST_AUTH_MODE".to_string(), "hang-auth".to_string());
+    let mut handle = spawn_session_worker(SessionLaunchConfig {
+        command: spec,
+        client: ClientConfig::default(),
+        mcp_servers: vec![],
+    })
+    .unwrap();
+    let mut events = handle.take_events().unwrap();
+    let _ = recv_until(&mut events, Duration::from_secs(5), |e| {
+        matches!(e, SessionEvent::AuthRequired { .. })
+    });
+    handle.authenticate("fixture-agent-login").unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    handle.cancel().unwrap();
+    match recv_until(&mut events, Duration::from_secs(5), |e| {
+        matches!(e, SessionEvent::ControlError { .. })
+    }) {
+        SessionEvent::ControlError {
+            operation, message, ..
+        } => {
+            assert_eq!(operation, "authenticate");
+            assert!(message.to_lowercase().contains("cancel"), "{message}");
+        }
+        _ => unreachable!(),
+    }
+    assert!(handle.join().unwrap().error.is_none());
+
+    // 4. Env-var-only: methods is empty and message explains what to set.
+    let mut spec = AcpCommandSpec::new(&fixture, &cwd);
+    spec.argv = vec!["--serve-acp".to_string()];
+    spec.env_overrides
+        .insert("ZN_TEST_AUTH_MODE".to_string(), "env-only-auth".to_string());
+    let mut handle = spawn_session_worker(SessionLaunchConfig {
+        command: spec,
+        client: ClientConfig::default(),
+        mcp_servers: vec![],
+    })
+    .unwrap();
+    let mut events = handle.take_events().unwrap();
+    match recv_until(&mut events, Duration::from_secs(5), |e| {
+        matches!(e, SessionEvent::AuthRequired { .. })
+    }) {
+        SessionEvent::AuthRequired { message, methods } => {
+            assert!(methods.is_empty());
+            assert!(message.contains("OPENAI_API_KEY"), "{message}");
+        }
+        _ => unreachable!(),
+    }
+    assert!(handle.join().unwrap().error.is_none());
+
+    let _ = std::fs::remove_dir_all(&cwd);
+}
+
 
 // ---------------------------------------------------------------------------
 // 5. Real subprocess runner: stdio lifecycle, literal argv (no shell), cancel
@@ -980,6 +1115,7 @@ fn real_stdio_subprocess_worker_lifecycle_and_no_shell_argv() {
 
     let _ = std::fs::remove_dir_all(&cwd);
 }
+
 // ---------------------------------------------------------------------------
 
 
@@ -1032,6 +1168,7 @@ fn installed_agy_acp_handshake_no_prompt() {
 
 
 
+
 // ---------------------------------------------------------------------------
 // 7. EOF-ignoring agent with child process must have entire tree killed
 // ---------------------------------------------------------------------------
@@ -1081,6 +1218,145 @@ fn shutdown_kills_eof_ignoring_process_and_child_tree() {
         !process_is_alive(child_pid),
         "grandchild PID {child_pid} survived process-tree shutdown!"
     );
+    let _ = std::fs::remove_dir_all(&cwd);
+}
+
+#[test]
+fn path_to_file_uri_handles_spaces_unicode_and_windows_drives() {
+    assert_eq!(
+        path_to_file_uri(Path::new(r"C:\Users\Alice\My Paper (é).pdf")),
+        "file:///C:/Users/Alice/My%20Paper%20%28%C3%A9%29.pdf"
+    );
+    assert_eq!(
+        path_to_file_uri(Path::new(r"\\?\D:\notes\a #1.txt")),
+        "file:///D:/notes/a%20%231.txt"
+    );
+    assert_eq!(
+        path_to_file_uri(Path::new(r"\\server\share\dir\file name.pdf")),
+        "file://server/share/dir/file%20name.pdf"
+    );
+    assert_eq!(
+        path_to_file_uri(Path::new("/home/alice/my paper (é).pdf")),
+        "file:///home/alice/my%20paper%20%28%C3%A9%29.pdf"
+    );
+}
+
+#[test]
+fn stdio_fixture_prompt_parts_text_image_and_file() {
+    let fixture = fixture_exe_path();
+    let cwd = temp_dir("stdio-prompt-parts");
+    let attached = cwd.join("my note (é).txt");
+    std::fs::write(&attached, b"hello file").unwrap();
+
+    // 1. Agent WITH image capability receives text + image + resource_link.
+    let mut spec = AcpCommandSpec::new(&fixture, &cwd);
+    spec.argv = vec!["--serve-acp".to_string()];
+    spec.env_overrides
+        .insert("ZN_TEST_IMAGE_CAP".to_string(), "1".to_string());
+    let mut handle = spawn_session_worker(SessionLaunchConfig {
+        command: spec,
+        client: ClientConfig::default(),
+        mcp_servers: vec![],
+    })
+    .unwrap();
+    let mut events = handle.take_events().unwrap();
+    match recv_until(&mut events, Duration::from_secs(5), |e| {
+        matches!(e, SessionEvent::Initialized { .. })
+    }) {
+        SessionEvent::Initialized { capabilities, .. } => {
+            assert!(capabilities.prompt_capabilities.image);
+        }
+        _ => unreachable!(),
+    }
+    let _ = recv_until(&mut events, Duration::from_secs(5), |e| {
+        matches!(e, SessionEvent::SessionReady { .. })
+    });
+    handle
+        .prompt_parts(vec![
+            PromptPart::Text("inspect-blocks".to_string()),
+            PromptPart::Image {
+                mime_type: "image/png".to_string(),
+                data_base64: "iVBORw0KGgo=".to_string(),
+            },
+            PromptPart::File {
+                path: attached.clone(),
+                mime_type: Some("text/plain".to_string()),
+            },
+        ])
+        .unwrap();
+    let reply = match recv_until(&mut events, Duration::from_secs(5), |e| {
+        matches!(e, SessionEvent::MessageChunk(_))
+    }) {
+        SessionEvent::MessageChunk(s) => s,
+        _ => unreachable!(),
+    };
+    let blocks: Vec<Value> = serde_json::from_str(&reply).unwrap();
+    assert_eq!(blocks.len(), 3);
+    assert_eq!(blocks[0]["type"], "text");
+    assert_eq!(blocks[0]["text"], "inspect-blocks");
+    assert_eq!(blocks[1]["type"], "image");
+    assert_eq!(blocks[1]["mimeType"], "image/png");
+    assert_eq!(blocks[1]["data"], "iVBORw0KGgo=");
+    assert_eq!(blocks[2]["type"], "resource_link");
+    assert_eq!(blocks[2]["name"], "my note (é).txt");
+    assert_eq!(blocks[2]["mimeType"], "text/plain");
+    assert_eq!(blocks[2]["size"], 10);
+    assert!(
+        blocks[2]["uri"]
+            .as_str()
+            .unwrap()
+            .ends_with("my%20note%20%28%C3%A9%29.txt"),
+        "uri: {}",
+        blocks[2]["uri"]
+    );
+    assert!(handle.join().unwrap().error.is_none());
+
+    // 2. Agent WITHOUT image capability omits inline Image block and keeps Text + File.
+    let mut spec = AcpCommandSpec::new(&fixture, &cwd);
+    spec.argv = vec!["--serve-acp".to_string()];
+    let mut handle = spawn_session_worker(SessionLaunchConfig {
+        command: spec,
+        client: ClientConfig::default(),
+        mcp_servers: vec![],
+    })
+    .unwrap();
+    let mut events = handle.take_events().unwrap();
+    match recv_until(&mut events, Duration::from_secs(5), |e| {
+        matches!(e, SessionEvent::Initialized { .. })
+    }) {
+        SessionEvent::Initialized { capabilities, .. } => {
+            assert!(!capabilities.prompt_capabilities.image);
+        }
+        _ => unreachable!(),
+    }
+    let _ = recv_until(&mut events, Duration::from_secs(5), |e| {
+        matches!(e, SessionEvent::SessionReady { .. })
+    });
+    handle
+        .prompt_parts(vec![
+            PromptPart::Text("inspect-blocks".to_string()),
+            PromptPart::Image {
+                mime_type: "image/png".to_string(),
+                data_base64: "iVBORw0KGgo=".to_string(),
+            },
+            PromptPart::File {
+                path: attached.clone(),
+                mime_type: Some("text/plain".to_string()),
+            },
+        ])
+        .unwrap();
+    let reply = match recv_until(&mut events, Duration::from_secs(5), |e| {
+        matches!(e, SessionEvent::MessageChunk(_))
+    }) {
+        SessionEvent::MessageChunk(s) => s,
+        _ => unreachable!(),
+    };
+    let blocks: Vec<Value> = serde_json::from_str(&reply).unwrap();
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[0]["type"], "text");
+    assert_eq!(blocks[1]["type"], "resource_link");
+    assert!(handle.join().unwrap().error.is_none());
+
     let _ = std::fs::remove_dir_all(&cwd);
 }
 

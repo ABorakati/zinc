@@ -41,6 +41,9 @@ fn main() {
     let mut current_model = "model-a".to_string();
     let mut current_mode = "default".to_string();
     let extra_env = env::var("ZN_TEST_ECHO_ENV").unwrap_or_default();
+    let auth_mode = env::var("ZN_TEST_AUTH_MODE").unwrap_or_default();
+    let image_cap = env::var("ZN_TEST_IMAGE_CAP").is_ok_and(|v| v == "1");
+    let mut authenticated = auth_mode.is_empty();
     let literal_args: Vec<String> = args
         .iter()
         .skip(1)
@@ -63,6 +66,34 @@ fn main() {
         match method {
             "initialize" => {
                 if let Some(id) = id {
+                    let auth_methods = match auth_mode.as_str() {
+                        "env-only-auth" => json!([
+                            {
+                                "id": "openai-api-key",
+                                "name": "OPENAI_API_KEY",
+                                "description": "Set OPENAI_API_KEY in your environment"
+                            }
+                        ]),
+                        "mixed-auth" => json!([
+                            {
+                                "id": "fixture-agent-login",
+                                "name": "Fixture Login",
+                                "description": "Sign in via agent"
+                            },
+                            {
+                                "id": "openai-api-key",
+                                "name": "OPENAI_API_KEY",
+                                "description": "Set OPENAI_API_KEY in your environment"
+                            }
+                        ]),
+                        _ => json!([
+                            {
+                                "id": "fixture-agent-login",
+                                "name": "Fixture Login",
+                                "description": "Sign in via agent"
+                            }
+                        ]),
+                    };
                     write_json(
                         &mut out,
                         &json!({
@@ -77,23 +108,54 @@ fn main() {
                                 "agentCapabilities": {
                                     "loadSession": false,
                                     "mcpCapabilities": { "http": true, "sse": false },
-                                    "promptCapabilities": { "image": false, "audio": false, "embeddedContext": false },
+                                    "promptCapabilities": { "image": image_cap, "audio": false, "embeddedContext": false },
                                     "sessionCapabilities": { "close": {} }
                                 },
-                                "authMethods": [
-                                    {
-                                        "id": "fixture-agent-login",
-                                        "name": "Fixture Login",
-                                        "description": "Sign in via agent"
-                                    }
-                                ]
+                                "authMethods": auth_methods
                             }
                         }),
                     );
                 }
             }
+            "authenticate" => {
+                if let Some(id) = id {
+                    match auth_mode.as_str() {
+                        "refuse-auth" => {
+                            write_json(
+                                &mut out,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": { "code": -32001, "message": "Login refused by fixture" }
+                                }),
+                            );
+                        }
+                        "hang-auth" => {
+                            // Never reply so the client can test cancellation.
+                        }
+                        _ => {
+                            authenticated = true;
+                            write_json(
+                                &mut out,
+                                &json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                            );
+                        }
+                    }
+                }
+            }
             "session/new" => {
                 if let Some(id) = id {
+                    if !authenticated && auth_mode != "at-prompt" {
+                        write_json(
+                            &mut out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32000, "message": "Sign in required" }
+                            }),
+                        );
+                        continue;
+                    }
                     let mcp_count = msg
                         .pointer("/params/mcpServers")
                         .and_then(Value::as_array)
@@ -176,10 +238,50 @@ fn main() {
             }
             "session/prompt" => {
                 if let Some(id) = id {
+                    if !authenticated {
+                        write_json(
+                            &mut out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32000, "message": "Authentication required" }
+                            }),
+                        );
+                        continue;
+                    }
                     let raw_prompt_text = msg
                         .pointer("/params/prompt/0/text")
                         .and_then(Value::as_str)
                         .unwrap_or("");
+                    if raw_prompt_text == "inspect-blocks" {
+                        let blocks = msg
+                            .pointer("/params/prompt")
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        write_json(
+                            &mut out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "sess-stdio-1",
+                                    "update": {
+                                        "sessionUpdate": "agent_message_chunk",
+                                        "content": { "type": "text", "text": blocks.to_string() }
+                                    }
+                                }
+                            }),
+                        );
+                        write_json(
+                            &mut out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "stopReason": "end_turn" }
+                            }),
+                        );
+                        continue;
+                    }
                     if raw_prompt_text.contains("echo-prompt") {
                         write_json(
                             &mut out,

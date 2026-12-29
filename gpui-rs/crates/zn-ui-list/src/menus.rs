@@ -681,7 +681,8 @@ fn item_menu_entry_items(
                 out.extend(find_pdf_via_library_entry(st, item));
             }
         }
-        ItemMenuEntry::FindReferenceUpdates => {
+        ItemMenuEntry::FindReferenceUpdates =>
+        {
             #[cfg(not(target_arch = "wasm32"))]
             if !in_trash && is_regular(item) {
                 let target_keys = if keys.len() > 1 {
@@ -1015,6 +1016,19 @@ fn item_menu_entry_items(
             #[cfg(not(target_arch = "wasm32"))]
             out.extend(st.plugin_item_menu_items(keys));
         }
+        ItemMenuEntry::AddToAiChat => {
+            if st.ai_chat.enabled && !in_trash {
+                out.push(action_item(
+                    "Add to AI Chat",
+                    Some("message-square-sparkle"),
+                    None,
+                    false,
+                    false,
+                    false,
+                    MenuAction::Extra(ExtraAction::AddToAiChat(keys.to_vec())),
+                ));
+            }
+        }
         ItemMenuEntry::Trash => {
             if in_trash {
                 out.push(action_item(
@@ -1216,7 +1230,9 @@ mod tests {
                 action: MenuAction::Extra(ExtraAction::Enter(sub)),
                 ..
             } => {
-                assert!(!matches!(sub.first(), Some(PopupMenuItem::Heading(h)) if h == "Recently Used"));
+                assert!(
+                    !matches!(sub.first(), Some(PopupMenuItem::Heading(h)) if h == "Recently Used")
+                );
             }
             other => panic!("expected Enter submenu, got {other:?}"),
         }
@@ -1275,25 +1291,26 @@ mod tests {
         let mut st = AppState::open(None, true).expect("demo state");
         let item = stub_item("A");
 
-        let has_action = |items: &[PopupMenuItem], needle: &str, expected_icon: &str, is_relate: bool| {
-            items.iter().any(|entry| match entry {
-                PopupMenuItem::Action {
-                    label,
-                    icon,
-                    action,
-                    ..
-                } => {
-                    label == needle
-                        && icon.as_deref() == Some(expected_icon)
-                        && if is_relate {
-                            matches!(action, MenuAction::RelateSelectedItems)
-                        } else {
-                            matches!(action, MenuAction::UnrelateSelectedItems)
-                        }
-                }
-                _ => false,
-            })
-        };
+        let has_action =
+            |items: &[PopupMenuItem], needle: &str, expected_icon: &str, is_relate: bool| {
+                items.iter().any(|entry| match entry {
+                    PopupMenuItem::Action {
+                        label,
+                        icon,
+                        action,
+                        ..
+                    } => {
+                        label == needle
+                            && icon.as_deref() == Some(expected_icon)
+                            && if is_relate {
+                                matches!(action, MenuAction::RelateSelectedItems)
+                            } else {
+                                matches!(action, MenuAction::UnrelateSelectedItems)
+                            }
+                    }
+                    _ => false,
+                })
+            };
 
         // Single selection: hidden.
         st.selected_keys = vec!["A".into()];

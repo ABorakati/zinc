@@ -145,14 +145,13 @@ Zinc keeps a Zotero-format library (items, collections, tags, notes, annotations
 
 ### AI Chat
 
-Optional and off by default. Turn it on during first setup, in **Settings > Integrations**, or from the **AI Chat** button in the bottom bar (desktop app only).
+Optional and off by default. Turn it on during first setup or in **Settings > Integrations** (desktop app only).
 
-- **Uses assistants you already have**: works with Claude Code, Codex, Antigravity or another assistant that speaks the Agent Client Protocol, using your existing sign-in. Zinc stores no passwords or API keys.
-- **Controlled add-on setup**: Antigravity connects as is; Claude Code and Codex need an official add-on whose exact files, sizes and folder Zinc shows before you click **Download and install**, checking each download against its SHA-512 checksum from npm.
-- **Choose what it reads**: scope a conversation to **Selected papers**, **Open PDF**, **Current collection** or **Whole library**. It can read paper text, figures, tables, highlights, metadata and your notes.
-- **Linked citations**: answers link to exact lines, figures, tables, pages and notes; hover to preview Zinc's own text, or click to jump to that place in the PDF reader or Reading view.
-- **Ask AI in the reader**: click **Ask AI** on selected text, annotations, figures or tables to add the quote and its location to the message box without sending it.
-- **Approval for edits**: switch between **Suggest edits** and **Read only**; proposed tags, field updates, notes and highlights wait for you to click **Approve** or **Reject**. See [AI Chat](docs/user-guide/ai-chat.md).
+- **Your whole library**: ask about all your papers, notes and tags, or limit a chat to some of them.
+- **Your own assistant**: use Claude Code, Codex, Antigravity or one you install from a searchable list, with your own account.
+- **Linked answers**: citations open the exact line, figure or table in the reader.
+- **Add what matters**: selected papers, the open PDF and highlighted text go along with your question. Drag in papers, or attach files and images.
+- **Changes with your approval**: ask it to tag, edit, sort or write notes. Nothing changes until you click **Allow**. See [AI Chat](docs/user-guide/ai-chat.md).
 
 ### Notes and web
 

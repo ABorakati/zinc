@@ -68,6 +68,7 @@ fn full_scope(
             ProposalKind::AddNote,
         ]),
         allow_library_scoped_search: allow_search,
+        library_access: Default::default(),
     }
 }
 

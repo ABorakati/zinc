@@ -16,20 +16,34 @@
 use std::collections::BTreeMap;
 
 use gpui::{
-    AppContext as _, Context, Entity, IntoElement, Render, TestAppContext, Window, WindowHandle,
-    px, size,
+    AppContext as _, Context, Entity, IntoElement, Render, ScrollDelta, ScrollEvent,
+    TestAppContext, VisualTestContext, Window, WindowHandle, point, px, size,
 };
+use gpui::{Bounds, InteractiveElement as _, Modifiers, MouseButton, ParentElement as _, Pixels};
+use gpui::{Point, Styled as _, div};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+use zn_ui_theme::ElasticScroll;
+
 use zn_chat_ui::{
     ActiveTurnState, AddonDownloadView, AddonSetupPhase, AddonSetupView, AgentAuthStatus,
-    AgentConnectionState, AgentDescriptor, AgentProviderKind, ChatContextSnapshot, ChatMessageSpec,
-    ChatPolicyError, ChatQuoteItem, ChatRole, ChatScopeMode, ChatSidebarConfig, ChatSidebarEvent,
-    ChatSidebarSnapshot, ChatSidebarView, ChatSourceSpec, ChatStreamStatus, CitationKind,
-    CitationPreview, InlineMessageSegment, ModelOption, PermissionPosture, ProposalActionView,
-    ProposalReviewItem, ProposalReviewStatus, ReaderContextRef, SafeCitationTarget,
-    SelectionItemRef, SidebarLimits, ToolCallView, TrustWarningState, TrustedCitations, TurnPhase,
-    format_quotes_for_prompt, is_valid_citation_locator, is_valid_page_locator,
-    is_valid_sha256_hex, parse_safe_citation_uri, parse_trusted_citation_uri,
-    sanitize_display_text, split_inline_citations,
+    AgentConnectionState, AgentDescriptor, AgentProviderKind, CatalogEntryState, CatalogEntryView,
+    CatalogView, ChatContextSnapshot, ChatMessageSpec, ChatPolicyError, ChatQuoteItem, ChatRole,
+    ChatScopeMode, ChatSidebarConfig, ChatSidebarEvent, ChatSidebarSnapshot, ChatSidebarView,
+    ChatSourceSpec, ChatStreamStatus, CitationKind, CitationPreview, ContextChipKind,
+    ContextChipView, InlineMessageSegment, ModelOption, PendingChangeView, PermissionPosture,
+    ProposalActionView, ProposalReviewItem, ProposalReviewStatus, ReaderContextRef,
+    SafeCitationTarget, SelectionItemRef, SidebarLimits, SignInMethodView, SignInView,
+    ToolCallView, TrustWarningState, TrustedCitations, TurnPhase, format_quotes_for_prompt,
+    is_valid_citation_locator, is_valid_page_locator, is_valid_sha256_hex, parse_safe_citation_uri,
+    parse_trusted_citation_uri, sanitize_display_text,
+    scrollbar::{MIN_THUMB, offset_for_thumb_top, offset_for_track_click, thumb_geometry},
+    sidebar::{
+        filter_and_sort_catalog_entries, format_elapsed, present_tense_tool_label,
+        truncate_detail_lines, turn_phase_label,
+    },
+    split_inline_citations,
 };
 
 const DIGEST_A: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -139,6 +153,731 @@ fn connected_snapshot(ack_agent: Option<&str>) -> ChatSidebarSnapshot {
         ],
         ..Default::default()
     }
+}
+
+const CONVERSATION: usize = 0;
+const SETTINGS: usize = 1;
+const CHOOSE: usize = 2;
+const CATALOG: usize = 3;
+
+fn wheel(cx: &mut VisualTestContext, at: (f32, f32), dy: f32) {
+    cx.simulate_event(ScrollEvent {
+        position: point(px(at.0), px(at.1)),
+        delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+}
+
+/// Lets every bounce finish: each frame advances by real clock time.
+fn settle(cx: &mut VisualTestContext, view: &Entity<ChatSidebarView>) {
+    for _ in 0..60 {
+        cx.executor().advance_clock(Duration::from_millis(16));
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+    }
+}
+
+/// Opens a sidebar and returns it with the four elastic areas.
+fn open_elastic(
+    cx: &mut TestAppContext,
+    snapshot: ChatSidebarSnapshot,
+) -> (
+    &mut VisualTestContext,
+    Entity<ChatSidebarView>,
+    [ElasticScroll; 4],
+) {
+    cx.update(ely_core::init_for_tests);
+    let (handle, view) = open_sidebar(
+        cx,
+        size(px(320.), px(480.)),
+        ChatSidebarConfig {
+            initial_snapshot: snapshot,
+            ..Default::default()
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    let areas = view.read_with(cx, |v, _| v.elastic_areas_for_test());
+    (cx, view, areas)
+}
+
+/// Stretches past the top, then past the bottom, and finds everything at rest after each.
+fn bounces_at_both_ends(
+    cx: &mut VisualTestContext,
+    view: &Entity<ChatSidebarView>,
+    area: &ElasticScroll,
+    at: (f32, f32),
+) {
+    wheel(cx, at, 100_000.); // to the top
+    area.reset();
+    wheel(cx, at, 30.);
+    assert!(area.stretch() > 0., "past the top: {}", area.stretch());
+    settle(cx, view);
+    assert!(!area.is_active());
+
+    wheel(cx, at, -100_000.); // to the bottom
+    area.reset();
+    wheel(cx, at, -30.);
+    assert!(area.stretch() < 0., "past the bottom: {}", area.stretch());
+    settle(cx, view);
+    assert!(!area.is_active());
+}
+
+fn long_conversation() -> ChatSidebarSnapshot {
+    let mut snap = connected_snapshot(Some("claude-code"));
+    snap.messages = (0..30)
+        .map(|i| {
+            ChatMessageSpec::new(
+                format!("m-{i}"),
+                ChatRole::Assistant,
+                "AI",
+                "A paragraph long enough to wrap over several lines in a narrow sidebar.",
+            )
+        })
+        .collect();
+    snap.messages.last_mut().unwrap().status = ChatStreamStatus::Streaming;
+    snap.active_turn = Some(ActiveTurnState {
+        turn_id: "t".into(),
+        streaming_message_id: Some("m-29".into()),
+        phase: TurnPhase::Streaming,
+        cancellable: true,
+    });
+    snap
+}
+
+fn many_agents() -> Vec<AgentDescriptor> {
+    (0..12)
+        .map(|i| {
+            let mut agent = sample_agents().remove(0);
+            agent.id = format!("agent-{i}");
+            agent.display_name = format!("Assistant {i}");
+            agent
+        })
+        .collect()
+}
+
+#[gpui::test]
+fn conversation_bounces_without_changing_follow_or_blocking_the_stream(cx: &mut TestAppContext) {
+    let (cx, view, areas) = open_elastic(cx, long_conversation());
+    let area = &areas[CONVERSATION];
+    let at = (160., 100.);
+    let stream = |cx: &mut VisualTestContext| {
+        view.update(cx, |v, cx| {
+            v.append_stream_chunk("m-29", "\n\nMore text arriving.", cx)
+                .unwrap();
+        });
+        cx.run_until_parked();
+    };
+
+    // Streaming alone never starts a bounce.
+    stream(cx);
+    assert!(!area.is_active());
+
+    // Stream while bouncing at the bottom: still following.
+    wheel(cx, at, -30.);
+    assert!(area.stretch() < 0.);
+    stream(cx);
+    view.read_with(cx, |v, _| assert!(!v.is_transcript_scrolled_away()));
+    settle(cx, &view);
+    assert!(!area.is_active());
+
+    // Stream while bouncing at the top: still scrolled away, and the top stays put.
+    view.update(cx, |v, cx| {
+        v.transcript_list().scroll_to(gpui::ListOffset::default());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    wheel(cx, at, 30.);
+    assert!(area.stretch() > 0.);
+    stream(cx);
+    view.read_with(cx, |v, _| {
+        assert!(v.is_transcript_scrolled_away());
+        assert_eq!(v.transcript_list().logical_scroll_top().item_ix, 0);
+    });
+    settle(cx, &view);
+    assert!(!area.is_active());
+}
+
+#[gpui::test]
+fn short_conversation_does_not_stretch(cx: &mut TestAppContext) {
+    let mut snap = connected_snapshot(Some("claude-code"));
+    snap.messages = vec![ChatMessageSpec::new("m", ChatRole::User, "You", "Hi")];
+    let (cx, _view, areas) = open_elastic(cx, snap);
+    wheel(cx, (160., 100.), 30.);
+    wheel(cx, (160., 100.), -30.);
+    assert!(!areas[CONVERSATION].is_active());
+}
+
+#[gpui::test]
+fn settings_bounce_and_do_not_scroll_the_conversation_underneath(cx: &mut TestAppContext) {
+    let (cx, view, areas) = open_elastic(cx, long_conversation());
+    view.update(cx, |v, cx| v.set_settings_open(true, cx));
+    cx.run_until_parked();
+    let at = (160., 200.);
+    bounces_at_both_ends(cx, &view, &areas[SETTINGS], at);
+    assert!(!areas[CONVERSATION].is_active());
+    view.read_with(cx, |v, _| assert!(!v.is_transcript_scrolled_away()));
+}
+
+#[gpui::test]
+fn assistant_list_bounces_and_follows_setting_and_reduced_motion(cx: &mut TestAppContext) {
+    // Acknowledged: the privacy notice would squeeze the list to one row at this height.
+    let mut snap = connected_snapshot(Some("claude-code"));
+    snap.connection = AgentConnectionState::Disconnected;
+    snap.agents = many_agents();
+    let (cx, view, areas) = open_elastic(cx, snap);
+    let area = &areas[CHOOSE];
+    let at = (160., 120.);
+    bounces_at_both_ends(cx, &view, area, at);
+
+    // The list is at its bottom. Off: a live stretch drops and no new one starts.
+    wheel(cx, at, -30.);
+    view.update(cx, |v, cx| v.set_elastic_scrolling(false, cx));
+    cx.run_until_parked();
+    assert!(!area.is_active());
+    wheel(cx, at, -30.);
+    assert!(!area.is_active());
+
+    view.update(cx, |v, cx| v.set_elastic_scrolling(true, cx));
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    wheel(cx, at, -30.);
+    assert!(!area.is_active());
+}
+
+#[gpui::test]
+fn catalog_bounces_at_both_ends(cx: &mut TestAppContext) {
+    let mut snap = long_conversation();
+    snap.catalog = Some(CatalogView::Ready {
+        entries: (0..30)
+            .map(|i| CatalogEntryView {
+                id: format!("agent-{i}"),
+                name: format!("Assistant {i}"),
+                publisher: "Publisher".into(),
+                description: "Reads papers.".into(),
+                state: CatalogEntryState::Available,
+            })
+            .collect(),
+    });
+    let (cx, view, areas) = open_elastic(cx, snap);
+    bounces_at_both_ends(cx, &view, &areas[CATALOG], (160., 220.));
+    assert!(!areas[CONVERSATION].is_active());
+}
+
+#[gpui::test]
+fn pending_change_details_still_scroll_by_themselves(cx: &mut TestAppContext) {
+    let mut snap = long_conversation();
+    snap.pending_changes = vec![PendingChangeView {
+        id: "c1".into(),
+        title: "Add tags".into(),
+        details: (0..20)
+            .map(|i| (format!("Tag {i}"), "alpha".into()))
+            .collect(),
+        destructive: false,
+    }];
+    cx.update(ely_core::init_for_tests);
+    let (handle, view) = open_sidebar(
+        cx,
+        size(px(320.), px(700.)),
+        ChatSidebarConfig {
+            initial_snapshot: snap,
+            ..Default::default()
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    let areas = view.read_with(cx, |v, _| v.elastic_areas_for_test());
+    let details = view.read_with(cx, |v, _| v.change_details_scroll_for_test());
+    let bounds = details.bounds();
+    let at = (f32::from(bounds.center().x), f32::from(bounds.center().y));
+    assert!(details.max_offset().y > px(0.), "details overflow");
+    wheel(cx, at, -40.);
+    assert_eq!(details.offset().y, px(-40.));
+    assert!(areas.iter().all(|area| !area.is_active()));
+}
+
+/// A window whose ancestor records every key that gets past the pane.
+struct Host {
+    view: Entity<ChatSidebarView>,
+    heard: Rc<RefCell<Vec<String>>>,
+}
+
+impl Render for Host {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let heard = self.heard.clone();
+        div()
+            .size_full()
+            .on_key_down(move |ev, _, _| heard.borrow_mut().push(ev.keystroke.key.clone()))
+            .child(self.view.clone())
+    }
+}
+
+fn open_hosted(
+    cx: &mut TestAppContext,
+    snapshot: ChatSidebarSnapshot,
+) -> (
+    &mut VisualTestContext,
+    Entity<ChatSidebarView>,
+    Rc<RefCell<Vec<String>>>,
+) {
+    cx.update(ely_core::init_for_tests);
+    let heard = Rc::new(RefCell::new(Vec::new()));
+    let log = heard.clone();
+    let mut out = None;
+    let handle = cx.open_window(size(px(320.), px(480.)), |window, cx| {
+        let view = cx.new(|cx| {
+            ChatSidebarView::new(
+                window,
+                cx,
+                ChatSidebarConfig {
+                    initial_snapshot: snapshot,
+                    ..Default::default()
+                },
+            )
+        });
+        out = Some(view.clone());
+        Host { view, heard: log }
+    });
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    (cx, out.unwrap(), heard)
+}
+
+fn click(cx: &mut VisualTestContext, at: (f32, f32)) {
+    cx.simulate_click(point(px(at.0), px(at.1)), Modifiers::default());
+    cx.run_until_parked();
+}
+
+fn keys(cx: &mut VisualTestContext, keystrokes: &str) {
+    cx.simulate_keystrokes(keystrokes);
+    cx.run_until_parked();
+}
+
+fn composer_text(cx: &mut VisualTestContext, view: &Entity<ChatSidebarView>) -> String {
+    view.read_with(cx, |v, cx| v.composer().read(cx).text().to_string())
+}
+
+#[gpui::test]
+fn keys_in_the_pane_scroll_the_conversation_and_stop_there(cx: &mut TestAppContext) {
+    let (cx, view, heard) = open_hosted(cx, long_conversation());
+    let top = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |v, _| v.transcript_list().logical_scroll_top())
+    };
+    click(cx, (5., 150.));
+    cx.update(|window, cx| assert!(view.read(cx).pane_focus().is_focused(window)));
+
+    keys(cx, "home");
+    assert_eq!(top(cx).item_ix, 0);
+    keys(cx, "down");
+    assert_eq!(top(cx).offset_in_item, px(40.));
+    keys(cx, "up");
+    assert_eq!(top(cx).offset_in_item, px(0.));
+    keys(cx, "pagedown");
+    let paged = top(cx).item_ix;
+    assert!(paged > 0);
+    keys(cx, "pageup space");
+    assert_eq!(top(cx).item_ix, paged);
+    keys(cx, "end");
+    view.read_with(cx, |v, _| assert!(!v.is_transcript_scrolled_away()));
+    keys(cx, "delete backspace");
+    assert!(heard.borrow().is_empty(), "{:?}", heard.borrow());
+
+    // Typing moves to the message box and types there.
+    keys(cx, "m");
+    assert_eq!(composer_text(cx, &view), "m");
+    keys(cx, "space / + - 7");
+    assert_eq!(composer_text(cx, &view), "m /+-7");
+}
+
+#[gpui::test]
+fn a_short_conversation_starts_at_the_top_and_follows_once_it_is_long(cx: &mut TestAppContext) {
+    let mut snap = connected_snapshot(Some("claude-code"));
+    snap.messages = vec![ChatMessageSpec::new("m", ChatRole::User, "You", "Hi")];
+    let (cx, view, _) = open_hosted(cx, snap);
+    view.read_with(cx, |v, _| {
+        let list = v.transcript_list();
+        let first = list.bounds_for_item(0).unwrap();
+        assert!(first.top() - list.viewport_bounds().top() < px(1.));
+    });
+    for i in 0..30 {
+        view.update(cx, |v, cx| {
+            v.push_message(
+                ChatMessageSpec::new(format!("n{i}"), ChatRole::User, "You", "Another message"),
+                cx,
+            )
+            .unwrap();
+        });
+        cx.run_until_parked();
+    }
+    view.read_with(cx, |v, _| {
+        assert!(v.transcript_list().logical_scroll_top().item_ix > 0);
+        assert!(!v.is_transcript_scrolled_away());
+    });
+}
+
+#[gpui::test]
+fn a_running_tool_is_named_once(cx: &mut TestAppContext) {
+    let mut snap = long_conversation();
+    snap.messages.last_mut().unwrap().tool_calls = vec![ToolCallView {
+        id: "t1".into(),
+        name: "search".into(),
+        label: "Searched your papers".into(),
+        summary: None,
+        done: false,
+        failed: false,
+    }];
+    snap.active_turn.as_mut().unwrap().phase = TurnPhase::WaitingTool {
+        label: "Searched your papers".into(),
+    };
+    let (cx, view, _) = open_hosted(cx, snap);
+    view.read_with(cx, |v, cx| {
+        assert_eq!(v.working_status_text(cx).as_deref(), Some("Working…"));
+    });
+}
+
+#[gpui::test]
+fn waiting_sign_in_offers_only_cancel(cx: &mut TestAppContext) {
+    let mut snap = connected_snapshot(Some("claude-code"));
+    snap.sign_in = Some(SignInView {
+        agent_name: "Claude Code".into(),
+        methods: vec![SignInMethodView {
+            id: "browser".into(),
+            name: "Sign in with browser".into(),
+            description: None,
+        }],
+        waiting: true,
+        error: None,
+    });
+    let (cx, view, _) = open_hosted(cx, snap);
+    view.update(cx, |v, _| v.drain_events());
+    click(cx, (5., 150.));
+    // Tab to each control in turn and press it.
+    let mut events = Vec::new();
+    for _ in 0..12 {
+        keys(cx, "tab");
+        let space = gpui::Keystroke::parse("space").unwrap();
+        cx.simulate_event(gpui::KeyDownEvent {
+            keystroke: space.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.simulate_event(gpui::KeyUpEvent { keystroke: space });
+        cx.run_until_parked();
+        events.extend(view.update(cx, |v, _| v.drain_events()));
+    }
+    assert!(
+        events
+            .iter()
+            .any(|e| e.event == ChatSidebarEvent::DisconnectAgent)
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e.event, ChatSidebarEvent::SignIn { .. }))
+    );
+}
+
+#[gpui::test]
+fn escape_closes_the_open_page_and_tab_stays_in_the_pane(cx: &mut TestAppContext) {
+    let (cx, view, heard) = open_hosted(cx, connected_snapshot(Some("claude-code")));
+    view.update(cx, |v, cx| v.set_settings_open(true, cx));
+    cx.run_until_parked();
+    click(cx, (5., 150.));
+    keys(cx, "escape");
+    view.read_with(cx, |v, _| assert!(!v.is_settings_open()));
+    for _ in 0..20 {
+        keys(cx, "tab");
+        cx.update(|window, cx| {
+            let pane = view.read(cx).pane_focus().clone();
+            assert!(pane.contains_focused(window, cx));
+        });
+    }
+    assert!(heard.borrow().is_empty(), "{:?}", heard.borrow());
+}
+
+#[gpui::test]
+fn enter_in_the_assistant_search_sends_nothing(cx: &mut TestAppContext) {
+    let mut snap = connected_snapshot(Some("claude-code"));
+    snap.catalog = Some(CatalogView::Ready { entries: vec![] });
+    let (cx, view, _) = open_hosted(cx, snap);
+    view.update(cx, |v, cx| {
+        v.fill_composer("A question", cx);
+        v.drain_events();
+    });
+    let search = view.read_with(cx, |v, cx| v.catalog_search_input().read(cx).focus().clone());
+    cx.update(|window, cx| window.focus(&search, cx));
+    keys(cx, "enter");
+    let events = view.update(cx, |v, _| v.drain_events());
+    assert!(events.is_empty(), "{events:?}");
+    assert_eq!(composer_text(cx, &view), "A question");
+}
+
+#[gpui::test]
+fn ctrl_c_copies_the_text_selected_in_the_conversation(cx: &mut TestAppContext) {
+    let mut snap = connected_snapshot(Some("claude-code"));
+    snap.messages = vec![ChatMessageSpec::new(
+        "m",
+        ChatRole::Assistant,
+        "AI",
+        "Kappa stayed high.",
+    )];
+    let (cx, view, heard) = open_hosted(cx, snap);
+    let row = view.read_with(cx, |v, _| v.transcript_list().bounds_for_item(0).unwrap());
+    let y = row.top() + px(10.);
+    let (from, to) = (point(row.left(), y), point(row.right() - px(1.), y));
+    cx.simulate_mouse_down(from, gpui::MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(to, gpui::MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(to, gpui::MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    keys(cx, "secondary-c");
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied.as_deref(), Some("Kappa stayed high."));
+    assert!(heard.borrow().is_empty(), "{:?}", heard.borrow());
+}
+
+const CITED: &str = "As shown [Vaswani 2017, p. 4](cite:ABCD1234#p=4).\n\n- one\n- two\n\n\
+| a | b |\n|---|---|\n| 1 | 2 |\n\nSee [here](cite:ZZZZ0000).";
+
+/// What `CITED` reads as.
+const CITED_TEXT: &str =
+    "As shown (Vaswani 2017, p. 4).\n- one\n- two\n\na\tb\n1\t2\n\nSee here.";
+
+fn cited_answer() -> ChatSidebarSnapshot {
+    let mut snap = connected_snapshot(Some("claude-code"));
+    snap.citation_previews = BTreeMap::from([(
+        "cite:ABCD1234#p=4".to_owned(),
+        CitationPreview {
+            short_label: "Vaswani 2017, p. 4".into(),
+            paper_title: "Attention is all you need".into(),
+            section: None,
+            page_label: Some("p. 4".into()),
+            quote: None,
+            kind: CitationKind::Page,
+        },
+    )]);
+    snap.messages = vec![ChatMessageSpec::new("m", ChatRole::Assistant, "AI", CITED)];
+    snap
+}
+
+fn row_bounds(cx: &mut VisualTestContext, view: &Entity<ChatSidebarView>) -> Bounds<Pixels> {
+    view.read_with(cx, |v, _| v.transcript_list().bounds_for_item(0).unwrap())
+}
+
+fn drag(cx: &mut VisualTestContext, from: Point<Pixels>, to: Point<Pixels>) {
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+}
+
+fn clipboard(cx: &mut VisualTestContext) -> Option<String> {
+    cx.read_from_clipboard().and_then(|item| item.text())
+}
+
+/// Space, as a press and a release: what presses the focused button.
+fn press_space(cx: &mut VisualTestContext) {
+    let space = gpui::Keystroke::parse("space").unwrap();
+    cx.simulate_event(gpui::KeyDownEvent {
+        keystroke: space.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    cx.simulate_event(gpui::KeyUpEvent { keystroke: space });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn an_answer_with_citations_can_be_selected_and_copied(cx: &mut TestAppContext) {
+    let (cx, view, _) = open_hosted(cx, cited_answer());
+    let row = row_bounds(cx, &view);
+    click(cx, (f32::from(row.left()) + 3., f32::from(row.top()) + 8.));
+    keys(cx, "secondary-a secondary-c");
+    assert_eq!(clipboard(cx).as_deref(), Some(CITED_TEXT));
+
+    // A drag along the first line takes the chip as its label.
+    let y = row.top() + px(8.);
+    drag(cx, point(row.left(), y), point(row.right() - px(1.), y));
+    keys(cx, "secondary-c");
+    assert_eq!(
+        clipboard(cx).as_deref(),
+        Some("As shown (Vaswani 2017, p. 4).")
+    );
+}
+
+#[gpui::test]
+fn the_copy_button_copies_readable_text_and_keeps_the_keyboard(cx: &mut TestAppContext) {
+    let (cx, view, heard) = open_hosted(cx, cited_answer());
+    click(cx, (5., 150.));
+    let mut copied = None;
+    for _ in 0..12 {
+        keys(cx, "tab");
+        press_space(cx);
+        copied = view.read_with(cx, |v, _| v.copied_message_for_test().map(str::to_owned));
+        if copied.is_some() {
+            break;
+        }
+    }
+    assert_eq!(copied.as_deref(), Some("m"));
+    let text = clipboard(cx).unwrap();
+    assert_eq!(text, CITED_TEXT);
+    assert!(!text.contains("cite:"));
+    // Still on the button: the keys stay in the chat.
+    cx.update(|window, cx| {
+        assert!(view.read(cx).pane_focus().contains_focused(window, cx));
+    });
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| assert_eq!(v.copied_message_for_test(), None));
+    assert!(heard.borrow().is_empty(), "{:?}", heard.borrow());
+}
+
+#[gpui::test]
+fn the_users_own_message_can_be_selected_and_copied(cx: &mut TestAppContext) {
+    let mut snap = connected_snapshot(Some("claude-code"));
+    snap.messages = vec![ChatMessageSpec::new(
+        "m",
+        ChatRole::User,
+        "You",
+        "Compare them.",
+    )];
+    let (cx, view, _) = open_hosted(cx, snap);
+    let row = row_bounds(cx, &view);
+    // Inside the bubble, which sits at the right, above the copy button.
+    click(
+        cx,
+        (f32::from(row.right()) - 30., f32::from(row.top()) + 16.),
+    );
+    keys(cx, "secondary-a secondary-c");
+    assert_eq!(clipboard(cx).as_deref(), Some("Compare them."));
+}
+
+#[gpui::test]
+fn a_clicked_message_scrolled_out_of_view_keeps_the_keys(cx: &mut TestAppContext) {
+    let (cx, view, heard) = open_hosted(cx, long_conversation());
+    let top = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |v, _| v.transcript_list().logical_scroll_top())
+    };
+    click(cx, (100., 150.));
+    let start = top(cx).item_ix;
+    keys(cx, "home");
+    assert!(start > 3, "the clicked message is far from the top: {start}");
+    assert_eq!(top(cx).item_ix, 0);
+    keys(cx, "down");
+    assert_eq!(top(cx).offset_in_item, px(40.));
+    keys(cx, "delete");
+    assert!(heard.borrow().is_empty(), "{:?}", heard.borrow());
+}
+
+#[gpui::test]
+fn scrolling_keys_move_the_open_page(cx: &mut TestAppContext) {
+    let (cx, view, heard) = open_hosted(cx, long_conversation());
+    let settings = view.read_with(cx, |v, _| v.page_scrolls_for_test()[0].clone());
+    view.update(cx, |v, cx| v.set_settings_open(true, cx));
+    cx.run_until_parked();
+    click(cx, (5., 150.));
+    let max = settings.max_offset().y;
+    assert!(max > px(40.), "the settings overflow");
+    let before = view.read_with(cx, |v, _| v.transcript_list().logical_scroll_top().item_ix);
+    keys(cx, "down");
+    assert_eq!(settings.offset().y, px(-40.));
+    keys(cx, "up");
+    assert_eq!(settings.offset().y, px(0.));
+    keys(cx, "pagedown");
+    assert!(settings.offset().y < px(0.));
+    keys(cx, "pageup");
+    assert_eq!(settings.offset().y, px(0.));
+    keys(cx, "end");
+    assert_eq!(settings.offset().y, -max);
+    keys(cx, "home");
+    assert_eq!(settings.offset().y, px(0.));
+    let after = view.read_with(cx, |v, _| v.transcript_list().logical_scroll_top().item_ix);
+    assert_eq!(after, before);
+    assert!(heard.borrow().is_empty(), "{:?}", heard.borrow());
+}
+
+#[gpui::test]
+fn page_keys_scroll_the_catalog_from_its_search_box(cx: &mut TestAppContext) {
+    let mut snap = connected_snapshot(Some("claude-code"));
+    snap.catalog = Some(CatalogView::Ready {
+        entries: (0..30)
+            .map(|i| CatalogEntryView {
+                id: format!("agent-{i}"),
+                name: format!("Assistant {i}"),
+                publisher: "Publisher".into(),
+                description: "Reads papers.".into(),
+                state: CatalogEntryState::Available,
+            })
+            .collect(),
+    });
+    let (cx, view, _) = open_hosted(cx, snap);
+    let catalog = view.read_with(cx, |v, _| v.page_scrolls_for_test()[1].clone());
+    let search = view.read_with(cx, |v, cx| v.catalog_search_input().read(cx).focus().clone());
+    cx.update(|window, cx| window.focus(&search, cx));
+    keys(cx, "pagedown");
+    assert!(catalog.offset().y < px(0.));
+    keys(cx, "pageup");
+    assert_eq!(catalog.offset().y, px(0.));
+}
+
+#[gpui::test]
+fn escape_in_the_message_box_moves_out_on_the_second_press(cx: &mut TestAppContext) {
+    let (cx, view, heard) = open_hosted(cx, connected_snapshot(Some("claude-code")));
+    let composer = view.read_with(cx, |v, cx| v.composer().read(cx).focus().clone());
+    cx.update(|window, cx| window.focus(&composer, cx));
+    keys(cx, "h i");
+    heard.borrow_mut().clear();
+    let in_box = |cx: &mut VisualTestContext| cx.update(|window, _| composer.is_focused(window));
+
+    view.update(cx, |v, cx| v.set_scope_menu_open(true, cx));
+    keys(cx, "escape");
+    view.read_with(cx, |v, _| assert!(!v.is_scope_menu_open()));
+    assert!(in_box(cx));
+    keys(cx, "escape");
+    assert!(!in_box(cx));
+    cx.update(|window, cx| assert!(view.read(cx).pane_focus().is_focused(window)));
+    assert_eq!(composer_text(cx, &view), "hi");
+
+    // With nothing open the first press does nothing, and typing starts the count again.
+    cx.update(|window, cx| window.focus(&composer, cx));
+    keys(cx, "escape");
+    assert!(in_box(cx));
+    keys(cx, "x");
+    keys(cx, "escape");
+    assert!(in_box(cx));
+    keys(cx, "escape");
+    assert!(!in_box(cx));
+    assert_eq!(composer_text(cx, &view), "hix");
+    assert!(!heard.borrow().contains(&"escape".to_owned()));
+}
+
+#[gpui::test]
+fn editing_keys_act_on_the_text_of_the_message_box(cx: &mut TestAppContext) {
+    let (cx, view, heard) = open_hosted(cx, connected_snapshot(Some("claude-code")));
+    let composer = view.read_with(cx, |v, cx| v.composer().read(cx).focus().clone());
+    cx.update(|window, cx| window.focus(&composer, cx));
+    keys(cx, "h e l l o space w o r l d");
+    assert_eq!(composer_text(cx, &view), "hello world");
+    heard.borrow_mut().clear();
+
+    keys(cx, "secondary-a secondary-c");
+    assert_eq!(clipboard(cx).as_deref(), Some("hello world"));
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string("-".into()));
+    keys(cx, "secondary-x");
+    assert_eq!(composer_text(cx, &view), "");
+    assert_eq!(clipboard(cx).as_deref(), Some("hello world"));
+    keys(cx, "secondary-v");
+    assert_eq!(composer_text(cx, &view), "hello world");
+    keys(cx, "secondary-z");
+    assert_eq!(composer_text(cx, &view), "");
+    keys(cx, "secondary-shift-z");
+    assert_eq!(composer_text(cx, &view), "hello world");
+    keys(cx, "home delete");
+    assert_eq!(composer_text(cx, &view), "ello world");
+    keys(cx, "end backspace");
+    assert_eq!(composer_text(cx, &view), "ello worl");
+    assert!(heard.borrow().is_empty(), "{:?}", heard.borrow());
 }
 
 #[test]
@@ -397,17 +1136,23 @@ fn suggestions_and_runtime_input_selection_and_scrolling_work(cx: &mut TestAppCo
     );
 
     cx.update_window(handle.into(), |_, window, cx| {
-        // With 1 paper: no "Compare the selected papers".
+        // The open PDF has no question of its own without its chip.
         let s1 = view.read(cx).suggestion_prompts();
-        assert_eq!(s1, vec!["Summarise this paper", "Suggest tags"]);
+        assert_eq!(s1.len(), 3);
+        assert!(!s1.contains(&"Summarise the open PDF"));
 
-        // With 2 papers: "Compare the selected papers" appears.
-        let mut two = connected_snapshot(Some("claude-code"));
-        two.scope_item_count = 2;
-        two.selected_item_count = 2;
-        view.update(cx, |v, cx| v.apply_snapshot(two, window, cx).unwrap());
+        let mut pdf = connected_snapshot(Some("claude-code"));
+        pdf.context_chips = vec![ContextChipView {
+            id: "pdf".into(),
+            kind: ContextChipKind::OpenPdf,
+            label: "Smith 2024.pdf".into(),
+            detail: None,
+            image: None,
+        }];
+        view.update(cx, |v, cx| v.apply_snapshot(pdf, window, cx).unwrap());
         let s2 = view.read(cx).suggestion_prompts();
-        assert!(s2.contains(&"Compare the selected papers"));
+        assert_eq!(s2.len(), 4);
+        assert!(s2.contains(&"Summarise the open PDF"));
 
         // Filling composer from suggestion does NOT send.
         view.update(cx, |v, cx| {
@@ -1152,6 +1897,751 @@ fn addon_setup_validation_gating_and_narrow_layout(cx: &mut TestAppContext) {
         let _ = window.draw(cx);
         assert!(!view.read(cx).is_addon_install_disabled_for("claude-acp"));
         assert!(!view.read(cx).is_addon_install_disabled_for("codex-acp"));
+    })
+    .unwrap();
+}
+
+#[test]
+fn working_phase_labels_elapsed_and_detail_truncation() {
+    assert_eq!(turn_phase_label(&TurnPhase::Starting), "Starting…");
+    assert_eq!(turn_phase_label(&TurnPhase::Thinking), "Thinking…");
+    assert_eq!(turn_phase_label(&TurnPhase::Streaming), "Writing…");
+    assert_eq!(turn_phase_label(&TurnPhase::Cancelling), "Stopping…");
+    assert_eq!(
+        turn_phase_label(&TurnPhase::WaitingTool {
+            label: "Searched your papers".into()
+        }),
+        "Searching your papers…"
+    );
+    assert_eq!(
+        turn_phase_label(&TurnPhase::WaitingTool {
+            label: "Read paper".into()
+        }),
+        "Reading paper…"
+    );
+    assert_eq!(
+        turn_phase_label(&TurnPhase::WaitingTool {
+            label: "Viewed figure".into()
+        }),
+        "Viewing figure…"
+    );
+    assert_eq!(
+        turn_phase_label(&TurnPhase::WaitingTool {
+            label: "Suggested tags".into()
+        }),
+        "Suggesting tags…"
+    );
+    assert_eq!(
+        present_tense_tool_label("custom_tool"),
+        "custom_tool…"
+    );
+    assert_eq!(present_tense_tool_label("   "), "Working…");
+
+    assert_eq!(format_elapsed(Duration::from_secs(0)), None);
+    assert_eq!(format_elapsed(Duration::from_secs(1)), None);
+    assert_eq!(format_elapsed(Duration::from_secs(2)), Some("2s".into()));
+    assert_eq!(format_elapsed(Duration::from_secs(12)), Some("12s".into()));
+    assert_eq!(
+        format_elapsed(Duration::from_secs(65)),
+        Some("1m 05s".into())
+    );
+    assert_eq!(
+        format_elapsed(Duration::from_secs(120)),
+        Some("2m 00s".into())
+    );
+
+    let short = "One short line.";
+    assert_eq!(truncate_detail_lines(short, 6, 30), (short.into(), false));
+    let long = (0..10)
+        .map(|i| format!("line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (cut, was_cut) = truncate_detail_lines(&long, 6, 30);
+    assert!(was_cut);
+    assert!(cut.ends_with('…'));
+    assert!(cut.lines().count() <= 6);
+}
+
+#[gpui::test]
+fn turn_timer_ticks_keeps_start_and_stops_when_turn_ends(cx: &mut TestAppContext) {
+    cx.update(ely_core::init_for_tests);
+    let mut snap = connected_snapshot(Some("claude-code"));
+    snap.messages = vec![ChatMessageSpec::new("u-1", ChatRole::User, "You", "Hello")];
+    snap.active_turn = Some(ActiveTurnState {
+        turn_id: "turn-42".into(),
+        streaming_message_id: None,
+        phase: TurnPhase::Thinking,
+        cancellable: true,
+    });
+    let (handle, view) = open_sidebar(
+        cx,
+        size(px(360.), px(720.)),
+        ChatSidebarConfig {
+            initial_snapshot: snap.clone(),
+            ..Default::default()
+        },
+    );
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+        assert!(view.read(cx).is_turn_timer_running());
+        assert_eq!(
+            view.read(cx).working_status_text(cx).as_deref(),
+            Some("Thinking…")
+        );
+    })
+    .unwrap();
+
+    // Advance clock past 2 seconds without sending any new snapshot.
+    cx.executor().advance_clock(Duration::from_secs(5));
+    cx.update_window(handle.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+        assert_eq!(
+            view.read(cx).working_status_text(cx).as_deref(),
+            Some("Thinking… 5s")
+        );
+
+        // New snapshot with the SAME turn_id preserves elapsed start.
+        let mut s2 = snap.clone();
+        s2.active_turn.as_mut().unwrap().phase = TurnPhase::Streaming;
+        view.update(cx, |v, cx| v.apply_snapshot(s2, window, cx).unwrap());
+        assert_eq!(
+            view.read(cx).working_status_text(cx).as_deref(),
+            Some("Writing… 5s")
+        );
+
+        // Pending change pauses the timer and shows "Waiting for your approval".
+        let mut s_wait = snap.clone();
+        s_wait.pending_changes = vec![PendingChangeView {
+            id: "chg-1".into(),
+            title: "Add tags".into(),
+            details: vec![("Tags".into(), "ai".into())],
+            destructive: false,
+        }];
+        view.update(cx, |v, cx| v.apply_snapshot(s_wait, window, cx).unwrap());
+        let _ = window.draw(cx);
+        assert!(!view.read(cx).is_turn_timer_running());
+        assert_eq!(
+            view.read(cx).working_status_text(cx).as_deref(),
+            Some("Waiting for your approval")
+        );
+
+        // Ending the turn stops the timer completely.
+        let mut s_done = snap.clone();
+        s_done.active_turn = None;
+        view.update(cx, |v, cx| v.apply_snapshot(s_done, window, cx).unwrap());
+        assert!(!view.read(cx).is_turn_timer_running());
+        assert_eq!(view.read(cx).working_status_text(cx), None);
+
+        // Connecting with user's question shows "Connecting to <assistant>…".
+        let mut s_conn = connected_snapshot(Some("claude-code"));
+        s_conn.connection = AgentConnectionState::Connecting;
+        s_conn.messages = vec![ChatMessageSpec::new("u-1", ChatRole::User, "You", "Hi")];
+        view.update(cx, |v, cx| v.apply_snapshot(s_conn, window, cx).unwrap());
+        let _ = window.draw(cx);
+        assert_eq!(
+            view.read(cx).working_status_text(cx).as_deref(),
+            Some("Connecting to Claude Code…")
+        );
+    })
+    .unwrap();
+}
+
+#[gpui::test]
+fn pending_changes_approval_events_and_destructive_guard(cx: &mut TestAppContext) {
+    cx.update(ely_core::init_for_tests);
+    let mut snap = connected_snapshot(Some("claude-code"));
+    snap.pending_changes = vec![
+        PendingChangeView {
+            id: "c1".into(),
+            title: "Add tags".into(),
+            details: vec![("Tags".into(), "alpha".into())],
+            destructive: false,
+        },
+        PendingChangeView {
+            id: "c2".into(),
+            title: "Add note".into(),
+            details: vec![("Note".into(), "beta".into())],
+            destructive: false,
+        },
+    ];
+    let (handle, view) = open_sidebar(
+        cx,
+        size(px(280.), px(460.)),
+        ChatSidebarConfig {
+            initial_snapshot: snap.clone(),
+            ..Default::default()
+        },
+    );
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+        view.update(cx, |v, cx| {
+            // Single answer emits AnswerChange and survives a refreshed snapshot with same id.
+            assert!(v.answer_change("c1", false, cx));
+            assert!(!v.answer_change("c1", true, cx), "must not double-answer");
+            assert_eq!(v.answered_change("c1"), Some(false));
+            assert_eq!(
+                v.drain_events()[0].event,
+                ChatSidebarEvent::AnswerChange {
+                    id: "c1".into(),
+                    allow: false,
+                }
+            );
+            v.apply_snapshot(snap.clone(), window, cx).unwrap();
+            assert_eq!(
+                v.answered_change("c1"),
+                Some(false),
+                "answer must survive refreshed snapshot with same id"
+            );
+
+            // Allow all emits one event for each remaining unanswered change.
+            assert_eq!(v.answer_all_changes_allow(cx), 1);
+            assert_eq!(
+                v.drain_events()[0].event,
+                ChatSidebarEvent::AnswerChange {
+                    id: "c2".into(),
+                    allow: true,
+                }
+            );
+
+            // Fresh non-destructive batch: Allow all emits all entries.
+            let mut fresh = snap.clone();
+            fresh.pending_changes = vec![
+                PendingChangeView {
+                    id: "a1".into(),
+                    title: "Add tags".into(),
+                    details: vec![],
+                    destructive: false,
+                },
+                PendingChangeView {
+                    id: "a2".into(),
+                    title: "Add note".into(),
+                    details: vec![],
+                    destructive: false,
+                },
+            ];
+            v.apply_snapshot(fresh, window, cx).unwrap();
+            assert_eq!(v.answer_all_changes_allow(cx), 2);
+            let evs = v.drain_events();
+            assert_eq!(evs.len(), 2);
+            assert_eq!(
+                evs[0].event,
+                ChatSidebarEvent::AnswerChange {
+                    id: "a1".into(),
+                    allow: true,
+                }
+            );
+            assert_eq!(
+                evs[1].event,
+                ChatSidebarEvent::AnswerChange {
+                    id: "a2".into(),
+                    allow: true,
+                }
+            );
+
+            // Destructive batch refuses Allow all.
+            let mut danger = snap.clone();
+            danger.pending_changes = vec![
+                PendingChangeView {
+                    id: "d1".into(),
+                    title: "Add tags".into(),
+                    details: vec![],
+                    destructive: false,
+                },
+                PendingChangeView {
+                    id: "d2".into(),
+                    title: "Remove tags".into(),
+                    details: vec![("Tags".into(), "old".into())],
+                    destructive: true,
+                },
+            ];
+            v.apply_snapshot(danger, window, cx).unwrap();
+            assert_eq!(v.answer_all_changes_allow(cx), 0);
+            assert!(v.drain_events().is_empty());
+        });
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+}
+
+#[gpui::test]
+fn whole_library_allows_sending_with_zero_papers_and_trusts_valid_keys(cx: &mut TestAppContext) {
+    cx.update(ely_core::init_for_tests);
+    let mut snap = connected_snapshot(Some("claude-code"));
+    snap.scope_mode = ChatScopeMode::WholeLibrary;
+    snap.scope_item_count = 0;
+    snap.selected_item_count = 0;
+    snap.context.selected_items.clear();
+    snap.context.active_reader = None;
+    snap.trusted_citations = TrustedCitations::whole_library();
+    snap.sources = vec![
+        ChatSourceSpec {
+            item_key: "ZZZZ9999".into(),
+            title: "Any library paper".into(),
+            locator: Some("p=3".into()),
+            snippet: None,
+            creators_summary: None,
+            year: Some(2025),
+        },
+        ChatSourceSpec {
+            item_key: "bad".into(),
+            title: "Invalid key".into(),
+            locator: None,
+            snippet: None,
+            creators_summary: None,
+            year: None,
+        },
+    ];
+    let (handle, view) = open_sidebar(
+        cx,
+        size(px(360.), px(720.)),
+        ChatSidebarConfig {
+            initial_snapshot: snap,
+            ..Default::default()
+        },
+    );
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+        assert_eq!(ChatScopeMode::default(), ChatScopeMode::WholeLibrary);
+        assert_eq!(ChatScopeMode::ALL[0], ChatScopeMode::WholeLibrary);
+        view.update(cx, |v, cx| {
+            assert!(v.can_submit_now());
+            assert_eq!(v.trusted_source_count(), 1);
+            assert!(
+                parse_trusted_citation_uri("cite:ZZZZ9999#p=3", &TrustedCitations::whole_library())
+                    .is_some()
+            );
+            assert!(
+                parse_trusted_citation_uri("cite:badkey#p=1", &TrustedCitations::whole_library())
+                    .is_none()
+            );
+            v.fill_composer("What papers do I have about transformers?", cx);
+            let env = v.submit_composer(window, cx).unwrap().expect("sent");
+            assert!(matches!(env.event, ChatSidebarEvent::SubmitPrompt { .. }));
+        });
+    })
+    .unwrap();
+}
+
+#[test]
+fn catalog_filter_and_sort_order() {
+    let entries = vec![
+        CatalogEntryView {
+            id: "u-z".into(),
+            name: "Zeta Unavail".into(),
+            publisher: "Pub".into(),
+            description: "desc".into(),
+            state: CatalogEntryState::Unavailable {
+                reason: "macOS only".into(),
+            },
+        },
+        CatalogEntryView {
+            id: "av-b".into(),
+            name: "Bravo Avail".into(),
+            publisher: "Anthropic".into(),
+            description: "Research tool".into(),
+            state: CatalogEntryState::Available,
+        },
+        CatalogEntryView {
+            id: "av-a".into(),
+            name: "Alpha Avail".into(),
+            publisher: "OpenAI".into(),
+            description: "Coding agent".into(),
+            state: CatalogEntryState::Available,
+        },
+        CatalogEntryView {
+            id: "ad-b".into(),
+            name: "Echo Added".into(),
+            publisher: "Google".into(),
+            description: "Added agent".into(),
+            state: CatalogEntryState::Added,
+        },
+        CatalogEntryView {
+            id: "f-b".into(),
+            name: "Delta Found".into(),
+            publisher: "Local".into(),
+            description: "Installed".into(),
+            state: CatalogEntryState::Found,
+        },
+        CatalogEntryView {
+            id: "f-a".into(),
+            name: "Charlie Found".into(),
+            publisher: "Local".into(),
+            description: "Installed".into(),
+            state: CatalogEntryState::Found,
+        },
+    ];
+
+    let ordered: Vec<&str> = filter_and_sort_catalog_entries(&entries, "")
+        .into_iter()
+        .map(|e| e.id.as_str())
+        .collect();
+    assert_eq!(ordered, vec!["f-a", "f-b", "ad-b", "av-a", "av-b", "u-z"]);
+
+    let by_pub: Vec<&str> = filter_and_sort_catalog_entries(&entries, "ANTHROPIC")
+        .into_iter()
+        .map(|e| e.id.as_str())
+        .collect();
+    assert_eq!(by_pub, vec!["av-b"]);
+
+    let by_desc: Vec<&str> = filter_and_sort_catalog_entries(&entries, "coding")
+        .into_iter()
+        .map(|e| e.id.as_str())
+        .collect();
+    assert_eq!(by_desc, vec!["av-a"]);
+
+    assert!(filter_and_sort_catalog_entries(&entries, "no-such-agent").is_empty());
+}
+
+#[gpui::test]
+fn catalog_60_entries_focus_scroll_280px_and_sign_in_render(cx: &mut TestAppContext) {
+    cx.update(ely_core::init_for_tests);
+    let entries: Vec<CatalogEntryView> = (0..60)
+        .map(|i| CatalogEntryView {
+            id: format!("agent-{i:02}"),
+            name: format!("Assistant {i:02}"),
+            publisher: format!("Publisher {}", i % 5),
+            description: "Reads papers, answers questions, and suggests careful edits.".into(),
+            state: match i % 4 {
+                0 => CatalogEntryState::Found,
+                1 => CatalogEntryState::Added,
+                2 => CatalogEntryState::Available,
+                _ => CatalogEntryState::Unavailable {
+                    reason: "Unsupported".into(),
+                },
+            },
+        })
+        .collect();
+
+    let mut snap = connected_snapshot(Some("claude-code"));
+    snap.catalog = Some(CatalogView::Ready { entries });
+    let (handle, view) = open_sidebar(
+        cx,
+        size(px(280.), px(640.)),
+        ChatSidebarConfig {
+            initial_snapshot: snap.clone(),
+            ..Default::default()
+        },
+    );
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+        assert!(
+            view.read(cx)
+                .catalog_search_input()
+                .read(cx)
+                .focus()
+                .is_focused(window),
+            "catalog search field should receive focus when catalog opens"
+        );
+
+        // Consent panel inside a catalog row renders cleanly at 280px.
+        let mut with_install = snap.clone();
+        with_install.addon_setup = Some(AddonSetupView {
+            agent_id: "agent-02".into(),
+            phase: AddonSetupPhase::Consent {
+                items: vec![AddonDownloadView {
+                    name: "agent-adapter".into(),
+                    version: "1.0.0".into(),
+                    host: "registry.npmjs.org".into(),
+                    bytes: Some(1024 * 1024),
+                }],
+                total_bytes: Some(1024 * 1024),
+                folder: r"C:\Zinc\addons\agent-02".into(),
+            },
+        });
+        view.update(cx, |v, cx| v.apply_snapshot(with_install, window, cx).unwrap());
+        let _ = window.draw(cx);
+
+        // Sign-in card with waiting + error renders cleanly alongside transcript.
+        let mut si = connected_snapshot(Some("claude-code"));
+        si.messages = vec![ChatMessageSpec::new("u-1", ChatRole::User, "You", "Hello")];
+        si.sign_in = Some(SignInView {
+            agent_name: "Claude Code".into(),
+            methods: vec![SignInMethodView {
+                id: "browser".into(),
+                name: "Sign in with browser".into(),
+                description: Some("Opens your browser.".into()),
+            }],
+            waiting: true,
+            error: Some("Timed out.".into()),
+        });
+        view.update(cx, |v, cx| v.apply_snapshot(si, window, cx).unwrap());
+        let _ = window.draw(cx);
+        assert!(view.read(cx).sign_in().is_some());
+    })
+    .unwrap();
+}
+
+#[test]
+fn scrollbar_geometry_top_middle_end_and_drag() {
+    // Fits completely -> no scrollbar.
+    assert_eq!(thumb_geometry(300.0, 400.0, 0.0, 394.0), None);
+    assert_eq!(thumb_geometry(400.0, 400.0, 0.0, 394.0), None);
+
+    // Top, middle, and end positions.
+    let top = thumb_geometry(1000.0, 200.0, 0.0, 200.0).unwrap();
+    assert!((top.len - 40.0).abs() < 0.01);
+    assert!((top.top - 0.0).abs() < 0.01);
+    assert!((top.travel - 160.0).abs() < 0.01);
+    assert!((top.max_offset - 800.0).abs() < 0.01);
+
+    let mid = thumb_geometry(1000.0, 200.0, 400.0, 200.0).unwrap();
+    assert!((mid.top - 80.0).abs() < 0.01);
+
+    let end = thumb_geometry(1000.0, 200.0, 800.0, 200.0).unwrap();
+    assert!((end.top - 160.0).abs() < 0.01);
+
+    // Dragging back from thumb top yields exact scroll offset.
+    assert!((offset_for_thumb_top(&mid, 0.0) - 0.0).abs() < 0.01);
+    assert!((offset_for_thumb_top(&mid, 80.0) - 400.0).abs() < 0.01);
+    assert!((offset_for_thumb_top(&mid, 160.0) - 800.0).abs() < 0.01);
+    assert!((offset_for_thumb_top(&mid, 999.0) - 800.0).abs() < 0.01);
+
+    // Clicking empty track centers thumb on click position.
+    let click_mid = offset_for_track_click(&mid, 100.0);
+    assert!((click_mid - 400.0).abs() < 0.01);
+
+    // Huge list clamps thumb to MIN_THUMB.
+    let huge = thumb_geometry(100_000.0, 200.0, 0.0, 200.0).unwrap();
+    assert!((huge.len - MIN_THUMB).abs() < 0.01);
+}
+
+#[gpui::test]
+fn context_chips_paste_drop_and_highlight(cx: &mut TestAppContext) {
+    cx.update(ely_core::init_for_tests);
+    let paste_dir = std::env::temp_dir().join(format!(
+        "zn-chat-ui-paste-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&paste_dir);
+
+    let mut snap = connected_snapshot(Some("claude-code"));
+    snap.scope_mode = ChatScopeMode::WholeLibrary;
+    snap.context_chips = vec![
+        ContextChipView {
+            id: "c-1".into(),
+            kind: ContextChipKind::Papers,
+            label: "3 papers".into(),
+            detail: Some("Paper A; Paper B; Paper C".into()),
+            image: None,
+        },
+        ContextChipView {
+            id: "c-2".into(),
+            kind: ContextChipKind::OpenPdf,
+            label: "Vaswani 2017, p. 4".into(),
+            detail: Some("Attention Is All You Need".into()),
+            image: None,
+        },
+        ContextChipView {
+            id: "c-3".into(),
+            kind: ContextChipKind::Selection,
+            label: "2 lines selected".into(),
+            detail: Some("Exact quoted highlight text".into()),
+            image: None,
+        },
+        ContextChipView {
+            id: "c-4".into(),
+            kind: ContextChipKind::File,
+            label: "very-long-attachment-filename-that-should-truncate-nicely.md".into(),
+            detail: None,
+            image: None,
+        },
+        ContextChipView {
+            id: "c-5".into(),
+            kind: ContextChipKind::Collection,
+            label: "Digital Pathology".into(),
+            detail: None,
+            image: None,
+        },
+    ];
+    let (handle, view) = open_sidebar(
+        cx,
+        size(px(280.), px(640.)),
+        ChatSidebarConfig {
+            initial_snapshot: snap.clone(),
+            paste_dir: Some(paste_dir.clone()),
+            ..Default::default()
+        },
+    );
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+        view.update(cx, |v, cx| {
+            // Order preserved verbatim as supplied by controller.
+            let ids: Vec<&str> = v.context_chips().iter().map(|c| c.id.as_str()).collect();
+            assert_eq!(ids, vec!["c-1", "c-2", "c-3", "c-4", "c-5"]);
+
+            // Dismissing emits DismissChip.
+            v.dismiss_chip("c-2", cx);
+            assert_eq!(
+                v.drain_events()[0].event,
+                ChatSidebarEvent::DismissChip { id: "c-2".into() }
+            );
+
+            // Typing and sending works with chips present.
+            v.fill_composer("Summarize these", cx);
+            assert!(v.submit_composer(window, cx).unwrap().is_some());
+
+            // Typing and sending works with no chips.
+            let mut empty_chips = snap.clone();
+            empty_chips.context_chips.clear();
+            v.apply_snapshot(empty_chips, window, cx).unwrap();
+            assert!(v.context_chips().is_empty());
+            v.fill_composer("Hello library", cx);
+            assert!(v.submit_composer(window, cx).unwrap().is_some());
+
+            // Paste of text is NOT swallowed (returns false).
+            let text_clip = gpui::ClipboardItem::new_string("hello".into());
+            assert!(!v.handle_clipboard_paste(Some(text_clip), cx));
+
+            // Paste of image writes PNG to paste_dir and emits AttachPaths.
+            let png = vec![
+                0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x00,
+            ];
+            let img_clip = gpui::ClipboardItem::new_image(&gpui::Image {
+                format: gpui::ImageFormat::Png,
+                bytes: png.clone(),
+                id: 7,
+            });
+            assert!(v.handle_clipboard_paste(Some(img_clip), cx));
+            let evs = v.drain_events();
+            match &evs.last().unwrap().event {
+                ChatSidebarEvent::AttachPaths { paths } => {
+                    assert_eq!(paths.len(), 1);
+                    assert!(paths[0].starts_with(&paste_dir));
+                    assert_eq!(paths[0].extension().and_then(|e| e.to_str()), Some("png"));
+                    assert_eq!(std::fs::read(&paths[0]).unwrap(), png);
+                }
+                other => panic!("expected AttachPaths, got {other:?}"),
+            }
+
+            // Drop of ExternalPaths emits AttachPaths.
+            let dropped = std::path::PathBuf::from(r"C:\tmp\paper.pdf");
+            assert!(v.handle_external_paths_drop(vec![dropped.clone()], cx));
+            assert_eq!(
+                v.drain_events().last().unwrap().event,
+                ChatSidebarEvent::AttachPaths {
+                    paths: vec![dropped]
+                }
+            );
+
+            // External drop highlight toggle.
+            assert!(!v.is_drop_highlighted());
+            v.set_drop_highlight(true, cx);
+            assert!(v.is_drop_highlighted());
+            v.set_drop_highlight(false, cx);
+            assert!(!v.is_drop_highlighted());
+        });
+        let _ = window.draw(cx);
+    })
+    .unwrap();
+
+    // Without paste_dir, image paste is ignored.
+    let (h2, v2) = open_sidebar(
+        cx,
+        size(px(360.), px(640.)),
+        ChatSidebarConfig {
+            initial_snapshot: connected_snapshot(Some("claude-code")),
+            paste_dir: None,
+            ..Default::default()
+        },
+    );
+    cx.update_window(h2.into(), |_, _, cx| {
+        v2.update(cx, |v, cx| {
+            let img_clip = gpui::ClipboardItem::new_image(&gpui::Image {
+                format: gpui::ImageFormat::Png,
+                bytes: vec![1, 2, 3],
+                id: 9,
+            });
+            assert!(!v.handle_clipboard_paste(Some(img_clip), cx));
+            assert!(v.drain_events().is_empty());
+        });
+    })
+    .unwrap();
+
+    let _ = std::fs::remove_dir_all(&paste_dir);
+}
+
+#[gpui::test]
+fn scrolled_up_transcript_does_not_jump_while_streaming(cx: &mut TestAppContext) {
+    cx.update(ely_core::init_for_tests);
+    let mut snap = connected_snapshot(Some("claude-code"));
+    snap.messages = (0..30)
+        .map(|i| {
+            ChatMessageSpec::new(
+                format!("m-{i}"),
+                if i % 2 == 0 {
+                    ChatRole::User
+                } else {
+                    ChatRole::Assistant
+                },
+                if i % 2 == 0 { "You" } else { "AI" },
+                format!(
+                    "Message {i}: paragraph with enough text to take several wrapped lines inside \
+                     a narrow sidebar so the conversation overflows cleanly."
+                ),
+            )
+        })
+        .collect();
+    snap.messages.last_mut().unwrap().status = ChatStreamStatus::Streaming;
+    snap.active_turn = Some(ActiveTurnState {
+        turn_id: "t-scroll".into(),
+        streaming_message_id: Some("m-29".into()),
+        phase: TurnPhase::Streaming,
+        cancellable: true,
+    });
+
+    let (handle, view) = open_sidebar(
+        cx,
+        size(px(320.), px(480.)),
+        ChatSidebarConfig {
+            initial_snapshot: snap,
+            ..Default::default()
+        },
+    );
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let _ = window.draw(cx);
+        let _ = window.draw(cx);
+
+        // User scrolls to the top.
+        view.read(cx).transcript_list().scroll_to(gpui::ListOffset {
+            item_ix: 0,
+            offset_in_item: px(0.),
+        });
+        let _ = window.draw(cx);
+        assert!(
+            view.read(cx).is_transcript_scrolled_away(),
+            "scrolling to top should mark transcript as scrolled away"
+        );
+        let top_before = view.read(cx).transcript_list().logical_scroll_top();
+
+        // Streaming more chunks and appending a message must NOT pull the user down.
+        view.update(cx, |v, cx| {
+            v.append_stream_chunk(
+                "m-29",
+                "\n\nMore streamed content arriving while the user reads the top.",
+                cx,
+            )
+            .unwrap();
+            v.push_message(
+                ChatMessageSpec::new("m-30", ChatRole::User, "You", "Another message"),
+                cx,
+            )
+            .unwrap();
+        });
+        let _ = window.draw(cx);
+        let top_after = view.read(cx).transcript_list().logical_scroll_top();
+        assert_eq!(top_after.item_ix, top_before.item_ix);
+        assert!(view.read(cx).is_transcript_scrolled_away());
+
+        // Jump to latest clears the scrolled-away flag and scrolls to the end.
+        view.update(cx, |v, cx| v.jump_to_latest(cx));
+        let _ = window.draw(cx);
+        assert!(!view.read(cx).is_transcript_scrolled_away());
     })
     .unwrap();
 }

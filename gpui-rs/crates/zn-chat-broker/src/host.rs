@@ -8,7 +8,7 @@
 //! Wave 1 tests supply in-memory mocks with zero SQLite dependency. Wave 2 will
 //! plug in Zinc's real library store behind these same traits.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -569,6 +569,15 @@ pub enum CommitOutcome {
     Denied(String),
 }
 
+/// Every key a search may cover.
+#[derive(Debug, Clone, Default)]
+pub struct LibraryKeys {
+    pub items: BTreeSet<ItemKey>,
+    pub attachments: BTreeSet<AttachmentKey>,
+    /// Notes that belong to no paper.
+    pub notes: BTreeSet<ItemKey>,
+}
+
 /// Host read port executed only after broker authentication, allowlist, and scope checks.
 pub trait HostReadPort: Send + Sync {
     /// Resolve an opaque key to its true library, kind, parent binding, and version.
@@ -580,6 +589,21 @@ pub trait HostReadPort: Send + Sync {
         candidates: &[AttachmentKey],
     ) -> Result<Option<AttachmentKey>, HostError> {
         Ok(candidates.first().cloned())
+    }
+
+    /// Every key of a library, for a session that is not limited to listed papers.
+    fn library_keys(&self, _library_id: LibraryId) -> Result<LibraryKeys, HostError> {
+        Ok(LibraryKeys::default())
+    }
+
+    /// The files of one paper.
+    fn attachments_of(&self, _item: &ItemKey) -> Result<Vec<AttachmentKey>, HostError> {
+        Ok(Vec::new())
+    }
+
+    /// Titles of papers and notes and names of collections, for the approval question.
+    fn names(&self, _keys: Vec<String>) -> Result<HashMap<String, String>, HostError> {
+        Ok(HashMap::new())
     }
 
     /// Execute a validated scoped read request and return a positive typed projection.

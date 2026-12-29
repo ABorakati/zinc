@@ -11312,6 +11312,7 @@ dependencies = [
  "tar",
  "thiserror 2.0.21",
  "ureq",
+ "zip",
 ]
 
 [[package]]
@@ -11330,6 +11331,7 @@ dependencies = [
  "serde_json",
  "wasm-bindgen",
  "web-sys",
+ "zn-ui-theme",
 ]
 
 [[package]]
@@ -11560,6 +11562,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "rusty_alloc-api",
  "serde_json",
+ "ureq",
  "velopack",
  "x11rb",
  "zbus",

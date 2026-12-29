@@ -437,8 +437,8 @@ fn verify_expected_item(
     item_type: &str,
     scope: &SessionScope,
 ) -> Result<(), BrokerError> {
-    let allowed = scope.allowed_items.contains(actual_key)
-        || (item_type == "note" && scope.allowed_notes.contains(actual_key));
+    let allowed =
+        scope.allows_item(actual_key) || (item_type == "note" && scope.allows_note(actual_key));
     if *actual_lib != scope.library_id || !allowed {
         return Err(BrokerError::ScopeLeakageDetected);
     }
@@ -534,7 +534,7 @@ fn project_item(
         .iter()
         .filter(|n: &&NoteSummaryProjection| {
             n.library_id == scope.library_id
-                && (scope.allowed_notes.contains(&n.key) || scope.allowed_items.contains(&n.key))
+                && (scope.allows_note(&n.key) || scope.allows_item(&n.key))
         })
         .map(|n| {
             let (clipped, clipped_total, was_clipped) =
@@ -898,14 +898,14 @@ fn project_passages_search(
             {
                 map.insert("citation".to_owned(), Value::String(ev));
             } else if let Some(nk) = h.note_key.as_deref()
-                && scope.allowed_notes.iter().any(|k| k.as_str() == nk)
+                && (scope.is_whole_library()
+                    || scope.allowed_notes.iter().any(|k| k.as_str() == nk))
                 && let Some(map) = obj.as_object_mut()
             {
                 map.insert("citation".to_owned(), Value::String(format!("cite:{nk}")));
             }
             if let Some(nk) = h.note_key.as_deref()
-                && (scope.allowed_notes.iter().any(|k| k.as_str() == nk)
-                    || scope.allowed_items.iter().any(|k| k.as_str() == nk))
+                && scope.contains_any_key(nk)
                 && let Some(map) = obj.as_object_mut()
             {
                 map.insert("noteKey".to_owned(), Value::String(nk.to_owned()));
@@ -980,6 +980,9 @@ fn project_search(
             if hit.library_id != scope.library_id {
                 return false;
             }
+            if scope.is_whole_library() {
+                return true;
+            }
             match hit.kind {
                 SearchHitKind::Item => {
                     scope
@@ -1018,8 +1021,7 @@ fn project_search(
                 map.insert("matchedIn".to_owned(), json!(matched_in));
             }
             if let Some(nk) = hit.note_key.as_deref()
-                && (scope.allowed_notes.iter().any(|k| k.as_str() == nk)
-                    || scope.allowed_items.iter().any(|k| k.as_str() == nk))
+                && scope.contains_any_key(nk)
                 && let Some(map) = obj.as_object_mut()
             {
                 map.insert("noteKey".to_owned(), Value::String(nk.to_owned()));

@@ -54,6 +54,7 @@ zn-chat-acp = { path = "../zn-chat-acp" }
 zn-chat-discovery = { path = "../zn-chat-discovery" }
 zn-chat-broker = { path = "../zn-chat-broker" }
 zn-chat-ui = { path = "../zn-chat-ui" }
+ureq.workspace = true
 ely-core.workspace = true
 zn-mcp.workspace = true
 zn-base.workspace = true

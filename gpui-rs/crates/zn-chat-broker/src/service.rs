@@ -195,6 +195,11 @@ impl ZincChatBrokerService {
         self.broker.close_session(&self.authority, session_id)
     }
 
+    /// The changes that wait for the user's answer.
+    pub fn changes(&self) -> &Arc<crate::ChangeQueue> {
+        self.broker.changes()
+    }
+
     /// List staged proposals for host approval UI.
     pub fn list_proposals(
         &self,

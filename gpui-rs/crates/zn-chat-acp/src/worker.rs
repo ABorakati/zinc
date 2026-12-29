@@ -1,17 +1,18 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agent_client_protocol::util::MatchDispatch;
 use agent_client_protocol::v1::SessionMessage;
 use agent_client_protocol::v1::schema::{
-    CloseSessionRequest, RequestPermissionRequest, RequestPermissionResponse, SessionNotification,
-    SetSessionConfigOptionRequest, SetSessionModeRequest,
+    AuthenticateRequest, CloseSessionRequest, RequestPermissionRequest, RequestPermissionResponse,
+    SessionNotification, SetSessionConfigOptionRequest, SetSessionModeRequest,
 };
 use agent_client_protocol::{ByteStreams, Client, Responder};
 use futures::Stream;
@@ -23,12 +24,16 @@ use futures::stream::StreamExt as _;
 
 use crate::client::{AcpClient, map_session_update, resolve_permission_decision, tool_identity};
 use crate::error::{AcpError, AcpResult};
-use crate::policy::{PermissionPolicy, build_auth_guidance};
+use crate::policy::{AuthKind, PermissionPolicy, build_auth_guidance, filter_auth_methods};
 use crate::runner::{AcpCommandSpec, AcpProcess};
 use crate::types::{
-    ClientConfig, ConfigOptionSummary, McpServerSpec, PermissionDecision, PermissionOptionSummary,
-    SessionConfigValue, SessionEvent, ShutdownReport, extract_model_options,
+    AuthMethodSummary, ClientConfig, ConfigOptionSummary, McpServerSpec, PermissionDecision,
+    PermissionOptionSummary, PromptPart, SessionConfigValue, SessionEvent, ShutdownReport,
+    extract_model_options,
 };
+
+/// Maximum time Zinc waits for an interactive sign-in flow before giving up.
+pub const AUTH_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Configuration required to spawn a background ACP session worker bound to an
 /// installed agent command.
@@ -43,8 +48,12 @@ pub struct SessionLaunchConfig {
 /// worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionCommand {
+    /// Start sign-in using an advertised auth method ID (`authenticate` or terminal login).
+    Authenticate { method_id: String },
     /// Start a prompt turn (`session/prompt`).
     Prompt(String),
+    /// Start a multi-part prompt turn (`text`, `image`, `resource_link`).
+    PromptParts(Vec<PromptPart>),
     /// Immediately send `session/cancel` and cancel any pending permissions.
     Cancel,
     /// Set a dynamic session configuration option (including model selection).
@@ -107,9 +116,21 @@ impl SessionWorkerHandle {
             .map_err(|_| AcpError::WorkerClosed)
     }
 
+    /// Start sign-in using an advertised method ID without blocking.
+    pub fn authenticate(&self, method_id: impl Into<String>) -> AcpResult<()> {
+        self.send(SessionCommand::Authenticate {
+            method_id: method_id.into(),
+        })
+    }
+
     /// Queue a plain-text prompt turn without blocking.
     pub fn prompt(&self, text: impl Into<String>) -> AcpResult<()> {
-        self.send(SessionCommand::Prompt(text.into()))
+        self.prompt_parts(vec![PromptPart::Text(text.into())])
+    }
+
+    /// Queue a multi-part prompt turn (text, images, and file links) without blocking.
+    pub fn prompt_parts(&self, parts: Vec<PromptPart>) -> AcpResult<()> {
+        self.send(SessionCommand::PromptParts(parts))
     }
 
     /// Request immediate cancellation of the active turn and any pending
@@ -194,6 +215,7 @@ impl Drop for SessionWorkerHandle {
 pub fn spawn_session_worker(launch: SessionLaunchConfig) -> AcpResult<SessionWorkerHandle> {
     launch.command.validate()?;
     let (process, stdout, stdin) = AcpProcess::spawn(&launch.command)?;
+    let command_spec = launch.command.clone();
     let cwd = launch.command.cwd.clone();
     let shutdown_timeout = launch.client.shutdown_timeout;
     let stderr_tail = process.stderr_tail();
@@ -210,6 +232,7 @@ pub fn spawn_session_worker(launch: SessionLaunchConfig) -> AcpResult<SessionWor
                 launch.client,
                 cwd,
                 launch.mcp_servers,
+                Some(command_spec),
                 cmd_rx,
                 event_tx.clone(),
             ));
@@ -261,6 +284,7 @@ where
                 client,
                 cwd,
                 mcp_servers,
+                None,
                 cmd_rx,
                 event_tx.clone(),
             ));
@@ -286,8 +310,15 @@ where
 enum InternalEvent {
     ConfigOptionResult(AcpResult<Vec<ConfigOptionSummary>>),
     ModeResult(AcpResult<String>),
+    AuthResult { attempt_id: u64, result: AcpResult<()> },
+    AuthTimeout { attempt_id: u64 },
     CloseAck,
     PermissionTimeout(u64),
+}
+
+struct ActiveAuth {
+    attempt_id: u64,
+    cancel: Arc<AtomicBool>,
 }
 
 struct PendingPermission {
@@ -297,12 +328,14 @@ struct PendingPermission {
     cancelled: Arc<AtomicBool>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn drive_worker<R, W>(
     reader: R,
     writer: W,
     config: ClientConfig,
     cwd: PathBuf,
     mcp_servers: Vec<McpServerSpec>,
+    command_spec: Option<AcpCommandSpec>,
     cmd_rx: mpsc::UnboundedReceiver<SessionCommand>,
     event_tx: mpsc::UnboundedSender<SessionEvent>,
 ) -> AcpResult<()>
@@ -312,6 +345,7 @@ where
 {
     let permission_policy = config.permission_policy;
     let permission_timeout = config.permission_timeout;
+    let allow_auth_terminal = command_spec.is_some();
     let transport = ByteStreams::new(writer, reader);
     let client_name = config.name.clone();
     let mut inner_err: Option<AcpError> = None;
@@ -320,7 +354,13 @@ where
         .v1()
         .name(client_name)
         .connect_with(transport, async |cx| {
-            let client = match AcpClient::init_on(cx, config).await {
+            let client = match AcpClient::init_on_with_auth_terminal(
+                cx,
+                config,
+                allow_auth_terminal,
+            )
+            .await
+            {
                 Ok(c) => c,
                 Err(e) => {
                     inner_err = Some(e);
@@ -332,25 +372,115 @@ where
             let auth_guidance = build_auth_guidance(&caps.auth_methods);
             let _ = event_tx.unbounded_send(SessionEvent::Initialized {
                 capabilities: caps.clone(),
-                auth_guidance: auth_guidance.clone(),
+                auth_guidance,
             });
 
-            let mut session = match client.start_session(&cwd, &mcp_servers).await {
-                Ok(s) => s,
-                Err(AcpError::AuthRequired { message, .. }) => {
-                    let _ = event_tx.unbounded_send(SessionEvent::AuthRequired {
-                        message: message.clone(),
-                        guidance: auth_guidance,
-                    });
-                    inner_err = Some(AcpError::AuthRequired {
-                        method_count: caps.auth_methods.len(),
-                        message,
-                    });
-                    return Err(agent_client_protocol::Error::internal_error());
-                }
-                Err(e) => {
-                    inner_err = Some(e);
-                    return Err(agent_client_protocol::Error::internal_error());
+            let (internal_tx, internal_rx) = mpsc::unbounded::<InternalEvent>();
+            let mut cmd_rx = cmd_rx.fuse();
+            let mut internal_rx = internal_rx.fuse();
+            let mut next_auth_id: u64 = 1;
+            let mut active_auth: Option<ActiveAuth> = None;
+
+            let mut session = loop {
+                match client.start_session(&cwd, &mcp_servers).await {
+                    Ok(s) => break s,
+                    Err(AcpError::AuthRequired { message, .. }) => {
+                        emit_auth_required(&event_tx, message, &caps.auth_methods);
+                        let retry = loop {
+                            let event = {
+                                let mut cmd_fut = std::pin::pin!(cmd_rx.next().fuse());
+                                let mut int_fut = std::pin::pin!(internal_rx.next().fuse());
+                                futures::select! {
+                                    cmd = cmd_fut => AuthWaitEvent::Command(cmd),
+                                    internal = int_fut => AuthWaitEvent::Internal(internal),
+                                }
+                            };
+                            match event {
+                                AuthWaitEvent::Command(Some(SessionCommand::Authenticate {
+                                    method_id,
+                                })) => {
+                                    cancel_active_auth(&mut active_auth);
+                                    active_auth = start_auth_attempt(
+                                        &client,
+                                        &caps.auth_methods,
+                                        &method_id,
+                                        command_spec.as_ref(),
+                                        &mut next_auth_id,
+                                        &internal_tx,
+                                        &event_tx,
+                                    );
+                                }
+                                AuthWaitEvent::Command(Some(SessionCommand::Cancel)) => {
+                                    if active_auth.is_some() {
+                                        cancel_active_auth(&mut active_auth);
+                                        let _ = event_tx.unbounded_send(SessionEvent::ControlError {
+                                            operation: "authenticate".to_string(),
+                                            code: None,
+                                            message: "Sign-in was cancelled.".to_string(),
+                                        });
+                                    }
+                                }
+                                AuthWaitEvent::Command(Some(SessionCommand::Shutdown))
+                                | AuthWaitEvent::Command(None) => {
+                                    cancel_active_auth(&mut active_auth);
+                                    return Ok(());
+                                }
+                                AuthWaitEvent::Command(Some(_)) => {
+                                    let _ = event_tx.unbounded_send(SessionEvent::ControlError {
+                                        operation: "auth_wait".to_string(),
+                                        code: None,
+                                        message: "Sign in before sending a question.".to_string(),
+                                    });
+                                }
+                                AuthWaitEvent::Internal(Some(InternalEvent::AuthResult {
+                                    attempt_id,
+                                    result,
+                                })) => {
+                                    if active_auth.as_ref().is_some_and(|a| a.attempt_id == attempt_id)
+                                    {
+                                        cancel_active_auth(&mut active_auth);
+                                        match result {
+                                            Ok(()) => break true,
+                                            Err(err) => {
+                                                let (code, message) = error_code_and_message(&err);
+                                                let _ = event_tx.unbounded_send(
+                                                    SessionEvent::ControlError {
+                                                        operation: "authenticate".to_string(),
+                                                        code,
+                                                        message,
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                AuthWaitEvent::Internal(Some(InternalEvent::AuthTimeout {
+                                    attempt_id,
+                                })) => {
+                                    if active_auth.as_ref().is_some_and(|a| a.attempt_id == attempt_id)
+                                    {
+                                        cancel_active_auth(&mut active_auth);
+                                        let _ = event_tx.unbounded_send(
+                                            SessionEvent::ControlError {
+                                                operation: "authenticate".to_string(),
+                                                code: None,
+                                                message: "Sign-in timed out after 10 minutes. Try again."
+                                                    .to_string(),
+                                            },
+                                        );
+                                    }
+                                }
+                                AuthWaitEvent::Internal(_) => {}
+                            }
+                        };
+                        if !retry {
+                            return Ok(());
+                        }
+                    }
+                    Err(e) => {
+                        inner_err = Some(e);
+                        return Err(agent_client_protocol::Error::internal_error());
+                    }
                 }
             };
 
@@ -361,9 +491,6 @@ where
                 model_options: session.model_options().to_vec(),
             });
 
-            let (internal_tx, internal_rx) = mpsc::unbounded::<InternalEvent>();
-            let mut cmd_rx = cmd_rx.fuse();
-            let mut internal_rx = internal_rx.fuse();
             let mut pending_permissions: BTreeMap<u64, PendingPermission> = BTreeMap::new();
             let mut next_permission_id: u64 = 1;
             let mut prompt_in_flight = false;
@@ -480,10 +607,11 @@ where
                             Err(err) => {
                                 let code = i32::from(err.code);
                                 if code == -32000 {
-                                    let _ = event_tx.unbounded_send(SessionEvent::AuthRequired {
-                                        message: err.message.clone(),
-                                        guidance: build_auth_guidance(&caps.auth_methods),
-                                    });
+                                    emit_auth_required(
+                                        &event_tx,
+                                        err.message.clone(),
+                                        &caps.auth_methods,
+                                    );
                                 }
                                 let _ = event_tx.unbounded_send(SessionEvent::PromptError {
                                     code,
@@ -509,6 +637,18 @@ where
                         return Err(agent_client_protocol::Error::internal_error());
                     }
                     LoopEvent::Command(Some(cmd)) => match cmd {
+                        SessionCommand::Authenticate { method_id } => {
+                            cancel_active_auth(&mut active_auth);
+                            active_auth = start_auth_attempt(
+                                &client,
+                                &caps.auth_methods,
+                                &method_id,
+                                command_spec.as_ref(),
+                                &mut next_auth_id,
+                                &internal_tx,
+                                &event_tx,
+                            );
+                        }
                         SessionCommand::Prompt(text) => {
                             if prompt_in_flight {
                                 let _ = event_tx.unbounded_send(SessionEvent::ControlError {
@@ -526,9 +666,39 @@ where
                                 prompt_in_flight = true;
                             }
                         }
+                        SessionCommand::PromptParts(parts) => {
+                            if prompt_in_flight {
+                                let _ = event_tx.unbounded_send(SessionEvent::ControlError {
+                                    operation: "prompt".to_string(),
+                                    code: None,
+                                    message: "a prompt turn is already in progress".to_string(),
+                                });
+                            } else if let Err(err) = session.send_prompt_parts(
+                                &parts,
+                                caps.prompt_capabilities.image,
+                            ) {
+                                let _ = event_tx.unbounded_send(SessionEvent::ControlError {
+                                    operation: "prompt".to_string(),
+                                    code: None,
+                                    message: err.to_string(),
+                                });
+                            } else {
+                                prompt_in_flight = true;
+                            }
+                        }
                         SessionCommand::Cancel => {
                             cancel_all_pending(&mut pending_permissions, &event_tx);
-                            if let Err(err) = session.cancel() {
+                            if active_auth.is_some() {
+                                cancel_active_auth(&mut active_auth);
+                                let _ = event_tx.unbounded_send(SessionEvent::ControlError {
+                                    operation: "authenticate".to_string(),
+                                    code: None,
+                                    message: "Sign-in was cancelled.".to_string(),
+                                });
+                            }
+                            if prompt_in_flight
+                                && let Err(err) = session.cancel()
+                            {
                                 let _ = event_tx.unbounded_send(SessionEvent::ControlError {
                                     operation: "cancel".to_string(),
                                     code: None,
@@ -607,6 +777,7 @@ where
                             }
                         }
                         SessionCommand::Shutdown => {
+                            cancel_active_auth(&mut active_auth);
                             cancel_all_pending(&mut pending_permissions, &event_tx);
                             if prompt_in_flight {
                                 let _ = session.cancel();
@@ -637,11 +808,64 @@ where
                         }
                     },
                     LoopEvent::Command(None) => {
+                        cancel_active_auth(&mut active_auth);
                         cancel_all_pending(&mut pending_permissions, &event_tx);
                         if prompt_in_flight {
                             let _ = session.cancel();
                         }
                         return Ok(());
+                    }
+                    LoopEvent::Internal(Some(InternalEvent::AuthResult { attempt_id, result })) => {
+                        if active_auth.as_ref().is_some_and(|a| a.attempt_id == attempt_id) {
+                            cancel_active_auth(&mut active_auth);
+                            match result {
+                                Ok(()) => match client.start_session(&cwd, &mcp_servers).await {
+                                    Ok(new_session) => {
+                                        prompt_in_flight = false;
+                                        session = new_session;
+                                        let _ = event_tx.unbounded_send(
+                                            SessionEvent::SessionReady {
+                                                session_id: session.session_id().0.to_string(),
+                                                modes: session.modes().cloned(),
+                                                config_options: session.config_options().to_vec(),
+                                                model_options: session.model_options().to_vec(),
+                                            },
+                                        );
+                                    }
+                                    Err(AcpError::AuthRequired { message, .. }) => {
+                                        emit_auth_required(&event_tx, message, &caps.auth_methods);
+                                    }
+                                    Err(err) => {
+                                        let (code, message) = error_code_and_message(&err);
+                                        let _ =
+                                            event_tx.unbounded_send(SessionEvent::ControlError {
+                                                operation: "authenticate".to_string(),
+                                                code,
+                                                message,
+                                            });
+                                    }
+                                },
+                                Err(err) => {
+                                    let (code, message) = error_code_and_message(&err);
+                                    let _ = event_tx.unbounded_send(SessionEvent::ControlError {
+                                        operation: "authenticate".to_string(),
+                                        code,
+                                        message,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    LoopEvent::Internal(Some(InternalEvent::AuthTimeout { attempt_id })) => {
+                        if active_auth.as_ref().is_some_and(|a| a.attempt_id == attempt_id) {
+                            cancel_active_auth(&mut active_auth);
+                            let _ = event_tx.unbounded_send(SessionEvent::ControlError {
+                                operation: "authenticate".to_string(),
+                                code: None,
+                                message: "Sign-in timed out after 10 minutes. Try again."
+                                    .to_string(),
+                            });
+                        }
                     }
                     LoopEvent::Internal(Some(InternalEvent::ConfigOptionResult(res))) => {
                         match res {
@@ -710,10 +934,307 @@ where
     }
 }
 
+enum AuthWaitEvent {
+    Command(Option<SessionCommand>),
+    Internal(Option<InternalEvent>),
+}
+
 enum LoopEvent {
     Session(Result<SessionMessage, agent_client_protocol::Error>),
     Command(Option<SessionCommand>),
     Internal(Option<InternalEvent>),
+}
+
+fn emit_auth_required(
+    event_tx: &mpsc::UnboundedSender<SessionEvent>,
+    raw_message: String,
+    all_methods: &[AuthMethodSummary],
+) {
+    let (methods, env_only_message) = filter_auth_methods(all_methods);
+    let _ = event_tx.unbounded_send(SessionEvent::AuthRequired {
+        message: env_only_message.unwrap_or(raw_message),
+        methods,
+    });
+}
+
+fn cancel_active_auth(active: &mut Option<ActiveAuth>) {
+    if let Some(auth) = active.take() {
+        auth.cancel.store(true, Ordering::Release);
+    }
+}
+
+fn start_auth_attempt(
+    client: &AcpClient,
+    all_methods: &[AuthMethodSummary],
+    method_id: &str,
+    command_spec: Option<&AcpCommandSpec>,
+    next_auth_id: &mut u64,
+    internal_tx: &mpsc::UnboundedSender<InternalEvent>,
+    event_tx: &mpsc::UnboundedSender<SessionEvent>,
+) -> Option<ActiveAuth> {
+    let Some(method) = all_methods.iter().find(|m| m.id == method_id) else {
+        let _ = event_tx.unbounded_send(SessionEvent::ControlError {
+            operation: "authenticate".to_string(),
+            code: None,
+            message: "That sign-in method is not available for this assistant.".to_string(),
+        });
+        return None;
+    };
+
+    match method.kind {
+        AuthKind::AgentAuthenticate => {
+            let attempt_id = *next_auth_id;
+            *next_auth_id = next_auth_id.saturating_add(1);
+            let cancel = Arc::new(AtomicBool::new(false));
+            schedule_auth_timeout(attempt_id, AUTH_TIMEOUT, cancel.clone(), internal_tx.clone());
+            let req = AuthenticateRequest::new(method.id.clone());
+            let tx = internal_tx.clone();
+            if let Err(err) = client
+                .connection()
+                .send_request(req)
+                .on_receiving_result(async move |res| {
+                    let mapped = res.map(|_| ()).map_err(AcpError::from);
+                    let _ = tx.unbounded_send(InternalEvent::AuthResult {
+                        attempt_id,
+                        result: mapped,
+                    });
+                    Ok(())
+                })
+            {
+                cancel.store(true, Ordering::Release);
+                let _ = event_tx.unbounded_send(SessionEvent::ControlError {
+                    operation: "authenticate".to_string(),
+                    code: None,
+                    message: err.to_string(),
+                });
+                return None;
+            }
+            Some(ActiveAuth { attempt_id, cancel })
+        }
+        AuthKind::TerminalInteractive => {
+            let Some(spec) = command_spec.cloned() else {
+                let _ = event_tx.unbounded_send(SessionEvent::ControlError {
+                    operation: "authenticate".to_string(),
+                    code: None,
+                    message: "This sign-in method needs a program path to open a terminal window."
+                        .to_string(),
+                });
+                return None;
+            };
+            let attempt_id = *next_auth_id;
+            *next_auth_id = next_auth_id.saturating_add(1);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let thread_cancel = cancel.clone();
+            let method_args = method.args.clone();
+            let method_env = method.env.clone();
+            let tx = internal_tx.clone();
+            let spawned = thread::Builder::new()
+                .name("zn-acp-term-auth".to_string())
+                .spawn(move || {
+                    let result = run_terminal_auth(
+                        &spec,
+                        &method_args,
+                        &method_env,
+                        &thread_cancel,
+                        AUTH_TIMEOUT,
+                    );
+                    let _ = tx.unbounded_send(InternalEvent::AuthResult { attempt_id, result });
+                });
+            if let Err(err) = spawned {
+                cancel.store(true, Ordering::Release);
+                let _ = event_tx.unbounded_send(SessionEvent::ControlError {
+                    operation: "authenticate".to_string(),
+                    code: None,
+                    message: format!("Could not start sign-in window: {err}"),
+                });
+                return None;
+            }
+            Some(ActiveAuth { attempt_id, cancel })
+        }
+        AuthKind::EnvVar => {
+            let _ = event_tx.unbounded_send(SessionEvent::ControlError {
+                operation: "authenticate".to_string(),
+                code: None,
+                message: format!(
+                    "Set the API key environment variable for \"{}\" outside Zinc, then connect again.",
+                    method.name
+                ),
+            });
+            None
+        }
+        AuthKind::Unknown => {
+            let _ = event_tx.unbounded_send(SessionEvent::ControlError {
+                operation: "authenticate".to_string(),
+                code: None,
+                message: "Zinc does not know how to run that sign-in method.".to_string(),
+            });
+            None
+        }
+    }
+}
+
+fn schedule_auth_timeout(
+    attempt_id: u64,
+    timeout: Duration,
+    cancelled: Arc<AtomicBool>,
+    tx: mpsc::UnboundedSender<InternalEvent>,
+) {
+    let _ = thread::Builder::new()
+        .name("zn-acp-auth-timer".to_string())
+        .spawn(move || {
+            let slice = Duration::from_millis(50);
+            let mut remaining = timeout;
+            while !remaining.is_zero() {
+                if cancelled.load(Ordering::Acquire) {
+                    return;
+                }
+                let step = remaining.min(slice);
+                thread::sleep(step);
+                remaining = remaining.saturating_sub(step);
+            }
+            if !cancelled.load(Ordering::Acquire) {
+                let _ = tx.unbounded_send(InternalEvent::AuthTimeout { attempt_id });
+            }
+        });
+}
+
+fn run_terminal_auth(
+    base: &AcpCommandSpec,
+    extra_args: &[String],
+    extra_env: &BTreeMap<String, String>,
+    cancel: &AtomicBool,
+    timeout: Duration,
+) -> AcpResult<()> {
+    let mut spec = base.clone();
+    spec.argv.extend(extra_args.iter().cloned());
+    for (k, v) in extra_env {
+        spec.env_overrides.insert(k.clone(), v.clone());
+    }
+    spec.validate()?;
+
+    let mut command = build_terminal_command(&spec)?;
+    let mut child = command.spawn().map_err(|err| {
+        AcpError::SpawnFailed(format!("Could not open a terminal window to sign in: {err}"))
+    })?;
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(AcpError::Cancelled);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(AcpError::Protocol {
+                code: -32000,
+                message: "Sign-in timed out after 10 minutes. Try again.".to_string(),
+            });
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Ok(());
+                }
+                let msg = match status.code() {
+                    Some(code) => format!("Sign-in did not finish (exit code {code})."),
+                    None => "Sign-in did not finish.".to_string(),
+                };
+                return Err(AcpError::AuthRequired {
+                    method_count: 0,
+                    message: msg,
+                });
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(50)),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(AcpError::Io(err));
+            }
+        }
+    }
+}
+
+/// Builds a command that launches `spec.executable` with `spec.argv` in a visible
+/// OS terminal window, passing program and arguments separately (never via a shell string).
+#[cfg(windows)]
+fn build_terminal_command(spec: &AcpCommandSpec) -> AcpResult<Command> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+    let mut cmd = Command::new(&spec.executable);
+    cmd.args(&spec.argv)
+        .current_dir(&spec.cwd)
+        .envs(&spec.env_overrides)
+        .creation_flags(CREATE_NEW_CONSOLE);
+    Ok(cmd)
+}
+
+#[cfg(target_os = "macos")]
+fn build_terminal_command(spec: &AcpCommandSpec) -> AcpResult<Command> {
+    let mut script_lines = vec!["#!/bin/sh".to_string()];
+    let mut exec_parts = Vec::with_capacity(1 + spec.argv.len());
+    exec_parts.push(posix_single_quote(&spec.executable.to_string_lossy()));
+    for arg in &spec.argv {
+        exec_parts.push(posix_single_quote(arg));
+    }
+    script_lines.push(format!("cd {}", posix_single_quote(&spec.cwd.to_string_lossy())));
+    for (k, v) in &spec.env_overrides {
+        script_lines.push(format!("export {k}={}", posix_single_quote(v)));
+    }
+    script_lines.push(format!("exec {}", exec_parts.join(" ")));
+    let script_path = std::env::temp_dir().join(format!(
+        "zn-acp-login-{}-{}.command",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::write(&script_path, script_lines.join("\n"))?;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700))?;
+    let mut cmd = Command::new("/usr/bin/open");
+    cmd.args(["-W", "-a", "Terminal"]).arg(&script_path);
+    Ok(cmd)
+}
+
+#[cfg(target_os = "macos")]
+fn posix_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn build_terminal_command(spec: &AcpCommandSpec) -> AcpResult<Command> {
+    let candidates: &[(&str, &str)] = &[
+        ("x-terminal-emulator", "-e"),
+        ("gnome-terminal", "--"),
+        ("konsole", "-e"),
+        ("xfce4-terminal", "-e"),
+        ("alacritty", "-e"),
+        ("kitty", "--"),
+        ("xterm", "-e"),
+    ];
+    let path_var = std::env::var_os("PATH");
+    for &(term, flag) in candidates {
+        let found = path_var.as_deref().and_then(|paths| {
+            std::env::split_paths(paths)
+                .map(|dir| dir.join(term))
+                .find(|p| p.is_file())
+        });
+        if let Some(term_path) = found {
+            let mut cmd = Command::new(term_path);
+            cmd.arg(flag)
+                .arg(&spec.executable)
+                .args(&spec.argv)
+                .current_dir(&spec.cwd)
+                .envs(&spec.env_overrides);
+            return Ok(cmd);
+        }
+    }
+    Err(AcpError::SpawnFailed(
+        "No terminal program was found on this computer to open sign-in.".to_string(),
+    ))
 }
 
 fn cancel_all_pending(

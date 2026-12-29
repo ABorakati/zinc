@@ -1,6 +1,6 @@
 # AI Chat
 
-AI Chat is an optional sidebar in Zinc's desktop app that answers questions about your papers, with links straight to the passages, figures, tables and notes it cites. It is off until you turn it on.
+AI Chat is an optional sidebar in Zinc's desktop app. It answers questions about your library, with links straight to the passages, figures, tables and notes it cites, and can make changes that you approve. It is off until you turn it on.
 
 AI Chat is only in the desktop app (Windows, Linux and macOS), not in the browser edition. If you want an external assistant to connect to your library when Zinc is closed, use [MCP for AI agents](mcp.md) or the [command line](command-line.md) instead.
 
@@ -8,63 +8,70 @@ AI Chat is only in the desktop app (Windows, Linux and macOS), not in the browse
 
 ## Turning it on
 
-AI Chat stays off until you enable it in one of three places:
+AI Chat stays off until you turn it on in one of two places:
 
 - Step 4 (**AI**) of [First run](first-run.md).
-- **Settings > Integrations > AI Research Chat (optional)**.
-- The **AI Chat** button in the bottom status bar, then **Turn on AI Chat**.
+- **Settings > Integrations > AI Chat**.
 
-While it is off, Zinc starts no assistant and sends nothing over the network.
+An **AI Chat** button then appears in the bottom status bar. While AI Chat is off, the button is hidden, no assistant starts and nothing is sent over the network.
 
 ## Supported assistants
 
-AI Chat works with an assistant you already have installed on your computer, using the sign-in you already have there:
+AI Chat works with an assistant that runs on your computer, using your own account with it:
 
-- **Claude Code** (`claude`)
-- **Codex** (`codex`)
-- **Antigravity** (`agy`)
-- **Another assistant** that speaks the Agent Client Protocol: click **Add another assistant…**, then enter a name, the command and any arguments, and click **Add**.
+- **Claude Code**, **Codex** and **Antigravity** are listed when Zinc finds them on your computer.
+- **Other assistants**: click **Add assistant…** to search a public list of assistants that work with Zinc, then click **Install**, or **Add** for one that is already on your computer. Zinc gets the list from the internet only when you open it.
+- **Not in the list?** Click **Add it by its command** at the end of the list.
 
-Zinc never reads, asks for or stores passwords, API keys or login tokens.
+To remove an assistant you added from the list, open **Chat settings** and click **Remove**.
 
 ![Choosing an assistant in the AI Chat sidebar](../screenshots/ai-chat-setup-light.png)
 
-## Connecting and add-ons
+## Connecting, add-ons and signing in
 
 Open the **AI Chat** sidebar, then pick an assistant under **Choose an assistant**:
 
-- **Antigravity** speaks the protocol natively and needs no add-on. Click **Connect**.
-- **Claude Code** and **Codex** need a small official add-on to connect. Next to the assistant you will see **Needs an add-on**. Click **Install add-on** (or **Set up by hand** for manual steps).
+- **Ready**: click **Connect**.
+- **Needs setup**: Claude Code and Codex need a small official add-on. Click **Set up**.
 
-When you click **Install add-on**, Zinc first checks what is needed without downloading any package, then lists:
+Before anything is downloaded, Zinc lists:
 
-- the exact files and versions it will fetch from `registry.npmjs.org`,
-- each file's size and the total download size,
+- the exact files and versions, and the site they come from,
+- each file's size and the total,
 - the folder where they will be kept (`ai-chat-addons` inside Zinc's data folder; see [Folders](first-run.md#folders)).
 
-If neither **Node.js 22+** nor **Bun 1.5+** is installed on your computer, Zinc adds a private copy of **Bun** to that list to run the add-on. It is used only by Zinc.
+If an add-on needs it and neither **Node.js 22+** nor **Bun 1.5+** is installed on your computer, Zinc adds a private copy of **Bun** to that list. It is used only by Zinc.
 
-Nothing downloads until you click **Download and install**. Each file is checked against the SHA-512 checksum that npm lists for it, and nothing is installed if a checksum does not match.
+Nothing downloads until you click **Download and install**. Each file is checked against the checksum its publisher lists, and nothing is installed if one does not match.
 
-### Honest limits on add-ons
+### Signing in
 
-- The checksum catches a damaged or altered download. It does not check whether a new version published by the add-on's makers is trustworthy.
-- There is no update or remove button in Zinc yet. To remove an add-on, close Zinc and delete the `ai-chat-addons` folder inside Zinc's data folder.
+If the assistant is not signed in, Zinc shows its sign-in choices in place of the message box. Pick one and finish in the browser or window that opens. A question you already asked is sent when you are signed in.
 
-## Choosing what it reads
+You sign in with the assistant's provider, not with Zinc. Zinc never reads or stores your password, API key or login token.
 
-Click the scope chip below the message box (or the **+** button inside it) to open **Papers to read**. Choose one of four scopes:
+### Limits of add-ons
 
-- **Selected papers**: the items currently selected in your library.
-- **Open PDF**: the paper open in the active reader tab.
-- **Current collection**: all papers in the open collection.
-- **Whole library**: everything in the active library.
+- The checksum catches a damaged or altered download. It does not tell you whether a new version published by the add-on's makers can be trusted.
+- To remove the add-on of Claude Code or Codex, close Zinc and delete its folder inside `ai-chat-addons`.
 
-The assistant can read the paper's text, figures, tables, highlights, metadata and your notes within that scope. Turn off **Send titles** in **Papers to read** if you do not want paper titles sent in the opening context, or click **Clear** to clear the current selection scope.
+## What it can read
+
+The assistant can search your **whole library**: papers, full text, figures, tables, highlights, details, collections, tags and notes.
+
+To keep it to some papers, open **Chat settings**, choose **Only what I choose** under **What the assistant can read**, and pick **This collection**, **Selected papers** or **Open PDF**. The message box then shows what the chat is limited to, with a link to change it.
+
+### Adding something to a question
+
+The message box shows what goes along with your question. Click the **x** on an item to leave it out.
+
+- **Selected papers and the open PDF** are added by themselves, and so is text you highlight in the reader.
+- **Papers**: drag them from the list onto the chat, or right-click them and choose **Add to AI Chat**.
+- **Files and images**: use the paperclip, drop them on the chat, or paste an image.
 
 ## Citations and links
 
-Answers include inline citation links to exact lines, figures, tables, pages and notes inside the papers in scope.
+Answers include inline citation links to exact lines, figures, tables, pages and notes in your library.
 
 - **Hover** a citation link to preview the quoted text or caption directly from Zinc's copy of the paper.
 - **Click** a citation link to jump to that line, figure or table in the PDF reader or Reading view.
@@ -77,14 +84,23 @@ When AI Chat is turned on, **Ask AI** appears on selected text, annotations, fig
 
 Clicking **Ask AI** adds the quoted passage with its location to the message box and focuses it. It sends nothing by itself, so you can write your question or add more quotes first.
 
-## Suggested edits and approvals
+## Changes and approvals
 
-Click the permission icon inside the message box (or toggle **Allow suggested edits** in **Chat settings**) to switch between:
+You can ask for changes, such as "add the tag *reviewed* to these papers" or "save this comparison as a note". Zinc shows each change with its details above the message box:
 
-- **Suggest edits**: the assistant can propose tags, field updates, notes and highlights.
-- **Read only**: the assistant can only read; it cannot propose changes.
+- **Allow** makes the change.
+- **Don't allow** skips it and tells the assistant.
+- **Allow all** appears when several changes wait and none of them removes or replaces something.
 
-Proposed edits wait in a chip above the message box. Click it to review each change, then click **Approve** or **Reject**. Nothing changes in your library until you approve it. If an item changed after the proposal was made, Zinc marks it stale and offers **Review again** instead of overwriting your edit.
+Nothing changes in your library until you allow it. To stop the assistant from asking for changes at all, turn off **Allow suggested edits** in **Chat settings**, or click the pencil in the message box.
+
+In a chat limited to some papers, changes are suggested as edits that you **Approve** or **Reject**. If a paper changed in the meantime, Zinc offers **Review again** instead of overwriting your edit.
+
+## Keyboard and copying
+
+- While the chat has the focus, keys act on the chat and not on the list or the PDF.
+- **Escape** closes an open page or menu.
+- Select text in an answer and press **Ctrl+C** (**Cmd+C** on a Mac), or use the copy button under a message.
 
 ## Privacy and safety
 
@@ -95,6 +111,6 @@ Proposed edits wait in a chip above the message box. Click it to review each cha
 
 ## Common problems
 
-- **Not installed.** Zinc did not find the assistant's command (`claude`, `codex` or `agy`) on your `PATH`. Install the assistant and sign in with it first, then click **Refresh assistants** in **Chat settings**.
-- **Needs an add-on.** Claude Code and Codex need their official add-on before Zinc can connect. Click **Install add-on** on the assistant's card, or click **Set up by hand** to install it yourself.
+- **An assistant is missing.** Install it, then click **Refresh assistants** in **Chat settings**, or look for it under **Add assistant…**.
+- **Needs setup.** Claude Code and Codex need their official add-on before Zinc can connect. Click **Set up**. To install it yourself, open **Chat settings** and click **Set up by hand**.
 - **You've hit your usage limit.** The message comes from the assistant's provider under your account. Wait until the limit resets, switch to another assistant or model, or check your plan with the provider.

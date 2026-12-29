@@ -313,6 +313,7 @@ fn setup_broker() -> (
         allowed_read_tools,
         allowed_proposal_kinds: BTreeSet::new(),
         allow_library_scoped_search: false,
+        library_access: Default::default(),
     };
     let handle = broker.create_session(&auth, scope, 60_000, 1_000).unwrap();
     (broker, handle.token)

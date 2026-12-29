@@ -42,7 +42,7 @@
 use std::{cell::RefCell, rc::Rc};
 
 use gpui::{
-    canvas, div, px, App, DispatchPhase, Div, HitboxBehavior, IntoElement, Modifiers,
+    canvas, div, px, App, DispatchPhase, Div, HitboxBehavior, IntoElement, ListState, Modifiers,
     MouseDownEvent, ParentElement, ScrollDelta, ScrollEvent, ScrollHandle, Styled, TouchPhase,
     Window,
 };
@@ -546,6 +546,17 @@ impl ScrollEdges {
             f32::from(handle.max_offset().y),
         )
     }
+
+    /// The edges of a GPUI `list` (virtualised rows). Heights of rows never drawn are unknown
+    /// and count as zero, so the top is read from the first row on screen, not from pixels.
+    pub fn of_list(list: &ListState) -> Self {
+        let max_y = f32::from(list.max_offset_for_scrollbar().y);
+        let offset_y = f32::from(list.scroll_px_offset_for_scrollbar().y);
+        let first = list.logical_scroll_top();
+        let mut edges = Self::from_offset(offset_y, max_y);
+        edges.top = max_y > 0.5 && first.item_ix == 0 && f32::from(first.offset_in_item) <= 0.5;
+        edges
+    }
 }
 
 /// What the overscroll does with one vertical wheel step of `dy` pixels (positive scrolls up).
@@ -714,8 +725,8 @@ impl ElasticInput {
                     let abs_dy = dy.abs();
                     let sign = dy.signum();
                     let dt = gap.unwrap_or(0.0);
-                    let fresh = gap.is_none_or(|gap| gap > MOMENTUM_GAP_SECS)
-                        || g.phaseless.sign != sign;
+                    let fresh =
+                        gap.is_none_or(|gap| gap > MOMENTUM_GAP_SECS) || g.phaseless.sign != sign;
                     if fresh {
                         g.momentum = MomentumKind::None;
                         g.spent = false;
@@ -754,22 +765,20 @@ impl ElasticInput {
                             }
                         } else {
                             let strictly_dropped_abs = abs_dy < g.phaseless.prev_abs - 0.25;
-                            let strictly_dropped_rate = g.phaseless.prev_rate > 0.0
-                                && rate < g.phaseless.prev_rate * 0.95;
+                            let strictly_dropped_rate =
+                                g.phaseless.prev_rate > 0.0 && rate < g.phaseless.prev_rate * 0.95;
                             let strictly_dropped = strictly_dropped_abs || strictly_dropped_rate;
                             let non_increasing = abs_dy <= g.phaseless.prev_abs + 0.5
                                 || (g.phaseless.prev_rate > 0.0
                                     && rate <= g.phaseless.prev_rate * 1.05);
                             if strictly_dropped {
-                                g.phaseless.decay_steps =
-                                    g.phaseless.decay_steps.saturating_add(1);
+                                g.phaseless.decay_steps = g.phaseless.decay_steps.saturating_add(1);
                                 g.phaseless.strict_drops =
                                     g.phaseless.strict_drops.saturating_add(1);
                             } else if g.phaseless.decay_steps > 0 && non_increasing {
                                 // Quantized integer wheel tails (e.g. 8, 8, 6 or 2, 2, 1) can
                                 // repeat a value once decay has already begun.
-                                g.phaseless.decay_steps =
-                                    g.phaseless.decay_steps.saturating_add(1);
+                                g.phaseless.decay_steps = g.phaseless.decay_steps.saturating_add(1);
                             } else if !non_increasing {
                                 g.phaseless.decay_steps = 0;
                                 g.phaseless.strict_drops = 0;
@@ -1535,7 +1544,10 @@ mod tests {
         let mut now = 0.0_f32;
         // Active flick at the top edge (DOM wheel events only emit TouchPhase::Moved).
         for dy in [12.0_f32, 22.0, 32.0] {
-            assert_eq!(input.step(dy, TouchPhase::Moved, now, TOP), StepResult::Handled);
+            assert_eq!(
+                input.step(dy, TouchPhase::Moved, now, TOP),
+                StepResult::Handled
+            );
             input.state_mut().advance(FRAME);
             now += FRAME;
         }
@@ -1546,7 +1558,10 @@ mod tests {
         let mut dy = 28.0_f32;
         let mut settled_at = None;
         for frame in 1..=90 {
-            assert_eq!(input.step(dy, TouchPhase::Moved, now, TOP), StepResult::Handled);
+            assert_eq!(
+                input.step(dy, TouchPhase::Moved, now, TOP),
+                StepResult::Handled
+            );
             input.state_mut().advance(FRAME);
             now += FRAME;
             dy = (dy * 0.88).max(1.0);
@@ -1559,7 +1574,11 @@ mod tests {
             elapsed <= 0.55,
             "browser inertia should spring back promptly (<= 0.55 s), took {elapsed:.3} s"
         );
-        assert_eq!(input.state().stretch(), 0.0, "no second bounce on remaining tail");
+        assert_eq!(
+            input.state().stretch(),
+            0.0,
+            "no second bounce on remaining tail"
+        );
     }
 
     #[test]
@@ -1578,7 +1597,10 @@ mod tests {
         let mut max_stretch = 0.0_f32;
         let mut dy = 22.0_f32;
         for frame in 0..80 {
-            assert_eq!(input.step(dy, TouchPhase::Moved, now, TOP), StepResult::Handled);
+            assert_eq!(
+                input.step(dy, TouchPhase::Moved, now, TOP),
+                StepResult::Handled
+            );
             input.state_mut().advance(FRAME);
             now += FRAME;
             max_stretch = max_stretch.max(input.state().stretch());
@@ -1591,7 +1613,10 @@ mod tests {
             }
             dy = (dy * 0.88).max(1.0);
         }
-        assert!(max_stretch > 4.0, "arriving inertia still bounces visibly: {max_stretch}");
+        assert!(
+            max_stretch > 4.0,
+            "arriving inertia still bounces visibly: {max_stretch}"
+        );
     }
 
     #[test]
@@ -1617,7 +1642,10 @@ mod tests {
         assert_eq!(input.state().stretch(), 0.0);
 
         // A sharp fresh swipe breaks out of the dying 1 px tail without waiting 150 ms.
-        assert_eq!(input.step(20.0, TouchPhase::Moved, now, TOP), StepResult::Handled);
+        assert_eq!(
+            input.step(20.0, TouchPhase::Moved, now, TOP),
+            StepResult::Handled
+        );
         assert!(
             input.state().stretch() > 2.0,
             "fresh swipe must stretch again immediately, got {}",
@@ -1653,5 +1681,107 @@ mod tests {
             "expected preserved 50 px cap, got {}",
             input.state().stretch()
         );
+    }
+
+    /// A bottom-aligned, tail-following `list` of 20 px rows in an elastic viewport.
+    struct Chat {
+        list: ListState,
+        elastic: ElasticScroll,
+    }
+
+    impl gpui::Render for Chat {
+        fn render(
+            &mut self,
+            window: &mut Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            let stretch = self.elastic.frame(true, window, cx);
+            let edges = self.list.clone();
+            let rows = gpui::list(self.list.clone(), |_, _, _| {
+                div().w_full().h(px(20.0)).into_any_element()
+            })
+            .size_full();
+            div()
+                .w(px(100.0))
+                .h(px(100.0))
+                .flex()
+                .flex_col()
+                .child(elastic_viewport(
+                    &self.elastic,
+                    stretch,
+                    move || ScrollEdges::of_list(&edges),
+                    rows,
+                ))
+        }
+    }
+
+    fn chat(
+        rows: usize,
+        cx: &mut gpui::TestAppContext,
+    ) -> (gpui::Entity<Chat>, &mut gpui::VisualTestContext) {
+        let list = ListState::new(rows, gpui::ListAlignment::Bottom, px(40.0));
+        list.set_follow_mode(gpui::FollowMode::Tail);
+        let (view, cx) = cx.add_window_view(|_, _| Chat {
+            list,
+            elastic: ElasticScroll::new(),
+        });
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    fn wheel(cx: &mut gpui::VisualTestContext, dy: f32) {
+        cx.simulate_event(ScrollEvent {
+            position: gpui::point(px(50.0), px(50.0)),
+            delta: ScrollDelta::Pixels(gpui::point(px(0.0), px(dy))),
+            touch_phase: TouchPhase::Moved,
+            ..Default::default()
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn a_list_bounce_keeps_following_and_new_rows_start_none(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = chat(30, cx);
+        let (list, elastic) = view.read_with(cx, |v, _| (v.list.clone(), v.elastic.clone()));
+        let bottom = ScrollEdges {
+            top: false,
+            bottom: true,
+        };
+        assert_eq!(ScrollEdges::of_list(&list), bottom);
+
+        // Streaming: rows arrive at the tail and nothing moves by itself.
+        list.splice(30..30, 5);
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert!(!elastic.is_active());
+        assert_eq!(ScrollEdges::of_list(&list), bottom);
+
+        wheel(cx, -30.0);
+        assert!(elastic.stretch() < 0.0);
+        assert!(list.is_following_tail());
+    }
+
+    #[gpui::test]
+    fn a_list_reports_its_top_and_a_short_one_has_no_edges(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = chat(30, cx);
+        let list = view.read_with(cx, |v, _| v.list.clone());
+        list.scroll_to(gpui::ListOffset {
+            item_ix: 0,
+            offset_in_item: px(0.0),
+        });
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(
+            ScrollEdges::of_list(&list),
+            ScrollEdges {
+                top: true,
+                bottom: false
+            }
+        );
+
+        list.splice(0..30, 2);
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(ScrollEdges::of_list(&list), ScrollEdges::default());
     }
 }

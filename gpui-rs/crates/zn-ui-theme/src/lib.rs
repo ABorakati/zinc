@@ -44,7 +44,7 @@ pub use primitives::{
     format_number, icon_button, is_context_menu_key, is_tab_key, list_checkbox, scroll_thumb_overlay, spinner,
     toggle_switch, v_divider,
 };
-pub use text_input::{TextInputEvent, ZnTextInput, bind_text_input_keys};
+pub use text_input::{TextInputEvent, ZnTextInput, bind_text_input_keys, is_typing};
 pub use tokens::{
     BasePalette, CardSurfaceStyle, ColorSchemeId, ContrastLevel, CornerStyle, CustomThemeOverrides,
     FontChoice, ItemHeaderStyle, JournalColorStyle, ModeColorOverrides, SectionHeaderStyle,

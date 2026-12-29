@@ -12,6 +12,7 @@
 #![deny(clippy::dbg_macro)]
 
 pub mod addon;
+pub mod catalog;
 pub mod custom;
 pub mod error;
 pub mod known;
@@ -26,6 +27,7 @@ use serde::{Deserialize, Serialize};
 pub use addon::{
     AddonError, AddonFile, AddonHttp, AddonPlan, AddonRequest, NPM_REGISTRY, NpmHttp,
 };
+pub use catalog::{CatalogDistribution, CatalogEntry, CatalogState, REGISTRY_URL};
 
 pub use custom::{CustomAgentConfig, validate_custom_agent};
 pub use error::{DiscoveryError, DiscoveryResult};
@@ -101,6 +103,10 @@ pub fn discover_report_with_local_root(
             pathext,
             local_adapters_root,
         ));
+    }
+
+    if let Some(root) = local_adapters_root {
+        statuses.extend(catalog::discover_catalog_assistants(root));
     }
 
     for entry in custom {

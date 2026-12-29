@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -22,6 +23,9 @@ use crate::host::{
     CommitOutcome, CommitRequest, HostCommitPort, HostReadPort, ResolvedResource, ResourceLookup,
     ScopedReadRequest,
 };
+use crate::library_tools::{
+    self, ChangeQueue, DEFAULT_APPROVAL_WAIT, LibraryTools, WAIT_TOOL, text_result,
+};
 use crate::policy::{
     ParsedProposalCall, ParsedReadCall, ReadTool, ToolId, list_tools_for_scope,
     parse_proposal_call, parse_read_call, parse_tool_name,
@@ -30,7 +34,7 @@ use crate::proposal::{
     ImmutableProposal, ProposalDigest, ProposalId, ProposalSnapshot, ProposalStatus,
 };
 use crate::sanitize::{project_read_output, untrusted_meta};
-use crate::scope::{ResourceTarget, ResourceVersion, SessionScope};
+use crate::scope::{LibraryAccess, ResourceTarget, ResourceVersion, SessionScope};
 use crate::token::{HostAuthority, SessionId, SessionToken, constant_time_eq, random_hex};
 
 /// MCP server name advertised on `initialize`.
@@ -54,6 +58,10 @@ pub struct BrokerConfig {
     /// Host-registered secrets (e.g. general connector/API tokens) forbidden in
     /// arguments and scrubbed from outputs.
     pub forbidden_secrets: Vec<String>,
+    /// Zinc's own tools, for sessions about the whole library.
+    pub library_tools: Option<Arc<dyn LibraryTools>>,
+    /// How long one tool call waits for the user's answer.
+    pub approval_wait: Duration,
 }
 
 impl Default for BrokerConfig {
@@ -63,6 +71,8 @@ impl Default for BrokerConfig {
             max_proposals_per_session: 256,
             max_request_bytes: 512 * 1024,
             forbidden_secrets: Vec::new(),
+            library_tools: None,
+            approval_wait: DEFAULT_APPROVAL_WAIT,
         }
     }
 }
@@ -129,6 +139,9 @@ pub struct ChatBroker {
     read_port: Arc<dyn HostReadPort>,
     commit_port: Arc<dyn HostCommitPort>,
     state: Mutex<BrokerState>,
+    changes: Arc<ChangeQueue>,
+    /// The definitions Zinc's tools had when the assistant last listed them.
+    library_defs: Mutex<Arc<Vec<Value>>>,
 }
 
 impl ChatBroker {
@@ -153,8 +166,15 @@ impl ChatBroker {
                 token_index: HashMap::new(),
                 proposals: HashMap::new(),
             }),
+            changes: Arc::default(),
+            library_defs: Mutex::default(),
         };
         Ok((broker, authority))
+    }
+
+    /// The changes that wait for the user's answer.
+    pub fn changes(&self) -> &Arc<ChangeQueue> {
+        &self.changes
     }
 
     fn verify_authority(&self, auth: &HostAuthority) -> Result<(), BrokerError> {
@@ -344,6 +364,7 @@ impl ChatBroker {
         }
 
         let mut proposals_revoked = 0usize;
+        self.changes.refuse_waiting(session_id);
         for prop in state.proposals.values_mut() {
             if prop.session_id() == session_id && prop.status().is_revocable() {
                 prop.set_status(ProposalStatus::Revoked {
@@ -389,6 +410,7 @@ impl ChatBroker {
                 }
                 SessionState::Revoked { .. } | SessionState::Closed => {}
             }
+            self.changes.refuse_waiting(&rec.id);
         }
         let mut proposals_revoked = 0usize;
         for prop in state.proposals.values_mut() {
@@ -424,6 +446,7 @@ impl ChatBroker {
             SessionState::Revoked { .. } => Err(BrokerError::SessionRevoked),
             _ => {
                 rec.state = SessionState::Closed;
+                self.changes.refuse_waiting(session_id);
                 Ok(())
             }
         }
@@ -977,7 +1000,11 @@ impl ChatBroker {
                         "name": BROKER_SERVER_NAME,
                         "version": BROKER_SERVER_VERSION
                     },
-                    "instructions": "Source-scoped session broker. Only listed scoped read tools and immutable proposal tools are permitted."
+                    "instructions": if scope.is_whole_library() {
+                        "The user's Zinc library. Zinc asks the user before it changes anything."
+                    } else {
+                        "Papers the user chose from their Zinc library. Suggested edits wait for the user's approval."
+                    }
                 }))
             }
             "ping" => Ok(json!({})),
@@ -992,7 +1019,7 @@ impl ChatBroker {
                     }
                 }
                 Ok(json!({
-                    "tools": list_tools_for_scope(&scope)
+                    "tools": self.list_tools(&scope)
                 }))
             }
             "tools/call" => {
@@ -1010,6 +1037,12 @@ impl ChatBroker {
                     .ok_or(BrokerError::InvalidArgument("missing tool name"))?;
                 let args = obj.get("arguments").cloned().unwrap_or_else(|| json!({}));
 
+                if scope.is_whole_library()
+                    && let Some(result) = self.call_library_tool(&session_id, &scope, name, &args)?
+                {
+                    self.verify_still_active(&session_id, now_ms)?;
+                    return Ok(result);
+                }
                 let tool_id = parse_tool_name(name)?;
                 match tool_id {
                     ToolId::Read(tool) => {
@@ -1043,6 +1076,99 @@ impl ChatBroker {
             // All other methods (including resources/*, prompts/*, broker/*, approval/*) are denied.
             _ => Err(BrokerError::MethodDenied),
         }
+    }
+
+    /// The tools of a session. For the whole library these are all of Zinc's own, and the ones
+    /// for reading a paper line by line. When Zinc's MCP server does not answer, the chat still
+    /// has its own smaller set.
+    fn list_tools(&self, scope: &SessionScope) -> Vec<Value> {
+        let own = list_tools_for_scope(scope);
+        if !scope.is_whole_library() {
+            return own;
+        }
+        let Some(defs) = self.fetch_library_defs() else {
+            return own;
+        };
+        let asks = scope.library_access == LibraryAccess::AskBeforeChanges;
+        let mut tools: Vec<Value> = own
+            .into_iter()
+            .filter(|own| {
+                let name = library_tools::def_name(own);
+                !name.is_some_and(|n| n.starts_with("propose_"))
+                    && !defs.iter().any(|d| library_tools::def_name(d) == name)
+            })
+            .collect();
+        tools.extend(
+            defs.iter()
+                .filter(|def| asks || library_tools::can_read(def))
+                .cloned(),
+        );
+        if asks {
+            tools.push(library_tools::wait_tool_def());
+        }
+        tools
+    }
+
+    fn fetch_library_defs(&self) -> Option<Arc<Vec<Value>>> {
+        let defs = Arc::new(self.config.library_tools.as_ref()?.list().ok()?);
+        *self.library_defs.lock().unwrap_or_else(|e| e.into_inner()) = Arc::clone(&defs);
+        Some(defs)
+    }
+
+    /// Runs one of Zinc's own tools, or `None` when `name` is not one of them.
+    fn call_library_tool(
+        &self,
+        session_id: &SessionId,
+        scope: &SessionScope,
+        name: &str,
+        args: &Value,
+    ) -> Result<Option<Value>, BrokerError> {
+        let wait = self.config.approval_wait;
+        if name == WAIT_TOOL {
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or(BrokerError::InvalidArgument("missing id"))?;
+            return self.changes.result(session_id, id, wait).map(Some);
+        }
+        let Some(tools) = self.config.library_tools.as_ref() else {
+            return Ok(None);
+        };
+        let find = |defs: &[Value]| {
+            defs.iter()
+                .find(|d| library_tools::def_name(d) == Some(name))
+                .cloned()
+        };
+        let known = Arc::clone(&self.library_defs.lock().unwrap_or_else(|e| e.into_inner()));
+        let Some(def) = find(&known).or_else(|| find(&self.fetch_library_defs()?)) else {
+            return Ok(None);
+        };
+        if !library_tools::needs_approval(&def, args) {
+            let result = tools
+                .call(name, args)
+                .unwrap_or_else(|e| text_result(&library_tools::host_message(&e), true));
+            return Ok(Some(result));
+        }
+        if scope.library_access != LibraryAccess::AskBeforeChanges {
+            return Ok(Some(text_result(
+                "The user set this conversation to read only, so nothing was changed.",
+                true,
+            )));
+        }
+        // A missing name is no reason to refuse: the question then shows the key.
+        let names = self
+            .read_port
+            .names(library_tools::keys_in(args))
+            .unwrap_or_default();
+        let id = self.changes.add(
+            session_id,
+            name,
+            args.clone(),
+            library_tools::title(&def, args),
+            library_tools::details(&def, args, &names),
+            library_tools::is_destructive(&def, args),
+        )?;
+        self.changes.result(session_id, &id, wait).map(Some)
     }
 
     /// Resolve `key` and check it against the session scope.
@@ -1102,12 +1228,18 @@ impl ChatBroker {
         let ResourceTarget::Item { item_key, .. } = &target else {
             return Ok(target);
         };
-        let candidates: Vec<_> = scope
-            .attachment_parents
-            .iter()
-            .filter(|(_, parent)| *parent == item_key)
-            .map(|(attachment, _)| attachment.clone())
-            .collect();
+        let candidates: Vec<_> = if scope.is_whole_library() {
+            self.read_port
+                .attachments_of(item_key)
+                .map_err(|e| e.into_broker_error())?
+        } else {
+            scope
+                .attachment_parents
+                .iter()
+                .filter(|(_, parent)| *parent == item_key)
+                .map(|(attachment, _)| attachment.clone())
+                .collect()
+        };
         let attachment = self
             .read_port
             .paper_attachment(&candidates)
@@ -1219,6 +1351,23 @@ impl ChatBroker {
         };
 
         let output = match &req {
+            ScopedReadRequest::SearchLibrary { .. }
+            | ScopedReadRequest::SearchPassages { .. }
+                if scope.is_whole_library() =>
+            {
+                let keys = self
+                    .read_port
+                    .library_keys(scope.library_id)
+                    .map_err(|e| e.into_broker_error())?;
+                self.read_port
+                    .execute_scoped_search_with_notes(
+                        &req,
+                        &keys.items,
+                        &keys.attachments,
+                        &keys.notes,
+                    )
+                    .map_err(|e| e.into_broker_error())?
+            }
             ScopedReadRequest::SearchLibrary { .. }
             | ScopedReadRequest::SearchPassages { .. } => self
                 .read_port

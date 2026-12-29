@@ -24,47 +24,59 @@
 //!   Settings. No permanent "Runs with your permissions" row, no "Untrusted agent output"
 //!   footer, no duplicate "You" label, no "Policy:"/"Auth:"/"Ultracode:" jargon.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, AtomicUsize, Ordering},
 };
+use std::time::Duration;
 
 use ely_agent::{ToolCallCard, ToolCallGroup};
-use ely_chat::{
-    CodeBlock, MessageBubble, MessageList, Role, SendButton, StepState, StreamingCursor,
-};
+use ely_chat::{CodeBlock, MessageBubble, Role, SendButton, StepState, StreamingCursor};
+use ely_core::primitives::FocusScope;
 use ely_core::{
     buttons::{Button, ButtonVariant, IconButton},
     data_display::{Badge, Tone},
     feedback::Alert,
-    forms::{Enter, Input, InputEvent, Switch, TextInput},
+    forms::{Enter, Input, InputEvent, Paste, Switch, TextInput},
     menus::{Menu, MenuItem, menu_under},
-    motion::{ProgressBar, Spinner},
+    motion::{ProgressBar, Pulse, Spinner, SpinnerStyle},
     primitives::{Icon, IconName, Severity, Tooltip},
     theme::{ActiveTheme, ControlSize, IconSize, Radius, TextSize},
+    typography::ShimmerText,
 };
 use ely_documents::MarkdownRenderer;
 use gpui::{
-    AppContext as _, Bounds, Context, Div, Entity, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, Pixels, Render, ScrollHandle, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, canvas, div,
-    prelude::FluentBuilder as _, px,
+    Animation, AnimationExt as _, AppContext as _, Bounds, ClipboardEntry, ClipboardItem, Context,
+    Div, Entity, EntityInputHandler as _, ExternalPaths, FocusHandle, FollowMode, FontWeight,
+    ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent, ListAlignment, ListOffset,
+    ListState, ObjectFit, ParentElement as _, Pixels, Render, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, Task, Window,
+    canvas, div, ease_in_out, img, list, prelude::FluentBuilder as _, px, relative,
 };
+use gpui::{CursorStyle, DispatchPhase, MouseButton, MouseDownEvent};
+use zn_ui_theme::{ElasticScroll, ScrollEdges, elastic_viewport};
+
+/// Key context of the pane. The host keeps its single-key and editing shortcuts out of it.
+pub const PANE_KEY_CONTEXT: &str = "ZnChat";
 
 use crate::contract::{
     ActiveTurnState, AddonSetupPhase, AddonSetupView, AgentAuthStatus, AgentConnectionState,
-    AgentDescriptor, ChatControllerEnvelope, ChatLimits, ChatMessageSpec, ChatPolicyError,
-    ChatQuoteItem, ChatRole, ChatScopeMode, ChatSidebarEvent, ChatSidebarSnapshot, ChatSourceSpec,
-    ChatStreamStatus, CitationPreview, DynamicConfigKindView, DynamicConfigOptionView,
-    PendingPermissionRequest, PermissionPosture, ProposalActionView, ProposalReviewItem,
-    ProposalReviewStatus, SidebarLimits, ToolCallView, TrustWarningState, TrustedCitations,
-    contains_nul,
+    AgentDescriptor, CatalogEntryState, CatalogEntryView, CatalogView, ChatControllerEnvelope,
+    ChatLimits, ChatMessageSpec, ChatPolicyError, ChatQuoteItem, ChatRole, ChatScopeMode,
+    ChatSidebarEvent, ChatSidebarSnapshot, ChatSourceSpec, ChatStreamStatus, CitationPreview,
+    ContextChipKind, ContextChipView, DynamicConfigKindView, DynamicConfigOptionView,
+    PendingChangeView, PendingPermissionRequest, PermissionPosture, ProposalActionView,
+    ProposalReviewItem, ProposalReviewStatus, SidebarLimits, SignInView, ToolCallView,
+    TrustWarningState, TrustedCitations, TurnPhase, contains_nul,
 };
 use crate::rich_markdown::{
-    RichRenderCtx, ast_has_citations, parse_safe_markdown_ast, render_safe_markdown_ast,
-    trim_incomplete_streaming_cite,
+    RichRenderCtx, ast_has_citations, parse_safe_markdown_ast, plain_text,
+    render_safe_markdown_ast, trim_incomplete_streaming_cite,
 };
+use crate::selection::{self, Piece, Selection, Spot};
+use crate::scrollbar::{ScrollTarget, render_chat_scrollbar};
 use crate::security::{
     BlockedImageLog, parse_trusted_citation_uri, sanitize_display_text,
     sanitize_untrusted_markdown, validate_trusted_source,
@@ -80,6 +92,9 @@ pub struct ChatSidebarConfig {
     pub sidebar_limits: SidebarLimits,
     pub initial_snapshot: ChatSidebarSnapshot,
     pub event_sink: Option<SidebarEventSink>,
+    /// Folder where pasted clipboard images are saved before emitting `AttachPaths`.
+    /// When `None`, image paste is ignored.
+    pub paste_dir: Option<PathBuf>,
 }
 
 /// One transcript row owned by [`ChatSidebarView`].
@@ -90,26 +105,6 @@ struct SidebarMessageRow {
     markdown: String,
     tool_calls: Vec<ToolCallView>,
     quotes: Vec<ChatQuoteItem>,
-}
-
-fn format_count(n: usize) -> String {
-    let s = n.to_string();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (i, ch) in s.chars().rev().enumerate() {
-        if i > 0 && i % 3 == 0 {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out.chars().rev().collect()
-}
-
-fn papers_phrase(n: usize) -> String {
-    if n == 1 {
-        "1 paper".to_owned()
-    } else {
-        format!("{} papers", format_count(n))
-    }
 }
 
 fn shorten_label(s: &str, max_chars: usize) -> String {
@@ -180,6 +175,284 @@ pub fn truncate_middle_path(path: &str, max_chars: usize) -> String {
     out
 }
 
+/// Formats turn elapsed time: hidden below 2 seconds, then `12s`, `1m 05s`.
+pub fn format_elapsed(elapsed: Duration) -> Option<String> {
+    let secs = elapsed.as_secs();
+    if secs < 2 {
+        None
+    } else if secs < 60 {
+        Some(format!("{secs}s"))
+    } else {
+        Some(format!("{}m {:02}s", secs / 60, secs % 60))
+    }
+}
+
+/// Maps past-tense controller tool labels to present-tense progress labels.
+pub fn present_tense_tool_label(raw: &str) -> String {
+    let clean = sanitize_display_text(raw, 96, false);
+    let trimmed = clean
+        .trim()
+        .trim_end_matches('…')
+        .trim_end_matches("...")
+        .trim();
+    if trimmed.is_empty() {
+        return "Working…".to_owned();
+    }
+    let mapped = match trimmed {
+        "Searched your papers" => "Searching your papers",
+        "Searched library" => "Searching library",
+        "Read paper" => "Reading paper",
+        "Searched inside paper" => "Searching inside paper",
+        "Viewed figure" => "Viewing figure",
+        "Read paper details" => "Reading paper details",
+        "Read full text" => "Reading full text",
+        "Read annotations" => "Reading annotations",
+        "Inspected PDF" => "Inspecting PDF",
+        "Viewed PDF page" => "Viewing PDF page",
+        "Suggested tags" => "Suggesting tags",
+        "Suggested tag removal" => "Suggesting tag removal",
+        "Suggested item edit" => "Suggesting item edit",
+        "Suggested highlight" => "Suggesting highlight",
+        "Suggested note" => "Suggesting note",
+        other => return format!("{other}…"),
+    };
+    format!("{mapped}…")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepLook {
+    Working,
+    Done,
+    Failed,
+}
+
+/// The steps of an answer in order, with equal neighbours counted together.
+fn joined_steps(calls: &[ToolCallView]) -> Vec<(String, usize, StepLook)> {
+    let mut steps: Vec<(String, usize, StepLook)> = Vec::new();
+    for tc in calls {
+        let label = tool_card_label(tc);
+        let state = if tc.failed {
+            StepLook::Failed
+        } else if tc.done {
+            StepLook::Done
+        } else {
+            StepLook::Working
+        };
+        match steps.last_mut() {
+            Some((last, times, look)) if *last == label && *look == state => *times += 1,
+            _ => steps.push((label, 1, state)),
+        }
+    }
+    steps
+}
+
+/// A running tool is named in the present tense, a finished one as the controller sent it.
+fn tool_card_label(tc: &ToolCallView) -> String {
+    if !tc.done && !tc.failed {
+        return present_tense_tool_label(&tc.label)
+            .trim_end_matches('…')
+            .to_owned();
+    }
+    tc.label.clone().into()
+}
+
+/// Ely's indeterminate bar is drawn in the text colour; this one uses the accent.
+fn header_progress(cx: &gpui::App) -> gpui::AnyElement {
+    let theme = cx.theme();
+    let sweep = div()
+        .absolute()
+        .top_0()
+        .h_full()
+        .w(relative(0.3))
+        .rounded_full()
+        .bg(theme.colors.accent);
+    let lane = div()
+        .relative()
+        .w_full()
+        .h(theme.progress_thickness())
+        .overflow_hidden()
+        .bg(theme.colors.border);
+    if theme.reduced_motion {
+        return lane.child(sweep.left(relative(0.35))).into_any_element();
+    }
+    lane.child(
+        sweep.with_animation(
+            "sidebar-header-progress",
+            Animation::new(Duration::from_millis(1200))
+                .repeat()
+                .with_easing(ease_in_out),
+            |bar, t| bar.left(relative(-0.3 + 1.3 * t)),
+        ),
+    )
+    .into_any_element()
+}
+
+/// The scrolling keys on an open page.
+fn scroll_page(page: &ScrollHandle, key: &str, shift: bool) {
+    let max = page.max_offset().y;
+    let screen = page.bounds().size.height * 0.9;
+    let offset = page.offset();
+    let y = match key {
+        "up" => offset.y + px(40.),
+        "down" => offset.y - px(40.),
+        "pageup" => offset.y + screen,
+        "space" if shift => offset.y + screen,
+        "pagedown" | "space" => offset.y - screen,
+        "home" => px(0.),
+        "end" => -max,
+        _ => offset.y,
+    };
+    page.set_offset(gpui::point(offset.x, y.max(-max).min(px(0.))));
+}
+
+/// Human-readable live label for the active turn phase.
+pub fn turn_phase_label(phase: &TurnPhase) -> String {
+    match phase {
+        TurnPhase::Starting => "Starting…".to_owned(),
+        TurnPhase::Thinking => "Thinking…".to_owned(),
+        TurnPhase::Streaming => "Writing…".to_owned(),
+        TurnPhase::WaitingTool { label } => present_tense_tool_label(label),
+        TurnPhase::Cancelling => "Stopping…".to_owned(),
+    }
+}
+
+/// Truncates wrapped multiline text to at most `max_lines` estimated visual lines.
+/// Returns `(shown, was_truncated)`.
+pub fn truncate_detail_lines(text: &str, max_lines: usize, chars_per_line: usize) -> (String, bool) {
+    let limit = max_lines.max(1);
+    let width = chars_per_line.max(8);
+    let mut lines_used = 0usize;
+    let mut out = String::new();
+    let parts: Vec<&str> = text.split('\n').collect();
+    for (p_ix, part) in parts.iter().enumerate() {
+        if p_ix > 0 {
+            if lines_used >= limit {
+                if !out.ends_with('…') {
+                    out.push('…');
+                }
+                return (out, true);
+            }
+            out.push('\n');
+        }
+        let chars: Vec<char> = part.chars().collect();
+        if chars.is_empty() {
+            lines_used += 1;
+            continue;
+        }
+        let part_lines = (chars.len() - 1) / width + 1;
+        if lines_used + part_lines <= limit {
+            out.push_str(part);
+            lines_used += part_lines;
+        } else {
+            let room_lines = limit.saturating_sub(lines_used);
+            let max_chars = room_lines.saturating_mul(width).saturating_sub(1);
+            let cut = if max_chars == 0 {
+                0
+            } else if max_chars < chars.len() {
+                chars[..max_chars]
+                    .iter()
+                    .rposition(|c| c.is_whitespace())
+                    .filter(|&sp| sp > max_chars / 2)
+                    .unwrap_or(max_chars)
+            } else {
+                chars.len()
+            };
+            out.extend(&chars[..cut]);
+            let trimmed_len = out.trim_end().len();
+            out.truncate(trimmed_len);
+            out.push('…');
+            return (out, true);
+        }
+    }
+    (out, false)
+}
+
+fn catalog_group_rank(state: &CatalogEntryState) -> u8 {
+    match state {
+        CatalogEntryState::Found => 0,
+        CatalogEntryState::Added => 1,
+        CatalogEntryState::Available => 2,
+        CatalogEntryState::Unavailable { .. } => 3,
+    }
+}
+
+/// Filters catalog entries by case-insensitive query over name, publisher, and
+/// description, ordered `Found`, `Added`, `Available`, `Unavailable`, then A–Z.
+pub fn filter_and_sort_catalog_entries<'a>(
+    entries: &'a [CatalogEntryView],
+    query: &str,
+) -> Vec<&'a CatalogEntryView> {
+    let q = query.trim().to_lowercase();
+    let mut out: Vec<&'a CatalogEntryView> = entries
+        .iter()
+        .filter(|e| {
+            if q.is_empty() {
+                return true;
+            }
+            e.name.to_lowercase().contains(&q)
+                || e.publisher.to_lowercase().contains(&q)
+                || e.description.to_lowercase().contains(&q)
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        catalog_group_rank(&a.state)
+            .cmp(&catalog_group_rank(&b.state))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    out
+}
+
+fn is_removable_catalog_agent(agent: &AgentDescriptor, catalog_added_ids: &BTreeSet<String>) -> bool {
+    if catalog_added_ids.contains(&agent.id) {
+        return true;
+    }
+    agent.kind == crate::contract::AgentProviderKind::Custom
+        && !agent.id.starts_with("custom-")
+        && agent.installed
+}
+
+#[derive(Clone, Copy)]
+struct TurnTimestamp {
+    #[cfg(not(target_arch = "wasm32"))]
+    instant: std::time::Instant,
+    #[cfg(target_arch = "wasm32")]
+    ms: f64,
+}
+
+impl TurnTimestamp {
+    fn now(cx: &gpui::App) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self {
+                instant: cx.background_executor().now(),
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = cx;
+            Self {
+                ms: js_sys::Date::now(),
+            }
+        }
+    }
+
+    fn elapsed(self, cx: &gpui::App) -> Duration {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            cx.background_executor()
+                .now()
+                .saturating_duration_since(self.instant)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = cx;
+            let delta = (js_sys::Date::now() - self.ms).max(0.0);
+            Duration::from_millis(delta as u64)
+        }
+    }
+}
+
 /// Optional desktop Ely GPUI sidebar widget for Zinc's ACP chat integration.
 pub struct ChatSidebarView {
     rev: u64,
@@ -194,11 +467,39 @@ pub struct ChatSidebarView {
     current_mode: Option<String>,
     config_options: Vec<DynamicConfigOptionView>,
     pending_permissions: Vec<PendingPermissionRequest>,
+    pending_changes: Vec<PendingChangeView>,
+    pending_change_answers: BTreeMap<String, bool>,
+    expanded_change_details: BTreeSet<(String, usize)>,
+    change_details_scroll: ScrollHandle,
+    context_chips: Vec<ContextChipView>,
+    chips_scroll: ScrollHandle,
+    composer_scroll: ScrollHandle,
+    paste_dir: Option<PathBuf>,
+    next_paste_seq: u64,
+    drop_highlight: bool,
+    catalog: Option<CatalogView>,
+    catalog_search_input: Entity<TextInput>,
+    catalog_scroll: ScrollHandle,
+    catalog_added_ids: BTreeSet<String>,
+    confirm_remove_agent_id: Option<String>,
+    sign_in: Option<SignInView>,
     custom_agent_summary: Option<String>,
     addon_setup: Option<AddonSetupView>,
     addon_list_expanded: bool,
     /// Scroll area of the choose-an-assistant screen: the heading, then one child per assistant.
     choose_scroll: ScrollHandle,
+    settings_scroll: ScrollHandle,
+    proposals_scroll: ScrollHandle,
+    transcript_list: ListState,
+    transcript_list_count: usize,
+    /// Focus of the pane itself: while it or anything in it has focus, keys are the chat's.
+    pane_focus: FocusHandle,
+    /// The "Elastic scrolling" setting, and the stretch of each area that has it.
+    elastic_scrolling: bool,
+    transcript_elastic: ElasticScroll,
+    settings_elastic: ElasticScroll,
+    choose_elastic: ElasticScroll,
+    catalog_elastic: ElasticScroll,
     permission_posture: PermissionPosture,
     scope_mode: ChatScopeMode,
     scope_item_count: usize,
@@ -208,6 +509,18 @@ pub struct ChatSidebarView {
     trust_warning: TrustWarningState,
     connection: AgentConnectionState,
     active_turn: Option<ActiveTurnState>,
+    turn_started: Option<(String, TurnTimestamp)>,
+    turn_timer_task: Option<Task<()>>,
+    /// Focus handle of each transcript list item. The list keeps drawing the item that has the
+    /// focus after it scrolls out of view, so a click in a message cannot lose the keys.
+    row_focus: Vec<FocusHandle>,
+    /// What is selected in an answer with citation chips.
+    selection: Entity<Selection>,
+    /// The message just copied by its button, until the "Copied" mark goes.
+    copied: Option<(SharedString, Task<()>)>,
+    /// The composer's caret and text at the last Escape: another one without a change between
+    /// them moves the focus to the pane.
+    escape_armed: Option<(std::ops::Range<usize>, String)>,
     context: crate::contract::ChatContextSnapshot,
     trusted_citations: Arc<TrustedCitations>,
     citation_previews: Arc<BTreeMap<String, CitationPreview>>,
@@ -244,8 +557,8 @@ impl ChatSidebarView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, config: ChatSidebarConfig) -> Self {
         let composer = cx.new(|cx| {
             TextInput::new(window, cx)
-                .multi_line(1, 4)
-                .placeholder("Ask about your papers…")
+                .multi_line(1, 64)
+                .placeholder("Ask about your library…")
         });
         let custom_name_input =
             cx.new(|cx| TextInput::new(window, cx).placeholder("Name (e.g. My Assistant)"));
@@ -253,6 +566,8 @@ impl ChatSidebarView {
             cx.new(|cx| TextInput::new(window, cx).placeholder("Command (e.g. node)"));
         let custom_args_input =
             cx.new(|cx| TextInput::new(window, cx).placeholder("Arguments (optional)"));
+        let catalog_search_input =
+            cx.new(|cx| TextInput::new(window, cx).placeholder("Search assistants…"));
 
         let sub_composer =
             cx.subscribe_in(&composer, window, |this, _, ev: &InputEvent, window, cx| {
@@ -260,8 +575,22 @@ impl ChatSidebarView {
                     let _ = this.submit_composer(window, cx);
                 }
             });
+        let sub_catalog_search =
+            cx.subscribe_in(&catalog_search_input, window, |this, _, ev: &InputEvent, _, cx| {
+                if *ev == InputEvent::Changed {
+                    this.catalog_elastic.reset();
+                    this.catalog_scroll.scroll_to_item(0);
+                    cx.notify();
+                }
+            });
 
         let blocked_images = BlockedImageLog::new(config.chat_limits.max_blocked_uris);
+        // Top-aligned, so that a short conversation starts at the top; it follows the newest
+        // text once it is longer than the view.
+        let transcript_list = ListState::new(0, ListAlignment::Top, px(320.));
+        transcript_list.set_follow_mode(FollowMode::Tail);
+        let selection = cx.new(|_| Selection::default());
+        cx.observe(&selection, |_, _, cx| cx.notify()).detach();
         let mut view = Self {
             rev: 1,
             next_seq: Arc::new(AtomicU64::new(1)),
@@ -275,12 +604,38 @@ impl ChatSidebarView {
             current_mode: None,
             config_options: Vec::new(),
             pending_permissions: Vec::new(),
+            pending_changes: Vec::new(),
+            pending_change_answers: BTreeMap::new(),
+            expanded_change_details: BTreeSet::new(),
+            change_details_scroll: ScrollHandle::new(),
+            context_chips: Vec::new(),
+            chips_scroll: ScrollHandle::new(),
+            composer_scroll: ScrollHandle::new(),
+            paste_dir: config.paste_dir,
+            next_paste_seq: 1,
+            drop_highlight: false,
+            catalog: None,
+            catalog_search_input,
+            catalog_scroll: ScrollHandle::new(),
+            catalog_added_ids: BTreeSet::new(),
+            confirm_remove_agent_id: None,
+            sign_in: None,
             custom_agent_summary: None,
             addon_setup: None,
             addon_list_expanded: false,
             choose_scroll: ScrollHandle::new(),
+            settings_scroll: ScrollHandle::new(),
+            proposals_scroll: ScrollHandle::new(),
+            transcript_list,
+            transcript_list_count: 0,
+            pane_focus: cx.focus_handle(),
+            elastic_scrolling: true,
+            transcript_elastic: ElasticScroll::new(),
+            settings_elastic: ElasticScroll::new(),
+            choose_elastic: ElasticScroll::new(),
+            catalog_elastic: ElasticScroll::new(),
             permission_posture: PermissionPosture::ReadAndProposals,
-            scope_mode: ChatScopeMode::SelectedItems,
+            scope_mode: ChatScopeMode::WholeLibrary,
             scope_item_count: 0,
             selected_item_count: 0,
             active_collection_name: None,
@@ -288,6 +643,12 @@ impl ChatSidebarView {
             trust_warning: TrustWarningState::default(),
             connection: AgentConnectionState::Disconnected,
             active_turn: None,
+            turn_started: None,
+            turn_timer_task: None,
+            row_focus: Vec::new(),
+            selection,
+            copied: None,
+            escape_armed: None,
             context: crate::contract::ChatContextSnapshot::default(),
             trusted_citations: Arc::new(TrustedCitations::empty()),
             citation_previews: Arc::new(BTreeMap::new()),
@@ -316,7 +677,7 @@ impl ChatSidebarView {
             queued_events: Arc::new(Mutex::new(Vec::new())),
             blocked_images,
             rejected_clicks: Arc::new(AtomicUsize::new(0)),
-            _subscriptions: vec![sub_composer],
+            _subscriptions: vec![sub_composer, sub_catalog_search],
         };
 
         let _ = view.apply_snapshot(config.initial_snapshot, window, cx);
@@ -391,7 +752,31 @@ impl ChatSidebarView {
         }
     }
 
+    /// Follows the app's "Elastic scrolling" setting.
+    pub fn set_elastic_scrolling(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.elastic_scrolling != on {
+            self.elastic_scrolling = on;
+            cx.notify();
+        }
+    }
+
+    /// Test hook: the scroll position of the pending-change details.
+    pub fn change_details_scroll_for_test(&self) -> ScrollHandle {
+        self.change_details_scroll.clone()
+    }
+
+    /// Test hook: the stretch of the conversation, settings, assistant list and catalog.
+    pub fn elastic_areas_for_test(&self) -> [ElasticScroll; 4] {
+        [
+            self.transcript_elastic.clone(),
+            self.settings_elastic.clone(),
+            self.choose_elastic.clone(),
+            self.catalog_elastic.clone(),
+        ]
+    }
+
     pub fn set_settings_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.settings_elastic.reset();
         self.scope_menu_open = false;
         self.proposals_open = false;
         self.settings_open = open;
@@ -441,6 +826,465 @@ impl ChatSidebarView {
 
     pub fn active_turn(&self) -> Option<&ActiveTurnState> {
         self.active_turn.as_ref()
+    }
+
+    pub fn is_turn_timer_running(&self) -> bool {
+        self.turn_timer_task.is_some()
+    }
+
+    pub fn is_waiting_for_approval(&self) -> bool {
+        self.active_turn.is_some() && !self.pending_changes.is_empty()
+    }
+
+    /// What the running question needs from the user before it can go on.
+    fn waiting_for_user(&self) -> Option<&'static str> {
+        if self.is_waiting_for_approval() {
+            Some("Waiting for your approval")
+        } else if self.sign_in.is_some() && self.should_show_working_row() {
+            Some("Sign in below to get your answer")
+        } else {
+            None
+        }
+    }
+
+    pub fn connecting_with_question(&self) -> bool {
+        matches!(self.connection, AgentConnectionState::Connecting)
+            && (self.active_turn.is_some()
+                || self.messages.iter().any(|m| matches!(m.role, ChatRole::User)))
+    }
+
+    pub fn should_show_working_row(&self) -> bool {
+        self.active_turn.is_some() || self.connecting_with_question()
+    }
+
+    /// Current working indicator text (with elapsed time after 2s), or `None` when idle.
+    pub fn working_status_text(&self, cx: &gpui::App) -> Option<String> {
+        if let Some(wait) = self.waiting_for_user() {
+            return Some(wait.to_owned());
+        }
+        let base = if self.connecting_with_question() {
+            let name = self
+                .selected_agent()
+                .map(|a| sanitize_display_text(&a.display_name, 48, false))
+                .unwrap_or_else(|| "assistant".to_owned());
+            format!("Connecting to {name}…")
+        } else if let Some(turn) = &self.active_turn {
+            // The running card right above already names the tool.
+            let on_card = matches!(turn.phase, TurnPhase::WaitingTool { .. })
+                && self.messages.last().is_some_and(
+                    |row| matches!(row.tool_calls.as_slice(), [tc] if !tc.done && !tc.failed),
+                );
+            if on_card {
+                "Working…".to_owned()
+            } else {
+                turn_phase_label(&turn.phase)
+            }
+        } else {
+            return None;
+        };
+        let elapsed_suffix = self
+            .turn_started
+            .as_ref()
+            .filter(|(tid, _)| self.active_turn.as_ref().is_some_and(|t| t.turn_id == *tid))
+            .and_then(|(_, started)| format_elapsed(started.elapsed(cx)));
+        match elapsed_suffix {
+            Some(el) => Some(format!("{base} {el}")),
+            None => Some(base),
+        }
+    }
+
+    fn sync_turn_timer(&mut self, cx: &mut Context<Self>) {
+        if let Some(turn) = &self.active_turn {
+            let same_turn = self
+                .turn_started
+                .as_ref()
+                .is_some_and(|(tid, _)| tid == &turn.turn_id);
+            if !same_turn {
+                self.turn_started = Some((turn.turn_id.clone(), TurnTimestamp::now(cx)));
+            }
+            if self.waiting_for_user().is_none() {
+                if self.turn_timer_task.is_none() {
+                    let task = cx.spawn(async move |this, cx| {
+                        loop {
+                            cx.background_executor()
+                                .timer(Duration::from_secs(1))
+                                .await;
+                            let keep = this
+                                .update(cx, |view, cx| {
+                                    if view.active_turn.is_none()
+                                        || view.waiting_for_user().is_some()
+                                    {
+                                        view.turn_timer_task = None;
+                                        return false;
+                                    }
+                                    cx.notify();
+                                    true
+                                })
+                                .unwrap_or(false);
+                            if !keep {
+                                break;
+                            }
+                        }
+                    });
+                    self.turn_timer_task = Some(task);
+                }
+            } else {
+                // Waiting for the user: stop waking up every second.
+                self.turn_timer_task = None;
+            }
+        } else {
+            self.turn_started = None;
+            self.turn_timer_task = None;
+        }
+    }
+
+    pub fn pending_changes(&self) -> &[PendingChangeView] {
+        &self.pending_changes
+    }
+
+    pub fn answered_change(&self, id: &str) -> Option<bool> {
+        self.pending_change_answers.get(id).copied()
+    }
+
+    /// Records the user's answer for a pending change and emits `AnswerChange`.
+    /// Never overwrites an already-recorded answer for the same id.
+    pub fn answer_change(&mut self, id: &str, allow: bool, cx: &mut Context<Self>) -> bool {
+        if !self.pending_changes.iter().any(|c| c.id == id) {
+            return false;
+        }
+        if self.pending_change_answers.contains_key(id) {
+            return false;
+        }
+        self.pending_change_answers.insert(id.to_owned(), allow);
+        self.emit_event(ChatSidebarEvent::AnswerChange {
+            id: id.to_owned(),
+            allow,
+        });
+        cx.notify();
+        true
+    }
+
+    /// Allows every unanswered pending change when none in the batch is destructive.
+    /// Returns the number of `AnswerChange` events emitted.
+    pub fn answer_all_changes_allow(&mut self, cx: &mut Context<Self>) -> usize {
+        if self.pending_changes.iter().any(|c| c.destructive) {
+            return 0;
+        }
+        let ids: Vec<String> = self
+            .pending_changes
+            .iter()
+            .filter(|c| !self.pending_change_answers.contains_key(&c.id))
+            .map(|c| c.id.clone())
+            .collect();
+        for id in &ids {
+            self.pending_change_answers.insert(id.clone(), true);
+            self.emit_event(ChatSidebarEvent::AnswerChange {
+                id: id.clone(),
+                allow: true,
+            });
+        }
+        if !ids.is_empty() {
+            cx.notify();
+        }
+        ids.len()
+    }
+
+    pub fn catalog(&self) -> Option<&CatalogView> {
+        self.catalog.as_ref()
+    }
+
+    pub fn catalog_search_input(&self) -> &Entity<TextInput> {
+        &self.catalog_search_input
+    }
+
+    pub fn set_catalog_search(&mut self, query: impl Into<String>, cx: &mut Context<Self>) {
+        let q = query.into();
+        self.catalog_search_input.update(cx, |input, cx| {
+            input.set_text(q, cx);
+        });
+        self.catalog_elastic.reset();
+        self.catalog_scroll.scroll_to_item(0);
+        cx.notify();
+    }
+
+    pub fn sign_in(&self) -> Option<&SignInView> {
+        self.sign_in.as_ref()
+    }
+
+    pub fn context_chips(&self) -> &[ContextChipView] {
+        &self.context_chips
+    }
+
+    pub fn dismiss_chip(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.emit_event(ChatSidebarEvent::DismissChip { id: id.to_owned() });
+        cx.notify();
+    }
+
+    /// Shows or hides the sidebar's drop outline (for host-handled drops such as papers).
+    pub fn set_drop_highlight(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.drop_highlight != active {
+            self.drop_highlight = active;
+            cx.notify();
+        }
+    }
+
+    pub fn is_drop_highlighted(&self) -> bool {
+        self.drop_highlight
+    }
+
+    pub fn transcript_list(&self) -> &ListState {
+        &self.transcript_list
+    }
+
+    pub fn is_transcript_scrolled_away(&self) -> bool {
+        !self.transcript_list.is_following_tail()
+            && self.transcript_list.is_scrolled_to_end() != Some(true)
+    }
+
+    /// The pane's own focus, for the host to tell whether keys belong to the chat.
+    pub fn pane_focus(&self) -> &FocusHandle {
+        &self.pane_focus
+    }
+
+    fn text_field_focused(&self, window: &Window, cx: &gpui::App) -> bool {
+        [
+            &self.composer,
+            &self.catalog_search_input,
+            &self.custom_name_input,
+            &self.custom_exe_input,
+            &self.custom_args_input,
+        ]
+        .iter()
+        .any(|input| input.read(cx).focus().is_focused(window))
+    }
+
+    /// The page open over the conversation, or in its place.
+    fn open_page(&self) -> Option<&ScrollHandle> {
+        let choosing = self.controller_attached
+            && self.ai_chat_enabled
+            && !matches!(self.connection, AgentConnectionState::Connected { .. })
+            && self.messages.is_empty()
+            && !self.should_show_working_row();
+        if self.catalog.is_some() {
+            Some(&self.catalog_scroll)
+        } else if self.settings_open {
+            Some(&self.settings_scroll)
+        } else if self.proposals_open {
+            Some(&self.proposals_scroll)
+        } else {
+            choosing.then_some(&self.choose_scroll)
+        }
+    }
+
+    /// Escape closes the open page or menu. In the message box it keeps the focus the first time,
+    /// and a second one right after moves it to the pane. It never touches the typed text.
+    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let closed = if self.catalog.is_some() {
+            self.emit_event(ChatSidebarEvent::CloseCatalog);
+            true
+        } else if self.scope_menu_open {
+            self.set_scope_menu_open(false, cx);
+            true
+        } else if self.proposals_open {
+            self.set_proposals_open(false, cx);
+            true
+        } else if self.settings_open {
+            self.set_settings_open(false, cx);
+            true
+        } else {
+            false
+        };
+        let composer = self.composer.read(cx);
+        if !composer.focus().is_focused(window) {
+            window.focus(&self.pane_focus, cx);
+            return;
+        }
+        let now = (composer.selection(), composer.text().to_string());
+        if !closed && self.escape_armed.as_ref() == Some(&now) {
+            self.escape_armed = None;
+            window.focus(&self.pane_focus, cx);
+        } else {
+            self.escape_armed = Some(now);
+        }
+    }
+
+    /// Keys nothing inside the pane used. What is used or swallowed here does not reach the app.
+    fn handle_pane_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+        // Keys with Ctrl or Cmd are the app's to sort out.
+        if mods.control || mods.platform || mods.alt {
+            return;
+        }
+        if key == "escape" {
+            self.escape(window, cx);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        let in_field = self.text_field_focused(window, cx);
+        let in_composer = self.composer.read(cx).focus().is_focused(window);
+        // On a focused button, Space presses the button.
+        let on_control = window.focused(cx).is_some_and(|focus| focus.tab_stop);
+        if let Some(page) = self.open_page() {
+            // A one-line field of the page keeps the keys that move in its text.
+            let scrolls = match key {
+                "pageup" | "pagedown" => !in_composer,
+                "up" | "down" | "home" | "end" => !in_field,
+                "space" => !in_field && !on_control,
+                _ => false,
+            };
+            if scrolls {
+                scroll_page(page, key, mods.shift);
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+        }
+        // A text field takes its text after this: stopping here would eat the character.
+        if in_field {
+            return;
+        }
+        cx.stop_propagation();
+        if self.catalog.is_some() || self.settings_open || self.proposals_open {
+            return;
+        }
+        let page = self.transcript_list.viewport_bounds().size.height * 0.9;
+        match key {
+            "up" => self.transcript_list.scroll_by(px(-40.)),
+            "down" => self.transcript_list.scroll_by(px(40.)),
+            "pageup" => self.transcript_list.scroll_by(-page),
+            "pagedown" => self.transcript_list.scroll_by(page),
+            "home" => self.transcript_list.scroll_to(ListOffset::default()),
+            "end" => self.jump_to_latest(cx),
+            "space" if !on_control => self
+                .transcript_list
+                .scroll_by(if mods.shift { -page } else { page }),
+            _ => {
+                let Some(text) = event.keystroke.key_char.as_deref() else {
+                    return;
+                };
+                if key == "space" || text.chars().any(char::is_control) {
+                    return;
+                }
+                let focus = self.composer.read(cx).focus().clone();
+                window.focus(&focus, cx);
+                self.composer.update(cx, |input, cx| {
+                    input.replace_text_in_range(None, text, window, cx);
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn jump_to_latest(&mut self, cx: &mut Context<Self>) {
+        self.transcript_elastic.reset();
+        self.transcript_list.scroll_to_end();
+        cx.notify();
+    }
+
+    fn sync_transcript_list_count(&mut self, cx: &mut Context<Self>) {
+        let desired = self.messages.len() + usize::from(self.should_show_working_row());
+        if desired == self.transcript_list_count {
+            return;
+        }
+        let prev = self.transcript_list_count;
+        if desired > prev {
+            while self.row_focus.len() < desired {
+                self.row_focus.push(cx.focus_handle());
+            }
+            self.transcript_list.splice_focusable(
+                prev..prev,
+                self.row_focus[prev..desired].iter().cloned().map(Some),
+            );
+        } else {
+            self.transcript_list.splice(desired..prev, 0);
+        }
+        self.transcript_list_count = desired;
+        if desired == 0 {
+            self.transcript_elastic.reset();
+            self.transcript_list.set_follow_mode(FollowMode::Tail);
+        }
+    }
+
+    /// Emits `AttachPaths` for external files dropped on the sidebar.
+    pub fn handle_external_paths_drop(
+        &mut self,
+        paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if paths.is_empty() {
+            return false;
+        }
+        self.emit_event(ChatSidebarEvent::AttachPaths { paths });
+        cx.notify();
+        true
+    }
+
+    /// Handles clipboard paste: text is left to `TextInput` (returns `false`);
+    /// an image with no text is written to `paste_dir` and emitted via `AttachPaths`
+    /// (returns `true`). Without `paste_dir`, image paste is ignored (`false`).
+    pub fn handle_clipboard_paste(
+        &mut self,
+        item: Option<ClipboardItem>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(item) = item else {
+            return false;
+        };
+        if item.text().is_some_and(|t| !t.is_empty()) {
+            return false;
+        }
+        let Some(image) = item.entries().iter().find_map(|entry| match entry {
+            ClipboardEntry::Image(img) => Some(img.clone()),
+            _ => None,
+        }) else {
+            return false;
+        };
+        let Some(dir) = self.paste_dir.clone() else {
+            return false;
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if std::fs::create_dir_all(&dir).is_err() {
+                return false;
+            }
+            let ext = match image.format {
+                ImageFormat::Png => "png",
+                ImageFormat::Jpeg => "jpg",
+                ImageFormat::Webp => "webp",
+                ImageFormat::Gif => "gif",
+                ImageFormat::Bmp => "bmp",
+                ImageFormat::Tiff => "tiff",
+                ImageFormat::Svg => "svg",
+                ImageFormat::Ico => "ico",
+                ImageFormat::Pnm => "pnm",
+            };
+            let seq = self.next_paste_seq;
+            self.next_paste_seq = self.next_paste_seq.saturating_add(1);
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let filename = format!("pasted-{stamp}-{seq}.{ext}");
+            let path = dir.join(filename);
+            if std::fs::write(&path, &image.bytes).is_err() {
+                return false;
+            }
+            self.emit_event(ChatSidebarEvent::AttachPaths { paths: vec![path] });
+            cx.notify();
+            true
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (dir, image, cx);
+            false
+        }
     }
 
     pub fn composer(&self) -> &Entity<TextInput> {
@@ -582,11 +1426,18 @@ impl ChatSidebarView {
 
     /// Returns the empty-state suggestion prompts for the current scope.
     pub fn suggestion_prompts(&self) -> Vec<&'static str> {
-        let mut items = vec!["Summarise this paper"];
-        if self.current_paper_count() >= 2 {
-            items.push("Compare the selected papers");
+        let mut items = vec![
+            "What are the main themes in my library?",
+            "Which papers disagree with each other?",
+            "What have I added recently?",
+        ];
+        if self
+            .context_chips
+            .iter()
+            .any(|chip| chip.kind == ContextChipKind::OpenPdf)
+        {
+            items.push("Summarise the open PDF");
         }
-        items.push("Suggest tags");
         items
     }
 
@@ -612,13 +1463,14 @@ impl ChatSidebarView {
     pub fn apply_snapshot(
         &mut self,
         snapshot: ChatSidebarSnapshot,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), ChatPolicyError> {
         snapshot.validate(&self.chat_limits, &self.sidebar_limits)?;
 
         let was_connected = matches!(self.connection, AgentConnectionState::Connected { .. });
         let now_connected = matches!(snapshot.connection, AgentConnectionState::Connected { .. });
+        let was_catalog_open = self.catalog.is_some();
 
         let mut new_messages = Vec::with_capacity(snapshot.messages.len());
         let mut new_index = HashMap::with_capacity(snapshot.messages.len());
@@ -634,6 +1486,33 @@ impl ChatSidebarView {
             });
         }
 
+        // Remember any catalog entries marked Added so Settings can offer Remove.
+        if let Some(CatalogView::Ready { entries }) = &snapshot.catalog {
+            for e in entries {
+                if matches!(e.state, CatalogEntryState::Added) {
+                    self.catalog_added_ids.insert(e.id.clone());
+                }
+            }
+        }
+
+        // Preserve answers and "Show more" expansion for changes still present with the same id.
+        let live_change_ids: BTreeSet<&str> = snapshot
+            .pending_changes
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect();
+        self.pending_change_answers
+            .retain(|id, _| live_change_ids.contains(id.as_str()));
+        self.expanded_change_details
+            .retain(|(id, _)| live_change_ids.contains(id.as_str()));
+
+        // Clear remove confirmation if the agent is no longer listed.
+        if let Some(confirm_id) = self.confirm_remove_agent_id.as_deref()
+            && !snapshot.agents.iter().any(|a| a.id == confirm_id)
+        {
+            self.confirm_remove_agent_id = None;
+        }
+
         self.rev = snapshot.rev;
         self.controller_attached = snapshot.controller_attached;
         self.ai_chat_enabled = snapshot.ai_chat_enabled;
@@ -643,6 +1522,10 @@ impl ChatSidebarView {
         self.current_mode = snapshot.current_mode;
         self.config_options = snapshot.config_options;
         self.pending_permissions = snapshot.pending_permissions;
+        self.pending_changes = snapshot.pending_changes;
+        self.context_chips = snapshot.context_chips;
+        self.catalog = snapshot.catalog;
+        self.sign_in = snapshot.sign_in;
         self.custom_agent_summary = snapshot.custom_agent_summary;
         let prev_setup_agent = self.addon_setup.as_ref().map(|s| s.agent_id.as_str());
         let next_setup_agent = snapshot.addon_setup.as_ref().map(|s| s.agent_id.as_str());
@@ -656,9 +1539,26 @@ impl ChatSidebarView {
         };
         let asks_now = asks(&snapshot.addon_setup) && !asks(&self.addon_setup);
         self.addon_setup = snapshot.addon_setup;
-        if asks_now && let Some(ix) = self.addon_row_index() {
-            // The question ends in two buttons that can be below the visible part.
-            self.choose_scroll.scroll_to_item(ix);
+        if asks_now {
+            if self.catalog.is_some() {
+                if let Some(ix) = self.catalog_addon_row_index(cx) {
+                    self.catalog_elastic.reset();
+                    self.catalog_scroll.scroll_to_item(ix);
+                }
+            } else if let Some(ix) = self.addon_row_index() {
+                // The question ends in two buttons that can be below the visible part.
+                self.choose_elastic.reset();
+                self.choose_scroll.scroll_to_item(ix);
+            }
+        }
+        if !was_catalog_open && self.catalog.is_some() {
+            self.catalog_elastic.reset();
+            self.settings_open = false;
+            self.scope_menu_open = false;
+            self.proposals_open = false;
+            self.custom_form_open = false;
+            let handle = self.catalog_search_input.read(cx).focus().clone();
+            window.focus(&handle, cx);
         }
         self.permission_posture = snapshot.permission_posture;
         self.scope_mode = snapshot.scope_mode;
@@ -688,6 +1588,9 @@ impl ChatSidebarView {
         if self.proposals.is_empty() {
             self.proposals_open = false;
         }
+
+        self.sync_turn_timer(cx);
+        self.sync_transcript_list_count(cx);
 
         let disabled =
             !self.controller_attached || !self.ai_chat_enabled || self.is_trust_gate_blocking();
@@ -770,6 +1673,7 @@ impl ChatSidebarView {
             quotes: spec.quotes,
         });
         self.rev = self.rev.saturating_add(1);
+        self.sync_transcript_list_count(cx);
         cx.notify();
         Ok(idx)
     }
@@ -856,6 +1760,8 @@ impl ChatSidebarView {
         cx: &mut Context<Self>,
     ) {
         self.active_turn = active_turn;
+        self.sync_turn_timer(cx);
+        self.sync_transcript_list_count(cx);
         self.rev = self.rev.saturating_add(1);
         cx.notify();
     }
@@ -1020,45 +1926,6 @@ impl ChatSidebarView {
         self.agents.iter().find(|a| a.id == id)
     }
 
-    fn scope_chip_label(&self) -> SharedString {
-        let count = self.current_paper_count();
-        match self.scope_mode {
-            ChatScopeMode::SelectedItems => {
-                if count == 0 {
-                    "No papers".into()
-                } else {
-                    papers_phrase(count).into()
-                }
-            }
-            ChatScopeMode::OpenPdf => {
-                if count > 0 {
-                    "Open PDF".into()
-                } else {
-                    "No PDF open".into()
-                }
-            }
-            ChatScopeMode::CurrentCollection => {
-                let name = self
-                    .active_collection_name
-                    .as_deref()
-                    .map(|s| shorten_label(s, 18))
-                    .unwrap_or_else(|| "Collection".to_owned());
-                if count > 0 {
-                    format!("{name}: {}", papers_phrase(count)).into()
-                } else {
-                    name.into()
-                }
-            }
-            ChatScopeMode::WholeLibrary => {
-                if count > 0 {
-                    format!("Library: {}", papers_phrase(count)).into()
-                } else {
-                    "Whole library".into()
-                }
-            }
-        }
-    }
-
     fn assistant_model_char_budgets(&self) -> (usize, usize) {
         let width_f32: f32 = self.sidebar_width.into();
         if width_f32 < 310. {
@@ -1103,40 +1970,48 @@ impl ChatSidebarView {
 
     fn build_assistant_menu(&self, cx: &mut Context<Self>) -> Menu {
         let mut menu = Menu::new();
-        if self.agents.is_empty() {
-            return menu;
-        }
-        let mut items = Vec::new();
-        for agent in &self.agents {
-            let selected = self.selected_agent_id.as_deref() == Some(agent.id.as_str());
-            let suffix = if !agent.installed {
-                " (not installed)"
-            } else if !agent.acp_supported {
-                " (needs add-on)"
-            } else {
-                ""
-            };
-            let label = format!(
-                "{}{suffix}",
-                sanitize_display_text(&agent.display_name, 48, false)
-            );
-            let agent_id = agent.id.clone();
-            let weak = cx.entity().downgrade();
-            items.push(
-                MenuItem::radio(label, selected)
-                    .disabled(!agent.is_selectable())
-                    .on_click(move |_, cx| {
-                        let _ = weak.update(cx, |this, cx| {
-                            this.emit_event(ChatSidebarEvent::SelectAgent {
-                                agent_id: agent_id.clone(),
+        if !self.agents.is_empty() {
+            let mut items = Vec::new();
+            for agent in &self.agents {
+                let selected = self.selected_agent_id.as_deref() == Some(agent.id.as_str());
+                let suffix = if !agent.installed {
+                    " (not installed)"
+                } else if !agent.acp_supported {
+                    " (needs add-on)"
+                } else {
+                    ""
+                };
+                let label = format!(
+                    "{}{suffix}",
+                    sanitize_display_text(&agent.display_name, 48, false)
+                );
+                let agent_id = agent.id.clone();
+                let weak = cx.entity().downgrade();
+                items.push(
+                    MenuItem::radio(label, selected)
+                        .disabled(!agent.is_selectable())
+                        .on_click(move |_, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.emit_event(ChatSidebarEvent::SelectAgent {
+                                    agent_id: agent_id.clone(),
+                                });
+                                cx.notify();
                             });
-                            cx.notify();
-                        });
-                    }),
-            );
+                        }),
+                );
+            }
+            menu = menu.group("Assistant", items);
         }
-        menu = menu.group("Assistant", items);
-        menu
+        let weak_add = cx.entity().downgrade();
+        menu.group(
+            "",
+            vec![MenuItem::new("Add assistant…").on_click(move |_, cx| {
+                let _ = weak_add.update(cx, |this, cx| {
+                    this.emit_event(ChatSidebarEvent::OpenCatalog);
+                    cx.notify();
+                });
+            })],
+        )
     }
 
     fn build_model_menu(&self, cx: &mut Context<Self>) -> Menu {
@@ -1170,18 +2045,11 @@ impl ChatSidebarView {
         menu.group("Model", items)
     }
 
-    /// Ready first, needs an add-on second, not installed last.
+    /// Not installed last. A row keeps its place when its setup finishes, so that nobody clicks
+    /// another assistant by accident.
     fn agents_in_row_order(&self) -> Vec<&AgentDescriptor> {
         let mut ordered: Vec<&AgentDescriptor> = self.agents.iter().collect();
-        ordered.sort_by_key(|a| {
-            if a.installed && a.acp_supported {
-                0u8
-            } else if a.installed {
-                1u8
-            } else {
-                2u8
-            }
-        });
+        ordered.sort_by_key(|a| !a.installed);
         ordered
     }
 
@@ -1190,9 +2058,21 @@ impl ChatSidebarView {
         let setup = self.addon_setup.as_ref()?;
         let row = self
             .agents_in_row_order()
-            .iter()
+            .into_iter()
+            .filter(|a| a.installed)
             .position(|a| a.id == setup.agent_id)?;
         Some(row + 1)
+    }
+
+    /// Child of `catalog_scroll` with the add-on being installed.
+    fn catalog_addon_row_index(&self, cx: &gpui::App) -> Option<usize> {
+        let setup = self.addon_setup.as_ref()?;
+        let Some(CatalogView::Ready { entries }) = self.catalog.as_ref() else {
+            return None;
+        };
+        let query = self.catalog_search_input.read(cx).text();
+        let ordered = filter_and_sort_catalog_entries(entries, query);
+        ordered.iter().position(|e| e.id == setup.agent_id)
     }
 
     /// Whether the end of the add-on question, with its buttons, is in view. For tests.
@@ -1205,26 +2085,643 @@ impl ChatSidebarView {
         })
     }
 
-    /// Adds one child per assistant to `list`, and then the row for another assistant.
+    fn render_addon_setup_panel(
+        &self,
+        setup: AddonSetupView,
+        display_name: &str,
+        row_id: &str,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
+        let max_text = self.sidebar_limits.max_display_text_bytes;
+        let weak_cancel = cx.entity().downgrade();
+        let weak_confirm = cx.entity().downgrade();
+        let weak_retry = cx.entity().downgrade();
+        let weak_expand_files = cx.entity().downgrade();
+        let aid_confirm = setup.agent_id.clone();
+        let aid_retry = setup.agent_id.clone();
+        let width_f32: f32 = self.sidebar_width.into();
+        let path_chars = if width_f32 < 310. { 26 } else { 36 };
+        match setup.phase {
+            AddonSetupPhase::Checking => div()
+                .id(SharedString::from(format!("{row_id}-addon-checking")))
+                .p(px(8.))
+                .rounded(theme.radius(Radius::Sm))
+                .bg(colors.sunken)
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            Spinner::new(SharedString::from(format!("{row_id}-check-spin")))
+                                .size(IconSize::Sm)
+                                .color(colors.accent),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(theme.text_size(TextSize::Xs))
+                                .text_color(colors.fg)
+                                .child("Checking what is needed…"),
+                        ),
+                )
+                .child(
+                    div().flex().flex_row().justify_end().child(
+                        Button::new(
+                            SharedString::from(format!("{row_id}-check-cancel")),
+                            "Cancel",
+                        )
+                        .variant(ButtonVariant::Ghost)
+                        .size(ControlSize::Sm)
+                        .on_click(move |_, _, cx| {
+                            let _ = weak_cancel.update(cx, |this, cx| {
+                                this.emit_event(ChatSidebarEvent::CancelAddonInstall);
+                                cx.notify();
+                            });
+                        }),
+                    ),
+                )
+                .into_any_element(),
+            AddonSetupPhase::Consent {
+                items,
+                total_bytes,
+                folder,
+            } => {
+                let show_all = self.addon_list_expanded || items.len() <= 6;
+                let visible = if show_all {
+                    items.len()
+                } else {
+                    6.min(items.len())
+                };
+                let hidden = items.len().saturating_sub(visible);
+                let shared_host = items
+                    .first()
+                    .map(|it| sanitize_display_text(&it.host, 64, false))
+                    .filter(|h| !h.is_empty())
+                    .filter(|h| {
+                        items
+                            .iter()
+                            .all(|it| sanitize_display_text(&it.host, 64, false) == *h)
+                    });
+                let mut file_rows = div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .pl(px(6.))
+                    .pr(px(8.))
+                    .py(px(4.))
+                    .rounded(theme.radius(Radius::Sm))
+                    .bg(colors.surface)
+                    .border_1()
+                    .border_color(colors.border);
+                for (fi, item) in items.iter().take(visible).enumerate() {
+                    let fname = sanitize_display_text(&item.name, 96, false);
+                    let fver = sanitize_display_text(&item.version, 32, false);
+                    let fhost = sanitize_display_text(&item.host, 64, false);
+                    let fsize = item
+                        .bytes
+                        .map(format_bytes_human)
+                        .unwrap_or_else(|| "size unknown".to_owned());
+                    let is_bun = fname == "Bun";
+                    file_rows = file_rows.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .when(fi > 0, |el| {
+                                el.pt(px(2.)).border_t_1().border_color(colors.border)
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_baseline()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(theme.text_size(TextSize::Xs))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(colors.fg)
+                                            .child(fname),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(theme.text_size(TextSize::Xs))
+                                            .text_color(colors.fg_subtle)
+                                            .child(fver),
+                                    )
+                                    .child(div().flex_1())
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(theme.text_size(TextSize::Xs))
+                                            .text_color(colors.fg_muted)
+                                            .child(fsize),
+                                    ),
+                            )
+                            .when(shared_host.is_none(), |el| {
+                                el.child(
+                                    div()
+                                        .truncate()
+                                        .text_size(theme.text_size(TextSize::Xs))
+                                        .text_color(colors.fg_subtle)
+                                        .child(fhost),
+                                )
+                            })
+                            .when(is_bun, |el| {
+                                el.child(
+                                    div()
+                                        .text_size(theme.text_size(TextSize::Xs))
+                                        .text_color(colors.fg_muted)
+                                        .child("runs the add-on; used only by Zinc"),
+                                )
+                            }),
+                    );
+                }
+                let more_button = if hidden > 0 || (self.addon_list_expanded && items.len() > 6) {
+                    let label = if hidden > 0 {
+                        format!("and {hidden} more")
+                    } else {
+                        "Show fewer".to_owned()
+                    };
+                    Some(
+                        div().flex().flex_row().child(
+                            Button::new(SharedString::from(format!("{row_id}-more-files")), label)
+                                .variant(ButtonVariant::Link)
+                                .size(ControlSize::Sm)
+                                .on_click(move |_, _, cx| {
+                                    let _ = weak_expand_files.update(cx, |this, cx| {
+                                        this.addon_list_expanded = !this.addon_list_expanded;
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
+                    )
+                } else {
+                    None
+                };
+                let total_str = total_bytes
+                    .map(format_bytes_human)
+                    .unwrap_or_else(|| "size unknown".to_owned());
+                let full_folder = sanitize_display_text(&folder, 512, false);
+                let short_folder = truncate_middle_path(&full_folder, path_chars);
+                div()
+                    .id(SharedString::from(format!("{row_id}-addon-consent")))
+                    .p(px(8.))
+                    .rounded(theme.radius(Radius::Sm))
+                    .bg(colors.sunken)
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .text_size(theme.text_size(TextSize::Xs))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(colors.fg)
+                            .child(format!("Install the {display_name} add-on?")),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme.text_size(TextSize::Xs))
+                            .text_color(colors.fg_muted)
+                            .child(
+                                "Zinc will download these files and keep them in its \
+                                 own folder. Each file is checked against the checksum \
+                                 its publisher lists. If one does not match, nothing \
+                                 is installed.",
+                            ),
+                    )
+                    .when_some(shared_host, |el, host| {
+                        el.child(
+                            div()
+                                .truncate()
+                                .text_size(theme.text_size(TextSize::Xs))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(colors.fg_muted)
+                                .child(format!("From {host}:")),
+                        )
+                    })
+                    .child(file_rows)
+                    .when_some(more_button, |el, btn| el.child(btn))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(theme.text_size(TextSize::Xs))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(colors.fg)
+                                    .child(format!("Total: {total_str}")),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("{row_id}-addon-folder")))
+                                    .w_full()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(theme.text_size(TextSize::Xs))
+                                    .text_color(colors.fg_subtle)
+                                    .tooltip(Tooltip::text(full_folder))
+                                    .child(short_folder),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme.text_size(TextSize::Xs))
+                            .text_color(colors.fg_muted)
+                            .child(
+                                "The add-on is separate software with its own licence. \
+                                 It runs on this computer with your permissions.",
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .justify_end()
+                            .gap(px(6.))
+                            .child(
+                                Button::new(
+                                    SharedString::from(format!("{row_id}-consent-cancel")),
+                                    "Cancel",
+                                )
+                                .variant(ButtonVariant::Ghost)
+                                .size(ControlSize::Sm)
+                                .on_click(move |_, _, cx| {
+                                    let _ = weak_cancel.update(cx, |this, cx| {
+                                        this.emit_event(ChatSidebarEvent::CancelAddonInstall);
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                            .child(
+                                // Never take initial keyboard focus here; sole emitter of ConfirmAddonInstall.
+                                Button::new(
+                                    SharedString::from(format!("{row_id}-consent-confirm")),
+                                    "Download and install",
+                                )
+                                .variant(ButtonVariant::Primary)
+                                .size(ControlSize::Sm)
+                                .on_click(move |_, _, cx| {
+                                    let _ = weak_confirm.update(cx, |this, cx| {
+                                        this.emit_event(ChatSidebarEvent::ConfirmAddonInstall {
+                                            agent_id: aid_confirm.clone(),
+                                        });
+                                        cx.notify();
+                                    });
+                                }),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            AddonSetupPhase::Downloading {
+                received_bytes,
+                total_bytes,
+            } => {
+                let progress_text = format_download_progress(received_bytes, total_bytes);
+                let bar = match total_bytes {
+                    Some(t) if t > 0 => {
+                        let ratio = (received_bytes as f64 / t as f64).clamp(0.0, 1.0);
+                        ProgressBar::new(
+                            SharedString::from(format!("{row_id}-dl-bar")),
+                            ratio as f32,
+                        )
+                    }
+                    _ => ProgressBar::indeterminate(SharedString::from(format!("{row_id}-dl-bar"))),
+                };
+                div()
+                    .id(SharedString::from(format!("{row_id}-addon-downloading")))
+                    .p(px(8.))
+                    .rounded(theme.radius(Radius::Sm))
+                    .bg(colors.sunken)
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(bar)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(theme.text_size(TextSize::Xs))
+                                    .text_color(colors.fg_muted)
+                                    .child(progress_text),
+                            )
+                            .child(
+                                Button::new(
+                                    SharedString::from(format!("{row_id}-dl-cancel")),
+                                    "Cancel",
+                                )
+                                .variant(ButtonVariant::Ghost)
+                                .size(ControlSize::Sm)
+                                .on_click(move |_, _, cx| {
+                                    let _ = weak_cancel.update(cx, |this, cx| {
+                                        this.emit_event(ChatSidebarEvent::CancelAddonInstall);
+                                        cx.notify();
+                                    });
+                                }),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            AddonSetupPhase::Starting => div()
+                .id(SharedString::from(format!("{row_id}-addon-starting")))
+                .p(px(8.))
+                .rounded(theme.radius(Radius::Sm))
+                .bg(colors.sunken)
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            Spinner::new(SharedString::from(format!("{row_id}-start-spin")))
+                                .size(IconSize::Sm)
+                                .color(colors.accent),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(theme.text_size(TextSize::Xs))
+                                .text_color(colors.fg)
+                                .child("Files checked. Making sure it starts…"),
+                        ),
+                )
+                .child(
+                    div().flex().flex_row().justify_end().child(
+                        Button::new(
+                            SharedString::from(format!("{row_id}-start-cancel")),
+                            "Cancel",
+                        )
+                        .variant(ButtonVariant::Ghost)
+                        .size(ControlSize::Sm)
+                        .on_click(move |_, _, cx| {
+                            let _ = weak_cancel.update(cx, |this, cx| {
+                                this.emit_event(ChatSidebarEvent::CancelAddonInstall);
+                                cx.notify();
+                            });
+                        }),
+                    ),
+                )
+                .into_any_element(),
+            AddonSetupPhase::Failed { message } => {
+                let clean_msg = sanitize_display_text(&message, max_text, true);
+                div()
+                    .id(SharedString::from(format!("{row_id}-addon-failed")))
+                    .p(px(8.))
+                    .rounded(theme.radius(Radius::Sm))
+                    .bg(colors.sunken)
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(theme.text_size(TextSize::Xs))
+                            .text_color(colors.danger)
+                            .child(clean_msg),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .justify_end()
+                            .gap(px(6.))
+                            .child(
+                                Button::new(
+                                    SharedString::from(format!("{row_id}-fail-close")),
+                                    "Close",
+                                )
+                                .variant(ButtonVariant::Ghost)
+                                .size(ControlSize::Sm)
+                                .on_click(move |_, _, cx| {
+                                    let _ = weak_cancel.update(cx, |this, cx| {
+                                        this.emit_event(ChatSidebarEvent::CancelAddonInstall);
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                            .child(
+                                Button::new(
+                                    SharedString::from(format!("{row_id}-fail-retry")),
+                                    "Try again",
+                                )
+                                .variant(ButtonVariant::Primary)
+                                .size(ControlSize::Sm)
+                                .on_click(move |_, _, cx| {
+                                    let _ = weak_retry.update(cx, |this, cx| {
+                                        this.emit_event(ChatSidebarEvent::PrepareAddonInstall {
+                                            agent_id: aid_retry.clone(),
+                                        });
+                                        cx.notify();
+                                    });
+                                }),
+                            ),
+                    )
+                    .into_any_element()
+            }
+        }
+    }
+
+    fn render_custom_command_form(&self, form_key: &str, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
+        let weak_cancel = cx.entity().downgrade();
+        let weak_save = cx.entity().downgrade();
+        div()
+            .id(SharedString::from(format!(
+                "assistant-custom-form-{form_key}"
+            )))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .p(px(10.))
+            .rounded(theme.radius(Radius::Md))
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.surface)
+            .child(Input::new(&self.custom_name_input).size(ControlSize::Sm))
+            .child(Input::new(&self.custom_exe_input).size(ControlSize::Sm))
+            .child(Input::new(&self.custom_args_input).size(ControlSize::Sm))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(6.))
+                    .child(
+                        Button::new(
+                            SharedString::from(format!("custom-cancel-{form_key}")),
+                            "Cancel",
+                        )
+                        .variant(ButtonVariant::Ghost)
+                        .size(ControlSize::Sm)
+                        .on_click(move |_, _, cx| {
+                            let _ = weak_cancel.update(cx, |this, cx| {
+                                this.custom_form_open = false;
+                                cx.notify();
+                            });
+                        }),
+                    )
+                    .child(
+                        Button::new(
+                            SharedString::from(format!("custom-save-{form_key}")),
+                            "Add",
+                        )
+                        .variant(ButtonVariant::Primary)
+                        .size(ControlSize::Sm)
+                        .on_click(move |_, _, cx| {
+                            let _ = weak_save.update(cx, |this, cx| {
+                                let name = this.custom_name_input.read(cx).text().trim().to_owned();
+                                let exe = this.custom_exe_input.read(cx).text().trim().to_owned();
+                                let args_raw =
+                                    this.custom_args_input.read(cx).text().trim().to_owned();
+                                if name.is_empty() || exe.is_empty() {
+                                    return;
+                                }
+                                let args =
+                                    args_raw.split_whitespace().map(str::to_owned).collect();
+                                this.custom_form_open = false;
+                                this.emit_event(ChatSidebarEvent::SetCustomAgent {
+                                    name,
+                                    executable: exe,
+                                    args,
+                                    env: BTreeMap::new(),
+                                });
+                                cx.notify();
+                            });
+                        }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Adds one child per assistant to `list`, and then "Add assistant…".
     fn render_assistant_rows(
         &self,
         mut list: Stateful<Div>,
         cx: &mut Context<Self>,
         in_settings: bool,
     ) -> impl IntoElement + use<> {
-        let theme = cx.theme();
-        let colors = theme.colors.clone();
+        let (colors, radius_sm, radius_md, text_sm, text_xs) = {
+            let theme = cx.theme();
+            (
+                theme.colors.clone(),
+                theme.radius(Radius::Sm),
+                theme.radius(Radius::Md),
+                theme.text_size(TextSize::Sm),
+                theme.text_size(TextSize::Xs),
+            )
+        };
         let max_text = self.sidebar_limits.max_display_text_bytes;
         let is_connected = matches!(self.connection, AgentConnectionState::Connected { .. });
         let is_connecting = matches!(self.connection, AgentConnectionState::Connecting);
         let selected_id = self.selected_agent_id.clone();
 
         for agent in self.agents_in_row_order() {
+            if !in_settings && !agent.installed {
+                // Keep the choose screen focused on assistants on this computer.
+                continue;
+            }
             let agent_id = agent.id.clone();
             let name = sanitize_display_text(&agent.display_name, 48, false);
             let is_this_selected = selected_id.as_deref() == Some(agent.id.as_str());
             let is_this_connected = is_connected && is_this_selected;
             let is_this_connecting = is_connecting && is_this_selected;
+            let removable =
+                in_settings && is_removable_catalog_agent(agent, &self.catalog_added_ids);
+            let confirming_remove =
+                removable && self.confirm_remove_agent_id.as_deref() == Some(agent.id.as_str());
+
+            let remove_controls = if removable {
+                let weak_rm = cx.entity().downgrade();
+                let weak_cancel_rm = cx.entity().downgrade();
+                let aid_rm = agent_id.clone();
+                if confirming_remove {
+                    Some(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                Button::new(
+                                    SharedString::from(format!("agent-rm-cancel-{}", agent.id)),
+                                    "Cancel",
+                                )
+                                .variant(ButtonVariant::Ghost)
+                                .size(ControlSize::Sm)
+                                .on_click(move |_, _, cx| {
+                                    let _ = weak_cancel_rm.update(cx, |this, cx| {
+                                        this.confirm_remove_agent_id = None;
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                            .child(
+                                Button::new(
+                                    SharedString::from(format!("agent-rm-confirm-{}", agent.id)),
+                                    "Remove?",
+                                )
+                                .variant(ButtonVariant::Danger)
+                                .size(ControlSize::Sm)
+                                .on_click(move |_, _, cx| {
+                                    let _ = weak_rm.update(cx, |this, cx| {
+                                        this.confirm_remove_agent_id = None;
+                                        this.emit_event(ChatSidebarEvent::RemoveAgent {
+                                            agent_id: aid_rm.clone(),
+                                        });
+                                        cx.notify();
+                                    });
+                                }),
+                            ),
+                    )
+                } else {
+                    Some(
+                        div().flex_none().child(
+                            Button::new(
+                                SharedString::from(format!("agent-rm-{}", agent.id)),
+                                "Remove",
+                            )
+                            .variant(ButtonVariant::Ghost)
+                            .size(ControlSize::Sm)
+                            .on_click(move |_, _, cx| {
+                                let _ = weak_rm.update(cx, |this, cx| {
+                                    this.confirm_remove_agent_id = Some(aid_rm.clone());
+                                    cx.notify();
+                                });
+                            }),
+                        ),
+                    )
+                }
+            } else {
+                None
+            };
 
             if agent.installed && agent.acp_supported {
                 let row_id = SharedString::from(format!(
@@ -1275,12 +2772,13 @@ impl ChatSidebarView {
                         .id(row_id)
                         .flex()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap(px(8.))
                         .px(px(10.))
                         .py(px(8.))
-                        .rounded(theme.radius(Radius::Md))
+                        .rounded(radius_md)
                         .border_1()
                         .border_color(if is_this_connected {
                             colors.success
@@ -1298,7 +2796,7 @@ impl ChatSidebarView {
                                 .child(
                                     div()
                                         .truncate()
-                                        .text_size(theme.text_size(TextSize::Sm))
+                                        .text_size(text_sm)
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(colors.fg)
                                         .child(name),
@@ -1315,10 +2813,21 @@ impl ChatSidebarView {
                                     ),
                                 ),
                         )
-                        .child(div().flex_none().child(action)),
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(4.))
+                                .when_some(remove_controls, |el, rm| el.child(rm))
+                                .child(action),
+                        ),
                 );
             } else if agent.installed {
-                let expanded = self.expanded_setup_agent_id.as_deref() == Some(agent.id.as_str());
+                let expanded =
+                    in_settings && self.expanded_setup_agent_id.as_deref() == Some(agent.id.as_str());
                 let row_id = SharedString::from(format!(
                     "assistant-row-{}-{}",
                     if in_settings { "s" } else { "e" },
@@ -1353,19 +2862,27 @@ impl ChatSidebarView {
                     .gap(px(6.))
                     .px(px(10.))
                     .py(px(8.))
-                    .rounded(theme.radius(Radius::Md))
+                    .rounded(radius_md)
                     .border_1()
                     .border_color(colors.border)
                     .bg(colors.surface)
+                    // While choosing, "Set up" sits at the right as "Connect" does.
+                    .when(!in_settings, |el| {
+                        el.flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                    })
                     .child(
                         div()
+                            .when(!in_settings, |el| el.flex_1().min_w_0())
                             .flex()
                             .flex_col()
                             .gap(px(3.))
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(theme.text_size(TextSize::Sm))
+                                    .text_size(text_sm)
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(colors.fg)
                                     .child(name.clone()),
@@ -1374,14 +2891,16 @@ impl ChatSidebarView {
                                 div()
                                     .flex()
                                     .flex_row()
-                                    .child(Badge::new("Needs an add-on").tone(Tone::Warning)),
+                                    .child(Badge::new("Needs setup").tone(Tone::Warning)),
                             )
-                            .child(
-                                div()
-                                    .text_size(theme.text_size(TextSize::Xs))
-                                    .text_color(colors.fg_muted)
-                                    .child("Zinc needs a small add-on to talk to it."),
-                            ),
+                            .when(in_settings, |el| {
+                                el.child(
+                                    div()
+                                        .text_size(text_xs)
+                                        .text_color(colors.fg_muted)
+                                        .child("Zinc needs a small add-on to talk to it."),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -1393,7 +2912,11 @@ impl ChatSidebarView {
                             .child(
                                 Button::new(
                                     SharedString::from(format!("{row_id}-install")),
-                                    "Install add-on",
+                                    if in_settings {
+                                        "Install add-on"
+                                    } else {
+                                        "Set up"
+                                    },
                                 )
                                 .variant(ButtonVariant::Primary)
                                 .size(ControlSize::Sm)
@@ -1407,538 +2930,46 @@ impl ChatSidebarView {
                                     });
                                 }),
                             )
-                            .child(
-                                Button::new(
-                                    SharedString::from(format!("{row_id}-setup")),
-                                    if expanded {
-                                        "Hide steps"
-                                    } else {
-                                        "Set up by hand"
-                                    },
-                                )
-                                .variant(ButtonVariant::Ghost)
-                                .size(ControlSize::Sm)
-                                .on_click(move |_, _, cx| {
-                                    let _ = weak_setup.update(cx, |this, cx| {
-                                        if this.expanded_setup_agent_id.as_deref()
-                                            == Some(aid.as_str())
-                                        {
-                                            this.expanded_setup_agent_id = None;
+                            .when(in_settings, |el| {
+                                el.child(
+                                    Button::new(
+                                        SharedString::from(format!("{row_id}-setup")),
+                                        if expanded {
+                                            "Hide steps"
                                         } else {
-                                            this.expanded_setup_agent_id = Some(aid.clone());
-                                        }
-                                        cx.notify();
-                                    });
-                                }),
-                            ),
+                                            "Set up by hand"
+                                        },
+                                    )
+                                    .variant(ButtonVariant::Ghost)
+                                    .size(ControlSize::Sm)
+                                    .on_click(move |_, _, cx| {
+                                        let _ = weak_setup.update(cx, |this, cx| {
+                                            if this.expanded_setup_agent_id.as_deref()
+                                                == Some(aid.as_str())
+                                            {
+                                                this.expanded_setup_agent_id = None;
+                                            } else {
+                                                this.expanded_setup_agent_id = Some(aid.clone());
+                                            }
+                                            cx.notify();
+                                        });
+                                    }),
+                                )
+                            })
+                            .when_some(remove_controls, |el, rm| el.child(rm)),
                     );
                 if let Some(setup) = active_setup {
-                    let weak_cancel = cx.entity().downgrade();
-                    let weak_confirm = cx.entity().downgrade();
-                    let weak_retry = cx.entity().downgrade();
-                    let weak_expand_files = cx.entity().downgrade();
-                    let aid_confirm = agent.id.clone();
-                    let aid_retry = agent.id.clone();
-                    let width_f32: f32 = self.sidebar_width.into();
-                    let path_chars = if width_f32 < 310. { 26 } else { 36 };
-                    let panel = match setup.phase {
-                        AddonSetupPhase::Checking => div()
-                            .id(SharedString::from(format!("{row_id}-addon-checking")))
-                            .p(px(8.))
-                            .rounded(theme.radius(Radius::Sm))
-                            .bg(colors.sunken)
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(
-                                        Spinner::new(SharedString::from(format!(
-                                            "{row_id}-check-spin"
-                                        )))
-                                        .size(IconSize::Sm)
-                                        .color(colors.accent),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_size(theme.text_size(TextSize::Xs))
-                                            .text_color(colors.fg)
-                                            .child("Checking what is needed…"),
-                                    ),
-                            )
-                            .child(
-                                div().flex().flex_row().justify_end().child(
-                                    Button::new(
-                                        SharedString::from(format!("{row_id}-check-cancel")),
-                                        "Cancel",
-                                    )
-                                    .variant(ButtonVariant::Ghost)
-                                    .size(ControlSize::Sm)
-                                    .on_click(
-                                        move |_, _, cx| {
-                                            let _ = weak_cancel.update(cx, |this, cx| {
-                                                this.emit_event(
-                                                    ChatSidebarEvent::CancelAddonInstall,
-                                                );
-                                                cx.notify();
-                                            });
-                                        },
-                                    ),
-                                ),
-                            )
-                            .into_any_element(),
-                        AddonSetupPhase::Consent {
-                            items,
-                            total_bytes,
-                            folder,
-                        } => {
-                            let show_all = self.addon_list_expanded || items.len() <= 6;
-                            let visible = if show_all {
-                                items.len()
-                            } else {
-                                6.min(items.len())
-                            };
-                            let hidden = items.len().saturating_sub(visible);
-                            let shared_host = items
-                                .first()
-                                .map(|it| sanitize_display_text(&it.host, 64, false))
-                                .filter(|h| !h.is_empty())
-                                .filter(|h| {
-                                    items
-                                        .iter()
-                                        .all(|it| sanitize_display_text(&it.host, 64, false) == *h)
-                                });
-                            let mut file_rows = div()
-                                .w_full()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.))
-                                .pl(px(6.))
-                                .pr(px(8.))
-                                .py(px(4.))
-                                .rounded(theme.radius(Radius::Sm))
-                                .bg(colors.surface)
-                                .border_1()
-                                .border_color(colors.border);
-                            for (fi, item) in items.iter().take(visible).enumerate() {
-                                let fname = sanitize_display_text(&item.name, 96, false);
-                                let fver = sanitize_display_text(&item.version, 32, false);
-                                let fhost = sanitize_display_text(&item.host, 64, false);
-                                let fsize = item
-                                    .bytes
-                                    .map(format_bytes_human)
-                                    .unwrap_or_else(|| "size unknown".to_owned());
-                                let is_bun = fname == "Bun";
-                                file_rows = file_rows.child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .flex()
-                                        .flex_col()
-                                        .when(fi > 0, |el| {
-                                            el.pt(px(2.)).border_t_1().border_color(colors.border)
-                                        })
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_row()
-                                                .items_baseline()
-                                                .gap(px(6.))
-                                                .child(
-                                                    div()
-                                                        .min_w_0()
-                                                        .truncate()
-                                                        .text_size(theme.text_size(TextSize::Xs))
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(colors.fg)
-                                                        .child(fname),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_none()
-                                                        .text_size(theme.text_size(TextSize::Xs))
-                                                        .text_color(colors.fg_subtle)
-                                                        .child(fver),
-                                                )
-                                                .child(div().flex_1())
-                                                .child(
-                                                    div()
-                                                        .flex_none()
-                                                        .text_size(theme.text_size(TextSize::Xs))
-                                                        .text_color(colors.fg_muted)
-                                                        .child(fsize),
-                                                ),
-                                        )
-                                        .when(shared_host.is_none(), |el| {
-                                            el.child(
-                                                div()
-                                                    .truncate()
-                                                    .text_size(theme.text_size(TextSize::Xs))
-                                                    .text_color(colors.fg_subtle)
-                                                    .child(fhost),
-                                            )
-                                        })
-                                        .when(is_bun, |el| {
-                                            el.child(
-                                                div()
-                                                    .text_size(theme.text_size(TextSize::Xs))
-                                                    .text_color(colors.fg_muted)
-                                                    .child("runs the add-on; used only by Zinc"),
-                                            )
-                                        }),
-                                );
-                            }
-                            let more_button = if hidden > 0
-                                || (self.addon_list_expanded && items.len() > 6)
-                            {
-                                let label = if hidden > 0 {
-                                    format!("and {hidden} more")
-                                } else {
-                                    "Show fewer".to_owned()
-                                };
-                                Some(
-                                    div().flex().flex_row().child(
-                                        Button::new(
-                                            SharedString::from(format!("{row_id}-more-files")),
-                                            label,
-                                        )
-                                        .variant(ButtonVariant::Link)
-                                        .size(ControlSize::Sm)
-                                        .on_click(
-                                            move |_, _, cx| {
-                                                let _ = weak_expand_files.update(cx, |this, cx| {
-                                                    this.addon_list_expanded =
-                                                        !this.addon_list_expanded;
-                                                    cx.notify();
-                                                });
-                                            },
-                                        ),
-                                    ),
-                                )
-                            } else {
-                                None
-                            };
-                            let total_str = total_bytes
-                                .map(format_bytes_human)
-                                .unwrap_or_else(|| "size unknown".to_owned());
-                            let full_folder = sanitize_display_text(&folder, 512, false);
-                            let short_folder = truncate_middle_path(&full_folder, path_chars);
-                            div()
-                                .id(SharedString::from(format!("{row_id}-addon-consent")))
-                                .p(px(8.))
-                                .rounded(theme.radius(Radius::Sm))
-                                .bg(colors.sunken)
-                                .flex()
-                                .flex_col()
-                                .gap(px(5.))
-                                .child(
-                                    div()
-                                        .text_size(theme.text_size(TextSize::Xs))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(colors.fg)
-                                        .child(format!("Install the {name} add-on?")),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(theme.text_size(TextSize::Xs))
-                                        .text_color(colors.fg_muted)
-                                        .child(
-                                            "Zinc will download these files and keep them in its \
-                                             own folder. Each file is checked against the checksum \
-                                             its publisher lists. If one does not match, nothing \
-                                             is installed.",
-                                        ),
-                                )
-                                .when_some(shared_host, |el, host| {
-                                    el.child(
-                                        div()
-                                            .truncate()
-                                            .text_size(theme.text_size(TextSize::Xs))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(colors.fg_muted)
-                                            .child(format!("From {host}:")),
-                                    )
-                                })
-                                .child(file_rows)
-                                .when_some(more_button, |el, btn| el.child(btn))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(2.))
-                                        .child(
-                                            div()
-                                                .text_size(theme.text_size(TextSize::Xs))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(colors.fg)
-                                                .child(format!("Total: {total_str}")),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "{row_id}-addon-folder"
-                                                )))
-                                                .w_full()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_size(theme.text_size(TextSize::Xs))
-                                                .text_color(colors.fg_subtle)
-                                                .tooltip(Tooltip::text(full_folder))
-                                                .child(short_folder),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(theme.text_size(TextSize::Xs))
-                                        .text_color(colors.fg_muted)
-                                        .child(
-                                            "The add-on is separate software with its own licence. \
-                                             It runs on this computer with your permissions.",
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .justify_end()
-                                        .gap(px(6.))
-                                        .child(
-                                            Button::new(
-                                                SharedString::from(format!(
-                                                    "{row_id}-consent-cancel"
-                                                )),
-                                                "Cancel",
-                                            )
-                                            .variant(ButtonVariant::Ghost)
-                                            .size(ControlSize::Sm)
-                                            .on_click(
-                                                move |_, _, cx| {
-                                                    let _ = weak_cancel.update(cx, |this, cx| {
-                                                        this.emit_event(
-                                                            ChatSidebarEvent::CancelAddonInstall,
-                                                        );
-                                                        cx.notify();
-                                                    });
-                                                },
-                                            ),
-                                        )
-                                        .child(
-                                            // Never take initial keyboard focus here; sole emitter of ConfirmAddonInstall.
-                                            Button::new(
-                                                SharedString::from(format!(
-                                                    "{row_id}-consent-confirm"
-                                                )),
-                                                "Download and install",
-                                            )
-                                            .variant(ButtonVariant::Primary)
-                                            .size(ControlSize::Sm)
-                                            .on_click(
-                                                move |_, _, cx| {
-                                                    let _ = weak_confirm.update(cx, |this, cx| {
-                                                        this.emit_event(
-                                                            ChatSidebarEvent::ConfirmAddonInstall {
-                                                                agent_id: aid_confirm.clone(),
-                                                            },
-                                                        );
-                                                        cx.notify();
-                                                    });
-                                                },
-                                            ),
-                                        ),
-                                )
-                                .into_any_element()
-                        }
-                        AddonSetupPhase::Downloading {
-                            received_bytes,
-                            total_bytes,
-                        } => {
-                            let progress_text =
-                                format_download_progress(received_bytes, total_bytes);
-                            let bar = match total_bytes {
-                                Some(t) if t > 0 => {
-                                    let ratio = (received_bytes as f64 / t as f64).clamp(0.0, 1.0);
-                                    ProgressBar::new(
-                                        SharedString::from(format!("{row_id}-dl-bar")),
-                                        ratio as f32,
-                                    )
-                                }
-                                _ => ProgressBar::indeterminate(SharedString::from(format!(
-                                    "{row_id}-dl-bar"
-                                ))),
-                            };
-                            div()
-                                .id(SharedString::from(format!("{row_id}-addon-downloading")))
-                                .p(px(8.))
-                                .rounded(theme.radius(Radius::Sm))
-                                .bg(colors.sunken)
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.))
-                                .child(bar)
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(6.))
-                                        .child(
-                                            div()
-                                                .text_size(theme.text_size(TextSize::Xs))
-                                                .text_color(colors.fg_muted)
-                                                .child(progress_text),
-                                        )
-                                        .child(
-                                            Button::new(
-                                                SharedString::from(format!("{row_id}-dl-cancel")),
-                                                "Cancel",
-                                            )
-                                            .variant(ButtonVariant::Ghost)
-                                            .size(ControlSize::Sm)
-                                            .on_click(
-                                                move |_, _, cx| {
-                                                    let _ = weak_cancel.update(cx, |this, cx| {
-                                                        this.emit_event(
-                                                            ChatSidebarEvent::CancelAddonInstall,
-                                                        );
-                                                        cx.notify();
-                                                    });
-                                                },
-                                            ),
-                                        ),
-                                )
-                                .into_any_element()
-                        }
-                        AddonSetupPhase::Starting => div()
-                            .id(SharedString::from(format!("{row_id}-addon-starting")))
-                            .p(px(8.))
-                            .rounded(theme.radius(Radius::Sm))
-                            .bg(colors.sunken)
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(
-                                        Spinner::new(SharedString::from(format!(
-                                            "{row_id}-start-spin"
-                                        )))
-                                        .size(IconSize::Sm)
-                                        .color(colors.accent),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_size(theme.text_size(TextSize::Xs))
-                                            .text_color(colors.fg)
-                                            .child("Files checked. Making sure it starts…"),
-                                    ),
-                            )
-                            .child(
-                                div().flex().flex_row().justify_end().child(
-                                    Button::new(
-                                        SharedString::from(format!("{row_id}-start-cancel")),
-                                        "Cancel",
-                                    )
-                                    .variant(ButtonVariant::Ghost)
-                                    .size(ControlSize::Sm)
-                                    .on_click(
-                                        move |_, _, cx| {
-                                            let _ = weak_cancel.update(cx, |this, cx| {
-                                                this.emit_event(
-                                                    ChatSidebarEvent::CancelAddonInstall,
-                                                );
-                                                cx.notify();
-                                            });
-                                        },
-                                    ),
-                                ),
-                            )
-                            .into_any_element(),
-                        AddonSetupPhase::Failed { message } => {
-                            let clean_msg = sanitize_display_text(&message, max_text, true);
-                            div()
-                                .id(SharedString::from(format!("{row_id}-addon-failed")))
-                                .p(px(8.))
-                                .rounded(theme.radius(Radius::Sm))
-                                .bg(colors.sunken)
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.))
-                                .child(
-                                    div()
-                                        .text_size(theme.text_size(TextSize::Xs))
-                                        .text_color(colors.danger)
-                                        .child(clean_msg),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .justify_end()
-                                        .gap(px(6.))
-                                        .child(
-                                            Button::new(
-                                                SharedString::from(format!("{row_id}-fail-close")),
-                                                "Close",
-                                            )
-                                            .variant(ButtonVariant::Ghost)
-                                            .size(ControlSize::Sm)
-                                            .on_click(
-                                                move |_, _, cx| {
-                                                    let _ = weak_cancel.update(cx, |this, cx| {
-                                                        this.emit_event(
-                                                            ChatSidebarEvent::CancelAddonInstall,
-                                                        );
-                                                        cx.notify();
-                                                    });
-                                                },
-                                            ),
-                                        )
-                                        .child(
-                                            Button::new(
-                                                SharedString::from(format!("{row_id}-fail-retry")),
-                                                "Try again",
-                                            )
-                                            .variant(ButtonVariant::Primary)
-                                            .size(ControlSize::Sm)
-                                            .on_click(
-                                                move |_, _, cx| {
-                                                    let _ = weak_retry.update(cx, |this, cx| {
-                                                        this.emit_event(
-                                                            ChatSidebarEvent::PrepareAddonInstall {
-                                                                agent_id: aid_retry.clone(),
-                                                            },
-                                                        );
-                                                        cx.notify();
-                                                    });
-                                                },
-                                            ),
-                                        ),
-                                )
-                                .into_any_element()
-                        }
-                    };
-                    card = card.child(panel);
+                    card = card.child(
+                        div()
+                            .w_full()
+                            .child(self.render_addon_setup_panel(setup, &name, &row_id, cx)),
+                    );
                 }
                 if expanded {
                     card = card.child(
                         div()
                             .p(px(8.))
-                            .rounded(theme.radius(Radius::Sm))
+                            .rounded(radius_sm)
                             .bg(colors.warning_subtle)
                             .flex()
                             .flex_col()
@@ -1956,7 +2987,7 @@ impl ChatSidebarView {
                                     )
                                     .child(
                                         div()
-                                            .text_size(theme.text_size(TextSize::Xs))
+                                            .text_size(text_xs)
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(colors.warning)
                                             .child("Set up instructions"),
@@ -1964,14 +2995,14 @@ impl ChatSidebarView {
                             )
                             .child(
                                 div()
-                                    .text_size(theme.text_size(TextSize::Xs))
+                                    .text_size(text_xs)
                                     .text_color(colors.fg)
                                     .child(steps),
                             )
                             .when_some(url, |el, u| {
                                 el.child(
                                     div()
-                                        .text_size(theme.text_size(TextSize::Xs))
+                                        .text_size(text_xs)
                                         .text_color(colors.fg_muted)
                                         .child(u),
                                 )
@@ -1989,21 +3020,21 @@ impl ChatSidebarView {
                         .gap(px(8.))
                         .px(px(10.))
                         .py(px(6.))
-                        .rounded(theme.radius(Radius::Md))
+                        .rounded(radius_md)
                         .bg(colors.sunken)
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_size(theme.text_size(TextSize::Sm))
+                                .text_size(text_sm)
                                 .text_color(colors.fg_subtle)
                                 .child(name),
                         )
                         .child(
                             div()
                                 .flex_none()
-                                .text_size(theme.text_size(TextSize::Xs))
+                                .text_size(text_xs)
                                 .text_color(colors.fg_subtle)
                                 .child("Not installed"),
                         ),
@@ -2011,108 +3042,25 @@ impl ChatSidebarView {
             }
         }
 
-        // Last row: custom command trigger + inline form.
-        let weak_toggle_custom = cx.entity().downgrade();
+        // Last row: open the "Add assistant" catalog page.
+        let weak_catalog = cx.entity().downgrade();
         let form_key = if in_settings { "s" } else { "e" };
         list = list.child(
             Button::new(
-                SharedString::from(format!("assistant-add-custom-{form_key}")),
-                "Add another assistant…",
+                SharedString::from(format!("assistant-add-catalog-{form_key}")),
+                "Add assistant…",
             )
             .variant(ButtonVariant::Ghost)
             .size(ControlSize::Sm)
             .icon(IconName::Plus)
             .on_click(move |_, _, cx| {
-                let _ = weak_toggle_custom.update(cx, |this, cx| {
-                    this.custom_form_open = !this.custom_form_open;
+                let _ = weak_catalog.update(cx, |this, cx| {
+                    this.settings_open = false;
+                    this.emit_event(ChatSidebarEvent::OpenCatalog);
                     cx.notify();
                 });
             }),
         );
-
-        if self.custom_form_open {
-            let weak_cancel = cx.entity().downgrade();
-            let weak_save = cx.entity().downgrade();
-            list = list.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "assistant-custom-form-{form_key}"
-                    )))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .p(px(10.))
-                    .rounded(theme.radius(Radius::Md))
-                    .border_1()
-                    .border_color(colors.border)
-                    .bg(colors.surface)
-                    .child(Input::new(&self.custom_name_input).size(ControlSize::Sm))
-                    .child(Input::new(&self.custom_exe_input).size(ControlSize::Sm))
-                    .child(Input::new(&self.custom_args_input).size(ControlSize::Sm))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .justify_end()
-                            .gap(px(6.))
-                            .child(
-                                Button::new(
-                                    SharedString::from(format!("custom-cancel-{form_key}")),
-                                    "Cancel",
-                                )
-                                .variant(ButtonVariant::Ghost)
-                                .size(ControlSize::Sm)
-                                .on_click(move |_, _, cx| {
-                                    let _ = weak_cancel.update(cx, |this, cx| {
-                                        this.custom_form_open = false;
-                                        cx.notify();
-                                    });
-                                }),
-                            )
-                            .child(
-                                Button::new(
-                                    SharedString::from(format!("custom-save-{form_key}")),
-                                    "Add",
-                                )
-                                .variant(ButtonVariant::Primary)
-                                .size(ControlSize::Sm)
-                                .on_click(move |_, _, cx| {
-                                    let _ = weak_save.update(cx, |this, cx| {
-                                        let name = this
-                                            .custom_name_input
-                                            .read(cx)
-                                            .text()
-                                            .trim()
-                                            .to_owned();
-                                        let exe =
-                                            this.custom_exe_input.read(cx).text().trim().to_owned();
-                                        let args_raw = this
-                                            .custom_args_input
-                                            .read(cx)
-                                            .text()
-                                            .trim()
-                                            .to_owned();
-                                        if name.is_empty() || exe.is_empty() {
-                                            return;
-                                        }
-                                        let args = args_raw
-                                            .split_whitespace()
-                                            .map(str::to_owned)
-                                            .collect();
-                                        this.custom_form_open = false;
-                                        this.emit_event(ChatSidebarEvent::SetCustomAgent {
-                                            name,
-                                            executable: exe,
-                                            args,
-                                            env: BTreeMap::new(),
-                                        });
-                                        cx.notify();
-                                    });
-                                }),
-                            ),
-                    ),
-            );
-        }
 
         list
     }
@@ -2120,18 +3068,44 @@ impl ChatSidebarView {
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let colors = theme.colors.clone();
-        let (dot_color, status_tip): (_, SharedString) = match &self.connection {
-            AgentConnectionState::Disconnected => {
-                (colors.fg_subtle.opacity(0.6), "Disconnected".into())
+        let waiting = self.waiting_for_user();
+        let working_live = waiting.is_none() && self.should_show_working_row();
+        let (dot_color, status_tip): (_, SharedString) = if let Some(wait) = waiting {
+            (colors.warning, wait.into())
+        } else if working_live {
+            let label = self
+                .working_status_text(cx)
+                .unwrap_or_else(|| "Working…".to_owned());
+            (colors.accent, label.into())
+        } else {
+            match &self.connection {
+                AgentConnectionState::Disconnected => {
+                    (colors.fg_subtle.opacity(0.6), "Disconnected".into())
+                }
+                AgentConnectionState::Connecting => (colors.accent, "Connecting…".into()),
+                AgentConnectionState::Connected { agent_name, .. } => {
+                    let name = sanitize_display_text(agent_name, 48, false);
+                    (colors.success, format!("Connected to {name}").into())
+                }
+                AgentConnectionState::Error { message } => {
+                    let msg = sanitize_display_text(message, 120, false);
+                    (colors.danger, format!("Error: {msg}").into())
+                }
             }
-            AgentConnectionState::Connecting => (colors.accent, "Connecting…".into()),
-            AgentConnectionState::Connected { agent_name, .. } => {
-                let name = sanitize_display_text(agent_name, 48, false);
-                (colors.success, format!("Connected to {name}").into())
-            }
-            AgentConnectionState::Error { message } => {
-                let msg = sanitize_display_text(message, 120, false);
-                (colors.danger, format!("Error: {msg}").into())
+        };
+        let status_dot = {
+            let dot = div()
+                .id("sidebar-status-dot")
+                .size(px(8.))
+                .rounded_full()
+                .bg(dot_color)
+                .tooltip(Tooltip::text(status_tip));
+            if working_live {
+                Pulse::new("sidebar-status-pulse")
+                    .child(dot)
+                    .into_any_element()
+            } else {
+                dot.into_any_element()
             }
         };
         let weak_new = cx.entity().downgrade();
@@ -2140,6 +3114,7 @@ impl ChatSidebarView {
 
         div()
             .id("sidebar-header")
+            .relative()
             .flex_none()
             .flex()
             .flex_row()
@@ -2163,14 +3138,7 @@ impl ChatSidebarView {
                             .text_color(colors.fg)
                             .child("AI Chat"),
                     )
-                    .child(
-                        div()
-                            .id("sidebar-status-dot")
-                            .size(px(8.))
-                            .rounded_full()
-                            .bg(dot_color)
-                            .tooltip(Tooltip::text(status_tip)),
-                    ),
+                    .child(status_dot),
             )
             .child(
                 div()
@@ -2219,6 +3187,17 @@ impl ChatSidebarView {
                             }),
                     ),
             )
+            .when(working_live, |el| {
+                el.child(
+                    div()
+                        .id("sidebar-header-progress-wrap")
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .child(header_progress(cx)),
+                )
+            })
     }
 
     fn render_privacy_notice(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2276,6 +3255,824 @@ impl ChatSidebarView {
                 .action(action),
             )
             .into_any_element()
+    }
+
+    fn render_pending_changes(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        if self.pending_changes.is_empty() {
+            return div().into_any_element();
+        }
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
+        let max_text = self.sidebar_limits.max_display_text_bytes;
+        let max_val = self.sidebar_limits.max_proposal_body_bytes.min(4096);
+        let width_f32: f32 = self.sidebar_width.into();
+        let chars_per_line = if width_f32 < 310. {
+            30
+        } else if width_f32 < 400. {
+            40
+        } else {
+            54
+        };
+
+        let total = self.pending_changes.len();
+        let has_destructive = self.pending_changes.iter().any(|c| c.destructive);
+        let unanswered_count = self
+            .pending_changes
+            .iter()
+            .filter(|c| !self.pending_change_answers.contains_key(&c.id))
+            .count();
+        let current_ix = self
+            .pending_changes
+            .iter()
+            .position(|c| !self.pending_change_answers.contains_key(&c.id))
+            .unwrap_or(0);
+        let change = &self.pending_changes[current_ix];
+        let change_id = change.id.clone();
+        let title = sanitize_display_text(&change.title, max_text, false);
+        let destructive = change.destructive;
+        let already_answered = self.pending_change_answers.get(&change.id).copied();
+
+        let mut details_col = div()
+            .id(SharedString::from(format!(
+                "change-card-details-{}",
+                change.id
+            )))
+            .w_full()
+            .min_w_0()
+            .max_h(px(160.))
+            .track_scroll(&self.change_details_scroll)
+            .overflow_y_scroll()
+            .pr(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(5.));
+
+        for (d_ix, (raw_label, raw_value)) in change.details.iter().enumerate() {
+            let label = sanitize_display_text(raw_label, max_text.min(120), false);
+            let value = sanitize_display_text(raw_value, max_val, true);
+            let key = (change.id.clone(), d_ix);
+            let expanded = self.expanded_change_details.contains(&key);
+            let (truncated, is_long) = truncate_detail_lines(&value, 6, chars_per_line);
+            let shown_value = if expanded { value } else { truncated };
+            let weak_toggle = cx.entity().downgrade();
+            let toggle_key = key.clone();
+
+            details_col = details_col.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .child(
+                        div()
+                            .text_size(theme.text_size(TextSize::Xs))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(colors.fg_muted)
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(theme.text_size(TextSize::Xs))
+                            .text_color(colors.fg)
+                            .child(shown_value),
+                    )
+                    .when(is_long || expanded, |el| {
+                        el.child(
+                            div().flex().flex_row().child(
+                                Button::new(
+                                    SharedString::from(format!(
+                                        "change-more-{}-{d_ix}",
+                                        change.id
+                                    )),
+                                    if expanded { "Show less" } else { "Show more" },
+                                )
+                                .variant(ButtonVariant::Link)
+                                .size(ControlSize::Sm)
+                                .on_click(move |_, _, cx| {
+                                    let _ = weak_toggle.update(cx, |this, cx| {
+                                        if !this.expanded_change_details.remove(&toggle_key) {
+                                            this.expanded_change_details
+                                                .insert(toggle_key.clone());
+                                        }
+                                        cx.notify();
+                                    });
+                                }),
+                            ),
+                        )
+                    }),
+            );
+        }
+
+        let actions = if let Some(allowed) = already_answered {
+            div()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .justify_end()
+                .child(
+                    div()
+                        .text_size(theme.text_size(TextSize::Xs))
+                        .text_color(colors.fg_muted)
+                        .child(if allowed {
+                            "Allowed — waiting…"
+                        } else {
+                            "Not allowed — waiting…"
+                        }),
+                )
+                .into_any_element()
+        } else {
+            let weak_deny = cx.entity().downgrade();
+            let weak_allow = cx.entity().downgrade();
+            let weak_all = cx.entity().downgrade();
+            let id_deny = change_id.clone();
+            let id_allow = change_id.clone();
+            div()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .justify_end()
+                .gap(px(6.))
+                .child(
+                    Button::new(
+                        SharedString::from(format!("change-deny-{}", change.id)),
+                        "Don't allow",
+                    )
+                    .variant(ButtonVariant::Ghost)
+                    .size(ControlSize::Sm)
+                    .on_click(move |_, _, cx| {
+                        let _ = weak_deny.update(cx, |this, cx| {
+                            this.answer_change(&id_deny, false, cx);
+                        });
+                    }),
+                )
+                .when(!has_destructive && unanswered_count > 1, |el| {
+                    el.child(
+                        Button::new("change-allow-all", "Allow all")
+                            .variant(ButtonVariant::Secondary)
+                            .size(ControlSize::Sm)
+                            .on_click(move |_, _, cx| {
+                                let _ = weak_all.update(cx, |this, cx| {
+                                    this.answer_all_changes_allow(cx);
+                                });
+                            }),
+                    )
+                })
+                .child(
+                    Button::new(
+                        SharedString::from(format!("change-allow-{}", change.id)),
+                        "Allow",
+                    )
+                    .variant(if destructive {
+                        ButtonVariant::Danger
+                    } else {
+                        ButtonVariant::Primary
+                    })
+                    .size(ControlSize::Sm)
+                    .on_click(move |_, _, cx| {
+                        let _ = weak_allow.update(cx, |this, cx| {
+                            this.answer_change(&id_allow, true, cx);
+                        });
+                    }),
+                )
+                .into_any_element()
+        };
+
+        div()
+            .id("sidebar-changes-section")
+            .flex_none()
+            .px(px(8.))
+            .pb(px(6.))
+            .child(
+                div()
+                    .id(SharedString::from(format!("change-card-{}", change.id)))
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .p(px(10.))
+                    .rounded(theme.radius(Radius::Lg))
+                    .border_1()
+                    .border_color(if destructive {
+                        colors.danger.opacity(0.65)
+                    } else {
+                        colors.border_strong
+                    })
+                    .bg(colors.surface)
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        Icon::new(IconName::Shield)
+                                            .size(IconSize::Sm)
+                                            .color(if destructive {
+                                                colors.danger
+                                            } else {
+                                                colors.accent
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(theme.text_size(TextSize::Xs))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(colors.fg)
+                                            .child(title),
+                                    ),
+                            )
+                            .when(total > 1, |el| {
+                                el.child(
+                                    div().flex_none().child(
+                                        Badge::new(format!("{} of {total}", current_ix + 1))
+                                            .tone(Tone::Neutral),
+                                    ),
+                                )
+                            }),
+                    )
+                    .when(destructive, |el| {
+                        el.child(
+                            div()
+                                .flex_none()
+                                .text_size(theme.text_size(TextSize::Xs))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(colors.danger)
+                                .child("This removes or replaces something."),
+                        )
+                    })
+                    .when(!change.details.is_empty(), |el| {
+                        let sb = render_chat_scrollbar(
+                            SharedString::from(format!("change-sb-{}", change.id)),
+                            ScrollTarget::from(&self.change_details_scroll),
+                            window,
+                            cx,
+                        );
+                        el.child(
+                            div()
+                                .relative()
+                                .w_full()
+                                .min_w_0()
+                                .child(details_col)
+                                .child(sb),
+                        )
+                    })
+                    .child(actions),
+            )
+            .into_any_element()
+    }
+
+    /// Leaves the list and starts a chat with an assistant that was added from it.
+    pub fn connect_from_catalog(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.emit_event(ChatSidebarEvent::CloseCatalog);
+        self.emit_event(ChatSidebarEvent::ConnectAgent {
+            agent_id: id.to_owned(),
+        });
+        cx.notify();
+    }
+
+    fn render_sign_in_card(&self, sign_in: &SignInView, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
+        let max_text = self.sidebar_limits.max_display_text_bytes;
+        let agent_name = sanitize_display_text(&sign_in.agent_name, 48, false);
+        let error = sign_in
+            .error
+            .as_deref()
+            .map(|e| sanitize_display_text(e, max_text, true));
+        let waiting = sign_in.waiting;
+
+        let mut methods_col = div().flex().flex_col().gap(px(6.));
+        for method in &sign_in.methods {
+            let method_id = method.id.clone();
+            let mname = sanitize_display_text(&method.name, 96, false);
+            let mdesc = method
+                .description
+                .as_deref()
+                .map(|d| sanitize_display_text(d, max_text, true))
+                .filter(|d| !d.is_empty());
+            let weak_sign_in = cx.entity().downgrade();
+            methods_col = methods_col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        Button::new(
+                            SharedString::from(format!("signin-method-{}", method.id)),
+                            mname,
+                        )
+                        .variant(ButtonVariant::Primary)
+                        .size(ControlSize::Sm)
+                        .on_click(move |_, _, cx| {
+                            let _ = weak_sign_in.update(cx, |this, cx| {
+                                this.emit_event(ChatSidebarEvent::SignIn {
+                                    method_id: method_id.clone(),
+                                });
+                                cx.notify();
+                            });
+                        }),
+                    )
+                    .when_some(mdesc, |el, d| {
+                        el.child(
+                            div()
+                                .text_size(theme.text_size(TextSize::Xs))
+                                .text_color(colors.fg_muted)
+                                .child(d),
+                        )
+                    }),
+            );
+        }
+
+        div()
+            .id("sidebar-sign-in-wrap")
+            .flex_none()
+            .px(px(8.))
+            .pb(px(8.))
+            .pt(px(2.))
+            .child(
+                div()
+                    .id("sidebar-sign-in-card")
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .p(px(10.))
+                    .rounded(theme.radius(Radius::Lg))
+                    .border_1()
+                    .border_color(colors.border_strong)
+                    .bg(colors.surface)
+                    .child(
+                        div()
+                            .text_size(theme.text_size(TextSize::Sm))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(colors.fg)
+                            .child(format!("Sign in to {agent_name}")),
+                    )
+                    .when(waiting, |el| {
+                        el.child(
+                            div()
+                                .id("sidebar-sign-in-waiting")
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    Spinner::new("sidebar-sign-in-spinner")
+                                        .style(SpinnerStyle::Ring)
+                                        .size(IconSize::Sm)
+                                        .color(colors.accent),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(theme.text_size(TextSize::Xs))
+                                        .text_color(colors.fg_muted)
+                                        .child("Finish signing in, then come back here."),
+                                ),
+                        )
+                    })
+                    .when_some(error.filter(|_| !waiting), |el, err| {
+                        el.child(
+                            div()
+                                .id("sidebar-sign-in-error")
+                                .text_size(theme.text_size(TextSize::Xs))
+                                .text_color(colors.danger)
+                                .child(err),
+                        )
+                    })
+                    .map(|el| {
+                        if !waiting {
+                            return el.child(methods_col);
+                        }
+                        let weak_cancel = cx.entity().downgrade();
+                        el.child(
+                            div().flex().flex_row().justify_end().child(
+                                Button::new("sidebar-sign-in-cancel", "Cancel")
+                                    .variant(ButtonVariant::Secondary)
+                                    .size(ControlSize::Sm)
+                                    .on_click(move |_, _, cx| {
+                                        let _ = weak_cancel.update(cx, |this, cx| {
+                                            this.emit_event(ChatSidebarEvent::DisconnectAgent);
+                                            cx.notify();
+                                        });
+                                    }),
+                            ),
+                        )
+                    }),
+            )
+    }
+
+    fn render_catalog_overlay(
+        &self,
+        catalog: &CatalogView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (colors, radius_md, text_sm, text_xs) = {
+            let theme = cx.theme();
+            (
+                theme.colors.clone(),
+                theme.radius(Radius::Md),
+                theme.text_size(TextSize::Sm),
+                theme.text_size(TextSize::Xs),
+            )
+        };
+        let max_text = self.sidebar_limits.max_display_text_bytes;
+        let weak_back = cx.entity().downgrade();
+        let weak_retry = cx.entity().downgrade();
+        let weak_toggle_cmd = cx.entity().downgrade();
+        let query = self.catalog_search_input.read(cx).text().to_owned();
+
+        let top_bar = div()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .h(px(36.))
+            .px(px(8.))
+            .border_b_1()
+            .border_color(colors.border)
+            .child(
+                Button::new("sidebar-catalog-back", "Back")
+                    .variant(ButtonVariant::Ghost)
+                    .size(ControlSize::Sm)
+                    .icon(IconName::ArrowLeft)
+                    .on_click(move |_, _, cx| {
+                        let _ = weak_back.update(cx, |this, cx| {
+                            this.emit_event(ChatSidebarEvent::CloseCatalog);
+                            cx.notify();
+                        });
+                    }),
+            )
+            .child(
+                div()
+                    .text_size(text_xs)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(colors.fg)
+                    .child("Add assistant"),
+            );
+
+        let search_bar = div()
+            .flex_none()
+            .px(px(10.))
+            .pt(px(8.))
+            .pb(px(6.))
+            .child(Input::new(&self.catalog_search_input).size(ControlSize::Sm));
+
+        let body = match catalog {
+            CatalogView::Loading => div()
+                .id("sidebar-catalog-loading")
+                .flex_1()
+                .min_h(px(0.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(8.))
+                .p(px(16.))
+                .child(
+                    Spinner::new("sidebar-catalog-spinner")
+                        .style(SpinnerStyle::Ring)
+                        .size(IconSize::Md)
+                        .color(colors.accent),
+                )
+                .child(
+                    div()
+                        .text_size(text_xs)
+                        .text_color(colors.fg_muted)
+                        .child("Loading assistants…"),
+                )
+                .into_any_element(),
+            CatalogView::Failed { message } => {
+                let clean = sanitize_display_text(message, max_text, true);
+                div()
+                    .id("sidebar-catalog-failed")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(10.))
+                    .p(px(16.))
+                    .child(
+                        div()
+                            .text_size(text_xs)
+                            .text_color(colors.danger)
+                            .child(clean),
+                    )
+                    .child(
+                        Button::new("sidebar-catalog-retry", "Try again")
+                            .variant(ButtonVariant::Primary)
+                            .size(ControlSize::Sm)
+                            .on_click(move |_, _, cx| {
+                                let _ = weak_retry.update(cx, |this, cx| {
+                                    this.emit_event(ChatSidebarEvent::OpenCatalog);
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .into_any_element()
+            }
+            CatalogView::Ready { entries } => {
+                let filtered = filter_and_sort_catalog_entries(entries, &query);
+                let mut list = div()
+                    .id("sidebar-catalog-list")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .track_scroll(&self.catalog_scroll)
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .px(px(10.))
+                    .pb(px(12.));
+
+                if filtered.is_empty() {
+                    let clean_q = sanitize_display_text(query.trim(), 64, false);
+                    let msg = if clean_q.is_empty() {
+                        "No assistants available.".to_owned()
+                    } else {
+                        format!("No assistant matches \"{clean_q}\".")
+                    };
+                    list = list.child(
+                        div()
+                            .id("sidebar-catalog-empty")
+                            .py(px(20.))
+                            .px(px(8.))
+                            .text_size(text_xs)
+                            .text_color(colors.fg_muted)
+                            .child(msg),
+                    );
+                } else {
+                    for entry in filtered {
+                        let entry_id = entry.id.clone();
+                        let row_id = format!("catalog-row-{}", entry.id);
+                        let name = sanitize_display_text(&entry.name, 64, false);
+                        let publisher = sanitize_display_text(&entry.publisher, 64, false);
+                        let raw_desc = sanitize_display_text(&entry.description, 240, false);
+                        let width_f32: f32 = self.sidebar_width.into();
+                        let desc_cpl = if width_f32 < 310. { 28 } else { 38 };
+                        let (desc, _) = truncate_detail_lines(&raw_desc, 2, desc_cpl);
+                        let install_busy_other = self.is_addon_install_disabled_for(&entry.id);
+                        let active_setup = self
+                            .addon_setup
+                            .as_ref()
+                            .filter(|s| s.agent_id == entry.id)
+                            .cloned();
+
+                        let action = match &entry.state {
+                            CatalogEntryState::Found => {
+                                let weak_add = cx.entity().downgrade();
+                                let id_add = entry_id.clone();
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .flex_col()
+                                    .items_end()
+                                    .gap(px(3.))
+                                    .child(
+                                        Button::new(
+                                            SharedString::from(format!("{row_id}-add")),
+                                            "Add",
+                                        )
+                                        .variant(ButtonVariant::Primary)
+                                        .size(ControlSize::Sm)
+                                        .on_click(move |_, _, cx| {
+                                            let _ = weak_add.update(cx, |this, cx| {
+                                                this.emit_event(ChatSidebarEvent::AddFromCatalog {
+                                                    id: id_add.clone(),
+                                                });
+                                                cx.notify();
+                                            });
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(text_xs)
+                                            .text_color(colors.success)
+                                            .child("On this computer"),
+                                    )
+                                    .into_any_element()
+                            }
+                            CatalogEntryState::Available => {
+                                let weak_inst = cx.entity().downgrade();
+                                let id_inst = entry_id.clone();
+                                div()
+                                    .flex_none()
+                                    .child(
+                                        Button::new(
+                                            SharedString::from(format!("{row_id}-install")),
+                                            "Install",
+                                        )
+                                        .variant(ButtonVariant::Secondary)
+                                        .size(ControlSize::Sm)
+                                        .disabled(install_busy_other)
+                                        .on_click(move |_, _, cx| {
+                                            let _ = weak_inst.update(cx, |this, cx| {
+                                                this.emit_event(ChatSidebarEvent::AddFromCatalog {
+                                                    id: id_inst.clone(),
+                                                });
+                                                cx.notify();
+                                            });
+                                        }),
+                                    )
+                                    .into_any_element()
+                            }
+                            CatalogEntryState::Added => {
+                                let weak_connect = cx.entity().downgrade();
+                                let id_connect = entry_id.clone();
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .flex_col()
+                                    .items_end()
+                                    .gap(px(3.))
+                                    .child(
+                                        Button::new(
+                                            SharedString::from(format!("{row_id}-connect")),
+                                            "Connect",
+                                        )
+                                        .variant(ButtonVariant::Primary)
+                                        .size(ControlSize::Sm)
+                                        .on_click(move |_, _, cx| {
+                                            let _ = weak_connect.update(cx, |this, cx| {
+                                                this.connect_from_catalog(&id_connect, cx);
+                                            });
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(text_xs)
+                                            .text_color(colors.success)
+                                            .child("Added"),
+                                    )
+                                    .into_any_element()
+                            }
+                            CatalogEntryState::Unavailable { reason } => {
+                                let clean_reason = sanitize_display_text(reason, 96, false);
+                                div()
+                                    .flex_none()
+                                    .max_w(px(110.))
+                                    .text_size(text_xs)
+                                    .text_color(colors.fg_subtle)
+                                    .child(clean_reason)
+                                    .into_any_element()
+                            }
+                        };
+
+                        let mut card = div()
+                            .id(SharedString::from(row_id.clone()))
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .p(px(9.))
+                            .rounded(radius_md)
+                            .border_1()
+                            .border_color(colors.border)
+                            .bg(colors.surface)
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_start()
+                                    .justify_between()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(120.))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.))
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(text_sm)
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(colors.fg)
+                                                    .child(name.clone()),
+                                            )
+                                            .when(!publisher.is_empty(), |el| {
+                                                el.child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_size(text_xs)
+                                                        .text_color(colors.fg_subtle)
+                                                        .child(publisher),
+                                                )
+                                            })
+                                            .when(!desc.is_empty(), |el| {
+                                                el.child(
+                                                    div()
+                                                        .w_full()
+                                                        .min_w_0()
+                                                        .text_size(text_xs)
+                                                        .text_color(colors.fg_muted)
+                                                        .child(desc),
+                                                )
+                                            }),
+                                    )
+                                    .child(action),
+                            );
+
+                        if let Some(setup) = active_setup {
+                            card =
+                                card.child(self.render_addon_setup_panel(setup, &name, &row_id, cx));
+                        }
+                        list = list.child(card);
+                    }
+                }
+
+                // Small text link at the very end for manual command setup.
+                list = list.child(
+                    div().pt(px(6.)).flex().flex_row().child(
+                        Button::new(
+                            "catalog-custom-command-link",
+                            "Not in the list? Add it by its command",
+                        )
+                        .variant(ButtonVariant::Link)
+                        .size(ControlSize::Sm)
+                        .on_click(move |_, _, cx| {
+                            let _ = weak_toggle_cmd.update(cx, |this, cx| {
+                                this.custom_form_open = !this.custom_form_open;
+                                cx.notify();
+                            });
+                        }),
+                    ),
+                );
+                if self.custom_form_open {
+                    list = list.child(self.render_custom_command_form("catalog", cx));
+                }
+
+                let sb = render_chat_scrollbar(
+                    "sidebar-catalog-sb",
+                    ScrollTarget::from(&self.catalog_scroll),
+                    window,
+                    cx,
+                );
+                let stretch = self
+                    .catalog_elastic
+                    .frame(self.elastic_scrolling, window, cx);
+                let edges = self.catalog_scroll.clone();
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .flex()
+                    .flex_col()
+                    .child(elastic_viewport(
+                        &self.catalog_elastic,
+                        stretch,
+                        move || ScrollEdges::of_handle(&edges),
+                        list,
+                    ))
+                    .child(sb)
+                    .into_any_element()
+            }
+        };
+
+        div()
+            .id("sidebar-catalog-overlay")
+            // Wheel input must not also reach the conversation underneath.
+            .occlude()
+            .absolute()
+            .inset_0()
+            .bg(colors.bg)
+            .flex()
+            .flex_col()
+            .child(top_bar)
+            .child(search_bar)
+            .child(body)
     }
 
     fn render_pending_permissions(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2430,7 +4227,11 @@ impl ChatSidebarView {
             .into_any_element()
     }
 
-    fn render_proposals_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_proposals_overlay(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme();
         let colors = theme.colors.clone();
         let max_text = self.sidebar_limits.max_display_text_bytes;
@@ -2470,11 +4271,13 @@ impl ChatSidebarView {
             .id("sidebar-proposals-list")
             .flex_1()
             .min_h(px(0.))
+            .track_scroll(&self.proposals_scroll)
             .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap(px(8.))
-            .p(px(10.));
+            .p(px(10.))
+            .pr(px(14.));
 
         for prop in &self.proposals {
             let preview_lines: Vec<String> = match &prop.action {
@@ -2709,18 +4512,38 @@ impl ChatSidebarView {
             list = list.child(card);
         }
 
+        let sb = render_chat_scrollbar(
+            "sidebar-proposals-sb",
+            ScrollTarget::from(&self.proposals_scroll),
+            window,
+            cx,
+        );
         div()
             .id("sidebar-proposals-overlay")
+            .occlude()
             .absolute()
             .inset_0()
             .bg(colors.bg)
             .flex()
             .flex_col()
             .child(top_bar)
-            .child(list)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .flex()
+                    .flex_col()
+                    .child(list)
+                    .child(sb),
+            )
     }
 
-    fn render_settings_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_settings_overlay(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let assistants_rows = self.render_assistant_rows(
             div()
                 .id("settings-assistants-list")
@@ -2816,11 +4639,13 @@ impl ChatSidebarView {
             .id("sidebar-settings-body")
             .flex_1()
             .min_h(px(0.))
+            .track_scroll(&self.settings_scroll)
             .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap(px(12.))
             .p(px(12.))
+            .pr(px(16.))
             .child(
                 div()
                     .flex()
@@ -2877,6 +4702,114 @@ impl ChatSidebarView {
             })
             .when_some(sign_in_alert, |el, msg| {
                 el.child(Alert::new("sidebar-signin-note", Severity::Info, msg))
+            })
+            .child({
+                let is_whole = self.scope_mode == ChatScopeMode::WholeLibrary;
+                let weak_whole = cx.entity().downgrade();
+                let weak_limited = cx.entity().downgrade();
+                let mut scope_group = div()
+                    .id("settings-scope-group")
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(theme.text_size(TextSize::Xs))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(colors.fg_muted)
+                            .child("What the assistant can read"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(4.))
+                            .child(
+                                Button::new("settings-scope-whole", "Whole library")
+                                    .variant(if is_whole {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Secondary
+                                    })
+                                    .size(ControlSize::Sm)
+                                    .disabled(!self.controller_attached)
+                                    .on_click(move |_, _, cx| {
+                                        let _ = weak_whole.update(cx, |this, cx| {
+                                            this.emit_event(ChatSidebarEvent::SetScopeMode {
+                                                mode: ChatScopeMode::WholeLibrary,
+                                            });
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new("settings-scope-limited", "Only what I choose")
+                                    .variant(if !is_whole {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Secondary
+                                    })
+                                    .size(ControlSize::Sm)
+                                    .disabled(!self.controller_attached)
+                                    .on_click(move |_, _, cx| {
+                                        let _ = weak_limited.update(cx, |this, cx| {
+                                            if this.scope_mode == ChatScopeMode::WholeLibrary {
+                                                this.emit_event(ChatSidebarEvent::SetScopeMode {
+                                                    mode: ChatScopeMode::SelectedItems,
+                                                });
+                                            }
+                                            cx.notify();
+                                        });
+                                    }),
+                            ),
+                    );
+                if !is_whole {
+                    let mut modes = div().flex().flex_row().flex_wrap().gap(px(4.));
+                    for (mode, btn_id, label) in [
+                        (
+                            ChatScopeMode::CurrentCollection,
+                            "settings-scope-collection",
+                            "This collection",
+                        ),
+                        (
+                            ChatScopeMode::SelectedItems,
+                            "settings-scope-selected",
+                            "Selected papers",
+                        ),
+                        (ChatScopeMode::OpenPdf, "settings-scope-pdf", "Open PDF"),
+                    ] {
+                        let active = self.scope_mode == mode;
+                        let weak_m = cx.entity().downgrade();
+                        modes = modes.child(
+                            Button::new(btn_id, label)
+                                .variant(if active {
+                                    ButtonVariant::Primary
+                                } else {
+                                    ButtonVariant::Ghost
+                                })
+                                .size(ControlSize::Sm)
+                                .disabled(!self.controller_attached)
+                                .on_click(move |_, _, cx| {
+                                    let _ = weak_m.update(cx, |this, cx| {
+                                        this.emit_event(ChatSidebarEvent::SetScopeMode { mode });
+                                        cx.notify();
+                                    });
+                                }),
+                        );
+                    }
+                    scope_group = scope_group.child(modes);
+                }
+                scope_group.child(
+                    div()
+                        .text_size(theme.text_size(TextSize::Xs))
+                        .text_color(colors.fg_muted)
+                        .child(if self.scope_mode == ChatScopeMode::WholeLibrary {
+                            "It can search every paper and note in Zinc."
+                        } else {
+                            "It cannot look at any other papers."
+                        }),
+                )
             })
             .child(
                 div()
@@ -3113,213 +5046,43 @@ impl ChatSidebarView {
                 }),
         );
 
+        let sb = render_chat_scrollbar(
+            "sidebar-settings-sb",
+            ScrollTarget::from(&self.settings_scroll),
+            window,
+            cx,
+        );
+        let stretch = self
+            .settings_elastic
+            .frame(self.elastic_scrolling, window, cx);
+        let edges = self.settings_scroll.clone();
         div()
             .id("sidebar-settings-overlay")
+            .occlude()
             .absolute()
             .inset_0()
             .bg(colors.bg)
             .flex()
             .flex_col()
             .child(top_bar)
-            .child(body)
-    }
-
-    fn render_scope_menu_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let colors = theme.colors.clone();
-        let max_text = self.sidebar_limits.max_display_text_bytes;
-        let scope_mode = self.scope_mode;
-        let include = self.context.include_in_prompt;
-
-        let trusted_sources: Vec<(ChatSourceSpec, crate::contract::SafeCitationTarget)> = self
-            .sources
-            .iter()
-            .filter_map(|s| {
-                validate_trusted_source(s, &self.trusted_citations).map(|t| (s.clone(), t))
-            })
-            .collect();
-        let displayed_count = trusted_sources.len();
-        let total_count = self
-            .sources_total_count
-            .max(self.scope_item_count)
-            .max(displayed_count);
-
-        let mut scope_buttons = div().flex().flex_row().flex_wrap().gap(px(4.));
-        for &mode in ChatScopeMode::ALL {
-            let active = mode == scope_mode;
-            let weak = cx.entity().downgrade();
-            scope_buttons = scope_buttons.child(
-                Button::new(
-                    SharedString::from(format!("sidebar-scope-{}", mode.label())),
-                    mode.label(),
-                )
-                .variant(if active {
-                    ButtonVariant::Primary
-                } else {
-                    ButtonVariant::Ghost
-                })
-                .size(ControlSize::Sm)
-                .on_click(move |_, _, cx| {
-                    let _ = weak.update(cx, |this, cx| {
-                        this.emit_event(ChatSidebarEvent::SetScopeMode { mode });
-                        cx.notify();
-                    });
-                }),
-            );
-        }
-
-        let mut sources_list = div()
-            .id("sidebar-sources-list")
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .max_h(px(150.))
-            .overflow_y_scroll();
-        for (ix, (src, target)) in trusted_sources.into_iter().enumerate() {
-            let label = {
-                let title = sanitize_display_text(&src.title, max_text.min(64), false);
-                match &target.locator {
-                    Some(loc) => format!("{title} ({loc})"),
-                    None => title,
-                }
-            };
-            let target_click = target.clone();
-            let weak = cx.entity().downgrade();
-            sources_list = sources_list.child(
-                Button::new(
-                    SharedString::from(format!("sidebar-source-{}-{}", target.item_key, ix)),
-                    label,
-                )
-                .variant(ButtonVariant::Secondary)
-                .size(ControlSize::Sm)
-                .icon(IconName::FileText)
-                .on_click(move |_, _, cx| {
-                    let _ = weak.update(cx, |this, cx| {
-                        if this.trusted_citations.allows(&target_click) {
-                            this.scope_menu_open = false;
-                            this.emit_event(ChatSidebarEvent::OpenCitation {
-                                target: target_click.clone(),
-                            });
-                            cx.notify();
-                        } else {
-                            this.rejected_clicks.fetch_add(1, Ordering::SeqCst);
-                        }
-                    });
-                }),
-            );
-        }
-
-        let weak_close = cx.entity().downgrade();
-        let weak_inc = cx.entity().downgrade();
-        let weak_clear = cx.entity().downgrade();
-
-        div()
-            .id("sidebar-scope-menu")
-            .absolute()
-            .left(px(8.))
-            .right(px(8.))
-            .bottom(px(108.))
-            .max_h(px(320.))
-            .p(px(10.))
-            .rounded(theme.radius(Radius::Lg))
-            .bg(colors.overlay)
-            .border_1()
-            .border_color(colors.border)
-            .flex()
-            .flex_col()
-            .gap(px(8.))
             .child(
                 div()
+                    .relative()
+                    .flex_1()
+                    .min_h(px(0.))
                     .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(theme.text_size(TextSize::Xs))
-                            .text_color(colors.fg)
-                            .child("Papers to read"),
-                    )
-                    .child(
-                        IconButton::new("sidebar-scope-menu-close", IconName::X)
-                            .variant(ButtonVariant::Ghost)
-                            .size(ControlSize::Sm)
-                            .tooltip("Close")
-                            .on_click(move |_, _, cx| {
-                                let _ = weak_close.update(cx, |this, cx| {
-                                    this.scope_menu_open = false;
-                                    cx.notify();
-                                });
-                            }),
-                    ),
+                    .flex_col()
+                    .child(elastic_viewport(
+                        &self.settings_elastic,
+                        stretch,
+                        move || ScrollEdges::of_handle(&edges),
+                        body,
+                    ))
+                    .child(sb),
             )
-            .child(scope_buttons)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .text_size(theme.text_size(TextSize::Xs))
-                            .text_color(colors.fg_muted)
-                            .child("Send titles"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                Switch::new("sidebar-include-context", include)
-                                    .name("Send paper titles and scope to assistant")
-                                    .on_change(move |checked, _, cx| {
-                                        let _ = weak_inc.update(cx, |this, cx| {
-                                            this.emit_event(
-                                                ChatSidebarEvent::SetIncludeSelectionContext {
-                                                    include: checked,
-                                                },
-                                            );
-                                            cx.notify();
-                                        });
-                                    }),
-                            )
-                            .child(
-                                Button::new("sidebar-clear-context", "Clear")
-                                    .variant(ButtonVariant::Ghost)
-                                    .size(ControlSize::Sm)
-                                    .on_click(move |_, _, cx| {
-                                        let _ = weak_clear.update(cx, |this, cx| {
-                                            this.scope_menu_open = false;
-                                            this.emit_event(ChatSidebarEvent::ClearSelectionScope);
-                                            cx.notify();
-                                        });
-                                    }),
-                            ),
-                    ),
-            )
-            .when(displayed_count > 0, |el| {
-                el.child(
-                    div()
-                        .text_size(theme.text_size(TextSize::Xs))
-                        .text_color(colors.fg_subtle)
-                        .child(if total_count > displayed_count {
-                            format!(
-                                "Showing {displayed_count} of {}",
-                                papers_phrase(total_count)
-                            )
-                        } else {
-                            papers_phrase(displayed_count)
-                        }),
-                )
-                .child(sources_list)
-            })
     }
 
-    fn render_tool_calls(row: &SidebarMessageRow) -> Option<impl IntoElement> {
+    fn render_tool_calls(row: &SidebarMessageRow, cx: &gpui::App) -> Option<impl IntoElement> {
         if row.tool_calls.is_empty() {
             return None;
         }
@@ -3336,7 +5099,7 @@ impl ChatSidebarView {
             let tc = &row.tool_calls[0];
             let mut card = ToolCallCard::new(
                 SharedString::from(format!("tc-{}-{}", row.id, tc.id)),
-                tc.label.clone(),
+                tool_card_label(tc),
                 step_state(tc),
             );
             if let Some(s) = &tc.summary {
@@ -3345,28 +5108,275 @@ impl ChatSidebarView {
             return Some(card.into_any_element());
         }
         let count = row.tool_calls.len();
-        let mut group = ToolCallGroup::new(
-            SharedString::from(format!("tcg-{}", row.id)),
-            format!("Used {count} tools"),
-        );
-        for tc in &row.tool_calls {
-            let mut card = ToolCallCard::new(
-                SharedString::from(format!("tc-{}-{}", row.id, tc.id)),
-                tc.label.clone(),
-                step_state(tc),
-            );
-            if let Some(s) = &tc.summary {
-                card = card.summary(s.clone());
+        let heading = match row.tool_calls.last() {
+            Some(tc) if matches!(row.status, ChatStreamStatus::Streaming) => {
+                // The live line below already names a step that is still running.
+                if tc.done || tc.failed {
+                    format!("{} · {count} steps", tool_card_label(tc))
+                } else {
+                    format!("{count} steps")
+                }
             }
-            group = group.child(card);
+            _ => format!("Used {count} tools"),
+        };
+        let mut steps = div().flex().flex_col().gap(px(5.)).py(px(2.));
+        for (label, times, state) in joined_steps(&row.tool_calls) {
+            let text = if times > 1 {
+                format!("{label} (×{times})")
+            } else {
+                label
+            };
+            steps = steps.child(Self::render_step(&row.id, text, state, cx));
         }
-        Some(group.into_any_element())
+        Some(
+            ToolCallGroup::new(SharedString::from(format!("tcg-{}", row.id)), heading)
+                .child(steps)
+                .into_any_element(),
+        )
+    }
+
+    /// One line of the list of steps.
+    fn render_step(row: &SharedString, label: String, state: StepLook, cx: &gpui::App) -> Div {
+        let colors = &cx.theme().colors;
+        let mark = match state {
+            StepLook::Working => Spinner::new(SharedString::from(format!("{row}-step-spin")))
+                .size(IconSize::Xs)
+                .into_any_element(),
+            StepLook::Done => Icon::new(IconName::Check)
+                .size(IconSize::Xs)
+                .color(colors.success)
+                .into_any_element(),
+            StepLook::Failed => Icon::new(IconName::X)
+                .size(IconSize::Xs)
+                .color(colors.danger)
+                .into_any_element(),
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap(px(7.))
+            .text_color(colors.fg_muted)
+            .child(mark)
+            .child(div().flex_1().min_w_0().truncate().child(label))
+    }
+
+    /// A message with what works on it as a whole: the selection in an answer with citation
+    /// chips, and the copy button of a finished message.
+    #[allow(clippy::too_many_arguments)]
+    fn render_transcript_row(
+        &self,
+        row: &SidebarMessageRow,
+        content: gpui::AnyElement,
+        pieces: Vec<Piece>,
+        focus: &FocusHandle,
+        view: gpui::WeakEntity<Self>,
+        window: &Window,
+        cx: &gpui::App,
+    ) -> Stateful<Div> {
+        let id = row.id.clone();
+        let group = SharedString::from(format!("row-{id}"));
+        let finished = !matches!(row.status, ChatStreamStatus::Streaming)
+            && (!row.markdown.is_empty() || !row.quotes.is_empty());
+        let copied = self.copied.as_ref().is_some_and(|(done, _)| *done == id);
+        let mut el = div()
+            .id(group.clone())
+            .group(group.clone())
+            .track_focus(focus)
+            .relative()
+            .w_full()
+            .child(content);
+        if !pieces.is_empty() {
+            let pieces = std::rc::Rc::new(pieces);
+            let selection = self.selection.clone();
+            let (down, drag, up, up_out) = (
+                selection.clone(),
+                selection.clone(),
+                selection.clone(),
+                selection.clone(),
+            );
+            let (down_row, drag_row, key_row) = (id.clone(), id.clone(), id.clone());
+            let (down_pieces, drag_pieces) = (pieces.clone(), pieces.clone());
+            let focus = focus.clone();
+            let stop_drag = |selection: &Entity<Selection>, cx: &mut gpui::App| {
+                selection.update(cx, |selection, _| selection.dragging = false);
+            };
+            el = el
+                .cursor(CursorStyle::IBeam)
+                .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                    let Some(at) = selection::spot(&down_pieces, event.position) else {
+                        return;
+                    };
+                    // A chip keeps the press from moving the focus: the copy key needs it here.
+                    window.focus(&focus, cx);
+                    down.update(cx, |selection, cx| {
+                        if !(event.modifiers.shift && selection.row == down_row) {
+                            selection.row = down_row.clone();
+                            selection.anchor = at;
+                        }
+                        selection.head = at;
+                        selection.dragging = true;
+                        cx.notify();
+                    });
+                })
+                .on_mouse_move(move |event, _, cx| {
+                    drag.update(cx, |selection, cx| {
+                        if selection.dragging
+                            && event.dragging()
+                            && selection.row == drag_row
+                            && let Some(at) = selection::spot(&drag_pieces, event.position)
+                            && at != selection.head
+                        {
+                            selection.head = at;
+                            cx.notify();
+                        }
+                    });
+                })
+                .on_mouse_up(MouseButton::Left, move |_, _, cx| stop_drag(&up, cx))
+                .on_mouse_up_out(MouseButton::Left, move |_, _, cx| stop_drag(&up_out, cx))
+                .on_key_down(move |event, _, cx| {
+                    if !event.keystroke.modifiers.secondary(cx) {
+                        return;
+                    }
+                    match event.keystroke.key.as_str() {
+                        "c" => {
+                            if let Some(text) = selection
+                                .read(cx)
+                                .span(&key_row)
+                                .and_then(|span| selection::copied(&pieces, span))
+                            {
+                                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                cx.stop_propagation();
+                            }
+                        }
+                        "a" => {
+                            let Some(last) = pieces.last() else {
+                                return;
+                            };
+                            let end = Spot {
+                                piece: pieces.len() - 1,
+                                offset: last.text.len(),
+                            };
+                            selection.update(cx, |selection, cx| {
+                                selection.row = key_row.clone();
+                                selection.anchor = Spot::default();
+                                selection.head = end;
+                                cx.notify();
+                            });
+                            cx.stop_propagation();
+                        }
+                        _ => {}
+                    }
+                });
+        }
+        if !finished {
+            return el;
+        }
+        // Drawn always, so that Tab reaches it; seen on hover, or while the message or the
+        // button has the focus.
+        let show = copied || focus.contains_focused(window, cx);
+        let button = Button::new(
+            SharedString::from(format!("copy-{id}")),
+            if copied { "Copied" } else { "Copy" },
+        )
+        .variant(ButtonVariant::Ghost)
+        .size(ControlSize::Sm)
+        .icon(if copied {
+            IconName::Check
+        } else {
+            IconName::Copy
+        })
+        .on_click(move |_, _, cx| {
+            let _ = view.update(cx, |this, cx| this.copy_message(&id, cx));
+        });
+        let own = matches!(row.role, ChatRole::User);
+        let colors = &cx.theme().colors;
+        el.pb(px(if own { 8. } else { 26. })).child(
+            div()
+                .absolute()
+                .bottom_0()
+                .map(|el| {
+                    if own {
+                        el.right(px(8.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(colors.border)
+                            .bg(colors.surface)
+                    } else {
+                        el.left_0()
+                    }
+                })
+                .opacity(0.)
+                .group_hover(group, |style| style.opacity(1.))
+                .when(show, |el| el.opacity(1.))
+                .cursor(CursorStyle::Arrow)
+                .child(button),
+        )
+    }
+
+    /// A message as readable text: citations by their labels, never as `cite:` addresses.
+    fn readable_text(&self, row: &SidebarMessageRow) -> String {
+        let plain = |markdown: &str| {
+            let blocks =
+                parse_safe_markdown_ast(markdown, &self.trusted_citations, &self.blocked_images);
+            plain_text(&blocks, &self.trusted_citations, &self.citation_previews)
+        };
+        if matches!(row.role, ChatRole::Assistant) {
+            return plain(&row.markdown);
+        }
+        let mut text = String::new();
+        for quote in &row.quotes {
+            let label = sanitize_display_text(&quote.short_label, 48, false);
+            let quoted = sanitize_display_text(&quote.text, self.chat_limits.max_message_bytes, false);
+            text.push_str(&format!("> {label}: {quoted}\n"));
+        }
+        // The user's own words stay as typed, unless they hold a citation address.
+        if row.markdown.contains("cite:") {
+            text.push_str(&plain(&row.markdown));
+        } else {
+            text.push_str(&row.markdown);
+        }
+        text
+    }
+
+    /// The copy button of message `id`.
+    fn copy_message(&mut self, id: &SharedString, cx: &mut Context<Self>) {
+        let Some(row) = self
+            .message_index
+            .get(id.as_str())
+            .and_then(|&ix| self.messages.get(ix))
+        else {
+            return;
+        };
+        let text = self.readable_text(row);
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        let reset = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1400))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.copied = None;
+                cx.notify();
+            });
+        });
+        self.copied = Some((id.clone(), reset));
+        cx.notify();
+    }
+
+    /// Test hook: the scroll positions of the settings and the catalog.
+    pub fn page_scrolls_for_test(&self) -> [ScrollHandle; 2] {
+        [self.settings_scroll.clone(), self.catalog_scroll.clone()]
+    }
+
+    /// Test hook: the message whose copy button says "Copied".
+    pub fn copied_message_for_test(&self) -> Option<&str> {
+        self.copied.as_ref().map(|(id, _)| id.as_ref())
     }
 
     #[allow(clippy::too_many_arguments)]
     fn render_message_row(
         row: &SidebarMessageRow,
         rev: u64,
+        suppress_cursor: bool,
         trusted: Arc<TrustedCitations>,
         citation_previews: Arc<BTreeMap<String, CitationPreview>>,
         next_seq: Arc<AtomicU64>,
@@ -3374,8 +5384,11 @@ impl ChatSidebarView {
         queued_events: Arc<Mutex<Vec<ChatControllerEnvelope>>>,
         blocked_images: BlockedImageLog,
         rejected_clicks: Arc<AtomicUsize>,
+        span: Option<(Spot, Spot)>,
         cx: &gpui::App,
-    ) -> impl IntoElement {
+    ) -> (gpui::AnyElement, Vec<Piece>) {
+        // The selectable text of an answer with citation chips.
+        let mut pieces = Vec::new();
         let is_assistant = matches!(row.role, ChatRole::Assistant);
         let ast = if is_assistant {
             Some(parse_safe_markdown_ast(
@@ -3399,10 +5412,18 @@ impl ChatSidebarView {
         };
 
         let body = if matches!(row.status, ChatStreamStatus::Streaming)
+            && !suppress_cursor
             && ((has_cite_links && ast.as_ref().is_none_or(Vec::is_empty))
                 || (!has_cite_links && sanitized.is_empty()))
         {
             StreamingCursor::new(SharedString::from(format!("cur-{}", row.id))).into_any_element()
+        } else if matches!(row.status, ChatStreamStatus::Streaming)
+            && suppress_cursor
+            && row.tool_calls.is_empty()
+            && ((has_cite_links && ast.as_ref().is_none_or(Vec::is_empty))
+                || (!has_cite_links && sanitized.is_empty()))
+        {
+            return (div().into_any_element(), pieces);
         } else if has_cite_links && let Some(blocks) = ast.as_ref() {
             let mut rctx = RichRenderCtx {
                 id_prefix: row.id.as_ref(),
@@ -3413,8 +5434,13 @@ impl ChatSidebarView {
                 event_sink: &event_sink,
                 queued_events: &queued_events,
                 counter: 0,
+                pieces: Vec::new(),
+                span,
+                lead: String::new(),
             };
-            render_safe_markdown_ast(blocks, &mut rctx, cx)
+            let element = render_safe_markdown_ast(blocks, &mut rctx, cx);
+            pieces = rctx.pieces;
+            element
         } else {
             let trusted_for_click = trusted.clone();
             let next_seq_c = next_seq.clone();
@@ -3422,6 +5448,8 @@ impl ChatSidebarView {
             let queue_c = queued_events.clone();
             MarkdownRenderer::new(SharedString::from(format!("md-{}", row.id)), sanitized)
                 .text_size(TextSize::Sm)
+                // Drag to select; Ctrl+C copies, Ctrl+A selects the whole answer.
+                .selectable(|_, _, _| {})
                 .code(|id, lang, code| {
                     let block = CodeBlock::new(id, code);
                     match lang {
@@ -3451,7 +5479,7 @@ impl ChatSidebarView {
                 .into_any_element()
         };
 
-        let tool_el = Self::render_tool_calls(row);
+        let tool_el = Self::render_tool_calls(row, cx);
 
         let content = match row.role {
             ChatRole::User => {
@@ -3535,7 +5563,7 @@ impl ChatSidebarView {
                 .into_any_element(),
         };
 
-        match &row.status {
+        let content = match &row.status {
             ChatStreamStatus::Error { message } => div()
                 .w_full()
                 .flex()
@@ -3549,10 +5577,15 @@ impl ChatSidebarView {
                 ))
                 .into_any_element(),
             _ => content,
-        }
+        };
+        (content, pieces)
     }
 
-    fn render_empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_empty_state(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme();
         let colors = theme.colors.clone();
         if !self.controller_attached {
@@ -3654,13 +5687,33 @@ impl ChatSidebarView {
                             div()
                                 .text_size(theme.text_size(TextSize::Xs))
                                 .text_color(colors.fg_muted)
-                                .child(
-                                    "Pick an installed assistant to connect and load its models.",
-                                ),
+                                .child("Pick one on this computer, or add another."),
                         ),
                 );
-            return self
-                .render_assistant_rows(list, cx, false)
+            let rows = self.render_assistant_rows(list.pr(px(16.)), cx, false);
+            let sb = render_chat_scrollbar(
+                "sidebar-choose-sb",
+                ScrollTarget::from(&self.choose_scroll),
+                window,
+                cx,
+            );
+            let stretch = self
+                .choose_elastic
+                .frame(self.elastic_scrolling, window, cx);
+            let edges = self.choose_scroll.clone();
+            return div()
+                .relative()
+                .flex_1()
+                .min_h(px(0.))
+                .flex()
+                .flex_col()
+                .child(elastic_viewport(
+                    &self.choose_elastic,
+                    stretch,
+                    move || ScrollEdges::of_handle(&edges),
+                    rows,
+                ))
+                .child(sb)
                 .into_any_element();
         }
 
@@ -3702,45 +5755,137 @@ impl ChatSidebarView {
             .into_any_element()
     }
 
-    fn render_transcript_area(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let content =
-            if !self.controller_attached || !self.ai_chat_enabled || self.messages.is_empty() {
-                self.render_empty_state(cx).into_any_element()
-            } else {
-                let view = cx.entity().clone();
-                let count = self.messages.len();
-                div()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .px(px(10.))
-                    .py(px(6.))
-                    .child(MessageList::new(
-                        "sidebar-transcript",
-                        count,
-                        move |ix, _, cx| {
-                            let this = view.read(cx);
-                            let Some(row) = this.messages.get(ix) else {
-                                return div().into_any_element();
-                            };
-                            div()
-                                .pb(px(10.))
-                                .child(Self::render_message_row(
-                                    row,
-                                    this.rev,
-                                    this.trusted_citations.clone(),
-                                    this.citation_previews.clone(),
-                                    this.next_seq.clone(),
-                                    this.event_sink.clone(),
-                                    this.queued_events.clone(),
-                                    this.blocked_images.clone(),
-                                    this.rejected_clicks.clone(),
-                                    cx,
-                                ))
-                                .into_any_element()
-                        },
-                    ))
-                    .into_any_element()
-            };
+    fn render_working_indicator_row(&self, cx: &gpui::App) -> impl IntoElement {
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
+        let label = self
+            .working_status_text(cx)
+            .unwrap_or_else(|| "Working…".to_owned());
+        if self.waiting_for_user().is_some() {
+            return div()
+                .id("sidebar-working-row")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .py(px(2.))
+                .text_size(theme.text_size(TextSize::Xs))
+                .text_color(colors.fg_muted)
+                .child(label)
+                .into_any_element();
+        }
+        div()
+            .id("sidebar-working-row")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(7.))
+            .py(px(2.))
+            .text_size(theme.text_size(TextSize::Xs))
+            .child(
+                Spinner::new("sidebar-working-spinner")
+                    .style(SpinnerStyle::Ring)
+                    .size(IconSize::Sm)
+                    .color(colors.accent),
+            )
+            .child(ShimmerText::new("sidebar-working-shimmer", label))
+            .into_any_element()
+    }
+
+    fn render_transcript_area(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        self.sync_transcript_list_count(cx);
+        let show_working = self.should_show_working_row();
+        let content = if !self.controller_attached
+            || !self.ai_chat_enabled
+            || (self.messages.is_empty() && !show_working)
+        {
+            self.render_empty_state(window, cx).into_any_element()
+        } else {
+            let view = cx.entity().clone();
+            let transcript_list = self.transcript_list.clone();
+            let sb = render_chat_scrollbar(
+                "sidebar-transcript-sb",
+                ScrollTarget::from(&transcript_list),
+                window,
+                cx,
+            );
+            let stretch = self
+                .transcript_elastic
+                .frame(self.elastic_scrolling, window, cx);
+            let edges = transcript_list.clone();
+            div()
+                .relative()
+                .flex_1()
+                .min_h(px(0.))
+                .flex()
+                .flex_col()
+                .pl(px(10.))
+                .pr(px(14.))
+                .py(px(6.))
+                .child(elastic_viewport(
+                    &self.transcript_elastic,
+                    stretch,
+                    move || ScrollEdges::of_list(&edges),
+                    list(transcript_list, move |ix, window, cx| {
+                        let this = view.read(cx);
+                        if ix == this.messages.len() {
+                            return div()
+                                .w_full()
+                                .pb(px(6.))
+                                .child(this.render_working_indicator_row(cx))
+                                .into_any_element();
+                        }
+                        let Some(row) = this.messages.get(ix) else {
+                            return div().into_any_element();
+                        };
+                        let is_last_before_working =
+                            this.should_show_working_row() && ix + 1 == this.messages.len();
+                        let pb = if is_last_before_working {
+                            px(4.)
+                        } else {
+                            px(10.)
+                        };
+                        let suppress_cursor = is_last_before_working;
+                        let (content, pieces) = Self::render_message_row(
+                            row,
+                            this.rev,
+                            suppress_cursor,
+                            this.trusted_citations.clone(),
+                            this.citation_previews.clone(),
+                            this.next_seq.clone(),
+                            this.event_sink.clone(),
+                            this.queued_events.clone(),
+                            this.blocked_images.clone(),
+                            this.rejected_clicks.clone(),
+                            this.selection.read(cx).span(&row.id),
+                            cx,
+                        );
+                        let Some(focus) = this.row_focus.get(ix) else {
+                            return content;
+                        };
+                        div()
+                            .w_full()
+                            .pb(pb)
+                            .child(this.render_transcript_row(
+                                row,
+                                content,
+                                pieces,
+                                focus,
+                                view.downgrade(),
+                                window,
+                                cx,
+                            ))
+                            .into_any_element()
+                    })
+                    .size_full(),
+                ))
+                .child(sb)
+                .into_any_element()
+        };
 
         let measure = {
             let weak = cx.entity().downgrade();
@@ -3767,9 +5912,115 @@ impl ChatSidebarView {
             .child(measure)
     }
 
+    fn build_attach_menu(&self, cx: &mut Context<Self>) -> Menu {
+        let selected_count = self
+            .selected_item_count
+            .max(self.context.selected_items.len());
+        let has_collection = self.active_collection_name.is_some();
+        let weak_files = cx.entity().downgrade();
+        let weak_sel = cx.entity().downgrade();
+        let weak_coll = cx.entity().downgrade();
+
+        let mut items = vec![
+            MenuItem::new("Files or images…").on_click(move |_, cx| {
+                let _ = weak_files.update(cx, |this, cx| {
+                    this.emit_event(ChatSidebarEvent::AttachFiles);
+                    cx.notify();
+                });
+            }),
+            MenuItem::new("Selected papers")
+                .disabled(selected_count == 0)
+                .on_click(move |_, cx| {
+                    let _ = weak_sel.update(cx, |this, cx| {
+                        this.emit_event(ChatSidebarEvent::AttachSelectedPapers);
+                        cx.notify();
+                    });
+                }),
+        ];
+        if has_collection {
+            items.push(MenuItem::new("This collection").on_click(move |_, cx| {
+                let _ = weak_coll.update(cx, |this, cx| {
+                    this.emit_event(ChatSidebarEvent::AttachCollection);
+                    cx.notify();
+                });
+            }));
+        }
+        Menu::new().group("Add to message", items)
+    }
+
+    fn render_above_composer_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let scrolled_away = self.is_transcript_scrolled_away()
+            && self.controller_attached
+            && self.ai_chat_enabled
+            && (!self.messages.is_empty() || self.should_show_working_row());
+        let limited_mode = match self.scope_mode {
+            ChatScopeMode::WholeLibrary => None,
+            ChatScopeMode::SelectedItems => Some("selected papers"),
+            ChatScopeMode::CurrentCollection => Some("this collection"),
+            ChatScopeMode::OpenPdf => Some("open PDF"),
+        };
+        if !scrolled_away && limited_mode.is_none() {
+            return div().into_any_element();
+        }
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
+        let weak_jump = cx.entity().downgrade();
+        let weak_change = cx.entity().downgrade();
+
+        div()
+            .id("sidebar-above-composer")
+            .flex_none()
+            .px(px(10.))
+            .pb(px(2.))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .when(scrolled_away, |el| {
+                el.child(
+                    div().flex().flex_row().justify_center().child(
+                        Button::new("sidebar-jump-latest", "Jump to latest")
+                            .variant(ButtonVariant::Secondary)
+                            .size(ControlSize::Sm)
+                            .icon(IconName::ArrowDown)
+                            .on_click(move |_, _, cx| {
+                                let _ = weak_jump.update(cx, |this, cx| {
+                                    this.jump_to_latest(cx);
+                                });
+                            }),
+                    ),
+                )
+            })
+            .when_some(limited_mode, |el, mode_label| {
+                el.child(
+                    div()
+                        .id("sidebar-limited-scope-line")
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(4.))
+                        .text_size(theme.text_size(TextSize::Xs))
+                        .text_color(colors.fg_muted)
+                        .child(format!("Limited to: {mode_label}"))
+                        .child(
+                            Button::new("sidebar-limited-change", "Change")
+                                .variant(ButtonVariant::Link)
+                                .size(ControlSize::Sm)
+                                .on_click(move |_, _, cx| {
+                                    let _ = weak_change.update(cx, |this, cx| {
+                                        this.set_settings_open(true, cx);
+                                    });
+                                }),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
     fn render_composer(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let assistant_menu = self.build_assistant_menu(cx);
         let model_menu = self.build_model_menu(cx);
+        let attach_menu = self.build_attach_menu(cx);
         let enabled = self.controller_attached && self.ai_chat_enabled;
         let is_connected = matches!(self.connection, AgentConnectionState::Connected { .. });
         let has_models = self.selected_agent().is_some_and(|a| !a.models.is_empty());
@@ -3777,6 +6028,31 @@ impl ChatSidebarView {
         let assistant_label = self.compact_assistant_label();
         let model_label = self.compact_model_label();
         let agents_empty = self.agents.is_empty();
+
+        let attach_picker = if enabled {
+            menu_under(
+                "sidebar-attach-menu".into(),
+                &attach_menu,
+                |click| {
+                    IconButton::new("sidebar-composer-add", IconName::Paperclip)
+                        .variant(ButtonVariant::Ghost)
+                        .size(ControlSize::Sm)
+                        .tooltip("Add to message")
+                        .on_click(move |event, window, cx| click(event, window, cx))
+                        .into_any_element()
+                },
+                window,
+                cx,
+            )
+            .into_any_element()
+        } else {
+            IconButton::new("sidebar-composer-add", IconName::Paperclip)
+                .variant(ButtonVariant::Ghost)
+                .size(ControlSize::Sm)
+                .tooltip("Add to message")
+                .disabled(true)
+                .into_any_element()
+        };
 
         let assistant_picker = menu_under(
             "sidebar-assistant-menu".into(),
@@ -3830,8 +6106,16 @@ impl ChatSidebarView {
                 .into_any_element()
         };
 
-        let theme = cx.theme();
-        let colors = theme.colors.clone();
+        let (colors, radius_md, radius_xl, text_xs, text_sm) = {
+            let theme = cx.theme();
+            (
+                theme.colors.clone(),
+                theme.radius(Radius::Md),
+                theme.radius(Radius::Xl),
+                theme.text_size(TextSize::Xs),
+                theme.text_size(TextSize::Sm),
+            )
+        };
         let can_send = self.can_submit_now() && !self.composer.read(cx).text().trim().is_empty();
         let allows_edits = self.permission_posture.allows_proposals();
         let perm_icon = if allows_edits {
@@ -3844,31 +6128,42 @@ impl ChatSidebarView {
         } else {
             "Read only"
         };
-        let scope_label = self.scope_chip_label();
 
-        let weak_plus = cx.entity().downgrade();
         let weak_perm = cx.entity().downgrade();
         let weak_send = cx.entity().downgrade();
         let weak_enter = cx.entity().downgrade();
+        let weak_paste = cx.entity().downgrade();
         let weak_stop = cx.entity().downgrade();
-        let weak_scope = cx.entity().downgrade();
         let busy = self.active_turn.is_some();
 
-        let send_btn = {
-            let b = SendButton::new("sidebar-send", can_send, move |window, cx| {
-                let _ = weak_send.update(cx, |this, cx| {
-                    let _ = this.submit_composer(window, cx);
-                });
+        let send_btn = if busy {
+            let turn = self.active_turn.as_ref();
+            let can_cancel = turn.is_some_and(|t| {
+                t.cancellable && !matches!(t.phase, TurnPhase::Cancelling)
             });
-            if busy {
-                b.busy(move |_, cx| {
+            let stop_tip = if turn.is_some_and(|t| matches!(t.phase, TurnPhase::Cancelling)) {
+                "Stopping…"
+            } else {
+                "Stop"
+            };
+            IconButton::new("sidebar-send", IconName::Square)
+                .variant(ButtonVariant::Danger)
+                .size(ControlSize::Sm)
+                .tooltip(stop_tip)
+                .disabled(!can_cancel)
+                .on_click(move |_, _, cx| {
                     let _ = weak_stop.update(cx, |this, cx| {
                         this.request_cancel_turn(cx);
                     });
                 })
-            } else {
-                b
-            }
+                .into_any_element()
+        } else {
+            SendButton::new("sidebar-send", can_send, move |window, cx| {
+                let _ = weak_send.update(cx, |this, cx| {
+                    let _ = this.submit_composer(window, cx);
+                });
+            })
+            .into_any_element()
         };
 
         // Icon-only permission toggle with tooltip to leave room for both pickers.
@@ -3900,21 +6195,7 @@ impl ChatSidebarView {
             .flex_nowrap()
             .items_center()
             .gap(px(2.))
-            .child(
-                div().flex_none().child(
-                    IconButton::new("sidebar-composer-add", IconName::Plus)
-                        .variant(ButtonVariant::Ghost)
-                        .size(ControlSize::Sm)
-                        .tooltip("Papers to read")
-                        .disabled(!enabled)
-                        .on_click(move |_, _, cx| {
-                            let _ = weak_plus.update(cx, |this, cx| {
-                                let next = !this.scope_menu_open;
-                                this.set_scope_menu_open(next, cx);
-                            });
-                        }),
-                ),
-            )
+            .child(div().flex_none().child(attach_picker))
             .child(div().flex_none().child(perm_control))
             .child(
                 div()
@@ -3959,16 +6240,105 @@ impl ChatSidebarView {
                 .inset_0()
             });
 
-        let quote_chips_el = if self.composer_quotes.is_empty() {
+        let has_chips_or_quotes =
+            !self.context_chips.is_empty() || !self.composer_quotes.is_empty();
+        let chips_el = if !has_chips_or_quotes {
             None
         } else {
             let mut chips_row = div()
-                .id("sidebar-composer-quotes")
+                .id("sidebar-composer-chips")
+                .w_full()
+                .min_w_0()
+                .max_h(px(70.))
+                .track_scroll(&self.chips_scroll)
+                .overflow_y_scroll()
+                .pr(px(10.))
                 .flex()
                 .flex_row()
                 .flex_wrap()
                 .gap(px(4.))
                 .pb(px(2.));
+
+            for (ix, chip) in self.context_chips.iter().enumerate() {
+                let chip_id = chip.id.clone();
+                let label = sanitize_display_text(&chip.label, 80, false);
+                let tooltip_text = chip
+                    .detail
+                    .as_deref()
+                    .map(|d| sanitize_display_text(d, 400, true))
+                    .filter(|d| !d.is_empty());
+                let leading = if chip.kind == ContextChipKind::Image
+                    && let Some(path) = chip.image.clone()
+                {
+                    let accent = colors.accent;
+                    img(path)
+                        .size(px(16.))
+                        .rounded(px(3.))
+                        .object_fit(ObjectFit::Cover)
+                        .flex_none()
+                        .with_fallback(move || {
+                            Icon::new(IconName::Image)
+                                .size(IconSize::Xs)
+                                .color(accent)
+                                .into_any_element()
+                        })
+                        .into_any_element()
+                } else {
+                    let icon_name = match chip.kind {
+                        ContextChipKind::Papers => IconName::FileText,
+                        ContextChipKind::OpenPdf => IconName::BookOpen,
+                        ContextChipKind::Selection => IconName::Quote,
+                        ContextChipKind::Collection => IconName::Folder,
+                        ContextChipKind::Image => IconName::Image,
+                        ContextChipKind::File => IconName::File,
+                    };
+                    Icon::new(icon_name)
+                        .size(IconSize::Xs)
+                        .color(colors.accent)
+                        .into_any_element()
+                };
+                let weak_dismiss = cx.entity().downgrade();
+                let chip_el = div()
+                    .id(SharedString::from(format!("context-chip-{ix}")))
+                    .max_w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.))
+                    .pl(px(6.))
+                    .pr(px(2.))
+                    .py(px(2.))
+                    .rounded(radius_md)
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.sunken)
+                    .when_some(tooltip_text, |el, tip| el.tooltip(Tooltip::text(tip)))
+                    .child(leading)
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(text_xs)
+                            .text_color(colors.fg)
+                            .child(label),
+                    )
+                    .child(
+                        IconButton::new(
+                            SharedString::from(format!("context-chip-rm-{ix}")),
+                            IconName::X,
+                        )
+                        .variant(ButtonVariant::Ghost)
+                        .size(ControlSize::Sm)
+                        .tooltip("Remove")
+                        .on_click(move |_, _, cx| {
+                            let _ = weak_dismiss.update(cx, |this, cx| {
+                                this.dismiss_chip(&chip_id, cx);
+                            });
+                        }),
+                    );
+                chips_row = chips_row.child(chip_el);
+            }
+
             for (ix, q) in self.composer_quotes.iter().enumerate() {
                 let cite_uri = q.cite_uri.clone();
                 let short = sanitize_display_text(&q.short_label, 28, false);
@@ -3996,9 +6366,9 @@ impl ChatSidebarView {
                     .flex_col()
                     .items_start()
                     .gap(px(2.))
-                    .px(px(7.))
-                    .py(px(3.))
-                    .rounded(theme.radius(Radius::Md))
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(radius_md)
                     .border_1()
                     .border_color(if out_of_scope {
                         colors.warning
@@ -4033,14 +6403,14 @@ impl ChatSidebarView {
                                         }
                                     })
                                     .child(
-                                        Icon::new(IconName::FileText)
+                                        Icon::new(IconName::Quote)
                                             .size(IconSize::Xs)
                                             .color(colors.accent),
                                     )
                                     .child(
                                         div()
                                             .truncate()
-                                            .text_size(theme.text_size(TextSize::Xs))
+                                            .text_size(text_xs)
                                             .text_color(colors.fg)
                                             .child(chip_text),
                                     ),
@@ -4080,15 +6450,35 @@ impl ChatSidebarView {
                 }
                 chips_row = chips_row.child(chip);
             }
-            Some(chips_row)
+
+            let chips_sb = render_chat_scrollbar(
+                "sidebar-chips-sb",
+                ScrollTarget::from(&self.chips_scroll),
+                window,
+                cx,
+            );
+            Some(
+                div()
+                    .relative()
+                    .w_full()
+                    .min_w_0()
+                    .child(chips_row)
+                    .child(chips_sb),
+            )
         };
 
+        let composer_sb = render_chat_scrollbar(
+            "sidebar-composer-sb",
+            ScrollTarget::from(&self.composer_scroll),
+            window,
+            cx,
+        );
         let weak_box_m = cx.entity().downgrade();
         div()
             .id("sidebar-composer-wrap")
             .flex_none()
             .px(px(8.))
-            .pb(px(6.))
+            .pb(px(8.))
             .pt(px(2.))
             .flex()
             .flex_col()
@@ -4102,7 +6492,7 @@ impl ChatSidebarView {
                     .gap(px(6.))
                     .px(px(8.))
                     .py(px(7.))
-                    .rounded(theme.radius(Radius::Xl))
+                    .rounded(radius_xl)
                     .border_1()
                     .border_color(colors.border_strong)
                     .bg(colors.surface)
@@ -4118,42 +6508,53 @@ impl ChatSidebarView {
                         .absolute()
                         .inset_0(),
                     )
-                    .when_some(quote_chips_el, |el, chips| el.child(chips))
+                    .when_some(chips_el, |el, chips| el.child(chips))
                     .child(
                         div()
+                            .relative()
+                            .w_full()
+                            .min_w_0()
                             .capture_action(move |_: &Enter, window, cx| {
                                 cx.stop_propagation();
                                 let _ = weak_enter.update(cx, |this, cx| {
                                     let _ = this.submit_composer(window, cx);
                                 });
                             })
-                            .text_size(theme.text_size(TextSize::Sm))
-                            .child(self.composer.clone()),
+                            .capture_action(move |_: &Paste, _, cx| {
+                                let item = cx.read_from_clipboard();
+                                let handled = weak_paste
+                                    .update(cx, |this, cx| this.handle_clipboard_paste(item, cx))
+                                    .unwrap_or(false);
+                                if handled {
+                                    cx.stop_propagation();
+                                }
+                            })
+                            .child(
+                                div()
+                                    .id("sidebar-composer-scroll")
+                                    .w_full()
+                                    .min_w_0()
+                                    .max_h(px(120.))
+                                    .track_scroll(&self.composer_scroll)
+                                    .overflow_y_scroll()
+                                    .pr(px(10.))
+                                    .text_size(text_sm)
+                                    .child(self.composer.clone()),
+                            )
+                            .child(composer_sb),
                     )
                     .child(footer_row),
-            )
-            .child(
-                div().flex().flex_row().items_center().px(px(4.)).child(
-                    Button::new("sidebar-scope-chip", scope_label)
-                        .variant(ButtonVariant::Ghost)
-                        .size(ControlSize::Sm)
-                        .icon(IconName::FileText)
-                        .disabled(!enabled)
-                        .on_click(move |_, _, cx| {
-                            let _ = weak_scope.update(cx, |this, cx| {
-                                let next = !this.scope_menu_open;
-                                this.set_scope_menu_open(next, cx);
-                            });
-                        }),
-                ),
             )
     }
 }
 
 impl Render for ChatSidebarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let colors = theme.colors.clone();
+        let (colors, drop_radius) = {
+            let theme = cx.theme();
+            (theme.colors.clone(), theme.radius(Radius::Lg))
+        };
+        let accent = colors.accent;
         let max_text = self.sidebar_limits.max_display_text_bytes;
         let conn_error = match &self.connection {
             AgentConnectionState::Error { message } => {
@@ -4166,7 +6567,10 @@ impl Render for ChatSidebarView {
             .as_deref()
             .map(|b| sanitize_display_text(b, max_text, false));
         let weak_width = cx.entity().downgrade();
+        let weak_press = cx.entity().downgrade();
 
+        let weak_drop = cx.entity().downgrade();
+        let drop_highlight = self.drop_highlight;
         let main_body = div()
             .id("sidebar-main-body")
             .flex_1()
@@ -4188,23 +6592,29 @@ impl Render for ChatSidebarView {
                     msg,
                 )))
             })
-            .child(self.render_transcript_area(cx))
+            .child(self.render_transcript_area(window, cx))
             .child(self.render_pending_permissions(cx))
+            .child(self.render_pending_changes(window, cx))
             .child(self.render_pending_edits_chip(cx))
             .child(self.render_privacy_notice(cx))
-            .child(self.render_composer(window, cx))
-            .when(
-                self.scope_menu_open && !self.settings_open && !self.proposals_open,
-                |el| el.child(self.render_scope_menu_overlay(cx)),
-            )
-            .when(self.proposals_open && !self.settings_open, |el| {
-                el.child(self.render_proposals_overlay(cx))
+            .child(self.render_above_composer_bar(cx))
+            .child(if let Some(sign_in) = self.sign_in.clone() {
+                self.render_sign_in_card(&sign_in, cx).into_any_element()
+            } else {
+                self.render_composer(window, cx).into_any_element()
             })
-            .when(self.settings_open, |el| {
-                el.child(self.render_settings_overlay(cx))
+            .when(
+                self.proposals_open && !self.settings_open && self.catalog.is_none(),
+                |el| el.child(self.render_proposals_overlay(window, cx)),
+            )
+            .when(self.settings_open && self.catalog.is_none(), |el| {
+                el.child(self.render_settings_overlay(window, cx))
+            })
+            .when_some(self.catalog.clone(), |el, catalog| {
+                el.child(self.render_catalog_overlay(&catalog, window, cx))
             });
 
-        div()
+        let pane = div()
             .id("zn-chat-sidebar-root")
             .relative()
             .size_full()
@@ -4212,6 +6622,16 @@ impl Render for ChatSidebarView {
             .flex_col()
             .min_h(px(0.))
             .bg(colors.bg)
+            // Typed strictly to ExternalPaths so unknown drag types (e.g. Zinc papers)
+            // bubble cleanly to the host app.
+            .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                style.border_2().border_dashed().border_color(accent)
+            })
+            .on_drop(move |paths: &ExternalPaths, _, cx| {
+                let _ = weak_drop.update(cx, |this, cx| {
+                    this.handle_external_paths_drop(paths.paths().to_vec(), cx);
+                });
+            })
             .child(
                 canvas(
                     move |bounds, _, cx| {
@@ -4225,12 +6645,94 @@ impl Render for ChatSidebarView {
                             }
                         });
                     },
-                    |_, _, _, _| {},
+                    // A press anywhere gives the pane the keys; a control under it may take them
+                    // on. By position, because the pages over the conversation block hit tests.
+                    move |bounds, _, window, _| {
+                        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                            if phase != DispatchPhase::Capture || !bounds.contains(&event.position)
+                            {
+                                return;
+                            }
+                            let _ = weak_press.update(cx, |this, cx| {
+                                this.escape_armed = None;
+                                if !this.pane_focus.contains_focused(window, cx) {
+                                    window.focus(&this.pane_focus, cx);
+                                }
+                            });
+                        });
+                    },
                 )
                 .absolute()
                 .inset_0(),
             )
             .child(self.render_header(cx))
             .child(main_body)
+            .when(drop_highlight, |el| {
+                el.child(
+                    div()
+                        .id("sidebar-drop-outline")
+                        .absolute()
+                        .inset(px(3.))
+                        .rounded(drop_radius)
+                        .border_2()
+                        .border_dashed()
+                        .border_color(accent)
+                        .bg(accent.opacity(0.06)),
+                )
+            });
+        // Tab and Shift-Tab stay in the pane. The key handler sits outside the scope, so that
+        // it hears the keys both when the pane itself and when something in it has focus.
+        let weak_keys = cx.entity().downgrade();
+        div()
+            .size_full()
+            .key_context(PANE_KEY_CONTEXT)
+            .on_key_down(move |event, window, cx| {
+                let _ = weak_keys.update(cx, |this, cx| this.handle_pane_key(event, window, cx));
+            })
+            .child(
+                FocusScope::new(&self.pane_focus)
+                    .trap()
+                    .size_full()
+                    .child(pane),
+            )
+    }
+}
+
+#[cfg(test)]
+mod step_tests {
+    use super::*;
+
+    #[test]
+    fn equal_steps_are_counted_and_a_running_one_stands_alone() {
+        let call = |label: &str, done: bool| ToolCallView {
+            id: "t".into(),
+            label: label.into(),
+            done,
+            name: String::new(),
+            failed: false,
+            summary: None,
+        };
+        let steps = joined_steps(&[
+            call("Read paper", true),
+            call("Read paper", true),
+            call("Viewed figure", true),
+            call("Read paper", true),
+            call("Read paper", false),
+            call("Waiting for your answer", false),
+        ]);
+        let shown: Vec<_> = steps
+            .iter()
+            .map(|(label, times, state)| (label.as_str(), *times, *state))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("Read paper", 2, StepLook::Done),
+                ("Viewed figure", 1, StepLook::Done),
+                ("Read paper", 1, StepLook::Done),
+                ("Reading paper", 1, StepLook::Working),
+                ("Waiting for your answer", 1, StepLook::Working),
+            ]
+        );
     }
 }

@@ -11,9 +11,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use gpui::{Context, Keystroke};
 #[cfg(not(target_arch = "wasm32"))]
 use gpui::{AsyncApp, WeakEntity};
+use gpui::{Context, Keystroke};
 use serde_json::{Map, Value};
 use zn_db::db::collections::Collection;
 use zn_db::db::items::{ItemDetail, ItemSummary, patch_item};
@@ -27,14 +27,15 @@ use crate::locate::{
 #[cfg(not(target_arch = "wasm32"))]
 use crate::locate::{merge_engines, parse_zotero_engines};
 use crate::types::{
-    ActiveDialog, ActiveTab, AttachForm, LibraryView, MenuAction, OpenMenu, OpenSubmenu, PopupMenuItem,
-    ToastKind,
+    ActiveDialog, ActiveTab, AttachForm, LibraryView, MenuAction, OpenMenu, OpenSubmenu,
+    PopupMenuItem, ToastKind,
 };
 
 /// Opens a web address instead of the browser (tests only).
 pub type UrlOpenHook = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 /// Starts an app with a file: the app, then the file (tests only).
-pub type AppOpenHook = Arc<dyn Fn(&std::path::Path, &std::path::Path) -> Result<(), String> + Send + Sync>;
+pub type AppOpenHook =
+    Arc<dyn Fn(&std::path::Path, &std::path::Path) -> Result<(), String> + Send + Sync>;
 /// Replaces fetching an OpenSearch description: address in, document text out (tests only).
 pub type LocateFetchHook = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
 
@@ -172,16 +173,13 @@ pub enum ExtraAction {
     MoveToStorage(Vec<String>),
     /// "Add Note": a new child note on the item, open for typing.
     AddNote(String),
+    /// "Add to AI Chat": attach these items to the next question.
+    AddToAiChat(Vec<String>),
     /// "Attach File…", "Link to File…" and "Attach Link to URI…": show this attach form in the item pane.
     ShowAttachForm(String, AttachForm),
 }
 
-fn act(
-    label: impl Into<String>,
-    icon: &str,
-    disabled: bool,
-    action: MenuAction,
-) -> PopupMenuItem {
+fn act(label: impl Into<String>, icon: &str, disabled: bool, action: MenuAction) -> PopupMenuItem {
     PopupMenuItem::Action {
         label: label.into(),
         icon: Some(icon.to_owned()),
@@ -246,9 +244,9 @@ impl AppState {
         let detail = self.extra_detail(&item.key);
         let online = detail.as_ref().is_some_and(|d| {
             crate::locate::view_online_url(&LocateItem::from_data(&d.data)).is_some()
-                || d.children
-                    .iter()
-                    .any(|c| c.item_type == "attachment" && c.link_mode.as_deref() == Some("linked_url"))
+                || d.children.iter().any(|c| {
+                    c.item_type == "attachment" && c.link_mode.as_deref() == Some("linked_url")
+                })
         });
         act(
             if online { "View Online" } else { "Open" },
@@ -293,9 +291,7 @@ impl AppState {
         item: &ItemSummary,
         keys: &[String],
     ) -> Option<PopupMenuItem> {
-        (keys.len() == 1
-            && is_regular_type(&item.item_type)
-            && self.view != LibraryView::Trash)
+        (keys.len() == 1 && is_regular_type(&item.item_type) && self.view != LibraryView::Trash)
             .then(|| {
                 act(
                     "Add Note",
@@ -321,19 +317,28 @@ impl AppState {
                 "Attach File…",
                 "paperclip",
                 false,
-                extra(ExtraAction::ShowAttachForm(item.key.clone(), AttachForm::StoredFile)),
+                extra(ExtraAction::ShowAttachForm(
+                    item.key.clone(),
+                    AttachForm::StoredFile,
+                )),
             ),
             act(
                 "Link to File…",
                 "file-input",
                 false,
-                extra(ExtraAction::ShowAttachForm(item.key.clone(), AttachForm::LinkedFile)),
+                extra(ExtraAction::ShowAttachForm(
+                    item.key.clone(),
+                    AttachForm::LinkedFile,
+                )),
             ),
             act(
                 "Attach Link to URI…",
                 "link",
                 false,
-                extra(ExtraAction::ShowAttachForm(item.key.clone(), AttachForm::WebLink)),
+                extra(ExtraAction::ShowAttachForm(
+                    item.key.clone(),
+                    AttachForm::WebLink,
+                )),
             ),
         ];
         Some(act(
@@ -497,7 +502,10 @@ impl AppState {
         keys: &[String],
     ) -> Option<PopupMenuItem> {
         #[cfg(not(target_arch = "wasm32"))]
-        if self.view != LibraryView::Trash && self.library_id == USER_LIBRARY && item.attachment_count > 0 {
+        if self.view != LibraryView::Trash
+            && self.library_id == USER_LIBRARY
+            && item.attachment_count > 0
+        {
             let storage = self.attachment_storage();
             if storage.dir.is_some() {
                 let copying = storage.behavior == "copy";
@@ -551,7 +559,11 @@ impl AppState {
             .map(|(c, path)| {
                 let duplicate = found.iter().filter(|(o, _)| o.name == c.name).count() > 1;
                 act(
-                    if duplicate { path.clone() } else { c.name.clone() },
+                    if duplicate {
+                        path.clone()
+                    } else {
+                        c.name.clone()
+                    },
                     "folder",
                     false,
                     extra(ExtraAction::ShowInCollection(c.key.clone())),
@@ -598,7 +610,10 @@ impl AppState {
             match kids {
                 Some(kids) if !kids.is_empty() && depth < 16 => {
                     let mut list = vec![own(c, keys, has), PopupMenuItem::Separator];
-                    list.extend(kids.iter().map(|k| entry(k, children, keys, has, depth + 1)));
+                    list.extend(
+                        kids.iter()
+                            .map(|k| entry(k, children, keys, has, depth + 1)),
+                    );
                     act(
                         format!("{} ›", c.name),
                         "folder",
@@ -857,7 +872,8 @@ impl AppState {
         {
             let dir = data_dir.unwrap_or_else(|| {
                 PathBuf::from(
-                    super::zotero_local_sync::zotero_local_dir_in_use(Some(self.db_path.as_str())).0,
+                    super::zotero_local_sync::zotero_local_dir_in_use(Some(self.db_path.as_str()))
+                        .0,
                 )
             });
             let path = dir.join("locate").join("engines.json");
@@ -904,6 +920,12 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         match action {
+            ExtraAction::AddToAiChat(keys) => {
+                if self.ai_chat.enabled {
+                    self.pending_chat_items.extend(keys);
+                    cx.notify();
+                }
+            }
             ExtraAction::Enter(items) => {
                 if let Some(mut menu) = previous {
                     let parent_index = find_submenu_parent_index(&menu, &items);
@@ -937,10 +959,18 @@ impl AppState {
             ExtraAction::OpenUrl(url) => {
                 self.open_link(&url, cx);
             }
-            ExtraAction::OpenAttachment { key, title, parent_key } => {
+            ExtraAction::OpenAttachment {
+                key,
+                title,
+                parent_key,
+            } => {
                 self.open_attachment(&key, &title, &parent_key, cx);
             }
-            ExtraAction::OpenInZinc { key, title, parent_key } => {
+            ExtraAction::OpenInZinc {
+                key,
+                title,
+                parent_key,
+            } => {
                 self.open_attachment_tab(&key, &title, &parent_key, cx);
             }
             ExtraAction::OpenInDefaultApp(key) => self.open_attachment_in_default_app(&key, cx),
@@ -979,7 +1009,10 @@ impl AppState {
                     CitationCopy {
                         keys,
                         bibliography: true,
-                        toast_title: format!("Copied bibliography of {}", plural(n, "item", "items")),
+                        toast_title: format!(
+                            "Copied bibliography of {}",
+                            plural(n, "item", "items")
+                        ),
                         show_text: false,
                         start_drag: false,
                     },
@@ -1008,9 +1041,12 @@ impl AppState {
                 {
                     let storage = self.attachment_storage();
                     match storage.dir {
-                        Some(dir) => {
-                            self.move_attachment_files(keys, storage.behavior == "copy", Some(dir), cx)
-                        }
+                        Some(dir) => self.move_attachment_files(
+                            keys,
+                            storage.behavior == "copy",
+                            Some(dir),
+                            cx,
+                        ),
                         None => self.toast(
                             "Choose a storage folder first",
                             Some("Files & Storage in Settings sets it.".to_owned()),
@@ -1050,9 +1086,15 @@ impl AppState {
         self.reload_after_write(cx);
         self.toast(
             if publish {
-                format!("Added {} to My Publications", plural(changed, "item", "items"))
+                format!(
+                    "Added {} to My Publications",
+                    plural(changed, "item", "items")
+                )
             } else {
-                format!("Removed {} from My Publications", plural(changed, "item", "items"))
+                format!(
+                    "Removed {} from My Publications",
+                    plural(changed, "item", "items")
+                )
             },
             None,
             ToastKind::Success,
@@ -1084,7 +1126,11 @@ impl AppState {
         };
         if text("itemType") == "attachment" {
             let parent = text("parentItem");
-            let parent = if parent.is_empty() { key.to_owned() } else { parent };
+            let parent = if parent.is_empty() {
+                key.to_owned()
+            } else {
+                parent
+            };
             if text("linkMode") == "linked_url" {
                 let url = text("url");
                 if url.is_empty() {
@@ -1250,7 +1296,9 @@ impl AppState {
             .iter()
             .enumerate()
             .filter_map(|(i, item)| match item {
-                PopupMenuItem::Action { disabled: false, .. } => Some(i),
+                PopupMenuItem::Action {
+                    disabled: false, ..
+                } => Some(i),
                 _ => None,
             })
             .collect();
@@ -1301,7 +1349,13 @@ impl AppState {
         }
         let initial_highlight = if highlight_first {
             items.iter().position(|it| {
-                matches!(it, PopupMenuItem::Action { disabled: false, .. })
+                matches!(
+                    it,
+                    PopupMenuItem::Action {
+                        disabled: false,
+                        ..
+                    }
+                )
             })
         } else {
             None
@@ -1395,15 +1449,18 @@ fn find_submenu_parent_index(menu: &OpenMenu, target: &[PopupMenuItem]) -> usize
     let items = menu.active_items();
     let matches_target = |candidate: &[PopupMenuItem]| -> bool {
         candidate.len() == target.len()
-            && candidate.iter().zip(target.iter()).all(|(a, b)| match (a, b) {
-                (
-                    PopupMenuItem::Action { label: la, .. },
-                    PopupMenuItem::Action { label: lb, .. },
-                ) => la == lb,
-                (PopupMenuItem::Heading(ha), PopupMenuItem::Heading(hb)) => ha == hb,
-                (PopupMenuItem::Separator, PopupMenuItem::Separator) => true,
-                _ => false,
-            })
+            && candidate
+                .iter()
+                .zip(target.iter())
+                .all(|(a, b)| match (a, b) {
+                    (
+                        PopupMenuItem::Action { label: la, .. },
+                        PopupMenuItem::Action { label: lb, .. },
+                    ) => la == lb,
+                    (PopupMenuItem::Heading(ha), PopupMenuItem::Heading(hb)) => ha == hb,
+                    (PopupMenuItem::Separator, PopupMenuItem::Separator) => true,
+                    _ => false,
+                })
     };
     if let Some(hi) = menu.active_highlight() {
         if let Some(PopupMenuItem::Action {
@@ -1492,6 +1549,25 @@ impl AppState {
                 self.close_settings(cx);
                 true
             }
+        }
+    }
+
+    /// [`Self::handle_global_key`] while the keys belong to a pane of their own, such as AI Chat:
+    /// only switching, closing and reopening tabs and opening a new window.
+    pub fn handle_tab_and_window_key(
+        &mut self,
+        ks: &Keystroke,
+        cx: &mut Context<Self>,
+    ) -> GlobalKey {
+        // Keys without a command of their own are the fixed tab and window keys, or nothing.
+        let other_command = self
+            .shortcuts
+            .command_for(ks)
+            .is_some_and(|c| !matches!(c.id, "tabs.next" | "tabs.previous" | "tabs.close"));
+        if other_command {
+            GlobalKey::Ignored
+        } else {
+            self.handle_global_key(ks, cx)
         }
     }
 

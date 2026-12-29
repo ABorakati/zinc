@@ -6,15 +6,16 @@
 use std::collections::BTreeMap;
 
 use ely_core::theme::{Mode, Palette, Theme};
-use gpui::{App, AppContext as _, Bounds, Pixels, WindowBounds, WindowOptions, px, rgb, size};
+use gpui::{App, AppContext as _, Bounds, Pixels, WindowBounds, WindowOptions, rgb, size};
 use zn_chat_ui::{
     ActiveTurnState, AddonDownloadView, AddonSetupPhase, AddonSetupView, AgentAuthStatus,
-    AgentConnectionState, AgentDescriptor, AgentProviderKind, ChatContextSnapshot, ChatMessageSpec,
-    ChatQuoteItem, ChatRole, ChatScopeMode, ChatSidebarConfig, ChatSidebarSnapshot,
-    ChatSidebarView, ChatSourceSpec, ChatStreamStatus, CitationKind, CitationPreview, ModelOption,
-    PendingPermissionRequest, PermissionPosture, ProposalActionView, ProposalReviewItem,
-    ProposalReviewStatus, SelectionItemRef, ToolCallView, TrustWarningState, TrustedCitations,
-    TurnPhase,
+    AgentConnectionState, AgentDescriptor, AgentProviderKind, CatalogEntryState, CatalogEntryView,
+    CatalogView, ChatContextSnapshot, ChatMessageSpec, ChatQuoteItem, ChatRole, ChatScopeMode,
+    ChatSidebarConfig, ChatSidebarSnapshot, ChatSidebarView, ChatSourceSpec, ChatStreamStatus,
+    CitationKind, CitationPreview, ContextChipKind, ContextChipView, ModelOption,
+    PendingChangeView, PendingPermissionRequest, PermissionPosture, ProposalActionView,
+    ProposalReviewItem, ProposalReviewStatus, SelectionItemRef, SignInMethodView, SignInView,
+    ToolCallView, TrustWarningState, TrustedCitations, TurnPhase,
 };
 
 fn apply_zinc_palette(dark: bool, cx: &mut App) {
@@ -135,6 +136,115 @@ fn sample_agents() -> Vec<AgentDescriptor> {
     ]
 }
 
+fn sample_catalog_entries() -> Vec<CatalogEntryView> {
+    vec![
+        CatalogEntryView {
+            id: "codex-acp".into(),
+            name: "Codex".into(),
+            publisher: "OpenAI".into(),
+            description: "Coding and research assistant that reads your papers and suggests library edits.".into(),
+            state: CatalogEntryState::Available,
+        },
+        CatalogEntryView {
+            id: "claude-acp".into(),
+            name: "Claude Code".into(),
+            publisher: "Anthropic".into(),
+            description: "Deep reading, synthesis, and careful citation checking across your whole library.".into(),
+            state: CatalogEntryState::Found,
+        },
+        CatalogEntryView {
+            id: "antigravity-acp".into(),
+            name: "Antigravity".into(),
+            publisher: "Google".into(),
+            description: "Fast assistant for searching passages and summarizing figures.".into(),
+            state: CatalogEntryState::Added,
+        },
+        CatalogEntryView {
+            id: "goose-acp".into(),
+            name: "Goose".into(),
+            publisher: "Block".into(),
+            description: "Local open-source agent with extensible research tools.".into(),
+            state: CatalogEntryState::Available,
+        },
+        CatalogEntryView {
+            id: "legacy-agent".into(),
+            name: "Legacy Agent".into(),
+            publisher: "Example Labs".into(),
+            description: "Older assistant build.".into(),
+            state: CatalogEntryState::Unavailable {
+                reason: "Not supported on Windows".into(),
+            },
+        },
+    ]
+}
+
+fn sample_thumb_png() -> Option<std::path::PathBuf> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut c = 0xFFFF_FFFF_u32;
+        for &b in data {
+            c ^= b as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 {
+                    (c >> 1) ^ 0xEDB8_8320
+                } else {
+                    c >> 1
+                };
+            }
+        }
+        !c
+    }
+    fn adler32(data: &[u8]) -> u32 {
+        let (mut a, mut b) = (1_u32, 0_u32);
+        for &x in data {
+            a = (a + x as u32) % 65521;
+            b = (b + a) % 65521;
+        }
+        (b << 16) | a
+    }
+    fn chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(tag);
+        out.extend_from_slice(data);
+        let mut buf = Vec::with_capacity(4 + data.len());
+        buf.extend_from_slice(tag);
+        buf.extend_from_slice(data);
+        out.extend_from_slice(&crc32(&buf).to_be_bytes());
+    }
+    let w = 16_u32;
+    let h = 16_u32;
+    let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
+    for y in 0..h {
+        raw.push(0); // no filter
+        for x in 0..w {
+            let r = 47 + ((x * 8) as u8);
+            let g = 111 + ((y * 6) as u8);
+            let b = 220_u8;
+            raw.extend_from_slice(&[r, g, b]);
+        }
+    }
+    // Single uncompressed DEFLATE block wrapped in zlib header + Adler32.
+    let mut zlib = Vec::with_capacity(raw.len() + 11);
+    zlib.extend_from_slice(&[0x78, 0x01, 0x01]);
+    let len = raw.len() as u16;
+    zlib.extend_from_slice(&len.to_le_bytes());
+    zlib.extend_from_slice(&(!len).to_le_bytes());
+    zlib.extend_from_slice(&raw);
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut png = Vec::new();
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    chunk(&mut png, b"IHDR", &ihdr);
+    chunk(&mut png, b"IDAT", &zlib);
+    chunk(&mut png, b"IEND", &[]);
+    let path = std::env::temp_dir().join("zinc-chat-preview-thumb.png");
+    std::fs::write(&path, png).ok()?;
+    Some(path)
+}
+
 fn sample_snapshot(state: &str) -> (ChatSidebarSnapshot, bool, bool) {
     let base_context = ChatContextSnapshot {
         selected_items: vec![SelectionItemRef {
@@ -163,7 +273,7 @@ fn sample_snapshot(state: &str) -> (ChatSidebarSnapshot, bool, bool) {
         selected_agent_id: Some("claude-acp".into()),
         selected_model_id: None,
         permission_posture: PermissionPosture::ReadAndProposals,
-        scope_mode: ChatScopeMode::SelectedItems,
+        scope_mode: ChatScopeMode::WholeLibrary,
         scope_item_count: 1,
         selected_item_count: 1,
         sources_total_count: 1,
@@ -384,9 +494,481 @@ fn sample_snapshot(state: &str) -> (ChatSidebarSnapshot, bool, bool) {
             false,
             false,
         ),
-        "choose" => (
+        "choose" => {
+            let mut agents = sample_agents();
+            agents.push(AgentDescriptor {
+                id: "missing-agent".into(),
+                display_name: "Not Installed Agent".into(),
+                kind: AgentProviderKind::Custom,
+                installed: false,
+                acp_supported: false,
+                auth_status: AgentAuthStatus::Unavailable {
+                    reason: "Not installed".into(),
+                },
+                version: None,
+                models: vec![],
+                missing_adapter_steps: None,
+                upstream_url: None,
+            });
+            (
+                ChatSidebarSnapshot {
+                    agents,
+                    connection: AgentConnectionState::Disconnected,
+                    ..base
+                },
+                false,
+                false,
+            )
+        }
+        "thinking" => (
             ChatSidebarSnapshot {
-                connection: AgentConnectionState::Disconnected,
+                selected_model_id: Some("sonnet-5-6".into()),
+                scope_mode: ChatScopeMode::WholeLibrary,
+                scope_item_count: 142,
+                selected_item_count: 0,
+                trusted_citations: TrustedCitations::whole_library(),
+                connection: AgentConnectionState::Connected {
+                    agent_name: "Claude Code".into(),
+                    protocol_version: Some("1".into()),
+                },
+                messages: vec![ChatMessageSpec::new(
+                    "u-1",
+                    ChatRole::User,
+                    "You",
+                    "Compare the sample sizes across my transformer pathology papers.",
+                )],
+                active_turn: Some(ActiveTurnState {
+                    turn_id: "turn-think".into(),
+                    streaming_message_id: None,
+                    phase: TurnPhase::Thinking,
+                    cancellable: true,
+                }),
+                ..base
+            },
+            false,
+            false,
+        ),
+        "tool" => (
+            ChatSidebarSnapshot {
+                selected_model_id: Some("sonnet-5-6".into()),
+                scope_mode: ChatScopeMode::WholeLibrary,
+                scope_item_count: 142,
+                selected_item_count: 0,
+                trusted_citations: TrustedCitations::whole_library(),
+                connection: AgentConnectionState::Connected {
+                    agent_name: "Claude Code".into(),
+                    protocol_version: Some("1".into()),
+                },
+                messages: vec![
+                    ChatMessageSpec::new(
+                        "u-1",
+                        ChatRole::User,
+                        "You",
+                        "Find papers mentioning weighted kappa above 0.90.",
+                    ),
+                    ChatMessageSpec {
+                        id: "a-1".into(),
+                        role: ChatRole::Assistant,
+                        sender: "Claude Code".into(),
+                        markdown: "Looking through your library for evaluation metrics.".into(),
+                        status: ChatStreamStatus::Streaming,
+                        tool_calls: vec![ToolCallView {
+                            id: "t1".into(),
+                            name: "search_passages".into(),
+                            label: "Searched your papers".into(),
+                            done: false,
+                            failed: false,
+                            summary: None,
+                        }],
+                        quotes: vec![],
+                    },
+                ],
+                active_turn: Some(ActiveTurnState {
+                    turn_id: "turn-tool".into(),
+                    streaming_message_id: Some("a-1".into()),
+                    phase: TurnPhase::WaitingTool {
+                        label: "Searched your papers".into(),
+                    },
+                    cancellable: true,
+                }),
+                ..base
+            },
+            false,
+            false,
+        ),
+        "approval" => (
+            ChatSidebarSnapshot {
+                selected_model_id: Some("sonnet-5-6".into()),
+                scope_mode: ChatScopeMode::WholeLibrary,
+                scope_item_count: 142,
+                selected_item_count: 0,
+                trusted_citations: TrustedCitations::whole_library(),
+                connection: AgentConnectionState::Connected {
+                    agent_name: "Claude Code".into(),
+                    protocol_version: Some("1".into()),
+                },
+                messages: vec![ChatMessageSpec::new(
+                    "u-1",
+                    ChatRole::User,
+                    "You",
+                    "Tag my transformer pathology papers and add a summary note.",
+                )],
+                active_turn: Some(ActiveTurnState {
+                    turn_id: "turn-approve".into(),
+                    streaming_message_id: None,
+                    phase: TurnPhase::WaitingTool {
+                        label: "Suggested tags".into(),
+                    },
+                    cancellable: true,
+                }),
+                pending_changes: vec![
+                    PendingChangeView {
+                        id: "chg-1".into(),
+                        title: "Add tags".into(),
+                        details: vec![
+                            (
+                                "Paper".into(),
+                                "Automated grading of histopathological slides using transformers"
+                                    .into(),
+                            ),
+                            ("Tags".into(), "pathology, transformers, review".into()),
+                            (
+                                "Why".into(),
+                                "The paper evaluates transformer architectures on whole-slide \
+                                 images scored by two pathologists. Adding these tags groups it \
+                                 with your other digital pathology studies so it appears in your \
+                                 systematic review filter and future comparisons."
+                                    .into(),
+                            ),
+                        ],
+                        destructive: false,
+                    },
+                    PendingChangeView {
+                        id: "chg-2".into(),
+                        title: "Add note".into(),
+                        details: vec![
+                            (
+                                "Paper".into(),
+                                "Automated grading of histopathological slides using transformers"
+                                    .into(),
+                            ),
+                            ("Note".into(), "Cohort of 1,240 whole-slide images.".into()),
+                        ],
+                        destructive: false,
+                    },
+                ],
+                ..base
+            },
+            false,
+            false,
+        ),
+        "approval-danger" => (
+            ChatSidebarSnapshot {
+                selected_model_id: Some("sonnet-5-6".into()),
+                scope_mode: ChatScopeMode::WholeLibrary,
+                scope_item_count: 142,
+                selected_item_count: 0,
+                trusted_citations: TrustedCitations::whole_library(),
+                connection: AgentConnectionState::Connected {
+                    agent_name: "Claude Code".into(),
+                    protocol_version: Some("1".into()),
+                },
+                messages: vec![ChatMessageSpec::new(
+                    "u-1",
+                    ChatRole::User,
+                    "You",
+                    "Remove the old draft tag from this paper.",
+                )],
+                active_turn: Some(ActiveTurnState {
+                    turn_id: "turn-danger".into(),
+                    streaming_message_id: None,
+                    phase: TurnPhase::WaitingTool {
+                        label: "Suggested tag removal".into(),
+                    },
+                    cancellable: true,
+                }),
+                pending_changes: vec![
+                    PendingChangeView {
+                        id: "chg-d1".into(),
+                        title: "Remove tags".into(),
+                        details: vec![
+                            (
+                                "Paper".into(),
+                                "Automated grading of histopathological slides using transformers"
+                                    .into(),
+                            ),
+                            ("Removing".into(), "draft-v1, to-read".into()),
+                        ],
+                        destructive: true,
+                    },
+                    PendingChangeView {
+                        id: "chg-d2".into(),
+                        title: "Add tags".into(),
+                        details: vec![("Tags".into(), "final".into())],
+                        destructive: false,
+                    },
+                ],
+                ..base
+            },
+            false,
+            false,
+        ),
+        "catalog" => (
+            ChatSidebarSnapshot {
+                catalog: Some(CatalogView::Ready {
+                    entries: sample_catalog_entries(),
+                }),
+                ..base
+            },
+            false,
+            false,
+        ),
+        "catalog-search-empty" => (
+            ChatSidebarSnapshot {
+                catalog: Some(CatalogView::Ready {
+                    entries: sample_catalog_entries(),
+                }),
+                ..base
+            },
+            false,
+            false,
+        ),
+        "catalog-failed" => (
+            ChatSidebarSnapshot {
+                catalog: Some(CatalogView::Failed {
+                    message: "Could not reach the assistant list. Check your connection and try again."
+                        .into(),
+                }),
+                ..base
+            },
+            false,
+            false,
+        ),
+        "catalog-install" => (
+            ChatSidebarSnapshot {
+                catalog: Some(CatalogView::Ready {
+                    entries: sample_catalog_entries(),
+                }),
+                addon_setup: Some(AddonSetupView {
+                    agent_id: "codex-acp".into(),
+                    phase: AddonSetupPhase::Consent {
+                        items: vec![
+                            AddonDownloadView {
+                                name: "@agentclientprotocol/codex-acp".into(),
+                                version: "0.24.0".into(),
+                                host: "registry.npmjs.org".into(),
+                                bytes: Some(14 * 1024 * 1024),
+                            },
+                            AddonDownloadView {
+                                name: "Bun".into(),
+                                version: "1.5.0".into(),
+                                host: "registry.npmjs.org".into(),
+                                bytes: Some(79 * 1024 * 1024),
+                            },
+                        ],
+                        total_bytes: Some(93 * 1024 * 1024),
+                        folder: r"C:\Users\example\AppData\Roaming\Zinc\ai-chat\addons\codex-acp"
+                            .into(),
+                    },
+                }),
+                ..base
+            },
+            false,
+            false,
+        ),
+        "chips" => (
+            ChatSidebarSnapshot {
+                selected_model_id: Some("sonnet-5-6".into()),
+                scope_mode: ChatScopeMode::WholeLibrary,
+                trusted_citations: TrustedCitations::whole_library(),
+                active_collection_name: Some("Digital Pathology".into()),
+                connection: AgentConnectionState::Connected {
+                    agent_name: "Claude Code".into(),
+                    protocol_version: Some("1".into()),
+                },
+                context_chips: vec![
+                    ContextChipView {
+                        id: "chip-papers".into(),
+                        kind: ContextChipKind::Papers,
+                        label: "3 papers".into(),
+                        detail: Some("Chen 2026; Smith 2024; Vaswani 2017".into()),
+                        image: None,
+                    },
+                    ContextChipView {
+                        id: "chip-pdf".into(),
+                        kind: ContextChipKind::OpenPdf,
+                        label: "Chen 2026, p. 4".into(),
+                        detail: Some("Automated grading of histopathological slides using transformers".into()),
+                        image: None,
+                    },
+                    ContextChipView {
+                        id: "chip-sel".into(),
+                        kind: ContextChipKind::Selection,
+                        label: "2 lines selected".into(),
+                        detail: Some("The transformer model reached 0.91 weighted kappa across three cohorts.".into()),
+                        image: None,
+                    },
+                    ContextChipView {
+                        id: "chip-img".into(),
+                        kind: ContextChipKind::Image,
+                        label: "figure-2.png".into(),
+                        detail: Some("Attached screenshot".into()),
+                        image: sample_thumb_png(),
+                    },
+                    ContextChipView {
+                        id: "chip-file".into(),
+                        kind: ContextChipKind::File,
+                        label: "notes-draft.md".into(),
+                        detail: Some("Attached file".into()),
+                        image: None,
+                    },
+                ],
+                messages: sample_answer,
+                ..base
+            },
+            false,
+            false,
+        ),
+        "plus-menu" => (
+            ChatSidebarSnapshot {
+                selected_model_id: Some("sonnet-5-6".into()),
+                scope_mode: ChatScopeMode::WholeLibrary,
+                trusted_citations: TrustedCitations::whole_library(),
+                active_collection_name: Some("Digital Pathology".into()),
+                selected_item_count: 2,
+                connection: AgentConnectionState::Connected {
+                    agent_name: "Claude Code".into(),
+                    protocol_version: Some("1".into()),
+                },
+                messages: sample_answer,
+                ..base
+            },
+            false,
+            false,
+        ),
+        "limited" => (
+            ChatSidebarSnapshot {
+                selected_model_id: Some("sonnet-5-6".into()),
+                scope_mode: ChatScopeMode::SelectedItems,
+                scope_item_count: 2,
+                selected_item_count: 2,
+                connection: AgentConnectionState::Connected {
+                    agent_name: "Claude Code".into(),
+                    protocol_version: Some("1".into()),
+                },
+                context_chips: vec![ContextChipView {
+                    id: "chip-p".into(),
+                    kind: ContextChipKind::Papers,
+                    label: "2 papers".into(),
+                    detail: Some("Chen 2026; Smith 2024".into()),
+                    image: None,
+                }],
+                messages: sample_answer,
+                ..base
+            },
+            false,
+            false,
+        ),
+        "long-chat" => {
+            let mut msgs = Vec::new();
+            for i in 0..24 {
+                if i % 2 == 0 {
+                    msgs.push(ChatMessageSpec::new(
+                        format!("lu-{i}"),
+                        ChatRole::User,
+                        "You",
+                        format!("Question {i}: How do the cohorts differ across validation sets?"),
+                    ));
+                } else {
+                    let body = if i % 4 == 1 {
+                        format!(
+                            "Answer {i}: This study evaluates transformer models for automated grading \
+                             of histopathological slides across three hospital cohorts.\n\n\
+                             - Cohort A: 420 slides scored independently.\n\
+                             - Cohort B: 380 slides with stain normalization.\n\
+                             - Cohort C: 440 slides for external validation.\n\n\
+                             Weighted kappa stayed above 0.89 across all cohorts."
+                        )
+                    } else {
+                        format!("Answer {i}: Short follow-up summary of metric {i} (kappa = 0.91).")
+                    };
+                    msgs.push(ChatMessageSpec {
+                        id: format!("la-{i}"),
+                        role: ChatRole::Assistant,
+                        sender: "Claude Code".into(),
+                        markdown: body,
+                        status: if i == 23 {
+                            ChatStreamStatus::Streaming
+                        } else {
+                            ChatStreamStatus::Complete
+                        },
+                        tool_calls: if i == 23 {
+                            vec![ToolCallView {
+                                id: "lt-1".into(),
+                                name: "search_passages".into(),
+                                label: "Searched your papers".into(),
+                                done: false,
+                                failed: false,
+                                summary: None,
+                            }]
+                        } else {
+                            vec![]
+                        },
+                        quotes: vec![],
+                    });
+                }
+            }
+            (
+                ChatSidebarSnapshot {
+                    selected_model_id: Some("sonnet-5-6".into()),
+                    scope_mode: ChatScopeMode::WholeLibrary,
+                    trusted_citations: TrustedCitations::whole_library(),
+                    connection: AgentConnectionState::Connected {
+                        agent_name: "Claude Code".into(),
+                        protocol_version: Some("1".into()),
+                    },
+                    messages: msgs,
+                    active_turn: Some(ActiveTurnState {
+                        turn_id: "turn-long".into(),
+                        streaming_message_id: Some("la-23".into()),
+                        phase: TurnPhase::Streaming,
+                        cancellable: true,
+                    }),
+                    ..base
+                },
+                false,
+                false,
+            )
+        }
+        "sign-in" => (
+            ChatSidebarSnapshot {
+                connection: AgentConnectionState::Connected {
+                    agent_name: "Claude Code".into(),
+                    protocol_version: Some("1".into()),
+                },
+                messages: vec![ChatMessageSpec::new(
+                    "u-1",
+                    ChatRole::User,
+                    "You",
+                    "Summarise the main findings of this paper.",
+                )],
+                sign_in: Some(SignInView {
+                    agent_name: "Claude Code".into(),
+                    methods: vec![
+                        SignInMethodView {
+                            id: "browser".into(),
+                            name: "Sign in with browser".into(),
+                            description: Some("Opens your browser to finish signing in.".into()),
+                        },
+                        SignInMethodView {
+                            id: "api-key".into(),
+                            name: "Use an API key".into(),
+                            description: Some("Enter a key in the assistant's window.".into()),
+                        },
+                    ],
+                    waiting: true,
+                    error: Some("Previous attempt timed out. Please try again.".into()),
+                }),
                 ..base
             },
             false,
@@ -698,6 +1280,7 @@ fn main() {
     let mut state = "connected".to_owned();
     let mut dark = false;
     let mut width_px: f32 = 360.0;
+    let mut height_px: f32 = 820.0;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -709,12 +1292,23 @@ fn main() {
                     width_px = n.clamp(240.0, 960.0);
                 }
             }
+            "--height" => {
+                if let Some(v) = args.next()
+                    && let Ok(n) = v.parse::<f32>()
+                {
+                    height_px = n.clamp(320.0, 1400.0);
+                }
+            }
             other if !other.starts_with('-') => state = other.to_owned(),
             _ => {}
         }
     }
 
-    let (snapshot, open_settings, open_edits) = sample_snapshot(&state);
+    let (mut snapshot, open_settings, open_edits) = sample_snapshot(&state);
+    if state == "empty" {
+        snapshot.messages.clear();
+        snapshot.active_turn = None;
+    }
     let title = format!(
         "Zinc AI Chat Preview ({state}, {})",
         if dark { "dark" } else { "light" }
@@ -727,7 +1321,11 @@ fn main() {
                 eprintln!("preview: ely_core::init error: {err}");
             }
             apply_zinc_palette(dark, cx);
-            let bounds = Bounds::centered(None, size(Pixels::from(width_px), px(820.)), cx);
+            let bounds = Bounds::centered(
+                None,
+                size(Pixels::from(width_px), Pixels::from(height_px)),
+                cx,
+            );
             let opened = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -784,6 +1382,9 @@ fn main() {
                                 window,
                                 cx,
                             );
+                        }
+                        if state == "catalog-search-empty" {
+                            v.set_catalog_search("zzzznonexistent", cx);
                         }
                         if open_settings {
                             v.set_settings_open(true, cx);

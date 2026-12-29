@@ -47,6 +47,8 @@ use zn_db::db::{
         remove_tags, set_tag_colors,
     },
 };
+use zn_engine_ctl::ai_skill::AiSkill;
+use zn_engine_ctl::terminal_command::TerminalCommand;
 use zn_http_fetch::FullTextJobProgress;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_search::searches::store::SystemClock;
@@ -59,8 +61,6 @@ use zn_search::{
         types::MatchMode,
     },
 };
-use zn_engine_ctl::ai_skill::AiSkill;
-use zn_engine_ctl::terminal_command::TerminalCommand;
 use zn_services::connector_server::{FnPluginMcpBridge, PluginMcpBridge, PluginMcpToolSpec};
 use zn_services::{
     ConflictResolution, OAuthCallbackHandle, OAuthCallbackPayload, ServiceEvent, ServicesManager,
@@ -134,10 +134,9 @@ mod add_identifier;
 #[cfg(not(target_arch = "wasm32"))]
 pub use add_identifier::AppPageResolver;
 pub(crate) mod add_items_full;
+mod attach_file;
 pub(crate) mod attachment_files;
 mod bulk_edit;
-mod attach_file;
-mod pdf_app;
 pub mod zinc_link;
 #[cfg(not(target_arch = "wasm32"))]
 mod drop_files;
@@ -145,6 +144,7 @@ mod fulltext_attach;
 mod fulltext_index;
 mod import_full;
 pub mod item_fields;
+mod pdf_app;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod plugin_host_ui;
 #[cfg(not(target_arch = "wasm32"))]
@@ -171,8 +171,8 @@ pub use plugin_events::PLUGIN_TIMER_DEADLINE_MS;
 pub use zn_wasm_runtime::{EventOutcome, PluginEventReport};
 mod plugin_columns;
 pub use plugin_columns::is_plugin_column_id;
-pub mod menus_extra;
 pub mod child_menu;
+pub mod menus_extra;
 mod proxies;
 mod read_state;
 pub(crate) mod trash_files;
@@ -437,6 +437,8 @@ pub struct AppState {
     pub pending_reader_jump: Option<(String, usize, Option<String>)>,
     pub pending_reader_evidence_jump: Option<PendingReaderJump>,
     pub pending_chat_quotes: Vec<crate::types::ChatQuote>,
+    /// Keys of items to attach to AI Chat, from the item menu.
+    pub pending_chat_items: Vec<String>,
 
     // Items & selection
     pub items: Vec<ItemSummary>,
@@ -929,7 +931,9 @@ fn item_detail_in(db: &dyn SqlBackend, key: &str, base_dir: Option<&str>) -> Opt
     let exists = |path: &str| zn_db::db::attachments::file_exists(Some(path));
     #[cfg(target_arch = "wasm32")]
     let exists = |_: &str| false;
-    zn_db::db::items::get_item_detail_with(db, key, base_dir, &exists).ok().flatten()
+    zn_db::db::items::get_item_detail_with(db, key, base_dir, &exists)
+        .ok()
+        .flatten()
 }
 
 fn build_plugin_host_context(
@@ -1279,7 +1283,11 @@ impl AppState {
             seed_demo_library(&*db, sample_pdf.as_deref());
         }
         #[cfg(not(target_arch = "wasm32"))]
-        let attachments_base_dir = if is_demo { None } else { linked_files_base_dir(&db_path) };
+        let attachments_base_dir = if is_demo {
+            None
+        } else {
+            linked_files_base_dir(&db_path)
+        };
         #[cfg(target_arch = "wasm32")]
         let attachments_base_dir: Option<String> = None;
 
@@ -1673,6 +1681,7 @@ impl AppState {
             pending_reader_jump: None,
             pending_reader_evidence_jump: None,
             pending_chat_quotes: Vec::new(),
+            pending_chat_items: Vec::new(),
             items: Vec::new(),
             items_revision: 1,
             item_pane_revision: 1,
@@ -1712,7 +1721,11 @@ impl AppState {
             },
             extra: extra_state,
             active_itempane_section: "info".into(),
-            collapsed_itempane_sections: prefs.collapsed_itempane_sections.iter().cloned().collect(),
+            collapsed_itempane_sections: prefs
+                .collapsed_itempane_sections
+                .iter()
+                .cloned()
+                .collect(),
             lock_preview_scrolling: prefs.lock_preview_scrolling,
             two_page_preview: prefs.two_page_preview,
             two_page_files_preview: prefs.two_page_files_preview,
@@ -2001,12 +2014,23 @@ impl AppState {
         &*self.db
     }
 
-    /// Refreshes library items and selected detail after a chat proposal commit.
+    /// Refreshes the library views after a change made from AI Chat.
     pub fn reload_after_chat_commit(&mut self, cx: &mut Context<Self>) {
         self.services.acknowledge_db_self_write();
-        self.reload_items_async_or_sync(cx);
+        self.reload_changed_library(cx);
         self.load_selected_detail_sync();
         cx.notify();
+    }
+
+    /// Address and access token of Zinc's local server, for the tools of AI Chat.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn local_server_access(&self) -> Option<(String, String)> {
+        Some((self.services.api_base_url()?, self.services.access_token()))
+    }
+
+    /// Drain the items the item menu queued for AI Chat.
+    pub fn take_pending_chat_items(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_chat_items)
     }
 
     /// Turns optional AI Research Chat on or off and saves the setting immediately.
@@ -2042,7 +2066,12 @@ impl AppState {
     /// Authorizes a single plugin id (persisted in preferences) to invoke the research bridge.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn authorize_research_plugin(&mut self, plugin_id: &str) {
-        if !self.ai_chat.authorized_plugins.iter().any(|p| p == plugin_id) {
+        if !self
+            .ai_chat
+            .authorized_plugins
+            .iter()
+            .any(|p| p == plugin_id)
+        {
             self.ai_chat.authorized_plugins.push(plugin_id.to_owned());
             self.save_prefs_now();
         }
@@ -2068,7 +2097,10 @@ impl AppState {
     /// Returns whether `plugin_id` is authorized to invoke the research bridge.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn is_research_plugin_authorized(&self, plugin_id: &str) -> bool {
-        self.ai_chat.authorized_plugins.iter().any(|p| p == plugin_id)
+        self.ai_chat
+            .authorized_plugins
+            .iter()
+            .any(|p| p == plugin_id)
             && self
                 .plugin_host
                 .lock()
@@ -2942,11 +2974,18 @@ impl AppState {
         if self.set_keys_read(std::slice::from_ref(&key), true) {
             self.save_read_state_now();
         }
-        let start = if shift && !ctrl { self.shift_range_start() } else { index };
+        let start = if shift && !ctrl {
+            self.shift_range_start()
+        } else {
+            index
+        };
         self.selected_range = if ctrl {
             None
         } else {
-            let start_key = self.items.get(start).map_or_else(|| key.clone(), |i| i.key.clone());
+            let start_key = self
+                .items
+                .get(start)
+                .map_or_else(|| key.clone(), |i| i.key.clone());
             Some((start_key, key.clone()))
         };
         if ctrl {
@@ -2982,7 +3021,9 @@ impl AppState {
     fn shift_range_start(&self) -> usize {
         self.selected_range
             .as_ref()
-            .filter(|(start, end)| self.primary_selected.as_ref() == Some(end) && self.is_selected(start))
+            .filter(|(start, end)| {
+                self.primary_selected.as_ref() == Some(end) && self.is_selected(start)
+            })
             .and_then(|(start, _)| self.items.iter().position(|i| &i.key == start))
             .unwrap_or(self.focus_index)
     }
@@ -4414,8 +4455,10 @@ impl AppState {
                 if let Some(&d) = parent_att_deltas.get(item.key.as_str()) {
                     item.attachment_count = (item.attachment_count + d).max(0);
                     // The reload finds the file that takes its place.
-                    let removed =
-                        item.primary_attachment.as_ref().is_some_and(|main| key_set.contains(main.key.as_str()));
+                    let removed = item
+                        .primary_attachment
+                        .as_ref()
+                        .is_some_and(|main| key_set.contains(main.key.as_str()));
                     if removed {
                         item.primary_attachment = None;
                     }
@@ -4851,7 +4894,12 @@ impl AppState {
 
     /// [`find_files_to_choose_from`] in this library.
     fn find_files(&self, children: &mut [ChildSummary]) {
-        find_files_to_choose_from(&*self.db, &self.db_path, self.attachments_base_dir.as_deref(), children);
+        find_files_to_choose_from(
+            &*self.db,
+            &self.db_path,
+            self.attachments_base_dir.as_deref(),
+            children,
+        );
     }
 
     /// The attachment to open for an item of the list. The list does not look at the disk, so when the item has several
@@ -4872,7 +4920,10 @@ impl AppState {
 
     /// [`Self::main_file_to_open`] for the listed item `item_key`.
     pub fn main_file_of(&self, item_key: &str) -> Option<String> {
-        self.items.iter().find(|i| i.key == item_key).and_then(|i| self.main_file_to_open(i))
+        self.items
+            .iter()
+            .find(|i| i.key == item_key)
+            .and_then(|i| self.main_file_to_open(i))
     }
 
     /// The local file of attachment `att_key`, without its web address. Reads the item's fields
@@ -5547,9 +5598,7 @@ impl AppState {
                         "You can add it again at any time.".to_owned(),
                         ToastKind::Success,
                     ),
-                    (Err(error), true) => {
-                        ("Could not add the Zinc skill", error, ToastKind::Error)
-                    }
+                    (Err(error), true) => ("Could not add the Zinc skill", error, ToastKind::Error),
                     (Err(error), false) => {
                         ("Could not remove the Zinc skill", error, ToastKind::Error)
                     }
@@ -8292,7 +8341,9 @@ fn find_files_to_choose_from(
     let _ = (db, db_path, attachments_base_dir, children);
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let is_file = |c: &ChildSummary| c.item_type == "attachment" && c.link_mode.as_deref() != Some("linked_url");
+        let is_file = |c: &ChildSummary| {
+            c.item_type == "attachment" && c.link_mode.as_deref() != Some("linked_url")
+        };
         if children.iter().filter(|c| is_file(c)).count() < 2 {
             return;
         }

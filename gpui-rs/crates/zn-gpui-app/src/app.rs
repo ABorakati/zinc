@@ -11,32 +11,32 @@ use crate::window_open::{self, Attempt};
 #[cfg(not(target_arch = "wasm32"))]
 use gpui::Task;
 use gpui::{
-    actions, div, prelude::*, px, relative, rgba, Action, AnyElement, App, ClickEvent, Context,
-    CursorStyle, Entity, FocusHandle, Focusable, FontWeight, Hsla, IntoElement, KeyBinding,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions,
-    Render, SharedString, Window,
+    Action, AnyElement, App, ClickEvent, Context, CursorStyle, Entity, FocusHandle, Focusable,
+    FontWeight, Hsla, IntoElement, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PathPromptOptions, Render, SharedString, Window, actions, div,
+    prelude::*, px, relative, rgba,
 };
+use zn_ui_chrome::{DragTabGhost, DragTabPayload, OverlayHostView, SidebarView, TopBarView};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_chrome::{
     EDGE_CITE_HANDLE_H, EDGE_CITE_HANDLE_W, EdgeCiteHandleView, EdgeCiteSidebarView,
     IntegrationDialogView, integration_dialog_window_spec,
 };
-use zn_ui_chrome::{DragTabGhost, DragTabPayload, OverlayHostView, SidebarView, TopBarView};
 use zn_ui_itempane::{ItemPaneView, NoteTabView};
 use zn_ui_list::{ItemsPaneView, NewTabView};
 use zn_ui_reader::ReaderView;
 use zn_ui_settings::SettingsView;
 use zn_ui_state::{
-    ActiveDialog, ActiveTab, AppState, DragSectionPayload, GlobalKey, ItemSection, MenuAction,
-    SectionDestination, ShortcutRegistry, SplitTabOrientation, SplitTabPane, StandaloneBibStatus,
-    SyncState, TabSplitState, ToastKind,
+    ActiveDialog, ActiveTab, AppState, DragItemsPayload, DragSectionPayload, GlobalKey,
+    ItemSection, MenuAction, SectionDestination, ShortcutRegistry, SplitTabOrientation,
+    SplitTabPane, StandaloneBibStatus, SyncState, TabSplitState, ToastKind,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use zn_ui_theme::telemetry::TraceSpan;
 use zn_ui_theme::{
     ButtonVariant, CloseWindow, ThemeTokens, WorkStrip, button, format_number, hot_call, icon,
     mix_hsla, window_frame, with_alpha,
 };
-#[cfg(not(target_arch = "wasm32"))]
-use zn_ui_theme::telemetry::TraceSpan;
 
 #[cfg(target_arch = "wasm32")]
 struct TraceSpan;
@@ -54,7 +54,7 @@ impl TraceSpan {
     }
 }
 use zn_ui_webview::{
-    is_image_tab_content_type, is_web_tab_content_type, ImageViewerView, WebTabKind, WebTabView,
+    ImageViewerView, WebTabKind, WebTabView, is_image_tab_content_type, is_web_tab_content_type,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -124,22 +124,45 @@ fn action_for_command(id: &str) -> Option<Box<dyn Action>> {
     })
 }
 
+/// The key context of everything except AI Chat.
+fn outside_chat() -> String {
+    #[cfg(not(target_arch = "wasm32"))]
+    let chat_context = zn_chat_ui::sidebar::PANE_KEY_CONTEXT;
+    // The web build has no chat.
+    #[cfg(target_arch = "wasm32")]
+    let chat_context = "ZnChat";
+    format!("!{chat_context}")
+}
+
 /// Key bindings for the app's own actions, from the shortcuts now in force. Uses Cmd on macOS and
 /// Ctrl elsewhere.
 pub fn app_key_bindings(registry: &ShortcutRegistry, cx: &App) -> Vec<KeyBinding> {
     let mut out = system_key_bindings(registry, cx);
+    // While the keys are AI Chat's, only the app-wide commands answer. The others act on what is
+    // behind the chat.
+    let not_in_chat = gpui::KeyBindingContextPredicate::parse(&outside_chat())
+        .ok()
+        .map(Rc::new);
     for id in ACTION_COMMANDS {
+        let context = match *id {
+            "app.quit" | "app.settings" => None,
+            _ => not_in_chat.clone(),
+        };
         for keys in registry.gpui_keystrokes(id) {
             let Some(action) = action_for_command(id) else {
                 continue;
             };
-            if let Ok(binding) = KeyBinding::load(&keys, action, None, false, None, cx) {
+            if let Ok(binding) = KeyBinding::load(&keys, action, context.clone(), false, None, cx) {
                 out.push(binding);
             }
         }
     }
     out
 }
+
+/// The key context of the main window. Without one, a binding that excludes the chat would
+/// match nowhere.
+const ROOT_CONTEXT: &str = "Zinc";
 
 /// Standard hide and minimize keys for this desktop OS, without those the person gave to one of
 /// Zinc's commands. `wasm32` gets none.
@@ -180,8 +203,23 @@ pub fn apply_app_shortcuts(cx: &mut App, registry: &ShortcutRegistry) {
     // Later bindings win: in a text box or a note its own keys come first (Ctrl+B is bold there).
     zn_ui_theme::bind_text_input_keys(cx);
     zn_ui_richtext::rebind_richtext_keys(cx);
-    // Except Esc (fixed), which closes an open dialog or menu before a text box gets it.
-    cx.bind_keys([KeyBinding::new("escape", DismissOverlay, None)]);
+    // The chat's controls: their keys would be gone after a change of shortcuts.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use ely_core::primitives::{FocusNext, FocusPrev};
+        ely_core::forms::bind_keys(cx);
+        cx.bind_keys([
+            KeyBinding::new("tab", FocusNext, Some("ElyFocus")),
+            KeyBinding::new("shift-tab", FocusPrev, Some("ElyFocus")),
+        ]);
+    }
+    // Except Esc (fixed), which closes an open dialog or menu before a text box gets it. In the
+    // chat, Esc is the chat's.
+    cx.bind_keys([KeyBinding::new(
+        "escape",
+        DismissOverlay,
+        Some(&outside_chat()),
+    )]);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -576,6 +614,9 @@ pub struct ZincApp {
     ely_initialized: bool,
     #[cfg(not(target_arch = "wasm32"))]
     chat_snapshot_dirty: bool,
+    /// The open paper's "authors year", by item key.
+    #[cfg(not(target_arch = "wasm32"))]
+    chat_byline: Option<(String, Option<String>)>,
 }
 
 /// Open a standalone compact OS window hosting `IntegrationDialogView` (Add Citation, Document
@@ -1387,17 +1428,19 @@ impl ZincApp {
             && std::env::var_os("ZN_TEST_MODE").is_none()
             && std::env::var_os("ZN_AUTOMATION").is_none()
         {
-            cx.spawn(async move |_this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(450))
-                    .await;
-                let _ = std::thread::Builder::new()
-                    .name("zinc-host-sync".into())
-                    .spawn(|| {
-                        zn_engine_ctl::integrations::sync_native_host_on_startup();
-                        zn_engine_ctl::browser_extension::refresh_on_startup();
-                    });
-            })
+            cx.spawn(
+                async move |_this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(450))
+                        .await;
+                    let _ = std::thread::Builder::new()
+                        .name("zinc-host-sync".into())
+                        .spawn(|| {
+                            zn_engine_ctl::integrations::sync_native_host_on_startup();
+                            zn_engine_ctl::browser_extension::refresh_on_startup();
+                        });
+                },
+            )
             .detach();
         }
         let overlay_host = {
@@ -1468,6 +1511,17 @@ impl ZincApp {
                             this.chat_db_task = None;
                         }
                         this.chat_snapshot_dirty = true;
+                        cx.notify();
+                    }
+                    // Off means gone: also the sidebar.
+                    if !enabled && this.chat_sidebar.open {
+                        this.chat_sidebar.open = false;
+                        this.queued_chat_quotes.clear();
+                        cx.notify();
+                    }
+                    if let Some(view) = this.chat_sidebar_view.clone() {
+                        let elastic = state.read(cx).elastic_scrolling;
+                        view.update(cx, |v, cx| v.set_elastic_scrolling(elastic, cx));
                     }
                     if enabled {
                         let sem_snap = {
@@ -1485,37 +1539,24 @@ impl ZincApp {
                             *g = sem_snap;
                         }
                         if let Some(ctrl) = this.chat_controller.as_ref() {
-                            ctrl.set_attachments_base_dir(state.read(cx).attachments_base_dir.as_deref());
+                            let st = state.read(cx);
+                            ctrl.set_attachments_base_dir(st.attachments_base_dir.as_deref());
+                            ctrl.set_local_server(st.local_server_access());
+                        }
+                        let items = state.update(cx, |st, _| st.take_pending_chat_items());
+                        if !items.is_empty() {
+                            this.attach_to_chat(&items, cx);
                         }
                         let incoming = state.update(cx, |st, _| st.take_pending_chat_quotes());
                         if !incoming.is_empty() {
                             this.queued_chat_quotes.extend(incoming);
-                            this.chat_sidebar.open = true;
+                            this.set_chat_sidebar_open(true, cx);
                             this.chat_snapshot_dirty = true;
                             cx.notify();
                         }
                     }
                     if this.chat_sidebar.open {
-                        let host_ctx = this.chat_context_snapshot(cx);
-                        let (col_key, col_name) = {
-                            let st = state.read(cx);
-                            match &st.view {
-                                zn_ui_state::LibraryView::Collection(k) => {
-                                    let name = st
-                                        .collections
-                                        .iter()
-                                        .find(|c| c.key == *k)
-                                        .map(|c| c.name.clone());
-                                    (Some(k.clone()), name)
-                                }
-                                _ => (None, None),
-                            }
-                        };
-                        if let Some(ctrl) = this.chat_controller.as_mut() {
-                            ctrl.set_context(to_ui_chat_context(&host_ctx));
-                            ctrl.set_active_collection(col_key, col_name);
-                            this.chat_snapshot_dirty = true;
-                        }
+                        this.sync_chat_context(cx);
                     }
                 }
                 #[cfg(not(target_arch = "wasm32"))]
@@ -1698,21 +1739,17 @@ impl ZincApp {
             ely_initialized: false,
             #[cfg(not(target_arch = "wasm32"))]
             chat_snapshot_dirty: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            chat_byline: None,
         };
         app.sync_reader_views(&state, cx);
         app.sync_section_state(cx);
         // Install desktop native rich-HTML + plain-text clipboard writer/reader for Universal Cite Picker.
         #[cfg(not(target_arch = "wasm32"))]
         state.update(cx, |st, _| {
-            st.set_rich_clipboard_writer(std::sync::Arc::new(
-                zn_clipboard::write_plain_and_html,
-            ));
-            st.set_rich_clipboard_reader(std::sync::Arc::new(
-                zn_clipboard::read_plain_and_html,
-            ));
-            st.set_system_paste_fn(std::sync::Arc::new(
-                crate::paste_into_previous_window,
-            ));
+            st.set_rich_clipboard_writer(std::sync::Arc::new(zn_clipboard::write_plain_and_html));
+            st.set_rich_clipboard_reader(std::sync::Arc::new(zn_clipboard::read_plain_and_html));
+            st.set_system_paste_fn(std::sync::Arc::new(crate::paste_into_previous_window));
             st.set_foreground_app_fn(std::sync::Arc::new(crate::foreground_app::foreground_app));
         });
         // The main window exists now: `main-window-load` for plugins, `app-shutdown` on quit,
@@ -1906,8 +1943,7 @@ impl ZincApp {
 
         // Ensure native child WebViews are ONLY visible when their tab is visible AND no popup/dialog is open.
         for (id, wv) in &self.web_views {
-            let is_this_active =
-                visible_reader_ids.iter().any(|vid| vid == id) && !overlay_open;
+            let is_this_active = visible_reader_ids.iter().any(|vid| vid == id) && !overlay_open;
             wv.update(cx, |view, _cx| {
                 view.set_active(is_this_active);
             });
@@ -2078,11 +2114,15 @@ impl ZincApp {
 
     /// Open dialogs trap Tab/Enter/Escape and open popup menus take arrow keys, Home, End,
     /// Enter, Left and Right before anything else in the window sees them.
-    fn on_capture_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self
-            .overlay_host
-            .update(cx, |overlay, cx| overlay.handle_dialog_key(&ev.keystroke, window, cx))
-        {
+    fn on_capture_key_down(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.overlay_host.update(cx, |overlay, cx| {
+            overlay.handle_dialog_key(&ev.keystroke, window, cx)
+        }) {
             cx.stop_propagation();
             return;
         }
@@ -2097,7 +2137,35 @@ impl ZincApp {
         }
     }
 
+    /// Whether the keys belong to the AI Chat pane: the user clicked or tabbed into it.
+    fn chat_has_keys(&self, window: &Window, cx: &App) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.chat_sidebar.open
+                && self
+                    .chat_sidebar_view
+                    .as_ref()
+                    .is_some_and(|view| view.read(cx).pane_focus().contains_focused(window, cx))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (window, cx);
+            false
+        }
+    }
+
     fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // The keys of the chat stay there: here only tabs and windows still answer. Nothing else
+        // behind the chat (list, PDF, undo history) may react.
+        if self.chat_has_keys(window, cx) {
+            let handled = self
+                .state
+                .update(cx, |st, cx| st.handle_tab_and_window_key(&ev.keystroke, cx));
+            if handled == GlobalKey::Handled {
+                cx.stop_propagation();
+            }
+            return;
+        }
         // Window-level shortcuts: tabs (Ctrl+Tab, Ctrl+W, Ctrl+1 to 9), the quick search box and
         // adding an item.
         match self
@@ -2150,10 +2218,7 @@ impl ZincApp {
             return;
         }
         let m = &ev.keystroke.modifiers;
-        let text_input_focused = window
-            .context_stack()
-            .iter()
-            .any(|c| c.contains("ZnTextInput") || c.contains("RichText"));
+        let typing = zn_ui_theme::is_typing(window);
         let has_accel = (m.control || m.platform) && !m.alt && !m.function;
         let is_global_undo = has_accel && !m.shift && ev.keystroke.key.eq_ignore_ascii_case("z");
         let is_global_redo = has_accel
@@ -2167,7 +2232,7 @@ impl ZincApp {
                     || st.tabs_switcher_open
                     || st.pending_group_attachment_confirm.is_some()
             };
-            if !has_overlay && !text_input_focused {
+            if !has_overlay && !typing {
                 let handled = self.state.update(cx, |st, cx| {
                     if is_global_undo {
                         st.undo(cx)
@@ -2194,14 +2259,14 @@ impl ZincApp {
         };
         let handled = match &active_tab {
             ActiveTab::Library => {
-                !text_input_focused
+                !typing
                     && self
                         .items_pane
                         .update(cx, |pane, cx| pane.handle_library_key(&ev.keystroke, cx))
             }
             // A text box outside the document keeps the keys that type and move in it.
             ActiveTab::Reader(_)
-                if text_input_focused && !(m.control || m.platform || ev.keystroke.key == "f3") =>
+                if typing && !(m.control || m.platform || ev.keystroke.key == "f3") =>
             {
                 false
             }
@@ -2638,18 +2703,19 @@ impl ZincApp {
             multiple: false,
             prompt: Some("Select a .bib file to open".into()),
         });
-        cx.spawn(async move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
-            if let Ok(Ok(Some(paths))) = rx.await
-                && let Some(path) = paths.into_iter().next()
-            {
-                let _ = this.update(cx, |this, cx| {
-                    let is_bib = path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("bib"));
-                    if !is_bib {
-                        this.state.update(cx, |st, cx| {
-                            st.toast(
+        cx.spawn(
+            async move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                if let Ok(Ok(Some(paths))) = rx.await
+                    && let Some(path) = paths.into_iter().next()
+                {
+                    let _ = this.update(cx, |this, cx| {
+                        let is_bib = path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("bib"));
+                        if !is_bib {
+                            this.state.update(cx, |st, cx| {
+                                st.toast(
                                 "Not a .bib file",
                                 Some(format!(
                                     "Please select a BibTeX/BibLaTeX (.bib) file instead of {}.",
@@ -2658,15 +2724,16 @@ impl ZincApp {
                                 ToastKind::Error,
                                 cx,
                             );
+                            });
+                            return;
+                        }
+                        this.state.update(cx, |st, cx| {
+                            let _ = st.open_bib_file(&path, cx);
                         });
-                        return;
-                    }
-                    this.state.update(cx, |st, cx| {
-                        let _ = st.open_bib_file(&path, cx);
                     });
-                });
-            }
-        })
+                }
+            },
+        )
         .detach();
     }
 
@@ -2764,9 +2831,11 @@ impl ZincApp {
                             24.,
                             theme,
                         )
-                        .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
-                            this.state.update(cx, |s, cx| s.save_standalone_bib_now(cx));
-                        })),
+                        .on_click(cx.listener(
+                            |this, _: &ClickEvent, _w, cx| {
+                                this.state.update(cx, |s, cx| s.save_standalone_bib_now(cx));
+                            },
+                        )),
                     )
                     .child(
                         button(
@@ -2777,11 +2846,13 @@ impl ZincApp {
                             24.,
                             theme,
                         )
-                        .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
-                            this.state.update(cx, |s, cx| {
-                                let _ = s.close_bib_file(cx);
-                            });
-                        })),
+                        .on_click(cx.listener(
+                            |this, _: &ClickEvent, _w, cx| {
+                                this.state.update(cx, |s, cx| {
+                                    let _ = s.close_bib_file(cx);
+                                });
+                            },
+                        )),
                     ),
             )
     }
@@ -3632,7 +3703,9 @@ impl ZincApp {
             .w_full()
             .overflow_hidden()
             .when(edit_mode, |d| {
-                d.rounded(px(theme.radius_panel)).border_1().border_color(edit_outline)
+                d.rounded(px(theme.radius_panel))
+                    .border_1()
+                    .border_color(edit_outline)
             })
             .when(!edit_mode && show_normal_tabs, |d| {
                 d.rounded(px(theme.radius_panel))
@@ -3803,8 +3876,8 @@ impl ZincApp {
                 .child(icon("refresh-cw", 11., sync_color));
             if let Some(progress) = sync_progress {
                 let line = SharedString::from(progress.label);
-                pill = pill
-                    .tooltip(move |_window, cx| cx.new(|_| StatusTooltip(line.clone())).into());
+                pill =
+                    pill.tooltip(move |_window, cx| cx.new(|_| StatusTooltip(line.clone())).into());
             }
             if show_sync_label {
                 let drawn = sync_label.clone();
@@ -3821,27 +3894,33 @@ impl ZincApp {
         });
 
         // Said here too, because the scan window is rarely open.
-        let watch_pill = self.state.read(cx).cite_watch_status.stopped.clone().map(|why| {
-            let why = gpui::SharedString::from(why);
-            div()
-                .id("status-citations-stopped")
-                .debug_selector(|| "status-citations-stopped".into())
-                .flex()
-                .h(px(18.))
-                .items_center()
-                .rounded_full()
-                .px(px(7.))
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
-                .tooltip(move |_window, cx| cx.new(|_| StatusTooltip(why.clone())).into())
-                .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
-                    this.state.update(cx, |s, cx| s.open_document_scanner(cx));
-                }))
-                .text_size(px(11. * theme.scale))
-                .text_color(theme.destructive)
-                .whitespace_nowrap()
-                .child("Citations not updated")
-        });
+        let watch_pill = self
+            .state
+            .read(cx)
+            .cite_watch_status
+            .stopped
+            .clone()
+            .map(|why| {
+                let why = gpui::SharedString::from(why);
+                div()
+                    .id("status-citations-stopped")
+                    .debug_selector(|| "status-citations-stopped".into())
+                    .flex()
+                    .h(px(18.))
+                    .items_center()
+                    .rounded_full()
+                    .px(px(7.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .tooltip(move |_window, cx| cx.new(|_| StatusTooltip(why.clone())).into())
+                    .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                        this.state.update(cx, |s, cx| s.open_document_scanner(cx));
+                    }))
+                    .text_size(px(11. * theme.scale))
+                    .text_color(theme.destructive)
+                    .whitespace_nowrap()
+                    .child("Citations not updated")
+            });
 
         let mut layout_btn = div()
             .id("status-customize-layout")
@@ -3886,7 +3965,7 @@ impl ZincApp {
         }
 
         #[cfg(not(target_arch = "wasm32"))]
-        let chat_toggle_btn = {
+        let chat_toggle_btn = if self.state.read(cx).ai_chat.enabled {
             let chat_open = self.chat_sidebar.open;
             let mut btn = div()
                 .id("status-chat-toggle")
@@ -3935,6 +4014,8 @@ impl ZincApp {
                 );
             }
             Some(btn)
+        } else {
+            None
         };
         #[cfg(target_arch = "wasm32")]
         let chat_toggle_btn: Option<gpui::AnyElement> = None;
@@ -4095,7 +4176,12 @@ impl ZincApp {
             "split-pane-close-secondary"
         };
 
-        let mut actions = div().flex().flex_none().flex_row().items_center().gap(px(2.));
+        let mut actions = div()
+            .flex()
+            .flex_none()
+            .flex_row()
+            .items_center()
+            .gap(px(2.));
         if !is_primary {
             actions = actions
                 .child(
@@ -4541,8 +4627,8 @@ impl ZincApp {
             }
         };
 
-        let ((primary_icon, primary_title), (secondary_icon, secondary_title)) =
-            split_headers.unwrap_or_else(|| {
+        let ((primary_icon, primary_title), (secondary_icon, secondary_title)) = split_headers
+            .unwrap_or_else(|| {
                 (
                     ("file-text", SharedString::from("Tab")),
                     ("file-text", SharedString::from("Tab")),
@@ -4638,8 +4724,9 @@ impl ZincApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    this.state
-                        .update(cx, |st, cx| st.focus_split_pane(SplitTabPane::Secondary, cx));
+                    this.state.update(cx, |st, cx| {
+                        st.focus_split_pane(SplitTabPane::Secondary, cx)
+                    });
                 }),
             );
         let secondary_pane = match orientation {
@@ -4799,15 +4886,12 @@ impl ZincApp {
         let theme = cx.global::<ThemeTokens>().clone();
         let still = cx.reduce_motion();
         let library_update = self.state.read(cx).library_update();
-        self.work_strip_redraw = self
-            .work_strip
-            .update(library_update, still)
-            .map(|wait| {
-                cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(wait).await;
-                    let _ = this.update(cx, |_, cx| cx.notify());
-                })
-            });
+        self.work_strip_redraw = self.work_strip.update(library_update, still).map(|wait| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            })
+        });
         let work_strip = self.work_strip.render(still, &theme);
         let (
             active_tab,
@@ -4917,8 +5001,9 @@ impl ZincApp {
         let eff_itempane_w = responsive.inspector_w;
         let center_min_w = responsive.center_min_w;
 
-        let is_mobile =
-            library_viewport_w.is_finite() && library_viewport_w > 0.0 && library_viewport_w < 540.0;
+        let is_mobile = library_viewport_w.is_finite()
+            && library_viewport_w > 0.0
+            && library_viewport_w < 540.0;
         let edit_mode = self.dock_layout.edit_mode;
         // On phone-width viewports, show an explicitly toggled Sidebar or Inspector as a
         // full-height overlay drawer instead of crushing the item list to ~180px beside a 140px pane.
@@ -5080,7 +5165,11 @@ impl ZincApp {
                 .w_full()
                 .pt(px(outer_pad))
                 .pb(px(outer_pad))
-                .pl(px(if first_is_flush_sidebar { 0. } else { outer_pad }))
+                .pl(px(if first_is_flush_sidebar {
+                    0.
+                } else {
+                    outer_pad
+                }))
                 .pr(px(if last_is_flush_sidebar { 0. } else { outer_pad }));
 
             for (v_idx, vcol) in visible_cols.iter().enumerate() {
@@ -5275,11 +5364,11 @@ impl ZincApp {
                             .inset_0()
                             .rounded(px(theme.radius_panel))
                             .drag_over::<gpui::ExternalPaths>(move |style, _paths, _window, _cx| {
-                                if over_panes.iter().any(|over| over.get() > 0) {
-                                    return style;
-                                }
-                                style.border_2().border_color(ring)
-                            }),
+                            if over_panes.iter().any(|over| over.get() > 0) {
+                                return style;
+                            }
+                            style.border_2().border_color(ring)
+                        }),
                     )
             };
 
@@ -5404,38 +5493,37 @@ impl ZincApp {
         if self.startup_error.is_some() && self.state.read(cx).db_path != ":memory:" {
             self.startup_error = None;
         }
-        let startup_notice = self
-            .startup_error
-            .as_ref()
-            .map(|error| {
-                Self::render_startup_error(
-                    error,
-                    #[cfg(not(target_arch = "wasm32"))]
-                    self.offered_backup.as_ref(),
-                    &theme,
-                    cx,
-                )
-            });
+        let startup_notice = self.startup_error.as_ref().map(|error| {
+            Self::render_startup_error(
+                error,
+                #[cfg(not(target_arch = "wasm32"))]
+                self.offered_backup.as_ref(),
+                &theme,
+                cx,
+            )
+        });
 
         #[cfg(not(target_arch = "wasm32"))]
         let main_content: AnyElement = if self.chat_sidebar.open {
             self.sync_chat_sidebar_snapshot(window, cx);
-            let chat_ctx = self.chat_context_snapshot(cx);
-            let close_btn = div()
-                .id("zinc-chat-sidebar-close")
+            let drop_color = theme.primary;
+            // Papers dragged from the list or the cards are attached to the next question.
+            let chat_panel = div()
+                .id("zinc-chat-drop")
+                .debug_selector(|| "zinc-chat-drop".into())
                 .flex()
-                .items_center()
-                .justify_center()
-                .size(px(20.))
-                .rounded(px(theme.radius_sm))
-                .cursor_pointer()
-                .hover(move |s| s.bg(with_alpha(theme.foreground, 0.08)))
-                .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
-                    this.set_chat_sidebar_open(false, cx);
-                }))
-                .child(icon("x", 13., theme.muted_foreground))
-                .into_any_element();
-            let chat_panel = self.chat_sidebar.render_panel(&chat_ctx, &theme, close_btn);
+                .flex_none()
+                .h_full()
+                .min_h_0()
+                .border_1()
+                .border_color(gpui::transparent_black())
+                .drag_over::<DragItemsPayload>(move |style, _, _, _| style.border_color(drop_color))
+                .on_drop::<DragItemsPayload>(cx.listener(
+                    |this, payload: &DragItemsPayload, _window, cx| {
+                        this.attach_to_chat(&payload.keys, cx);
+                    },
+                ))
+                .children(self.chat_sidebar.render_panel(&theme));
             let resize_handle = div()
                 .id("chat-sidebar-resize-handle")
                 .flex()
@@ -5513,6 +5601,7 @@ impl ZincApp {
             .text_size(px(13. * theme.scale))
             .text_color(theme.foreground)
             .track_focus(&self.focus_handle)
+            .key_context(ROOT_CONTEXT)
             .capture_key_down(cx.listener(Self::on_capture_key_down))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_action(cx.listener(Self::on_open_settings))
@@ -5729,11 +5818,7 @@ impl ZincApp {
     }
 
     /// Hand an already-started tray handle (e.g. from `--tray` startup) to `ZincApp`.
-    pub fn install_initial_tray(
-        &mut self,
-        tray: crate::tray::SystemTrayHandle,
-        force_tray: bool,
-    ) {
+    pub fn install_initial_tray(&mut self, tray: crate::tray::SystemTrayHandle, force_tray: bool) {
         if let Some(mut existing) = self.tray.take() {
             existing.stop();
         }
@@ -6064,8 +6149,10 @@ impl ZincApp {
             (
                 st.is_demo,
                 st.zotero_compat_settings().background_mode,
-                st.service_status.zotero_port_state == zn_engine_ctl::zotero_compat::ZoteroPortState::Active,
-                st.service_status.word_processor_port_state == zn_engine_ctl::zotero_compat::ZoteroPortState::Active,
+                st.service_status.zotero_port_state
+                    == zn_engine_ctl::zotero_compat::ZoteroPortState::Active,
+                st.service_status.word_processor_port_state
+                    == zn_engine_ctl::zotero_compat::ZoteroPortState::Active,
             )
         };
 
@@ -6073,7 +6160,8 @@ impl ZincApp {
         let allow_tray = !is_demo && !is_automation;
 
         if self.last_background_mode != Some(bg_mode) {
-            if self.last_background_mode == Some(zn_engine_ctl::zotero_compat::BackgroundServiceMode::SystemTray)
+            if self.last_background_mode
+                == Some(zn_engine_ctl::zotero_compat::BackgroundServiceMode::SystemTray)
                 && bg_mode != zn_engine_ctl::zotero_compat::BackgroundServiceMode::SystemTray
             {
                 self.force_tray = false;
@@ -6085,7 +6173,8 @@ impl ZincApp {
         }
 
         let want_tray = allow_tray
-            && (self.force_tray || bg_mode == zn_engine_ctl::zotero_compat::BackgroundServiceMode::SystemTray);
+            && (self.force_tray
+                || bg_mode == zn_engine_ctl::zotero_compat::BackgroundServiceMode::SystemTray);
 
         if want_tray && self.tray.is_none() && !self.tray_start_failed {
             let initial_status = crate::tray::TrayStatus {
@@ -6114,10 +6203,7 @@ impl ZincApp {
                 tray.update_status(crate::tray::TrayStatus {
                     zotero_port_active,
                     word_port_active,
-                    tooltip: crate::tray::format_tray_tooltip(
-                        zotero_port_active,
-                        word_port_active,
-                    ),
+                    tooltip: crate::tray::format_tray_tooltip(zotero_port_active, word_port_active),
                 });
                 self.last_tray_ports = Some(current_ports);
             }
@@ -6196,8 +6282,9 @@ impl ZincApp {
                     self.stop_global_hotkey();
                 }
                 if self.state.read(cx).universal_hotkey_status != "Disabled" {
-                    self.state
-                        .update(cx, |s, cx| s.set_universal_hotkey_status("Disabled".into(), cx));
+                    self.state.update(cx, |s, cx| {
+                        s.set_universal_hotkey_status("Disabled".into(), cx)
+                    });
                 }
             }
         }
@@ -6243,22 +6330,126 @@ impl ZincApp {
 
     /// Toggles visibility of the optional desktop AI Chat sidebar across Library and Reader.
     pub fn toggle_chat_sidebar(&mut self, cx: &mut Context<Self>) {
-        self.chat_sidebar.open = !self.chat_sidebar.open;
-        if self.chat_sidebar.open {
-            self.ensure_chat_sidebar_mounted(cx);
-        }
-        cx.notify();
+        self.set_chat_sidebar_open(!self.chat_sidebar.open, cx);
     }
 
-    /// Explicitly opens or closes the desktop AI Chat sidebar.
+    /// Explicitly opens or closes the desktop AI Chat sidebar. It does not open while AI Chat
+    /// is off.
     pub fn set_chat_sidebar_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if open && !self.state.read(cx).ai_chat.enabled {
+            return;
+        }
         if self.chat_sidebar.open != open {
             self.chat_sidebar.open = open;
             if open {
                 self.ensure_chat_sidebar_mounted(cx);
+                self.sync_chat_context(cx);
             }
             cx.notify();
         }
+    }
+
+    /// Tells the chat what is selected and open.
+    fn sync_chat_context(&mut self, cx: &App) {
+        let host_ctx = self.chat_context_snapshot(cx);
+        let st = self.state.read(cx);
+        let (col_key, col_name) = match &st.view {
+            zn_ui_state::LibraryView::Collection(k) => {
+                let name = st
+                    .collections
+                    .iter()
+                    .find(|c| c.key == *k)
+                    .map(|c| c.name.clone());
+                (Some(k.clone()), name)
+            }
+            _ => (None, None),
+        };
+        if let Some(ctrl) = self.chat_controller.as_mut() {
+            ctrl.set_context(to_ui_chat_context(&host_ctx));
+            ctrl.set_active_collection(col_key, col_name);
+            self.chat_snapshot_dirty = true;
+        }
+    }
+
+    /// Tells the chat the reader's page and highlighted text. The reader does not announce
+    /// these, so the chat's timer asks.
+    fn sync_chat_reading(&mut self, cx: &App) {
+        let Some(ctrl) = self.chat_controller.as_mut() else {
+            return;
+        };
+        let st = self.state.read(cx);
+        let ActiveTab::Reader(tab_id) = &st.active_tab else {
+            return;
+        };
+        let (Some(reader), Some(tab)) = (
+            self.reader_views.get(tab_id),
+            st.reader_tabs.iter().find(|t| t.id == *tab_id),
+        ) else {
+            return;
+        };
+        if self.chat_byline.as_ref().map(|(key, _)| key) != Some(&tab.item_key) {
+            let byline = st
+                .items
+                .iter()
+                .find(|i| i.key == tab.item_key)
+                .and_then(short_byline);
+            self.chat_byline = Some((tab.item_key.clone(), byline));
+        }
+        let (page, highlight) = reader.read(cx).looking_at();
+        ctrl.set_looking_at(
+            Some(page),
+            self.chat_byline.as_ref().and_then(|(_, b)| b.as_deref()),
+            highlight.as_ref().map(|(page, text)| (*page, &**text)),
+        );
+    }
+
+    /// Opens the chat and attaches these items to the next question.
+    fn attach_to_chat(&mut self, keys: &[String], cx: &mut Context<Self>) {
+        self.set_chat_sidebar_open(true, cx);
+        if !self.chat_sidebar.open {
+            return;
+        }
+        let st = self.state.read(cx);
+        let mut papers = paper_refs(st, keys);
+        if papers.len() < keys.len() {
+            // Not in the list now, for example an attachment row: the key says which it is.
+            let found: HashSet<&str> = papers.iter().map(|p| p.item_key.as_str()).collect();
+            let missing: Vec<zn_chat_ui::SelectionItemRef> = keys
+                .iter()
+                .filter(|k| !found.contains(k.as_str()))
+                .map(|key| zn_chat_ui::SelectionItemRef {
+                    item_key: key.clone(),
+                    title: key.clone(),
+                    creators_summary: None,
+                    year: None,
+                })
+                .collect();
+            papers.extend(missing);
+        }
+        if let Some(ctrl) = self.chat_controller.as_mut() {
+            ctrl.attach_papers(papers);
+        }
+        cx.notify();
+    }
+
+    fn pick_chat_files(&mut self, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = chosen.await else {
+                return;
+            };
+            let _ = this.update(cx, |app, _| {
+                if let Some(ctrl) = app.chat_controller.as_mut() {
+                    ctrl.attach_paths(paths);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Lazily creates the `ChatController` and connects `ResearchWorkflowBridge`.
@@ -6374,8 +6565,10 @@ impl ZincApp {
                 session_ttl_ms: None,
                 connect_timeout_ms: None,
                 query_embedder: Some(query_embedder),
+                library_tools: None,
             },
         );
+        ctrl.set_local_server(self.state.read(cx).local_server_access());
         let bridge = ctrl.research_bridge();
         self.state.update(cx, |st, _| {
             st.set_research_workflow_bridge(Some(bridge));
@@ -6459,6 +6652,9 @@ impl ZincApp {
             .as_ref()
             .map(|v| v.read(cx).drain_events())
             .unwrap_or_default();
+        if self.chat_sidebar.open {
+            self.sync_chat_reading(cx);
+        }
         let (changed, actions) = if let Some(ctrl) = self.chat_controller.as_mut() {
             for ev in events {
                 ctrl.handle_event(ev);
@@ -6481,6 +6677,7 @@ impl ZincApp {
                 crate::chat_controller::HostAction::CloseSidebar => {
                     self.set_chat_sidebar_open(false, cx);
                 }
+                crate::chat_controller::HostAction::PickFiles => self.pick_chat_files(cx),
                 crate::chat_controller::HostAction::LibraryCommitted => {
                     self.state
                         .update(cx, |st, cx| st.reload_after_chat_commit(cx));
@@ -6555,16 +6752,21 @@ impl ZincApp {
                 c.snapshot()
             })
             .unwrap_or_default();
+        let paste_dir = zn_ui_theme::platform::app_data_dir().join("ai-chat-pasted");
+        remove_old_pasted_pictures(paste_dir.clone());
         let view = cx.new(|cx| {
             zn_chat_ui::ChatSidebarView::new(
                 window,
                 cx,
                 zn_chat_ui::ChatSidebarConfig {
                     initial_snapshot,
+                    paste_dir: Some(paste_dir),
                     ..Default::default()
                 },
             )
         });
+        let elastic = self.state.read(cx).elastic_scrolling;
+        view.update(cx, |v, cx| v.set_elastic_scrolling(elastic, cx));
         self.chat_sidebar.mounted_view = Some(view.clone().into());
         self.chat_sidebar_view = Some(view);
         self.chat_snapshot_dirty = false;
@@ -6588,10 +6790,6 @@ impl ZincApp {
         };
         let pending_quotes = std::mem::take(&mut self.queued_chat_quotes);
         let snap = ctrl.snapshot();
-        let is_connected = matches!(
-            snap.connection,
-            zn_chat_ui::AgentConnectionState::Connected { .. }
-        );
         let mut quote_items = Vec::new();
         if !pending_quotes.is_empty() {
             let st_read = self.state.read(cx);
@@ -6606,20 +6804,7 @@ impl ZincApp {
                     .items
                     .iter()
                     .find(|it| it.key == q.item_key)
-                    .and_then(|it| {
-                        let author = it
-                            .creators_summary
-                            .split([',', ';'])
-                            .next()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty());
-                        let year = it.year.filter(|&y| y > 0);
-                        match (author, year) {
-                            (Some(a), Some(y)) => Some(format!("{a} {y}")),
-                            (Some(a), None) => Some(a.to_owned()),
-                            _ => None,
-                        }
-                    });
+                    .and_then(short_byline);
                 let is_figure = q.kind == zn_ui_state::ChatQuoteKind::Figure;
                 let loc = q
                     .locator
@@ -6646,12 +6831,8 @@ impl ZincApp {
                         None => format!("p. {}", q.page_label),
                     },
                 };
-                let in_scope = ctrl.is_item_in_active_scope(&q.item_key);
-                let out_of_scope = is_connected && !in_scope;
-                // Before connecting, add the quoted paper to the selection automatically.
-                if !is_connected {
-                    ctrl.ensure_item_in_selection(&q.item_key, &paper_title);
-                }
+                let out_of_scope = !ctrl.limit_allows(&q.item_key);
+                ctrl.note_quoted_paper(&q.item_key, &paper_title);
                 quote_items.push(zn_chat_ui::ChatQuoteItem {
                     cite_uri,
                     item_key: q.item_key,
@@ -6679,6 +6860,7 @@ impl ZincApp {
             if !quote_items.is_empty() {
                 v.add_composer_quotes(quote_items, window, cx);
             }
+            v.set_composer_quote_scope_membership(true, |key| ctrl.limit_allows(key), cx);
         });
     }
 
@@ -6701,36 +6883,47 @@ impl ZincApp {
         }
     }
 
-    /// Mounts the real `zn_chat_ui::ChatSidebarView` entity (as `AnyView`) into
-    /// the resizable desktop sidebar slot once the app owner wires `zn-chat-ui`.
-    pub fn mount_chat_sidebar_view(&mut self, view: gpui::AnyView, cx: &mut Context<Self>) {
-        self.chat_sidebar.mounted_view = Some(view);
-        cx.notify();
+    /// Test hook: the theme the chat sidebar draws with. Tests have no asset files, so the chat's
+    /// own start-up stops early there.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    pub fn init_chat_theme_for_test(cx: &mut App) {
+        ely_core::theme::Theme::init(cx);
     }
 
-    /// Detaches the mounted chat sidebar view, reverting to the honest unattached shell.
-    pub fn unmount_chat_sidebar_view(&mut self, cx: &mut Context<Self>) {
-        if self.chat_sidebar.mounted_view.take().is_some() {
-            cx.notify();
-        }
+    /// Test hook: the message box of the chat sidebar.
+    #[doc(hidden)]
+    pub fn focus_chat_composer_for_test(&self, window: &mut Window, cx: &mut App) -> bool {
+        let Some(view) = &self.chat_sidebar_view else {
+            return false;
+        };
+        view.update(cx, |view, cx| view.focus_composer(window, cx));
+        true
+    }
+
+    /// Test hook: whether the keys belong to the chat pane.
+    #[doc(hidden)]
+    pub fn chat_has_keys_for_test(&self, window: &Window, cx: &App) -> bool {
+        self.chat_has_keys(window, cx)
+    }
+
+    /// Test hook: what the message box of the chat sidebar holds.
+    #[doc(hidden)]
+    pub fn chat_composer_text_for_test(&self, cx: &App) -> Option<String> {
+        let view = self.chat_sidebar_view.as_ref()?;
+        Some(view.read(cx).composer().read(cx).text().to_string())
     }
 
     /// Reads the current Zinc selection and active reader metadata without touching SQLite.
     pub fn chat_context_snapshot(&self, cx: &App) -> chat_sidebar::HostChatContext {
         let st = self.state.read(cx);
-        let selected_items = st
-            .selected_keys
-            .iter()
-            .filter_map(|key| {
-                st.items.iter().find(|item| item.key == *key).map(|item| {
-                    chat_sidebar::HostSelectionItem {
-                        item_key: item.key.clone(),
-                        title: item.title.clone(),
-                        creators_summary: (!item.creators_summary.is_empty())
-                            .then(|| item.creators_summary.clone()),
-                        year: item.year,
-                    }
-                })
+        let selected_items = paper_refs(st, &st.selected_keys)
+            .into_iter()
+            .map(|p| chat_sidebar::HostSelectionItem {
+                item_key: p.item_key,
+                title: p.title,
+                creators_summary: p.creators_summary,
+                year: p.year,
             })
             .collect();
         let active_reader = match &st.active_tab {
@@ -6889,6 +7082,67 @@ fn sync_ely_theme(tokens: &ThemeTokens, cx: &mut App) {
     palette.info_subtle = tokens.primary.opacity(tint);
     ely_core::theme::Theme::set_palette(mode, Some(palette), cx);
     ely_core::theme::Theme::set_mode_now(mode, cx);
+}
+
+/// The listed items among `keys`, in their order.
+#[cfg(not(target_arch = "wasm32"))]
+fn paper_refs(st: &AppState, keys: &[String]) -> Vec<zn_chat_ui::SelectionItemRef> {
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    // One pass over the list: thousands of items can be selected.
+    let wanted: HashSet<&str> = keys.iter().map(String::as_str).collect();
+    let found: HashMap<&str, &zn_ui_state::ItemSummary> = st
+        .items
+        .iter()
+        .filter(|item| wanted.contains(item.key.as_str()))
+        .map(|item| (item.key.as_str(), item))
+        .collect();
+    keys.iter()
+        .filter_map(|key| found.get(key.as_str()))
+        .map(|item| zn_chat_ui::SelectionItemRef {
+            item_key: item.key.clone(),
+            title: item.title.clone(),
+            creators_summary: (!item.creators_summary.is_empty())
+                .then(|| item.creators_summary.clone()),
+            year: item.year,
+        })
+        .collect()
+}
+
+/// "Vaswani 2017" for a paper with an author.
+#[cfg(not(target_arch = "wasm32"))]
+fn short_byline(item: &zn_ui_state::ItemSummary) -> Option<String> {
+    let author = item
+        .creators_summary
+        .split([',', ';'])
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some(match item.year.filter(|&y| y > 0) {
+        Some(year) => format!("{author} {year}"),
+        None => author.to_owned(),
+    })
+}
+
+/// Pictures pasted into the chat are kept for a day, so an assistant can still read them.
+#[cfg(not(target_arch = "wasm32"))]
+fn remove_old_pasted_pictures(dir: std::path::PathBuf) {
+    const KEEP: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+    std::thread::spawn(move || {
+        let Ok(files) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for file in files.flatten() {
+            let old = file
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > KEEP));
+            if old && let Err(e) = std::fs::remove_file(file.path()) {
+                log::debug!("could not remove an old pasted picture: {e}");
+            }
+        }
+    });
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -7321,12 +7575,11 @@ mod tests {
         let host = cx.update(|cx| cx.new(|cx| OverlayHostView::new(state.clone(), cx)));
 
         assert!(cx.update(|cx| dismiss_overlay(&state, &host, cx)));
-        assert!(cx.read(|cx| matches!(
-            state.read(cx).open_dialog,
-            Some(ActiveDialog::FirstRun)
-        )));
+        assert!(cx.read(|cx| matches!(state.read(cx).open_dialog, Some(ActiveDialog::FirstRun))));
 
-        state.update(cx, |st, _| st.open_dialog = Some(ActiveDialog::ShortcutHelp));
+        state.update(cx, |st, _| {
+            st.open_dialog = Some(ActiveDialog::ShortcutHelp)
+        });
         assert!(cx.update(|cx| dismiss_overlay(&state, &host, cx)));
         assert!(cx.read(|cx| state.read(cx).open_dialog.is_none()));
         assert!(!cx.update(|cx| dismiss_overlay(&state, &host, cx)));

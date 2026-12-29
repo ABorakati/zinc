@@ -18,6 +18,8 @@ pub enum ItemMenuEntry {
     References,
     AddNote,
     AddAttachment,
+    /// Only there while AI Chat is on.
+    AddToAiChat,
     FindFullText,
     FindReferenceUpdates,
     RetrieveMetadata,
@@ -54,6 +56,7 @@ impl ItemMenuEntry {
         Self::References,
         Self::AddNote,
         Self::AddAttachment,
+        Self::AddToAiChat,
         Self::FindFullText,
         Self::FindReferenceUpdates,
         Self::RetrieveMetadata,
@@ -90,6 +93,7 @@ impl ItemMenuEntry {
             Self::References => "references",
             Self::AddNote => "add_note",
             Self::AddAttachment => "add_attachment",
+            Self::AddToAiChat => "add_to_ai_chat",
             Self::FindFullText => "find_full_text",
             Self::FindReferenceUpdates => "find_reference_updates",
             Self::RetrieveMetadata => "retrieve_metadata",
@@ -131,6 +135,7 @@ impl ItemMenuEntry {
             Self::References => "References",
             Self::AddNote => "Add Note",
             Self::AddAttachment => "Add Attachment",
+            Self::AddToAiChat => "Add to AI Chat",
             Self::FindFullText => "Find Full Text",
             Self::FindReferenceUpdates => "Find Reference Updates",
             Self::RetrieveMetadata => "Retrieve Metadata for PDF",
@@ -164,6 +169,7 @@ impl ItemMenuEntry {
             Self::Open | Self::OpenWith | Self::ShowFile | Self::Locate | Self::References => 0,
             Self::AddNote
             | Self::AddAttachment
+            | Self::AddToAiChat
             | Self::FindFullText
             | Self::FindReferenceUpdates
             | Self::RetrieveMetadata
@@ -199,6 +205,7 @@ impl ItemMenuEntry {
                 | Self::ShowFile
                 | Self::AddNote
                 | Self::AddAttachment
+                | Self::AddToAiChat
                 | Self::FindFullText
                 | Self::FindReferenceUpdates
                 | Self::RetrieveMetadata
@@ -280,16 +287,27 @@ impl ItemMenuLayout {
     /// Move the entry one place up (`delta < 0`) or down among the entries on its side of the
     /// menu (top level or "More"). Returns whether it moved.
     pub fn step(&mut self, entry: ItemMenuEntry, delta: i32) -> bool {
+        self.step_among(entry, delta, |_| true)
+    }
+
+    /// [`Self::step`] past the entries that `listed` leaves out, which Settings does not show.
+    fn step_among(
+        &mut self,
+        entry: ItemMenuEntry,
+        delta: i32,
+        listed: impl Fn(ItemMenuEntry) -> bool,
+    ) -> bool {
         let Some(at) = self.entries.iter().position(|(e, _)| *e == entry) else {
             return false;
         };
         let side = self.entries[at].1;
+        let neighbour = |(e, on): &(ItemMenuEntry, bool)| *on == side && listed(*e);
         let other = if delta < 0 {
-            self.entries[..at].iter().rposition(|(_, on)| *on == side)
+            self.entries[..at].iter().rposition(neighbour)
         } else {
             self.entries[at + 1..]
                 .iter()
-                .position(|(_, on)| *on == side)
+                .position(neighbour)
                 .map(|i| at + 1 + i)
         };
         match other {
@@ -383,7 +401,11 @@ impl AppState {
         delta: i32,
         cx: &mut Context<Self>,
     ) {
-        if self.item_menu.step(entry, delta) {
+        let chat = self.ai_chat.enabled;
+        if self
+            .item_menu
+            .step_among(entry, delta, |e| chat || e != ItemMenuEntry::AddToAiChat)
+        {
             self.save_prefs_now();
             cx.notify();
         }

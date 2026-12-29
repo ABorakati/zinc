@@ -234,6 +234,7 @@ fn make_scope(item_keys: &[&str], att_keys: &[&str]) -> SessionScope {
         allowed_read_tools,
         allowed_proposal_kinds: BTreeSet::new(),
         allow_library_scoped_search: true,
+        library_access: Default::default(),
     }
 }
 

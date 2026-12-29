@@ -3,6 +3,7 @@
 //! The user sees the exact list of files first. [`AddonInstall::confirm`] installs that list and
 //! does nothing in any other state.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -11,7 +12,8 @@ use std::time::Duration;
 
 use zn_chat_acp::{AcpCommandSpec, AcpError, check_starts};
 use zn_chat_discovery::addon::{install, prepare};
-use zn_chat_discovery::{AddonError, AddonHttp, AddonPlan, AddonRequest};
+use zn_chat_discovery::catalog::{fetch as fetch_catalog, prepare_entry, refresh_states};
+use zn_chat_discovery::{AddonError, AddonHttp, AddonPlan, AddonRequest, CatalogEntry};
 use zn_chat_ui::{AddonDownloadView, AddonSetupPhase, AddonSetupView};
 
 const START_TIMEOUT: Duration = Duration::from_secs(30);
@@ -61,6 +63,40 @@ impl AddonInstall {
                 Ok(Event::Planned(Box::new(prepare(
                     &request, &*http, &cancel,
                 )?)))
+            }
+        });
+        Self {
+            agent_id,
+            phase: AddonSetupPhase::Checking,
+            plan: None,
+            http,
+            cancel,
+            events,
+        }
+    }
+
+    /// Looks up what is needed for a catalog entry. Downloads no package or binary archive.
+    pub(crate) fn prepare_catalog(
+        entry: CatalogEntry,
+        root: PathBuf,
+        path: Option<OsString>,
+        pathext: Option<OsString>,
+        http: Arc<dyn AddonHttp>,
+    ) -> Self {
+        let agent_id = entry.id.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let events = in_background({
+            let (http, cancel) = (Arc::clone(&http), Arc::clone(&cancel));
+            move |_| {
+                let plan = prepare_entry(
+                    &entry,
+                    &root,
+                    path.as_deref(),
+                    pathext.as_deref(),
+                    &*http,
+                    &cancel,
+                )?;
+                Ok(Event::Planned(Box::new(plan)))
             }
         });
         Self {
@@ -208,4 +244,61 @@ fn start_once(plan: &AddonPlan, workspace: PathBuf, cancel: &AtomicBool) -> Resu
         AcpError::Cancelled => AddonError::Cancelled,
         other => did_not_start(other.to_string()),
     })
+}
+
+pub(crate) enum CatalogLoadProgress {
+    Unchanged,
+    Ready(Vec<CatalogEntry>),
+    Failed(String),
+}
+
+/// Fetches the public ACP Registry and checks what is on the computer, in the background.
+/// Dropping it cancels the fetch.
+pub(crate) struct CatalogLoad {
+    cancel: Arc<AtomicBool>,
+    events: mpsc::Receiver<Result<Vec<CatalogEntry>, AddonError>>,
+}
+
+impl CatalogLoad {
+    pub(crate) fn start(
+        http: Arc<dyn AddonHttp>,
+        root: PathBuf,
+        path: Option<OsString>,
+        pathext: Option<OsString>,
+    ) -> Self {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let failed = tx.clone();
+        let thread_cancel = Arc::clone(&cancel);
+        let spawned = thread::Builder::new()
+            .name("zn-chat-catalog".to_owned())
+            .spawn(move || {
+                let res = fetch_catalog(&*http, &thread_cancel).map(|mut entries| {
+                    refresh_states(&mut entries, &root, path.as_deref(), pathext.as_deref());
+                    entries
+                });
+                let _ = tx.send(res);
+            });
+        if let Err(e) = spawned {
+            let _ = failed.send(Err(AddonError::Failed(format!(
+                "Could not load the assistant list: {e}"
+            ))));
+        }
+        Self { cancel, events: rx }
+    }
+
+    pub(crate) fn poll(&mut self) -> CatalogLoadProgress {
+        match self.events.try_recv() {
+            Ok(Ok(entries)) => CatalogLoadProgress::Ready(entries),
+            Ok(Err(AddonError::Cancelled)) => CatalogLoadProgress::Unchanged,
+            Ok(Err(AddonError::Failed(message))) => CatalogLoadProgress::Failed(message),
+            Err(_) => CatalogLoadProgress::Unchanged,
+        }
+    }
+}
+
+impl Drop for CatalogLoad {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 }

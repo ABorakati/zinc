@@ -12,7 +12,9 @@
 //! - Unfinished streaming tails (e.g. half a `[label](cite:KEY#L1` link or stray `cite:`
 //!   URI prefix) are trimmed before parsing so raw `cite:` addresses never flash on screen.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
@@ -25,9 +27,9 @@ use ely_core::{
     theme::{ActiveTheme, Radius, TextSize},
 };
 use gpui::{
-    AnyElement, App, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, div,
-    prelude::FluentBuilder as _, px,
+    AnyElement, App, Div, FontWeight, HighlightStyle, InteractiveElement as _, IntoElement,
+    MouseButton, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    StyledText, canvas, div, prelude::FluentBuilder as _, px,
 };
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
@@ -35,6 +37,7 @@ use crate::contract::{
     ChatControllerEnvelope, ChatSidebarEvent, CitationPreview, SafeCitationTarget, TrustedCitations,
 };
 use crate::security::{BlockedImageLog, parse_trusted_citation_uri, sanitize_display_text};
+use crate::selection::{Piece, PieceAt, Spot, part};
 use crate::sidebar::SidebarEventSink;
 
 /// Maximum blockquote nesting depth preserved in the rendered AST.
@@ -612,6 +615,221 @@ pub struct RichRenderCtx<'a> {
     pub event_sink: &'a Option<SidebarEventSink>,
     pub queued_events: &'a Arc<Mutex<Vec<ChatControllerEnvelope>>>,
     pub counter: usize,
+    /// The selectable text, filled in reading order as the message is drawn.
+    pub(crate) pieces: Vec<Piece>,
+    /// What of it is selected.
+    pub(crate) span: Option<(Spot, Spot)>,
+    /// What a block put before the next piece, such as a list marker.
+    pub(crate) lead: String,
+}
+
+impl RichRenderCtx<'_> {
+    /// Registers the next run of text. Returns the selected bytes of it, and whether the
+    /// selection goes on past all of it (so the gap after it is part of the selection).
+    fn piece(
+        &mut self,
+        text: SharedString,
+        sep: &str,
+        at: PieceAt,
+    ) -> (std::ops::Range<usize>, bool) {
+        let k = self.pieces.len();
+        let lead = take_lead(&mut self.lead, sep);
+        let range = part(self.span, k, &text);
+        let joined = self.span.is_some_and(|(_, to)| k < to.piece) && range == (0..text.len());
+        self.pieces.push(Piece { lead, text, at });
+        (range, joined)
+    }
+
+    /// A run of plain text that can be selected.
+    fn run(&mut self, text: String, sep: &str, cx: &App) -> Div {
+        let selection = cx.theme().colors.selection;
+        let text = SharedString::from(text);
+        let styled = StyledText::new(text.clone());
+        let (range, joined) = self.piece(text, sep, PieceAt::Text(styled.layout().clone()));
+        let highlight = (!range.is_empty() && !joined).then(|| {
+            (
+                range,
+                HighlightStyle {
+                    background_color: Some(selection),
+                    ..Default::default()
+                },
+            )
+        });
+        div()
+            .when(joined, |el| el.bg(selection))
+            .child(styled.with_highlights(highlight))
+    }
+
+    /// A chip or a code block, selected whole and copied as `text`.
+    fn whole(&mut self, text: String, sep: &str, element: AnyElement, cx: &App) -> Div {
+        let selection = cx.theme().colors.selection;
+        let bounds = Rc::new(Cell::new(Default::default()));
+        let (range, _) = self.piece(text.into(), sep, PieceAt::Whole(bounds.clone()));
+        div()
+            .relative()
+            .min_w_0()
+            .when(!range.is_empty(), |el| el.bg(selection))
+            .child(element)
+            .child(
+                canvas(move |laid_out, _, _| bounds.set(laid_out), |_, _, _, _| {})
+                    .absolute()
+                    .inset_0(),
+            )
+    }
+
+    /// What a citation reads as: the chip's words in parentheses.
+    fn citation_text(&self, target: &SafeCitationTarget, label: &str) -> String {
+        citation_text(self.trusted, self.citation_previews, target, label)
+    }
+}
+
+fn take_lead(lead: &mut String, sep: &str) -> String {
+    if lead.is_empty() {
+        sep.to_owned()
+    } else {
+        std::mem::take(lead)
+    }
+}
+
+/// Sets what goes before the next block, unless its container already did.
+fn separate(lead: &mut String) {
+    if lead.is_empty() {
+        lead.push_str("\n\n");
+    }
+}
+
+fn citation_text(
+    trusted: &TrustedCitations,
+    previews: &BTreeMap<String, CitationPreview>,
+    target: &SafeCitationTarget,
+    label: &str,
+) -> String {
+    let shown = previews
+        .get(&target.canonical_uri())
+        .filter(|_| trusted.allows(target))
+        .map_or(label, |preview| preview.short_label.as_str());
+    let shown = sanitize_display_text(shown, 48, false);
+    if shown.starts_with('(') && shown.ends_with(')') {
+        shown
+    } else {
+        format!("({shown})")
+    }
+}
+
+fn list_marker(ordered_start: Option<u64>, ix: usize) -> String {
+    match ordered_start {
+        Some(start) => format!("{}.", start + ix as u64),
+        None => "•".to_owned(),
+    }
+}
+
+/// The message as readable text: what selecting all of it in the chat copies. Citations read as
+/// their labels, never as `cite:` addresses.
+pub(crate) fn plain_text(
+    blocks: &[MdBlock],
+    trusted: &TrustedCitations,
+    previews: &BTreeMap<String, CitationPreview>,
+) -> String {
+    struct Plain<'a> {
+        out: String,
+        lead: String,
+        trusted: &'a TrustedCitations,
+        previews: &'a BTreeMap<String, CitationPreview>,
+    }
+    impl Plain<'_> {
+        fn push(&mut self, text: &str, sep: &str) {
+            let lead = take_lead(&mut self.lead, sep);
+            if !self.out.is_empty() {
+                self.out.push_str(&lead);
+            }
+            self.out.push_str(text);
+        }
+
+        fn inlines(&mut self, inlines: &[MdInline]) {
+            let mut sep = "";
+            for (token, space_after) in flow_tokens(inlines, false) {
+                match token {
+                    FlowToken::Break => {
+                        sep = "\n";
+                        continue;
+                    }
+                    FlowToken::Code(text) | FlowToken::Word { text, .. } => self.push(&text, sep),
+                    FlowToken::Citation {
+                        target,
+                        label,
+                        trailing_punct,
+                    } => {
+                        let text = citation_text(self.trusted, self.previews, &target, &label);
+                        self.push(&text, sep);
+                        self.push(&trailing_punct, "");
+                    }
+                }
+                sep = if space_after { " " } else { "" };
+            }
+        }
+
+        fn block(&mut self, block: &MdBlock) {
+            match block {
+                MdBlock::Paragraph(inlines) | MdBlock::Heading { inlines, .. } => {
+                    separate(&mut self.lead);
+                    self.inlines(inlines);
+                }
+                MdBlock::CodeBlock { code, .. } => {
+                    separate(&mut self.lead);
+                    self.push(code.trim_end_matches('\n'), "");
+                }
+                MdBlock::BlockQuote(inner) => inner.iter().for_each(|b| self.block(b)),
+                MdBlock::List {
+                    ordered_start,
+                    items,
+                } => {
+                    for (ix, item) in items.iter().enumerate() {
+                        let marker = list_marker(*ordered_start, ix);
+                        self.lead = format!("\n{} ", if marker == "•" { "-" } else { &marker });
+                        item.iter().for_each(|b| self.block(b));
+                    }
+                }
+                MdBlock::Table { head, rows } => {
+                    self.lead = "\n\n".to_owned();
+                    let head = (!head.is_empty()).then_some(head);
+                    for (r, row) in head.into_iter().chain(rows).enumerate() {
+                        if r > 0 {
+                            self.lead.push('\n');
+                        }
+                        for (c, cell) in row.iter().enumerate() {
+                            if c > 0 {
+                                self.lead.push('\t');
+                            }
+                            self.inlines(cell);
+                        }
+                    }
+                }
+                MdBlock::Rule => {}
+            }
+        }
+    }
+    let mut plain = Plain {
+        out: String::new(),
+        lead: String::new(),
+        trusted,
+        previews,
+    };
+    blocks.iter().for_each(|b| plain.block(b));
+    plain.out
+}
+
+/// The tokens of a run of inlines, each with whether a space follows it.
+fn flow_tokens(inlines: &[MdInline], bold: bool) -> impl Iterator<Item = (FlowToken, bool)> {
+    let mut raw = Vec::new();
+    flatten_for_flow(inlines, bold, false, false, &mut true, &mut raw);
+    let mut tokens = normalize_flow_tokens(raw).into_iter().peekable();
+    std::iter::from_fn(move || {
+        let token = tokens.next()?;
+        let space_after = tokens
+            .peek()
+            .is_some_and(|next| !matches!(next, FlowToken::Word { glued: true, .. }));
+        Some((token, space_after))
+    })
 }
 
 #[derive(Clone)]
@@ -775,6 +993,7 @@ fn render_block(block: &MdBlock, ctx: &mut RichRenderCtx<'_>, cx: &App) -> AnyEl
     let colors = theme.colors.clone();
     match block {
         MdBlock::Paragraph(inlines) => {
+            separate(&mut ctx.lead);
             render_inlines(inlines, TextSize::Sm, false, colors.fg, ctx, cx)
         }
         MdBlock::Heading { level, inlines } => {
@@ -782,16 +1001,25 @@ fn render_block(block: &MdBlock, ctx: &mut RichRenderCtx<'_>, cx: &App) -> AnyEl
                 1 | 2 => TextSize::Md,
                 _ => TextSize::Sm,
             };
+            separate(&mut ctx.lead);
             render_inlines(inlines, size, true, colors.fg, ctx, cx)
         }
         MdBlock::CodeBlock { lang, code } => {
             ctx.counter += 1;
             let id = SharedString::from(format!("{}-cb-{}", ctx.id_prefix, ctx.counter));
             let cb = CodeBlock::new(id, code.clone());
-            match lang {
+            let cb = match lang {
                 Some(l) => cb.language(l.clone()),
                 None => cb,
-            }
+            };
+            separate(&mut ctx.lead);
+            ctx.whole(
+                code.trim_end_matches('\n').to_owned(),
+                "",
+                cb.into_any_element(),
+                cx,
+            )
+            .w_full()
             .into_any_element()
         }
         MdBlock::BlockQuote(inner) => {
@@ -814,10 +1042,8 @@ fn render_block(block: &MdBlock, ctx: &mut RichRenderCtx<'_>, cx: &App) -> AnyEl
         } => {
             let mut list_el = div().w_full().min_w_0().flex().flex_col().gap(px(4.));
             for (ix, item_blocks) in items.iter().enumerate() {
-                let marker = match ordered_start {
-                    Some(start) => format!("{}.", start + ix as u64),
-                    None => "•".to_owned(),
-                };
+                let marker = list_marker(*ordered_start, ix);
+                ctx.lead = format!("\n{} ", if marker == "•" { "-" } else { &marker });
                 let mut item_body = div().flex_1().min_w_0().flex().flex_col().gap(px(4.));
                 for b in item_blocks {
                     item_body = item_body.child(render_block(b, ctx, cx));
@@ -854,6 +1080,7 @@ fn render_block(block: &MdBlock, ctx: &mut RichRenderCtx<'_>, cx: &App) -> AnyEl
                 .overflow_hidden()
                 .flex()
                 .flex_col();
+            ctx.lead = "\n\n".to_owned();
             if !head.is_empty() {
                 let mut header_row = div()
                     .w_full()
@@ -862,7 +1089,10 @@ fn render_block(block: &MdBlock, ctx: &mut RichRenderCtx<'_>, cx: &App) -> AnyEl
                     .bg(colors.sunken)
                     .border_b_1()
                     .border_color(colors.border);
-                for cell in head {
+                for (c, cell) in head.iter().enumerate() {
+                    if c > 0 {
+                        ctx.lead.push('\t');
+                    }
                     header_row = header_row.child(
                         div()
                             .flex_1()
@@ -880,7 +1110,13 @@ fn render_block(block: &MdBlock, ctx: &mut RichRenderCtx<'_>, cx: &App) -> AnyEl
                     .flex()
                     .flex_row()
                     .when(r_ix > 0, |el| el.border_t_1().border_color(colors.border));
-                for cell in row {
+                if r_ix > 0 || !head.is_empty() {
+                    ctx.lead.push('\n');
+                }
+                for (c, cell) in row.iter().enumerate() {
+                    if c > 0 {
+                        ctx.lead.push('\t');
+                    }
                     row_el = row_el.child(div().flex_1().min_w_0().px(px(8.)).py(px(5.)).child(
                         render_inlines(cell, TextSize::Xs, false, colors.fg, ctx, cx),
                     ));
@@ -907,9 +1143,6 @@ fn render_inlines(
 ) -> AnyElement {
     let theme = cx.theme();
     let colors = theme.colors.clone();
-    let mut raw_tokens = Vec::new();
-    flatten_for_flow(inlines, base_bold, false, false, &mut true, &mut raw_tokens);
-    let tokens = normalize_flow_tokens(raw_tokens);
 
     let mut row = div()
         .w_full()
@@ -921,11 +1154,15 @@ fn render_inlines(
         .gap_x(px(0.))
         .gap_y(px(2.));
 
-    let mut tokens = tokens.into_iter().peekable();
-    while let Some(tok) = tokens.next() {
-        let space_after = tokens
-            .peek()
-            .is_some_and(|next| !matches!(next, FlowToken::Word { glued: true, .. }));
+    let mut sep = "";
+    for (tok, space_after) in flow_tokens(inlines, base_bold) {
+        let next_sep = if matches!(tok, FlowToken::Break) {
+            "\n"
+        } else if space_after {
+            " "
+        } else {
+            ""
+        };
         match tok {
             FlowToken::Break => {
                 row = row.child(div().w_full().h(px(0.)));
@@ -940,7 +1177,7 @@ fn render_inlines(
                         .bg(colors.sunken)
                         .text_size(theme.text_size(TextSize::Xs))
                         .text_color(colors.fg)
-                        .child(code),
+                        .child(ctx.run(code, sep, cx)),
                 );
             }
             FlowToken::Word {
@@ -958,7 +1195,7 @@ fn render_inlines(
                         .when(bold, |e| e.font_weight(FontWeight::BOLD))
                         .when(italic, |e| e.italic())
                         .when(strike, |e| e.line_through())
-                        .child(text),
+                        .child(ctx.run(text, sep, cx)),
                 );
             }
             FlowToken::Citation {
@@ -967,6 +1204,7 @@ fn render_inlines(
                 trailing_punct,
             } => {
                 ctx.counter += 1;
+                let read_as = ctx.citation_text(&target, &label);
                 let uri = target.canonical_uri();
                 let chip_el = if ctx.trusted.allows(&target)
                     && let Some(preview) = ctx.citation_previews.get(&uri)
@@ -997,6 +1235,12 @@ fn render_inlines(
                         .child(shown)
                         .into_any_element()
                 };
+                let chip_el = ctx.whole(read_as, sep, chip_el, cx);
+                let punct = (!trailing_punct.is_empty()).then(|| {
+                    ctx.run(trailing_punct, "", cx)
+                        .text_size(theme.text_size(size))
+                        .text_color(base_color)
+                });
                 row = row.child(
                     div()
                         .flex()
@@ -1005,17 +1249,11 @@ fn render_inlines(
                         .items_center()
                         .when(space_after, |e| e.pr(px(3.5)))
                         .child(chip_el)
-                        .when(!trailing_punct.is_empty(), |e| {
-                            e.child(
-                                div()
-                                    .text_size(theme.text_size(size))
-                                    .text_color(base_color)
-                                    .child(trailing_punct),
-                            )
-                        }),
+                        .children(punct),
                 );
             }
         }
+        sep = next_sep;
     }
     row.into_any_element()
 }

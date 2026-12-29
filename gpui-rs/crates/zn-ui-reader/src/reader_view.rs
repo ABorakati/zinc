@@ -4123,7 +4123,9 @@ impl ReaderView {
     }
 
     fn any_text_input_focused(&self, window: &Window, cx: &App) -> bool {
-        [
+        // The app also passes on keys that were pressed beside the reader, such as in AI Chat.
+        zn_ui_theme::is_typing(window)
+            || [
             &self.find_input,
             &self.sidebar_find_input,
             &self.ref_filter_input,
@@ -10652,6 +10654,21 @@ impl ReaderView {
                 st.send_to_chat(quote, cx);
             }
         });
+    }
+
+    /// The current page (from 1) and the highlighted text with its page (from 0), for AI Chat.
+    pub fn looking_at(&self) -> (u32, Option<(usize, std::borrow::Cow<'_, str>)>) {
+        let highlight = if self.reading_view {
+            self.reading_selection.as_ref().and_then(|sel| {
+                let (_, text) = sel.extract_text(&self.reading_text_blocks.borrow())?;
+                Some((self.current_page, text.into()))
+            })
+        } else {
+            self.selection
+                .as_ref()
+                .map(|s| (s.page_index, s.text.as_str().into()))
+        };
+        (self.current_page as u32 + 1, highlight)
     }
 
     pub(crate) fn ask_ai_from_selection(&mut self, cx: &mut Context<Self>) {

@@ -28,7 +28,7 @@ pub use error::{AcpError, AcpResult};
 pub use policy::{
     AuthGuidance, AuthKind, ClientCapabilityGrants, McpCompatibility, McpUnsupportedEntry,
     PermissionPolicy, RedactedSecret, assess_mcp_compatibility, build_auth_guidance,
-    summarize_auth_methods,
+    filter_auth_methods, summarize_auth_methods,
 };
 pub use runner::{
     AcpCommandSpec, AcpProcess, ProcessStdin, ProcessStdout, StderrTail, check_starts,
@@ -37,11 +37,11 @@ pub use types::{
     AgentCapabilitiesSummary, AuthMethodSummary, ClientConfig, ConfigChoiceSummary,
     ConfigOptionKindSummary, ConfigOptionSummary, McpCapabilitiesSummary, McpEnforcement,
     McpServerSpec, ModelOptionSummary, PermissionDecision, PermissionOptionKindSummary,
-    PermissionOptionSummary, PromptCapabilitiesSummary, SessionCapabilitiesSummary,
+    PermissionOptionSummary, PromptCapabilitiesSummary, PromptPart, SessionCapabilitiesSummary,
     SessionConfigValue, SessionEvent, SessionModeSummary, SessionModesSummary, ShutdownReport,
-    extract_model_options,
+    extract_model_options, path_to_file_uri,
 };
 pub use worker::{
-    SessionCommand, SessionEventReceiver, SessionLaunchConfig, SessionWorkerHandle,
+    AUTH_TIMEOUT, SessionCommand, SessionEventReceiver, SessionLaunchConfig, SessionWorkerHandle,
     spawn_session_worker, spawn_session_worker_with_streams,
 };

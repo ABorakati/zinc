@@ -3,11 +3,11 @@
 //! up and down buttons that move it within its side; "Restore default" puts the menu back.
 
 use gpui::{
-    div, px, Context, Entity, FontWeight, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Window,
+    Context, Entity, FontWeight, IntoElement, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
 use zn_ui_state::{AppState, ItemMenuEntry};
-use zn_ui_theme::{button, toggle_switch, ButtonVariant, ThemeTokens};
+use zn_ui_theme::{ButtonVariant, ThemeTokens, button, toggle_switch};
 
 /// The two lists of menu entries and the button that restores the default menu.
 pub(crate) struct ItemMenuSettingsView {
@@ -120,9 +120,14 @@ impl ItemMenuSettingsView {
 impl Render for ItemMenuSettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.global::<ThemeTokens>().clone();
-        let layout = self.state.read(cx).item_menu.clone();
-        let top = layout.top_level();
-        let more = layout.in_more();
+        let state = self.state.read(cx);
+        let chat = state.ai_chat.enabled;
+        let layout = state.item_menu.clone();
+        let listed = |e: &ItemMenuEntry| chat || *e != ItemMenuEntry::AddToAiChat;
+        let mut top = layout.top_level();
+        top.retain(listed);
+        let mut more = layout.in_more();
+        more.retain(listed);
 
         let mut top_list = div().flex().flex_col().w_full().max_w(px(560.));
         let top_count = top.len();

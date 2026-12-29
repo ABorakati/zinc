@@ -1,28 +1,18 @@
 //! Desktop optional resizable AI Chat sidebar host slot for `ZincApp`.
 //!
-//! Keeps `zn-gpui-app` decoupled from `zn-chat-ui` until the shared workspace
-//! manifests (`gpui-rs/Cargo.toml`, `gpui-rs/crates/zn-gpui-app/Cargo.toml`) are
-//! updated by the app owner to depend on `zn-chat-ui`.
+//! It holds the `zn_chat_ui::ChatSidebarView` and its width. The sidebar opens only while AI Chat
+//! is turned on.
 //!
-//! No fake backend or mock conversations exist here:
-//! - When `mounted_view` is `Some(view)`, the sidebar hosts the real
-//!   `zn_chat_ui::ChatSidebarView` entity (mounted via
-//!   `ZincApp::mount_chat_sidebar_view`).
-//! - When `mounted_view` is `None`, opening the sidebar displays an honest
-//!   unattached state with the external CLI trust notice and read-only
-//!   selection context summary.
+//! The view keeps the keyboard in the pane (`ChatSidebarView::pane_focus`): once the user clicked
+//! or tabbed into it, every key is the chat's, except the app-wide ones (see
+//! `ZincApp::on_key_down` and `app_key_bindings`).
 
-use gpui::{AnyElement, AnyView, FontWeight, IntoElement, div, prelude::*, px};
-use zn_ui_theme::{ThemeTokens, icon, with_alpha};
+use gpui::{AnyElement, AnyView, IntoElement, div, prelude::*, px};
+use zn_ui_theme::ThemeTokens;
 
 pub const CHAT_SIDEBAR_DEFAULT_W: f32 = 360.0;
 pub const CHAT_SIDEBAR_MIN_W: f32 = 280.0;
 pub const CHAT_SIDEBAR_MAX_W: f32 = 640.0;
-
-/// Plain-language privacy and permissions notice matching `zn_chat_ui::default_external_cli_trust_notice`.
-pub const EXTERNAL_CLI_TRUST_NOTICE: &str = "This assistant runs outside Zinc with your own permissions and sends the text of the papers \
-     you choose to its provider. Zinc does not read or store your sign-in details. Replies and \
-     links are treated as untrusted, and library changes always need your approval.";
 
 /// Clamps sidebar width (logical px) to safe desktop bounds, falling back to default on NaN/Inf.
 pub fn clamp_chat_sidebar_width(width: f32) -> f32 {
@@ -102,16 +92,11 @@ impl Default for ChatSidebarHost {
 }
 
 impl ChatSidebarHost {
-    /// Renders either the mounted `zn_chat_ui::ChatSidebarView` or an honest
-    /// unattached shell explaining that the ACP controller is not wired yet.
-    pub fn render_panel(
-        &self,
-        context: &HostChatContext,
-        theme: &ThemeTokens,
-        close_btn: AnyElement,
-    ) -> AnyElement {
-        if let Some(view) = self.mounted_view.clone() {
-            return div()
+    /// The mounted `zn_chat_ui::ChatSidebarView`.
+    pub fn render_panel(&self, theme: &ThemeTokens) -> Option<AnyElement> {
+        let view = self.mounted_view.clone()?;
+        Some(
+            div()
                 .id("zinc-chat-sidebar-mounted")
                 .flex()
                 .flex_col()
@@ -123,107 +108,8 @@ impl ChatSidebarHost {
                 .border_l_1()
                 .border_color(theme.border)
                 .child(view)
-                .into_any_element();
-        }
-
-        let context_summary = match (context.selected_items.len(), &context.active_reader) {
-            (0, None) => "No item selected".to_owned(),
-            (n, None) => format!("{n} selected item{}", if n == 1 { "" } else { "s" }),
-            (0, Some(r)) => format!("Reader open: {}", r.title),
-            (n, Some(r)) => format!("{n} selected · Reader: {}", r.title),
-        };
-
-        div()
-            .id("zinc-chat-sidebar-shell")
-            .flex()
-            .flex_col()
-            .flex_none()
-            .h_full()
-            .min_h_0()
-            .w(px(clamp_chat_sidebar_width(self.width)))
-            .bg(theme.card)
-            .border_l_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.))
-                    .px(px(12.))
-                    .py(px(8.))
-                    .border_b_1()
-                    .border_color(theme.border_soft)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(icon("message-square-sparkle", 14., theme.muted_foreground))
-                            .child(
-                                div()
-                                    .text_size(px(12.5 * theme.scale))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.foreground)
-                                    .child("AI Chat"),
-                            ),
-                    )
-                    .child(close_btn),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.))
-                    .p(px(12.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .rounded(px(theme.radius_md))
-                            .border_1()
-                            .border_color(with_alpha(theme.warning_foreground, 0.35))
-                            .bg(with_alpha(theme.warning_foreground, 0.08))
-                            .p(px(10.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(icon("alert-triangle", 13., theme.warning_foreground))
-                                    .child(
-                                        div()
-                                            .text_size(px(12. * theme.scale))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.warning_foreground)
-                                            .child("Privacy and permissions notice"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.5 * theme.scale))
-                                    .text_color(theme.foreground)
-                                    .child(EXTERNAL_CLI_TRUST_NOTICE),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5 * theme.scale))
-                            .text_color(theme.muted_foreground)
-                            .child(context_summary),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5 * theme.scale))
-                            .text_color(theme.muted_foreground)
-                            .child(
-                                "AI Chat is turned off. Turn it on in Settings > Integrations to choose an assistant you already have installed.",
-                            ),
-                    ),
-            )
-            .into_any_element()
+                .into_any_element(),
+        )
     }
 }
 

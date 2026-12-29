@@ -1407,6 +1407,17 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
     },
     // ---- Integrations
     SettingMeta {
+        id: "integrations.ai_chat",
+        section: SectionId::Integrations,
+        group: Some("AI Chat"),
+        label: "AI Chat",
+        description: Some("Off by default. Lets you chat about your library with an assistant such as Claude Code. It runs with your own permissions and sends the text of the papers and notes it reads to its provider."),
+        keywords: &[
+            "ai", "chat", "research", "assistant", "claude", "codex", "antigravity",
+            "custom", "sidebar", "optional",
+        ],
+    },
+    SettingMeta {
         id: "integrations.services",
         section: SectionId::Integrations,
         group: Some("Connected Features"),
@@ -1483,17 +1494,6 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         keywords: &[
             "skill", "skills", "skill.md", "ai", "assistant", "agent", "claude",
             "claude code", "codex", "cursor", "antigravity", "pi", "zinc command", "cli",
-        ],
-    },
-    SettingMeta {
-        id: "integrations.ai_chat",
-        section: SectionId::Integrations,
-        group: Some("AI Research Chat"),
-        label: "AI Research Chat (optional)",
-        description: Some("Off by default. Lets you chat about chosen papers and notes with an assistant you already have installed. It runs with your own permissions and sends the chosen paper and note text to its provider."),
-        keywords: &[
-            "ai", "chat", "research", "assistant", "claude", "codex", "antigravity",
-            "custom", "sidebar", "optional",
         ],
     },
     // ---- Shortcuts

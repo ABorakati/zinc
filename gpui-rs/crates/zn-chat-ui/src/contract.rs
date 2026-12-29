@@ -223,16 +223,26 @@ impl SafeCitationTarget {
 /// Fail-closed by default: [`TrustedCitations::empty`] rejects every citation.
 /// Never construct this from untrusted plugin or LLM output.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
+#[serde(rename_all = "camelCase")]
 pub struct TrustedCitations {
     allowed_item_keys: BTreeSet<String>,
+    /// The conversation covers the whole library, so any well-formed key may be cited. The host
+    /// still looks each one up before it shows or opens it.
+    #[serde(default)]
+    whole_library: bool,
 }
 
 impl TrustedCitations {
     /// Fail-closed empty allowlist: no citations are trusted.
     pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Every key of the library, for a conversation that is not limited to some papers.
+    pub fn whole_library() -> Self {
         Self {
             allowed_item_keys: BTreeSet::new(),
+            whole_library: true,
         }
     }
 
@@ -250,7 +260,10 @@ impl TrustedCitations {
                 allowed_item_keys.insert(k.to_owned());
             }
         }
-        Self { allowed_item_keys }
+        Self {
+            allowed_item_keys,
+            whole_library: false,
+        }
     }
 
     /// Insert a single broker-verified item key. Returns `false` if malformed.
@@ -263,12 +276,12 @@ impl TrustedCitations {
 
     /// Returns `true` only if `target` has a valid key present in the allowlist.
     pub fn allows(&self, target: &SafeCitationTarget) -> bool {
-        is_valid_item_key(&target.item_key) && self.allowed_item_keys.contains(&target.item_key)
+        self.contains_key(&target.item_key)
     }
 
     /// Returns `true` if `key` is explicitly trusted.
     pub fn contains_key(&self, key: &str) -> bool {
-        self.allowed_item_keys.contains(key)
+        is_valid_item_key(key) && (self.whole_library || self.allowed_item_keys.contains(key))
     }
 
     pub fn len(&self) -> usize {
@@ -276,7 +289,7 @@ impl TrustedCitations {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.allowed_item_keys.is_empty()
+        !self.whole_library && self.allowed_item_keys.is_empty()
     }
 }
 
@@ -849,19 +862,20 @@ impl AgentDescriptor {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ChatScopeMode {
+    /// Every library, with all of Zinc's tools.
     #[default]
+    WholeLibrary,
+    CurrentCollection,
     SelectedItems,
     OpenPdf,
-    CurrentCollection,
-    WholeLibrary,
 }
 
 impl ChatScopeMode {
     pub const ALL: &[Self] = &[
+        Self::WholeLibrary,
+        Self::CurrentCollection,
         Self::SelectedItems,
         Self::OpenPdf,
-        Self::CurrentCollection,
-        Self::WholeLibrary,
     ];
 
     pub fn label(self) -> &'static str {
@@ -941,9 +955,10 @@ impl TrustWarningState {
 
 /// Plain-language disclosure shown before sending prompts to an external assistant.
 pub fn default_external_cli_trust_notice() -> &'static str {
-    "This assistant runs outside Zinc with your own permissions and sends the text of the papers \
-     and notes you choose to its provider. Zinc does not read or store your sign-in details. \
-     Replies and links are treated as untrusted, and library changes always need your approval."
+    "This assistant runs outside Zinc with your own permissions. It can search your whole library, \
+     and sends the text of the papers and notes it reads to its provider. You can limit it to some \
+     papers in the chat settings. Zinc does not read or store your sign-in details, and library \
+     changes always need your approval."
 }
 
 /// One choice inside a generic session option advertised by the connected assistant.
@@ -991,6 +1006,106 @@ pub struct PendingPermissionRequest {
     pub allow_once_available: bool,
 }
 
+/// A change to the library that an assistant asked for and that waits for the user's answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingChangeView {
+    pub id: String,
+    /// What it does, for example "Add tags".
+    pub title: String,
+    /// Label and value of each detail, with papers and collections by name.
+    pub details: Vec<(String, String)>,
+    /// It removes or replaces something.
+    #[serde(default)]
+    pub destructive: bool,
+}
+
+/// The "Add assistant" page: assistants of the public ACP Registry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub enum CatalogView {
+    Loading,
+    Ready { entries: Vec<CatalogEntryView> },
+    Failed { message: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogEntryView {
+    /// Registry identifier, also the `agent_id` once it is added.
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub publisher: String,
+    pub state: CatalogEntryState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub enum CatalogEntryState {
+    /// Installed on this computer already: nothing to download.
+    Found,
+    /// Zinc can download it.
+    Available,
+    /// In the list of assistants.
+    Added,
+    /// Not possible on this computer, with the reason.
+    Unavailable { reason: String },
+}
+
+/// The connected assistant needs the user to sign in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignInView {
+    pub agent_name: String,
+    pub methods: Vec<SignInMethodView>,
+    /// Waiting for the user to finish in the browser or the terminal window.
+    #[serde(default)]
+    pub waiting: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignInMethodView {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Something that goes with the next question, shown as a chip above the message.
+///
+/// The controller adds what the user looks at (selected papers, the open PDF, highlighted text)
+/// and what they attached with the + button. The user can remove each one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextChipView {
+    pub id: String,
+    pub kind: ContextChipKind,
+    /// Short, for example "3 papers", "Vaswani 2017, p. 4" or "2 lines selected".
+    pub label: String,
+    /// Longer text for the tooltip, for example the titles or the highlighted text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// A picture the user attached, to show as a thumbnail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<std::path::PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ContextChipKind {
+    Papers,
+    OpenPdf,
+    /// Text highlighted in the reader. Follows the highlight.
+    Selection,
+    Collection,
+    Image,
+    File,
+}
+
 /// Connection lifecycle state reported by the chat controller.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "kebab-case")]
@@ -1023,8 +1138,12 @@ pub struct ActiveTurnState {
 #[serde(tag = "phase", rename_all = "kebab-case")]
 pub enum TurnPhase {
     Starting,
+    /// The assistant reasons before it answers or uses a tool.
+    Thinking,
     Streaming,
-    WaitingTool { label: String },
+    WaitingTool {
+        label: String,
+    },
     Cancelling,
 }
 
@@ -1392,6 +1511,15 @@ pub struct ChatSidebarSnapshot {
     pub config_options: Vec<DynamicConfigOptionView>,
     #[serde(default)]
     pub pending_permissions: Vec<PendingPermissionRequest>,
+    #[serde(default)]
+    pub pending_changes: Vec<PendingChangeView>,
+    #[serde(default)]
+    pub context_chips: Vec<ContextChipView>,
+    /// `Some` while the "Add assistant" page is open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<CatalogView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<SignInView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_agent_summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1443,10 +1571,14 @@ impl Default for ChatSidebarSnapshot {
             current_mode: None,
             config_options: Vec::new(),
             pending_permissions: Vec::new(),
+            pending_changes: Vec::new(),
+            context_chips: Vec::new(),
+            catalog: None,
+            sign_in: None,
             custom_agent_summary: None,
             addon_setup: None,
             permission_posture: PermissionPosture::ReadAndProposals,
-            scope_mode: ChatScopeMode::SelectedItems,
+            scope_mode: ChatScopeMode::default(),
             scope_item_count: 0,
             selected_item_count: 0,
             active_collection_name: None,
@@ -1654,6 +1786,39 @@ pub enum ChatSidebarEvent {
     RespondPermission {
         request_id: u64,
         allow_once: bool,
+    },
+    /// Leave out what a [`ContextChipView`] stands for.
+    DismissChip {
+        id: String,
+    },
+    /// Ask for files and pictures with the computer's file dialog.
+    AttachFiles,
+    /// Files dropped on the chat, or pictures pasted into it (saved to a file first).
+    AttachPaths {
+        paths: Vec<std::path::PathBuf>,
+    },
+    /// Keep the papers selected now with the question, also when the selection changes.
+    AttachSelectedPapers,
+    AttachCollection,
+    OpenCatalog,
+    CloseCatalog,
+    /// Add an assistant of the catalog. One that needs a download asks for consent first, in
+    /// [`AddonSetupPhase::Consent`] with the same id.
+    AddFromCatalog {
+        id: String,
+    },
+    /// Remove an assistant that was added from the catalog, with the files Zinc downloaded.
+    RemoveAgent {
+        agent_id: String,
+    },
+    /// Sign in with one of [`SignInView::methods`].
+    SignIn {
+        method_id: String,
+    },
+    /// The user's answer to a [`PendingChangeView`].
+    AnswerChange {
+        id: String,
+        allow: bool,
     },
     SetPermissionPosture {
         posture: PermissionPosture,

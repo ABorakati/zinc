@@ -1,0 +1,375 @@
+//! AI Chat in the real app view: it is gone while off, and once the keyboard is in the chat no
+//! key reaches the list, the PDF or the undo history.
+
+use std::fs;
+use std::time::Duration;
+
+use gpui::{
+    AppContext as _, Entity, Focusable as _, Modifiers, TestAppContext, VisualTestContext, point,
+    px, size,
+};
+use zn_base::traits::{SqlBackend as _, SqlValue};
+use zn_gpui_app::ZincApp;
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
+use zn_ui_state::{ActiveTab, AppState, PopupMenuItem, ReaderTabInfo};
+
+/// A PDF of `pages` letter pages with a few lines of text each.
+fn text_pdf(pages: usize) -> Vec<u8> {
+    let kids: Vec<String> = (0..pages).map(|i| format!("{} 0 R", 4 + 2 * i)).collect();
+    let mut bodies = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        format!(
+            "<< /Type /Pages /Kids [ {} ] /Count {pages} >>",
+            kids.join(" ")
+        ),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
+    ];
+    for i in 0..pages {
+        let mut content = "BT /F1 12 Tf 72 720 Td ".to_owned();
+        for line in 0..30 {
+            content.push_str(&format!(
+                "(Page {} line {line} is about water and its many uses.) Tj 0 -20 Td ",
+                i + 1
+            ));
+        }
+        content.push_str("ET");
+        bodies.push(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+             /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>",
+            5 + 2 * i
+        ));
+        bodies.push(format!(
+            "<< /Length {} >>\nstream\n{content}\nendstream",
+            content.len()
+        ));
+    }
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (k, body) in bodies.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", k + 1).as_bytes());
+    }
+    let xref = out.len();
+    out.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", bodies.len() + 1).as_bytes(),
+    );
+    for offset in &offsets {
+        out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            bodies.len() + 1
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+fn draw(vcx: &mut VisualTestContext) {
+    for _ in 0..3 {
+        vcx.update(|window, cx| {
+            window.refresh();
+            let clear = window.draw(cx);
+            clear.clear(cx);
+        });
+        vcx.run_until_parked();
+        vcx.executor().advance_clock(Duration::from_millis(50));
+    }
+}
+
+fn open_app<'a>(
+    cx: &'a mut TestAppContext,
+    fixture: &TempLibraryFixture,
+    chat_on: bool,
+) -> (Entity<ZincApp>, Entity<AppState>, &'a mut VisualTestContext) {
+    cx.executor().allow_parking();
+    let mut app_state = AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false)
+        .expect("open temp library");
+    app_state.ai_chat.enabled = chat_on;
+    // An assistant of the user's own whose notice is read, so that the message box takes text
+    // whatever is installed on this computer. It is never started.
+    app_state.ai_chat.custom_name = Some("Test assistant".to_owned());
+    app_state.ai_chat.custom_executable = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
+    app_state.ai_chat.selected_agent_id = Some("custom-3".to_owned());
+    app_state.ai_chat.acknowledged_agents = vec!["custom-3".to_owned()];
+    cx.update(|cx| {
+        cx.set_global(app_state.build_theme_tokens());
+        ZincApp::init_chat_theme_for_test(cx);
+    });
+    let state = cx.update(|cx| cx.new(|_| app_state));
+    let for_app = state.clone();
+    let (app, vcx) = cx.add_window_view(move |_, cx| ZincApp::new(for_app, cx));
+    vcx.simulate_resize(size(px(1400.0), px(800.0)));
+    draw(vcx);
+    (app, state, vcx)
+}
+
+#[gpui::test]
+fn ai_chat_is_gone_while_it_is_off(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("chat-off").expect("temp library");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    fixture
+        .open_db()
+        .expect("open fixture")
+        .execute(
+            "INSERT INTO items(key, item_type, title, creators_summary, data, date_added, date_modified, library_id, deleted)
+             VALUES('CHATA001', 'journalArticle', 'Alpha', '', ?, '2024-01-01', '2024-01-01', 1, 0)",
+            &[SqlValue::Text(r#"{"itemType":"journalArticle","title":"Alpha"}"#.to_owned())],
+        )
+        .expect("seed item");
+    let (app, state, vcx) = open_app(cx, &fixture, false);
+
+    let has_entry = |vcx: &mut VisualTestContext| {
+        state.update(vcx, |st, _| {
+            st.reload_all_sync();
+            let item = st.items.first().cloned().expect("the item is listed");
+            zn_ui_list::item_context_menu(st, &item).iter().any(
+                |e| matches!(e, PopupMenuItem::Action { label, .. } if label == "Add to AI Chat"),
+            )
+        })
+    };
+    assert!(!has_entry(vcx));
+    assert!(vcx.debug_bounds("status-chat-toggle").is_none());
+    app.update(vcx, |app, cx| app.toggle_chat_sidebar(cx));
+    draw(vcx);
+    assert!(!app.read_with(vcx, |app, _| app.is_chat_sidebar_open()));
+
+    state.update(vcx, |st, cx| st.set_ai_chat_enabled(true, cx));
+    draw(vcx);
+    assert!(has_entry(vcx));
+    assert!(vcx.debug_bounds("status-chat-toggle").is_some());
+    app.update(vcx, |app, cx| app.toggle_chat_sidebar(cx));
+    draw(vcx);
+    assert!(app.read_with(vcx, |app, _| app.is_chat_sidebar_open()));
+    assert!(vcx.debug_bounds("zinc-chat-drop").is_some());
+
+    state.update(vcx, |st, cx| st.set_ai_chat_enabled(false, cx));
+    draw(vcx);
+    assert!(!app.read_with(vcx, |app, _| app.is_chat_sidebar_open()));
+    assert!(vcx.debug_bounds("zinc-chat-drop").is_none());
+}
+
+fn seed_item(fixture: &TempLibraryFixture, key: &str, title: &str) {
+    fixture
+        .open_db()
+        .expect("open fixture")
+        .execute(
+            "INSERT INTO items(key, item_type, title, creators_summary, data, date_added, date_modified, library_id, deleted)
+             VALUES(?, 'journalArticle', ?, '', ?, '2024-01-01', '2024-01-01', 1, 0)",
+            &[
+                SqlValue::Text(key.to_owned()),
+                SqlValue::Text(title.to_owned()),
+                SqlValue::Text(format!(r#"{{"itemType":"journalArticle","title":"{title}"}}"#)),
+            ],
+        )
+        .expect("seed item");
+}
+
+#[gpui::test]
+fn keys_in_the_chat_reach_nothing_behind_it(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("chat-keys").expect("temp library");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    seed_item(&fixture, "CHATA001", "Alpha");
+    seed_item(&fixture, "CHATB002", "Beta");
+    let pdf = fixture.dir.join("chat.pdf");
+    fs::write(&pdf, text_pdf(8)).expect("write PDF");
+    let (app, state, vcx) = open_app(cx, &fixture, true);
+    vcx.update(|_, cx| {
+        let shortcuts = state.read(cx).shortcuts.clone();
+        zn_gpui_app::apply_app_shortcuts(cx, &shortcuts);
+    });
+    state.update(vcx, |st, cx| {
+        st.reload_all_sync();
+        // A selected paper and something to undo.
+        st.selected_keys = vec!["CHATA001".to_owned()];
+        st.add_tag_to_item("CHATB002", "kept", cx);
+    });
+    state.update(vcx, |st, cx| {
+        st.reader_tabs.push(ReaderTabInfo {
+            id: "TAB_CHAT_TYPING".to_owned(),
+            item_key: "CHATPDF1".to_owned(),
+            title: "Water".to_owned(),
+            file_path: Some(pdf.to_string_lossy().into_owned()),
+            content_type: "application/pdf".to_owned(),
+        });
+        st.active_tab = ActiveTab::Reader("TAB_CHAT_TYPING".to_owned());
+        cx.notify();
+    });
+    draw(vcx);
+    let reader = vcx
+        .read(|cx| app.read(cx).active_reader_for_test(cx))
+        .expect("a reader for the tab");
+    for _ in 0..50 {
+        if vcx.read(|cx| reader.read(cx).is_ready_for_test()) {
+            break;
+        }
+        draw(vcx);
+    }
+    assert!(vcx.read(|cx| reader.read(cx).is_ready_for_test()));
+    app.update(vcx, |app, cx| app.set_chat_sidebar_open(true, cx));
+    draw(vcx);
+
+    // What must not change: the selection, the trash, the undo history, the panes and the tabs.
+    let behind = |vcx: &mut VisualTestContext| {
+        state.read_with(vcx, |st, _| {
+            let trashed = st
+                .db()
+                .query_rows("SELECT key FROM items WHERE deleted != 0", &[])
+                .expect("trash")
+                .len();
+            (
+                st.selected_keys.clone(),
+                trashed,
+                st.undo_stack.undo_len(),
+                (st.left_open, st.right_open),
+                st.active_tab.clone(),
+                st.reader_tabs.len(),
+                st.open_dialog.is_some(),
+            )
+        })
+    };
+    let typed = |vcx: &mut VisualTestContext| {
+        vcx.read(|cx| app.read(cx).chat_composer_text_for_test(cx))
+            .expect("the message box")
+    };
+    let has_keys = |vcx: &mut VisualTestContext| {
+        vcx.update(|window, cx| app.read(cx).chat_has_keys_for_test(window, cx))
+    };
+    let press = |vcx: &mut VisualTestContext, keys: &str| {
+        vcx.simulate_keystrokes(keys);
+        draw(vcx);
+    };
+    let focus_box = |vcx: &mut VisualTestContext| {
+        let focused = vcx.update(|window, cx| {
+            app.update(cx, |app, cx| app.focus_chat_composer_for_test(window, cx))
+        });
+        assert!(focused);
+        draw(vcx);
+    };
+    let focus_app = |vcx: &mut VisualTestContext| {
+        vcx.update(|window, cx| {
+            let handle = app.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+        });
+        draw(vcx);
+    };
+
+    for reading in [false, true] {
+        reader.update(vcx, |r, cx| r.set_reading_view(reading, cx));
+        draw(vcx);
+        // Away from the start, so that Home would move it too.
+        reader.update(vcx, |r, cx| {
+            if reading {
+                r.set_reading_scroll_y_for_test(300.0, cx);
+            } else {
+                r.set_canvas_scroll_y_for_test(900.0, cx);
+            }
+        });
+        draw(vcx);
+        let view = |vcx: &mut VisualTestContext| {
+            vcx.read(|cx| {
+                let r = reader.read(cx);
+                let y = if reading {
+                    r.reading_scroll_y_for_test()
+                } else {
+                    r.canvas_scroll_offset_for_test().1
+                };
+                (y, r.effective_zoom_for_test())
+            })
+        };
+        let pdf_before = view(vcx);
+        assert!(
+            pdf_before.0 > 0.0,
+            "the view can scroll (reading view: {reading})"
+        );
+        let before = behind(vcx);
+        let unchanged = |vcx: &mut VisualTestContext, what: &str| {
+            assert_eq!(view(vcx), pdf_before, "{what}, reading view: {reading}");
+            assert_eq!(behind(vcx), before, "{what}, reading view: {reading}");
+        };
+
+        focus_box(vcx);
+        assert!(has_keys(vcx));
+        press(vcx, "ctrl-a delete");
+        // Each key, and what the box holds after it.
+        for (keys, expected) in [
+            ("a b", "ab"),
+            ("space 1 / + - m", "ab 1/+-m"),
+            ("left backspace", "ab 1/+m"),
+            ("home delete", "b 1/+m"),
+            ("end x", "b 1/+mx"),
+            ("up down pageup pagedown", "b 1/+mx"),
+            ("end", "b 1/+mx"),
+            ("ctrl-a ctrl-c end ctrl-v", "b 1/+mxb 1/+mx"),
+            ("ctrl-z", "b 1/+mx"),
+            ("ctrl-a ctrl-x", ""),
+            ("ctrl-v", "b 1/+mx"),
+            ("ctrl-f ctrl-= ctrl-- ctrl-0 ctrl-b", "b 1/+mx"),
+        ] {
+            press(vcx, keys);
+            assert_eq!(typed(vcx), expected, "{keys}, reading view: {reading}");
+            unchanged(vcx, keys);
+        }
+        press(vcx, "shift-enter");
+        assert!(typed(vcx).contains('\n'), "{:?}", typed(vcx));
+        press(vcx, "ctrl-y enter");
+        unchanged(vcx, "enter");
+        // Escape leaves the box for the pane: the keys stay with the chat.
+        press(vcx, "escape");
+        assert!(has_keys(vcx), "escape keeps the keys in the chat");
+        unchanged(vcx, "escape");
+
+        // Beside the box, still in the pane.
+        focus_app(vcx);
+        let pane = vcx.debug_bounds("zinc-chat-drop").expect("the chat pane");
+        vcx.simulate_click(
+            point(pane.origin.x + px(4.), pane.origin.y + px(160.)),
+            Modifiers::default(),
+        );
+        draw(vcx);
+        assert!(has_keys(vcx), "a click in the pane takes the keys");
+        for keys in [
+            "delete",
+            "backspace",
+            "ctrl-a",
+            "ctrl-z",
+            "ctrl-f",
+            "ctrl-=",
+            "ctrl-b",
+            "space",
+            "pagedown",
+            "pageup",
+            "home",
+            "end",
+            "up",
+            "down",
+            "escape",
+            "ctrl-v",
+        ] {
+            press(vcx, keys);
+            unchanged(vcx, keys);
+        }
+
+        // Tabs still switch from the chat.
+        focus_box(vcx);
+        press(vcx, "ctrl-tab");
+        assert_ne!(behind(vcx).4, before.4, "ctrl-tab switches tabs");
+        state.update(vcx, |st, cx| {
+            st.active_tab = before.4.clone();
+            cx.notify();
+        });
+        draw(vcx);
+
+        // The same keys act again once the keyboard has left the chat.
+        focus_app(vcx);
+        assert!(!has_keys(vcx));
+        press(vcx, "pagedown");
+        assert_ne!(view(vcx).0, pdf_before.0, "reading view: {reading}");
+        press(vcx, "ctrl-b");
+        assert_ne!(behind(vcx).3, before.3, "ctrl-b toggles the sidebar");
+        press(vcx, "ctrl-b");
+    }
+}

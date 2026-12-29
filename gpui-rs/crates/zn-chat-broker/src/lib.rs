@@ -23,6 +23,7 @@ pub mod broker;
 pub mod error;
 pub mod evidence;
 pub mod host;
+pub mod library_tools;
 pub mod policy;
 pub mod proposal;
 pub mod sanitize;
@@ -48,13 +49,14 @@ pub use evidence::{
 pub use host::{
     AnnotationProjection, AnnotationsProjection, AttachmentSummaryProjection, CommitOutcome,
     CommitRequest, CreatorProjection, FulltextProjection, HostCommitPort, HostError, HostReadOutput,
-    HostReadPort, ItemProjection, MappedPassageLines, NoteSummaryProjection, PaperFigureProjection,
+    HostReadPort, ItemProjection, LibraryKeys, MappedPassageLines, NoteSummaryProjection, PaperFigureProjection,
     PaperFigureSummaryProjection, PaperFindHitProjection, PaperFindProjection,
     PaperLineProjection, PaperReadProjection, PaperSectionProjection, PassageHitProjection,
     PassagesSearchProjection, PdfInspectProjection, PdfOutlineEntry, PdfPageImageProjection,
     ReadPaperRequest, ResourceLookup, ResolvedResource, ScopedReadRequest, SearchHitKind,
     SearchHitProjection, SearchProjection,
 };
+pub use library_tools::{ChangeQueue, LibraryTools, WAIT_TOOL, WaitingChange};
 pub use policy::{
     MAX_FIGURE_LABEL_LEN, MAX_PAPER_CHARS, MAX_PAPER_FIND_LIMIT, MAX_PAPER_LINE_NUM,
     MAX_PAPER_LINES, ProposalKind, ReadTool, ToolId, list_tools_for_scope, parse_tool_name,
@@ -63,7 +65,9 @@ pub use proposal::{
     ProposalAction, ProposalDigest, ProposalId, ProposalSnapshot, ProposalStatus,
 };
 pub use sanitize::{UNTRUSTED_META_KEY, untrusted_meta};
-pub use scope::{AttachmentKey, ItemKey, LibraryId, ResourceTarget, ResourceVersion, SessionScope};
+pub use scope::{
+    AttachmentKey, ItemKey, LibraryAccess, LibraryId, ResourceTarget, ResourceVersion, SessionScope,
+};
 pub use service::{ActiveChatSession, ZincChatBrokerService};
 pub use token::{HostAuthority, SessionId, SessionToken};
 pub use transport::{

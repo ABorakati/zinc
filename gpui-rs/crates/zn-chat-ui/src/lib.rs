@@ -15,7 +15,9 @@
 
 pub mod contract;
 pub mod rich_markdown;
+pub mod scrollbar;
 pub mod security;
+mod selection;
 pub mod sidebar;
 pub mod widget;
 
@@ -26,7 +28,7 @@ pub use contract::{
     ChatQuoteItem, ChatRole, ChatScopeMode, ChatSidebarEvent, ChatSidebarSnapshot, ChatSourceSpec,
     ChatStreamStatus, ChatUiEvent, ChatViewSpec, CitationKind, CitationPreview,
     DynamicConfigChoiceView, DynamicConfigKindView, DynamicConfigOptionView, ModelOption,
-    PendingPermissionRequest, PermissionPosture, ProposalActionView, ProposalReviewItem,
+    CatalogEntryState, CatalogEntryView, CatalogView, ContextChipKind, ContextChipView, PendingChangeView, PendingPermissionRequest, SignInMethodView, SignInView, PermissionPosture, ProposalActionView, ProposalReviewItem,
     ProposalReviewStatus, ReaderContextRef, SafeCitationTarget, SelectionItemRef, SidebarLimits,
     ToolCallView, TrustWarningState, TrustedCitations, TurnPhase,
     default_external_cli_trust_notice, format_quotes_for_prompt, is_valid_citation_locator,

@@ -328,6 +328,7 @@ fn default_scope() -> SessionScope {
         allowed_read_tools,
         allowed_proposal_kinds,
         allow_library_scoped_search: false,
+        library_access: Default::default(),
     }
 }
 

@@ -1,6 +1,7 @@
+use std::collections::BTreeMap;
 use std::fmt;
 
-use agent_client_protocol::v1::schema::AuthMethod;
+use agent_client_protocol::v1::schema::{AuthMethod, AuthMethodAgent};
 
 use crate::types::{AgentCapabilitiesSummary, AuthMethodSummary, McpServerSpec};
 
@@ -44,8 +45,12 @@ pub enum AuthKind {
     /// Agent handles authentication itself via its official ACP `authenticate`
     /// flow or existing local session.
     AgentAuthenticate,
-    /// User runs the agent's own interactive terminal login flow outside Zinc.
+    /// Client runs the agent's own program with its `args` and `env` in a
+    /// visible terminal window of the OS.
     TerminalInteractive,
+    /// Authentication requires setting an API key in an environment variable
+    /// outside Zinc.
+    EnvVar,
     /// Unknown future variant from a newer schema.
     Unknown,
 }
@@ -134,22 +139,80 @@ pub fn summarize_auth_methods(methods: &[AuthMethod]) -> Vec<AuthMethodSummary> 
                 id: a.id.0.to_string(),
                 name: a.name.clone(),
                 description: a.description.clone(),
-                kind: AuthKind::AgentAuthenticate,
+                kind: if is_env_var_auth(a) {
+                    AuthKind::EnvVar
+                } else {
+                    AuthKind::AgentAuthenticate
+                },
+                args: Vec::new(),
+                env: BTreeMap::new(),
             },
             AuthMethod::Terminal(t) => AuthMethodSummary {
                 id: t.id.0.to_string(),
                 name: t.name.clone(),
                 description: t.description.clone(),
                 kind: AuthKind::TerminalInteractive,
+                args: t.args.clone(),
+                env: t.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
             },
             _ => AuthMethodSummary {
                 id: "unknown".to_string(),
                 name: "Unknown authentication method".to_string(),
                 description: None,
                 kind: AuthKind::Unknown,
+                args: Vec::new(),
+                env: BTreeMap::new(),
             },
         })
         .collect()
+}
+
+fn is_env_var_auth(method: &AuthMethodAgent) -> bool {
+    if let Some(meta) = method.meta.as_ref() {
+        if meta.get("type").and_then(serde_json::Value::as_str) == Some("env_var")
+            || meta.contains_key("envVar")
+            || meta.contains_key("vars")
+        {
+            return true;
+        }
+    }
+    let id = method.id.0.to_ascii_lowercase();
+    id == "api_key"
+        || id == "api-key"
+        || id == "env_var"
+        || id == "env-var"
+        || id.ends_with("_api_key")
+        || id.ends_with("-api-key")
+}
+
+/// Filters out API-key / environment-variable methods unless they are the only
+/// ones advertised. When they are the only ones, returns an empty method list
+/// and a plain-language message explaining what the user needs to set outside
+/// Zinc.
+pub fn filter_auth_methods(methods: &[AuthMethodSummary]) -> (Vec<AuthMethodSummary>, Option<String>) {
+    let interactive: Vec<AuthMethodSummary> = methods
+        .iter()
+        .filter(|m| m.kind != AuthKind::EnvVar)
+        .cloned()
+        .collect();
+    if !interactive.is_empty() {
+        return (interactive, None);
+    }
+    if methods.is_empty() {
+        return (Vec::new(), None);
+    }
+    let names = methods
+        .iter()
+        .map(|m| match &m.description {
+            Some(desc) if !desc.trim().is_empty() => format!("{} ({})", m.name, desc.trim()),
+            _ => m.name.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let message = format!(
+        "This assistant signs in with an API key set in your environment: {names}. Set it outside Zinc, then connect again."
+    );
+    (Vec::new(), Some(message))
 }
 
 /// Convert advertised ACP authentication methods into user-facing login
@@ -165,6 +228,10 @@ pub fn build_auth_guidance(methods: &[AuthMethodSummary]) -> Vec<AuthGuidance> {
                 ),
                 AuthKind::TerminalInteractive => format!(
                     "Run the agent's own login command in your terminal to complete \"{}\", then reconnect (Zinc does not handle your sign-in tokens).",
+                    m.name
+                ),
+                AuthKind::EnvVar => format!(
+                    "Set the API key environment variable required by \"{}\" outside Zinc, then reconnect (Zinc does not ask for, read, or store your keys).",
                     m.name
                 ),
                 AuthKind::Unknown => format!(

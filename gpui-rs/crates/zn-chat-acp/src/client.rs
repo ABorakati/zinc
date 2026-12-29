@@ -5,10 +5,10 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::util::MatchDispatch;
 use agent_client_protocol::v1::schema::{
     AuthenticateRequest, CancelNotification, CloseSessionRequest, ContentBlock, ContentChunk,
-    Implementation, InitializeRequest, NewSessionRequest, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome, SessionId,
-    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, SetSessionModeRequest,
-    StopReason, ToolCallUpdateFields,
+    ImageContent, Implementation, InitializeRequest, NewSessionRequest, RequestPermissionOutcome,
+    RequestPermissionRequest, RequestPermissionResponse, ResourceLink, SelectedPermissionOutcome,
+    SessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
+    SetSessionModeRequest, StopReason, ToolCallUpdateFields,
 };
 use agent_client_protocol::v1::{ActiveSession, ConnectionTo, SessionMessage, SessionSetup};
 use agent_client_protocol::{Agent, ByteStreams, Client};
@@ -21,8 +21,8 @@ use crate::policy::{
 };
 use crate::types::{
     AgentCapabilitiesSummary, ClientConfig, ConfigOptionSummary, McpEnforcement, McpServerSpec,
-    ModelOptionSummary, PermissionDecision, PermissionOptionSummary, SessionConfigValue,
-    SessionEvent, SessionModesSummary, extract_model_options,
+    ModelOptionSummary, PermissionDecision, PermissionOptionSummary, PromptPart,
+    SessionConfigValue, SessionEvent, SessionModesSummary, extract_model_options, path_to_file_uri,
 };
 
 /// Callback invoked when the agent sends `session/request_permission`.
@@ -69,8 +69,16 @@ impl AcpClient {
         connection: ConnectionTo<Agent>,
         config: ClientConfig,
     ) -> AcpResult<Self> {
+        Self::init_on_with_auth_terminal(connection, config, false).await
+    }
+
+    pub(crate) async fn init_on_with_auth_terminal(
+        connection: ConnectionTo<Agent>,
+        config: ClientConfig,
+        allow_auth_terminal: bool,
+    ) -> AcpResult<Self> {
         let req = InitializeRequest::new(ProtocolVersion::V1)
-            .client_capabilities(config.to_client_capabilities())
+            .client_capabilities(config.to_client_capabilities_with_auth_terminal(allow_auth_terminal))
             .client_info(Implementation::new(
                 config.name.clone(),
                 config.version.clone(),
@@ -251,6 +259,22 @@ impl AcpSessionHandle {
     /// Send a plain-text prompt turn (`session/prompt`).
     pub fn send_prompt(&mut self, text: impl ToString) -> AcpResult<()> {
         self.inner.send_prompt(text).map_err(AcpError::from)
+    }
+
+    /// Send a multi-part prompt (`text`, `image`, `resource_link`) respecting
+    /// the agent's advertised `promptCapabilities.image`.
+    pub fn send_prompt_parts(
+        &mut self,
+        parts: &[PromptPart],
+        supports_image: bool,
+    ) -> AcpResult<()> {
+        let blocks = prompt_parts_to_blocks(parts, supports_image);
+        if blocks.is_empty() {
+            return Err(AcpError::InvalidConfig(
+                "prompt contains no sendable content blocks".to_string(),
+            ));
+        }
+        self.inner.send_prompt_blocks(blocks).map_err(AcpError::from)
     }
 
     /// Cancel the current prompt turn (`session/cancel`).
@@ -521,6 +545,47 @@ pub(crate) fn resolve_permission_decision(
             }
         }
     }
+}
+
+pub(crate) fn prompt_parts_to_blocks(
+    parts: &[PromptPart],
+    supports_image: bool,
+) -> Vec<ContentBlock> {
+    let mut blocks = Vec::with_capacity(parts.len());
+    for part in parts {
+        match part {
+            PromptPart::Text(text) => blocks.push(text.clone().into()),
+            PromptPart::Image {
+                mime_type,
+                data_base64,
+            } => {
+                if supports_image {
+                    blocks.push(ContentBlock::Image(ImageContent::new(
+                        data_base64.clone(),
+                        mime_type.clone(),
+                    )));
+                }
+            }
+            PromptPart::File { path, mime_type } => {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                let uri = path_to_file_uri(path);
+                let mut link = ResourceLink::new(name, uri);
+                if let Some(mt) = mime_type.clone() {
+                    link = link.mime_type(mt);
+                }
+                if let Ok(meta) = std::fs::metadata(path)
+                    && let Ok(size) = i64::try_from(meta.len())
+                {
+                    link = link.size(size);
+                }
+                blocks.push(ContentBlock::ResourceLink(link));
+            }
+        }
+    }
+    blocks
 }
 
 pub(crate) fn map_session_update(update: SessionUpdate) -> SessionEvent {

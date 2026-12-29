@@ -53,6 +53,17 @@ actions!(
 );
 
 /// The keys of every text field. On macOS they are those of the system's own text fields, as in the note editor.
+/// Whether the keyboard is in a text field: one of Zinc's, the note editor, or one of the Ely
+/// library that AI Chat uses. A key that also means something to the view behind it, such as the
+/// space bar in the PDF reader, then belongs to the field.
+pub fn is_typing(window: &Window) -> bool {
+    window.context_stack().iter().any(|context| {
+        ["ZnTextInput", "RichText", "ElyInput", "ElyEditor"]
+            .iter()
+            .any(|field| context.contains(field))
+    })
+}
+
 pub fn bind_text_input_keys(cx: &mut App) {
     cx.bind_keys(bindings(is_macos_platform()));
 }

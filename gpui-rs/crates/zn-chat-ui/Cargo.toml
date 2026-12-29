@@ -19,6 +19,7 @@ ely-documents.workspace = true
 pulldown-cmark = { version = "0.13", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
+zn-ui-theme = { path = "../zn-ui-theme" }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen.workspace = true

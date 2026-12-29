@@ -46,7 +46,7 @@ use crate::evidence::{EvidenceRef, annotation_page_number, split_fulltext_pages}
 use crate::host::{
     AnnotationProjection, AnnotationsProjection, AttachmentSummaryProjection, CommitOutcome,
     CommitRequest, CreatorProjection, FulltextProjection, HostCommitPort, HostError,
-    HostReadOutput, HostReadPort, ItemProjection, MappedPassageLines, NoteSummaryProjection,
+    HostReadOutput, HostReadPort, ItemProjection, LibraryKeys, MappedPassageLines, NoteSummaryProjection,
     PaperFigureProjection, PaperFindHitProjection, PaperFindProjection, PaperReadProjection,
     PassageHitProjection, PassagesSearchProjection, PdfInspectProjection, PdfPageImageProjection,
     ReadPaperRequest, ResolvedResource, ResourceLookup, ScopedReadRequest, SearchHitKind,
@@ -383,6 +383,8 @@ pub struct ZincAdapterConfig {
     pub origin: String,
     /// Optional deterministic ISO-8601 UTC timestamp provider for tests.
     pub now_iso: Option<Arc<dyn Fn() -> String + Send + Sync>>,
+    /// Second, read-only connection for reads. Without it they use the live one.
+    pub reader: Option<Arc<dyn LibraryExecutor>>,
 }
 
 impl Default for ZincAdapterConfig {
@@ -391,6 +393,7 @@ impl Default for ZincAdapterConfig {
             base_dir: LinkedBaseDir::default(),
             origin: DEFAULT_BROKER_ORIGIN.to_owned(),
             now_iso: None,
+            reader: None,
         }
     }
 }
@@ -421,6 +424,7 @@ impl ZincAdapterConfig {
 /// a host-owned [`LibraryExecutor`] using `zn-db`, `zn-search`, and `zn-ops`.
 pub struct ZincHostAdapter {
     executor: Arc<dyn LibraryExecutor>,
+    reader: Arc<dyn LibraryExecutor>,
     config: ZincAdapterConfig,
     pdf_backend: Option<Arc<dyn PdfBackend>>,
     embedder: Option<Arc<dyn QueryEmbedder>>,
@@ -443,8 +447,13 @@ impl ZincHostAdapter {
         pdf_backend: Option<Arc<dyn PdfBackend>>,
         embedder: Option<Arc<dyn QueryEmbedder>>,
     ) -> Self {
+        let reader = config
+            .reader
+            .clone()
+            .unwrap_or_else(|| Arc::clone(&executor));
         Self {
             executor,
+            reader,
             config,
             pdf_backend,
             embedder,
@@ -456,7 +465,7 @@ impl HostReadPort for ZincHostAdapter {
     fn resolve_resource(&self, lookup: &ResourceLookup) -> Result<ResolvedResource, HostError> {
         let key = lookup.key.clone();
         let expected_lib = lookup.expected_library_id;
-        exec_on(self.executor.as_ref(), move |db| {
+        exec_on(self.reader.as_ref(), move |db| {
             let resolved = resolve_resource_db(db, &key)?;
             if resolved.library_id != expected_lib {
                 return Err(HostError::Denied(
@@ -472,11 +481,83 @@ impl HostReadPort for ZincHostAdapter {
         candidates: &[AttachmentKey],
     ) -> Result<Option<AttachmentKey>, HostError> {
         let keys = keys_json(candidates)?;
-        exec_on(self.executor.as_ref(), move |db| {
+        exec_on(self.reader.as_ref(), move |db| {
             Ok(read_scoped_pdfs(db, &keys, None, true, 1)?
                 .into_iter()
                 .next()
                 .and_then(|pdf| AttachmentKey::new(&pdf.attachment_key).ok()))
+        })
+    }
+
+    fn library_keys(&self, library_id: LibraryId) -> Result<LibraryKeys, HostError> {
+        let library = i64::try_from(library_id.get())
+            .map_err(|_| HostError::Internal("library id overflow".to_owned()))?;
+        exec_on(self.reader.as_ref(), move |db| {
+            let rows = db
+                .query_rows(
+                    "SELECT key, item_type, parent_key IS NOT NULL AND parent_key != '' AS child
+                     FROM items
+                     WHERE library_id = ? AND deleted = 0 AND item_type != 'annotation'",
+                    &[SqlValue::Integer(library)],
+                )
+                .map_err(core_err_to_host)?;
+            let mut keys = LibraryKeys::default();
+            for row in rows {
+                let key = row.get_str("key").unwrap_or_default();
+                match row.get_str("item_type") {
+                    Some("attachment") => {
+                        keys.attachments.extend(AttachmentKey::new(key).ok());
+                    }
+                    // A paper's row in the index holds the text of its notes.
+                    Some("note") if row.get_i64("child") == Some(1) => {}
+                    Some("note") => keys.notes.extend(ItemKey::new(key).ok()),
+                    _ => keys.items.extend(ItemKey::new(key).ok()),
+                }
+            }
+            Ok(keys)
+        })
+    }
+
+    fn attachments_of(&self, item: &ItemKey) -> Result<Vec<AttachmentKey>, HostError> {
+        let item = item.as_str().to_owned();
+        exec_on(self.reader.as_ref(), move |db| {
+            let rows = db
+                .query_rows(
+                    "SELECT key FROM items
+                     WHERE parent_key = ? AND deleted = 0 AND item_type = 'attachment'",
+                    &[SqlValue::Text(item)],
+                )
+                .map_err(core_err_to_host)?;
+            Ok(rows
+                .iter()
+                .filter_map(|r| AttachmentKey::new(r.get_str("key")?).ok())
+                .collect())
+        })
+    }
+
+    fn names(&self, keys: Vec<String>) -> Result<HashMap<String, String>, HostError> {
+        if keys.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let keys = json!(keys).to_string();
+        exec_on(self.reader.as_ref(), move |db| {
+            let rows = db
+                .query_rows(
+                    "SELECT key, title AS name FROM items
+                     WHERE key IN (SELECT value FROM json_each(?1))
+                     UNION ALL
+                     SELECT key, name FROM collections
+                     WHERE key IN (SELECT value FROM json_each(?1))",
+                    &[SqlValue::Text(keys)],
+                )
+                .map_err(core_err_to_host)?;
+            Ok(rows
+                .iter()
+                .filter_map(|r| {
+                    let name = r.get_str("name").filter(|n| !n.is_empty())?;
+                    Some((r.get_str("key")?.to_owned(), name.to_owned()))
+                })
+                .collect())
         })
     }
 
@@ -485,7 +566,7 @@ impl HostReadPort for ZincHostAdapter {
             ScopedReadRequest::GetItem { target } => {
                 let target = target.clone();
                 let base_dir = self.config.base_dir.get();
-                exec_on(self.executor.as_ref(), move |db| {
+                exec_on(self.reader.as_ref(), move |db| {
                     read_item_or_attachment(db, &target, base_dir.as_deref())
                 })
             }
@@ -497,13 +578,13 @@ impl HostReadPort for ZincHostAdapter {
                 let target = target.clone();
                 let max_chars = *max_chars;
                 let offset = *offset;
-                exec_on(self.executor.as_ref(), move |db| {
+                exec_on(self.reader.as_ref(), move |db| {
                     read_fulltext(db, &target, max_chars, offset)
                 })
             }
             ScopedReadRequest::GetAnnotations { target } => {
                 let target = target.clone();
-                exec_on(self.executor.as_ref(), move |db| {
+                exec_on(self.reader.as_ref(), move |db| {
                     read_annotations(db, &target)
                 })
             }
@@ -573,7 +654,7 @@ impl HostReadPort for ZincHostAdapter {
                 let allowed_items = allowed_items.clone();
                 let allowed_attachments = allowed_attachments.clone();
                 let allowed_notes = allowed_notes.clone();
-                exec_on(self.executor.as_ref(), move |db| {
+                exec_on(self.reader.as_ref(), move |db| {
                     read_scoped_search(
                         db,
                         library_id,
@@ -626,7 +707,7 @@ impl ZincHostAdapter {
         if let Some(ref pdf) = self.pdf_backend {
             let att_key = attachment_key.as_str().to_owned();
             let base_dir = self.config.base_dir.get();
-            let resolved_path = exec_on(self.executor.as_ref(), move |db| {
+            let resolved_path = exec_on(self.reader.as_ref(), move |db| {
                 let row = get_attachment_with_base(db, &att_key, base_dir.as_deref())
                     .map_err(core_err_to_host)?
                     .ok_or(HostError::NotFound)?;
@@ -644,7 +725,7 @@ impl ZincHostAdapter {
         let att_key = attachment_key.clone();
         let parent = parent_item_key.clone();
         let mode_owned = mode.map(str::to_owned);
-        exec_on(self.executor.as_ref(), move |db| {
+        exec_on(self.reader.as_ref(), move |db| {
             read_pdf_inspect_from_fulltext(
                 db,
                 lib,
@@ -673,7 +754,7 @@ impl ZincHostAdapter {
         };
         let att_key = target.primary_key().to_owned();
         let base_dir = self.config.base_dir.get();
-        let resolved_path = exec_on(self.executor.as_ref(), move |db| {
+        let resolved_path = exec_on(self.reader.as_ref(), move |db| {
             let row = get_attachment_with_base(db, &att_key, base_dir.as_deref())
                 .map_err(core_err_to_host)?
                 .ok_or(HostError::NotFound)?;
@@ -723,7 +804,7 @@ impl ZincHostAdapter {
                 ResourceTarget::Item { item_key, .. } => Some(item_key.clone()),
             };
             let q = query.to_owned();
-            let fallback = exec_on(self.executor.as_ref(), move |db| {
+            let fallback = exec_on(self.reader.as_ref(), move |db| {
                 fallback_find_in_paper_chunks(
                     db,
                     lib,
@@ -774,7 +855,7 @@ impl ZincHostAdapter {
         let keys_for_db = scope_keys.clone();
         let base_dir = self.config.base_dir.get();
         let need_embeddings = self.embedder.is_some();
-        let snapshot = exec_on(self.executor.as_ref(), move |db| {
+        let snapshot = exec_on(self.reader.as_ref(), move |db| {
             read_passage_search_snapshot(
                 db,
                 library_id,
@@ -960,7 +1041,7 @@ impl ZincHostAdapter {
             let keys = keys_json(allowed_attachments)?;
             let scope_json = keys_json(&scope_keys)?;
             let include_indexed = hits.is_empty();
-            let pdfs = exec_on(self.executor.as_ref(), move |db| {
+            let pdfs = exec_on(self.reader.as_ref(), move |db| {
                 read_scoped_pdfs(
                     db,
                     &keys,

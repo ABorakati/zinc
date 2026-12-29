@@ -211,6 +211,19 @@ impl ResourceTarget {
     }
 }
 
+/// How much of the library a session reaches.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LibraryAccess {
+    /// Only the papers, notes and files listed in the scope.
+    #[default]
+    Listed,
+    /// Everything, with Zinc's tools that do not change it.
+    ReadAll,
+    /// Everything, with all of Zinc's tools. The user answers each change.
+    AskBeforeChanges,
+}
+
 /// Immutable source-scoped capability grant for a single chat session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -242,12 +255,29 @@ pub struct SessionScope {
     /// Defaults to `false` (deny by default).
     #[serde(default)]
     pub allow_library_scoped_search: bool,
+    /// Beyond [`LibraryAccess::Listed`] the lists above are not used.
+    #[serde(default)]
+    pub library_access: LibraryAccess,
 }
 
 impl SessionScope {
+    /// The session is not limited to listed papers.
+    pub fn is_whole_library(&self) -> bool {
+        self.library_access != LibraryAccess::Listed
+    }
+
+    pub fn allows_item(&self, key: &ItemKey) -> bool {
+        self.is_whole_library() || self.allowed_items.contains(key)
+    }
+
+    pub fn allows_note(&self, key: &ItemKey) -> bool {
+        self.is_whole_library() || self.allowed_notes.contains(key)
+    }
+
     /// Validate internal consistency of the scope before creating a session.
     pub fn validate(&self) -> Result<(), BrokerError> {
-        if self.allowed_items.is_empty()
+        if !self.is_whole_library()
+            && self.allowed_items.is_empty()
             && self.allowed_notes.is_empty()
             && self.allowed_attachments.is_empty()
         {
@@ -292,7 +322,7 @@ impl SessionScope {
     /// Ensure `(library_id, item_key)` is explicitly allowed for write proposals / full item access.
     pub fn check_item(&self, library_id: LibraryId, item_key: &ItemKey) -> Result<(), BrokerError> {
         self.check_library(library_id)?;
-        if !self.allowed_items.contains(item_key) {
+        if !self.allows_item(item_key) {
             return Err(BrokerError::ScopeDenied);
         }
         Ok(())
@@ -305,7 +335,7 @@ impl SessionScope {
         key: &ItemKey,
     ) -> Result<(), BrokerError> {
         self.check_library(library_id)?;
-        if !self.allowed_items.contains(key) && !self.allowed_notes.contains(key) {
+        if !self.allows_item(key) && !self.allows_note(key) {
             return Err(BrokerError::ScopeDenied);
         }
         Ok(())
@@ -319,7 +349,7 @@ impl SessionScope {
         resolved_parent: Option<&ItemKey>,
     ) -> Result<(), BrokerError> {
         self.check_library(library_id)?;
-        if !self.allowed_attachments.contains(attachment_key) {
+        if !self.is_whole_library() && !self.allowed_attachments.contains(attachment_key) {
             return Err(BrokerError::ScopeDenied);
         }
         if let Some(expected_parent) = self.attachment_parents.get(attachment_key)
@@ -347,7 +377,8 @@ impl SessionScope {
 
     /// Check whether a raw key string belongs to allowed items, allowed notes, or allowed attachments.
     pub fn contains_any_key(&self, raw_key: &str) -> bool {
-        self.allowed_items.iter().any(|k| k.as_str() == raw_key)
+        self.is_whole_library()
+            || self.allowed_items.iter().any(|k| k.as_str() == raw_key)
             || self.allowed_notes.iter().any(|k| k.as_str() == raw_key)
             || self
                 .allowed_attachments
