@@ -14,7 +14,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 
-- **Scrollbars in the item pane hide when you do not use them (#108, @alberti42):** they appear while you scroll or when the mouse is on them, and then fade out. This follows the system: on a Mac, **System Settings > Appearance > Show scroll bars**, and on Windows, **Settings > Accessibility > Visual effects > Always show scrollbars**. The PDF previews under **Files** now have a scrollbar too.
+- **Scrollbars in the item pane hide when you do not use them (#108, @alberti42):** they appear while you scroll or when the mouse is on them, and then fade out. This follows the system: on a Mac, **System Settings > Appearance > Show scroll bars**, and on Windows, **Settings > Accessibility > Visual effects > Always show scrollbars**. The web version always hides them. The PDF previews under **Files** now have a scrollbar too.
 
 ### Fixed
 
