@@ -35,7 +35,7 @@ use zn_ui_state::backend::child_menu::CHILD_MENU_W;
 use zn_ui_theme::{ThemeTokens, icon, icon_button, with_alpha};
 
 use crate::ItemPaneView;
-use crate::header::{is_double_click, page_arrows, preview_pointer_probe, text_tooltip};
+use crate::header::{is_double_click, page_arrows, pane_vertical_scrollbar, preview_pointer_probe, text_tooltip};
 use crate::sections::resolve_attachment_path_and_url;
 use crate::util::{file_manager_name, reveal_in_file_manager};
 
@@ -2111,6 +2111,13 @@ fn render_pdf_card(
         )
     });
 
+    // While scrolling is locked, only the arrows move the pages.
+    let scrollbar = (!locked).then(|| {
+        div().id(SharedString::from(format!("ip-att-preview-scrollbar-{}", att.key))).absolute().inset_0().child(
+            pane_vertical_scrollbar("grab", &handle, None, theme.muted_foreground, |_, _| {}, || {}),
+        )
+    });
+
     let meta = join_meta("", &size_text(size), att.annotation_count);
     let card = div()
         .flex()
@@ -2132,7 +2139,7 @@ fn render_pdf_card(
                 .on_click(cx.listener(open(att.key.clone(), tab_title, parent_key)))
                 .child(attachment_heading(view, att, false, meta, parent, theme, cx)),
         )
-        .child(div().relative().w_full().h(px(lay.strip_h)).child(measure).child(scroll_owner).child(strip).child(probe).children(lock_button).children(arrows));
+        .child(div().relative().w_full().h(px(lay.strip_h)).child(measure).child(scroll_owner).child(strip).children(scrollbar).child(probe).children(lock_button).children(arrows));
     held_card_frame(view, &att.key).child(card)
 }
 

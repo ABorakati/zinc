@@ -6,6 +6,9 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Changed
+- **Scrollbars in the item pane hide when you do not use them (@alberti42):** they appear while you scroll or when the mouse is on them, and then fade out. This follows the system: on a Mac, **System Settings > Appearance > Show scroll bars**, and on Windows, **Settings > Accessibility > Visual effects > Always show scrollbars**. The PDF previews under **Files** now have a scrollbar too.
+
 ### Fixed
 - **The arrow back on the preview at the top of the item pane (#100, @alberti42):** when you scroll down on the first page, **‹** is now active and brings you back to the top. Before, it stayed grey. Partway down any other page, it goes to the top of that page first.
 - **Files dropped on a paper (#93, @alberti42):** a file that you drop on the item pane, or on an expanded paper and its attachments in the list, is now attached to that paper. Before, Zinc added it to the library as an item of its own. Dropping a file elsewhere on the list still adds a new item. While you drag, a label says what will happen, such as "Attach to “Paper title”". Files dropped right after a key press are no longer ignored.
