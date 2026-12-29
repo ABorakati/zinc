@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
@@ -1096,6 +1096,67 @@ fn reading_zoom_wheel_layer(view: WeakEntity<ReaderView>) -> impl IntoElement {
     .inset_0()
 }
 
+/// Measures how much of the window's width the reader does not have, and draws the reader again when that changes.
+struct WidthBesideTracker {
+    slot: Rc<Cell<f32>>,
+}
+
+impl Element for WidthBesideTracker {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.size.width = relative(1.).into();
+        style.size.height = relative(1.).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        _cx: &mut App,
+    ) -> Self::PrepaintState {
+        let own = f32::from(bounds.size.width);
+        let beside = (f32::from(window.viewport_size().width) - own).max(0.0);
+        if own > 0.0 && beside.is_finite() && (beside - self.slot.get()).abs() > 0.5 {
+            self.slot.set(beside);
+            let view = window.current_view();
+            window.on_next_frame(move |_, cx| cx.notify(view));
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) {
+    }
+}
+
 /// Invisible overlay element capturing the PDF canvas pane's window bounds for anchored popovers.
 struct PaneBoundsTracker {
     slot: Rc<RefCell<Option<Bounds<Pixels>>>>,
@@ -1438,6 +1499,8 @@ pub struct ReaderView {
     focus_handle: FocusHandle,
     page_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
     pane_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    /// Window width that other panes take: a second split pane, the AI Chat sidebar.
+    width_beside: Rc<Cell<f32>>,
     popover_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     selection: Option<TextSelection>,
     selection_comment_open: bool,
@@ -2319,6 +2382,7 @@ impl ReaderView {
             focus_handle: cx.focus_handle(),
             page_bounds: Rc::new(RefCell::new(HashMap::new())),
             pane_bounds: Rc::new(RefCell::new(None)),
+            width_beside: Rc::new(Cell::new(0.0)),
             popover_bounds: Rc::new(RefCell::new(None)),
             selection: None,
             selection_comment_open: false,
@@ -9827,7 +9891,8 @@ impl ReaderView {
         let vp = window.viewport_size();
         let raw_vp_w = f32::from(vp.width);
         let vp_w = if raw_vp_w.is_finite() && raw_vp_w > 0.0 {
-            raw_vp_w.max(240.0)
+            // The reader's own width: it can share the window with other panes.
+            (raw_vp_w - self.width_beside.get()).max(240.0)
         } else {
             1024.0
         };
@@ -10188,7 +10253,10 @@ impl ReaderView {
             .bg(theme.muted)
             .font_family(theme.font_sans.clone())
             .child(toolbar)
-            .child(body);
+            .child(body)
+            .child(div().absolute().inset_0().child(WidthBesideTracker {
+                slot: Rc::clone(&self.width_beside),
+            }));
         if let Some(prompt) = page_op_prompt {
             root = root.child(prompt);
         }

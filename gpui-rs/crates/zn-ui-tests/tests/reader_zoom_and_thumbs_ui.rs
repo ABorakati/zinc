@@ -5,8 +5,9 @@ use std::fs;
 use std::time::Duration;
 
 use gpui::{
-    AppContext as _, Entity, Focusable as _, KeyDownEvent, Keystroke, Modifiers, PinchEvent,
-    ScrollDelta, ScrollEvent, TestAppContext, TouchPhase, VisualTestContext, point, px, size,
+    AppContext as _, Context, Entity, Focusable as _, IntoElement, KeyDownEvent, Keystroke, Modifiers,
+    ParentElement as _, PinchEvent, Render, ScrollDelta, ScrollEvent, Styled as _, TestAppContext,
+    TouchPhase, VisualTestContext, Window, div, point, px, size,
 };
 use zn_gpui_app::ZincApp;
 use zn_ui_reader::ReaderView;
@@ -310,6 +311,56 @@ fn pdf_zoom_buttons_and_keys_keep_reading_position(cx: &mut TestAppContext) {
         (actual_y - expected_top.max(0.0)).abs() < 8.0,
         "Fit Page should align top of page {anchor_page}: expected ~{expected_top}, got {actual_y}"
     );
+}
+
+/// The reader with another pane at its right, like AI Chat or a second split pane.
+struct ReaderBeside {
+    reader: Entity<ReaderView>,
+    other_width: f32,
+}
+
+impl Render for ReaderBeside {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .size_full()
+            .child(div().flex_1().min_w_0().h_full().child(self.reader.clone()))
+            .child(div().flex_none().h_full().w(px(self.other_width)))
+    }
+}
+
+/// Beside another pane "Fit width" fits the reader's own width, not the window's.
+#[gpui::test]
+fn pdf_fit_width_follows_the_readers_own_pane(cx: &mut TestAppContext) {
+    let mut r = open_multi_page_reader(cx, "fitpane", 3, 1400.0, 900.0);
+    assert_eq!(r.zoom_mode(), "fit-width");
+    let whole_window = r.zoom();
+    let reader = r.reader.clone();
+    let root = r.cx.update(|window, cx| {
+        window.replace_root(cx, |_, _| ReaderBeside { reader, other_width: 400.0 })
+    });
+    let settle = |r: &mut ReaderRig<'_>| {
+        for _ in 0..2 {
+            r.force_draw_frame();
+            r.cx.update(|window, cx| {
+                window.simulate_next_frame(cx);
+            });
+            r.cx.run_until_parked();
+        }
+    };
+    settle(&mut r);
+    let beside_chat = r.zoom();
+    let page_w = 612.0 * 96.0 / 72.0;
+    assert!(
+        beside_chat < whole_window && page_w * beside_chat <= 1000.0,
+        "page must fit a 1000 px pane: zoom {beside_chat}, was {whole_window}"
+    );
+    root.update(r.cx, |v, cx| {
+        v.other_width = 0.0;
+        cx.notify();
+    });
+    settle(&mut r);
+    assert_eq!(r.zoom(), whole_window, "closing the other pane restores the zoom");
 }
 
 #[gpui::test]
