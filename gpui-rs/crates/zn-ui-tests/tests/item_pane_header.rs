@@ -683,6 +683,50 @@ fn header_pdf_preview_starts_at_top_scrolls_with_touchpad_and_scrollbar_and_step
     );
 }
 
+/// Partway down a page, the arrow back goes to the top of that page, in the small and in the large preview.
+#[gpui::test]
+fn the_arrow_back_goes_to_the_top_of_the_page(cx: &mut TestAppContext) {
+    let mut r = open_pdf_item_rig(cx, "header-page-arrows", 512.0, 820.0);
+    let mut heights = Vec::new();
+    for _ in 0..2 {
+        r.hover_preview();
+        let stage = r.cx.debug_bounds("ip-header-preview").expect("the preview");
+        heights.push(stage.size.height);
+        let top = |r: &Rig<'_>, page| r.cx.read(|cx| r.view.read(cx).test_header_preview_page_top(page, cx)).expect("a page");
+        let (second, third) = (top(&r, 1), top(&r, 2));
+        for (from, arrow, page, wanted) in [
+            (0., "ip-header-preview-prev", 0, 0.),
+            (20., "ip-header-preview-prev", 0, 0.),
+            (20., "ip-header-preview-next", 1, second),
+            (third + 20., "ip-header-preview-prev", 2, third),
+            (third, "ip-header-preview-prev", 1, second),
+        ] {
+            let now = r.cx.read(|cx| r.view.read(cx).test_header_preview_scroll_y());
+            r.cx.simulate_event(ScrollEvent {
+                position: stage.center(),
+                delta: ScrollDelta::Pixels(point(px(0.), px(now - from))),
+                modifiers: Modifiers::default(),
+                touch_phase: TouchPhase::Moved,
+                ..Default::default()
+            });
+            r.settle_window();
+            r.click(arrow);
+            r.settle_window();
+            let (y, shown) = r.cx.read(|cx| {
+                let view = r.view.read(cx);
+                (view.test_header_preview_scroll_y(), view.test_header_preview_page())
+            });
+            assert!((y - wanted).abs() <= 1., "{arrow} from {from}: at {y}, not {wanted}");
+            assert_eq!(shown, page, "{arrow} from {from}");
+        }
+        r.click("ip-header-preview-expand");
+        for _ in 0..4 {
+            r.settle_window();
+        }
+    }
+    assert_ne!(heights[0], heights[1], "small and large");
+}
+
 fn open_pdf_item_rig<'a>(
     cx: &'a mut TestAppContext,
     label: &str,

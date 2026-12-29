@@ -2749,7 +2749,7 @@ impl ItemPaneView {
     }
 
     /// Step the top header PDF preview by `delta` pages (`-1` for previous, `+1` for next),
-    /// scrolling directly to the top of the target page.
+    /// scrolling directly to the top of the target page. Partway down a page, `-1` goes to the top of that page.
     pub(crate) fn step_header_preview_page(&mut self, delta: isize, cx: &mut Context<Self>) {
         let Some(detail) = self.state.read(cx).selected_detail.clone() else {
             return;
@@ -2767,7 +2767,9 @@ impl ItemPaneView {
             let scroll_y = previews::scroll_top(&self.header_preview_scroll);
             lay.current_page(scroll_y)
         };
-        let next = if delta < 0 {
+        let next = if delta == -1 && previews::scroll_top(&self.header_preview_scroll) > lay.page_top(cur) + 0.5 {
+            cur
+        } else if delta < 0 {
             cur.saturating_sub(delta.unsigned_abs())
         } else {
             cur.saturating_add(delta as usize).min(total - 1)
