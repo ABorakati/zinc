@@ -166,7 +166,7 @@ fn zotmoov_rename_attachment_modal_renames_file_cross_platform(cx: &mut TestAppC
     );
 
     // Replace pre-filled filename with a new name and confirm via the GPUI modal button.
-    vcx.simulate_keystrokes("ctrl-a backspace");
+    vcx.simulate_keystrokes("cmd-a backspace");
     vcx.simulate_input("Lovelace-2026-Renamed.pdf");
     draw_view(vcx, &overlay, 1024., 760.);
     click_selector(vcx, &overlay, "dialog-confirm-btn", 1024., 760.);

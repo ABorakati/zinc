@@ -299,7 +299,7 @@ impl ItemPaneView {
     pub(crate) fn apply_field_suggestion(&mut self, value: &str, cx: &mut Context<Self>) {
         self.field_suggest_index = None;
         let next = value.to_owned();
-        self.field_input.update(cx, |inp, cx| inp.set_text(next, cx));
+        self.field_input.update(cx, |inp, cx| inp.replace_text(next, cx));
         cx.notify();
     }
 

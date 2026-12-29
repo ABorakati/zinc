@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
+    App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Element, ElementId, ElementInputHandler,
     Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, Hsla,
     InspectorElementId, IntoElement, KeyBinding, LayoutId, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Render, ShapedLine, SharedString,
@@ -9,7 +9,9 @@ use gpui::{
     prelude::*, px, relative, size,
 };
 
-use crate::tokens::{ThemeTokens, with_alpha};
+use zn_richtext::editor::core::{next_grapheme, next_word, prev_grapheme, prev_word};
+
+use crate::tokens::{ThemeTokens, is_macos_platform, with_alpha};
 
 actions!(
     zn_text_input,
@@ -23,6 +25,22 @@ actions!(
         SelectAll,
         Home,
         End,
+        SelectHome,
+        SelectEnd,
+        TextStart,
+        TextEnd,
+        SelectTextStart,
+        SelectTextEnd,
+        WordLeft,
+        WordRight,
+        SelectWordLeft,
+        SelectWordRight,
+        DeleteWordBack,
+        DeleteWordForward,
+        DeleteToLineStart,
+        DeleteToLineEnd,
+        Undo,
+        Redo,
         Up,
         Down,
         InsertNewline,
@@ -34,30 +52,86 @@ actions!(
     ]
 );
 
+/// The keys of every text field. On macOS they are those of the system's own text fields, as in the note editor.
 pub fn bind_text_input_keys(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("backspace", Backspace, Some("ZnTextInput")),
-        KeyBinding::new("delete", Delete, Some("ZnTextInput")),
-        KeyBinding::new("left", Left, Some("ZnTextInput")),
-        KeyBinding::new("right", Right, Some("ZnTextInput")),
-        KeyBinding::new("shift-left", SelectLeft, Some("ZnTextInput")),
-        KeyBinding::new("shift-right", SelectRight, Some("ZnTextInput")),
-        KeyBinding::new("ctrl-a", SelectAll, Some("ZnTextInput")),
-        KeyBinding::new("cmd-a", SelectAll, Some("ZnTextInput")),
-        KeyBinding::new("ctrl-v", Paste, Some("ZnTextInput")),
-        KeyBinding::new("cmd-v", Paste, Some("ZnTextInput")),
-        KeyBinding::new("ctrl-c", Copy, Some("ZnTextInput")),
-        KeyBinding::new("cmd-c", Copy, Some("ZnTextInput")),
-        KeyBinding::new("ctrl-x", Cut, Some("ZnTextInput")),
-        KeyBinding::new("cmd-x", Cut, Some("ZnTextInput")),
-        KeyBinding::new("home", Home, Some("ZnTextInput")),
-        KeyBinding::new("end", End, Some("ZnTextInput")),
-        KeyBinding::new("enter", Enter, Some("ZnTextInput")),
-        KeyBinding::new("shift-enter", InsertNewline, Some("ZnTextInput")),
-        KeyBinding::new("up", Up, Some("ZnTextInput")),
-        KeyBinding::new("down", Down, Some("ZnTextInput")),
-        KeyBinding::new("escape", Escape, Some("ZnTextInput")),
-    ]);
+    cx.bind_keys(bindings(is_macos_platform()));
+}
+
+fn bindings(mac: bool) -> Vec<KeyBinding> {
+    let c = Some("ZnTextInput");
+    let mut b = vec![
+        KeyBinding::new("backspace", Backspace, c),
+        KeyBinding::new("delete", Delete, c),
+        KeyBinding::new("left", Left, c),
+        KeyBinding::new("right", Right, c),
+        KeyBinding::new("shift-left", SelectLeft, c),
+        KeyBinding::new("shift-right", SelectRight, c),
+        KeyBinding::new("cmd-a", SelectAll, c),
+        KeyBinding::new("ctrl-v", Paste, c),
+        KeyBinding::new("cmd-v", Paste, c),
+        KeyBinding::new("ctrl-c", Copy, c),
+        KeyBinding::new("cmd-c", Copy, c),
+        KeyBinding::new("ctrl-x", Cut, c),
+        KeyBinding::new("cmd-x", Cut, c),
+        KeyBinding::new("cmd-z", Undo, c),
+        KeyBinding::new("cmd-shift-z", Redo, c),
+        KeyBinding::new("home", Home, c),
+        KeyBinding::new("end", End, c),
+        KeyBinding::new("shift-home", SelectHome, c),
+        KeyBinding::new("shift-end", SelectEnd, c),
+        KeyBinding::new("ctrl-home", TextStart, c),
+        KeyBinding::new("ctrl-end", TextEnd, c),
+        KeyBinding::new("ctrl-shift-home", SelectTextStart, c),
+        KeyBinding::new("ctrl-shift-end", SelectTextEnd, c),
+        KeyBinding::new("enter", Enter, c),
+        KeyBinding::new("shift-enter", InsertNewline, c),
+        KeyBinding::new("up", Up, c),
+        KeyBinding::new("down", Down, c),
+        KeyBinding::new("escape", Escape, c),
+    ];
+    if mac {
+        b.extend([
+            KeyBinding::new("alt-left", WordLeft, c),
+            KeyBinding::new("alt-right", WordRight, c),
+            KeyBinding::new("alt-shift-left", SelectWordLeft, c),
+            KeyBinding::new("alt-shift-right", SelectWordRight, c),
+            KeyBinding::new("alt-backspace", DeleteWordBack, c),
+            KeyBinding::new("alt-delete", DeleteWordForward, c),
+            KeyBinding::new("cmd-left", Home, c),
+            KeyBinding::new("cmd-right", End, c),
+            KeyBinding::new("cmd-shift-left", SelectHome, c),
+            KeyBinding::new("cmd-shift-right", SelectEnd, c),
+            KeyBinding::new("cmd-up", TextStart, c),
+            KeyBinding::new("cmd-down", TextEnd, c),
+            KeyBinding::new("cmd-shift-up", SelectTextStart, c),
+            KeyBinding::new("cmd-shift-down", SelectTextEnd, c),
+            KeyBinding::new("cmd-backspace", DeleteToLineStart, c),
+            KeyBinding::new("ctrl-a", Home, c),
+            KeyBinding::new("ctrl-e", End, c),
+            KeyBinding::new("ctrl-b", Left, c),
+            KeyBinding::new("ctrl-f", Right, c),
+            KeyBinding::new("ctrl-p", Up, c),
+            KeyBinding::new("ctrl-n", Down, c),
+            KeyBinding::new("ctrl-h", Backspace, c),
+            KeyBinding::new("ctrl-d", Delete, c),
+            KeyBinding::new("ctrl-k", DeleteToLineEnd, c),
+        ]);
+    } else {
+        b.extend([
+            KeyBinding::new("ctrl-a", SelectAll, c),
+            KeyBinding::new("ctrl-z", Undo, c),
+            KeyBinding::new("ctrl-y", Redo, c),
+            KeyBinding::new("ctrl-shift-z", Redo, c),
+            KeyBinding::new("ctrl-left", WordLeft, c),
+            KeyBinding::new("ctrl-right", WordRight, c),
+            KeyBinding::new("ctrl-shift-left", SelectWordLeft, c),
+            KeyBinding::new("ctrl-shift-right", SelectWordRight, c),
+            KeyBinding::new("ctrl-backspace", DeleteWordBack, c),
+            KeyBinding::new("ctrl-delete", DeleteWordForward, c),
+            KeyBinding::new("ctrl-shift-backspace", DeleteToLineStart, c),
+        ]);
+    }
+    b
 }
 
 #[derive(Debug, Clone)]
@@ -67,6 +141,27 @@ pub enum TextInputEvent {
     Cancel,
 }
 
+/// The text and the selection at one moment, for Undo and Redo.
+#[derive(Clone)]
+struct Snapshot {
+    content: String,
+    selected_range: Range<usize>,
+    selection_reversed: bool,
+}
+
+/// The last change, when the next one can belong to the same Undo step.
+#[derive(Clone, Copy, PartialEq)]
+enum LastEdit {
+    /// Letters were typed up to here.
+    Typed(usize),
+    /// Letters were deleted, and the cursor is here.
+    Deleted(usize),
+}
+
+const UNDO_STEPS: usize = 100;
+/// Every step is a copy of the text: a long note gets fewer of them.
+const UNDO_BYTES: usize = 4 * 1024 * 1024;
+
 /// Reusable single-line text input entity built directly on GPUI's `EntityInputHandler`.
 pub struct ZnTextInput {
     focus_handle: FocusHandle,
@@ -75,6 +170,13 @@ pub struct ZnTextInput {
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
+    undo_steps: Vec<Snapshot>,
+    redo_steps: Vec<Snapshot>,
+    last_edit: Option<LastEdit>,
+    /// The text before an input method began to compose.
+    before_composing: Option<Snapshot>,
+    /// "Select all" leaves the text where it is, unlike a selection that ends at the cursor.
+    selected_all: bool,
     /// Shaped lines as painted: (byte offset of the line start, line).
     last_lines: Vec<(usize, ShapedLine)>,
     last_first_line: usize,
@@ -103,6 +205,11 @@ impl ZnTextInput {
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
+            undo_steps: Vec::new(),
+            redo_steps: Vec::new(),
+            last_edit: None,
+            before_composing: None,
+            selected_all: false,
             last_lines: Vec::new(),
             last_first_line: 0,
             last_line_h: px(18.),
@@ -207,20 +314,122 @@ impl ZnTextInput {
     }
 
     pub fn set_text(&mut self, value: impl Into<String>, cx: &mut Context<Self>) {
+        // Also for the same text: the field can show another item now.
+        self.forget_edits();
+        self.put_text(value.into(), cx);
+    }
+
+    /// Change the whole text for the person who edits it, who can undo it.
+    pub fn replace_text(&mut self, value: impl Into<String>, cx: &mut Context<Self>) {
         let v = value.into();
-        if self.content == v {
-            return;
-        }
-        self.content = v;
+        self.finish_composing();
+        self.remember_edit(&(0..self.content.len()), &v);
+        self.last_edit = None;
+        self.put_text(v, cx);
+    }
+
+    fn put_text(&mut self, text: String, cx: &mut Context<Self>) {
+        self.content = text;
         let len = self.content.len();
         self.selected_range = len..len;
+        self.selection_reversed = false;
         self.marked_range = None;
         cx.notify();
+    }
+
+    /// Undo goes back no further than the text of now: the field may edit something else from here on.
+    fn forget_edits(&mut self) {
+        self.undo_steps.clear();
+        self.redo_steps.clear();
+        self.last_edit = None;
+        self.before_composing = None;
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            content: self.content.clone(),
+            selected_range: self.selected_range.clone(),
+            selection_reversed: self.selection_reversed,
+        }
+    }
+
+    fn add_undo_step(&mut self, step: Snapshot) {
+        self.redo_steps.clear();
+        self.undo_steps.push(step);
+        let mut bytes: usize = self.undo_steps.iter().map(|s| s.content.len()).sum();
+        let mut old = 0;
+        while old + 1 < self.undo_steps.len() && (self.undo_steps.len() - old > UNDO_STEPS || bytes > UNDO_BYTES) {
+            bytes -= self.undo_steps[old].content.len();
+            old += 1;
+        }
+        self.undo_steps.drain(..old);
+    }
+
+    /// What an input method composed is one step, unless it was given up.
+    fn finish_composing(&mut self) {
+        self.marked_range = None;
+        if let Some(before) = self.before_composing.take().filter(|b| b.content != self.content) {
+            self.add_undo_step(before);
+            self.last_edit = None;
+        }
+    }
+
+    /// Remember the text before `new_text` replaces `range`. Typing a word is one step, and so is deleting letter by
+    /// letter.
+    fn remember_edit(&mut self, range: &Range<usize>, new_text: &str) {
+        if self.content[range.clone()] == *new_text {
+            return;
+        }
+        let mut letters = new_text.chars();
+        let one_letter = letters.next().is_some_and(|c| !c.is_whitespace()) && letters.next().is_none();
+        let edit = if one_letter {
+            Some(LastEdit::Typed(range.start + new_text.len()))
+        } else if new_text.is_empty() && next_grapheme(&self.content, range.start) == range.end {
+            Some(LastEdit::Deleted(range.start))
+        } else {
+            None
+        };
+        let goes_on = match (self.last_edit, edit) {
+            (Some(LastEdit::Typed(at)), Some(LastEdit::Typed(_))) => range.is_empty() && at == range.start,
+            (Some(LastEdit::Deleted(at)), Some(LastEdit::Deleted(_))) => at == range.start || at == range.end,
+            _ => false,
+        };
+        self.last_edit = edit;
+        if !goes_on {
+            self.add_undo_step(self.snapshot());
+        }
+    }
+
+    fn restore(&mut self, step: Snapshot, cx: &mut Context<Self>) {
+        self.content = step.content;
+        self.selected_range = step.selected_range;
+        self.selection_reversed = step.selection_reversed;
+        self.marked_range = None;
+        self.last_edit = None;
+        cx.emit(TextInputEvent::Changed(self.content.clone()));
+        cx.notify();
+    }
+
+    fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
+        self.finish_composing();
+        if let Some(step) = self.undo_steps.pop() {
+            self.redo_steps.push(self.snapshot());
+            self.restore(step, cx);
+        }
+    }
+
+    fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
+        self.finish_composing();
+        if let Some(step) = self.redo_steps.pop() {
+            self.undo_steps.push(self.snapshot());
+            self.restore(step, cx);
+        }
     }
 
     /// Select all the text, so typing replaces it (as when Find opens again on its last search).
     pub fn select_all_text(&mut self, cx: &mut Context<Self>) {
         self.selected_range = 0..self.content.len();
+        self.selected_all = true;
         self.selection_reversed = false;
         self.marked_range = None;
         cx.notify();
@@ -244,21 +453,11 @@ impl ZnTextInput {
     }
 
     fn previous_boundary(&self, offset: usize) -> usize {
-        let clamped = self.clamp_char_boundary(offset);
-        self.content[..clamped]
-            .char_indices()
-            .next_back()
-            .map(|(i, _)| i)
-            .unwrap_or(0)
+        prev_grapheme(&self.content, self.clamp_char_boundary(offset))
     }
 
     fn next_boundary(&self, offset: usize) -> usize {
-        let clamped = self.clamp_char_boundary(offset);
-        self.content[clamped..]
-            .char_indices()
-            .nth(1)
-            .map(|(i, _)| clamped + i)
-            .unwrap_or(self.content.len())
+        next_grapheme(&self.content, self.clamp_char_boundary(offset))
     }
 
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -269,6 +468,7 @@ impl ZnTextInput {
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
+        self.selected_all = false;
         let offset = self.clamp_char_boundary(offset);
         if self.selection_reversed {
             self.selected_range.start = offset;
@@ -425,6 +625,7 @@ impl ZnTextInput {
     fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
         self.move_to(0, cx);
         self.select_to(self.content.len(), cx);
+        self.selected_all = true;
     }
 
     fn home(&mut self, _: &Home, _: &mut Window, cx: &mut Context<Self>) {
@@ -435,18 +636,103 @@ impl ZnTextInput {
         self.move_to(self.line_end(self.cursor_offset()), cx);
     }
 
-    fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected_range.is_empty() {
-            self.select_to(self.previous_boundary(self.cursor_offset()), cx);
-        }
-        self.replace_text_in_range(None, "", window, cx);
+    fn select_home(&mut self, _: &SelectHome, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.line_start(self.cursor_offset()), cx);
     }
 
-    fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected_range.is_empty() {
-            self.select_to(self.next_boundary(self.cursor_offset()), cx);
+    fn select_end(&mut self, _: &SelectEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.line_end(self.cursor_offset()), cx);
+    }
+
+    fn text_start(&mut self, _: &TextStart, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(0, cx);
+    }
+
+    fn text_end(&mut self, _: &TextEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(self.content.len(), cx);
+    }
+
+    fn select_text_start(&mut self, _: &SelectTextStart, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(0, cx);
+    }
+
+    fn select_text_end(&mut self, _: &SelectTextEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.content.len(), cx);
+    }
+
+    /// The start of the word before the cursor. A password does not show where its words are.
+    fn word_before(&self) -> usize {
+        if self.password { 0 } else { prev_word(&self.content, self.cursor_offset()) }
+    }
+
+    /// The end of the word after the cursor.
+    fn word_after(&self) -> usize {
+        if self.password { self.content.len() } else { next_word(&self.content, self.cursor_offset()) }
+    }
+
+    fn word_left(&mut self, _: &WordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(self.word_before(), cx);
+    }
+
+    fn word_right(&mut self, _: &WordRight, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(self.word_after(), cx);
+    }
+
+    fn select_word_left(&mut self, _: &SelectWordLeft, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.word_before(), cx);
+    }
+
+    fn select_word_right(&mut self, _: &SelectWordRight, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.word_after(), cx);
+    }
+
+    /// Delete the selection, or the text between the cursor and `to` when nothing is selected.
+    fn delete_to(&mut self, to: usize, cx: &mut Context<Self>) {
+        let cursor = self.cursor_offset();
+        let range = if self.selected_range.is_empty() {
+            to.min(cursor)..to.max(cursor)
+        } else {
+            self.selected_range.clone()
+        };
+        if !range.is_empty() || self.marked_range.is_some() {
+            self.replace(self.marked_range.clone().unwrap_or(range), "", cx);
         }
-        self.replace_text_in_range(None, "", window, cx);
+    }
+
+    fn replace(&mut self, range: Range<usize>, new_text: &str, cx: &mut Context<Self>) {
+        if self.marked_range.is_none() {
+            self.remember_edit(&range, new_text);
+        }
+        self.content.replace_range(range.clone(), new_text);
+        let new_pos = range.start + new_text.len();
+        self.selected_range = new_pos..new_pos;
+        self.finish_composing();
+        cx.emit(TextInputEvent::Changed(self.content.clone()));
+        cx.notify();
+    }
+
+    fn delete_word_back(&mut self, _: &DeleteWordBack, _: &mut Window, cx: &mut Context<Self>) {
+        self.delete_to(self.word_before(), cx);
+    }
+
+    fn delete_word_forward(&mut self, _: &DeleteWordForward, _: &mut Window, cx: &mut Context<Self>) {
+        self.delete_to(self.word_after(), cx);
+    }
+
+    fn delete_to_line_start(&mut self, _: &DeleteToLineStart, _: &mut Window, cx: &mut Context<Self>) {
+        self.delete_to(self.line_start(self.cursor_offset()), cx);
+    }
+
+    fn delete_to_line_end(&mut self, _: &DeleteToLineEnd, _: &mut Window, cx: &mut Context<Self>) {
+        self.delete_to(self.line_end(self.cursor_offset()), cx);
+    }
+
+    fn backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<Self>) {
+        self.delete_to(self.previous_boundary(self.cursor_offset()), cx);
+    }
+
+    fn delete(&mut self, _: &Delete, _: &mut Window, cx: &mut Context<Self>) {
+        self.delete_to(self.next_boundary(self.cursor_offset()), cx);
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
@@ -536,7 +822,7 @@ impl EntityInputHandler for ZnTextInput {
     }
 
     fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
-        self.marked_range = None;
+        self.finish_composing();
     }
 
     fn replace_text_in_range(
@@ -552,17 +838,7 @@ impl EntityInputHandler for ZnTextInput {
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
 
-        self.content = format!(
-            "{}{}{}",
-            &self.content[0..range.start],
-            new_text,
-            &self.content[range.end..]
-        );
-        let new_pos = range.start + new_text.len();
-        self.selected_range = new_pos..new_pos;
-        self.marked_range = None;
-        cx.emit(TextInputEvent::Changed(self.content.clone()));
-        cx.notify();
+        self.replace(range, new_text, cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -579,6 +855,9 @@ impl EntityInputHandler for ZnTextInput {
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
 
+        if self.marked_range.is_none() {
+            self.before_composing = Some(self.snapshot());
+        }
         self.content = format!(
             "{}{}{}",
             &self.content[0..range.start],
@@ -588,7 +867,7 @@ impl EntityInputHandler for ZnTextInput {
         if !new_text.is_empty() {
             self.marked_range = Some(range.start..range.start + new_text.len());
         } else {
-            self.marked_range = None;
+            self.finish_composing();
         }
         self.selected_range = new_selected_range_utf16
             .as_ref()
@@ -652,6 +931,34 @@ struct PrepaintState {
     x_offset: Pixels,
     cursor: Option<PaintQuad>,
     selections: Vec<PaintQuad>,
+}
+
+const CARET_WIDTH: Pixels = px(1.5);
+
+/// What a text that is wider than its field shows.
+#[derive(Clone, Copy)]
+enum Follow {
+    /// Its start: the field does not have the focus.
+    Start,
+    /// The part around the caret, which is here in the text.
+    Caret(Pixels),
+    /// The part it showed before: all of the text is selected.
+    Nothing,
+}
+
+/// Where a text of `width` starts in a field of width `view`, when it started at `before` until now.
+fn text_offset(before: Pixels, width: Pixels, view: Pixels, rtl: bool, follow: Follow) -> Pixels {
+    // The caret needs room behind the last letter.
+    let last = view - width - CARET_WIDTH;
+    if last >= px(0.) {
+        return if rtl { last } else { px(0.) };
+    }
+    let offset = match follow {
+        Follow::Start => if rtl { last } else { px(0.) },
+        Follow::Caret(x) => before.max(-x).min(view - CARET_WIDTH - x),
+        Follow::Nothing => before,
+    };
+    offset.clamp(last, px(0.))
 }
 
 const MULTILINE_MIN_ROWS: usize = 3;
@@ -779,22 +1086,30 @@ impl Element for TextElement {
             0
         };
 
-        let x_offset = if is_rtl && lines[0].1.width < bounds.size.width {
-            bounds.size.width - lines[0].1.width
-        } else {
+        let width = lines.iter().map(|(_, line)| line.width).fold(px(0.), Pixels::max);
+        let caret = if empty {
             px(0.)
+        } else {
+            let (st, line) = &lines[cursor_row];
+            line.x_for_index(cursor - st)
         };
+        let follow = if !input.focus_handle.is_focused(window) {
+            Follow::Start
+        } else if !empty && input.selected_all && selected_range == (0..input.content.len()) {
+            Follow::Nothing
+        } else {
+            Follow::Caret(caret)
+        };
+        let x_offset = text_offset(input.last_x_offset, width, bounds.size.width, is_rtl, follow);
 
         let row_top = |row: usize| bounds.top() + lh * (row.saturating_sub(first_line) as f32);
         let mut selections = Vec::new();
         let mut cursor_quad = None;
         if selected_range.is_empty() || empty {
-            let (st, line) = &lines[cursor_row];
-            let cx_pos = if empty { px(0.) } else { line.x_for_index(cursor - st) };
             cursor_quad = Some(fill(
                 Bounds::new(
-                    point(bounds.left() + x_offset + cx_pos, row_top(cursor_row) + px(1.)),
-                    size(px(1.5), (lh - px(2.)).max(px(12.))),
+                    point(bounds.left() + x_offset + caret, row_top(cursor_row) + px(1.)),
+                    size(CARET_WIDTH, (lh - px(2.)).max(px(12.))),
                 ),
                 self.caret_color,
             ));
@@ -856,29 +1171,32 @@ impl Element for TextElement {
             ElementInputHandler::new(bounds, self.input.clone()),
             cx,
         );
-        for selection in prepaint.selections.drain(..) {
-            window.paint_quad(selection);
-        }
         let lh = window.line_height();
         let first = prepaint.first_line;
-        for (i, (_, line)) in prepaint.lines.iter().enumerate().skip(first).take(MULTILINE_MAX_ROWS) {
-            let _ = line.paint(
-                point(
-                    bounds.origin.x + prepaint.x_offset,
-                    bounds.origin.y + lh * ((i - first) as f32),
-                ),
-                lh,
-                gpui::TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
-        }
-        if focus_handle.is_focused(window) {
-            if let Some(cursor) = prepaint.cursor.take() {
-                window.paint_quad(cursor);
+        // A long text goes on beyond both ends of the field.
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            for selection in prepaint.selections.drain(..) {
+                window.paint_quad(selection);
             }
-        }
+            for (i, (_, line)) in prepaint.lines.iter().enumerate().skip(first).take(MULTILINE_MAX_ROWS) {
+                let _ = line.paint(
+                    point(
+                        bounds.origin.x + prepaint.x_offset,
+                        bounds.origin.y + lh * ((i - first) as f32),
+                    ),
+                    lh,
+                    gpui::TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            }
+            if focus_handle.is_focused(window) {
+                if let Some(cursor) = prepaint.cursor.take() {
+                    window.paint_quad(cursor);
+                }
+            }
+        });
         let lines = std::mem::take(&mut prepaint.lines);
         let x_offset = prepaint.x_offset;
         self.input.update(cx, |input, _cx| {
@@ -947,6 +1265,22 @@ impl Render for ZnTextInput {
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::end))
+            .on_action(cx.listener(Self::select_home))
+            .on_action(cx.listener(Self::select_end))
+            .on_action(cx.listener(Self::text_start))
+            .on_action(cx.listener(Self::text_end))
+            .on_action(cx.listener(Self::select_text_start))
+            .on_action(cx.listener(Self::select_text_end))
+            .on_action(cx.listener(Self::word_left))
+            .on_action(cx.listener(Self::word_right))
+            .on_action(cx.listener(Self::select_word_left))
+            .on_action(cx.listener(Self::select_word_right))
+            .on_action(cx.listener(Self::delete_word_back))
+            .on_action(cx.listener(Self::delete_word_forward))
+            .on_action(cx.listener(Self::delete_to_line_start))
+            .on_action(cx.listener(Self::delete_to_line_end))
+            .on_action(cx.listener(Self::undo))
+            .on_action(cx.listener(Self::redo))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
@@ -1033,5 +1367,310 @@ mod tests {
         assert!(!crate::bidi::is_rtl(ltr));
         assert_eq!(clamp_str_char_boundary(ltr, 5), 5);
         assert_eq!(clamp_str_char_boundary(ltr, 99), ltr.len());
+    }
+
+    #[test]
+    fn a_long_text_moves_so_that_the_caret_is_in_the_field() {
+        let at = |before: f32, rtl: bool, follow: Follow| {
+            f32::from(text_offset(px(before), px(500.), px(100.), rtl, follow))
+        };
+        assert_eq!(at(0., false, Follow::Caret(px(50.))), 0.);
+        // To the right until the caret is at the edge, and to the left only when it leaves the field there.
+        assert_eq!(at(0., false, Follow::Caret(px(300.))), -201.5);
+        assert_eq!(at(-201.5, false, Follow::Caret(px(250.))), -201.5);
+        assert_eq!(at(-201.5, false, Follow::Caret(px(150.))), -150.);
+        assert_eq!(at(0., false, Follow::Caret(px(500.))), -401.5);
+        // "Select all" does not move the text, and without the focus the start is back.
+        assert_eq!(at(-150., false, Follow::Nothing), -150.);
+        assert_eq!(at(-150., false, Follow::Start), 0.);
+        assert_eq!(at(0., true, Follow::Start), -401.5);
+        // A text that got shorter leaves no gap at the end, and one that fits does not move.
+        assert_eq!(f32::from(text_offset(px(-401.5), px(120.), px(100.), false, Follow::Caret(px(120.)))), -21.5);
+        assert_eq!(f32::from(text_offset(px(-401.5), px(80.), px(100.), false, Follow::Caret(px(80.)))), 0.);
+        assert_eq!(f32::from(text_offset(px(0.), px(80.), px(100.), true, Follow::Caret(px(0.)))), 18.5);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    mod keys {
+        use gpui::{Modifiers, TestAppContext, VisualTestContext};
+
+        use super::super::*;
+
+        /// A field with `text`, 100 pixels wide and focused, with the keys of macOS or those of the other systems.
+        fn field<'a>(cx: &'a mut TestAppContext, text: &str, mac: bool) -> (Entity<ZnTextInput>, &'a mut VisualTestContext) {
+            cx.update(|cx| {
+                cx.set_global(ThemeTokens::default());
+                cx.bind_keys(bindings(mac));
+            });
+            let text = text.to_owned();
+            let (input, cx) = cx.add_window_view(move |_, cx| {
+                let several_lines = text.contains('\n');
+                let input = ZnTextInput::new("", cx).with_value(text);
+                if several_lines { input.with_multiline() } else { input }
+            });
+            cx.simulate_resize(size(px(100.), px(40.)));
+            cx.update(|window, cx| {
+                let focus = input.read(cx).focus_handle(cx);
+                window.focus(&focus, cx);
+            });
+            cx.run_until_parked();
+            (input, cx)
+        }
+
+        /// The text with `|` at the cursor, or with `[` and `]` around the selection.
+        fn shown(input: &Entity<ZnTextInput>, cx: &VisualTestContext) -> String {
+            cx.read(|cx| {
+                let i = input.read(cx);
+                let (text, r) = (&i.content, &i.selected_range);
+                if r.is_empty() {
+                    format!("{}|{}", &text[..r.start], &text[r.start..])
+                } else {
+                    format!("{}[{}]{}", &text[..r.start], &text[r.clone()], &text[r.end..])
+                }
+            })
+        }
+
+        fn press(input: &Entity<ZnTextInput>, cx: &mut VisualTestContext, steps: &[(&str, &str)]) {
+            for (keys, expected) in steps {
+                cx.simulate_keystrokes(keys);
+                assert_eq!(shown(input, cx), *expected, "after {keys}");
+            }
+        }
+
+        #[gpui::test]
+        fn the_keys_of_macos(cx: &mut TestAppContext) {
+            let (input, cx) = field(cx, "one two three", true);
+            press(&input, cx, &[
+                ("ctrl-a", "|one two three"),
+                ("ctrl-f", "o|ne two three"),
+                ("ctrl-b", "|one two three"),
+                ("ctrl-e", "one two three|"),
+                ("cmd-left", "|one two three"),
+                ("cmd-right", "one two three|"),
+                ("cmd-up", "|one two three"),
+                ("cmd-down", "one two three|"),
+                ("alt-left", "one two |three"),
+                ("alt-left", "one |two three"),
+                ("alt-right", "one two| three"),
+                ("alt-shift-left", "one [two] three"),
+                ("alt-shift-left", "[one two] three"),
+                ("cmd-right", "one two three|"),
+                ("cmd-shift-left", "[one two three]"),
+                ("left", "|one two three"),
+                ("cmd-shift-right", "[one two three]"),
+                ("ctrl-a", "|one two three"),
+                ("ctrl-d", "|ne two three"),
+                ("alt-delete", "| two three"),
+                ("ctrl-e", " two three|"),
+                ("ctrl-h", " two thre|"),
+                ("alt-backspace", " two |"),
+                ("alt-left", " |two "),
+                ("ctrl-k", " |"),
+                ("cmd-backspace", "|"),
+                // Nothing is left to delete.
+                ("ctrl-k", "|"),
+                ("alt-backspace", "|"),
+            ]);
+            press(&input, cx, &[("a b", "ab|"), ("cmd-a", "[ab]"), ("cmd-backspace", "|")]);
+        }
+
+        #[gpui::test]
+        fn the_keys_of_windows_and_linux(cx: &mut TestAppContext) {
+            let (input, cx) = field(cx, "one two three", false);
+            press(&input, cx, &[
+                ("ctrl-left", "one two |three"),
+                ("ctrl-shift-left", "one [two ]three"),
+                ("home", "|one two three"),
+                ("ctrl-right", "one| two three"),
+                ("ctrl-shift-right", "one[ two] three"),
+                ("shift-end", "one[ two three]"),
+                ("end", "one two three|"),
+                ("shift-home", "[one two three]"),
+                ("end", "one two three|"),
+                ("ctrl-backspace", "one two |"),
+                ("ctrl-home", "|one two "),
+                ("ctrl-delete", "| two "),
+                ("ctrl-a", "[ two ]"),
+                ("end", " two |"),
+                ("ctrl-shift-backspace", "|"),
+            ]);
+        }
+
+        #[gpui::test]
+        fn undo_and_redo(cx: &mut TestAppContext) {
+            let (input, cx) = field(cx, "one", true);
+            press(&input, cx, &[
+                // There is nothing to undo yet.
+                ("cmd-z", "one|"),
+                ("space t w o", "one two|"),
+                ("alt-backspace", "one |"),
+                ("cmd-z", "one two|"),
+                // A word is one step.
+                ("cmd-z", "one |"),
+                ("cmd-z", "one|"),
+                ("cmd-shift-z", "one |"),
+                ("cmd-shift-z", "one two|"),
+                ("backspace backspace", "one t|"),
+                ("cmd-z", "one two|"),
+                ("cmd-a", "[one two]"),
+                ("x", "x|"),
+                ("cmd-z", "[one two]"),
+                // A word that replaces a selection is one step too.
+                ("h i", "hi|"),
+                ("cmd-z", "[one two]"),
+                // The same text again is no step.
+                ("cmd-shift-z", "hi|"),
+                ("cmd-z", "[one two]"),
+                // A new change ends the redo.
+                ("home", "|one two"),
+                ("a", "a|one two"),
+                ("cmd-shift-z", "a|one two"),
+                // Typing somewhere else is a new step.
+                ("end", "aone two|"),
+                ("b", "aone twob|"),
+                ("cmd-z", "aone two|"),
+                ("cmd-z", "|one two"),
+            ]);
+            // The next text of the field does not go back to this one.
+            press(&input, cx, &[("c", "c|one two")]);
+            input.update(cx, |i, cx| i.set_text("three", cx));
+            press(&input, cx, &[("cmd-z", "three|"), ("d", "threed|"), ("home", "|threed")]);
+            // Also when the next item has the same text.
+            input.update(cx, |i, cx| i.set_text("threed", cx));
+            press(&input, cx, &[("cmd-z", "threed|"), ("cmd-shift-z", "threed|")]);
+            // A button that changes the text can be undone.
+            input.update(cx, |i, cx| i.replace_text("**threed**", cx));
+            press(&input, cx, &[("cmd-z", "threed|"), ("cmd-shift-z", "**threed**|")]);
+        }
+
+        #[gpui::test]
+        fn undo_keeps_the_side_from_which_a_text_was_selected(cx: &mut TestAppContext) {
+            let (input, cx) = field(cx, "one two", true);
+            press(&input, cx, &[
+                ("alt-shift-left", "one [two]"),
+                ("x", "one x|"),
+                ("cmd-z", "one [two]"),
+                ("shift-left", "one[ two]"),
+            ]);
+        }
+
+        #[gpui::test]
+        fn a_long_text_gets_fewer_undo_steps(cx: &mut TestAppContext) {
+            let (input, cx) = field(cx, "", true);
+            input.update(cx, |i, cx| {
+                for letter in ["a", "b", "c", "d", "e", "f"] {
+                    i.replace_text(letter.repeat(UNDO_BYTES / 4), cx);
+                }
+                assert_eq!(i.undo_steps.len(), 4);
+                i.replace_text("g".repeat(UNDO_BYTES * 2), cx);
+                i.replace_text("", cx);
+                assert_eq!(i.undo_steps.len(), 1);
+                i.set_text("", cx);
+                for n in 0..UNDO_STEPS * 2 {
+                    i.replace_text(n.to_string(), cx);
+                }
+                assert_eq!(i.undo_steps.len(), UNDO_STEPS);
+                i.set_text("", cx);
+            });
+        }
+
+        #[gpui::test]
+        fn a_letter_of_several_characters_is_one_letter(cx: &mut TestAppContext) {
+            // A family of three, and an "e" with a separate accent.
+            let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+            let (input, cx) = field(cx, &format!("a{family}e\u{301}"), true);
+            press(&input, cx, &[
+                ("left", &format!("a{family}|e\u{301}")),
+                ("left", &format!("a|{family}e\u{301}")),
+                ("delete", "a|e\u{301}"),
+                ("end", "ae\u{301}|"),
+                ("backspace", "a|"),
+            ]);
+        }
+
+        #[gpui::test]
+        fn a_composed_letter_is_one_undo_step(cx: &mut TestAppContext) {
+            let (input, cx) = field(cx, "a", true);
+            cx.update(|window, cx| {
+                input.update(cx, |i, cx| {
+                    i.replace_and_mark_text_in_range(None, "´", None, window, cx);
+                    i.replace_and_mark_text_in_range(None, "é", None, window, cx);
+                    i.replace_text_in_range(None, "é", window, cx);
+                });
+            });
+            press(&input, cx, &[("cmd-z", "a|"), ("cmd-shift-z", "aé|"), ("cmd-z", "a|")]);
+            // One that is given up is no step, and leaves the redo.
+            cx.update(|window, cx| {
+                input.update(cx, |i, cx| {
+                    i.replace_and_mark_text_in_range(None, "´", None, window, cx);
+                    i.replace_and_mark_text_in_range(None, "", None, window, cx);
+                });
+            });
+            press(&input, cx, &[("cmd-shift-z", "aé|"), ("cmd-z", "a|"), ("cmd-z", "a|")]);
+        }
+
+        #[gpui::test]
+        fn in_several_lines_the_keys_stay_in_the_line(cx: &mut TestAppContext) {
+            let (input, cx) = field(cx, "one\ntwo", true);
+            press(&input, cx, &[
+                ("ctrl-a", "one\n|two"),
+                ("cmd-up", "|one\ntwo"),
+                ("ctrl-e", "one|\ntwo"),
+                ("ctrl-n", "one\ntwo|"),
+                ("cmd-backspace", "one\n|"),
+                ("ctrl-p", "|one\n"),
+                ("ctrl-k", "|\n"),
+            ]);
+        }
+
+        #[gpui::test]
+        fn a_password_does_not_show_where_its_words_are(cx: &mut TestAppContext) {
+            let (input, cx) = field(cx, "one two", true);
+            input.update(cx, |i, _| i.password = true);
+            press(&input, cx, &[("alt-left", "|one two"), ("alt-right", "one two|"), ("alt-backspace", "|")]);
+        }
+
+        #[gpui::test]
+        fn the_caret_and_a_click_stay_on_the_text_of_a_long_field(cx: &mut TestAppContext) {
+            let text = "https://example.org/a/very/long/address/of/a/paper";
+            let (input, cx) = field(cx, text, true);
+            // Where the caret is in the field, and how far the text has moved.
+            let caret = |cx: &VisualTestContext| {
+                cx.read(|cx| {
+                    let i = input.read(cx);
+                    let x = i.last_lines[0].1.x_for_index(i.cursor_offset()) + i.last_x_offset;
+                    (f32::from(x), f32::from(i.last_x_offset), f32::from(i.last_bounds.unwrap().size.width))
+                })
+            };
+            let (x, offset, width) = caret(cx);
+            assert!(offset < 0. && (0.0..=width).contains(&x), "at the end: {x} {offset} {width}");
+            for key in ["left", "right"] {
+                for _ in 0..text.len() {
+                    cx.simulate_keystrokes(key);
+                    let (x, offset, width) = caret(cx);
+                    assert!((0.0..=width).contains(&x), "{key}: {x} {offset} {width}");
+                }
+            }
+            // A click puts the cursor on the letter below the pointer, not on the one of the unmoved text.
+            let index = cx.read(|cx| {
+                let i = input.read(cx);
+                i.last_lines[0].1.closest_index_for_x(px(20.) - i.last_x_offset)
+            });
+            assert!(index > 10);
+            let at = cx.read(|cx| input.read(cx).last_bounds.unwrap().origin) + point(px(20.), px(5.));
+            cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+            cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+            assert_eq!(cx.read(|cx| input.read(cx).cursor_offset()), index);
+            // "Select all" does not move the text; a selection up to the end shows the end.
+            cx.simulate_keystrokes("home cmd-a");
+            assert_eq!(caret(cx).1, 0.);
+            cx.simulate_keystrokes("home shift-end");
+            let (x, offset, width) = caret(cx);
+            assert!(offset < 0. && (0.0..=width).contains(&x), "shift-end: {x} {offset} {width}");
+            // Without the focus, the field shows the start of its text.
+            cx.update(|window, cx| window.blur(cx));
+            cx.run_until_parked();
+            assert_eq!(caret(cx).1, 0.);
+        }
     }
 }
