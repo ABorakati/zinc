@@ -1740,9 +1740,9 @@ fn attachment_title(att: &ChildSummary) -> String {
     if att.title.trim().is_empty() { "Attachment".to_owned() } else { att.title.clone() }
 }
 
-/// The tooltip of the line with an attachment's name. It has the whole name, which can be cut off in the line.
-fn open_tooltip(att: &ChildSummary) -> impl Fn(&mut gpui::Window, &mut gpui::App) -> gpui::AnyView + 'static {
-    text_tooltip(format!("Double-click to open “{}”", attachment_title(att)))
+/// The tooltip of the line with an attachment's name: the whole name, which can be cut off in the line.
+fn name_tooltip(att: &ChildSummary) -> impl Fn(&mut gpui::Window, &mut gpui::App) -> gpui::AnyView + 'static {
+    text_tooltip(attachment_title(att))
 }
 
 /// Whether the file of an attachment is not on this computer.
@@ -1826,7 +1826,7 @@ pub(crate) fn render_attachment_card(
         })
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
-        .tooltip(open_tooltip(att))
+        .tooltip(name_tooltip(att))
         // Also for a missing file: a saved web page opens at its address, and for others Zinc says where the file
         // should be.
         .on_click(cx.listener(move |this, ev: &ClickEvent, _w, cx| {
@@ -2005,7 +2005,6 @@ fn render_pdf_card(
             .border_color(theme.border)
             .overflow_hidden()
             .cursor_pointer()
-            .tooltip(text_tooltip("Double-click to open"))
             .on_click(cx.listener(open(att.key.clone(), tab_title.clone(), parent_key.clone())))
             .when_some(image, |d, image| {
                 d.child(
@@ -2164,7 +2163,7 @@ fn render_pdf_card(
                 .debug_selector(|| format!("ip-att-main-{}", att.key))
                 .w_full()
                 .cursor_pointer()
-                .tooltip(open_tooltip(att))
+                .tooltip(name_tooltip(att))
                 .on_click(cx.listener(open(att.key.clone(), tab_title, parent_key)))
                 .child(attachment_heading(view, att, false, meta, parent, theme, cx)),
         )

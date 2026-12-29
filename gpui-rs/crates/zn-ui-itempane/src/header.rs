@@ -1368,7 +1368,6 @@ fn render_header_preview_stage(
                                 .bg(gpui::rgb(0xFFFFFF))
                                 .shadow(theme.sm_shadow())
                                 .cursor_pointer()
-                                .tooltip(text_tooltip("Double-click to open"))
                                 .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
                                     cx.stop_propagation();
                                     if !is_double_click(ev) {
@@ -1824,7 +1823,6 @@ fn render_header_preview_stage(
                         .bg(theme.muted)
                         .p(px(if is_compact { 6. } else { 10. }))
                         .cursor_pointer()
-                        .tooltip(text_tooltip("Double-click to open"))
                         .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
                             cx.stop_propagation();
                             if !is_double_click(ev) {
