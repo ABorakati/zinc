@@ -805,9 +805,10 @@ fn prepare_session_inner(
                             .state
                             .seed_doc_copy(&doc_id, &prefs.style_id, &prefs.locale, &bib);
                     }
-                    sessions.store(key, record);
+                    // Before `store`, which the test waits for.
                     #[cfg(test)]
                     sessions.record_op("prepare-open", 0, items.len());
+                    sessions.store(key, record);
                 }
                 Err(err) => {
                     log::warn!("zn-services: background session prepare failed: {err:#}");
