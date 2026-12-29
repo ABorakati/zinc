@@ -7,7 +7,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ## [Unreleased]
 
 ### Fixed
-- **No more crash when a window closes on a Mac (@alberti42):** Zinc could quit unexpectedly when one of its windows closed: at the first start with a new library, when the small window with the progress went away, or when the citation picker closed after **Cite Quote**.
+- **No more crash when a window closes on a Mac (#97, @alberti42):** Zinc could quit unexpectedly when one of its windows closed: at the first start with a new library, when the small window with the progress went away, or when the citation picker closed after **Cite Quote**.
 - **The arrow back on the preview at the top of the item pane (#100, @alberti42):** when you scroll down on the first page, **‹** is now active and brings you back to the top. Before, it stayed grey. Partway down any other page, it goes to the top of that page first.
 - **Linked files in your own base folder:** with a folder chosen under **Settings > Files & Storage > Linked attachment base directory**, or one set in Zotero, Zinc looked for linked files in another place and could not open them. Opening, previews, **Show File**, plugins and AI Chat now use that folder, and a change works at once.
 - **Attachments folder in Settings:** it named, and opened, a folder that Zinc does not use. It now shows where the files you add are stored.
