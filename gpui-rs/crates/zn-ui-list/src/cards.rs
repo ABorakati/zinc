@@ -2137,7 +2137,34 @@ pub(crate) fn render_cards_view(
     let vlist = list(list_state, move |row_idx, _window, cx| {
         let row_theme = row_theme.clone();
         entity.update(cx, |this, cx| {
-            render_card_list_row(this, row_idx, all_selected, &row_theme, cx)
+            let row = render_card_list_row(this, row_idx, all_selected, &row_theme, cx);
+            #[cfg(not(target_arch = "wasm32"))]
+            let row = {
+                let paper_key = match this.card_rows.get(row_idx) {
+                    Some(CardListRow::Item { item_index, expanded: true }) => {
+                        this.state.read(cx).items.get(*item_index).map(|item| item.key.clone())
+                    }
+                    Some(CardListRow::Child { parent_key, .. }) => Some(parent_key.clone()),
+                    _ => None,
+                };
+                match paper_key {
+                    Some(key) => {
+                        let list = this.card_list_state.clone();
+                        crate::file_drop::paper_drop_row(
+                            row,
+                            &key,
+                            None,
+                            &this.state,
+                            &this.file_drop_paper,
+                            move || list.viewport_bounds(),
+                            &row_theme,
+                            cx,
+                        )
+                    }
+                    None => row,
+                }
+            };
+            row
         })
     })
     .size_full();

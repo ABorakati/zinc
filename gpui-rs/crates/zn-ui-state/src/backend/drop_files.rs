@@ -10,7 +10,7 @@ use zn_connector::additems::api::{AddFileEnv, AddFileRequest, add_file_with};
 use zn_db::db::rusqlite_backend::RusqliteBackend;
 use zn_db::files::storage::NativeFs;
 
-use crate::types::ToastKind;
+use crate::types::{LibraryView, ToastKind};
 
 use super::AppState;
 use super::fulltext_index;
@@ -18,11 +18,21 @@ use super::fulltext_index;
 // Use one import connection at a time even when multiple batches are dropped in quick succession.
 pub(super) static IMPORT_LOCK: Mutex<()> = Mutex::new(());
 
+/// Where dropped files go.
+enum DropTarget {
+    /// New entries of their own, in this collection if there is one.
+    Library(Option<String>),
+    /// Attachments of this item.
+    Item(String),
+}
+
 #[derive(Default)]
 struct DropResult {
     added: usize,
     folders: usize,
     failed: usize,
+    /// Why the first file that Zinc could not add was refused.
+    error: Option<String>,
     pdf_keys: Vec<String>,
     added_keys: Vec<String>,
 }
@@ -30,7 +40,7 @@ struct DropResult {
 fn import_files(
     db_path: &str,
     library_id: i64,
-    collection: Option<String>,
+    target: DropTarget,
     paths: Vec<PathBuf>,
 ) -> CoreResult<DropResult> {
     let _import = IMPORT_LOCK
@@ -42,9 +52,16 @@ fn import_files(
         // A drop stores a copy in the library, even when automatic file moves are enabled.
         storage.auto = false;
     }
+    let (collection_key, parent_key) = match target {
+        DropTarget::Library(collection) => (collection, None),
+        DropTarget::Item(key) => (None, Some(key)),
+    };
+    // Reading the text of a long PDF takes a while: an attachment is listed first and read later.
+    let index_now = parent_key.is_none();
     let mut request = AddFileRequest {
         library_id: Some(library_id),
-        collection_key: collection,
+        collection_key,
+        parent_key,
         ..Default::default()
     };
     let mut result = DropResult::default();
@@ -67,7 +84,7 @@ fn import_files(
         request.path = Some(path);
         match add_file_with(&db, &NativeFs, &request, None, &env) {
             Ok(item) => {
-                if let Some(key) = item.data.get("key").and_then(Value::as_str) {
+                if index_now && let Some(key) = item.data.get("key").and_then(Value::as_str) {
                     fulltext_index::index_attachment(&db, db_path, key);
                 }
                 result.added += 1;
@@ -80,13 +97,46 @@ fn import_files(
                     result.pdf_keys.push(key.to_owned());
                 }
             }
-            Err(_) => result.failed += 1,
+            Err(error) => {
+                result.failed += 1;
+                result.error.get_or_insert_with(|| error.to_string());
+            }
         }
     }
     Ok(result)
 }
 
 impl AppState {
+    /// What happens to `count` files when they are dropped on the paper with this title.
+    pub fn attach_files_label(&self, title: &str, count: usize) -> String {
+        if self.is_active_library_readonly() {
+            return self.read_only_message();
+        }
+        let title = if title.trim().is_empty() { "(untitled)" } else { title.trim() };
+        match count {
+            1 => format!("Attach to “{title}”"),
+            _ => format!("Attach {count} files to “{title}”"),
+        }
+    }
+
+    /// What happens to `count` files when they are dropped on the list, see `add_dropped_files`.
+    pub fn add_files_label(&self, count: usize) -> String {
+        if self.is_active_library_readonly() {
+            return self.read_only_message();
+        }
+        let collection = match &self.view {
+            LibraryView::Collection(key) => self.collections.iter().find(|c| c.key == *key).map(|c| c.name.as_str()),
+            _ => None,
+        };
+        let place = collection
+            .or_else(|| self.libraries.iter().find(|l| l.id == self.library_id).map(|l| l.name.as_str()))
+            .unwrap_or("My Library");
+        match count {
+            1 => format!("Add as a new item to “{place}”"),
+            _ => format!("Add as {count} new items to “{place}”"),
+        }
+    }
+
     /// Copy dropped files into the library, then look up metadata for the new PDFs.
     pub fn add_dropped_files(
         &mut self,
@@ -105,7 +155,7 @@ impl AppState {
         let db_path = self.db_path.clone();
         let library_id = self.library_id;
         let job = cx.background_executor().spawn(async move {
-            import_files(&db_path, library_id, collection, paths)
+            import_files(&db_path, library_id, DropTarget::Library(collection), paths)
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let result = job.await;
@@ -141,6 +191,77 @@ impl AppState {
                 }
                 if !result.pdf_keys.is_empty() {
                     state.retrieve_metadata_for_pdfs(result.pdf_keys, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Copy dropped files into the library as attachments of the item `parent_key`. They appear among its
+    /// files, so a message is shown only when something was not attached.
+    pub fn attach_dropped_files(&mut self, parent_key: String, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() || !self.guard_writable(cx) {
+            return;
+        }
+        if self.db_path.is_empty() || self.db_path == ":memory:" {
+            self.toast("Open a library to add files", None, ToastKind::Error, cx);
+            return;
+        }
+
+        let db_path = self.db_path.clone();
+        let library_path = db_path.clone();
+        let library_id = self.library_id;
+        let db_guard = self.services.begin_db_self_write();
+        let job = cx.background_executor().spawn(async move {
+            let _db_guard = db_guard;
+            import_files(&db_path, library_id, DropTarget::Item(parent_key), paths)
+        });
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let result = job.await;
+            let attached = this.update(cx, |state, cx| {
+                if state.db_path != library_path {
+                    return None;
+                }
+                let result = match result {
+                    Ok(result) => result,
+                    Err(error) => {
+                        state.toast("Could not attach files", Some(error.to_string()), ToastKind::Error, cx);
+                        return None;
+                    }
+                };
+                if result.added > 0 {
+                    state.services.acknowledge_db_self_write();
+                    state.reload_after_write(cx);
+                }
+                match result.failed {
+                    0 => {}
+                    1 => state.toast("Could not attach 1 file", result.error, ToastKind::Error, cx),
+                    count => state.toast(format!("Could not attach {count} files"), result.error, ToastKind::Error, cx),
+                }
+                if result.folders > 0 {
+                    state.toast("Folders cannot be attached", None, ToastKind::Info, cx);
+                }
+                (result.added > 0).then(|| (result.added_keys, state.services.begin_db_self_write()))
+            });
+            let Ok(Some((keys, db_guard))) = attached else {
+                return;
+            };
+            let (new_keys, index_path) = (keys.clone(), library_path.clone());
+            cx.background_executor()
+                .spawn(async move {
+                    let _db_guard = db_guard;
+                    if let Ok(db) = RusqliteBackend::open_existing(&index_path) {
+                        for key in &new_keys {
+                            fulltext_index::index_attachment(&db, &index_path, key);
+                        }
+                    }
+                })
+                .await;
+            // The files are moved only after they were read, if the settings say so.
+            let _ = this.update(cx, |state, cx| {
+                if state.db_path == library_path {
+                    state.services.acknowledge_db_self_write();
+                    state.auto_organize_new_attachments(keys, cx);
                 }
             });
         })

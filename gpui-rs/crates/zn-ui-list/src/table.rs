@@ -1551,6 +1551,36 @@ fn render_table_range(
             )
             .into_any_element(),
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        let el = {
+            let paper_key = match row {
+                TableRow::GroupHeader { .. } => None,
+                TableRow::Item(item_idx) => st
+                    .items
+                    .get(*item_idx)
+                    .filter(|item| {
+                        item.attachment_count + item.note_count > 0 && st.expanded_items.contains(&item.key)
+                    })
+                    .map(|item| item.key.as_str()),
+                TableRow::Child { parent_key, .. } => Some(parent_key.as_str()),
+            };
+            match paper_key {
+                Some(key) => {
+                    let scroll = this.table_scroll_handle.clone();
+                    crate::file_drop::paper_drop_row(
+                        el,
+                        key,
+                        Some(total_width),
+                        &this.state,
+                        &this.file_drop_paper,
+                        move || scroll.0.borrow().base_handle.bounds(),
+                        &theme,
+                        cx,
+                    )
+                }
+                None => el,
+            }
+        };
         out.push(el);
     }
 

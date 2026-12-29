@@ -24,6 +24,35 @@ pub fn card_surface(theme: &ThemeTokens) -> Div {
         .shadow(theme.card_shadow())
 }
 
+/// Says what happens to the files that are being dragged over a pane, at the bottom of the pane.
+/// The pane has to be `relative`.
+pub fn file_drop_label(text: impl Into<SharedString>, theme: &ThemeTokens) -> Div {
+    div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .bottom(px(28.))
+        .px(px(16.))
+        .flex()
+        .justify_center()
+        .child(
+            div()
+                .debug_selector(|| "file-drop-label".into())
+                .max_w_full()
+                .min_w_0()
+                .truncate()
+                .rounded_full()
+                .bg(theme.primary)
+                .shadow(theme.card_shadow())
+                .px(px(16.))
+                .py(px(8.))
+                .text_size(px(13. * theme.scale))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.primary_foreground)
+                .child(text.into()),
+        )
+}
+
 /// Default outer corner radius of a pane card (`CornerStyle::Rounded`).
 /// Use `theme.radius_panel` at runtime so Subtle and Sharp corner styles apply.
 pub const CARD_RADIUS: f32 = 14.;

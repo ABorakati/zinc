@@ -1,6 +1,8 @@
 mod card_thumbs;
 mod cards;
 mod drag;
+#[cfg(not(target_arch = "wasm32"))]
+mod file_drop;
 mod fulltext;
 mod groups;
 mod menus;
@@ -441,6 +443,11 @@ pub struct ItemsPaneView {
     pub(crate) tag_bar_width: std::rc::Rc<std::cell::Cell<f32>>,
     last_pane_layout: Option<crate::cards::PaneLayoutSnapshot>,
     pub(crate) table_scroll_handle: UniformListScrollHandle,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) file_drop_paper: file_drop::FileDropPaper,
+    /// How many files from the desktop are being dragged over the list.
+    #[cfg(not(target_arch = "wasm32"))]
+    file_drop_count: Rc<std::cell::Cell<usize>>,
     pub(crate) table_rows: Vec<TableRow>,
     pub(crate) table_rows_key: Option<RowCacheKey>,
     pub(crate) table_cols: Vec<TableCol>,
@@ -645,6 +652,10 @@ impl ItemsPaneView {
             inertia: ScrollInertia::new(),
             last_inertia_view_mode: None,
             selected_child: Rc::new(RefCell::new(None)),
+            #[cfg(not(target_arch = "wasm32"))]
+            file_drop_paper: Rc::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            file_drop_count: Rc::default(),
             child_after_removal: RefCell::new(None),
             _subscriptions: vec![sub_input, sub_state],
         }
@@ -2014,13 +2025,36 @@ impl ItemsPaneView {
             .child(body);
 
         // Files dragged in from the desktop go into the selected collection, or the library
-        // root for any other view. The overlay shows the highlight above the list rows.
+        // root for any other view. The overlay shows the highlight above the list rows. The rows of
+        // an expanded paper take the files first (`file_drop`), and then only they are highlighted.
         #[cfg(not(target_arch = "wasm32"))]
         let list_area = {
             let drop_bg = zn_ui_theme::with_alpha(theme.primary, 0.10);
             let drop_border = theme.primary;
+            let (paper_move, paper_style) = (self.file_drop_paper.clone(), self.file_drop_paper.clone());
+            if !cx.has_active_drag() {
+                paper_move.borrow_mut().take();
+                self.file_drop_count.set(0);
+            }
+            let label = Some(self.file_drop_count.get()).filter(|count| *count > 0).map(|count| {
+                let st = self.state.read(cx);
+                match self.file_drop_paper.borrow().as_deref() {
+                    Some(key) => {
+                        let title = st.items.iter().find(|item| item.key == key).map_or("", |item| item.title.as_str());
+                        st.attach_files_label(title, count)
+                    }
+                    None => st.add_files_label(count),
+                }
+            });
+            let count_move = Rc::clone(&self.file_drop_count);
             list_area
                 .relative()
+                // This runs before the rows note which paper is under the pointer.
+                .on_drag_move::<ExternalPaths>(move |ev, _, cx| {
+                    paper_move.borrow_mut().take();
+                    let over = ev.bounds.contains(&ev.event.position);
+                    count_move.set(if over { ev.drag(cx).paths().len() } else { 0 });
+                })
                 .on_drop::<ExternalPaths>(cx.listener(
                     |this, paths: &ExternalPaths, _window, cx| {
                         let files = paths.paths().to_vec();
@@ -2039,9 +2073,13 @@ impl ItemsPaneView {
                         .inset_0()
                         .rounded_b(px(theme.radius_panel_inner()))
                         .drag_over::<ExternalPaths>(move |style, _paths, _window, _cx| {
+                            if paper_style.borrow().is_some() {
+                                return style;
+                            }
                             style.bg(drop_bg).border_2().border_color(drop_border)
                         }),
                 )
+                .children(label.map(|text| zn_ui_theme::file_drop_label(text, &theme)))
         };
 
         root.child(list_area)
