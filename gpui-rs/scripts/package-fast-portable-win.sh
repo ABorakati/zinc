@@ -1,74 +1,30 @@
 #!/usr/bin/env bash
-# Fast on-demand Windows x64 portable ZIP builder via `cargo-xwin` on Linux.
-#
-# Cross-compiles Zinc (`zinc_app.dll`, and the starter that becomes `zinc-gpui.exe`) for
-# `x86_64-pc-windows-msvc` using `--profile fast-portable`
-# (`lto = "off"`, `codegen-units = 16`, `--no-default-features`: skips ThinLTO, V8 archive link,
-# Velopack updater, and C# Word add-in) and stages a standalone `Zinc-win-Portable.zip` with all
-# bundled icons, fonts, CSL styles, and `icon.ico` for rapid UI testing.
+# Quick Windows x64 test build: the `dev` profile compiled with Forge, which replaces LLVM and shares compiled
+# crates (gpui-rs/scripts/ci-forge-store.sh). Runs in Git Bash on Windows. Not optimised: never time or release it.
+# Output: the app folder gpui-rs/dist/fast-portable-win, with the icons, fonts, CSL styles and icon.ico it needs.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GPUI_RS_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_ROOT="$(cd "$GPUI_RS_ROOT/.." && pwd)"
-TARGET_DIR="${CARGO_TARGET_DIR:-$GPUI_RS_ROOT/target}"
-TARGET_TRIPLE="x86_64-pc-windows-msvc"
-PROFILE="fast-portable"
+TARGET_DIR="${ZN_TARGET_DIR:-$GPUI_RS_ROOT/target}"
 
 VERSION="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$GPUI_RS_ROOT/Cargo.toml" | head -n 1)"
 SHORT_SHA="$(git -C "$REPO_ROOT" rev-parse --short=8 HEAD 2>/dev/null || echo "local")"
-BUILD_DATE="$(date -u +%Y%m%d)"
-BUILD_STAMP="${VERSION}+${SHORT_SHA}-${BUILD_DATE}-fast-portable"
+BUILD_STAMP="${VERSION}+${SHORT_SHA}-$(date -u +%Y%m%d)-fast-portable"
 
-export ZN_RELEASE="$VERSION"
-export ZN_BUILD_STAMP="$BUILD_STAMP"
+echo "[fast-portable] Building for Windows x64 | $BUILD_STAMP"
+cd "$REPO_ROOT"
+forge build --manifest-path gpui-rs/Cargo.toml --locked --target-dir "$TARGET_DIR" \
+  -p zn-gpui-app --bin zinc-gpui -p zn-cli --bin zinc
 
-echo "[fast-portable] Cross-compiling zinc-gpui.exe and zinc.exe ($TARGET_TRIPLE, profile=$PROFILE) | $BUILD_STAMP"
-cargo xwin build \
-  --manifest-path "$GPUI_RS_ROOT/Cargo.toml" \
-  --locked \
-  --target "$TARGET_TRIPLE" \
-  --profile "$PROFILE" \
-  --no-default-features \
-  -p zn-gpui-dll \
-  -p zn-starter \
-  -p zn-cli \
-  --target-dir "$TARGET_DIR"
-
-APP_DLL_SRC="$TARGET_DIR/$TARGET_TRIPLE/$PROFILE/zinc_app.dll"
-STARTER_SRC="$TARGET_DIR/$TARGET_TRIPLE/$PROFILE/zinc-starter.exe"
-for built in "$APP_DLL_SRC" "$STARTER_SRC"; do
-  if [ ! -f "$built" ]; then
-    echo "error: expected built file not found at $built" >&2
-    exit 1
-  fi
-done
-CLI_SRC="$TARGET_DIR/$TARGET_TRIPLE/$PROFILE/zinc.exe"
-if [ ! -f "$CLI_SRC" ]; then
-  echo "error: expected built CLI binary not found at $CLI_SRC" >&2
-  exit 1
-fi
-
-STAGE_ROOT="$GPUI_RS_ROOT/dist/fast-portable-stage"
-APP_DIR="$STAGE_ROOT/Zinc-win-Portable"
+APP_DIR="$GPUI_RS_ROOT/dist/fast-portable-win"
 VENDOR_DIR="$APP_DIR/vendor"
-OUT_DIR="$GPUI_RS_ROOT/dist/fast-portable"
-
-rm -rf "$STAGE_ROOT" "$OUT_DIR"
-mkdir -p "$APP_DIR/bin" "$VENDOR_DIR/icons" "$VENDOR_DIR/fonts" "$OUT_DIR"
-
-cp "$STARTER_SRC" "$APP_DIR/zinc-gpui.exe"
-cp "$APP_DLL_SRC" "$APP_DIR/zinc_app.dll"
-cp "$CLI_SRC" "$APP_DIR/bin/zinc.exe"
+rm -rf "$APP_DIR"
+mkdir -p "$APP_DIR/bin" "$VENDOR_DIR/icons" "$VENDOR_DIR/fonts"
+cp "$TARGET_DIR/debug/zinc-gpui.exe" "$APP_DIR/"
+cp "$TARGET_DIR/debug/zinc.exe" "$APP_DIR/bin/"
 printf '%s' "$BUILD_STAMP" > "$APP_DIR/version.txt"
-
-# Prune final linked executable outputs before CI target-dir caching so only .rlib/.rmeta/build/.fingerprint
-# artifacts (including [patch.crates-io] gpui, hayro, vello, and core/native crates) are persisted.
-if [ -n "${CARGO_TARGET_DIR:-}" ]; then
-  rm -f "$APP_DLL_SRC" "$STARTER_SRC" "$TARGET_DIR/$TARGET_TRIPLE/$PROFILE/"zinc_app.* "$TARGET_DIR/$TARGET_TRIPLE/$PROFILE/deps/"zinc_app.* \
-    "$TARGET_DIR/$TARGET_TRIPLE/$PROFILE/zinc_starter.pdb" "$TARGET_DIR/$TARGET_TRIPLE/$PROFILE/deps/zinc_starter-"* \
-    "$CLI_SRC" "$TARGET_DIR/$TARGET_TRIPLE/$PROFILE/zinc.pdb" "$TARGET_DIR/$TARGET_TRIPLE/$PROFILE/deps/zinc-"*
-fi
 
 # Stage Lucide SVG icons
 cp "$GPUI_RS_ROOT/assets/icons/"*.svg "$VENDOR_DIR/icons/"
@@ -123,12 +79,4 @@ cp "$GPUI_RS_ROOT/assets/icon.ico" "$VENDOR_DIR/icon.ico"
 test ! -d "$VENDOR_DIR/translators"
 test ! -f "$VENDOR_DIR/citeproc_commonjs.js"
 
-ZIP_OUT="$OUT_DIR/Zinc-win-Portable.zip"
-(
-  cd "$APP_DIR"
-  zip -qr "$ZIP_OUT" .
-)
-sha256sum "$ZIP_OUT" | awk '{print $1 "  Zinc-win-Portable.zip"}' > "$ZIP_OUT.sha256"
-printf '%s\n' "$BUILD_STAMP" > "$ZIP_OUT.version"
-
-echo "[fast-portable] Built $ZIP_OUT ($(du -h "$ZIP_OUT" | awk '{print $1}'))"
+echo "[fast-portable] Built $APP_DIR ($(du -sh "$APP_DIR" | awk '{print $1}'))"

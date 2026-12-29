@@ -331,9 +331,8 @@ inherits = "release"
 lto = "thin"
 codegen-units = 16
 
-# Fast non-LTO profile for on-demand UI test portable builds (`targets=windows-portable` via
-# `cargo-xwin` on Ubuntu): embeds precompiled DXBC shaders (`debug-assertions = false`) and skips
-# ThinLTO so quick Windows portable test ZIPs build in ~2-4 minutes.
+# Non-LTO profile for quick release-like builds (`targets=linux-portable`): embeds precompiled DXBC shaders
+# (`debug-assertions = false`) and skips ThinLTO.
 [profile.fast-portable]
 inherits = "release"
 opt-level = 2

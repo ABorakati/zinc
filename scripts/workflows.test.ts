@@ -293,7 +293,7 @@ describe("workflows", () => {
 			),
 		).toBe(true);
 
-		// On-demand fast Windows portable job (`cargo-xwin` on Ubuntu) is read-only, isolated from release artifacts, and never runs on release runs.
+		// The on-demand Windows test build is read-only, isolated from release artifacts, and never runs on release runs.
 		const pkgWinFast = wf.jobs["package-windows-portable"]!;
 		expect(pkgWinFast).toBeDefined();
 		expect(writes(pkgWinFast.permissions)).toBe(false);
@@ -340,7 +340,7 @@ describe("workflows", () => {
 		for (const jobId of ["test", "package"] as const) {
 			const defender = (wf.jobs[jobId]!.steps ?? []).find((s) => (s.run ?? "").includes("Add-MpPreference"));
 			expect(defender, `${jobId} missing Windows Defender exclusion step`).toBeDefined();
-			expect(defender!.if, `${jobId} Defender exclusion not gated on windows-latest`).toBe("matrix.os == 'windows-latest'");
+			expect(defender!.if, `${jobId} Defender exclusion not gated on Windows`).toMatch(/^(matrix\.os == 'windows-latest'|runner\.os == 'Windows')$/);
 			expect(defender!.run, `${jobId} Defender exclusion missing D:\\t`).toContain("D:\\t");
 		}
 
