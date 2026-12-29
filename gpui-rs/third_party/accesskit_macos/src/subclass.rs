@@ -228,11 +228,22 @@ impl SubclassingAdapter {
         // A previous adapter may have left its subclass on the view,
         // if key-value observing had subclassed it in turn.
         let installed = installed_subclass(unsafe { &*view });
+        if installed.is_none() {
+            // Key-value observing crashes when it adds or removes an observer
+            // while our subclass sits on top of its own.
+            let reported_class: &AnyClass = unsafe { msg_send![view, class] };
+            let actual_class = runtime_class(unsafe { &*view });
+            if !std::ptr::eq(reported_class, actual_class) {
+                panic!(
+                    "view {view:?} is already observed with key-value observing (its class {} reports itself as {}); create the subclassing adapter before anything observes the view",
+                    actual_class.name(),
+                    reported_class.name()
+                );
+            }
+        }
         let adapter = unsafe { Adapter::new(view as *mut c_void, false, action_handler) };
         let (prev_class, subclass) = installed.unwrap_or_else(|| {
-            // Zinc: 0.27.2 panics if the view is observed already. Zinc must not stop because
-            // of that, so the class is the one 0.26.3 takes.
-            let prev_class = unsafe { &*((*view).class() as *const AnyClass) };
+            let prev_class = runtime_class(unsafe { &*view });
             (prev_class, subclass_of(prev_class))
         });
         let associated = AssociatedObject::new(adapter, activation_handler, prev_class);
