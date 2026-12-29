@@ -74,8 +74,11 @@ pub(crate) struct DbWatcherShared {
     wal_path: PathBuf,
     last_stamp: Mutex<DbStamp>,
     changed: AtomicBool,
+    /// Another program had a part in the last change that was noticed.
+    outside: AtomicBool,
     leases: Arc<AtomicUsize>,
     epoch: Arc<AtomicU64>,
+    plugin_writes: Arc<AtomicU64>,
 }
 
 /// Shared in-process self-write lease state that can be held by [`crate::ServicesManager`] even
@@ -85,6 +88,8 @@ pub(crate) struct DbWatcherShared {
 pub struct DbSelfWriteState {
     leases: Arc<AtomicUsize>,
     epoch: Arc<AtomicU64>,
+    /// The writes of plugins, see [`Self::plugin_writes`].
+    plugin_writes: Arc<AtomicU64>,
     watcher: Arc<Mutex<Option<Arc<DbWatcherShared>>>>,
 }
 
@@ -102,8 +107,15 @@ impl DbSelfWriteState {
         Self {
             leases: Arc::new(AtomicUsize::new(0)),
             epoch: Arc::new(AtomicU64::new(0)),
+            plugin_writes: Arc::default(),
             watcher: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// A plugin writes through its own connection, but it is part of Zinc. Add 1 before a plugin writes and 1
+    /// after it: the list is then loaded again, and the change does not count as one of another program.
+    pub fn plugin_writes(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.plugin_writes)
     }
 
     /// Acquires an RAII self-write lease guard that suppresses external-change alerts until dropped.
@@ -210,6 +222,7 @@ impl DbChangeWatcher {
             Arc::new(AtomicUsize::new(0)),
             Arc::new(AtomicU64::new(0)),
             Arc::default(),
+            Arc::default(),
         )
     }
 
@@ -225,6 +238,7 @@ impl DbChangeWatcher {
             interval,
             Arc::clone(&state.leases),
             Arc::clone(&state.epoch),
+            Arc::clone(&state.plugin_writes),
             activity,
         );
         state.bind_watcher(Some(Arc::clone(&watcher.shared)));
@@ -236,6 +250,7 @@ impl DbChangeWatcher {
         interval: Duration,
         leases: Arc<AtomicUsize>,
         epoch: Arc<AtomicU64>,
+        plugin_writes: Arc<AtomicU64>,
         activity: Arc<EngineActivity>,
     ) -> Self {
         let wal_path = wal_path_for(&db_path);
@@ -245,8 +260,10 @@ impl DbChangeWatcher {
             wal_path,
             last_stamp: Mutex::new(initial),
             changed: AtomicBool::new(false),
+            outside: AtomicBool::new(false),
             leases,
             epoch,
+            plugin_writes,
         });
         let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
 
@@ -258,6 +275,7 @@ impl DbChangeWatcher {
             .spawn(move || {
                 let (lock, cvar) = &*stop_bg;
                 let mut untold = false;
+                let mut plugin_writes_seen = 0;
                 loop {
                     let guard = match lock.lock() {
                         Ok(g) => g,
@@ -283,7 +301,12 @@ impl DbChangeWatcher {
                     if shared_bg.leases.load(Ordering::Acquire) > 0 {
                         continue;
                     }
+                    let plugin_writes_before = shared_bg.plugin_writes.load(Ordering::Acquire);
                     let current = snapshot_db(&shared_bg.db_path, &shared_bg.wal_path);
+                    let plugin_writes = shared_bg.plugin_writes.load(Ordering::Acquire);
+                    // An odd number: a plugin is writing now.
+                    let by_plugin = plugin_writes != plugin_writes_seen || plugin_writes % 2 == 1;
+                    plugin_writes_seen = plugin_writes_before;
                     if let Ok(mut last) = shared_bg.last_stamp.lock() {
                         if shared_bg.leases.load(Ordering::Acquire) > 0
                             || shared_bg.epoch.load(Ordering::Acquire) != epoch_before
@@ -292,6 +315,10 @@ impl DbChangeWatcher {
                         }
                         if *last != current {
                             *last = current;
+                            // A change that still waits may be from another program.
+                            if !by_plugin || !shared_bg.changed.load(Ordering::Acquire) {
+                                shared_bg.outside.store(!by_plugin, Ordering::Release);
+                            }
                             shared_bg.changed.store(true, Ordering::Release);
                             untold = true;
                         }
@@ -338,6 +365,11 @@ impl DbChangeWatcher {
             return false;
         }
         self.shared.changed.swap(false, Ordering::AcqRel)
+    }
+
+    /// Whether another program had a part in the change that [`Self::take_changed`] reported, and not only plugins.
+    pub fn changed_outside(&self) -> bool {
+        self.shared.outside.load(Ordering::Acquire)
     }
 
     /// Whether the file has a change that nobody has reported or acknowledged yet. A lease taken now would hide it.
@@ -428,6 +460,11 @@ impl DbChangeWatcher {
 
     /// Always returns `false` on `wasm32`.
     pub fn take_changed(&self) -> bool {
+        false
+    }
+
+    /// Always returns `false` on `wasm32`.
+    pub fn changed_outside(&self) -> bool {
         false
     }
 
@@ -562,5 +599,50 @@ mod tests {
         watcher.stop();
         let _ = fs::remove_file(&db_path);
         let _ = fs::remove_file(&wal_path);
+    }
+
+    /// The list is loaded again after a plugin's change, but only another program's change is "outside".
+    #[test]
+    fn a_change_by_a_plugin_is_not_an_outside_change() {
+        let dir = std::env::temp_dir().join(format!("zn-db-watcher-plugin-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let db_path = dir.join("library.sqlite");
+        fs::write(&db_path, b"0").expect("seed temp db file");
+        let state = DbSelfWriteState::new();
+        let tick = Duration::from_millis(25);
+        let watcher = DbChangeWatcher::start_with_state(db_path.clone(), tick, &state, Arc::default());
+        let writes = state.plugin_writes();
+        let mut size = 1;
+        let mut write = || {
+            size += 1;
+            fs::write(&db_path, vec![b'x'; size]).expect("write");
+        };
+        let noticed = || {
+            for _ in 0..200 {
+                if watcher.take_changed() {
+                    return watcher.changed_outside();
+                }
+                thread::sleep(tick);
+            }
+            panic!("the change was not noticed");
+        };
+
+        writes.fetch_add(1, Ordering::AcqRel);
+        write();
+        assert!(!noticed(), "a plugin that is still writing");
+        write();
+        assert!(!noticed(), "the same plugin writes on");
+        write();
+        writes.fetch_add(1, Ordering::AcqRel);
+        assert!(!noticed(), "and is done");
+
+        // A plugin opens the library but changes nothing.
+        writes.fetch_add(2, Ordering::AcqRel);
+        thread::sleep(tick * 8);
+        write();
+        assert!(noticed(), "another program's change is not hidden by it");
+
+        drop(watcher);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

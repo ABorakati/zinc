@@ -1388,6 +1388,7 @@ fn scenario_5_webviews_citations_translators_plugins_and_bidi() {
                     id: "run-now".into(),
                     label: "Run".into(),
                     primary: true,
+                    disabled: false,
                 },
             ],
         },

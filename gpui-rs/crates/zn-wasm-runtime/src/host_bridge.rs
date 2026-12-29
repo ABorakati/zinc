@@ -17,7 +17,7 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -199,6 +199,25 @@ pub struct PluginHostContext {
     streams: Arc<Mutex<StreamRegistry>>,
     /// Default Quick Copy citation style id when `cite.format` leaves `style` empty.
     pub default_cite_style: Arc<Mutex<String>>,
+    /// Goes up by one when a plugin opens the library to change it, and again when it is done, so that the app
+    /// can tell these changes from those of another program.
+    pub library_writes: Arc<AtomicU64>,
+}
+
+/// Counts the start and the end of a change (`PluginHostContext::library_writes`).
+struct LibraryWrite<'a>(&'a AtomicU64);
+
+impl<'a> LibraryWrite<'a> {
+    fn begin(count: &'a AtomicU64) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        Self(count)
+    }
+}
+
+impl Drop for LibraryWrite<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::AcqRel);
+    }
 }
 
 impl std::fmt::Debug for PluginHostContext {
@@ -246,6 +265,7 @@ impl PluginHostContext {
             cookie_jars: Arc::new(Mutex::new(BTreeMap::new())),
             streams: Arc::new(Mutex::new(StreamRegistry::default())),
             default_cite_style: Arc::new(Mutex::new("apa".to_owned())),
+            library_writes: Arc::default(),
         }
     }
 
@@ -360,6 +380,7 @@ impl PluginHostContext {
     where
         F: FnOnce(&RusqliteBackend) -> Result<T, ComponentImportError>,
     {
+        let _write = writable.then(|| LibraryWrite::begin(&self.library_writes));
         if let Some(path) = &self.db_path {
             let path_str = path.to_string_lossy();
             let db = if !writable && path.is_file() {

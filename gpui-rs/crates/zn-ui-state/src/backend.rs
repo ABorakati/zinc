@@ -1451,13 +1451,19 @@ impl AppState {
                 ph.set_host_context(plugin_context);
                 (Arc::new(Mutex::new(ph)), ServicesManager::new())
             } else {
+                let mut svcs = ServicesManager::new();
+                #[cfg(not(target_arch = "wasm32"))]
+                let plugin_context = {
+                    let mut context = plugin_context;
+                    context.library_writes = svcs.share_db_self_write_state().plugin_writes();
+                    context
+                };
                 let mut ph = PluginHostRuntime::discover();
                 ph.set_host_context(plugin_context);
                 let _ = ph.start_enabled_plugins();
                 // File types that plugins open in the reader (DjVu, ...), kept current from now on.
                 ph.publish_document_formats();
                 let ph_arc = Arc::new(Mutex::new(ph));
-                let mut svcs = ServicesManager::new();
                 svcs.set_plugin_mcp_bridge(Some(make_plugin_mcp_bridge(Arc::clone(&ph_arc))));
                 #[cfg(not(target_arch = "wasm32"))]
                 svcs.set_page_resolver(Some(Arc::new(
@@ -2808,12 +2814,14 @@ impl AppState {
                 ph.set_pump_signal(pump_signal);
                 ph.plugin_ui_host()
                     .tell_with(Some(Arc::clone(&window_news)));
-                ph.set_host_context(build_plugin_host_context(
+                let mut plugin_context = build_plugin_host_context(
                     &db_path,
                     is_demo,
                     attachments_base_dir.as_deref(),
                     Arc::clone(&cite_runtime),
-                ));
+                );
+                plugin_context.library_writes = db_self_write_state.plugin_writes();
+                ph.set_host_context(plugin_context);
                 let _ = ph.start_enabled_plugins();
                 // File types that plugins open in the reader (DjVu, ...), kept current from now on.
                 ph.publish_document_formats();
@@ -6262,7 +6270,9 @@ impl AppState {
         // 2. Check outside-DB-change file watcher.
         if !self.is_standalone_bib() && self.services.external_db_changed() {
             self.reload_changed_library(cx);
-            self.toast("Library updated externally", None, ToastKind::Info, cx);
+            if self.services.db_changed_outside() {
+                self.toast("Library updated externally", None, ToastKind::Info, cx);
+            }
         }
 
         // 3. Sync interactive conflict queue.
@@ -9100,6 +9110,7 @@ mod tests {
                         id: "refresh".into(),
                         label: "Refresh".into(),
                         primary: true,
+                        disabled: true,
                     },
                 ],
             },
@@ -9108,6 +9119,7 @@ mod tests {
         let parsed_val: Value = serde_json::from_str(&raw).expect("valid JSON");
         assert_eq!(parsed_val["root"]["direction"], "row");
         assert_eq!(parsed_val["root"]["children"][1]["look"], "primary");
+        assert_eq!(parsed_val["root"]["children"][1]["disabled"], true);
 
         let roundtrip: PluginUiTree =
             serde_json::from_str(&raw).expect("roundtrips to PluginUiTree");
