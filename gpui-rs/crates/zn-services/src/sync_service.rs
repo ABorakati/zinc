@@ -27,20 +27,20 @@ use zn_search::search::fts::rebuild_search_index;
 use zn_sync::import::zotero::import_zotero_with_fs;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_db::library_copies::copy_before_sync;
-use zn_sync::websync::client::{SyncObserver, SyncStep, is_precondition_failed};
+use zn_sync::websync::client::{SyncObserver, SyncStep, ZoteroWebClient, is_precondition_failed};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_sync::websync::keystore::{KeyStore, MemoryKeyStore};
 #[cfg(not(target_arch = "wasm32"))]
-use zn_sync::websync::library::{user_ref, web_versions};
+use zn_sync::websync::library::{LibraryRef, user_ref, web_versions};
 #[cfg(not(target_arch = "wasm32"))]
-use zn_sync::websync::pull::{PullContext, pull_once};
+use zn_sync::websync::pull::{PullContext, PullResult, pull_once};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_sync::websync::push::{PushContext, pending_count, push_once};
 use zn_sync::websync::state::FilesMode;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_sync::websync::state::{get_state, set_state};
 #[cfg(not(target_arch = "wasm32"))]
-use zn_base::error::CoreError;
+use zn_base::error::{CoreError, CoreResult};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_sync::websync::webdav::{WebDavStorage, plain_message};
 #[cfg(not(target_arch = "wasm32"))]
@@ -524,6 +524,164 @@ pub fn run_full_zotero_sync_with_http(
     run_full_zotero_sync_with_progress(db, db_path, cfg, http, None)
 }
 
+/// What a sync uses for every library.
+struct SyncRun<'a> {
+    db: &'a dyn SqlBackend,
+    http: &'a dyn HttpBackend,
+    client: &'a ZoteroWebClient,
+    user_id: i64,
+    data_dir: &'a str,
+    storage_dir: &'a str,
+    own_storage: Option<String>,
+    files_config: FilesConfig,
+    zotero_base: Option<String>,
+}
+
+/// What a sync moved between a library and zotero.org, attachment files not included.
+#[derive(Default)]
+struct Entries {
+    pulled: usize,
+    pushed: usize,
+    /// Changes that zotero.org did not accept.
+    rejected: usize,
+    first_write_error: Option<String>,
+    library_version: i64,
+}
+
+impl Entries {
+    fn received(&mut self, pull: &PullResult) {
+        self.pulled += pull.applied;
+        self.library_version = self.library_version.max(pull.library_version);
+    }
+}
+
+impl SyncRun<'_> {
+    fn pull(&self, library: &LibraryRef) -> CoreResult<PullResult> {
+        pull_once(&PullContext {
+            db: self.db,
+            fs: &NativeFs,
+            http: self.http,
+            client: self.client,
+            user_id: self.user_id,
+            ref_lib: Some(library.clone()),
+            data_dir: self.data_dir,
+            files_config: Some(&self.files_config),
+            zotero_base: self.zotero_base.as_deref(),
+            now_iso: None,
+        })
+    }
+
+    fn push_context(&self, library: &LibraryRef) -> PushContext<'_> {
+        PushContext {
+            db: self.db,
+            fs: &NativeFs,
+            http: self.http,
+            client: self.client,
+            user_id: self.user_id,
+            ref_lib: Some(library.clone()),
+            data_dir: self.data_dir,
+            own_storage_dir: self.own_storage.as_deref(),
+            files_config: Some(&self.files_config),
+            zotero_base: self.zotero_base.as_deref(),
+            now_iso: None,
+        }
+    }
+
+    fn library_version(&self, library: &LibraryRef) -> i64 {
+        web_versions(self.db, library.id).map_or(0, |versions| versions.pull.max(versions.write))
+    }
+
+    /// Gets the changes of `library` from zotero.org, then sends the ones made here if `send` is set.
+    fn sync_entries(&self, library: &LibraryRef, send: bool) -> Result<Entries> {
+        let mut entries = Entries::default();
+        let pulled = self.pull(library).map_err(|e| anyhow::anyhow!("Zotero Web API pull failed: {e}"))?;
+        entries.received(&pulled);
+        if !send || pending_count(self.db, library.id).unwrap_or(0) == 0 {
+            return Ok(entries);
+        }
+        let push = self.push_context(library);
+        let pushed = match push_once(&push) {
+            Ok(pushed) => pushed,
+            Err(e) if is_precondition_failed(&e) => {
+                // Server advanced concurrently: pull latest then retry push once.
+                let pulled = self
+                    .pull(library)
+                    .map_err(|pe| anyhow::anyhow!("Zotero Web API re-pull after 412 failed: {pe}"))?;
+                entries.received(&pulled);
+                push_once(&push).map_err(|pe| anyhow::anyhow!("Zotero Web API push retry failed: {pe}"))?
+            }
+            Err(e) => return Err(anyhow::anyhow!("Zotero Web API push failed: {e}")),
+        };
+        entries.pushed = pushed.pushed;
+        entries.rejected = pushed.failed;
+        entries.first_write_error = pushed.error;
+        if pushed.conflicted
+            && let Ok(pulled) = self.pull(library)
+        {
+            entries.received(&pulled);
+        }
+        entries.library_version = entries.library_version.max(self.library_version(library));
+        Ok(entries)
+    }
+
+    /// Uploads, replaces and downloads the attachment files of `library`. Returns how many are too large,
+    /// and whether the server stopped answering.
+    fn sync_files(
+        &self,
+        library: &LibraryRef,
+        webdav: Option<&WebDavFiles<'_>>,
+        upload: bool,
+        attachments: &mut AttachmentSync,
+    ) -> (usize, bool) {
+        let connection = ConnectionGuard::new(self.http);
+        let connection_lost = || connection.is_lost();
+        let files = FilesContext {
+            db: self.db,
+            fs: &NativeFs,
+            http: &connection,
+            client: self.client,
+            user_id: self.user_id,
+            ref_lib: Some(library.clone()),
+            storage_dir: self.storage_dir,
+            file_redirect: FileRedirect::Manual,
+            should_stop: Some(&connection_lost),
+            webdav,
+        };
+        if upload {
+            attachments.record(
+                "Upload missing attachments",
+                upload_missing(&files).map(|(uploaded, failed)| FileCounts {
+                    uploaded,
+                    failed,
+                    ..Default::default()
+                }),
+            );
+        }
+        let mut too_large = 0;
+        attachments.record(
+            "Reconcile attachments",
+            reconcile_files(&files, upload).map(|result| {
+                too_large += result.too_large;
+                FileCounts {
+                    downloaded: result.downloaded,
+                    uploaded: result.uploaded,
+                    failed: result.failed,
+                }
+            }),
+        );
+        let mut job = FileJob::default();
+        attachments.record(
+            "Download missing attachments",
+            download_missing(&files, &mut job).map(|()| FileCounts {
+                downloaded: job.done,
+                failed: job.failed,
+                ..Default::default()
+            }),
+        );
+        (too_large + job.too_large, connection.is_lost())
+    }
+}
+
 /// [`run_full_zotero_sync_with_http`] that tells `observer` how far it is.
 pub fn run_full_zotero_sync_with_progress(
     db: &dyn SqlBackend,
@@ -572,77 +730,24 @@ pub fn run_full_zotero_sync_with_progress(
     queue_for_account(db, uid)?;
 
     // Linked files below the base folder have a path on zotero.org that works on every computer.
-    let files_cfg = db_path.map_or_else(FilesConfig::default, |path| read_config(Some(path)));
-    let zotero_base = zotero_base_pref(None);
-
-    // 1. Pull remote metadata updates.
-    let pull_ctx = PullContext {
+    let run = SyncRun {
         db,
-        fs: &NativeFs,
         http,
         client: &svc.client,
         user_id: uid,
-        ref_lib: Some(user_ref(uid)),
         data_dir: svc.data_dir(),
-        files_config: Some(&files_cfg),
-        zotero_base: zotero_base.as_deref(),
-        now_iso: None,
+        storage_dir: svc.storage_dir(),
+        own_storage: own_storage_dir(db_path),
+        files_config: db_path.map_or_else(FilesConfig::default, |path| read_config(Some(path))),
+        zotero_base: zotero_base_pref(None),
     };
-    let pull_res = pull_once(&pull_ctx)
-    .map_err(|e| anyhow::anyhow!("Zotero Web API pull failed: {e}"))?;
+    let my_library = user_ref(uid);
 
-    let mut pulled_items = pull_res.applied;
-    let mut library_version = pull_res.library_version;
-
-    // 2. Push pending local outbox mutations when the settings and the API key allow it.
-    let mut pushed_items = 0usize;
-    let mut rejected_writes = 0usize;
-    let mut first_write_error: Option<String> = None;
+    // 1. Pull remote metadata updates, and push local changes when the settings and the API key allow it.
     let can_write = cfg.push && status.account.can_write.unwrap_or(false);
-    let pending = pending_count(db, USER_LIBRARY).unwrap_or(0);
-    let own_storage = own_storage_dir(db_path);
-    let push_ctx = PushContext {
-        db,
-        fs: &NativeFs,
-        http,
-        client: &svc.client,
-        user_id: uid,
-        ref_lib: Some(user_ref(uid)),
-        data_dir: svc.data_dir(),
-        own_storage_dir: own_storage.as_deref(),
-        files_config: Some(&files_cfg),
-        zotero_base: zotero_base.as_deref(),
-        now_iso: None,
-    };
-    if can_write && pending > 0 {
-        let push_res = match push_once(&push_ctx) {
-            Ok(res) => res,
-            Err(e) if is_precondition_failed(&e) => {
-                // Server advanced concurrently: pull latest then retry push once.
-                let retry_pull = pull_once(&pull_ctx)
-                .map_err(|pe| anyhow::anyhow!("Zotero Web API re-pull after 412 failed: {pe}"))?;
-                pulled_items += retry_pull.applied;
-                library_version = library_version.max(retry_pull.library_version);
-                push_once(&push_ctx)
-                    .map_err(|pe| anyhow::anyhow!("Zotero Web API push retry failed: {pe}"))?
-            }
-            Err(e) => return Err(anyhow::anyhow!("Zotero Web API push failed: {e}")),
-        };
-        pushed_items = push_res.pushed;
-        rejected_writes = push_res.failed;
-        first_write_error = push_res.error.clone();
-        if push_res.conflicted {
-            if let Ok(post_pull) = pull_once(&pull_ctx) {
-                pulled_items += post_pull.applied;
-                library_version = library_version.max(post_pull.library_version);
-            }
-        }
-        if let Ok(vers) = web_versions(db, USER_LIBRARY) {
-            library_version = library_version.max(vers.pull).max(vers.write);
-        }
-    }
+    let mut entries = run.sync_entries(&my_library, can_write)?;
 
-    // 3. Reconcile attachment files (upload new files, reconcile modified files, download missing),
+    // 2. Reconcile attachment files (upload new files, reconcile modified files, download missing),
     //    as far as the attachment files setting allows.
     let mut attachments = AttachmentSync::default();
     let mut files_too_large = 0;
@@ -678,53 +783,10 @@ pub fn run_full_zotero_sync_with_progress(
         }
     }
     if files_access && cfg.files != FilesMode::Off && webdav_error.is_none() {
-        let connection = ConnectionGuard::new(http);
-        let connection_lost = || connection.is_lost();
-        let files_ctx = FilesContext {
-            db,
-            fs: &NativeFs,
-            http: &connection,
-            client: &svc.client,
-            user_id: uid,
-            ref_lib: Some(user_ref(uid)),
-            storage_dir: svc.storage_dir(),
-            file_redirect: FileRedirect::Manual,
-            should_stop: Some(&connection_lost),
-            webdav: webdav_files.as_ref(),
-        };
-        if can_upload {
-            attachments.record(
-                "Upload missing attachments",
-                upload_missing(&files_ctx).map(|(uploaded, failed)| FileCounts {
-                    uploaded,
-                    failed,
-                    ..Default::default()
-                }),
-            );
-        }
-        let mut reconciled_too_large = 0;
-        attachments.record(
-            "Reconcile attachments",
-            reconcile_files(&files_ctx, can_upload).map(|result| {
-                reconciled_too_large += result.too_large;
-                FileCounts {
-                    downloaded: result.downloaded,
-                    uploaded: result.uploaded,
-                    failed: result.failed,
-                }
-            }),
-        );
-        let mut job = FileJob::default();
-        attachments.record(
-            "Download missing attachments",
-            download_missing(&files_ctx, &mut job).map(|()| FileCounts {
-                downloaded: job.done,
-                failed: job.failed,
-                ..Default::default()
-            }),
-        );
-        files_too_large = reconciled_too_large + job.too_large;
-        if connection.is_lost() {
+        let (too_large, server_lost) =
+            run.sync_files(&my_library, webdav_files.as_ref(), can_upload, &mut attachments);
+        files_too_large = too_large;
+        if server_lost {
             if webdav_files.is_some() {
                 webdav_error = Some(
                     "the WebDAV server stopped answering, so the remaining files were left for the next sync"
@@ -742,21 +804,17 @@ pub fn run_full_zotero_sync_with_progress(
     // Other computers learn about files on a WebDAV server from the items' new MD5 and time, which
     // zotero.org would have recorded itself. Unsent ones stay queued for the next sync.
     if webdav_files.is_some() && can_upload && pending_count(db, USER_LIBRARY).unwrap_or(0) > 0 {
-        let sent = push_once(&push_ctx).or_else(|e| {
+        let sent = push_once(&run.push_context(&my_library)).or_else(|e| {
             if !is_precondition_failed(&e) {
                 return Err(e);
             }
-            let pulled = pull_once(&pull_ctx)?;
-            pulled_items += pulled.applied;
-            library_version = library_version.max(pulled.library_version);
-            push_once(&push_ctx)
+            entries.received(&run.pull(&my_library)?);
+            push_once(&run.push_context(&my_library))
         });
         if let Err(e) = sent {
             attachments.phase_errors.push(format!("Report uploaded files to zotero.org: {e}"));
         }
-        if let Ok(versions) = web_versions(db, USER_LIBRARY) {
-            library_version = library_version.max(versions.pull).max(versions.write);
-        }
+        entries.library_version = entries.library_version.max(run.library_version(&my_library));
     }
 
     let webdav_note = webdav_error
@@ -764,7 +822,10 @@ pub fn run_full_zotero_sync_with_progress(
         .map(|e| format!("; not all attachment files were synced: {e}"))
         .unwrap_or_default();
 
-    // 4. Collect any conflicts recorded into `sync_conflicts` during this cycle.
+    let Entries { pulled: pulled_items, pushed: pushed_items, rejected: rejected_writes, first_write_error, library_version } =
+        entries;
+
+    // 3. Collect any conflicts recorded into `sync_conflicts` during this cycle.
     let conflicts = load_sync_conflicts_since(db, before_conflict_id);
 
     let who = status
