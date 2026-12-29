@@ -213,7 +213,7 @@ The first group of the sidebar, **Library**, holds fixed views:
 
 ### Group libraries
 
-If you belong to Zotero groups and [sync with zotero.org](sync.md#group-libraries), a **Group Libraries** group appears in the sidebar. By default it sits below **Library**, **Saved Searches** and **Collections**. Each group is a row with its own collections; click it to list its items, click a collection to list only that collection. Search, tags, the item pane and every view setting work within the selected library, and new items (Add by identifier, from a file, from a link, new item or note) are added to the library you are looking at.
+If you belong to Zotero groups and [sync with zotero.org](sync.md#group-libraries), a **Group Libraries** group appears in the sidebar. By default it sits below **Library**, **Saved Searches** and **Collections**; drag its heading to move it. Each group is a row with its own collections; click it to list its items, click a collection to list only that collection. Search, tags, the item pane and every view setting work within the selected library, and new items (Add by identifier, from a file, from a link, new item or note) are added to the library you are looking at.
 
 Groups where you cannot edit are read-only. Edit actions are hidden or disabled, and fields are locked in the item pane. Anything that still reaches the library, such as a keyboard shortcut, is refused with "is a read-only library".
 

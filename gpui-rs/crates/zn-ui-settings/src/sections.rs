@@ -737,11 +737,19 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         keywords: &["automatic", "tags", "keywords", "filter"],
     },
     SettingMeta {
+        id: "sidebars.order",
+        section: SectionId::Sidebars,
+        group: Some("Left sidebar"),
+        label: "Order of the sections",
+        description: Some("You can also drag a section's heading in the sidebar. Tags stays at the bottom."),
+        keywords: &["order", "move", "reorder", "drag", "group libraries", "saved searches", "sidebar"],
+    },
+    SettingMeta {
         id: "sidebars.reset",
         section: SectionId::Sidebars,
         group: Some("Reset"),
         label: "Reset sidebars",
-        description: Some("Show every sidebar section again and restore default panel widths."),
+        description: Some("Show every sidebar section again, in the default order, and restore default panel widths."),
         keywords: &["reset", "default", "restore", "sidebar"],
     },
     // ---- Layout

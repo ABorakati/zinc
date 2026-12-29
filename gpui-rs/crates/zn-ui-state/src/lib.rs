@@ -4,6 +4,7 @@ pub mod collection_style;
 pub mod demo;
 pub mod item_menu;
 pub mod item_sections;
+pub mod sidebar_sections;
 pub mod locate;
 pub mod menu_layout;
 pub mod read_aloud;
@@ -119,6 +120,9 @@ pub use menu_layout::{
 pub use item_sections::{
     DragSectionPayload, ItemSection, SectionDestination, SectionMove, merge_section_order,
     move_section_before, section_order_to_ids, step_section,
+};
+pub use sidebar_sections::{
+    DragSidebarSectionPayload, SidebarSection, merge_sidebar_order, sidebar_order_to_ids,
 };
 pub use backend::menus_extra::{ExtraAction, ExtraState, GlobalKey, LocateFetchHook, MenuNav, UrlOpenHook};
 pub use shortcuts::{COMMANDS, Chord, CommandDef, ShortcutError, ShortcutRegistry};

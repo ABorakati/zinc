@@ -1,0 +1,132 @@
+//! The sections of the left sidebar: dragging a heading, the arrow keys, the buttons in Settings,
+//! and the saved order.
+
+use gpui::{
+    AppContext as _, Entity, IntoElement as _, Modifiers, MouseButton, TestAppContext,
+    VisualTestContext, point, px, size,
+};
+use zn_base::traits::SqlBackend as _;
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
+use zn_ui_chrome::SidebarView;
+use zn_ui_settings::SettingsView;
+use zn_ui_state::SidebarSection::{self, *};
+use zn_ui_state::{AppState, LibraryView};
+
+const HEADINGS: [(&str, SidebarSection); 4] = [
+    ("sidebar-hdr-library", Library),
+    ("sidebar-hdr-searches", SavedSearches),
+    ("sidebar-hdr-collections", Collections),
+    ("sidebar-hdr-groups", GroupLibraries),
+];
+
+/// A library with one group.
+fn library(name: &str) -> TempLibraryFixture {
+    let fixture = TempLibraryFixture::seeded(name).expect("fixture");
+    fixture
+        .open_db()
+        .expect("open library")
+        .execute(
+            "INSERT INTO libraries(id, type, group_id, name) VALUES(2, 'group', 99, 'Lab group')",
+            &[],
+        )
+        .expect("insert group library");
+    fixture
+}
+
+fn open(fixture: &TempLibraryFixture) -> AppState {
+    AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false).expect("open")
+}
+
+fn state(fixture: &TempLibraryFixture, cx: &mut TestAppContext) -> Entity<AppState> {
+    let app = open(fixture);
+    cx.update(|cx| cx.set_global(app.build_theme_tokens()));
+    cx.new(|_| app)
+}
+
+fn redraw(cx: &mut VisualTestContext) {
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+}
+
+/// The headings in the window, top to bottom.
+fn drawn(cx: &mut VisualTestContext) -> Vec<SidebarSection> {
+    let mut found: Vec<_> = HEADINGS
+        .into_iter()
+        .filter_map(|(id, section)| cx.debug_bounds(id).map(|b| (b.top(), section)))
+        .collect();
+    found.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    found.into_iter().map(|(_, section)| section).collect()
+}
+
+fn drag(cx: &mut VisualTestContext, from: &'static str, to: &'static str) {
+    let (from, to) = (cx.debug_bounds(from).unwrap().center(), cx.debug_bounds(to).unwrap().center());
+    let none = Modifiers::default();
+    cx.simulate_mouse_down(from, MouseButton::Left, none);
+    cx.simulate_mouse_move(from + point(px(0.), px(8.)), MouseButton::Left, none);
+    cx.simulate_mouse_move(to, MouseButton::Left, none);
+    cx.simulate_mouse_up(to, MouseButton::Left, none);
+    redraw(cx);
+}
+
+#[gpui::test]
+fn dragging_a_heading_moves_its_section_and_the_order_is_kept(cx: &mut TestAppContext) {
+    let fixture = library("sidebar-drag");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let state = state(&fixture, cx);
+    let st = state.clone();
+    let (sidebar, cx) = cx.add_window_view(move |_, cx| SidebarView::new(st, cx));
+    cx.simulate_resize(size(px(260.), px(900.)));
+    redraw(cx);
+    assert_eq!(drawn(cx), [Library, SavedSearches, Collections, GroupLibraries]);
+
+    // Up: above the section it is dropped on.
+    drag(cx, "sidebar-hdr-groups", "sidebar-hdr-collections");
+    assert_eq!(drawn(cx), [Library, SavedSearches, GroupLibraries, Collections]);
+    // Down: below it.
+    drag(cx, "sidebar-hdr-library", "sidebar-hdr-groups");
+    assert_eq!(drawn(cx), [SavedSearches, GroupLibraries, Library, Collections]);
+    assert!(cx.read(|cx| state.read(cx).library_section_open), "a drag does not fold the section");
+    assert_eq!(open(&fixture).sidebar_section_order, drawn(cx), "the next start uses the order");
+
+    // The arrow keys follow the order on the screen: My Library now comes after the group.
+    cx.update(|window, cx| window.focus(&gpui::Focusable::focus_handle(sidebar.read(cx), cx), cx));
+    state.update(cx, |st, cx| st.set_view(LibraryView::MyLibrary, cx));
+    redraw(cx);
+    cx.simulate_keystrokes("up");
+    assert_eq!(cx.read(|cx| state.read(cx).library_id), 2);
+}
+
+#[gpui::test]
+fn the_buttons_in_settings_move_a_section_and_reset_restores_the_order(cx: &mut TestAppContext) {
+    let fixture = library("sidebar-settings");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let state = state(&fixture, cx);
+    state.update(cx, |s, cx| s.open_settings(Some("sidebars"), cx));
+    let st = state.clone();
+    let (settings, cx) = cx.add_window_view(move |_, cx| SettingsView::new(st, cx));
+    let mut click = |id: &'static str| {
+        for clicked in [false, true] {
+            cx.run_until_parked();
+            let settings = settings.clone();
+            cx.draw(point(px(0.), px(0.)), size(px(1280.), px(1400.)), move |_, _| {
+                settings.into_element()
+            });
+            if !clicked {
+                let at = cx.debug_bounds(id).expect(id).center();
+                cx.simulate_click(at, Modifiers::default());
+            }
+        }
+        cx.read(|cx| state.read(cx).sidebar_section_order.clone())
+    };
+    assert_eq!(
+        click("settings-sidebar-up-group-libraries"),
+        [Library, SavedSearches, GroupLibraries, Collections]
+    );
+    assert_eq!(
+        click("settings-sidebar-down-library"),
+        [SavedSearches, Library, GroupLibraries, Collections]
+    );
+    // The first one cannot go up.
+    assert_eq!(click("settings-sidebar-up-saved-searches")[0], SavedSearches);
+    assert_eq!(click("settings-sidebars-reset"), SidebarSection::DEFAULT_ORDER);
+}

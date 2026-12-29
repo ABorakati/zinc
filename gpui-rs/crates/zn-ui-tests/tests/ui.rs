@@ -82,6 +82,7 @@ mod review_checklist;
 mod scenarios;
 mod settings_persistence;
 mod shortcut_editing;
+mod sidebar_sections;
 mod stateful_ui_fuzz;
 mod style_preview;
 mod sync_account;

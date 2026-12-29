@@ -4,11 +4,56 @@
 use zn_ui_state::BaseDirMode;
 use zn_engine_ctl::ai_skill::AiSkill;
 use zn_engine_ctl::terminal_command::TerminalCommand;
-use zn_ui_state::{CardDensity, CardTileMode, PdfOpenWith, SyncConflictChoice};
+use zn_ui_state::{CardDensity, CardTileMode, PdfOpenWith, SidebarSection, SyncConflictChoice};
 
 use crate::controls::{choice_dropdown, choice_dropdown_str, setting_row_block};
 
 use super::*;
+
+/// The sections of the left sidebar in their order, with buttons that move each one.
+fn sidebar_order_rows(
+    state: Entity<AppState>,
+    order: &[SidebarSection],
+    theme: &ThemeTokens,
+) -> Div {
+    let mut rows = div().flex().flex_col().w_full().max_w(px(560.));
+    for (place, section) in order.iter().copied().enumerate() {
+        let mover = |name: &str, label: &'static str, icon: &'static str, target: Option<SidebarSection>| {
+            let id = format!("settings-sidebar-{name}-{}", section.id());
+            let selector = id.clone();
+            let control = button(SharedString::from(id), label, Some(icon), ButtonVariant::Ghost, 26., theme)
+                .debug_selector(move || selector);
+            let state = state.clone();
+            match target {
+                Some(target) => control.on_click(move |_ev, _window, cx| {
+                    state.update(cx, |s, cx| s.move_sidebar_section(section, target, cx));
+                }),
+                None => control.opacity(0.4),
+            }
+        };
+        let above = place.checked_sub(1).map(|i| order[i]);
+        let below = order.get(place + 1).copied();
+        rows = rows.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .py(px(4.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(13. * theme.scale))
+                        .text_color(theme.foreground)
+                        .truncate()
+                        .child(section.label()),
+                )
+                .child(mover("up", "Up", "chevron-up", above))
+                .child(mover("down", "Down", "chevron-down", below)),
+        );
+    }
+    rows
+}
 
 /// The command that opens the citation picker, with a button that copies it.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1141,6 +1186,13 @@ impl SettingsView {
                     .into_any_element();
                 setting_row(meta.label, meta.description, last, ctrl, theme)
             }
+            "sidebars.order" => setting_row_block(
+                meta.label,
+                meta.description,
+                last,
+                sidebar_order_rows(state, &snap.sidebar_section_order, theme).into_any_element(),
+                theme,
+            ),
             "sidebars.reset" => {
                 let ctrl = button(
                     "settings-sidebars-reset",
@@ -1150,10 +1202,12 @@ impl SettingsView {
                     28.,
                     theme,
                 )
+                .debug_selector(|| "settings-sidebars-reset".into())
                 .on_click(move |_ev, _window, cx| {
                     state.update(cx, |s, cx| {
                         s.left_open = true;
                         s.right_open = true;
+                        s.sidebar_section_order = SidebarSection::DEFAULT_ORDER.to_vec();
                         s.library_section_open = true;
                         s.collections_section_open = true;
                         s.set_tags_section_open(true, cx);

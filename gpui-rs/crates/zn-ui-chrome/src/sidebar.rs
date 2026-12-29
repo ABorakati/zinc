@@ -7,16 +7,17 @@ use std::rc::Rc;
 #[cfg(not(target_arch = "wasm32"))]
 use gpui::ExternalPaths;
 use gpui::{
-    App, AppContext, ClickEvent, ClickTiming, Context, Entity, FocusHandle, Focusable, FontWeight,
+    App, AppContext, ClickEvent, ClickTiming, Context, Div, Entity, FocusHandle, Focusable, FontWeight,
     Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, Role, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, point, px, relative,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, point, px, relative,
 };
 use zn_ui_state::{
     build_collection_rows, palette_hex, ActiveDialog, AppState, Collection,
     CollectionGroupKey, CollectionHeaderRow, CollectionItemRow, CollectionListRow,
-    CollectionSortKey, CollectionStyleStore, DragCollectionPayload, DragItemsPayload, Library,
-    LibraryView, MenuAction, PopupMenuItem, SavedSearchInfo, TagColor, TagCount,
+    CollectionSortKey, CollectionStyleStore, DragCollectionPayload, DragItemsPayload,
+    DragSidebarSectionPayload, Library, LibraryView, MenuAction, PopupMenuItem, SavedSearchInfo,
+    SidebarSection, TagColor, TagCount,
 };
 use zn_ui_theme::{
     ElasticScroll, ScrollEdges, ScrollInertia, TextInputEvent, ThemeTokens, WhenExt, ZnTextInput,
@@ -61,6 +62,26 @@ pub struct SidebarView {
 impl Focusable for SidebarView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+struct DragSectionGhost(&'static str);
+
+impl Render for DragSectionGhost {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.global::<ThemeTokens>();
+        div()
+            .rounded(px(theme.radius_md))
+            .border_1()
+            .border_color(theme.primary_line)
+            .bg(theme.popover)
+            .px(px(10.))
+            .py(px(5.))
+            .shadow(theme.raised_shadow())
+            .text_size(px(10.5 * theme.scale))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.popover_foreground)
+            .child(self.0)
     }
 }
 
@@ -162,48 +183,53 @@ impl SidebarView {
 
     fn build_nav_targets(&self, st: &AppState) -> Vec<SidebarNavTarget> {
         let mut targets = Vec::new();
-        if st.library_section_open {
-            targets.push(SidebarNavTarget::Special(LibraryView::MyLibrary));
-            targets.push(SidebarNavTarget::Special(LibraryView::Unfiled));
-            targets.push(SidebarNavTarget::Special(LibraryView::Publications));
-            targets.push(SidebarNavTarget::Special(LibraryView::Trash));
-            targets.push(SidebarNavTarget::Special(LibraryView::Duplicates));
-        }
-        if self.searches_section_open {
-            for s in &st.saved_searches {
-                targets.push(SidebarNavTarget::SavedSearch(s.key.clone()));
-            }
-        }
-        if st.collections_section_open {
-            let rows = build_collection_rows(
-                &st.collections,
-                &st.collection_styles,
-                &st.expanded_collections,
-            );
-            // A pinned collection has a second row at the top. Only one of the two may be a
-            // step, or Down from the row above the tree one jumps back up and never passes it.
-            let in_tree: HashSet<&str> = rows
-                .iter()
-                .filter_map(|row| match row {
-                    CollectionListRow::Item(item) if !item.pinned_copy => {
-                        Some(item.col.key.as_str())
+        for section in &st.sidebar_section_order {
+            match section {
+                SidebarSection::Library if st.library_section_open => {
+                    targets.push(SidebarNavTarget::Special(LibraryView::MyLibrary));
+                    targets.push(SidebarNavTarget::Special(LibraryView::Unfiled));
+                    targets.push(SidebarNavTarget::Special(LibraryView::Publications));
+                    targets.push(SidebarNavTarget::Special(LibraryView::Trash));
+                    targets.push(SidebarNavTarget::Special(LibraryView::Duplicates));
+                }
+                SidebarSection::SavedSearches if self.searches_section_open => {
+                    for s in &st.saved_searches {
+                        targets.push(SidebarNavTarget::SavedSearch(s.key.clone()));
                     }
-                    _ => None,
-                })
-                .collect();
-            for row in &rows {
-                if let CollectionListRow::Item(item) = row
-                    && !(item.pinned_copy && in_tree.contains(item.col.key.as_str()))
-                {
-                    targets.push(SidebarNavTarget::Collection(item.col.key.clone()));
                 }
-            }
-        }
-        if self.groups_section_open && st.libraries.len() > 1 {
-            for lib in &st.libraries {
-                if lib.id != 1 && !lib.removed {
-                    targets.push(SidebarNavTarget::GroupLibrary(lib.id));
+                SidebarSection::Collections if st.collections_section_open => {
+                    let rows = build_collection_rows(
+                        &st.collections,
+                        &st.collection_styles,
+                        &st.expanded_collections,
+                    );
+                    // A pinned collection has a second row at the top. Only one of the two may be a
+                    // step, or Down from the row above the tree one jumps back up and never passes it.
+                    let in_tree: HashSet<&str> = rows
+                        .iter()
+                        .filter_map(|row| match row {
+                            CollectionListRow::Item(item) if !item.pinned_copy => {
+                                Some(item.col.key.as_str())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    for row in &rows {
+                        if let CollectionListRow::Item(item) = row
+                            && !(item.pinned_copy && in_tree.contains(item.col.key.as_str()))
+                        {
+                            targets.push(SidebarNavTarget::Collection(item.col.key.clone()));
+                        }
+                    }
                 }
+                SidebarSection::GroupLibraries if self.groups_section_open && st.libraries.len() > 1 => {
+                    for lib in &st.libraries {
+                        if lib.id != 1 && !lib.removed {
+                            targets.push(SidebarNavTarget::GroupLibrary(lib.id));
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         targets
@@ -733,6 +759,7 @@ impl SidebarView {
                 library_id: st.library_id,
                 view: st.view.clone(),
                 selected_views: st.selected_views.clone(),
+                section_order: st.sidebar_section_order.clone(),
                 library_section_open: st.library_section_open,
                 collections_section_open: st.collections_section_open,
                 tags_section_open: st.tags_section_open,
@@ -779,32 +806,49 @@ impl SidebarView {
             .pr(px(4.))
             .pb(px(4.));
 
-        // LIBRARY section
-        scroll_content = scroll_content.child(self.render_library_section(&snap, &theme, cx));
-
-        // SAVED SEARCHES section (always visible so users can create saved searches with +)
-        scroll_content = scroll_content.child(self.render_saved_searches_section(
-            &snap,
-            &theme,
-            cx,
-        ));
-
-        // COLLECTIONS section (16px gap above)
-        scroll_content = scroll_content.child(self.render_collections_section(
-            &snap,
-            &collection_rows,
-            &theme,
-            cx,
-        ));
-
-        // GROUP LIBRARIES section (if more than one library exists)
-        if snap.libraries.len() > 1 && !group_libs.is_empty() {
-            scroll_content = scroll_content.child(self.render_group_libraries_section(
-                &group_libs,
-                &snap,
-                &theme,
-                cx,
-            ));
+        let mut first = true;
+        for (place, section) in snap.section_order.iter().copied().enumerate() {
+            let content = match section {
+                SidebarSection::Library => self.render_library_section(&snap, &theme, cx),
+                // Always visible so users can create saved searches with +.
+                SidebarSection::SavedSearches => {
+                    self.render_saved_searches_section(&snap, &theme, cx)
+                }
+                SidebarSection::Collections => {
+                    self.render_collections_section(&snap, &collection_rows, &theme, cx)
+                }
+                SidebarSection::GroupLibraries if group_libs.is_empty() => continue,
+                SidebarSection::GroupLibraries => {
+                    self.render_group_libraries_section(&group_libs, &snap, &theme, cx)
+                }
+            };
+            let gap = match section {
+                _ if first => 0.,
+                SidebarSection::SavedSearches => 12.,
+                _ => 16.,
+            };
+            first = false;
+            let bar = theme.primary;
+            let order = snap.section_order.clone();
+            scroll_content = scroll_content.child(
+                content
+                    .mt(px(gap))
+                    // A bar on the side where the dragged section will land.
+                    .drag_over::<DragSidebarSectionPayload>(move |style, dragged, _window, _cx| {
+                        match order.iter().position(|s| *s == dragged.0) {
+                            Some(from) if from > place => style.border_t_2().border_color(bar),
+                            Some(from) if from < place => style.border_b_2().border_color(bar),
+                            _ => style,
+                        }
+                    })
+                    .on_drop::<DragSidebarSectionPayload>(cx.listener(
+                        move |this, dragged: &DragSidebarSectionPayload, _window, cx| {
+                            this.state.update(cx, |st, cx| {
+                                st.move_sidebar_section(dragged.0, section, cx);
+                            });
+                        },
+                    )),
+            );
         }
 
         let tags_fraction = (1.0 - snap.collections_fraction).clamp(0.20, 0.75);
@@ -966,10 +1010,11 @@ impl SidebarView {
         snap: &SidebarSnapshot,
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> Div {
         let mut sec = div().flex().flex_col().w_full();
 
-        sec = sec.child(section_header(
+        sec = sec.child(movable_section_header(
+            SidebarSection::Library,
             "sidebar-hdr-library",
             "LIBRARY",
             None,
@@ -1190,11 +1235,11 @@ impl SidebarView {
         snap: &SidebarSnapshot,
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> Div {
         let searches = &snap.saved_searches;
         let hover_bg = with_alpha(theme.foreground, 0.05);
         let accent = theme.accent;
-        let mut sec = div().flex().flex_col().w_full().mt(px(12.));
+        let mut sec = div().flex().flex_col().w_full();
 
         let add_search_btn = div()
             .id("sidebar-new-saved-search-btn")
@@ -1215,7 +1260,8 @@ impl SidebarView {
             .child(icon("plus", 15., theme.muted_foreground))
             .into_any_element();
 
-        sec = sec.child(section_header(
+        sec = sec.child(movable_section_header(
+            SidebarSection::SavedSearches,
             "sidebar-hdr-searches",
             "SAVED SEARCHES",
             None,
@@ -1399,7 +1445,7 @@ impl SidebarView {
         rows: &[CollectionListRow],
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> Div {
         let accent = theme.accent;
         let current_sort = snap.collection_styles.sort;
         let current_group = snap.collection_styles.group;
@@ -1533,7 +1579,7 @@ impl SidebarView {
             .child(add_btn)
             .into_any_element();
 
-        let mut sec = div().flex().flex_col().w_full().mt(px(16.));
+        let mut sec = div().flex().flex_col().w_full();
 
         // Wrap COLLECTIONS header as a drop target for reparenting dragged collections to top level
         sec = sec.child(
@@ -1552,7 +1598,8 @@ impl SidebarView {
                         });
                     },
                 ))
-                .child(section_header(
+                .child(movable_section_header(
+                    SidebarSection::Collections,
                     "sidebar-hdr-collections",
                     "COLLECTIONS",
                     None,
@@ -2168,11 +2215,12 @@ impl SidebarView {
         snap: &SidebarSnapshot,
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> Div {
         let hover_bg = with_alpha(theme.foreground, 0.05);
-        let mut sec = div().flex().flex_col().w_full().mt(px(16.));
+        let mut sec = div().flex().flex_col().w_full();
 
-        sec = sec.child(section_header(
+        sec = sec.child(movable_section_header(
+            SidebarSection::GroupLibraries,
             "sidebar-hdr-groups",
             "GROUP LIBRARIES",
             None,
@@ -2685,7 +2733,9 @@ impl Render for SidebarView {
     }
 }
 
-fn section_header(
+/// The heading of a section that can be dragged to another place in the sidebar.
+fn movable_section_header(
+    section: SidebarSection,
     id: &'static str,
     label: &'static str,
     leading_icon: Option<&'static str>,
@@ -2694,6 +2744,22 @@ fn section_header(
     theme: &ThemeTokens,
     on_toggle: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
+    section_header(id, label, leading_icon, open, action, theme, on_toggle)
+        .debug_selector(move || id.to_owned())
+        .on_drag(DragSidebarSectionPayload(section), move |_, _pos, _window, cx| {
+            cx.new(|_| DragSectionGhost(label))
+        })
+}
+
+fn section_header(
+    id: &'static str,
+    label: &'static str,
+    leading_icon: Option<&'static str>,
+    open: bool,
+    action: Option<gpui::AnyElement>,
+    theme: &ThemeTokens,
+    on_toggle: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> Stateful<Div> {
     let hover_bg = theme.border_soft;
     let glass = theme.glass;
     let mut toggle = div()
@@ -2775,6 +2841,7 @@ struct SidebarSnapshot {
     library_id: i64,
     view: LibraryView,
     selected_views: Vec<(i64, LibraryView)>,
+    section_order: Vec<SidebarSection>,
     library_section_open: bool,
     collections_section_open: bool,
     tags_section_open: bool,
@@ -2813,6 +2880,7 @@ struct SidebarObserveSnapshot {
     library_id: i64,
     view: LibraryView,
     selected_views: Vec<(i64, LibraryView)>,
+    section_order: Vec<SidebarSection>,
     library_section_open: bool,
     collections_section_open: bool,
     tags_section_open: bool,
@@ -2887,6 +2955,7 @@ impl SidebarObserveSnapshot {
             library_id: st.library_id,
             view: st.view.clone(),
             selected_views: st.selected_views.clone(),
+            section_order: st.sidebar_section_order.clone(),
             library_section_open: st.library_section_open,
             collections_section_open: st.collections_section_open,
             tags_section_open: st.tags_section_open,
