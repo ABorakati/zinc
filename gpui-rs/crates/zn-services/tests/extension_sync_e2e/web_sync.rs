@@ -2306,6 +2306,22 @@ fn nothing_is_sent_to_groups_while_sending_is_off() {
 }
 
 #[test]
+fn files_of_groups_are_on_zotero_org_while_my_library_uses_webdav() {
+    let env = with_groups("app-groups-webdav");
+    let config = webdav_config(&env.fake, "secret");
+    assert_eq!(env.sync_with(&config).files_downloaded, 1);
+    let lab = library_of_group(&env, LAB);
+    let folder = env.fixture.dir.join("storage").join("LABNEWF1");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("new.txt"), b"new file").unwrap();
+    create_local_attachment(&env.db, "LABNEWF1", "LABPAPER", lab, "new.txt", &folder.join("new.txt"));
+    let summary = env.sync_with(&config);
+    assert_eq!((summary.files_uploaded, summary.files_failed), (1, 0), "{summary:?}");
+    assert!(env.fake.with(|st| st.groups[&LAB].lib.files.contains_key("LABNEWF1")));
+    assert!(env.fake.log_since(0).iter().all(|l| !l.req.path.contains("/dav/zotero/LAB")));
+}
+
+#[test]
 fn a_group_that_fails_does_not_stop_the_others() {
     let env = with_groups("app-groups-error");
     env.fake.with(|st| {
