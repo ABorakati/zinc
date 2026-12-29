@@ -11,11 +11,13 @@ const SECTION = "attachment-order";
 /** mounted section -> key of its item */
 const shown = new Map();
 
+const compare = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+
 /** What a file is, as far as Zinc's choice of the main file goes. A web link is never the main file. */
 function typeOf(info) {
 	const type = info?.contentType ?? "";
 	if (info?.linkMode === "linked-url") return "link";
-	return ["pdf", "epub", "html"].find((known) => type.includes(known)) ?? type;
+	return type === "application/xhtml+xml" ? "text/html" : type;
 }
 
 /**
@@ -29,7 +31,7 @@ function filesOf(item) {
 	const main = attachments.bestAttachment(item);
 	return files
 		.map((file, i) => ({ ...file, type: main && typeOf(info[i]), added: Math.floor(Date.parse(file.dateAdded) / 1000) }))
-		.sort((a, b) => (b.key === main) - (a.key === main) || a.added - b.added || (a.key < b.key ? -1 : 1));
+		.sort((a, b) => (b.key === main) - (a.key === main) || compare(a.dateAdded, b.dateAdded) || compare(a.key, b.key));
 }
 
 /** New dates that put `files` in this order. A file that is already late enough keeps its date. */
