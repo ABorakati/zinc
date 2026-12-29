@@ -340,8 +340,9 @@ lto = "off"
 codegen-units = 16
 strip = "symbols"
 
-# GPUI 2.3 (the `gpui` 0.3.0 crates), Hayro 0.10 & Citationberg 0.6.1 with Zinc's patches (see third_party/README.md).
+# GPUI 2.3 (the `gpui` 0.3.0 crates), Hayro 0.10, Citationberg 0.6.1 & AccessKit for macOS with Zinc's patches (see third_party/README.md).
 [patch.crates-io]
+accesskit_macos = { path = "third_party/accesskit_macos" }
 citationberg = { path = "third_party/citationberg" }
 gpui = { path = "third_party/gpui" }
 gpui_platform_linux = { path = "third_party/gpui_linux" }

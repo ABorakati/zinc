@@ -314,6 +314,8 @@ pub enum ReaderControlAction {
 
 struct ReaderHostState {
     readers: Vec<ReaderSnapshot>,
+    // A drag temporarily clears get-selection, but the event is not sent until release.
+    selection_before_drag: BTreeMap<String, Value>,
     themes: Vec<ReaderThemeSpec>,
     theme_choice: ReaderThemeChoice,
     actions: VecDeque<ReaderControlAction>,
@@ -323,6 +325,7 @@ impl Default for ReaderHostState {
     fn default() -> Self {
         Self {
             readers: Vec::new(),
+            selection_before_drag: BTreeMap::new(),
             themes: builtin_reader_themes(),
             theme_choice: ReaderThemeChoice::default(),
             actions: VecDeque::new(),
@@ -392,9 +395,11 @@ impl PluginReaderHost {
     }
 
     /// Replaces the live reader snapshots while preserving per-reader runtime fields (page, zoom,
-    /// tool, outline, find state) for tabs that are already tracked.
-    pub fn sync_readers(&self, incoming: Vec<ReaderSnapshot>) {
+    /// tool, outline, find state) for tabs that are already tracked. Returns IDs of native PDF
+    /// readers whose completed selection was lost because the reader closed or changed document.
+    pub fn sync_readers(&self, incoming: Vec<ReaderSnapshot>) -> Vec<String> {
         let mut st = self.lock();
+        let mut cleared = Vec::new();
         let mut existing: BTreeMap<String, ReaderSnapshot> = st
             .readers
             .drain(..)
@@ -440,12 +445,25 @@ impl PluginReaderHost {
                 snap.find_highlight_all = prev.find_highlight_all;
                 snap.find_total = prev.find_total;
                 snap.find_index = prev.find_index;
-                if snap.selection.is_none()
-                    && snap.kind == prev.kind
-                    && snap.attachment_key == prev.attachment_key
-                {
-                    // Move the selection rather than copying the selected page text every poll.
-                    snap.selection = prev.selection;
+                let same_document =
+                    snap.kind == prev.kind && snap.attachment_key == prev.attachment_key;
+                if same_document {
+                    // A tab switch interrupts a drag, while a finished selection belongs to
+                    // its own reader and survives switching between tabs.
+                    if prev.selected && !snap.selected
+                        && st.selection_before_drag.remove(&snap.id).is_some()
+                    {
+                        cleared.push(snap.id.clone());
+                    }
+                    if snap.selection.is_none() {
+                        // Move the selection rather than copying the selected page text every poll.
+                        snap.selection = prev.selection;
+                    }
+                } else {
+                    let before_drag = st.selection_before_drag.remove(&snap.id);
+                    if prev.kind == "pdf" && (prev.selection.is_some() || before_drag.is_some()) {
+                        cleared.push(snap.id.clone());
+                    }
                 }
                 if snap.outline.is_empty() {
                     snap.outline = prev.outline.clone();
@@ -459,6 +477,45 @@ impl PluginReaderHost {
             }
             st.readers.push(snap);
         }
+        for (id, reader) in existing {
+            let before_drag = st.selection_before_drag.remove(&id);
+            if reader.kind == "pdf" && (reader.selection.is_some() || before_drag.is_some()) {
+                cleared.push(id);
+            }
+        }
+        cleared
+    }
+
+    /// A pointer press invalidates the readable selection immediately, but keeps its last
+    /// completed value for comparison when the gesture finishes. No event while dragging.
+    pub fn begin_pdf_selection(&self, reader_id: &str) {
+        let mut st = self.lock();
+        let previous = st
+            .readers
+            .iter_mut()
+            .find(|r| r.id == reader_id && r.kind == "pdf")
+            .and_then(|r| r.selection.take());
+        if let Some(previous) = previous {
+            st.selection_before_drag
+                .entry(reader_id.to_owned())
+                .or_insert(previous);
+        }
+    }
+
+    /// Sets the completed native PDF selection; returns true exactly when it changed.
+    pub fn set_pdf_selection(&self, reader_id: &str, selection: Option<Value>) -> bool {
+        let mut st = self.lock();
+        let before_drag = st.selection_before_drag.remove(reader_id);
+        let Some(reader) = st
+            .readers
+            .iter_mut()
+            .find(|r| r.id == reader_id && r.kind == "pdf")
+        else {
+            return false;
+        };
+        let changed = before_drag.as_ref().or(reader.selection.as_ref()) != selection.as_ref();
+        reader.selection = selection;
+        changed
     }
 
     /// Updates a single tracked reader snapshot in place (called by the active PDF/EPUB view).

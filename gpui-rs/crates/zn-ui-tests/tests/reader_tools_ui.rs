@@ -292,6 +292,125 @@ fn plugin_reads_completed_pdf_selection_and_not_stale_text(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn plugin_selection_events_follow_completed_native_pdf_gestures(cx: &mut TestAppContext) {
+    use serde_json::{Value, json};
+    use zn_wasm_runtime::{PluginEvent, dispatch_reader_import};
+
+    let mut rig = open(cx, "reader-plugin-selection-events");
+    rig.state.update(rig.cx, |st, cx| {
+        st.open_attachment_tab(ATT, "Sample Article", seed_keys::ITEM_LANCET, cx);
+        st.sync_plugin_reader_state();
+    });
+    let (host, bus) = rig.cx.read(|cx| {
+        let state = rig.state.read(cx);
+        (state.plugin_reader_host().expect("reader host"),
+         state.plugin_event_bus().expect("event bus"))
+    });
+    // The real app pump is not wired in this reader fixture: inspect the same queued events
+    // that the off-thread dispatcher will use, with no guest code or timers involved.
+    bus.lock().unwrap().subscribe_reader("probe", vec!["selection-changed".into()]);
+    bus.lock().unwrap().subscribe_reader("other", vec!["page-changed".into()]);
+    let observed = || bus.lock().unwrap().take_queued();
+    let selection = || {
+        dispatch_reader_import(
+            &host,
+            "probe",
+            "get-selection",
+            &[json!(ATT)],
+            &|cap| cap == "reader.read",
+        )
+        .expect("reader selection")
+        .expect("reader import")
+    };
+    let event = |selection| PluginEvent::ReaderEvent {
+        kind: "selection-changed".into(),
+        event: json!({"tag": "selection-changed", "val": {
+            "reader": ATT,
+            "selection": selection,
+        }}),
+    };
+    assert!(observed().is_empty());
+    let (a, b) = (rig.on_page(0.145, 0.095), rig.on_page(0.255, 0.095));
+    rig.press(a, MouseButton::Left);
+    rig.cx.simulate_mouse_move(b, MouseButton::Left, Modifiers::default());
+    rig.draw();
+    assert!(observed().is_empty(), "no event while the pointer moves");
+    assert_eq!(selection(), Value::Null);
+    rig.release(b);
+    let selected = selection();
+    assert_eq!(selected["text"], "Deep learning");
+    let completed = observed();
+    assert_eq!(completed, vec![event(selected.clone())]);
+    let deliveries = bus.lock().unwrap().deliveries(&completed[0]);
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].plugin, "probe");
+    assert_eq!(deliveries[0].callback(), "reader-events.on-reader-event");
+    assert_eq!(deliveries[0].args, vec![json!({
+        "tag": "selection-changed", "val": {"reader": ATT, "selection": selected.clone()}
+    })]);
+
+    // The old selection is unreadable during a replacement gesture. Releasing over exactly
+    // the same words must not dispatch a transient clear followed by a duplicate selection.
+    rig.press(b, MouseButton::Left);
+    rig.cx.simulate_mouse_move(a, MouseButton::Left, Modifiers::default());
+    rig.draw();
+    assert_eq!(selection(), Value::Null);
+    assert!(observed().is_empty(), "no transient clear during drag");
+    rig.release(a);
+    assert_eq!(selection(), selected);
+    assert!(observed().is_empty(), "same completed selection is not a change");
+
+    rig.cx.simulate_keystrokes("escape");
+    rig.draw();
+    assert_eq!(observed(), vec![event(Value::Null)]);
+    rig.cx.simulate_keystrokes("escape");
+    rig.draw();
+    assert!(observed().is_empty(), "duplicate clear is not a change");
+
+    // Highlight also dispatches completed native text, without saving an annotation.
+    let highlight = rig.bounds("reader-tool-hl").center();
+    rig.click(highlight);
+    let original_annotations = rig.cx.read(|cx| rig.reader.read(cx).annotations_for_test()).len();
+    rig.drag(a, b);
+    let highlighted = selection();
+    assert_eq!(highlighted["text"], "Deep learning");
+    assert_eq!(observed(), vec![event(highlighted)]);
+    assert_eq!(rig.cx.read(|cx| rig.reader.read(cx).annotations_for_test()).len(), original_annotations);
+    rig.cx.simulate_keystrokes("escape");
+    rig.draw();
+    assert_eq!(observed(), vec![event(Value::Null)]);
+    rig.click(highlight);
+
+    rig.drag(a, b);
+    assert_eq!(observed(), vec![event(selected.clone())]);
+    rig.state.update(rig.cx, |st, cx| {
+        st.open_attachment_tab(seed_keys::ATT_ARABIC_PDF, "Other PDF", seed_keys::ITEM_LANCET, cx);
+        st.sync_plugin_reader_state();
+        st.open_attachment_tab(ATT, "Sample Article", seed_keys::ITEM_LANCET, cx);
+        st.sync_plugin_reader_state();
+    });
+    assert_eq!(selection(), selected);
+    assert!(observed().is_empty(), "switching tabs preserves their own selections");
+
+    rig.reader.update(rig.cx, |view, cx| view.set_reading_view(true, cx));
+    assert_eq!(observed(), vec![event(Value::Null)]);
+    rig.reader.update(rig.cx, |view, cx| view.set_reading_view(false, cx));
+    rig.draw();
+    let (a, b) = (rig.on_page(0.145, 0.095), rig.on_page(0.255, 0.095));
+    rig.drag(a, b);
+    assert_eq!(observed(), vec![event(selection())]);
+    // Closing a reader drops the cached selection even if a replacement drag was interrupted.
+    rig.press(a, MouseButton::Left);
+    assert!(observed().is_empty());
+    rig.state.update(rig.cx, |st, cx| {
+        st.close_reader_tab(ATT, cx);
+        st.sync_plugin_reader_state();
+    });
+    assert_eq!(observed(), vec![event(Value::Null)]);
+    assert!(observed().is_empty());
+}
+
+#[gpui::test]
 fn plugin_never_receives_synthetic_text_for_a_blank_pdf(cx: &mut TestAppContext) {
     use serde_json::{Value, json};
     use zn_wasm_runtime::dispatch_reader_import;
@@ -317,6 +436,8 @@ fn plugin_never_receives_synthetic_text_for_a_blank_pdf(cx: &mut TestAppContext)
         .expect("reader selection")
         .expect("reader import")
     };
+    let bus = rig.cx.read(|cx| rig.state.read(cx).plugin_event_bus().expect("event bus"));
+    bus.lock().unwrap().subscribe_reader("probe", vec!["selection-changed".into()]);
     let (a, b) = (rig.on_page(0.20, 0.30), rig.on_page(0.50, 0.50));
     rig.drag(a, b);
     assert_eq!(selection(), Value::Null, "Selected region is not PDF text");
@@ -324,6 +445,7 @@ fn plugin_never_receives_synthetic_text_for_a_blank_pdf(cx: &mut TestAppContext)
     rig.click(highlight);
     rig.click(b);
     assert_eq!(selection(), Value::Null, "Passage on page is not PDF text");
+    assert!(bus.lock().unwrap().take_queued().is_empty(), "no synthetic text events");
 }
 
 #[gpui::test]

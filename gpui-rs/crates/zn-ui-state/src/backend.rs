@@ -313,6 +313,9 @@ pub struct AppState {
     pub ai_chat: crate::types::AiChatPrefs,
     #[cfg(not(target_arch = "wasm32"))]
     plugin_reader_host: zn_wasm_runtime::PluginReaderHost,
+    /// Event bus of the current runtime, separately locked so pointer input never waits for guest code.
+    #[cfg(not(target_arch = "wasm32"))]
+    plugin_reader_event_bus: Arc<Mutex<zn_wasm_runtime::PluginEventBus>>,
     /// Wakes the event pump, whichever `plugin_host` raises it.
     #[cfg(not(target_arch = "wasm32"))]
     plugin_pump_signal: Arc<zn_wasm_runtime::PumpSignal>,
@@ -905,6 +908,7 @@ impl Drop for AppState {
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) struct BgServicesReady {
     plugin_host: Arc<Mutex<PluginHostRuntime>>,
+    plugin_reader_event_bus: Arc<Mutex<zn_wasm_runtime::PluginEventBus>>,
     services: ServicesManager,
 }
 
@@ -1458,13 +1462,19 @@ impl AppState {
                 ph.set_host_context(plugin_context);
                 (Arc::new(Mutex::new(ph)), ServicesManager::new())
             } else {
+                let mut svcs = ServicesManager::new();
+                #[cfg(not(target_arch = "wasm32"))]
+                let plugin_context = {
+                    let mut context = plugin_context;
+                    context.library_writes = svcs.share_db_self_write_state().plugin_writes();
+                    context
+                };
                 let mut ph = PluginHostRuntime::discover();
                 ph.set_host_context(plugin_context);
                 let _ = ph.start_enabled_plugins();
                 // File types that plugins open in the reader (DjVu, ...), kept current from now on.
                 ph.publish_document_formats();
                 let ph_arc = Arc::new(Mutex::new(ph));
-                let mut svcs = ServicesManager::new();
                 svcs.set_plugin_mcp_bridge(Some(make_plugin_mcp_bridge(Arc::clone(&ph_arc))));
                 #[cfg(not(target_arch = "wasm32"))]
                 svcs.set_page_resolver(Some(Arc::new(
@@ -1528,9 +1538,13 @@ impl AppState {
             prefs.graphics_mode != GraphicsMode::Cpu && prefs.onnx_gpu,
         );
         #[cfg(not(target_arch = "wasm32"))]
-        let (plugin_reader_host, plugin_pump_signal) = {
+        let (plugin_reader_host, plugin_reader_event_bus, plugin_pump_signal) = {
             let host = plugin_host.lock().unwrap_or_else(|e| e.into_inner());
-            (host.plugin_reader_host(), host.pump_signal())
+            (
+                host.plugin_reader_host(),
+                host.event_bus(),
+                host.pump_signal(),
+            )
         };
         #[cfg(not(target_arch = "wasm32"))]
         let window_news = Arc::<WakeSignal>::default();
@@ -1560,6 +1574,8 @@ impl AppState {
             ai_chat: prefs.ai_chat.clone(),
             #[cfg(not(target_arch = "wasm32"))]
             plugin_reader_host,
+            #[cfg(not(target_arch = "wasm32"))]
+            plugin_reader_event_bus,
             #[cfg(not(target_arch = "wasm32"))]
             plugin_pump_signal,
             #[cfg(not(target_arch = "wasm32"))]
@@ -2820,15 +2836,18 @@ impl AppState {
                 ph.set_pump_signal(pump_signal);
                 ph.plugin_ui_host()
                     .tell_with(Some(Arc::clone(&window_news)));
-                ph.set_host_context(build_plugin_host_context(
+                let mut plugin_context = build_plugin_host_context(
                     &db_path,
                     is_demo,
                     attachments_base_dir.as_deref(),
                     Arc::clone(&cite_runtime),
-                ));
+                );
+                plugin_context.library_writes = db_self_write_state.plugin_writes();
+                ph.set_host_context(plugin_context);
                 let _ = ph.start_enabled_plugins();
                 // File types that plugins open in the reader (DjVu, ...), kept current from now on.
                 ph.publish_document_formats();
+                let plugin_reader_event_bus = ph.event_bus();
                 let plugin_host = Arc::new(Mutex::new(ph));
                 let mut services = ServicesManager::new();
                 services.attach_db_self_write_state(db_self_write_state);
@@ -2844,6 +2863,7 @@ impl AppState {
                 }
                 let _ = tx.send(BgServicesReady {
                     plugin_host,
+                    plugin_reader_event_bus,
                     services,
                 });
             });
@@ -2865,6 +2885,7 @@ impl AppState {
                 self.sync_research_bridge_to_host();
                 // The setting can have changed while this host was made.
                 self.sync_linked_base_dir_to_plugins();
+                self.plugin_reader_event_bus = ready.plugin_reader_event_bus;
                 // Its plugins may have set timers while the pump still served the old host.
                 self.plugin_pump_signal.raise();
                 self.services = ready.services;
@@ -6278,8 +6299,12 @@ impl AppState {
 
         // 2. Check outside-DB-change file watcher.
         if !self.is_standalone_bib() && self.services.external_db_changed() {
+            // Asked now: a change during the reload can say something else.
+            let outside = self.services.db_changed_outside();
             self.reload_changed_library(cx);
-            self.toast("Library updated externally", None, ToastKind::Info, cx);
+            if outside {
+                self.toast("Library updated externally", None, ToastKind::Info, cx);
+            }
         }
 
         // 3. Sync interactive conflict queue.
@@ -9119,6 +9144,7 @@ mod tests {
                         id: "refresh".into(),
                         label: "Refresh".into(),
                         primary: true,
+                        disabled: true,
                     },
                 ],
             },
@@ -9127,6 +9153,7 @@ mod tests {
         let parsed_val: Value = serde_json::from_str(&raw).expect("valid JSON");
         assert_eq!(parsed_val["root"]["direction"], "row");
         assert_eq!(parsed_val["root"]["children"][1]["look"], "primary");
+        assert_eq!(parsed_val["root"]["children"][1]["disabled"], true);
 
         let roundtrip: PluginUiTree =
             serde_json::from_str(&raw).expect("roundtrips to PluginUiTree");

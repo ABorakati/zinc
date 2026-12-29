@@ -117,12 +117,24 @@ impl AppState {
     }
 
     /// A reader event, already shaped as the WIT `reader-event` variant
-    /// (`events.on-reader-event`); the reader owns that record.
+    /// (`reader-events.on-reader-event`); the reader owns that record. Queue it through
+    /// the current event bus without taking the runtime lock or running guest code here.
     pub fn notify_plugin_reader_event(&self, kind: &str, event: Value) {
-        self.dispatch_plugin_event(PluginEvent::ReaderEvent {
-            kind: kind.to_owned(),
-            event,
-        });
+        if let Ok(mut bus) = self.plugin_reader_event_bus.lock() {
+            bus.enqueue_reader_event(kind, event);
+        }
+    }
+
+    /// Publishes the completed native PDF selection or its explicit clear, using the same
+    /// selection record and geometry as reader.get-selection.
+    pub fn notify_plugin_pdf_selection(&self, reader_id: &str, selection: Option<Value>) {
+        self.notify_plugin_reader_event(
+            "selection-changed",
+            json!({
+                "tag": "selection-changed",
+                "val": { "reader": reader_id, "selection": selection },
+            }),
+        );
     }
 
     /// Fires the plugin timers due at `now_ms` and the events their imports queued.
@@ -362,7 +374,7 @@ impl AppState {
             payload: merged_payload,
         };
         let plugin_id_owned = plugin_id.to_owned();
-        let action_id_owned = action_id.to_owned();
+        let plugin_name = self.plugins.plugins.iter().find(|p| p.id == plugin_id).map_or_else(|| plugin_id.to_owned(), |p| p.name.clone());
         let host = Arc::clone(&self.plugin_host);
 
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
@@ -389,16 +401,10 @@ impl AppState {
                                 body: serialized,
                             });
                         }
-                        st.toast(
-                            format!("Plugin action: {action_id_owned}"),
-                            Some(format!("Updated {}", tree.title)),
-                            ToastKind::Success,
-                            cx,
-                        );
                     }
                     Err(err) => {
                         st.toast(
-                            format!("Plugin action failed: {action_id_owned}"),
+                            format!("{plugin_name} did not finish"),
                             Some(err),
                             ToastKind::Error,
                             cx,
@@ -564,5 +570,62 @@ impl AppState {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use gpui::{AppContext as _, TestAppContext};
+    use std::time::Duration;
+    use zn_base::traits::SqlBackend as _;
+    use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
+
+    /// The list shows what a plugin changed, and nothing says that another program changed the library.
+    #[gpui::test]
+    fn a_change_by_a_plugin_is_not_an_outside_change(cx: &mut TestAppContext) {
+        let fixture = TempLibraryFixture::seeded("plugin-change").expect("seed fixture");
+        let _guard = EnvIsolationGuard::enter(Some(&fixture));
+        cx.executor().allow_parking();
+        cx.set_global(zn_ui_theme::ThemeTokens::default());
+        let state = cx.update(|cx| cx.new(|_| AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false).expect("open the library")));
+        // Zinc changes the library itself after the start and after it loaded the list again. A change at the same
+        // moment counts as its own, so the test waits until that is over.
+        let settle = |cx: &mut TestAppContext| {
+            let started = std::time::Instant::now();
+            while started.elapsed() < zn_services::DEFAULT_POLL_INTERVAL + Duration::from_millis(700) {
+                state.update(cx, |st, cx| st.poll_service_events(cx));
+                cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        // Waits until `done`, and gives the messages.
+        let wait = |cx: &mut TestAppContext, done: fn(&AppState) -> bool| {
+            let started = std::time::Instant::now();
+            while !state.read_with(cx, |st, _| done(st)) {
+                assert!(started.elapsed() < Duration::from_secs(30), "nothing happened");
+                std::thread::sleep(Duration::from_millis(50));
+                state.update(cx, |st, cx| st.poll_service_events(cx));
+                cx.run_until_parked();
+            }
+            state.read_with(cx, |st, _| st.toasts.iter().map(|t| t.title.to_string()).collect::<Vec<_>>())
+        };
+
+        settle(cx);
+        let plugins = state.read_with(cx, |st, _| st.plugin_host.lock().unwrap().host_context()).expect("the library of the plugins");
+        plugins
+            .with_db(true, |db| {
+                db.execute("UPDATE items SET title = 'Changed by a plugin' WHERE item_type = 'journalArticle'", &[]).expect("a plugin's change");
+                Ok(())
+            })
+            .expect("open the library");
+        let changed = |st: &AppState| st.items.iter().any(|it| it.title == "Changed by a plugin");
+        wait(cx, changed);
+        settle(cx);
+        assert_eq!(wait(cx, changed), Vec::<String>::new());
+
+        let other = fixture.open_db().expect("second connection");
+        other.execute("UPDATE items SET year = year", &[]).expect("outside change");
+        assert_eq!(wait(cx, |st| !st.toasts.is_empty()), ["Library updated externally"]);
     }
 }

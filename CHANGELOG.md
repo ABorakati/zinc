@@ -18,6 +18,8 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **Buttons of plugins (#94, @alberti42):** after a click on a button or a menu entry of a plugin, Zinc no longer shows a message with internal names, such as "Plugin action: refresh", or says "Library updated externally". A message now appears only when something went wrong. Buttons that a plugin turns off are greyed out.
+- **No more crash when a window closes on a Mac (#97, @alberti42):** Zinc could quit unexpectedly when one of its windows closed: at the first start with a new library, when the small window with the progress went away, or when the citation picker closed after **Cite Quote**.
 - **Undo while you type (#90, @alberti42):** `Cmd+Z` (`Ctrl+Z` on Windows and Linux) now takes back your last change in a text field, and `Cmd+Shift+Z` (`Ctrl+Y`) brings it back. Before, these keys did nothing there.
 - **Editing keys in text fields (#90, @alberti42):** on a Mac, `Cmd` or `Option` with the arrow keys, `Ctrl+A`, `Ctrl+E`, `Ctrl+D` and the other usual keys now work, also with `Shift` to select. `Ctrl+A` selected everything before and now goes to the start of the line; `Cmd+A` selects everything. On Windows and Linux, `Ctrl` with the arrow keys moves by word, and `Shift+Home` and `Shift+End` select.
 - **Long text in a field (#90, @alberti42):** when you edit a long title or web address, the text now moves with the cursor. Before, the cursor left the field and you typed without seeing it.

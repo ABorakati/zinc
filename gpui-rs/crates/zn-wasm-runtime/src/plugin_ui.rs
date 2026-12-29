@@ -653,6 +653,9 @@ pub enum PluginUiNode {
         id: String,
         label: String,
         primary: bool,
+        /// Greyed out: a click does nothing.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        disabled: bool,
     },
     KeyValue {
         label: String,
@@ -798,11 +801,12 @@ impl PluginUiNode {
                 }
                 Value::Object(obj)
             }
-            PluginUiNode::Button { id, label, primary } => json!({
+            PluginUiNode::Button { id, label, primary, disabled } => json!({
                 "type": "button",
                 "key": id,
                 "label": label,
                 "look": if *primary { "primary" } else { "standard" },
+                "disabled": disabled,
                 "on": { "press": id },
             }),
             PluginUiNode::KeyValue { label, value } => json!({
@@ -1041,7 +1045,8 @@ impl PluginUiNode {
                     .and_then(Value::as_str)
                     .is_some_and(|l| l == "primary")
                     || obj.get("primary").and_then(Value::as_bool).unwrap_or(false);
-                Some(PluginUiNode::Button { id, label, primary })
+                let disabled = obj.get("disabled").and_then(Value::as_bool).unwrap_or(false);
+                Some(PluginUiNode::Button { id, label, primary, disabled })
             }
             "checkbox" | "switch" => {
                 let id = extract_wit_control_id(obj, &["change", "toggle"], kind);
@@ -1430,11 +1435,13 @@ pub(crate) fn build_manifest_fallback_tree(
                 id: "refresh".to_owned(),
                 label: "Refresh".to_owned(),
                 primary: true,
+                disabled: false,
             },
             PluginUiNode::Button {
                 id: "reset_prefs".to_owned(),
                 label: "Reset Defaults".to_owned(),
                 primary: false,
+                disabled: false,
             },
         ],
     });
@@ -1493,7 +1500,7 @@ mod tests {
                 "style": { "direction": "row", "gap": 2 },
                 "children": [
                     { "type": "text", "key": "count", "text": "42 words" },
-                    { "type": "button", "key": "btn", "label": "Recount", "on": { "press": "recount" } }
+                    { "type": "button", "key": "btn", "label": "Recount", "disabled": true, "on": { "press": "recount" } }
                 ]
             }),
         };
@@ -1525,7 +1532,8 @@ mod tests {
                     PluginUiNode::Button {
                         id: "recount".to_owned(),
                         label: "Recount".to_owned(),
-                        primary: false
+                        primary: false,
+                        disabled: true,
                     }
                 );
             }
@@ -1605,6 +1613,7 @@ mod tests {
                         id: "recount".to_owned(),
                         label: "Recount".to_owned(),
                         primary: true,
+                        disabled: true,
                     },
                 ],
             },
