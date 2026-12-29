@@ -102,8 +102,9 @@ static APP_IN_FOCUS: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
 pub(crate) static FOCUS_IN_TESTS: Mutex<()> = Mutex::new(());
 
-pub fn set_app_in_focus(focused: bool) {
-    APP_IN_FOCUS.store(focused, Ordering::Relaxed);
+/// Returns the value from before.
+pub fn set_app_in_focus(focused: bool) -> bool {
+    APP_IN_FOCUS.swap(focused, Ordering::Relaxed)
 }
 
 fn app_in_focus() -> bool {

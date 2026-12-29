@@ -1439,13 +1439,17 @@ fn wire_main_window(
         zn_wasm_runtime::set_app_in_focus(window.is_window_active());
         cx.observe_window_activation(window, move |_, window, cx| {
             // Later, because the window that takes over may not be active yet.
-            cx.defer(|cx| zn_wasm_runtime::set_app_in_focus(cx.active_window().is_some()));
+            let returned = state.clone();
+            cx.defer(move |cx| {
+                let in_focus = cx.active_window().is_some();
+                let was_in_focus = zn_wasm_runtime::set_app_in_focus(in_focus);
+                if in_focus && !was_in_focus {
+                    returned.update(cx, |s, cx| s.sync_after_return(cx));
+                }
+            });
             if window.is_window_active() {
                 let open = open_main_window_count(cx);
-                state.update(cx, |s, cx| {
-                    s.set_main_windows(open, Some(false));
-                    s.sync_after_return(cx);
-                });
+                state.update(cx, |s, _| s.set_main_windows(open, Some(false)));
             }
         })
         .detach();
