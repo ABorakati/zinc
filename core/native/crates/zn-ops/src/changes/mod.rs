@@ -642,8 +642,14 @@ fn create_item_in_tx(
 /// Set when an item was added, to the second, as Zotero stores it.
 fn set_date_added_in_tx(db: &dyn SqlBackend, key: &str, added: &Value) -> CoreResult<()> {
     let bad = || CoreError::http(400, format!("dateAdded must be a date and time like 2026-01-31T12:00:00Z, not {added}"));
-    let text = added.as_str().filter(|s| s.len() >= 19 && s.as_bytes()[4] == b'-').ok_or_else(bad)?;
-    let rows = db.query_rows("SELECT strftime('%Y-%m-%dT%H:%M:%SZ', ?) AS at", &[SqlValue::Text(text.to_owned())])?;
+    // SQLite takes a time without a time zone for UTC, and 30 February for 2 March: neither is accepted here.
+    let has_zone = |s: &str| s.ends_with('Z') || matches!(s.as_bytes()[s.len() - 6], b'+' | b'-');
+    let text = added.as_str().filter(|s| s.is_ascii() && s.len() >= 20 && has_zone(s)).ok_or_else(bad)?;
+    let day = &text[..10];
+    let rows = db.query_rows(
+        "SELECT strftime('%Y-%m-%dT%H:%M:%SZ', ?1) AS at WHERE strftime('%Y-%m-%d', ?2) = ?2",
+        &[SqlValue::Text(text.to_owned()), SqlValue::Text(day.to_owned())],
+    )?;
     let at = rows.first().and_then(|r| r.get_str("at")).ok_or_else(bad)?;
     db.execute(
         "UPDATE items SET date_added = ?1, data = json_set(data, '$.dateAdded', ?1) WHERE key = ?2",
@@ -1826,7 +1832,8 @@ mod tests {
         }
         // What is not a date and time fails, and changes nothing.
         let before = stored();
-        for bad in [json!("yesterday"), json!("2026-01-31"), json!("2026-13-31T12:00:00Z"), json!(""), json!(7), Value::Null] {
+        let not_dates = ["yesterday", "2026-01-31", "2026-13-31T12:00:00Z", "2026-02-30T12:00:00Z", "2026-01-31T12:00:00", "2026-01-31T12:00:00.123", ""];
+        for bad in not_dates.map(Value::from).into_iter().chain([json!(7), Value::Null]) {
             let err = update(bad.clone()).unwrap_err();
             assert!(err.to_string().contains("dateAdded"), "{bad}: {err}");
             assert_eq!(stored(), before);

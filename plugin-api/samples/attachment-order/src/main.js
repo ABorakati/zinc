@@ -11,6 +11,13 @@ const SECTION = "attachment-order";
 /** mounted section -> key of its item */
 const shown = new Map();
 
+/** What a file is, as far as Zinc's choice of the main file goes. A web link is never the main file. */
+function typeOf(info) {
+	const type = info?.contentType ?? "";
+	if (info?.linkMode === "linked-url") return "link";
+	return ["pdf", "epub", "html"].find((known) => type.includes(known)) ?? type;
+}
+
 /**
  * The files of an item in the order in which Zinc shows them: first its main file, which "Open PDF" opens, then the others by
  * date. The main file is the PDF that was added first; without a PDF, it is an e-book or a saved web page. Without any of
@@ -21,7 +28,7 @@ function filesOf(item) {
 	const info = attachments.getInfo(files.map((f) => f.key));
 	const main = attachments.bestAttachment(item);
 	return files
-		.map((file, i) => ({ ...file, type: main && info[i]?.contentType, added: Math.floor(Date.parse(file.dateAdded) / 1000) }))
+		.map((file, i) => ({ ...file, type: main && typeOf(info[i]), added: Math.floor(Date.parse(file.dateAdded) / 1000) }))
 		.sort((a, b) => (b.key === main) - (a.key === main) || a.added - b.added || (a.key < b.key ? -1 : 1));
 }
 
