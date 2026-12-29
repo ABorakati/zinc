@@ -2273,6 +2273,23 @@ fn the_app_syncs_group_libraries_in_both_directions() {
 }
 
 #[test]
+fn a_file_that_nobody_has_uploaded_is_not_asked_for() {
+    let env = with_groups("app-groups-no-file");
+    env.fake.with(|st| {
+        st.groups.get_mut(&LAB).unwrap().lib.put_item(
+            "LABEMPTY",
+            json!({
+                "itemType": "attachment", "parentItem": "LABPAPER", "linkMode": "imported_file",
+                "contentType": "application/pdf", "filename": "never.pdf", "title": "never.pdf"
+            }),
+        );
+    });
+    let summary = env.sync();
+    assert_eq!((summary.files_downloaded, summary.files_failed), (1, 0), "{summary:?}");
+    assert!(env.fake.log_since(0).iter().all(|l| !l.req.path.contains("LABEMPTY/file")));
+}
+
+#[test]
 fn nothing_is_sent_to_groups_while_sending_is_off() {
     let env = with_groups("app-groups-receive-only");
     let config = ZoteroSyncConfig { push: false, ..sync_config() };

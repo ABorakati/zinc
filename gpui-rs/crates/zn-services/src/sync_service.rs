@@ -2133,7 +2133,7 @@ mod tests {
             ("UPLOADOK", Some(path), None),
             ("UPLOADNO", Some(path), None),
             ("CONFILE1", Some(path), Some("remote-md5")),
-            ("DOWNFAIL", None, None),
+            ("DOWNFAIL", None, Some("remote-md5")),
         ] {
             let data = json!({
                 "itemType": "attachment",
