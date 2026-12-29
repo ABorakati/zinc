@@ -140,6 +140,9 @@ pub struct FullSyncSummary {
     /// The group libraries that could not be synced, and why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub group_errors: Vec<String>,
+    /// The person joined or left a group, or a group has another name or other rights now.
+    #[serde(default)]
+    pub groups_changed: bool,
     /// Local metadata writes zotero.org rejected one by one; they stay queued for the next sync.
     #[serde(default)]
     pub rejected_writes: usize,
@@ -160,6 +163,7 @@ impl FullSyncSummary {
             || self.pushed_items > 0
             || self.files_downloaded > 0
             || !self.conflicts.is_empty()
+            || self.groups_changed
     }
 }
 
@@ -183,6 +187,9 @@ pub struct ImportSummary {
 pub struct SyncConflict {
     pub id: String,
     pub item_key: String,
+    /// The library of the item, which may be deleted in Zinc by now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library_id: Option<i64>,
     pub title: String,
     pub local_modified: String,
     pub remote_modified: String,
@@ -264,6 +271,7 @@ pub fn detect_sync_conflict(
     Some(SyncConflict {
         id: format!("conflict:{item_key}"),
         item_key: item_key.to_owned(),
+        library_id: None,
         title,
         local_modified,
         remote_modified,
@@ -343,6 +351,10 @@ pub fn resolve_conflict(
     resolution: ConflictResolution,
     remote_data: Option<&Map<String, Value>>,
 ) -> Result<SyncConflictResolutionOutcome> {
+    let library = conflict
+        .library_id
+        .or_else(|| library_of_item(db, &conflict.item_key).ok().flatten())
+        .unwrap_or(USER_LIBRARY);
     let existing = get_item_detail(db, &conflict.item_key)
         .map_err(|e| anyhow::anyhow!("failed loading item {}: {e}", conflict.item_key))?;
     let stored = match remote_data {
@@ -417,7 +429,7 @@ pub fn resolve_conflict(
                     create_item(
                         db,
                         &insert_map,
-                        Some(USER_LIBRARY),
+                        Some(library),
                         CreateItemOptions {
                             key: Some(conflict.item_key.clone()),
                             now_iso: None,
@@ -468,7 +480,6 @@ pub fn resolve_conflict(
                 );
             }
 
-            let library = library_of_item(db, &conflict.item_key).ok().flatten().unwrap_or(USER_LIBRARY);
             let created = create_item(
                 db,
                 &copy_map,
@@ -500,6 +511,7 @@ pub fn resolve_conflict(
 #[cfg(not(target_arch = "wasm32"))]
 mod native_impl {
     use super::*;
+    use zn_db::db::libraries::list_libraries;
 
 /// Perform one full two-way Zotero Web API v3 + attachment file sync cycle (validate key,
 /// pull remote changes, push local changes with 412 conflict retry, upload/reconcile/download
@@ -606,7 +618,7 @@ impl SyncRun<'_> {
     /// Gets the changes of `library` from zotero.org, then sends the ones made here if `send` is set.
     fn sync_entries(&self, library: &LibraryRef, send: bool) -> Result<Entries> {
         let mut entries = Entries::default();
-        let pulled = self.pull(library).map_err(|e| anyhow::anyhow!("Zotero Web API pull failed: {e}"))?;
+        let pulled = self.pull(library).context("Zotero Web API pull failed")?;
         entries.received(&pulled);
         if !send || pending_count(self.db, library.id).unwrap_or(0) == 0 {
             return Ok(entries);
@@ -618,11 +630,11 @@ impl SyncRun<'_> {
                 // Server advanced concurrently: pull latest then retry push once.
                 let pulled = self
                     .pull(library)
-                    .map_err(|pe| anyhow::anyhow!("Zotero Web API re-pull after 412 failed: {pe}"))?;
+                    .context("Zotero Web API re-pull after 412 failed")?;
                 entries.received(&pulled);
-                push_once(&push).map_err(|pe| anyhow::anyhow!("Zotero Web API push retry failed: {pe}"))?
+                push_once(&push).context("Zotero Web API push retry failed")?
             }
-            Err(e) => return Err(anyhow::anyhow!("Zotero Web API push failed: {e}")),
+            Err(e) => return Err(e).context("Zotero Web API push failed"),
         };
         entries.pushed = pushed.pushed;
         entries.rejected = pushed.failed;
@@ -707,7 +719,12 @@ pub fn run_full_zotero_sync_with_progress(
         bail!("Zotero API key is required for sync");
     }
 
-    let before_conflict_id = max_conflict_id(db);
+    let mut last_conflict = max_conflict_id(db);
+    let mut conflicts = Vec::new();
+    let mut add_conflicts = |library: i64| {
+        conflicts.extend(load_sync_conflicts_since(db, last_conflict, library));
+        last_conflict = max_conflict_id(db);
+    };
 
     let ks: Arc<dyn KeyStore> = Arc::new(MemoryKeyStore::new(Some(api_key.to_owned())));
     let mut svc = WebSyncService::new(
@@ -758,27 +775,40 @@ pub fn run_full_zotero_sync_with_progress(
     // 1. Pull remote metadata updates, and push local changes when the settings and the API key allow it.
     let can_write = cfg.push && status.account.can_write.unwrap_or(false);
     let mut entries = run.sync_entries(&my_library, can_write)?;
+    add_conflicts(USER_LIBRARY);
 
     // The entries of the groups come before all files, which can take hours. A group that fails stops
     // neither the other groups nor My Library.
     let mut group_errors = Vec::new();
     let mut groups = Vec::new();
+    let groups_before = list_libraries(db, true).ok();
     match svc.discover_groups(db, http).and_then(|()| svc.group_libraries(db)) {
         Ok(found) => {
             for group in found {
                 let Some(group_id) = group.group_id else { continue };
                 let library = group_ref(group.id, group_id);
-                match run.sync_entries(&library, cfg.push && group.editable) {
+                let result = run.sync_entries(&library, cfg.push && group.editable);
+                add_conflicts(group.id);
+                match result {
                     Ok(synced) => {
                         entries.add(synced);
                         groups.push((group, library));
                     }
-                    Err(e) => group_errors.push(format!("{}: {e}", group.name)),
+                    Err(e) => {
+                        let error = e.downcast_ref::<CoreError>();
+                        let reason = error.map_or_else(|| format!("{e:#}"), plain_message);
+                        group_errors.push(format!("{}: {reason}", group.name));
+                        // Without a connection, the other groups would fail too.
+                        if matches!(error, Some(CoreError::Io(_))) {
+                            break;
+                        }
+                    }
                 }
             }
         }
-        Err(e) => group_errors.push(format!("the list of your groups: {e}")),
+        Err(e) => group_errors.push(format!("the list of your groups: {}", plain_message(&e))),
     }
+    let groups_changed = list_libraries(db, true).ok() != groups_before;
 
     // 2. Reconcile attachment files (upload new files, reconcile modified files, download missing),
     //    as far as the attachment files setting allows.
@@ -872,12 +902,17 @@ pub fn run_full_zotero_sync_with_progress(
         .as_ref()
         .map(|e| format!("; not all attachment files were synced: {e}"))
         .unwrap_or_default();
+    let group_note = if group_errors.is_empty() {
+        String::new()
+    } else {
+        format!("; not all group libraries were synced: {}", group_errors.join("; "))
+    };
 
     let Entries { pulled: pulled_items, pushed: pushed_items, rejected: rejected_writes, first_write_error, library_version } =
         entries;
 
     // 3. Collect any conflicts recorded into `sync_conflicts` during this cycle.
-    let conflicts = load_sync_conflicts_since(db, before_conflict_id);
+    add_conflicts(USER_LIBRARY);
 
     let who = status
         .account
@@ -913,7 +948,7 @@ pub fn run_full_zotero_sync_with_progress(
         "Partially synced"
     };
     let message = format!(
-        "{verb} @{who} (v{library_version}): pulled {pulled_items} item(s), pushed {pushed_items} item(s){file_note}{conflict_note}{rejected_note}{webdav_note}"
+        "{verb} @{who} (v{library_version}): pulled {pulled_items} item(s), pushed {pushed_items} item(s){file_note}{conflict_note}{rejected_note}{webdav_note}{group_note}"
     );
 
     Ok(FullSyncSummary {
@@ -928,6 +963,7 @@ pub fn run_full_zotero_sync_with_progress(
         first_write_error,
         webdav_error,
         group_errors,
+        groups_changed,
         conflicts,
         library_version,
         message,
@@ -941,7 +977,7 @@ fn max_conflict_id(db: &dyn SqlBackend) -> i64 {
         .unwrap_or(0)
 }
 
-fn load_sync_conflicts_since(db: &dyn SqlBackend, after_id: i64) -> Vec<SyncConflict> {
+fn load_sync_conflicts_since(db: &dyn SqlBackend, after_id: i64, library: i64) -> Vec<SyncConflict> {
     let Ok(rows) = db.query_rows(
         "SELECT id, type, key, local, remote, resolved, at FROM sync_conflicts WHERE id > ? ORDER BY id ASC",
         &[SqlValue::Integer(after_id)],
@@ -963,7 +999,7 @@ fn load_sync_conflicts_since(db: &dyn SqlBackend, after_id: i64) -> Vec<SyncConf
 
         if let (Some(Value::Object(lmap)), Some(Value::Object(rmap))) = (&local_val, &remote_val) {
             if let Some(conflict) = detect_sync_conflict(&key, lmap, rmap) {
-                out.push(conflict);
+                out.push(SyncConflict { library_id: Some(library), ..conflict });
                 continue;
             }
         }
@@ -1000,6 +1036,7 @@ fn load_sync_conflicts_since(db: &dyn SqlBackend, after_id: i64) -> Vec<SyncConf
         out.push(SyncConflict {
             id: format!("conflict:{key}"),
             item_key: key,
+            library_id: Some(library),
             title,
             local_modified,
             remote_modified,

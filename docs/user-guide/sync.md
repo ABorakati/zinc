@@ -113,7 +113,7 @@ Zinc finds the groups you belong to and syncs each one next to your personal lib
 - **Errors are per group.** One failing group (for example, no access) does not stop the others or your personal library. The message after the sync names the group and the reason.
 - **Local Zotero route.** Sync through a local Zotero data folder still covers My Library only.
 
-Keys are unique across the whole Zinc library. In the rare case that an item or collection in a group has the same key as one in another library here, Zinc skips that object and counts it in the sync result instead of overwriting anything.
+Keys are unique across the whole Zinc library. In the rare case that an item or collection in a group has the same key as one in another library here, Zinc skips that object instead of overwriting anything.
 
 ### Syncing automatically
 

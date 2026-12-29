@@ -1291,6 +1291,7 @@ mod native {
             summary.conflicts.push(SyncConflict {
                 id: "conflict:A".to_owned(),
                 item_key: "A".to_owned(),
+                library_id: None,
                 title: "A".to_owned(),
                 local_modified: String::new(),
                 remote_modified: String::new(),
