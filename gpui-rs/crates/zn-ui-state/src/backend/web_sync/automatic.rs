@@ -53,8 +53,9 @@ pub(super) struct Schedule {
     checked_at: Option<Instant>,
     /// The next sync that does not depend on a change. `None` until the first check.
     next_at: Option<Instant>,
-    /// When the last sync ended. Unlike `Instant`, this clock goes on while a Mac sleeps.
-    ended_at: Option<SystemTime>,
+    /// When the last sync ended, if it succeeded. Unlike `Instant`, this clock goes on while a Mac
+    /// sleeps.
+    synced_at: Option<SystemTime>,
     /// When the latest local change has been left alone for long enough.
     change_at: Option<Instant>,
     /// The newest entry in the queue of unsent changes at the last check.
@@ -99,15 +100,18 @@ impl Schedule {
         reached(self.next_at) || (self.failures == 0 && reached(self.change_at))
     }
 
-    /// The person came back to Zinc, maybe after working on another computer.
+    /// The person came back to Zinc, maybe after working on another computer. The sync at the start,
+    /// and the wait after a sync that failed or was stopped, stay as they are.
     fn returned(&mut self, now: Instant, clock: SystemTime) {
-        let recent = self
-            .ended_at
-            .and_then(|at| clock.duration_since(at).ok())
-            .is_some_and(|since| since < RETURN_INTERVAL);
-        // Before the first check, the sync at the start is still to come.
-        if let Some(next_at) = self.next_at.as_mut().filter(|_| !recent) {
+        let Some(synced_at) = self.synced_at else {
+            return;
+        };
+        if clock.duration_since(synced_at).is_ok_and(|since| since < RETURN_INTERVAL) {
+            return;
+        }
+        if let Some(next_at) = &mut self.next_at {
             *next_at = now.min(*next_at);
+            self.checked_at = None;
         }
     }
 
@@ -269,7 +273,7 @@ impl AppState {
         let (newest, changed) = unsent_changes(&*self.db, started.as_deref());
         let now = cx.background_executor().now();
         self.web_sync.schedule.finished(ending, newest, changed, now);
-        self.web_sync.schedule.ended_at = Some(SystemTime::now());
+        self.web_sync.schedule.synced_at = (ending == Ending::Synced).then(SystemTime::now);
     }
 }
 
@@ -377,22 +381,28 @@ mod tests {
     fn coming_back_starts_a_sync_unless_one_just_ended() {
         let (mut schedule, now) = synced();
         let ended = SystemTime::now();
-        schedule.ended_at = Some(ended);
+        schedule.synced_at = Some(ended);
         schedule.returned(now, ended + RETURN_INTERVAL - SECOND);
         assert!(!schedule.sync_due(now), "the last sync was moments ago");
         // The other clock stands still while the computer sleeps.
         schedule.returned(now, ended + RETURN_INTERVAL);
-        assert!(schedule.sync_due(now));
+        assert!(schedule.check_due(now) && schedule.sync_due(now));
 
         schedule.finished(Ending::Synced, 0, false, now);
-        schedule.ended_at = Some(ended);
         schedule.wait_for_server(PERIOD, now);
         schedule.returned(now, ended + RETURN_INTERVAL);
         assert!(!schedule.sync_due(now), "zotero.org asked for a pause");
 
-        let mut starting = Schedule::default();
-        starting.returned(now, ended);
-        assert!(!starting.sync_due(now), "the sync at the start comes by itself");
+        // The start, a failed sync and a stopped one.
+        for ending in [None, Some(Ending::Failed), Some(Ending::Stopped)] {
+            let mut schedule = Schedule::default();
+            schedule.check_due(now);
+            if let Some(ending) = ending {
+                schedule.finished(ending, 0, false, now);
+            }
+            schedule.returned(now, ended + RETURN_INTERVAL);
+            assert!(!schedule.sync_due(now), "{ending:?}");
+        }
     }
 
     #[test]
