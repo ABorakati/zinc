@@ -1419,6 +1419,10 @@ pub struct PersistedPrefs {
     /// older preference files have no such field.
     #[serde(default)]
     pub item_section_order: Vec<String>,
+    /// Order of the left sidebar's sections (ids, top to bottom). Empty means the default order;
+    /// older preference files have no such field.
+    #[serde(default)]
+    pub sidebar_section_order: Vec<String>,
     /// Ids of the item pane's collapsed sections, sorted. Older preference files have no such field.
     #[serde(default)]
     pub collapsed_itempane_sections: Vec<String>,
@@ -1637,6 +1641,7 @@ impl Default for PersistedPrefs {
             native_note_editor: true,
             shortcut_overrides: Default::default(),
             item_section_order: Vec::new(),
+            sidebar_section_order: Vec::new(),
             collapsed_itempane_sections: Vec::new(),
             lock_preview_scrolling: false,
             show_menubar: false,

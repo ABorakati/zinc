@@ -7,9 +7,12 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ## [Unreleased]
 
 ### Added
+
+- **Your own order for the sidebar (#106, @alberti42):** drag a heading, such as **Group Libraries**, to move that part of the left sidebar up or down. **Settings > Appearance > Sidebars** has **Up** and **Down** buttons for it, and **Reset** restores the default order. Tags stays at the bottom.
 - **Links to papers (#95, @alberti42):** a `zinc://` link in your notes or in another program now selects the paper in Zinc, or opens its PDF at a page or at a highlight. The link can also contain the citation key (`@miller2025`). **Copy Link** in the right-click menu gives you the link of a paper, of one of its files, of a collection or of a saved search, and the link button on the card of a highlight gives you the link of that highlight. Links from Zotero work when you write `zinc` in place of `zotero`.
 
 ### Fixed
+
 - **The arrow back on the preview at the top of the item pane (#100, @alberti42):** when you scroll down on the first page, **‹** is now active and brings you back to the top. Before, it stayed grey. Partway down any other page, it goes to the top of that page first.
 - **Files dropped on a paper (#93, @alberti42):** a file that you drop on the item pane, or on an expanded paper and its attachments in the list, is now attached to that paper. Before, Zinc added it to the library as an item of its own. Dropping a file elsewhere on the list still adds a new item. While you drag, a label says what will happen, such as "Attach to “Paper title”". Files dropped right after a key press are no longer ignored.
 - **Linked files in your own base folder:** with a folder chosen under **Settings > Files & Storage > Linked attachment base directory**, or one set in Zotero, Zinc looked for linked files in another place and could not open them. Opening, previews, **Show File**, plugins and AI Chat now use that folder, and a change works at once.

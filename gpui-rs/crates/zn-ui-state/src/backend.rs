@@ -474,6 +474,8 @@ pub struct AppState {
     pub lock_preview_scrolling: bool,
     /// Order of the item pane's movable sections, top to bottom (all sections, saved with prefs).
     pub item_section_order: Vec<ItemSection>,
+    /// Order of the left sidebar's movable sections, top to bottom (all sections, saved with prefs).
+    pub sidebar_section_order: Vec<crate::sidebar_sections::SidebarSection>,
     /// Which entries the item right-click menu shows at the top level, and their order (saved with prefs).
     pub item_menu: crate::item_menu::ItemMenuLayout,
     /// Sections the window layout shows in panels of their own (kept in step by the app).
@@ -1693,6 +1695,9 @@ impl AppState {
             collapsed_itempane_sections: prefs.collapsed_itempane_sections.iter().cloned().collect(),
             lock_preview_scrolling: prefs.lock_preview_scrolling,
             item_section_order: merge_section_order(&prefs.item_section_order),
+            sidebar_section_order: crate::sidebar_sections::merge_sidebar_order(
+                &prefs.sidebar_section_order,
+            ),
             item_menu: crate::item_menu::ItemMenuLayout::from_prefs(
                 &prefs.item_menu_order,
                 &prefs.item_menu_switches,

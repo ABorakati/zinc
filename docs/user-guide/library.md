@@ -1,6 +1,6 @@
 # Library basics
 
-The main window has three panes: the sidebar on the left (library views, saved searches, collections and tags), the item list in the middle, and the item pane on the right. The two side panes can be hidden from the top bar or from **Settings > General** ("Show the sidebar", "Show the item pane"). Under **Settings > Appearance > [Sidebars](settings.md#sidebars)** you can also choose which groups the sidebar shows and which sections the item pane shows, and in what order.
+The main window has three panes: the sidebar on the left (library views, saved searches, collections and tags), the item list in the middle, and the item pane on the right. The two side panes can be hidden from the top bar or from **Settings > General** ("Show the sidebar", "Show the item pane"). Under **Settings > Appearance > [Sidebars](settings.md#sidebars)** you can also choose the order of the sidebar's groups.
 
 ![The library in the List view: sidebar, item list grouped by year, and the item pane](../screenshots/library-cards-light.png)
 
@@ -240,7 +240,7 @@ The first group of the sidebar, **Library**, holds fixed views:
 
 ### Group libraries
 
-If you belong to Zotero groups and [sync with zotero.org](sync.md#group-libraries), a **Group Libraries** group appears in the sidebar. By default it sits below **Library**, **Saved Searches** and **Collections**. Each group is a row with its own collections; click it to list its items, click a collection to list only that collection. Search, tags, the item pane and every view setting work within the selected library, and new items (Add by identifier, from a file, from a link, new item or note) are added to the library you are looking at.
+If you belong to Zotero groups and [sync with zotero.org](sync.md#group-libraries), a **Group Libraries** group appears in the sidebar. By default it sits below **Library**, **Saved Searches** and **Collections**; drag its heading to move it. Each group is a row with its own collections; click it to list its items, click a collection to list only that collection. Search, tags, the item pane and every view setting work within the selected library, and new items (Add by identifier, from a file, from a link, new item or note) are added to the library you are looking at.
 
 Groups where you cannot edit are read-only. Edit actions are hidden or disabled, and fields are locked in the item pane. Anything that still reaches the library, such as a keyboard shortcut, is refused with "is a read-only library".
 

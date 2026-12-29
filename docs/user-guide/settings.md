@@ -46,15 +46,14 @@ Applied live, with an inline preview showing the item-pane header, a group heade
 
 ### Sidebars
 
-What the left sidebar and the item pane show, and in which order. See [Library basics](library.md). Each part is a row with a switch to show or hide it and up and down buttons to move it. The changes apply at once.
+What the left sidebar shows, and in which order. See [Library basics](library.md). The changes apply at once.
 
 | Setting | What it does | Default / options |
 | --- | --- | --- |
-| Left sidebar | The groups of the left sidebar. Tags is always the last one: you can hide it, but not move it or move another group below it. | Library, Saved Searches, Collections, Group Libraries, Tags (all shown) |
-| Item pane | The sections of the item pane on the right. The tabs under its header follow the same order, and a hidden section loses its tab. | Details, Abstract, Notes, Files, Collections, Tags, Related (all shown) |
-| Reset sidebars (button: **Reset**) | Shows every group and section again, in the default order. | |
+| Left sidebar | The groups of the left sidebar. Switches open and close Library, Collections and Tags. **Up** and **Down** move a group; you can also drag its heading in the sidebar. Tags is always the last one. | Library, Saved Searches, Collections, Group Libraries, Tags (all shown) |
+| Reset sidebars (button: **Reset**) | Opens every group of the left sidebar and every section of the item pane again, in the default order, and restores the default widths. | |
 
-At least one part stays shown on each side. The last shown part cannot be hidden. Saved Searches is a group of its own. It shows whether or not Library is open. Group Libraries appears only when you belong to a group.
+Group Libraries appears only when you belong to a group.
 
 ### Layout
 
