@@ -138,13 +138,13 @@ impl Schedule {
     }
 }
 
-/// The newest change of My Library that is waiting to be sent, 0 for none, and whether one was made
-/// at or after `since`. Groups are left out, because this sync does not send their changes.
+/// The newest change that is waiting to be sent, 0 for none, and whether one was made at or after
+/// `since`. Groups that the person may not edit, or has left, are left out.
 fn unsent_changes(db: &dyn SqlBackend, since: Option<&str>) -> (i64, bool) {
     let since = since.map_or(SqlValue::Null, |at| SqlValue::Text(at.to_owned()));
     let rows = db.query_rows(
         "SELECT coalesce(max(seq), 0) AS newest, coalesce(max(at >= ?), 0) AS changed
-         FROM sync_outbox WHERE library_id = 1",
+         FROM sync_outbox WHERE library_id IN (SELECT id FROM libraries WHERE editable = 1 AND removed = 0)",
         &[since],
     );
     let Ok(rows) = rows else {
@@ -178,7 +178,7 @@ impl AppState {
             return;
         }
         let account = self.zotero_sync_account();
-        if account.settings.push && account.can_write {
+        if account.settings.push && (account.can_write || account.writable_groups > 0) {
             let (newest, _) = unsent_changes(&*self.db, None);
             self.web_sync.schedule.note_changes(newest, now);
         }
@@ -260,6 +260,26 @@ mod tests {
         schedule.check_due(now);
         schedule.finished(Ending::Synced, 0, false, now);
         (schedule, now)
+    }
+
+    #[test]
+    fn a_change_in_a_group_counts_when_it_can_be_sent() {
+        let db = zn_db::db::rusqlite_backend::RusqliteBackend::open_library(":memory:").unwrap();
+        db.execute(
+            "INSERT INTO libraries(id, type, group_id, name, editable, removed)
+             VALUES(2, 'group', 10, 'Lab', 1, 0), (3, 'group', 11, 'Read-only', 0, 0), (4, 'group', 12, 'Left', 1, 1)",
+            &[],
+        )
+        .unwrap();
+        for (library, counts) in [(3, false), (4, false), (2, true), (1, true)] {
+            db.execute("DELETE FROM sync_outbox", &[]).unwrap();
+            db.execute(
+                &format!("INSERT INTO sync_outbox(type, key, op, library_id) VALUES('item', 'ITEM0001', 'upsert', {library})"),
+                &[],
+            )
+            .unwrap();
+            assert_eq!(unsent_changes(&db, None).0 > 0, counts, "library {library}");
+        }
     }
 
     #[test]
