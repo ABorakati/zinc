@@ -1117,8 +1117,10 @@ pub fn build_grounding_preamble(scope: PreambleScope<'_>, allows_proposals: bool
         out.push_str("This session is read-only; do not attempt to edit the library.\n");
     }
     out.push_str(
-        "Cite every claim using the exact citation link returned by the tools: [Short Title](cite:ITEMKEY#L120-L124), [Fig. 2](cite:ITEMKEY#fig=2), [Table 1](cite:ITEMKEY#tbl=1), or [Short Title](cite:ITEMKEY#p=PAGE) (or [Short Title](cite:ITEMKEY) if no locator). Only cite keys listed above or returned by Zinc tools. Put one citation after each claim: for neighbouring lines cite one range (at most 20 lines), and do not repeat a citation within a sentence.\n\nUser question:\n",
+        "Cite every claim using the exact citation link returned by the tools: [Short Title](cite:ITEMKEY#L120-L124), [Fig. 2](cite:ITEMKEY#fig=2), [Table 1](cite:ITEMKEY#tbl=1), or [Short Title](cite:ITEMKEY#p=PAGE) (or [Short Title](cite:ITEMKEY) if no locator). Only cite keys listed above or returned by Zinc tools. Put one citation after each claim: for neighbouring lines cite one range (at most 20 lines), and do not repeat a citation within a sentence.\n\n",
     );
+    out.push_str(zn_chat_ui::widgets::INSTRUCTIONS);
+    out.push_str("\n\nUser question:\n");
     out
 }
 
@@ -1712,6 +1714,7 @@ fn resolve_citations_on_bg(
         let paper_title = item_titles
             .get(&target.item_key)
             .cloned()
+            .or_else(|| papers.get(&target.item_key).map(|p| p.0.clone()).filter(|title| !title.is_empty()))
             .unwrap_or_else(|| target.item_key.clone());
         out.insert(
             uri,
@@ -3384,17 +3387,9 @@ impl ChatController {
             if msg.role != ChatRole::Assistant {
                 continue;
             }
-            for part in msg.markdown.split("](cite:").skip(1) {
-                if let Some(end) = part.find(')') {
-                    let raw = format!("cite:{}", &part[..end]);
-                    if let Some(target) = parse_safe_citation_uri(&raw)
-                        && trusted.allows(&target)
-                    {
-                        let canon = target.canonical_uri();
-                        if !self.citation_previews.contains_key(&canon) && !uris.contains(&canon) {
-                            uris.push(canon);
-                        }
-                    }
+            for canon in zn_chat_ui::rich_markdown::collect_markdown_citation_uris(&msg.markdown, &trusted) {
+                if !self.citation_previews.contains_key(&canon) && !uris.contains(&canon) {
+                    uris.push(canon);
                 }
             }
         }
