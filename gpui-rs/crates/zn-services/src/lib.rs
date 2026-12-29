@@ -868,6 +868,11 @@ impl ServicesManager {
             .is_some_and(DbChangeWatcher::take_changed)
     }
 
+    /// Whether another program had a part in the change that [`Self::external_db_changed`] reported, and not only plugins.
+    pub fn db_changed_outside(&self) -> bool {
+        self.db_watcher.as_ref().is_some_and(DbChangeWatcher::changed_outside)
+    }
+
     /// Whether a change of the library file waits for [`Self::external_db_changed`]. Work that can wait does so, because
     /// its [`Self::begin_db_self_write`] would hide the change.
     #[cfg(not(target_arch = "wasm32"))]

@@ -577,20 +577,29 @@ mod tests {
         cx.executor().allow_parking();
         cx.set_global(zn_ui_theme::ThemeTokens::default());
         let state = cx.update(|cx| cx.new(|_| AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false).expect("open the library")));
-        let poll = |cx: &mut TestAppContext| {
+        // Zinc changes the library itself after the start and after it loaded the list again. A change at the same
+        // moment counts as its own, so the test waits until that is over.
+        let settle = |cx: &mut TestAppContext| {
             let started = std::time::Instant::now();
             while started.elapsed() < zn_services::DEFAULT_POLL_INTERVAL + Duration::from_millis(700) {
                 state.update(cx, |st, cx| st.poll_service_events(cx));
                 cx.run_until_parked();
                 std::thread::sleep(Duration::from_millis(50));
             }
-            state.read_with(cx, |st, _| {
-                let toasts: Vec<String> = st.toasts.iter().map(|t| t.title.to_string()).collect();
-                (toasts, st.items.iter().any(|it| it.title == "Changed by a plugin"))
-            })
         };
-        assert_eq!(poll(cx), (vec![], false));
+        // Waits until `done`, and gives the messages.
+        let wait = |cx: &mut TestAppContext, done: fn(&AppState) -> bool| {
+            let started = std::time::Instant::now();
+            while !state.read_with(cx, |st, _| done(st)) {
+                assert!(started.elapsed() < Duration::from_secs(30), "nothing happened");
+                std::thread::sleep(Duration::from_millis(50));
+                state.update(cx, |st, cx| st.poll_service_events(cx));
+                cx.run_until_parked();
+            }
+            state.read_with(cx, |st, _| st.toasts.iter().map(|t| t.title.to_string()).collect::<Vec<_>>())
+        };
 
+        settle(cx);
         let plugins = state.read_with(cx, |st, _| st.plugin_host.lock().unwrap().host_context()).expect("the library of the plugins");
         plugins
             .with_db(true, |db| {
@@ -598,10 +607,13 @@ mod tests {
                 Ok(())
             })
             .expect("open the library");
-        assert_eq!(poll(cx), (vec![], true));
+        let changed = |st: &AppState| st.items.iter().any(|it| it.title == "Changed by a plugin");
+        wait(cx, changed);
+        settle(cx);
+        assert_eq!(wait(cx, changed), Vec::<String>::new());
 
         let other = fixture.open_db().expect("second connection");
         other.execute("UPDATE items SET year = year", &[]).expect("outside change");
-        assert_eq!(poll(cx).0, ["Library updated externally"]);
+        assert_eq!(wait(cx, |st| !st.toasts.is_empty()), ["Library updated externally"]);
     }
 }
