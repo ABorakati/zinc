@@ -8,6 +8,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 - **The arrow back on the preview at the top of the item pane (#100, @alberti42):** when you scroll down on the first page, **‹** is now active and brings you back to the top. Before, it stayed grey. Partway down any other page, it goes to the top of that page first.
+- **Files dropped on a paper (#93, @alberti42):** a file that you drop on the item pane, or on an expanded paper and its attachments in the list, is now attached to that paper. Before, Zinc added it to the library as an item of its own. Dropping a file elsewhere on the list still adds a new item. While you drag, a label says what will happen, such as "Attach to “Paper title”". Files dropped right after a key press are no longer ignored.
 - **Linked files in your own base folder:** with a folder chosen under **Settings > Files & Storage > Linked attachment base directory**, or one set in Zotero, Zinc looked for linked files in another place and could not open them. Opening, previews, **Show File**, plugins and AI Chat now use that folder, and a change works at once.
 - **Attachments folder in Settings:** it named, and opened, a folder that Zinc does not use. It now shows where the files you add are stored.
 - **Copy text in the reader with the keyboard:** `Ctrl+C` (`Cmd+C` on a Mac) did nothing for text selected in a PDF or in Reading View, and only the **Copy** button worked. It now copies the selected text, whichever annotation tool is on.

@@ -24,6 +24,7 @@ mod dec_settings_integrations;
 mod delete_attachment;
 mod document_format_plugin;
 mod drop_files;
+mod drop_on_attachments;
 mod duplicate_parent_pane;
 mod duplicates_merge;
 mod end_to_end_workflows;

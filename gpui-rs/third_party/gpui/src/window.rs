@@ -6690,7 +6690,11 @@ impl Window {
         let old_modality = self.last_input_modality;
         self.last_input_modality = match &event {
             PlatformInput::KeyDown(_) => InputModality::Keyboard,
-            PlatformInput::MouseMove(_) | PlatformInput::MouseDown(_) => InputModality::Mouse,
+            // Zinc: files dragged in from another program move with the pointer. After a key press they
+            // would find nothing under it, and the drop would be lost.
+            PlatformInput::MouseMove(_) | PlatformInput::MouseDown(_) | PlatformInput::FileDrop(_) => {
+                InputModality::Mouse
+            }
             PlatformInput::Touch(_) => InputModality::Touch,
             _ => self.last_input_modality,
         };

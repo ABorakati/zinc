@@ -171,6 +171,8 @@ pub struct ItemPaneView {
     pub(crate) header_scroll: ScrollHandle,
     pub(crate) header_scrollbar_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     pub(crate) pane_size: Rc<Cell<(f32, f32)>>,
+    /// How many files from the desktop are being dragged over the pane, which attaches them to its paper.
+    file_drag_count: Rc<Cell<usize>>,
     pub(crate) header_splitter_drag: Rc<Cell<Option<(f32, f32)>>>,
     /// The pointer has moved by 2 px or more since the press on the splitter. A mere click changes nothing.
     pub(crate) header_splitter_moved: Rc<Cell<bool>>,
@@ -446,6 +448,7 @@ impl ItemPaneView {
             header_scroll: ScrollHandle::new(),
             header_scrollbar_bounds: Rc::new(RefCell::new(None)),
             pane_size: Rc::new(Cell::new((init_pane_w, 760.0))),
+            file_drag_count: Rc::default(),
             header_splitter_drag: Rc::new(Cell::new(None)),
             header_splitter_moved: Rc::new(Cell::new(false)),
             header_preview_page: 0,
@@ -2849,6 +2852,17 @@ impl ItemPaneView {
         *self.header_scrollbar_bounds.borrow_mut() = None;
         *self.body_scrollbar_bounds.borrow_mut() = None;
 
+        // The paper that takes dropped files. Notes and attachments cannot have attachments.
+        #[cfg(not(target_arch = "wasm32"))]
+        let drop_paper = detail_opt
+            .as_ref()
+            .filter(|detail| multi_count <= 1 && !matches!(data_str(detail, "itemType"), "note" | "attachment"))
+            .map(|detail| (data_str(detail, "key").to_owned(), data_str(detail, "title").to_owned()))
+            .filter(|(key, _)| !key.is_empty());
+        if !cx.has_active_drag() {
+            self.file_drag_count.set(0);
+        }
+
         let content = if let Some(only) = self.only_section {
             // A panel for one section moved out of the item pane.
             match detail_opt {
@@ -3113,7 +3127,7 @@ impl ItemPaneView {
         .absolute()
         .size_full();
 
-        card_surface(&theme)
+        let pane = card_surface(&theme)
             .relative()
             .flex()
             .flex_col()
@@ -3145,7 +3159,41 @@ impl ItemPaneView {
                 }),
             )
             .child(size_probe)
-            .child(content)
+            .child(content);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let pane = pane.when_some(drop_paper, |pane, (paper_key, title)| {
+            let over = Rc::clone(&self.file_drag_count);
+            let label = Some(over.get())
+                .filter(|count| *count > 0)
+                .map(|count| self.state.read(cx).attach_files_label(&title, count));
+            let (drop_bg, drop_border) = (zn_ui_theme::with_alpha(theme.primary, 0.10), theme.primary);
+            pane.on_drag_move::<gpui::ExternalPaths>(move |ev, _window, cx| {
+                let inside = ev.bounds.contains(&ev.event.position);
+                over.set(if inside { ev.drag(cx).paths().len() } else { 0 });
+            })
+            .on_drop::<gpui::ExternalPaths>(cx.listener(move |this, paths: &gpui::ExternalPaths, _window, cx| {
+                let files = paths.paths().to_vec();
+                this.state.update(cx, |s, cx| s.attach_dropped_files(paper_key.clone(), files, cx));
+            }))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(theme.radius_panel_inner()))
+                    .drag_over::<gpui::ExternalPaths>(move |style, _paths, _window, _cx| {
+                        style.bg(drop_bg).border_2().border_color(drop_border)
+                    }),
+            )
+            .children(label.map(|text| zn_ui_theme::file_drop_label(text, &theme)))
+        });
+        pane
+    }
+
+    /// How many files from the desktop are being dragged over the pane. The window around the pane sets it to
+    /// 0 at each move, before the pane notes it again.
+    pub fn file_drag_count(&self) -> Rc<Cell<usize>> {
+        Rc::clone(&self.file_drag_count)
     }
 }
 

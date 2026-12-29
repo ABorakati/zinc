@@ -5189,13 +5189,22 @@ impl ZincApp {
 
             // Files dragged in from the desktop land anywhere in the library view. The selected
             // collection receives them, or the library root for any other view. Drop targets
-            // inside (sidebar rows, the item list) take the files first. The ring is a light
-            // highlight so it does not stack up with theirs.
+            // inside (sidebar rows, the item list, the item pane) take the files first. The ring is
+            // a light highlight so it does not stack up with theirs. It is not drawn while the files
+            // are over the item pane, which attaches them to its paper.
             #[cfg(not(target_arch = "wasm32"))]
             let library_row = {
                 let ring = theme.primary_line;
+                let over_panes: Vec<_> = std::iter::once(&self.item_pane)
+                    .chain(self.section_panes.values())
+                    .map(|pane| pane.read(cx).file_drag_count())
+                    .collect();
+                let over_panes_move = over_panes.clone();
                 library_row
                     .relative()
+                    .on_drag_move::<gpui::ExternalPaths>(move |_, _, _| {
+                        over_panes_move.iter().for_each(|over| over.set(0));
+                    })
                     .on_drop::<gpui::ExternalPaths>(cx.listener(
                         |this, paths: &gpui::ExternalPaths, _window, cx| {
                             let files = paths.paths().to_vec();
@@ -5214,6 +5223,9 @@ impl ZincApp {
                             .inset_0()
                             .rounded(px(theme.radius_panel))
                             .drag_over::<gpui::ExternalPaths>(move |style, _paths, _window, _cx| {
+                                if over_panes.iter().any(|over| over.get() > 0) {
+                                    return style;
+                                }
                                 style.border_2().border_color(ring)
                             }),
                     )
