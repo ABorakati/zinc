@@ -431,6 +431,14 @@ fn normalize_wit_enum(raw: &str) -> String {
 /// call that has to wait, or a failure. The pump sleeps until then.
 pub use zn_base::wake_signal::WakeSignal as PumpSignal;
 
+/// A queued reader event is addressed to the subscription generations active at publication;
+/// other events keep their existing dispatch-time subscription behavior.
+#[derive(Debug)]
+pub(crate) struct QueuedPluginEvent {
+    event: PluginEvent,
+    reader_subscriptions: Option<Vec<u32>>,
+}
+
 /// The event bus: subscriptions, timers, failures and the queue of pending events.
 #[derive(Debug)]
 pub struct PluginEventBus {
@@ -450,7 +458,7 @@ pub struct PluginEventBus {
     next_reader: u32,
     next_host: u32,
     next_seq: u32,
-    pending: VecDeque<PluginEvent>,
+    pending: VecDeque<QueuedPluginEvent>,
     signal: Arc<PumpSignal>,
     /// Plugin id -> why it failed. A failed plugin gets no more deliveries.
     failures: BTreeMap<String, String>,
@@ -801,9 +809,11 @@ impl PluginEventBus {
         }
     }
 
-    /// `reader.subscribe`: reader events of the given kinds (empty means all).
+    /// `reader.subscribe`: replace this plugin's reader event kinds (empty means all).
     pub fn subscribe_reader(&mut self, plugin: &str, kinds: Vec<String>) -> u32 {
         self.register_plugin(plugin);
+        self.reader
+            .retain(|_, subscription| subscription.plugin != plugin);
         let id = self.next_reader;
         self.next_reader = self.next_reader.wrapping_add(1).max(1);
         let seq = self.seq();
@@ -823,6 +833,18 @@ impl PluginEventBus {
             Some(s) if s.plugin == plugin => self.reader.remove(&subscription).is_some(),
             _ => false,
         }
+    }
+
+    /// Revoking reader.read invalidates pending deliveries as well as future subscriptions.
+    pub(crate) fn forget_reader_subscription(&mut self, plugin: &str) {
+        self.reader.retain(|_, s| s.plugin != plugin);
+    }
+
+    /// A queued reader delivery must still belong to the plugin's current subscription.
+    pub fn has_reader_subscription(&self, plugin: &str, subscription: u32) -> bool {
+        self.reader
+            .get(&subscription)
+            .is_some_and(|s| s.plugin == plugin)
     }
 
     /// A host event subscription (`extend.subscribe-events` and its siblings).
@@ -858,10 +880,42 @@ impl PluginEventBus {
             + usize::from(self.hook_observers.contains_key(plugin))
     }
 
+    /// Queues a reader event only if a plugin has subscribed to this kind. No pump wake
+    /// (or queued selection text) when nobody has asked to receive it.
+    pub fn enqueue_reader_event(&mut self, kind: &str, event: Value) {
+        self.enqueue(PluginEvent::ReaderEvent {
+            kind: kind.to_owned(),
+            event,
+        });
+    }
+
     /// Queues an event for the next [`Self::take_queued`] (imports cannot call back into the
     /// guest, so they queue and the pump dispatches).
     pub fn enqueue(&mut self, event: PluginEvent) {
-        self.pending.push_back(event);
+        let reader_subscriptions = if let PluginEvent::ReaderEvent { kind, .. } = &event {
+            let normalized = crate::plugin_ui::normalize_reader_event_kind(kind);
+            let ids: Vec<u32> = self
+                .reader
+                .iter()
+                .filter(|(_, s)| {
+                    s.kinds.is_empty()
+                        || s.kinds.iter().any(|k| {
+                            k == "*" || crate::plugin_ui::normalize_reader_event_kind(k) == normalized
+                        })
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            if ids.is_empty() {
+                return;
+            }
+            Some(ids)
+        } else {
+            None
+        };
+        self.pending.push_back(QueuedPluginEvent {
+            event,
+            reader_subscriptions,
+        });
         self.signal.raise();
     }
 
@@ -884,8 +938,21 @@ impl PluginEventBus {
             .min()
     }
 
+    /// Drain raw events for diagnostics and tests, not plugin delivery.
     pub fn take_queued(&mut self) -> Vec<PluginEvent> {
+        self.pending.drain(..).map(|queued| queued.event).collect()
+    }
+
+    pub(crate) fn take_queued_for_dispatch(&mut self) -> Vec<QueuedPluginEvent> {
         self.pending.drain(..).collect()
+    }
+
+    pub(crate) fn queued_deliveries(&self, queued: &QueuedPluginEvent) -> Vec<Delivery> {
+        let mut deliveries = self.deliveries(&queued.event);
+        if let Some(ids) = &queued.reader_subscriptions {
+            deliveries.retain(|delivery| ids.contains(&delivery.subscription));
+        }
+        deliveries
     }
 
     pub fn queued_len(&self) -> usize {
@@ -1331,6 +1398,26 @@ mod tests {
             event: json!({ "tag": "opened" }),
         });
         assert!(unmatched.is_empty());
+    }
+
+    #[test]
+    fn queued_reader_text_cannot_reach_a_later_subscription() {
+        let mut bus = PluginEventBus::new();
+        let event = json!({"tag": "selection-changed", "val": {"reader": "R1", "selection": null}});
+        bus.subscribe_reader("original", vec!["selection-changed".into()]);
+        bus.subscribe_reader("replaced", vec!["selection-changed".into()]);
+        bus.subscribe_reader("revoked", vec!["selection-changed".into()]);
+        bus.enqueue_reader_event("selection-changed", event.clone());
+        bus.subscribe_reader("new", vec!["selection-changed".into()]);
+        bus.subscribe_reader("replaced", vec!["selection-changed".into()]);
+        bus.forget_reader_subscription("revoked");
+        bus.subscribe_reader("revoked", vec!["selection-changed".into()]);
+        let queued = bus.take_queued_for_dispatch();
+        assert_eq!(queued.len(), 1);
+        let deliveries = bus.queued_deliveries(&queued[0]);
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].plugin, "original");
+        assert_eq!(deliveries[0].args, vec![event]);
     }
 
     #[test]

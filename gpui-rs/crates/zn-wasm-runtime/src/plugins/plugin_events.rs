@@ -333,10 +333,13 @@ impl PluginHostRuntime {
         let deferred = std::mem::take(&mut self.deferred);
         reports.extend(self.run_deliveries(deferred));
         let queued = self
-            .with_event_bus(|bus| bus.take_queued())
+            .with_event_bus(|bus| bus.take_queued_for_dispatch())
             .unwrap_or_default();
         for event in queued {
-            reports.extend(self.dispatch_plugin_event(event));
+            let deliveries = self
+                .with_event_bus(|bus| bus.queued_deliveries(&event))
+                .unwrap_or_default();
+            reports.extend(self.run_deliveries(deliveries));
         }
         reports
     }
@@ -539,7 +542,39 @@ impl PluginHostRuntime {
         reports
     }
 
+    fn waits_for_earlier_reader_event(&self, delivery: &Delivery) -> bool {
+        delivery.iface == "reader-events"
+            && self.deferred.iter().any(|earlier| {
+                earlier.iface == "reader-events"
+                    && earlier.plugin == delivery.plugin
+                    && earlier.subscription == delivery.subscription
+            })
+    }
+
+    // Reader events contain document text. Recheck the live grant and subscription even
+    // if a callback was queued before permission or the subscription changed.
+    fn reader_delivery_allowed(
+        state: &Mutex<SharedImportState>,
+        delivery: &Delivery,
+    ) -> bool {
+        if delivery.iface != "reader-events" {
+            return true;
+        }
+        state.lock().is_ok_and(|st| {
+            InProcessHostDispatcher::check_cap(&st, &delivery.plugin, "reader.read").is_ok()
+                && st.event_bus.lock().is_ok_and(|bus| {
+                    bus.has_reader_subscription(&delivery.plugin, delivery.subscription)
+                })
+        })
+    }
+
     fn run_one_delivery(&mut self, delivery: &Delivery, deadline_ms: u64) -> PluginEventReport {
+        if !Self::reader_delivery_allowed(&self.shared_imports, delivery) {
+            return PluginEventReport::skipped(
+                delivery,
+                "the reader permission or subscription is no longer active",
+            );
+        }
         if let Some(reason) = self
             .with_event_bus(|bus| bus.failure(&delivery.plugin).map(str::to_owned))
             .flatten()
@@ -559,6 +594,10 @@ impl PluginHostRuntime {
         let Some(component) = record.component.clone() else {
             return PluginEventReport::skipped(delivery, "the plugin is not running");
         };
+        if self.waits_for_earlier_reader_event(delivery) {
+            self.defer(delivery);
+            return PluginEventReport::skipped(delivery, "an earlier reader event is waiting");
+        }
         let Some(mut handle) = idle(&component) else {
             // A call of this plugin is waiting for the user. A lifecycle hook cannot be postponed.
             self.defer(delivery);
@@ -705,12 +744,12 @@ impl PluginHostRuntime {
                     .unwrap_or_default(),
             );
             let queued = runtime
-                .with_event_bus(|bus| bus.take_queued())
+                .with_event_bus(|bus| bus.take_queued_for_dispatch())
                 .unwrap_or_default();
             for event in queued {
                 deliveries.extend(
                     runtime
-                        .with_event_bus(|bus| bus.deliveries(&event))
+                        .with_event_bus(|bus| bus.queued_deliveries(&event))
                         .unwrap_or_default(),
                 );
             }
@@ -762,7 +801,12 @@ impl PluginHostRuntime {
                 let Ok(mut runtime) = host.lock() else {
                     break;
                 };
-                if let Some(reason) = runtime
+                if !Self::reader_delivery_allowed(&runtime.shared_imports, &delivery) {
+                    Err(PluginEventReport::skipped(
+                        &delivery,
+                        "the reader permission or subscription is no longer active",
+                    ))
+                } else if let Some(reason) = runtime
                     .with_event_bus(|bus| bus.failure(&delivery.plugin).map(str::to_owned))
                     .flatten()
                 {
@@ -797,21 +841,21 @@ impl PluginHostRuntime {
                         (Some(engine), Some(component)) => {
                             // If this plugin is currently blocked on another interactive call,
                             // defer non-lifecycle deliveries instead of stalling the pump.
-                            if may_wait_for_user(&component) {
+                            if runtime.waits_for_earlier_reader_event(&delivery) || may_wait_for_user(&component) {
                                 runtime.defer(&delivery);
                                 Err(PluginEventReport::skipped(
                                     &delivery,
                                     "the plugin is waiting for the user",
                                 ))
                             } else {
-                                Ok((engine, component, ui_host))
+                                Ok((engine, component, ui_host, Arc::clone(&runtime.shared_imports)))
                             }
                         }
                     }
                 }
             };
 
-            let (engine, component, ui_host) = match prepared {
+            let (engine, component, ui_host, shared_imports) = match prepared {
                 Ok(v) => v,
                 Err(report) => {
                     reports.push(report);
@@ -821,6 +865,15 @@ impl PluginHostRuntime {
 
             let result = {
                 let mut handle = component.lock().unwrap_or_else(|e| e.into_inner());
+                // A competing guest call can acquire the component first. Check the live
+                // grant again immediately before entering the guest, without the runtime lock.
+                if !Self::reader_delivery_allowed(&shared_imports, &delivery) {
+                    reports.push(PluginEventReport::skipped(
+                        &delivery,
+                        "the reader permission or subscription is no longer active",
+                    ));
+                    continue;
+                }
                 if !handle.has_export(&delivery.iface, &delivery.func) {
                     if let Some(timer) = delivery.timer {
                         if let Ok(runtime) = host.lock() {
@@ -1944,6 +1997,174 @@ mod tests {
             component,
             requested_enabled: true,
         }
+    }
+
+    /// Minimal real component with the selection case of the WIT reader event. It forwards
+    /// the *typed* value through a test-only import, so canonical ABI conversion and callback
+    /// invocation are both exercised (a host-side queue assertion alone cannot prove delivery).
+    fn selection_probe_component() -> Vec<u8> {
+        use wasm_encoder::{
+            CodeSection, ConstExpr, CustomSection, EntityType, ExportKind, ExportSection,
+            Function, FunctionSection, GlobalSection, GlobalType, ImportSection,
+            Instruction as I, MemorySection, MemoryType, Module, TypeSection, ValType,
+        };
+        use wit_component::{metadata, ComponentEncoder, StringEncoding};
+        use wit_parser::{Resolve, UnresolvedPackageGroup};
+
+        // Reuse the production selection/draft records; only the unrelated reader event
+        // arms are omitted by this focused probe. Both callback and capture share the type.
+        let reader_wit = include_str!("../../../../../plugin-api/wit/reader.wit");
+        let definition = |name: &str| {
+            let start = reader_wit.find(name).expect("production WIT definition");
+            let stop = reader_wit[start..].find("\n  }").expect("record end");
+            &reader_wit[start..start + stop + 4]
+        };
+        let wit = format!(
+            "package zinc:plugin@0.1.0;\ninterface event-types {{\n             type item-key = string; type reader-id = string; type json = string;\n             type rect = tuple<f64, f64, f64, f64>;\n{}\n{}\n{}\n{}\n{}\n             variant reader-event {{ selection-changed(selection-change) }}\n}}\n             interface capture {{ use event-types.{{reader-event}}; record-event: func(event: reader-event); }}\n             interface reader-events {{ use event-types.{{reader-event}}; on-reader-event: func(event: reader-event); }}\n             world probe {{ import capture; export reader-events; }}",
+            definition("enum annotation-kind {"), definition("record position {"),
+            definition("record new-annotation {"), definition("record text-selection {"),
+            definition("record selection-change {"),
+        );
+        let mut resolve = Resolve::new();
+        let group = UnresolvedPackageGroup::parse("selection-probe.wit", &wit).expect("probe WIT");
+        let package = resolve.push_group(group).expect("package");
+        let world = resolve.select_world(&[package], Some("probe")).expect("world");
+        let types_section =
+            metadata::encode(&resolve, world, StringEncoding::UTF8, None, false).expect("types");
+
+        // The nested selection record exceeds 16 flat canonical ABI parameters, so both
+        // the lifted callback and lowered capture pass one pointer into guest memory.
+        let mut types = TypeSection::new();
+        types.ty().function([ValType::I32], []);
+        types.ty().function([ValType::I32; 4], [ValType::I32]);
+        let mut imports = ImportSection::new();
+        imports.import("zinc:plugin/capture@0.1.0", "record-event", EntityType::Function(0));
+        let mut functions = FunctionSection::new();
+        functions.function(1).function(0);
+        let mut memories = MemorySection::new();
+        memories.memory(MemoryType {
+            minimum: 1, maximum: Some(1), memory64: false, shared: false, page_size_log2: None,
+        });
+        let mut globals = GlobalSection::new();
+        globals.global(GlobalType { val_type: ValType::I32, mutable: true, shared: false },
+            &ConstExpr::i32_const(1024));
+        let mut exports = ExportSection::new();
+        exports.export("memory", ExportKind::Memory, 0);
+        exports.export("cabi_realloc", ExportKind::Func, 1);
+        exports.export("zinc:plugin/reader-events@0.1.0#on-reader-event", ExportKind::Func, 2);
+        let mut code = CodeSection::new();
+        // Fixed, aligned bump allocation suffices for the few tiny inputs in this test.
+        let mut realloc = Function::new([(1, ValType::I32)]);
+        realloc.instruction(&I::GlobalGet(0))
+            .instruction(&I::I32Const(7)).instruction(&I::I32Add)
+            .instruction(&I::I32Const(-8)).instruction(&I::I32And)
+            .instruction(&I::LocalTee(4))
+            .instruction(&I::LocalGet(3)).instruction(&I::I32Add)
+            .instruction(&I::GlobalSet(0)).instruction(&I::LocalGet(4))
+            .instruction(&I::End);
+        code.function(&realloc);
+        let mut callback = Function::new([]);
+        callback.instruction(&I::LocalGet(0)).instruction(&I::Call(0)).instruction(&I::End);
+        code.function(&callback);
+        let mut module = Module::new();
+        module.section(&types).section(&imports).section(&functions).section(&memories)
+            .section(&globals).section(&exports).section(&code).section(&CustomSection {
+                name: "component-type:probe".into(), data: types_section.into(),
+            });
+        ComponentEncoder::default().module(&module.finish()).expect("module")
+            .validate(true).encode().expect("component")
+    }
+
+    #[derive(Default)]
+    struct SelectionCapture(Mutex<Vec<Value>>);
+
+    impl ComponentImportDispatcher for SelectionCapture {
+        fn call_import(
+            &self,
+            _plugin_id: &str,
+            _iface: &str,
+            func: &str,
+            args: &[Value],
+        ) -> std::result::Result<Value, ComponentImportError> {
+            assert_eq!(func, "record-event");
+            assert_eq!(args.len(), 1);
+            self.0.lock().unwrap().push(args[0].clone());
+            Ok(Value::Null)
+        }
+    }
+
+    #[test]
+    fn reader_selection_events_reach_a_typed_guest_in_order() {
+        let id = "selection-guest@zinc.test";
+        let mut runtime = PluginHostRuntime::empty();
+        // Never persist synthetic grants or failure state into a real plugin directory.
+        runtime.grants_file = None;
+        runtime.state_file = None;
+        let captured = Arc::new(SelectionCapture::default());
+        let component = Component::new(runtime.sandbox().engine(), selection_probe_component())
+            .expect("compile real selection component");
+        let instance: SharedComponent = Arc::new(Mutex::new(runtime.sandbox()
+            .instantiate_component(id, &component, SandboxPolicy::default(), captured.clone())
+            .expect("instantiate")));
+        runtime.plugins.insert(id.into(), test_record(id, Some(instance.clone())));
+        runtime.grant_permission(id, "reader.read").expect("grant");
+        runtime.call_host_import(id, "reader", "subscribe", &[json!(["selection-changed"])])
+            .expect("subscribe");
+        let bus = runtime.event_bus();
+        let host = Arc::new(Mutex::new(runtime));
+        let selection = |text: &str| json!({
+            "text": text,
+            "draft": {
+                "key": null, "kind": "highlight", "color": "#ffd400", "text": text,
+                "comment": null, "pageLabel": "1", "sortIndex": null,
+                "position": { "pageIndex": 0, "rects": [[1., 2., 3., 4.]], "nextPageRects": [],
+                    "paths": [], "width": null, "fontSize": null, "rotation": null, "selector": null },
+                "tags": [], "authorName": null, "isExternal": false
+            }
+        });
+        let event = |selection: Value| json!({
+            "tag": "selection-changed", "val": {"reader": "PDF00001", "selection": selection}
+        });
+        let enqueue = |selection: Value| {
+            bus.lock().unwrap().enqueue(PluginEvent::ReaderEvent {
+                kind: "selection-changed".into(), event: event(selection),
+            });
+        };
+        let pump = || PluginHostRuntime::pump_events_off_lock(&host, monotonic_now_ms()).0;
+
+        // Force the component to look like an interactive call is waiting. The pump must
+        // not block and must later deliver A, B, and clear in order.
+        let busy = instance.lock().unwrap();
+        enqueue(selection("A"));
+        let reports = pump();
+        assert_eq!(reports.len(), 1);
+        assert!(!reports[0].delivered());
+        enqueue(selection("B"));
+        enqueue(Value::Null);
+        assert!(captured.0.lock().unwrap().is_empty());
+        drop(busy);
+        let reports = pump();
+        assert_eq!(reports.len(), 3, "{reports:?}");
+        assert!(reports.iter().all(PluginEventReport::delivered), "{reports:?}");
+        {
+            let received = captured.0.lock().unwrap();
+            assert_eq!(received.len(), 3);
+            for (record, expected) in received.iter().zip(["A", "B"]) {
+                assert_eq!(record["tag"], "selection-changed");
+                assert_eq!(record["val"]["reader"], "PDF00001");
+                assert_eq!(record["val"]["selection"]["text"], expected);
+                assert_eq!(record["val"]["selection"]["draft"]["position"]["pageIndex"], 0);
+                assert_eq!(record["val"]["selection"]["draft"]["position"]["rects"], json!([[1., 2., 3., 4.]]));
+            }
+            assert!(received[2]["val"]["selection"].is_null());
+        }
+        enqueue(selection("old subscription"));
+        host.lock().unwrap().call_host_import(id, "reader", "subscribe", &[json!(["selection-changed"])]).unwrap();
+        assert!(pump().is_empty(), "replacing a subscription invalidates its queued text");
+        enqueue(selection("revoked"));
+        host.lock().unwrap().revoke_permission(id, "reader.read").unwrap();
+        assert!(pump().is_empty(), "revocation invalidates its queued text");
+        assert_eq!(captured.0.lock().unwrap().len(), 3);
     }
 
     #[test]

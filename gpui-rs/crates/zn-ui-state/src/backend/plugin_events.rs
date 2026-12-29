@@ -117,12 +117,24 @@ impl AppState {
     }
 
     /// A reader event, already shaped as the WIT `reader-event` variant
-    /// (`events.on-reader-event`); the reader owns that record.
+    /// (`reader-events.on-reader-event`); the reader owns that record. Queue it through
+    /// the current event bus without taking the runtime lock or running guest code here.
     pub fn notify_plugin_reader_event(&self, kind: &str, event: Value) {
-        self.dispatch_plugin_event(PluginEvent::ReaderEvent {
-            kind: kind.to_owned(),
-            event,
-        });
+        if let Ok(mut bus) = self.plugin_reader_event_bus.lock() {
+            bus.enqueue_reader_event(kind, event);
+        }
+    }
+
+    /// Publishes the completed native PDF selection or its explicit clear, using the same
+    /// selection record and geometry as reader.get-selection.
+    pub fn notify_plugin_pdf_selection(&self, reader_id: &str, selection: Option<Value>) {
+        self.notify_plugin_reader_event(
+            "selection-changed",
+            json!({
+                "tag": "selection-changed",
+                "val": { "reader": reader_id, "selection": selection },
+            }),
+        );
     }
 
     /// Fires the plugin timers due at `now_ms` and the events their imports queued.
