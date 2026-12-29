@@ -376,3 +376,74 @@ fn files_settings_persist_across_reopen_and_attach_newest_takes_the_newest_file(
         assert_eq!(rows.len(), 1, "the newest file became an attachment");
     });
 }
+
+/// Linked files with a relative path are in the folder chosen in Files & Storage, from the start and as soon as the
+/// setting changes. The list, "Open" and "Show File" agree about it.
+#[gpui::test]
+fn linked_files_open_from_the_chosen_base_folder(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("linked-base-dir").expect("fixture");
+    seed_parent(&fixture);
+    seed_attachment(&fixture, "ATT00001", "linked_file", "attachments:sub/paper.pdf", 1);
+    let folder = |name: &str, with_file: bool| {
+        let dir = temp_path(&fixture, name);
+        fs::create_dir_all(dir.join("sub")).expect("base folder");
+        if with_file {
+            fs::write(dir.join("sub/paper.pdf"), b"%PDF-1.4 test").expect("linked file");
+        }
+        dir.to_string_lossy().into_owned()
+    };
+    let (first, second, empty) = (folder("Base one", true), folder("Base two", true), folder("Empty", false));
+    // The folder that the app used before, whatever the setting said.
+    fs::create_dir_all(fixture.dir.join("attachments/sub")).expect("old folder");
+    fs::write(fixture.dir.join("attachments/sub/paper.pdf"), b"%PDF-1.4 old").expect("old file");
+
+    crate::run_test_app_with_fixture(cx, fixture, move |fixture, cx| {
+        let db_path = fixture.db_path_str().unwrap().to_owned();
+        zn_db::files::storage::set_base_dir(Some(&db_path), None, BaseDirMode::Custom, Some(&first))
+            .expect("choose the folder before the library opens");
+        let app = AppState::open(Some(db_path), false).expect("open library");
+        let state = cx.new(|_| app);
+
+        let file_in = |app: &AppState, base: &str| {
+            let path = app.resolve_attachment_path("ATT00001").expect("a path");
+            assert!(Path::new(&path).starts_with(base), "{path} is not in {base}");
+            Path::new(&path).is_file()
+        };
+        let found = |app: &AppState| {
+            let detail = app.selected_detail.as_ref().expect("the paper is selected");
+            detail.children.iter().any(|c| c.key == "ATT00001" && c.has_file)
+        };
+
+        state.update(cx, |app, cx| {
+            app.primary_selected = Some(PARENT.to_owned());
+            app.load_selected_detail_sync();
+            assert!(file_in(app, &first));
+            assert!(found(app));
+
+            // The folder that stored files go to has its own place in Settings.
+            let stored = app.stored_files_dir().expect("a library file");
+            assert!(Path::new(&stored).ends_with("storage"), "{stored}");
+
+            let before = app.attachment_files_revision;
+            app.save_attachment_base_dir(BaseDirMode::Custom, Some(second.clone()), cx);
+            assert!(file_in(app, &second));
+            assert!(app.attachment_files_revision > before, "previews look for the file again");
+
+            app.save_attachment_base_dir(BaseDirMode::Custom, Some(empty.clone()), cx);
+            assert!(!file_in(app, &empty));
+            assert!(!found(app), "a file that is not in the chosen folder counts as missing");
+
+            app.save_attachment_base_dir(BaseDirMode::Custom, Some(first.clone()), cx);
+            assert!(found(app));
+            app.open_item_best(PARENT, cx);
+            assert!(
+                matches!(&app.active_tab, zn_ui_state::ActiveTab::Reader(key) if key == "ATT00001"),
+                "Open shows the linked PDF, not {:?}",
+                app.active_tab
+            );
+
+            app.save_attachment_base_dir(BaseDirMode::None, None, cx);
+            assert!(!found(app), "without a base folder a relative path leads nowhere");
+        });
+    });
+}

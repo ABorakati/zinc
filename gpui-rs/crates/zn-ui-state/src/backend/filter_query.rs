@@ -54,7 +54,8 @@ pub(super) enum ItemsQueryResult {
 }
 
 /// Run `query` on `db`. Pure with respect to `AppState`, so it may run on any thread.
-pub(super) fn run_items_query(db: &dyn SqlBackend, query: ItemsQuery) -> ItemsQueryResult {
+/// `base_dir` is the folder of linked files with a relative path.
+pub(super) fn run_items_query(db: &dyn SqlBackend, query: ItemsQuery, base_dir: Option<&str>) -> ItemsQueryResult {
     match query {
         ItemsQuery::Fulltext { query, library_id } => {
             let res = search_items(
@@ -83,7 +84,7 @@ pub(super) fn run_items_query(db: &dyn SqlBackend, query: ItemsQuery) -> ItemsQu
                 loaded
                     .as_ref()
                     .and_then(|(items, _)| items.first())
-                    .and_then(|first| get_item_detail(db, &first.key).ok().flatten())
+                    .and_then(|first| item_detail_in(db, &first.key, base_dir))
             } else {
                 None
             };
@@ -125,7 +126,7 @@ pub(super) fn run_items_query(db: &dyn SqlBackend, query: ItemsQuery) -> ItemsQu
             let first_detail = if fetch_first_detail {
                 union_items
                     .first()
-                    .and_then(|first| get_item_detail(db, &first.key).ok().flatten())
+                    .and_then(|first| item_detail_in(db, &first.key, base_dir))
             } else {
                 None
             };

@@ -18,7 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::panic::catch_unwind;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -353,11 +353,32 @@ pub trait PdfBackend: Send + Sync {
     }
 }
 
+/// The folder that `attachments:<rel>` paths are in. Clones share it, so that the host can change it while a
+/// conversation is open.
+#[derive(Clone, Default)]
+pub struct LinkedBaseDir(Arc<RwLock<Option<String>>>);
+
+impl LinkedBaseDir {
+    pub fn new(dir: Option<String>) -> Self {
+        Self(Arc::new(RwLock::new(dir)))
+    }
+
+    pub fn get(&self) -> Option<String> {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn set(&self, dir: Option<&str>) {
+        if self.0.read().unwrap_or_else(|e| e.into_inner()).as_deref() != dir {
+            *self.0.write().unwrap_or_else(|e| e.into_inner()) = dir.map(str::to_owned);
+        }
+    }
+}
+
 /// Configuration for [`ZincHostAdapter`].
 #[derive(Clone)]
 pub struct ZincAdapterConfig {
     /// Optional base directory for resolving `attachments:<rel>` paths (host-only; never leaked).
-    pub base_dir: Option<String>,
+    pub base_dir: LinkedBaseDir,
     /// `change_log.origin` recorded for approved broker commits.
     pub origin: String,
     /// Optional deterministic ISO-8601 UTC timestamp provider for tests.
@@ -367,7 +388,7 @@ pub struct ZincAdapterConfig {
 impl Default for ZincAdapterConfig {
     fn default() -> Self {
         Self {
-            base_dir: None,
+            base_dir: LinkedBaseDir::default(),
             origin: DEFAULT_BROKER_ORIGIN.to_owned(),
             now_iso: None,
         }
@@ -377,7 +398,7 @@ impl Default for ZincAdapterConfig {
 impl std::fmt::Debug for ZincAdapterConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ZincAdapterConfig")
-            .field("has_base_dir", &self.base_dir.is_some())
+            .field("has_base_dir", &self.base_dir.get().is_some())
             .field("origin", &self.origin)
             .finish()
     }
@@ -463,7 +484,7 @@ impl HostReadPort for ZincHostAdapter {
         match req {
             ScopedReadRequest::GetItem { target } => {
                 let target = target.clone();
-                let base_dir = self.config.base_dir.clone();
+                let base_dir = self.config.base_dir.get();
                 exec_on(self.executor.as_ref(), move |db| {
                     read_item_or_attachment(db, &target, base_dir.as_deref())
                 })
@@ -604,7 +625,7 @@ impl ZincHostAdapter {
 
         if let Some(ref pdf) = self.pdf_backend {
             let att_key = attachment_key.as_str().to_owned();
-            let base_dir = self.config.base_dir.clone();
+            let base_dir = self.config.base_dir.get();
             let resolved_path = exec_on(self.executor.as_ref(), move |db| {
                 let row = get_attachment_with_base(db, &att_key, base_dir.as_deref())
                     .map_err(core_err_to_host)?
@@ -651,7 +672,7 @@ impl ZincHostAdapter {
             )));
         };
         let att_key = target.primary_key().to_owned();
-        let base_dir = self.config.base_dir.clone();
+        let base_dir = self.config.base_dir.get();
         let resolved_path = exec_on(self.executor.as_ref(), move |db| {
             let row = get_attachment_with_base(db, &att_key, base_dir.as_deref())
                 .map_err(core_err_to_host)?
@@ -751,7 +772,7 @@ impl ZincHostAdapter {
         // and candidate fulltext pages — release it BEFORE scoring/ranking/passage extraction.
         let q_owned = query.to_owned();
         let keys_for_db = scope_keys.clone();
-        let base_dir = self.config.base_dir.clone();
+        let base_dir = self.config.base_dir.get();
         let need_embeddings = self.embedder.is_some();
         let snapshot = exec_on(self.executor.as_ref(), move |db| {
             read_passage_search_snapshot(
@@ -956,13 +977,14 @@ impl ZincHostAdapter {
                     });
                 }
             } else {
+                let base_dir = self.config.base_dir.get();
                 for paper in pdfs {
                     let Ok(attachment_key) = AttachmentKey::new(&paper.attachment_key) else {
                         continue;
                     };
                     let Some(path) = resolve_stored_path_with_base(
                         Some(&paper.path),
-                        self.config.base_dir.as_deref(),
+                        base_dir.as_deref(),
                     ) else {
                         continue;
                     };

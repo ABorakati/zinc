@@ -2351,7 +2351,7 @@ impl SettingsView {
                 setting_row_block(meta.label, meta.description, last, ctrl, theme)
             }
             "files.attachments" => {
-                let path_text = snap.attachments_base_dir.clone().unwrap_or_else(|| {
+                let path_text = snap.stored_files_dir.clone().unwrap_or_else(|| {
                     "Temporary demo session — files are not saved to disk".into()
                 });
                 let show_path = path_text.clone();
@@ -2397,6 +2397,8 @@ impl SettingsView {
                             .on_click(cx.listener(
                                 move |this, _ev, _window, cx| {
                                     let dir = PathBuf::from(&show_path);
+                                    // It is made with the first stored file, so a new library has none yet.
+                                    let _ = std::fs::create_dir_all(&dir);
                                     let shown = open_directory_in_file_manager(&dir);
                                     let state = this.state.clone();
                                     state.update(cx, |s, cx| match shown {
@@ -2431,7 +2433,11 @@ impl SettingsView {
                 let preset_dir = view
                     .dir
                     .clone()
-                    .or_else(|| snap.attachments_base_dir.clone())
+                    .or_else(|| {
+                        // Beside the folder of stored files, never in it.
+                        let stored = PathBuf::from(snap.stored_files_dir.as_deref()?);
+                        Some(stored.with_file_name("attachments").to_string_lossy().into_owned())
+                    })
                     .unwrap_or_default();
                 let ctrl = div()
                     .flex()

@@ -215,7 +215,7 @@ fn start_service(
         let s = seq.fetch_add(1, Ordering::Relaxed);
         format!("2026-12-28T12:00:{:02}Z", (s % 60))
     }));
-    cfg.base_dir = Some("/secret/storage/root".to_owned());
+    cfg.base_dir.set(Some("/secret/storage/root"));
     let mut broker_cfg = BrokerConfig::default();
     broker_cfg
         .forbidden_secrets

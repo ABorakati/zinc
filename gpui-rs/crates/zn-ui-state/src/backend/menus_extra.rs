@@ -16,7 +16,7 @@ use gpui::{Context, Keystroke};
 use gpui::{AsyncApp, WeakEntity};
 use serde_json::{Map, Value};
 use zn_db::db::collections::Collection;
-use zn_db::db::items::{ItemDetail, ItemSummary, get_item_detail, patch_item};
+use zn_db::db::items::{ItemDetail, ItemSummary, patch_item};
 use zn_db::db::libraries::USER_LIBRARY;
 
 use super::{AppState, CitationCopy};
@@ -233,7 +233,7 @@ impl AppState {
     // ------------------------------------------------------------------ menu building
 
     fn extra_detail(&self, key: &str) -> Option<ItemDetail> {
-        get_item_detail(&*self.db, key).ok().flatten()
+        super::item_detail_in(&*self.db, key, self.attachments_base_dir.as_deref())
     }
 
     /// "Open PDF" is built by the list for an item with a file. An item without one gets "View

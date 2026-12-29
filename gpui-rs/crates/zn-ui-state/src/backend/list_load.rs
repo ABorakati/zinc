@@ -185,8 +185,8 @@ pub(super) struct ListLoadOutcome {
 
 /// Run one [`ListLoadRequest`] against `db`. Pure with respect to `AppState`.
 pub(super) fn execute_list_load(db: &dyn SqlBackend, request: ListLoadRequest) -> ListLoadOutcome {
-    let mut result = filter_query::run_items_query(db, request.query);
     let (db_path, base_dir) = (request.db_path.as_str(), request.attachments_base_dir.as_deref());
+    let mut result = filter_query::run_items_query(db, request.query, base_dir);
     if let filter_query::ItemsQueryResult::List { first_detail: Some(detail), .. } = &mut result {
         find_files_to_choose_from(db, db_path, base_dir, &mut detail.children);
     }
@@ -195,7 +195,7 @@ pub(super) fn execute_list_load(db: &dyn SqlBackend, request: ListLoadRequest) -
         request
             .primary_selected
             .as_deref()
-            .and_then(|key| get_item_detail(db, key).ok().flatten())
+            .and_then(|key| item_detail_in(db, key, base_dir))
             .map(|mut detail| {
                 find_files_to_choose_from(db, db_path, base_dir, &mut detail.children);
                 detail
@@ -1529,7 +1529,7 @@ impl AppState {
 
     pub fn load_selected_detail_sync(&mut self) {
         if let Some(ref key) = self.primary_selected {
-            let mut detail = get_item_detail(&*self.db, key).ok().flatten();
+            let mut detail = item_detail_in(&*self.db, key, self.attachments_base_dir.as_deref());
             if let Some(detail) = &mut detail {
                 self.find_files(&mut detail.children);
             }

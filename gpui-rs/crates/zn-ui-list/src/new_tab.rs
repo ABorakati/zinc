@@ -563,6 +563,8 @@ struct NewTabThumbs {
     #[cfg(not(target_arch = "wasm32"))]
     db_path: String,
     #[cfg(not(target_arch = "wasm32"))]
+    linked_base_dir: Option<String>,
+    #[cfg(not(target_arch = "wasm32"))]
     generation: u64,
 }
 
@@ -582,21 +584,25 @@ impl NewTabThumbs {
             #[cfg(not(target_arch = "wasm32"))]
             db_path: String::new(),
             #[cfg(not(target_arch = "wasm32"))]
+            linked_base_dir: None,
+            #[cfg(not(target_arch = "wasm32"))]
             generation: 0,
         }
     }
 
-    fn sync_db_path(&mut self, db_path: &str) {
+    /// Starts again for another library, or when its linked files are in another folder than before.
+    fn sync_library(&mut self, db_path: &str, linked_base_dir: Option<&str>) {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if self.db_path != db_path {
+            if self.db_path != db_path || self.linked_base_dir.as_deref() != linked_base_dir {
                 self.clear();
                 self.db_path = db_path.to_owned();
+                self.linked_base_dir = linked_base_dir.map(str::to_owned);
             }
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = db_path;
+            let _ = (db_path, linked_base_dir);
         }
     }
 
@@ -1283,7 +1289,8 @@ impl NewTabView {
         };
         let in_special = in_fulltext || in_semantic;
 
-        self.thumbs.sync_db_path(&db_path);
+        self.thumbs
+            .sync_library(&db_path, self.state.read(cx).attachments_base_dir.as_deref());
         self.thumbs.drain_dropped(window);
 
         let pane_w = self.pane_width.get();

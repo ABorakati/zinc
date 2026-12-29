@@ -305,6 +305,7 @@ mod native {
             let db_file = self.attachment_db_file().map(str::to_owned);
             match set_base_dir(db_file.as_deref(), None, mode, path.as_deref()) {
                 Ok(info) => {
+                    self.follow_linked_base_dir(cx);
                     let description = info
                         .effective
                         .map(|d| format!("Relative link files resolve under {d}"));
@@ -324,6 +325,41 @@ mod native {
                     );
                 }
             }
+        }
+
+        /// Uses the base folder that the settings name now, and looks for the linked files again.
+        fn follow_linked_base_dir(&mut self, cx: &mut Context<Self>) {
+            let Some(db_file) = self.attachment_db_file().filter(|_| !self.is_demo) else {
+                return;
+            };
+            let base = super::super::linked_files_base_dir(db_file);
+            if self.attachments_base_dir == base {
+                return;
+            }
+            self.attachments_base_dir = base;
+            self.sync_linked_base_dir_to_plugins();
+            self.attachment_files_revision += 1;
+            let parents: Vec<String> = self.item_children.keys().cloned().collect();
+            let children = super::super::load_children_for_parents(
+                &*self.db,
+                &self.db_path,
+                &parents,
+                self.attachments_base_dir.as_deref(),
+            );
+            for (parent, children) in children {
+                self.set_item_children(&parent, children);
+            }
+            self.reload_all_sync();
+            self.load_selected_detail_sync();
+            cx.notify();
+        }
+
+        /// Zinc's own folder for the files it stores, `None` for a library that is not a file.
+        pub fn stored_files_dir(&self) -> Option<String> {
+            let dir = zn_db::files::storage::own_storage_dir(self.attachment_db_file())?;
+            // With the separators of this system: Windows Explorer does not open `C:/a\b`.
+            let dir: std::path::PathBuf = std::path::Path::new(&dir).components().collect();
+            Some(dir.to_string_lossy().into_owned())
         }
 
         /// Apply ZotMoov's settings preset to `dir` (linked files, auto-move, rename, tag).

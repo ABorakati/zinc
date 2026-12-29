@@ -1880,6 +1880,8 @@ impl ItemsPaneView {
         // fast flicks, up to 2 visible-only on slow reading scrolls, up to 6 per 1.5 ms frame once
         // settled), then drop evicted/cleared images from GPUI's GPU sprite atlas BEFORE painting
         // so freed tiles can be reused immediately and never leak.
+        self.card_thumbs
+            .follow_linked_base_dir(self.state.read(cx).attachments_base_dir.as_deref());
         self.card_thumbs.promote_ready_images(window);
         self.card_thumbs.drain_dropped_images(window);
 

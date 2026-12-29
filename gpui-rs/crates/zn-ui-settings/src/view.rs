@@ -673,7 +673,8 @@ impl DiskReads {
 #[derive(Clone)]
 pub(crate) struct SettingsSnapshot {
     db_path: String,
-    attachments_base_dir: Option<String>,
+    /// Zinc's own folder for the files it stores.
+    stored_files_dir: Option<String>,
     disk: Rc<DiskReads>,
     is_demo: bool,
     total_items: i64,
@@ -827,7 +828,10 @@ impl SettingsSnapshot {
         };
         Self {
             db_path: s.db_path.clone(),
-            attachments_base_dir: s.attachments_base_dir.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
+            stored_files_dir: s.stored_files_dir(),
+            #[cfg(target_arch = "wasm32")]
+            stored_files_dir: None,
             disk,
             is_demo: s.is_demo,
             total_items: s.total_items,

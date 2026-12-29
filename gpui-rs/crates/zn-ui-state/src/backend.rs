@@ -901,6 +901,26 @@ pub(super) struct BgServicesReady {
     services: ServicesManager,
 }
 
+/// The folder that linked files with a relative path (`attachments:<rel>`) are in: the one chosen in
+/// **Settings > Files & Storage**, else Zotero's. `None` for a library that is not a file.
+#[cfg(not(target_arch = "wasm32"))]
+fn linked_files_base_dir(db_path: &str) -> Option<String> {
+    let db_path = db_path.trim();
+    if db_path.is_empty() || db_path == ":memory:" {
+        return None;
+    }
+    zn_db::files::storage::current_effective_base_dir(Some(db_path), None)
+}
+
+/// An item with its attachments and notes. A linked file with a relative path is looked for in `base_dir`.
+fn item_detail_in(db: &dyn SqlBackend, key: &str, base_dir: Option<&str>) -> Option<ItemDetail> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let exists = |path: &str| zn_db::db::attachments::file_exists(Some(path));
+    #[cfg(target_arch = "wasm32")]
+    let exists = |_: &str| false;
+    zn_db::db::items::get_item_detail_with(db, key, base_dir, &exists).ok().flatten()
+}
+
 fn build_plugin_host_context(
     db_path: &str,
     is_demo: bool,
@@ -1053,13 +1073,7 @@ impl AppState {
         path: &str,
         on_progress: &mut dyn FnMut(StartupUpgradeProgress),
     ) -> anyhow::Result<PreparedLibrary> {
-        let attachments_base_dir = if path == ":memory:" {
-            None
-        } else {
-            PathBuf::from(path)
-                .parent()
-                .map(|p| p.join("attachments").to_string_lossy().into_owned())
-        };
+        let attachments_base_dir = linked_files_base_dir(path);
         let restored = if zn_db::library_copies::restore_is_asked(path) {
             on_progress(StartupUpgradeProgress {
                 phase: "Going back to your backup…".to_owned(),
@@ -1254,14 +1268,7 @@ impl AppState {
             seed_demo_library(&*db, sample_pdf.as_deref());
         }
         #[cfg(not(target_arch = "wasm32"))]
-        let attachments_base_dir =
-            if !is_demo && !db_path.trim().is_empty() && db_path != ":memory:" {
-                PathBuf::from(&db_path)
-                    .parent()
-                    .map(|p| p.join("attachments").to_string_lossy().into_owned())
-            } else {
-                None
-            };
+        let attachments_base_dir = if is_demo { None } else { linked_files_base_dir(&db_path) };
         #[cfg(target_arch = "wasm32")]
         let attachments_base_dir: Option<String> = None;
 
@@ -2052,6 +2059,21 @@ impl AppState {
         }
     }
 
+    /// Gives plugins the current base folder of linked files. A `.bib` file that is open has its own folder, which is
+    /// not for the library that plugins work with.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sync_linked_base_dir_to_plugins(&self) {
+        if self.is_standalone_bib() {
+            return;
+        }
+        if let Ok(mut host) = self.plugin_host.lock()
+            && let Some(mut context) = host.host_context()
+        {
+            context.attachments_base_dir = self.attachments_base_dir.as_ref().map(PathBuf::from);
+            host.set_host_context(context);
+        }
+    }
+
     /// Returns the library file path when opening a secondary read-only SQLite connection
     /// off the UI thread is safe (native, non-demo, non-empty, non-`:memory:`).
     pub fn db_path_for_readonly(&self) -> Option<String> {
@@ -2829,6 +2851,8 @@ impl AppState {
                 self.plugin_host = ready.plugin_host;
                 // Keep any connected research workflow bridge and user-approved plugin allowlist.
                 self.sync_research_bridge_to_host();
+                // The setting can have changed while this host was made.
+                self.sync_linked_base_dir_to_plugins();
                 // Its plugins may have set timers while the pump still served the old host.
                 self.plugin_pump_signal.raise();
                 self.services = ready.services;

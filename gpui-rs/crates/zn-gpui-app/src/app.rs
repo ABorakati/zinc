@@ -1472,6 +1472,9 @@ impl ZincApp {
                         if let Ok(mut g) = this.chat_semantic_snap.lock() {
                             *g = sem_snap;
                         }
+                        if let Some(ctrl) = this.chat_controller.as_ref() {
+                            ctrl.set_attachments_base_dir(state.read(cx).attachments_base_dir.as_deref());
+                        }
                         let incoming = state.update(cx, |st, _| st.take_pending_chat_quotes());
                         if !incoming.is_empty() {
                             this.queued_chat_quotes.extend(incoming);

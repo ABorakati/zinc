@@ -47,7 +47,6 @@ const LIVE_BIB_PAUSED_STATUS: &str =
 #[derive(Debug, Clone)]
 struct SavedMainLibrary {
     db_path: String,
-    attachments_base_dir: Option<String>,
     is_demo: bool,
 }
 
@@ -242,7 +241,6 @@ impl AppState {
             if self.live_bib.saved_library.is_none() {
                 self.live_bib.saved_library = Some(SavedMainLibrary {
                     db_path: self.db_path.clone(),
-                    attachments_base_dir: self.attachments_base_dir.clone(),
                     is_demo: self.is_demo,
                 });
             }
@@ -893,16 +891,14 @@ impl AppState {
             return Ok((
                 Box::new(db),
                 saved.db_path.clone(),
-                saved.attachments_base_dir.clone(),
+                super::linked_files_base_dir(&saved.db_path),
                 false,
             ));
         }
 
         if let Some(p) = super::default_user_db_path().filter(|p| p.exists()) {
             let path = p.to_string_lossy().into_owned();
-            let base = p
-                .parent()
-                .map(|d| d.join("attachments").to_string_lossy().into_owned());
+            let base = super::linked_files_base_dir(&path);
             super::library_backup::backup_once(&path)
                 .map_err(|e| format!("Could not back up library before opening: {e}"))?;
             let db = RusqliteBackend::open_library(&path)

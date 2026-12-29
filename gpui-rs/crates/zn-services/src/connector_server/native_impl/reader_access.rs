@@ -203,13 +203,10 @@ fn any_attachment_path(
         return false;
     }
     let db_file = db_file_of(db_path);
-    // `attachments:<relative>` paths: the app's folder, and the one Files & Storage names.
-    let app_base = db_file
-        .and_then(|f| Path::new(f).parent())
-        .map(|p| p.join("attachments").to_string_lossy().into_owned());
+    // `attachments:<relative>` paths are in the folder that Files & Storage names.
     let set_base = effective_attachment_base_dir(db_file);
     rows.iter().filter_map(|row| row.get_str("path")).any(|stored| {
-        [None, app_base.as_deref(), set_base.as_deref()]
+        [None, set_base.as_deref()]
             .into_iter()
             .filter_map(|base| resolve_stored_path_with_base(Some(stored), base))
             .any(|resolved| accept(&resolved))

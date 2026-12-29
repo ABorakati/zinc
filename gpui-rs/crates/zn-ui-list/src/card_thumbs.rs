@@ -1360,6 +1360,8 @@ pub(crate) struct CardThumbs {
     att_path_cache: Arc<AttPathCache>,
     /// Evicted or cleared `RenderImage`s waiting for `window.drop_image(...)` on the UI thread.
     dropped_images: Arc<Mutex<Vec<Arc<RenderImage>>>>,
+    /// The base folder of linked files that the paths and failures kept here belong to.
+    linked_base_dir: Option<String>,
     #[cfg(not(target_arch = "wasm32"))]
     inner: Arc<Mutex<CardThumbsInner>>,
 }
@@ -1394,8 +1396,17 @@ impl CardThumbs {
             #[cfg(not(target_arch = "wasm32"))]
             att_path_cache: Arc::new(QuickCache::new(MAX_ATT_PATH_CACHE)),
             dropped_images,
+            linked_base_dir: None,
             #[cfg(not(target_arch = "wasm32"))]
             inner: Arc::new(Mutex::new(CardThumbsInner::new())),
+        }
+    }
+
+    /// Starts again when linked files are in another folder than before.
+    pub(crate) fn follow_linked_base_dir(&mut self, base_dir: Option<&str>) {
+        if self.linked_base_dir.as_deref() != base_dir {
+            self.linked_base_dir = base_dir.map(str::to_owned);
+            self.clear();
         }
     }
 

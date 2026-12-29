@@ -38,7 +38,7 @@ use zn_chat_acp::{
 };
 use zn_chat_broker::{
     ActiveChatSession, AttachmentKey, BROKER_SERVER_NAME, BrokerConfig, BrokerError, HostError,
-    ItemKey, LibraryExecutor, LibraryId, LoopbackTransportConfig, MappedPassageLines,
+    ItemKey, LibraryExecutor, LibraryId, LinkedBaseDir, LoopbackTransportConfig, MappedPassageLines,
     PaperFigureProjection, PaperFigureSummaryProjection, PaperFindHitProjection,
     PaperFindProjection, PaperLineProjection, PaperReadProjection, PaperSectionProjection,
     PdfBackend, PdfInspectProjection, PdfOutlineEntry, PdfPageImageProjection, ProposalAction,
@@ -1914,7 +1914,7 @@ fn spawn_broker_thread(
                         let resolved = resolve_citations_on_bg(
                             &*executor,
                             library_id,
-                            adapter_config.base_dir.as_deref(),
+                            adapter_config.base_dir.get().as_deref(),
                             &uris,
                             &item_titles,
                         );
@@ -2020,7 +2020,7 @@ impl ChatController {
     /// **zero** discovery, spawns **zero** threads/processes, and opens **zero** sockets.
     pub fn new(config: ChatControllerConfig) -> Self {
         let adapter_config = ZincAdapterConfig {
-            base_dir: config.attachments_base_dir,
+            base_dir: LinkedBaseDir::new(config.attachments_base_dir),
             ..ZincAdapterConfig::default()
         };
         let (bridge_turn_tx, bridge_turn_rx) = mpsc::channel();
@@ -2137,6 +2137,11 @@ impl ChatController {
 
     pub fn active_session_id(&self) -> Option<SessionId> {
         self.active_scope.as_ref().map(|s| s.session_id.clone())
+    }
+
+    /// The folder that linked files with a relative path are in.
+    pub fn set_attachments_base_dir(&self, dir: Option<&str>) {
+        self.adapter_config.base_dir.set(dir);
     }
 
     pub fn set_active_collection(&mut self, key: Option<String>, name: Option<String>) {
@@ -5298,7 +5303,7 @@ mod tests {
         let svc = ZincChatBrokerService::start_with_embedder(
             Arc::clone(&db) as Arc<dyn LibraryExecutor>,
             ZincAdapterConfig {
-                base_dir: Some(att_dir.to_string_lossy().into_owned()),
+                base_dir: LinkedBaseDir::new(Some(att_dir.to_string_lossy().into_owned())),
                 ..ZincAdapterConfig::default()
             },
             BrokerConfig::default(),

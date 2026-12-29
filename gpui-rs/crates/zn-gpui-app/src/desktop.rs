@@ -280,7 +280,7 @@ impl StdioPluginToolProvider {
         ph.set_host_context(zn_wasm_runtime::PluginHostContext::new(
             Some(PathBuf::from(db_path)),
             cite_runtime,
-            None,
+            zn_services::mcp_effective_base_dir(Some(db_path), None).map(PathBuf::from),
             None,
         ));
         let _ = ph.start_enabled_plugins();
