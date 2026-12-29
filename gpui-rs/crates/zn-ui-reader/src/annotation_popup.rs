@@ -36,6 +36,7 @@ pub enum AnnotationPopupAction {
     RemoveTag { id: String, tag: String },
     ExportAreaPng(String),
     AskAi(String),
+    CopyLink(String),
     Delete(String),
 }
 
@@ -454,7 +455,7 @@ pub fn render_annotation_popup(
 
     body = body.child(tags_row);
 
-    // Footer action bar (Export PNG for Area + Delete)
+    // Footer action bar (Export PNG for Area, Copy Link, Delete)
     let mut footer_left = div()
         .flex()
         .flex_row()
@@ -536,6 +537,27 @@ pub fn render_annotation_popup(
         );
     }
 
+    // "Cite Quote" lies over the left side of this bar.
+    let link_cb = on_action.clone();
+    let link_id = ann_id.clone();
+    let copy_link = div()
+        .id("ann-pop-copy-link")
+        .debug_selector(|| "ann-pop-copy-link".into())
+        .flex()
+        .flex_none()
+        .size(px(24.))
+        .items_center()
+        .justify_center()
+        .rounded(px(theme.radius_md))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .tooltip(crate::reader_view::toolbar_tooltip("Copy Link"))
+        .on_click(move |_: &ClickEvent, window, cx| {
+            cx.stop_propagation();
+            link_cb(AnnotationPopupAction::CopyLink(link_id.clone()), window, cx);
+        })
+        .child(icon("link", 11.5, theme.muted_foreground));
+
     let del_cb = on_action;
     let del_id = ann_id;
     let footer = div()
@@ -549,29 +571,38 @@ pub fn render_annotation_popup(
         .child(footer_left)
         .child(
             div()
-                .id("ann-pop-delete")
                 .flex()
                 .flex_none()
-                .flex_row()
-                .h(px(24.))
                 .items_center()
                 .gap(px(4.))
-                .px(px(8.))
-                .rounded(px(theme.radius_md))
-                .cursor_pointer()
-                .hover(move |s| s.bg(del_hover))
-                .on_click(move |_: &ClickEvent, window, cx| {
-                    cx.stop_propagation();
-                    del_cb(AnnotationPopupAction::Delete(del_id.clone()), window, cx);
-                })
-                .child(icon("trash-2", 11.5, theme.destructive))
+                // The web edition does not open these links.
+                .when(!cfg!(target_arch = "wasm32"), |d| d.child(copy_link))
                 .child(
                     div()
-                        .text_size(px(11. * theme.scale))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.destructive)
-                        .whitespace_nowrap()
-                        .child("Delete"),
+                        .id("ann-pop-delete")
+                        .flex()
+                        .flex_none()
+                        .flex_row()
+                        .h(px(24.))
+                        .items_center()
+                        .gap(px(4.))
+                        .px(px(8.))
+                        .rounded(px(theme.radius_md))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(del_hover))
+                        .on_click(move |_: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            del_cb(AnnotationPopupAction::Delete(del_id.clone()), window, cx);
+                        })
+                        .child(icon("trash-2", 11.5, theme.destructive))
+                        .child(
+                            div()
+                                .text_size(px(11. * theme.scale))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.destructive)
+                                .whitespace_nowrap()
+                                .child("Delete"),
+                        ),
                 ),
         );
 

@@ -80,10 +80,15 @@ fn the_reader_goes_to_the_page_of_the_link(cx: &mut TestAppContext) {
         (Some("zinc://open-pdf/library/items/ATTPDF01?page=5"), 5),
         (Some("zinc://open-pdf/library/items/ATTPDF01"), 5),
         (Some("zinc://open-pdf/library/items/PARENT01?page=2"), 2),
+        (Some("zinc://open-pdf/library/items/PARENT01?page=4"), 4),
+        (None, 1),
+        (Some("zinc://open-pdf/library/items/PARENT01?page=4"), 4),
         (Some("zinc://open-pdf/library/items/PARENT01?page=99"), 5),
     ] {
         if let Some(link) = link {
             r.state.update(window, |s, cx| s.open_zinc_link(link, cx));
+        } else if page == 1 {
+            reader.update(window, |view, cx| view.go_to_page(0, cx));
         }
         for _ in 0..50 {
             window.run_until_parked();
@@ -108,9 +113,84 @@ fn the_page_of_a_link_is_dropped_for_a_file_without_pages(cx: &mut TestAppContex
     let db = r._fixture.open_db().expect("db");
     zn_base::traits::SqlBackend::execute(&db, &sql, &[]).expect("make it a book");
     drop(db);
-    open(&mut r, "zinc://open-pdf/library/items/ATTGONE1?page=3");
+    open(&mut r, "zinc://open-pdf/library/items/ATTGONE1?page=3&annotation=HIGHLT03");
     assert_eq!(read(&r, |s| s.active_tab.clone()), ActiveTab::Reader("ATTGONE1".into()));
     assert_eq!(read(&r, |s| s.pending_reader_jump.clone()), None);
+    assert_eq!(read(&r, |s| s.extra.pending_reader_annotation.clone()), None);
+}
+
+#[gpui::test]
+fn a_link_goes_to_a_highlight_and_the_card_copies_it(cx: &mut TestAppContext) {
+    let mut r = rig(cx, ViewMode::Cards);
+    std::fs::write(&r.pdf, make_multi_page_pdf(5)).expect("a PDF with 5 pages");
+    r.cx.executor().allow_parking();
+    let highlight = |id: &str, page: usize| {
+        serde_json::json!({
+            "id": id,
+            "type": "highlight",
+            "color": "#ffd400",
+            "text": "a sentence",
+            "comment": "",
+            "pageLabel": (page + 1).to_string(),
+            "sortIndex": format!("{page:05}|000000|00100"),
+            "position": { "pageIndex": page, "rects": [[20.0, 100.0, 120.0, 112.0]] },
+            "tags": [],
+            "dateCreated": "2026-03-01T09:00:00Z",
+            "dateModified": "2026-03-01T09:30:00Z"
+        })
+    };
+    r.state.update(r.cx, |s, _| {
+        s.save_reader_annotations(PDF, &[highlight("HIGHLT03", 2), highlight("HIGHLT05", 4)], &[])
+            .expect("save the highlights");
+    });
+    // The page in the link is an old one: the highlight decides.
+    open(&mut r, "zinc://open-pdf/library/items/ATTPDF01?page=1&annotation=HIGHLT03");
+    let (state, path) = (r.state.clone(), r.pdf.clone());
+    let (reader, window) = r.cx.add_window_view(move |_, cx| {
+        ReaderView::new(PDF.into(), "The PDF".into(), Some(path), state, cx)
+    });
+    window.simulate_resize(gpui::size(gpui::px(1100.), gpui::px(800.)));
+    let wait = |window: &mut gpui::VisualTestContext| {
+        for _ in 0..50 {
+            window.run_until_parked();
+            if window.read(|cx| reader.read(cx).is_ready_for_test()) {
+                break;
+            }
+            window.executor().advance_clock(std::time::Duration::from_millis(100));
+        }
+        window.read(|cx| {
+            let view = reader.read(cx);
+            (view.current_page_for_test() + 1, view.annotation_card_for_test().map(|card| card.0))
+        })
+    };
+    assert_eq!(wait(window), (3, Some("HIGHLT03".into())));
+    let follow = |window: &mut gpui::VisualTestContext, link: &str| {
+        r.state.update(window, |s, cx| s.open_zinc_link(link, cx));
+    };
+    follow(window, "zinc://open-pdf/library/items/PARENT01?annotation=HIGHLT05");
+    assert_eq!(wait(window), (5, Some("HIGHLT05".into())));
+
+    // The card is in its place after the page has scrolled.
+    for _ in 0..3 {
+        window.update(|window, _| window.refresh());
+        window.run_until_parked();
+    }
+    let button = window.debug_bounds("ann-pop-copy-link").expect("Copy Link on the card");
+    window.simulate_click(button.center(), gpui::Modifiers::default());
+    let link = window.read_from_clipboard().and_then(|c| c.text()).expect("a copied link");
+    assert_eq!(link, "zinc://open-pdf/library/items/ATTPDF01?annotation=HIGHLT05");
+
+    // The same link again, from another page.
+    reader.update(window, |view, cx| view.go_to_page(0, cx));
+    assert_eq!(wait(window).0, 1);
+    follow(window, &link);
+    assert_eq!(wait(window), (5, Some("HIGHLT05".into())));
+
+    // A highlight that is gone: the page of the link still counts.
+    follow(window, "zinc://open-pdf/library/items/ATTPDF01?page=2&annotation=GONE0001");
+    assert_eq!(wait(window).0, 2);
+    let title = window.read(|cx| r.state.read(cx).toasts.last().map(|t| t.title.to_string()));
+    assert_eq!(title.as_deref(), Some("The annotation of this link is not in the PDF"));
 }
 
 #[gpui::test]

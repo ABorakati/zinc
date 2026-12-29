@@ -2,12 +2,14 @@
 //!
 //! - `zinc://select/library/items/<KEY>` selects an item;
 //! - `zinc://open-pdf/library/items/<KEY>?page=<N>` opens a file, or the main file of an item;
+//! - `?annotation=<KEY>` goes to a highlight or another annotation in the file;
 //! - `groups/<ID>` in place of `library` names a group library;
 //! - `@<citation key>` can stand in place of `<KEY>`, as with Better BibTeX for Zotero, which also
 //!   allows `zinc://select/items/@<citation key>`.
 
 use gpui::{ClipboardItem, Context};
 use zn_base::traits::{SqlBackend, SqlValue};
+use zn_db::db::annotations::annotation_owner;
 use zn_db::db::libraries::USER_LIBRARY;
 use zn_doc_cite::universal_cite::percent_decode_component;
 use zn_services::bbt_service::items_for_citekey;
@@ -32,6 +34,8 @@ pub struct ZincLink {
     pub open: bool,
     /// The page to open, counted from 1.
     pub page: Option<usize>,
+    /// The key of the annotation to go to.
+    pub annotation: Option<String>,
 }
 
 /// Reads a `zinc://` link.
@@ -67,15 +71,19 @@ pub fn parse_zinc_link(link: &str) -> Option<ZincLink> {
         None if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric()) => return None,
         None => LinkItem::Key(key),
     };
-    let page = query
-        .split('&')
-        .find_map(|pair| pair.strip_prefix("page="))
-        .and_then(|page| page.parse().ok())
-        .filter(|page| open && *page > 0);
+    let value = |name: &str| {
+        let mut pairs = query.split('&').filter_map(|pair| pair.split_once('='));
+        pairs.find(|(key, _)| open && *key == name).map(|(_, value)| value)
+    };
+    let page = value("page").and_then(|page| page.parse().ok()).filter(|page| *page > 0);
+    let annotation = value("annotation")
+        .filter(|key| !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .map(str::to_owned);
     Some(ZincLink {
         item,
         open,
         page,
+        annotation,
     })
 }
 
@@ -183,15 +191,25 @@ impl AppState {
             None if target.root == key && self.is_attachment(&target.root) => {
                 target.root.clone()
             }
-            None => "primary".to_owned(),
+            // The annotation knows its file; otherwise the main file opens.
+            None => wanted
+                .annotation
+                .as_deref()
+                .and_then(|annotation| annotation_owner(self.db(), annotation).ok().flatten())
+                .filter(|file| {
+                    link_target(self.db(), file).is_some_and(|place| place.root == target.root)
+                })
+                .unwrap_or_else(|| "primary".to_owned()),
         });
         if let Some(page) = wanted.page {
             let tab = open.clone().filter(|key| key != "primary");
             self.pending_reader_jump =
                 Some((tab.unwrap_or_else(|| target.root.clone()), page - 1, None));
         }
-        if self.reveal_item_when_loaded(&target.root, open, cx) && wanted.page.is_some() {
-            self.keep_page_for_the_open_pdf();
+        self.extra.pending_reader_annotation =
+            open.clone().filter(|key| key != "primary").zip(wanted.annotation.clone());
+        if self.reveal_item_when_loaded(&target.root, open, cx) && wanted.open {
+            self.keep_place_for_the_open_pdf(wanted.annotation);
         }
         // A link to a file or a note of a paper shows it in the item pane.
         if !wanted.open
@@ -209,19 +227,22 @@ impl AppState {
         }
     }
 
-    /// Only a PDF has pages. The page of a link must not wait for another file of the paper.
-    fn keep_page_for_the_open_pdf(&mut self) {
-        let ActiveTab::Reader(id) = &self.active_tab else {
-            self.pending_reader_jump = None;
-            return;
-        };
-        let pdf = self.reader_tabs.iter().find(|tab| tab.id == *id).filter(|tab| {
+    /// Only the PDF reader goes to a page or an annotation. The place in a link must not wait for
+    /// another file of the paper.
+    fn keep_place_for_the_open_pdf(&mut self, annotation: Option<String>) {
+        let pdf = match &self.active_tab {
+            ActiveTab::Reader(id) => self.reader_tabs.iter().find(|tab| tab.id == *id),
+            _ => None,
+        }
+        .filter(|tab| {
             classify_attachment(&tab.content_type, tab.file_path.as_deref()) == AttachmentKind::Pdf
-        });
+        })
+        .map(|tab| tab.id.clone());
         self.pending_reader_jump = pdf
-            .map(|tab| tab.id.clone())
+            .clone()
             .zip(self.pending_reader_jump.take())
             .map(|(file, (_, page, quote))| (file, page, quote));
+        self.extra.pending_reader_annotation = pdf.zip(annotation);
     }
 
     fn is_attachment(&self, key: &str) -> bool {
@@ -235,6 +256,11 @@ impl AppState {
 
     /// The link that selects an item in Zinc.
     pub fn zinc_link(&self, key: &str) -> String {
+        format!("zinc://select/{}/items/{key}", self.link_library(key))
+    }
+
+    /// The library part of a link to this item.
+    fn link_library(&self, key: &str) -> String {
         let group = self
             .db()
             .query_rows(
@@ -245,9 +271,34 @@ impl AppState {
             .ok()
             .and_then(|rows| rows.first().and_then(|row| row.get_i64("group_id")));
         match group {
-            Some(id) => format!("zinc://select/groups/{id}/items/{key}"),
-            None => format!("zinc://select/library/items/{key}"),
+            Some(id) => format!("groups/{id}"),
+            None => "library".to_owned(),
         }
+    }
+
+    /// Copy the link that opens a file at one of its annotations.
+    pub fn copy_annotation_link(
+        &mut self,
+        file: &str,
+        annotation: &str,
+        cx: &mut Context<Self>,
+    ) {
+        // The file can hold annotations that the library does not know.
+        if !matches!(annotation_owner(self.db(), annotation), Ok(Some(owner)) if owner == file) {
+            self.toast(
+                "This annotation has no link",
+                Some("It is in the PDF file, but not in your library.".to_owned()),
+                ToastKind::Error,
+                cx,
+            );
+            return;
+        }
+        let link = format!(
+            "zinc://open-pdf/{}/items/{file}?annotation={annotation}",
+            self.link_library(file)
+        );
+        cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
+        self.toast("Copied link", Some(link), ToastKind::Success, cx);
     }
 
     pub(super) fn copy_zinc_links(&mut self, keys: &[String], cx: &mut Context<Self>) {
@@ -272,6 +323,7 @@ mod tests {
             item: LinkItem::Key(key.into()),
             open,
             page,
+            annotation: None,
         })
     }
 
@@ -300,8 +352,13 @@ mod tests {
             ("zinc://open-pdf/library/items/ABCD1234", link("ABCD1234", true, None)),
             (
                 "zinc://open-pdf/groups/42/items/ABCD1234?annotation=EFGH5678&page=3",
-                link("ABCD1234", true, Some(3)),
+                link("ABCD1234", true, Some(3)).map(|link| ZincLink {
+                    annotation: Some("EFGH5678".into()),
+                    ..link
+                }),
             ),
+            ("zinc://open-pdf/library/items/ABCD1234?annotation=../x", link("ABCD1234", true, None)),
+            ("zinc://select/library/items/ABCD1234?page=3", link("ABCD1234", false, None)),
             ("zinc://open-pdf/library/items/ABCD1234?page=0", link("ABCD1234", true, None)),
             ("zinc://open-pdf/library/items/ABCD1234?page=iv", link("ABCD1234", true, None)),
         ] {

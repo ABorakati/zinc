@@ -30,7 +30,7 @@ pub fn get_annotations(db: &dyn SqlBackend, attachment_key: &str) -> CoreResult<
 }
 
 /// The attachment that owns the annotation `key`. Keys are unique across the whole library.
-fn annotation_owner(db: &dyn SqlBackend, key: &str) -> CoreResult<Option<String>> {
+pub fn annotation_owner(db: &dyn SqlBackend, key: &str) -> CoreResult<Option<String>> {
     let rows = db.query_rows(
         "SELECT attachment_key FROM annotations WHERE key = ?",
         &[SqlValue::Text(key.to_owned())],

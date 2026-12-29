@@ -101,7 +101,7 @@ impl Render for ToolbarTooltip {
     }
 }
 
-fn toolbar_tooltip(
+pub(crate) fn toolbar_tooltip(
     text: impl Into<SharedString>,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     let text = text.into();
@@ -2304,6 +2304,9 @@ impl ReaderView {
             if next.pending_jump_hash.is_some() {
                 this.apply_pending_reader_jump(cx);
             }
+            if next.annotation_wanted {
+                this.apply_pending_annotation(cx);
+            }
             if next.pending_sidebar_hash.is_some() {
                 this.apply_pending_sidebar_tab(cx);
             }
@@ -2759,6 +2762,7 @@ impl ReaderView {
                                 view.pending_scroll_target = Some((view.current_page, 0.0));
                             }
                         }
+                        view.apply_pending_annotation(cx);
                         view.sync_active_page_label(cx);
                         zn_ui_theme::telemetry::trace_mark(
                             "pdf_doc_ready",
@@ -3721,12 +3725,14 @@ impl ReaderView {
             };
             return self.apply_evidence_jump_loaded(jump, cx);
         }
-        let jump = self.state.update(cx, |st, _cx| {
+        let jump = self.state.update(cx, |st, cx| {
             let matches = st
                 .pending_reader_jump
                 .as_ref()
                 .is_some_and(|(key, _, _)| self.matches_jump_target(key, st));
             if matches {
+                // The same place asked for again must count as a new jump.
+                cx.notify();
                 st.pending_reader_jump.take()
             } else {
                 None
@@ -3772,6 +3778,45 @@ impl ReaderView {
             self.go_to_page(clamped_page, cx);
         }
         true
+    }
+
+    /// Go to the annotation a link asked for, and open its card.
+    fn apply_pending_annotation(&mut self, cx: &mut Context<Self>) {
+        if self.doc.is_none() {
+            return;
+        }
+        let file = self.attachment_key.clone();
+        let wanted = self.state.update(cx, |st, cx| {
+            let wanted = st.extra.pending_reader_annotation.take_if(|(key, _)| *key == file);
+            if wanted.is_some() {
+                // The next link must count as a new one.
+                cx.notify();
+            }
+            wanted
+        });
+        let Some((_, id)) = wanted else {
+            return;
+        };
+        self.refresh_annotations(cx);
+        let place = self
+            .annotations
+            .iter()
+            .find(|a| a.id == id)
+            .map(|a| (a.page_index, anchor_rect_for_annotation(a).y));
+        let Some((page, y)) = place else {
+            self.state.update(cx, |st, cx| {
+                st.toast(
+                    "The annotation of this link is not in the PDF",
+                    None,
+                    ToastKind::Info,
+                    cx,
+                );
+            });
+            return;
+        };
+        self.reading_view = false;
+        self.go_to_page_at(page, (y - 0.18).clamp(0.0, 0.85), cx);
+        self.select_annotation(Some(id), cx);
     }
 
     /// Show the sidebar tab a menu asked for (the item menu's "References…" opens the
@@ -5301,6 +5346,14 @@ impl ReaderView {
                 self.ask_ai_from_annotation(&id, cx);
                 self.selected_annotation_id = None;
                 cx.notify();
+            }
+            AnnotationPopupAction::CopyLink(id) => {
+                // A new annotation may still be on its way to the library.
+                self.annotation_store
+                    .flush(&self.state, &self.attachment_key, cx);
+                let file = self.attachment_key.clone();
+                self.state
+                    .update(cx, |st, cx| st.copy_annotation_link(&file, &id, cx));
             }
             AnnotationPopupAction::Delete(id) => {
                 if self.selected_annotation_id.as_deref() == Some(id.as_str()) {
@@ -10407,6 +10460,8 @@ struct ReaderObserveSnapshot {
     ocr_error_hash: Option<u64>,
     pending_jump_hash: Option<u64>,
     pending_sidebar_hash: Option<u64>,
+    /// A link asks for an annotation of this file.
+    annotation_wanted: bool,
     plugin_reader_buttons_hash: u64,
     theme_sig: u64,
     elastic_scrolling: bool,
@@ -10472,6 +10527,11 @@ impl ReaderObserveSnapshot {
             ocr_error_hash,
             pending_jump_hash,
             pending_sidebar_hash,
+            annotation_wanted: st
+                .extra
+                .pending_reader_annotation
+                .as_ref()
+                .is_some_and(|(key, _)| key == attachment_key),
             plugin_reader_buttons_hash: hash_plugin_reader_buttons(st),
             theme_sig: hash_reader_theme_sig(st, theme),
             elastic_scrolling: st.elastic_scrolling,
