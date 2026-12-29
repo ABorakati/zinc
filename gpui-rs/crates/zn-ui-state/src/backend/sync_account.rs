@@ -184,7 +184,7 @@ pub struct ZoteroSyncSettings {
     /// stay when zotero.org is chosen again.
     pub webdav_url: String,
     pub webdav_user: String,
-    /// Sync when Zinc starts and every few minutes while it runs.
+    /// Sync when Zinc starts, when the person comes back to it, and every few minutes.
     pub automatically: bool,
     /// Index and sync full text, so search finds words inside PDFs on every computer.
     pub full_text: bool,

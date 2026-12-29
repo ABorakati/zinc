@@ -1,10 +1,11 @@
-//! "Sync automatically": when Zinc starts, shortly after a change made here, and every few minutes.
+//! "Sync automatically": when Zinc starts, when the person comes back to it, shortly after a change
+//! made here, and every few minutes.
 //!
 //! The main window calls [`AppState::poll_automatic_sync`] from the poll it runs anyway, so waiting
 //! for the next sync never wakes the processor by itself. Automatic syncs report no toasts: a
 //! failure shows in the status bar, and the next try comes later after each failure in a row.
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use gpui::Context;
 use zn_base::traits::{SqlBackend, SqlValue};
@@ -21,6 +22,8 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(2);
 /// How long nothing may change before the changes are sent, so typing does not start a sync.
 const CHANGE_DELAY: Duration = Duration::from_secs(10);
 const PERIOD: Duration = Duration::from_secs(5 * 60);
+/// Coming back to Zinc sooner than this after a sync starts no new one.
+const RETURN_INTERVAL: Duration = Duration::from_secs(60);
 /// The wait after the first failed sync; it doubles with each further one, up to the longest.
 const FIRST_RETRY: Duration = Duration::from_secs(60);
 const LONGEST_RETRY: Duration = Duration::from_secs(30 * 60);
@@ -50,6 +53,8 @@ pub(super) struct Schedule {
     checked_at: Option<Instant>,
     /// The next sync that does not depend on a change. `None` until the first check.
     next_at: Option<Instant>,
+    /// When the last sync ended. Unlike `Instant`, this clock goes on while a Mac sleeps.
+    ended_at: Option<SystemTime>,
     /// When the latest local change has been left alone for long enough.
     change_at: Option<Instant>,
     /// The newest entry in the queue of unsent changes at the last check.
@@ -92,6 +97,18 @@ impl Schedule {
         }
         // While syncs fail, a change waits for the next try.
         reached(self.next_at) || (self.failures == 0 && reached(self.change_at))
+    }
+
+    /// The person came back to Zinc, maybe after working on another computer.
+    fn returned(&mut self, now: Instant, clock: SystemTime) {
+        let recent = self
+            .ended_at
+            .and_then(|at| clock.duration_since(at).ok())
+            .is_some_and(|since| since < RETURN_INTERVAL);
+        // Before the first check, the sync at the start is still to come.
+        if let Some(next_at) = self.next_at.as_mut().filter(|_| !recent) {
+            *next_at = now.min(*next_at);
+        }
     }
 
     /// The person pressed Sync Now, connected an account or turned automatic sync on.
@@ -209,6 +226,14 @@ impl AppState {
         cx.notify();
     }
 
+    /// Sync soon, because the person came back to Zinc from another program.
+    pub fn sync_after_return(&mut self, cx: &Context<Self>) {
+        let now = cx.background_executor().now();
+        self.web_sync.schedule.returned(now, SystemTime::now());
+        // A window that nobody used looks for work only every few seconds.
+        self.window_news().raise();
+    }
+
     /// Whether this library follows its zotero.org account without being asked.
     fn syncs_automatically(&self) -> bool {
         let account = self.zotero_sync_account();
@@ -244,6 +269,7 @@ impl AppState {
         let (newest, changed) = unsent_changes(&*self.db, started.as_deref());
         let now = cx.background_executor().now();
         self.web_sync.schedule.finished(ending, newest, changed, now);
+        self.web_sync.schedule.ended_at = Some(SystemTime::now());
     }
 }
 
@@ -345,6 +371,28 @@ mod tests {
 
         schedule.wait_for_server(Duration::MAX, now);
         assert!(schedule.sync_due(now + LONGEST_SERVER_WAIT));
+    }
+
+    #[test]
+    fn coming_back_starts_a_sync_unless_one_just_ended() {
+        let (mut schedule, now) = synced();
+        let ended = SystemTime::now();
+        schedule.ended_at = Some(ended);
+        schedule.returned(now, ended + RETURN_INTERVAL - SECOND);
+        assert!(!schedule.sync_due(now), "the last sync was moments ago");
+        // The other clock stands still while the computer sleeps.
+        schedule.returned(now, ended + RETURN_INTERVAL);
+        assert!(schedule.sync_due(now));
+
+        schedule.finished(Ending::Synced, 0, false, now);
+        schedule.ended_at = Some(ended);
+        schedule.wait_for_server(PERIOD, now);
+        schedule.returned(now, ended + RETURN_INTERVAL);
+        assert!(!schedule.sync_due(now), "zotero.org asked for a pause");
+
+        let mut starting = Schedule::default();
+        starting.returned(now, ended);
+        assert!(!starting.sync_due(now), "the sync at the start comes by itself");
     }
 
     #[test]

@@ -120,6 +120,7 @@ Keys are unique across the whole Zinc library. In the rare case that an item or 
 You start the first sync of a library yourself, with **Sync now**. After that, while **Settings > Sync > Sync automatically** is on (the default), Zinc syncs with zotero.org by itself:
 
 - a few seconds after it starts;
+- when you come back to Zinc from another program, unless it synced less than a minute ago;
 - about 10 seconds after your last change, if **Send changes to zotero.org** is on;
 - every 5 minutes.
 
