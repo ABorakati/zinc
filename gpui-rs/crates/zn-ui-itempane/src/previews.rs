@@ -681,9 +681,22 @@ impl HeaderPdfLayout {
     }
 
     /// Total scrollable content height including top and bottom padding.
-    #[allow(dead_code)]
     pub(crate) fn content_height(&self) -> f32 {
         HEADER_PREVIEW_TOP_PAD + self.pages_span() + self.bottom_pad
+    }
+
+    /// The scroll offset at the end of the last page.
+    pub(crate) fn max_top(&self) -> f32 {
+        (self.content_height() - self.viewport_h).max(0.0)
+    }
+
+    /// Where the two page arrows go from `top`: to the top of a page, or to the end of the last one.
+    pub(crate) fn arrow_tops(&self, top: f32) -> [f32; 2] {
+        let pages = &self.offsets[..self.heights.len()];
+        [
+            pages.iter().copied().filter(|t| *t < top - 0.5).next_back().unwrap_or(0.0),
+            pages.iter().copied().find(|t| *t > top + 0.5).unwrap_or(f32::MAX).min(self.max_top()),
+        ]
     }
 
     /// Scroll offset `y >= 0` that aligns the top of `page` with the top of the preview stage.
@@ -723,6 +736,9 @@ impl HeaderPdfLayout {
         let n = self.heights.len();
         if n <= 1 || scroll_y <= 0.5 {
             return 0;
+        }
+        if scroll_y >= self.max_top() - 0.5 {
+            return n - 1;
         }
         let p = self.page_at(scroll_y + 0.5);
         if p + 1 < n {
@@ -2723,6 +2739,14 @@ mod tests {
         assert_eq!(lay.current_page(0.0), 0);
         assert_eq!(lay.current_page(120.0), 0);
         assert_eq!(lay.current_page(lay.heights[0] - 20.0), 1);
+
+        // An arrow leads somewhere unless the preview is at the very top or the very end.
+        let (last, end) = (lay.page_top(4), lay.max_top());
+        assert_eq!(lay.arrow_tops(0.0), [0.0, lay.page_top(1)]);
+        assert_eq!(lay.arrow_tops(120.0), [0.0, lay.page_top(1)]);
+        assert_eq!(lay.arrow_tops(lay.page_top(2) + 90.0), [lay.page_top(2), lay.page_top(3)]);
+        assert_eq!(lay.arrow_tops(last), [lay.page_top(3), end]);
+        assert_eq!(lay.arrow_tops(end), [last, end]);
 
         // Virtualized height is invariant across every (first, last) window.
         for first in 0..5 {

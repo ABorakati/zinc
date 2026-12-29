@@ -1529,11 +1529,13 @@ fn render_header_preview_stage(
                             ));
 
                         let pager = (total_pages > 1 && show_controls).then(|| {
+                            let top = crate::previews::scroll_top(&view.header_preview_scroll);
+                            let page_tops = lay.arrow_tops(top);
                             page_arrows(
                                 "ip-header-preview",
                                 page_idx,
                                 total_pages,
-                                [page_idx > 0, page_idx + 1 < total_pages],
+                                [page_tops[0] < top - 0.5, page_tops[1] > top + 0.5],
                                 is_compact,
                                 theme,
                                 cx.listener(|this, delta: &isize, _, cx| this.step_header_preview_page(*delta, cx)),
