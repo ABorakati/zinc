@@ -6568,8 +6568,6 @@ impl SettingsView {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .justify_between()
-                    .gap(px(12.))
                     .rounded(px(theme.radius_md))
                     .border_1()
                     .border_color(theme.border_soft)
@@ -6593,60 +6591,7 @@ impl SettingsView {
                                         "No plugins installed yet. Install a plugin package or folder to extend Zinc.",
                                     ),
                             ),
-                    )
-                    .child(if cx.can_select_mixed_files_and_dirs() {
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                button(
-                                    "settings-empty-install-plugin",
-                                    "Install Plugin…",
-                                    Some("plus"),
-                                    ButtonVariant::Outline,
-                                    26.,
-                                    theme,
-                                )
-                                .on_click(cx.listener(|this, _ev, _window, cx| {
-                                    this.browse_install_plugin(cx);
-                                })),
-                            )
-                    } else {
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                button(
-                                    "settings-empty-install-plugin",
-                                    "Install File…",
-                                    Some("plus"),
-                                    ButtonVariant::Outline,
-                                    26.,
-                                    theme,
-                                )
-                                .on_click(cx.listener(|this, _ev, _window, cx| {
-                                    this.browse_install_plugin_file(cx);
-                                })),
-                            )
-                            .child(
-                                button(
-                                    "settings-empty-install-plugin-folder",
-                                    "Install Folder…",
-                                    Some("folder-open"),
-                                    ButtonVariant::Outline,
-                                    26.,
-                                    theme,
-                                )
-                                .on_click(cx.listener(|this, _ev, _window, cx| {
-                                    this.browse_install_plugin_folder(cx);
-                                })),
-                            )
-                    }),
+                    ),
             );
         }
 
