@@ -6,7 +6,7 @@
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs as _};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 use tungstenite::protocol::WebSocketConfig;
@@ -18,9 +18,11 @@ pub const ZOTERO_STREAM: &str = "wss://stream.zotero.org";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// After this long without a message, the connection is tested; after twice as long, it is given up.
 const QUIET: Duration = Duration::from_secs(60);
-/// The wait after a lost connection. It doubles until a connection works again.
+/// The wait after a lost connection. It doubles until a connection lasts.
 const FIRST_RETRY: Duration = Duration::from_secs(10);
 const LONGEST_RETRY: Duration = Duration::from_secs(30 * 60);
+/// A connection that lasted this long worked, so the wait starts again at [`FIRST_RETRY`].
+const LASTING: Duration = Duration::from_secs(5 * 60);
 /// The messages have a few hundred bytes.
 const LONGEST_MESSAGE: usize = 1024 * 1024;
 
@@ -64,7 +66,6 @@ struct Shared {
 #[derive(Default)]
 struct State {
     stop: bool,
-    ended: bool,
     socket: Option<TcpStream>,
     news: Vec<LiveNews>,
 }
@@ -76,20 +77,12 @@ impl LiveUpdates {
         let (url, worker) = (url.to_owned(), Arc::clone(&shared));
         std::thread::Builder::new()
             .name("zotero-live-updates".to_owned())
-            .spawn(move || {
-                follow(&url, &api_key, &worker);
-                worker.lock().ended = true;
-            })?;
+            .spawn(move || follow(&url, &api_key, &worker))?;
         Ok(Self { shared })
     }
 
     pub fn take(&self) -> Vec<LiveNews> {
         std::mem::take(&mut self.shared.lock().news)
-    }
-
-    /// zotero.org refused the key, so nothing more will come.
-    pub fn has_ended(&self) -> bool {
-        self.shared.lock().ended
     }
 }
 
@@ -97,9 +90,9 @@ impl Drop for LiveUpdates {
     fn drop(&mut self) {
         let mut state = self.shared.lock();
         state.stop = true;
-        if let Some(socket) = state.socket.take() {
-            // Ends the wait for the next message at once.
-            let _ = socket.shutdown(Shutdown::Both);
+        // Ends the wait for the next message at once.
+        if let Some(Err(error)) = state.socket.take().map(|socket| socket.shutdown(Shutdown::Both)) {
+            log::debug!("live updates end with the next message: {error}");
         }
         self.shared.stopped.notify_all();
     }
@@ -139,8 +132,8 @@ enum End {
 fn follow(url: &str, api_key: &str, shared: &Shared) {
     let mut wait = FIRST_RETRY;
     loop {
-        let mut listened = false;
-        match listen(url, api_key, shared, &mut listened) {
+        let start = Instant::now();
+        match listen(url, api_key, shared) {
             Ok(End::Refused) => {
                 log::warn!("zotero.org refused the key for live updates");
                 return;
@@ -149,7 +142,7 @@ fn follow(url: &str, api_key: &str, shared: &Shared) {
             Err(error) => log::info!("no live updates from zotero.org: {error}"),
         }
         shared.lock().socket = None;
-        if listened {
+        if start.elapsed() >= LASTING {
             wait = FIRST_RETRY;
         }
         if !shared.wait(wait) {
@@ -160,7 +153,7 @@ fn follow(url: &str, api_key: &str, shared: &Shared) {
 }
 
 /// One connection, from its start to its end.
-fn listen(url: &str, api_key: &str, shared: &Shared, listened: &mut bool) -> Result<End, Error> {
+fn listen(url: &str, api_key: &str, shared: &Shared) -> Result<End, Error> {
     let mut socket = connect(url, shared)?;
     let mut tested = false;
     let mut last = SystemTime::now();
@@ -197,10 +190,7 @@ fn listen(url: &str, api_key: &str, shared: &Shared, listened: &mut bool) -> Res
                 let request = json!({ "action": "createSubscriptions", "subscriptions": [{ "apiKey": api_key }] });
                 socket.send(Message::text(request.to_string()))?;
             }
-            Received::News(news) => {
-                *listened |= news == LiveNews::Listening;
-                shared.tell(news);
-            }
+            Received::News(news) => shared.tell(news),
             Received::Refused => return Ok(End::Refused),
             Received::Other => {}
         }
@@ -292,6 +282,7 @@ fn encrypt(
 ) -> std::io::Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>> {
     let other = |error: &dyn std::fmt::Display| std::io::Error::other(error.to_string());
     let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+    #[allow(deprecated, reason = "`ureq` uses it too; the other one would add a second crypto library")]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -307,7 +298,6 @@ fn encrypt(
 mod tests {
     use std::net::TcpListener;
     use std::sync::mpsc;
-    use std::time::Instant;
 
     use super::*;
 
@@ -317,6 +307,11 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(10), "{what}");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// The thread lets go of its half when it ends.
+    fn has_ended(shared: &Arc<Shared>, others: usize) -> bool {
+        Arc::strong_count(shared) == others
     }
 
     /// A server that accepts one connection and hands it over once the key has arrived.
@@ -362,7 +357,7 @@ mod tests {
 
         let shared = Arc::clone(&live.shared);
         drop(live);
-        until("the thread ends", || shared.lock().ended);
+        until("the thread ends", || has_ended(&shared, 1));
         assert!(socket.read().is_err(), "the server sees the end");
     }
 
@@ -376,7 +371,7 @@ mod tests {
             let live = LiveUpdates::start(&url, "secret".to_owned(), Default::default()).unwrap();
             let mut socket = sockets.recv_timeout(Duration::from_secs(10)).unwrap();
             socket.send(answer).unwrap();
-            until("the end", || live.has_ended());
+            until("the end", || has_ended(&live.shared, 1));
             assert!(live.take().is_empty());
         }
     }
@@ -386,10 +381,10 @@ mod tests {
         let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let live = LiveUpdates::start(&format!("ws://{closed}"), "secret".to_owned(), Default::default()).unwrap();
         std::thread::sleep(Duration::from_millis(50));
-        assert!(!live.has_ended(), "it tries again later");
+        assert!(!has_ended(&live.shared, 1), "it tries again later");
         let shared = Arc::clone(&live.shared);
         drop(live);
-        until("the thread ends", || shared.lock().ended);
+        until("the thread ends", || has_ended(&shared, 1));
     }
 
     #[test]

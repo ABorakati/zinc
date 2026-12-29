@@ -118,9 +118,21 @@ impl Schedule {
         }
     }
 
-    /// zotero.org reported a change that this library does not have.
+    /// zotero.org reported a change that this library does not have. After a sync that failed or was
+    /// stopped, the next one brings it.
     fn reported(&mut self, now: Instant) {
-        self.next_at = Some(now);
+        if self.synced_at.is_some() {
+            self.next_at = Some(now);
+        }
+    }
+
+    /// zotero.org reports changes from now on. A sync brings the ones from before, at least
+    /// [`RETURN_INTERVAL`] after the last one.
+    fn listening(&mut self, now: Instant, clock: SystemTime) {
+        if let (Some(synced_at), Some(next_at)) = (self.synced_at, &mut self.next_at) {
+            let since = clock.duration_since(synced_at).unwrap_or_default();
+            *next_at = (now + RETURN_INTERVAL.saturating_sub(since)).min(*next_at);
+        }
     }
 
     /// The person pressed Sync Now, connected an account or turned automatic sync on.
@@ -187,15 +199,24 @@ fn unsent_changes(db: &dyn SqlBackend, since: Option<&str>) -> (i64, bool) {
     })
 }
 
-/// The live connection to zotero.org, and the account it follows.
-#[derive(Debug)]
+/// The live connection to zotero.org. It stays here when zotero.org refuses the key, so that the same
+/// key is not tried again.
 pub(super) struct Live {
     user_id: i64,
+    key: String,
     updates: LiveUpdates,
 }
 
+impl std::fmt::Debug for Live {
+    /// Leaves the key out, so it cannot reach a log.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Live").field("user_id", &self.user_id).finish_non_exhaustive()
+    }
+}
+
 /// Whether zotero.org reports a version of a library that this one does not have yet. The version
-/// after Zinc's own changes is known, so they start no sync.
+/// after Zinc's own changes is known, so they start no sync. The one after an uploaded file is not, so
+/// one more sync follows.
 fn is_news(db: &dyn SqlBackend, user_id: i64, topic: &str, version: i64) -> bool {
     let number = |prefix| topic.strip_prefix(prefix).and_then(|id: &str| id.parse::<i64>().ok());
     let library = if number("/users/") == Some(user_id) {
@@ -265,30 +286,30 @@ impl AppState {
         cx.notify();
     }
 
-    /// Listen for changes on zotero.org, unless Zinc does so already.
+    /// Listen for changes on zotero.org, unless Zinc does so already with this key.
     fn follow_live(&mut self, user_id: i64, key: &str) {
         // Tests replace the network.
-        if self.web_sync.live.is_some() || self.web_sync.http_hook.is_some() {
+        if self.web_sync.live.as_ref().is_some_and(|live| live.key == key) || self.web_sync.http_hook.is_some() {
             return;
         }
         // Without it, the regular syncs go on.
         self.web_sync.live = LiveUpdates::start(ZOTERO_STREAM, key.to_owned(), self.window_news())
             .ok()
-            .map(|updates| Live { user_id, updates });
+            .map(|updates| Live { user_id, key: key.to_owned(), updates });
     }
 
     fn read_live_news(&mut self, user_id: i64, now: Instant) {
         let Some(live) = &self.web_sync.live else {
             return;
         };
-        // The next sync connects again, with the key of that time.
-        if live.user_id != user_id || live.updates.has_ended() {
+        // The next sync connects for the other account.
+        if live.user_id != user_id {
             self.web_sync.live = None;
             return;
         }
         for news in live.updates.take() {
             match news {
-                LiveNews::Listening => self.web_sync.schedule.returned(now, SystemTime::now()),
+                LiveNews::Listening => self.web_sync.schedule.listening(now, SystemTime::now()),
                 LiveNews::LibrariesChanged => self.web_sync.schedule.reported(now),
                 LiveNews::Changed { topic, version } => {
                     if is_news(&*self.db, user_id, &topic, version) {
@@ -501,10 +522,33 @@ mod tests {
     #[test]
     fn a_reported_change_starts_a_sync_but_not_during_a_pause() {
         let (mut schedule, now) = synced();
+        schedule.synced_at = Some(SystemTime::now());
         schedule.reported(now);
         assert!(schedule.sync_due(now));
         schedule.wait_for_server(PERIOD, now);
         assert!(!schedule.sync_due(now));
+    }
+
+    #[test]
+    fn a_reported_change_waits_for_the_next_try_while_syncs_fail() {
+        let (mut schedule, now) = synced();
+        schedule.finished(Ending::Failed, 0, false, now);
+        schedule.reported(now);
+        schedule.listening(now, SystemTime::now());
+        assert!(!schedule.sync_due(now + FIRST_RETRY - SECOND));
+        assert!(schedule.sync_due(now + FIRST_RETRY));
+    }
+
+    #[test]
+    fn a_new_connection_syncs_once_the_last_sync_is_a_minute_old() {
+        let (mut schedule, now) = synced();
+        let ended = SystemTime::now();
+        schedule.synced_at = Some(ended);
+        schedule.listening(now, ended + 20 * SECOND);
+        assert!(!schedule.sync_due(now + 39 * SECOND));
+        assert!(schedule.sync_due(now + 40 * SECOND));
+        schedule.listening(now, ended + PERIOD);
+        assert!(schedule.sync_due(now));
     }
 
     #[test]
