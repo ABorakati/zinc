@@ -7,7 +7,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ## [Unreleased]
 
 ### Added
-- **Group libraries sync with zotero.org (#NN, @alberti42):** **Sync now** and the automatic sync now also bring your Zotero groups into Zinc, with their collections and files, and send your changes to the groups you may edit. They appear in the sidebar under **Group Libraries**. Before, only My Library was synced.
+- **Group libraries sync with zotero.org (#102, @alberti42):** **Sync now** and the automatic sync now also bring your Zotero groups into Zinc, with their collections and files, and send your changes to the groups you may edit. They appear in the sidebar under **Group Libraries**. Before, only My Library was synced.
 
 ### Fixed
 - **The arrow back on the preview at the top of the item pane (#100, @alberti42):** when you scroll down on the first page, **‹** is now active and brings you back to the top. Before, it stayed grey. Partway down any other page, it goes to the top of that page first.
