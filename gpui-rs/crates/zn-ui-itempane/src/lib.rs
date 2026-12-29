@@ -2748,8 +2748,8 @@ impl ItemPaneView {
         self.header_preview_page = lay.current_page(scroll_y);
     }
 
-    /// An arrow of the top PDF preview: `-1` goes to the closest page top above, `1` to the one below or to the end
-    /// of the last page. `0` goes to the top of the page in view.
+    /// Step the top header PDF preview by `delta` pages (`-1` for previous, `+1` for next),
+    /// scrolling directly to the top of the target page. Partway down a page, `-1` goes to the top of that page.
     pub(crate) fn step_header_preview_page(&mut self, delta: isize, cx: &mut Context<Self>) {
         let Some(detail) = self.state.read(cx).selected_detail.clone() else {
             return;
@@ -2757,23 +2757,28 @@ impl ItemPaneView {
         let Some((_, lay)) = self.header_preview_pdf_layout(&detail) else {
             return;
         };
-        if lay.page_count() == 0 {
+        let total = lay.page_count();
+        if total == 0 {
             return;
         }
-        if delta == 0 {
-            self.scroll_header_preview_to(lay.page_top(self.header_preview_page), cx);
-            return;
-        }
-        let top = previews::scroll_top(&self.header_preview_scroll).min(lay.max_top());
-        let top = lay.arrow_tops(top)[usize::from(delta > 0)];
-        self.header_preview_page = lay.current_page(top);
-        self.scroll_header_preview_to(top, cx);
-    }
-
-    fn scroll_header_preview_to(&mut self, top: f32, cx: &mut Context<Self>) {
+        let cur = if self.header_preview_jump_pending.get() {
+            self.header_preview_page.min(total - 1)
+        } else {
+            let scroll_y = previews::scroll_top(&self.header_preview_scroll);
+            lay.current_page(scroll_y)
+        };
+        let next = if delta == -1 && previews::scroll_top(&self.header_preview_scroll) > lay.page_top(cur) + 0.5 {
+            cur
+        } else if delta < 0 {
+            cur.saturating_sub(delta.unsigned_abs())
+        } else {
+            cur.saturating_add(delta as usize).min(total - 1)
+        };
+        let target_y = lay.page_top(next);
         self.header_preview_inertia.cancel();
         self.header_preview_scroll
-            .set_offset(gpui::point(px(0.), px(-top)));
+            .set_offset(gpui::point(px(0.), px(-target_y)));
+        self.header_preview_page = next;
         self.header_preview_jump_pending.set(true);
         cx.notify();
     }

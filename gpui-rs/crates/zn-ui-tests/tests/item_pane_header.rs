@@ -683,9 +683,9 @@ fn header_pdf_preview_starts_at_top_scrolls_with_touchpad_and_scrollbar_and_step
     );
 }
 
-/// The arrows work as under Files, also partway down a page, in the small and in the large preview.
+/// Partway down a page, the arrow back goes to the top of that page, in the small and in the large preview.
 #[gpui::test]
-fn the_page_arrows_go_to_the_top_of_the_page_and_to_the_end(cx: &mut TestAppContext) {
+fn the_arrow_back_goes_to_the_top_of_the_page(cx: &mut TestAppContext) {
     let mut r = open_pdf_item_rig(cx, "header-page-arrows", 512.0, 820.0);
     let mut heights = Vec::new();
     for _ in 0..2 {
@@ -693,16 +693,13 @@ fn the_page_arrows_go_to_the_top_of_the_page_and_to_the_end(cx: &mut TestAppCont
         let stage = r.cx.debug_bounds("ip-header-preview").expect("the preview");
         heights.push(stage.size.height);
         let top = |r: &Rig<'_>, page| r.cx.read(|cx| r.view.read(cx).test_header_preview_page_top(page, cx)).expect("a page");
-        let (third, last) = (top(&r, 2), top(&r, 4));
-        let end = r.cx.read(|cx| r.view.read(cx).test_header_preview_max_scroll_y());
-        assert!(end > last + 20., "the last page is higher than the preview");
+        let (second, third) = (top(&r, 1), top(&r, 2));
         for (from, arrow, page, wanted) in [
-            (20., "ip-header-preview-prev", 0, 0.),
-            (third + 20., "ip-header-preview-prev", 2, third),
-            (last, "ip-header-preview-next", 4, end),
-            (end, "ip-header-preview-next", 4, end),
-            (end, "ip-header-preview-prev", 4, last),
             (0., "ip-header-preview-prev", 0, 0.),
+            (20., "ip-header-preview-prev", 0, 0.),
+            (20., "ip-header-preview-next", 1, second),
+            (third + 20., "ip-header-preview-prev", 2, third),
+            (third, "ip-header-preview-prev", 1, second),
         ] {
             let now = r.cx.read(|cx| r.view.read(cx).test_header_preview_scroll_y());
             r.cx.simulate_event(ScrollEvent {
