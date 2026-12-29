@@ -90,7 +90,8 @@ impl Drop for LiveUpdates {
     fn drop(&mut self) {
         let mut state = self.shared.lock();
         state.stop = true;
-        // Ends the wait for the next message at once.
+        // Ends the wait for the next message: at once, or on Windows when the server closes its side.
+        // A server that does not is given up after `QUIET`.
         if let Some(Err(error)) = state.socket.take().map(|socket| socket.shutdown(Shutdown::Both)) {
             log::debug!("live updates end with the next message: {error}");
         }
@@ -357,8 +358,12 @@ mod tests {
 
         let shared = Arc::clone(&live.shared);
         drop(live);
+        socket.get_ref().set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let end = socket.read().unwrap_err();
+        let too_late = matches!(&end, Error::Io(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut));
+        assert!(!too_late, "the server sees the end");
+        drop(socket);
         until("the thread ends", || has_ended(&shared, 1));
-        assert!(socket.read().is_err(), "the server sees the end");
     }
 
     #[test]
