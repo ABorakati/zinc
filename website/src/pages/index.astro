@@ -13,8 +13,8 @@ const steps = [
 		text: "On Windows, search in a sidebar and click a paper. The bibliography updates in your chosen style, and the document still works with Zotero's own Word plugin." },
 	{ id: "browser" as const, icon: "globe", title: "Save from your browser", link: "Get the browser button", href: `${base}download/#browser`,
 		text: "Click the Zinc button on a journal page to save the paper and its PDF, in Chrome, Edge or Firefox." },
-	{ id: "agent" as const, icon: "bot", title: "Ask an AI assistant", link: "Set up an assistant", href: `${base}user-guide/mcp/`,
-		text: "Connect an assistant such as Claude to search your notes, highlights and PDFs, or to write a reference list. Only programs on your computer can connect." },
+	{ id: "agent" as const, icon: "bot", title: "Ask an AI assistant", link: "Set up MCP", href: `${base}user-guide/mcp/`,
+		text: "Connect an assistant such as Claude Code over MCP (or run the zinc command) to search your notes, highlights and PDFs, add papers, or update references while Zinc is closed. Only programs on your computer can connect." },
 ];
 ---
 <Site page="home" close="See your own library in it">
@@ -87,6 +87,16 @@ const steps = [
 						</article>
 					))}
 				</div>
+			</div>
+		</div>
+	</section>
+
+	<section class="part">
+		<div class="wrap aside">
+			<h2 class="h2">AI Chat, when you want it</h2>
+			<div class="aside-body" data-reveal>
+				<p>In the open desktop app, an optional sidebar connects to Claude Code, Codex or Antigravity using the sign-in you already have. Answers link to exact lines, figures and tables, and suggested edits wait for your approval. It is off until you turn it on.</p>
+				<p class="link-row"><a class="strong-link" href={`${base}user-guide/ai-chat/`}>Read the AI Chat guide</a><a class="strong-link" href={`${base}features/#ai-chat`}>See AI Chat features</a></p>
 			</div>
 		</div>
 	</section>

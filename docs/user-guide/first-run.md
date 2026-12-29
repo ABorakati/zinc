@@ -10,7 +10,15 @@ The first time you start Zinc on a machine, no library is configured. Instead of
 
 A new library is created at the default location for your system (see [Folders](#folders)). If that name is taken, `library-2.sqlite`, `library-3.sqlite` and so on are used; an existing library is never overwritten.
 
-After that, a few optional pages let you choose a citation engine, connect your browser and word processor, turn on **AI Chat**, and sign in to sync. AI Chat is off unless you turn it on there, or later in **Settings > Integrations**. You can skip these pages.
+After that, the setup walks through four optional steps (five in total):
+
+1. **Library**: import from Zotero or another manager, open an existing Zinc library, or start empty (above).
+2. **Citations**: choose the built-in citation engine (`citeproc-rs`), optional `citeproc-js`, or `Hayagriva` quick preview.
+3. **Connectors**: set up the browser connector, the Microsoft Word add-in (Windows), LibreOffice / WordCraft, and the Citation Manager.
+4. **AI**: turn [AI Chat](ai-chat.md) on or off (off unless you choose it), and optionally add the `zinc` [command](command-line.md) or the AI assistant skill.
+5. **Sync**: connect a zotero.org account or stay local.
+
+You can skip straight into the library from steps 2 to 4 at any time, and change any of these later in **Settings**.
 
 The screen also appears if a library you set earlier has gone (for example it was on a drive that is unplugged). It then says why.
 

@@ -4,7 +4,7 @@ Open Settings with **Ctrl+,** or the **Settings...** entry in the Tools menu (th
 
 Most changes apply as soon as you make them; there is no Save button except where a row has its own (the citation key formula, the Unpaywall email). Defaults below are what a fresh install uses.
 
-Some rows exist but are marked as not available yet: **Update feeds automatically** (Files and folders) and **Sync automatically** (Sync).
+One row exists but is marked as not available yet: **Update feeds automatically** (Files and folders).
 
 Where settings are stored:
 
@@ -310,6 +310,7 @@ Zotero port compatibility, background service, word processors, browser connecto
 | Browser connector (Chrome / Edge / Brave / Vivaldi / Firefox) | Cross-platform native-messaging host **`zinc-host`** (`org.zinc.connector_host`) for the unified **Zinc Web** extension (saves pages with the app closed, opens items via **Open in Zinc** / **Open in Web**, and opens your library in a browser tab). **Install Browser Connector** installs the host and browser manifests; **Reinstall** / **Uninstall** manage it afterwards. From version 0.9.4, **Get Zinc Extension** sets up an unpacked copy that Zinc updates with the app (no zip needed; click **Reload** in the Zinc popup after an update). Keep **Developer mode** on. Bundled in Desktop installers and automatically kept up to date on Desktop startup (preserving custom/unpacked extension IDs). On Windows, Linux and macOS the official Zotero Connector also works over port 23119. See [Adding items](adding-items.md#the-browser-connector). | |
 | Notify on startup if connectors are not installed | Shows a non-blocking startup notification when the Microsoft Word add-in or Browser connector is missing, with one-click install buttons, **Integrations Settings**, and **Never ask again**. Turn this back on here if you previously clicked **Never ask again**. | On |
 | AI Tools (MCP server) | Shows the local HTTP (`http://127.0.0.1:23120/mcp`) and stdio (`zinc-gpui --mcp-stdio`) connection details with one-click **Add** and **Remove** buttons for Claude Desktop, Claude Code, Cursor, Antigravity and Pi, and copyable setup for ChatGPT and Codex. Zinc only updates or removes its own `"zinc"` entry and leaves your other settings untouched. See [MCP for AI agents](mcp.md). **Command line** adds or removes the `zinc` command for terminals, and **AI assistant skill** adds or removes a `SKILL.md` file in `~/.claude/skills/zinc` and `~/.agents/skills/zinc` so AI assistants know how to use `zinc` (even when `zinc` is not on your `PATH`). See [Command line](command-line.md). | Both the command and the skill are off until you add them |
+| AI Research Chat (optional) | Turns the desktop [AI Chat](ai-chat.md) sidebar on or off. Uses Claude Code, Codex, Antigravity or another Agent Client Protocol assistant already installed on your computer with your existing sign-in; chosen paper and note text goes to that assistant's provider. | Off |
 
 ## Experimental
 

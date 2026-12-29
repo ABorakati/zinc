@@ -72,7 +72,7 @@ Further schema files are applied by the baseline migration: `core/src/sync/schem
 
 The triggers are skipped while `sync_flags` holds a `suppress` row. Sync sets it inside its own transaction while it applies remote changes, and any migration or bulk job that rewrites data the user did not change must do the same, or every row would be queued for upload. Other sync tables: `sync_state`, `sync_base` (last known modification time per key) and `sync_conflicts`.
 
-Exactly one sync route runs per library; `sync_state` records which (`zotero-local`, `zotero-org` or `off`).
+A library can sync with local Zotero and zotero.org at the same time (`core/native/crates/zn-sync/src/sync/link.rs`). Each side keeps its own queue of unsent changes: `sync_outbox` / `sync_base` for zotero.org and `zotero_outbox` / `zotero_base` for local Zotero. A change read from one side enters the queue for the other, and an edit made in Zinc enters both. When local Zotero uses the same zotero.org account as Zinc, zotero.org is the single exchange point: Zinc previews local Zotero's unsent changes immediately but does not write into Zotero's database. `sync_state` stores per-source state (including `mode`: `zotero-local`, `zotero-org` or `off`).
 
 ## Migrations
 

@@ -64,8 +64,16 @@ The Word add-in and the Word MCP server are Windows only.
 
 ## Sync
 
-- **Changes do not reach zotero.org.** Check that **Send changes to zotero.org** is on and that your API key allows writing. Only one sync route runs at a time ([Sync](sync.md)).
+- **Changes do not reach zotero.org.** Check that **Send changes to zotero.org** is on and that your API key allows writing. If local Zotero uses the same account, Zinc reads Zotero directly and sends its own changes through zotero.org ([Sync](sync.md#using-both-together)).
 - **Attachment files are missing after switching to zotero.org.** Check that **Attachment files** is not set to **Don't sync files**, and that your API key allows file access. The default is **Download only**, so files added in Zinc are not sent. Use the **Online-only files** check before you clear zotero.org storage.
+
+## AI Chat
+
+AI Chat is in the desktop app only and stays off until you turn it on.
+
+- **Not installed.** Install Claude Code, Codex or Antigravity and sign in with it first, then click **Refresh assistants** in **Chat settings**.
+- **Needs an add-on.** Click **Install add-on** next to Claude Code or Codex to see the exact files, sizes and folder before downloading, or click **Set up by hand**.
+- **Usage limit reached.** The limit comes from the assistant's provider under your account. Wait until it resets or switch assistants. See [AI Chat](ai-chat.md).
 
 ## Updates are not offered
 
@@ -82,8 +90,8 @@ The Word add-in and the Word MCP server are Windows only.
 
 **Is anything sent over the network without my asking?** Logs stay on your computer. The app contacts the update feed (the latest GitHub release) unless you turn off **Check automatically**, sync services only when you turn them on, and sites you add items from.
 
-**Can I use it on macOS or Linux?** Yes. There is a Linux x64 AppImage and a macOS disk image for Apple Silicon (macOS 13 or later). See [Install](install.md). The Word add-in and the Zinc browser connector's helper are Windows only. Auto-update works on all three systems.
+**Can I use it on macOS or Linux?** Yes. There is a Linux x64 AppImage and a macOS disk image for Apple Silicon (macOS 13 or later). See [Install](install.md). The Word add-in is Windows only; the browser connector helper (`zinc-host`) and auto-update work on all three systems.
 
-**Can I use it with the official Zotero Connector or other Zotero plugins?** Yes. Zinc listens on Zotero's own local ports (`23119` for the official Zotero Connector, Better BibTeX tools and Zotero 10 Local Web API v3; `23116` for the official LibreOffice Zotero plugin and WordCraft) on Windows, Linux and macOS, with an optional background daemon or system tray so they keep working when the window is closed. See [Existing Zotero plugins & tools](zotero-plugins.md). On Windows the dedicated Zinc Connector also works without a background service ([Adding items](adding-items.md)).
+**Can I use it with the official Zotero Connector or other Zotero plugins?** Yes. Zinc listens on Zotero's own local ports (`23119` for the official Zotero Connector, Better BibTeX tools and Zotero 10 Local Web API v3; `23116` for the official LibreOffice Zotero plugin and WordCraft) on Windows, Linux and macOS, with an optional background daemon or system tray so they keep working when the window is closed. See [Existing Zotero plugins & tools](zotero-plugins.md). The Zinc Web extension also works with the app closed via `zinc-host` ([Adding items](adding-items.md)).
 
 **How do I report a bug?** [Logs and Report a problem](logs-and-reports.md).

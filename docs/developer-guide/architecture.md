@@ -109,6 +109,17 @@ All desktop and browser UI code lives in `gpui-rs/crates/`:
 | `zn-ui-tests` | Headless GPUI end-to-end and integration tests |
 | `zn-bench` | Automated Rust benchmark harness measuring DB/FTS5 search, citations, PDF rendering, Reading View reflow, startup, and RAM; its `zinc-cite-bench` binary compares the citation engines and `zinc-cite-api` serves the document API for the real-Word tests (see [Building](building.md#running-benchmarks-zn-bench)) |
 
+### Optional AI Chat crates (`zn-chat-*`)
+
+Desktop AI Chat is split across four crates under `gpui-rs/crates/` and wired together by `chat_controller.rs` in `zn-gpui-app`. When AI Chat is disabled, no discovery runs, no subprocess spawns and no broker socket binds.
+
+| Crate | Role |
+| --- | --- |
+| `zn-chat-discovery` | Finds installed ACP-capable assistants (`PATH`, custom command and Zinc's `ai-chat-addons` folder) without starting them. Its `addon` module is the only part that accesses npm, and only after explicit confirmation, checking SHA-512 checksums before unpacking |
+| `zn-chat-acp` | Standalone Agent Client Protocol client and subprocess runner on `agent-client-protocol`. Launches the user's unmodified executable directly (no shell, no stored tokens) and streams session events back to the controller |
+| `zn-chat-broker` | Source-scoped MCP session broker between the agent process and Zinc's library. Serves only granted read tools and approval-gated proposal tools (`propose_*`), with typed projections (no file paths or tokens) and one-shot digest-checked commits |
+| `zn-chat-ui` | WASM-safe declarative sidebar widget (`ChatSidebarView`) built from Ely GPUI Components. Sanitises untrusted Markdown, strips HTML and image loads, allows only broker-trusted `cite:` links and emits typed events to the controller |
+
 ## Citation engines
 
 `zn-cite-runtime` formats citations and reference lists with one of three engines. Settings > Cite picks the engine and the choice is saved with the other preferences. citeproc-rs is the default.

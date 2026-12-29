@@ -37,7 +37,7 @@ In the **List** (Cards) view, every card uses the **Folio Split** layout:
 - **Card density**: **Comfortable** or **Compact**.
 - **Right-side preview** (tile mode): **PDF & Site** (`PDF + Website`), **PDF only**, or **Off**.
 - **Fetch website favicons** (`card_fetch_site_icons`): on by default; turn off if you do not want Zinc to fetch favicons from websites in your library.
-- **Fields**: toggle the star button, tag badges, venue/publication, abstract snippet, DOI, citation key, item type & attachment icons, unread dots, and selection checkboxes.
+- **Fields**: toggle the star button, tag badges, venue/publication, abstract snippet, DOI, citation key, item type & attachment icons, unread dots, and selection checkboxes. When any item is selected, clicking the box at the top of the list deselects everything first.
 - **Action buttons**: turn the action bar on or off, and toggle individual actions (**Open / Find PDF**, **Open webpage**, **Cite**, **Quick Copy**).
 
 **Reset Defaults** restores the defaults.

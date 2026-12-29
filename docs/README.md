@@ -13,6 +13,7 @@ These pages are plain Markdown. Browse `docs/` on GitHub, or run the documentati
 | Read and annotate PDFs | [The PDF reader](user-guide/reader.md) |
 | Cite in Word, LibreOffice, WordCraft or export references | [Citations](user-guide/citations.md), [Word add-in](user-guide/word.md), [Existing Zotero plugins & tools](user-guide/zotero-plugins.md), [Better BibTeX](user-guide/better-bibtex.md) |
 | Sync with Zotero | [Sync](user-guide/sync.md) |
+| Ask questions about your papers | [AI Chat](user-guide/ai-chat.md) (optional sidebar) |
 | Let an AI agent use your library | [MCP for AI agents](user-guide/mcp.md) |
 | Fix a problem | [Troubleshooting and FAQ](user-guide/troubleshooting.md) |
 | Build or change the app | [Developer guide](developer-guide/README.md) |

@@ -30,6 +30,7 @@ How to install and use Zinc. Zinc runs on Windows, Linux and macOS; where a feat
 
 ## Agents, settings and upkeep
 
+- [AI Chat](ai-chat.md): optional sidebar for asking questions about your papers with linked citations (desktop app only)
 - [MCP for AI agents](mcp.md)
 - [Command line (`zinc`)](command-line.md): search, add and change papers from a terminal or a script
 - [Plugins](plugins.md): turning plugins on, permissions, tools for AI agents (experimental)

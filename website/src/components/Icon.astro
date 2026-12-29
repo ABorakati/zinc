@@ -10,6 +10,11 @@ interface Props { name: string; size?: number; class?: string; label?: string }
 const { name, size = 16, class: cls, label } = Astro.props;
 const dir = join(dirname(createRequire(import.meta.url).resolve("lucide-static/package.json")), "icons");
 const logo = (logos as Record<string, string>)[name];
-const body = logo ?? /<svg[^>]*>([\s\S]*?)<\/svg>/.exec(readFileSync(join(dir, `${name}.svg`), "utf8"))?.[1]?.trim() ?? "";
+// Zinc-drawn icons that Lucide does not include (matching gpui-rs/assets/icons/*.svg), keeping stroke="currentColor".
+const CUSTOM: Record<string, string> = {
+	"message-square-sparkle":
+		'<path d="M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z" /><path fill="currentColor" stroke-width="1" d="M12 6.2c.6 3 1.8 4.2 4.8 4.8-3 .6-4.2 1.8-4.8 4.8-.6-3-1.8-4.2-4.8-4.8 3-.6 4.2-1.8 4.8-4.8z" />',
+};
+const body = logo ?? CUSTOM[name] ?? /<svg[^>]*>([\s\S]*?)<\/svg>/.exec(readFileSync(join(dir, `${name}.svg`), "utf8"))?.[1]?.trim() ?? "";
 ---
 <svg class:list={["icon", cls]} xmlns="http://www.w3.org/2000/svg" width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={logo ? "none" : "currentColor"} stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden={label ? undefined : "true"} role={label ? "img" : undefined} aria-label={label} set:html={body} />

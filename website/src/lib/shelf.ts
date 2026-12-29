@@ -1,5 +1,5 @@
-// The shelf of bound volumes: one spine per feature group. The first six are the README's "## Features" groups (their
-// anchors on the features page come from the same titles); the last two point into the docs.
+// The shelf of bound volumes: one spine per feature group from the README's "## Features" groups (their
+// anchors on the features page come from the same titles), followed by the Word add-in, AI assistants and command line.
 import { section, subsections } from "./readme";
 
 export const slug = (s: string) =>

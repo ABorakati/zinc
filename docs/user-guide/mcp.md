@@ -1,6 +1,6 @@
 # MCP for AI agents
 
-Zinc has two separate [Model Context Protocol](https://modelcontextprotocol.io) servers, so an AI agent such as Claude Code can work with your references:
+Zinc has two separate [Model Context Protocol](https://modelcontextprotocol.io) servers, so an AI agent such as Claude Code can work with your references. To chat about your papers inside Zinc's own window instead (desktop app only, off by default), see [AI Chat](ai-chat.md).
 
 | Server | What an agent can do | Where it runs |
 | --- | --- | --- |
@@ -49,11 +49,11 @@ Read-only (library):
 | `list_libraries` | List available libraries (My Library and synced group libraries) with their ids and read-only status |
 | `search_library` | Full-text search over metadata, notes and PDF text; results carry snippets with the matches marked and where they matched |
 | `list_items` | Browse top-level items, optionally by collection, tag, unfiled or trash, with sorting and paging |
-| `get_item` | One item's metadata, tags, collections, attachments (with paths) and notes as plain text |
-| `get_fulltext` | Extracted text of an attachment, or of a parent item's best attachment; paged |
+| `get_item` | One item's metadata, tags, collections, attachments (with paths resolved against your linked-file base folder) and notes as plain text |
+| `get_fulltext` | Extracted text of an attachment, or of a parent item's best attachment (including linked files under your base folder); paged |
 | `get_annotations` | Highlights and notes on an item's PDF: text, comment, page label, colour |
 | `list_collections` | The collection tree with keys and counts |
-| `get_file_path` | Absolute path of an attachment file (the best PDF for a parent item) |
+| `get_file_path` | Absolute path of an attachment file (the best PDF for a parent item, resolving linked-file base folders) |
 | `find_reference_updates` | Check up to 25 items against Crossref, OpenAlex, arXiv, PubMed, Europe PMC and Open Library for missing or updated metadata and preprint-to-published journal upgrades. Read-only (writes nothing, open world). Returns per-item status, sources consulted, preprint upgrade details, field diffs (with `selectedByDefault`), and a `proposalId` (kept for 30 minutes) to pass to `apply_reference_updates` |
 
 Read-only (PDF inspection & rendering — extracted text is wrapped in an untrusted-content notice):
@@ -94,8 +94,8 @@ Write (PDF annotation & editing):
 
 | Tool | Purpose |
 | --- | --- |
-| `pdf_annotate` | Create, update, delete, write back, or import embedded PDF annotations (`op`: `create`, `update`, `delete`, `writeback`, `import_embedded`). Writes standard embedded appearance streams and smooth ink strokes back to the PDF on disk by default (when the file exists) |
-| `pdf_edit` | Structurally edit PDFs or run OCR (`op`: `extract_pages`, `split`, `merge`, `rotate`, `crop`, `delete_pages`, `ocr`). `ocr` renders scanned pages, recognizes text with optional deskewing, embeds searchable text layers, and updates full-text search. With no `pages`, it takes the pages that are pictures without their text. It uses the Windows or macOS recogniser, and the downloaded models (**Settings > Reader > Text recognition download**) when they are installed; Linux needs that download. A signed, locked or read-only file is left unchanged and only search is updated |
+| `pdf_annotate` | Create, update, delete, write back, or import embedded PDF annotations (`op`: `create`, `update`, `delete`, `writeback`, `import_embedded`). Writes standard embedded appearance streams and smooth ink strokes back to the PDF on disk by default (when the file exists). Marked as destructive because it can delete annotations |
+| `pdf_edit` | Structurally edit PDFs or run OCR (`op`: `extract_pages`, `split`, `merge`, `rotate`, `crop`, `delete_pages`, `ocr`). Never overwrites existing output files, blocks system, startup, credential, device, network, Zinc library/storage and Zotero data folders (including through links), checks all `split` output paths before writing, and rejects relative output paths over HTTP (they work over stdio and with `zinc`). `ocr` renders scanned pages, recognizes text with optional deskewing, embeds searchable text layers, and updates full-text search. With no `pages`, it takes the pages that are pictures without their text. It uses the Windows or macOS recogniser, and the downloaded models (**Settings > Reader > Text recognition download**) when they are installed; Linux needs that download. A signed, locked or read-only file is left unchanged and only search is updated |
 
 Item keys are 8-character strings. Results are paged with `limit` and `offset`. Full parameters are documented in the tool schemas themselves, which the agent reads from the server.
 
@@ -111,6 +111,24 @@ A plugin can offer its own tools to the same MCP server. They show up next to th
 - **Fresh lists.** The server is stateless, so it cannot push `notifications/tools/list_changed`. Clients get the current list each time they ask. If your client caches the list, reconnect or restart it after you change a switch.
 - **Errors.** If a plugin fails, times out, or the agent sends arguments that do not match the tool's schema, the agent receives a tool error with the reason. Zinc checks the arguments before the plugin runs.
 - Tools marked read-only or non-destructive by the plugin are passed to the agent as hints; your agent's own confirmation prompts follow them.
+
+### Worked examples
+
+Calls to the five management/import-export tools and reference updates look like this:
+
+- **Notes (`manage_notes`)** — add a child note as Markdown:
+  `{"op": "create", "parentKey": "ABCD1234", "markdown": "## Summary\n- Key finding"}`
+- **Collections (`manage_collections`)** — rename a collection and move it to the top level (`op: "delete"` previews counts until you pass `"confirm": true`):
+  `{"op": "update", "key": "COLL0001", "name": "Reading list", "parentKey": null}`
+- **Tags (`manage_tags`)** — rename or merge a tag across the library while keeping tag colours (`op: "delete"` requires `"confirm": true`):
+  `{"op": "rename", "from": "ml", "to": "machine learning"}`
+- **Export (`export_items`)** — export a collection to a new BibTeX file (omit `outputPath` to return up to 100,000 characters inline):
+  `{"format": "bibtex", "collectionKey": "COLL0001", "outputPath": "refs.bib"}`
+- **Import (`import_items`)** — preview a RIS file without writing anything:
+  `{"filePath": "results.ris", "dryRun": true}`
+- **Reference updates (`find_reference_updates` → `apply_reference_updates`)** — check a paper, then apply only the fields you pick from the returned `proposalId` (kept for 30 minutes):
+  `{"itemKeys": ["ABCD1234"]}`
+  `{"proposalId": "ru-1234abcd-1", "fields": ["itemType", "DOI", "publicationTitle"]}`
 
 ### Adding papers
 

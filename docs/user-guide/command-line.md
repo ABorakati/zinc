@@ -100,7 +100,10 @@ Proposals are kept for 30 minutes, so you can review the diffs first and apply o
 zinc manage-notes --op create --parent-key ABCD1234 --markdown "## Summary`n- Key finding"
 zinc manage-collections --op update --key COLL0001 --name "Renamed"
 zinc manage-tags --op list --query learn --limit 20
+zinc manage-tags --op rename --from ml --to "machine learning"
 ```
+
+Deleting a collection or tag only prints affected counts and sample names until you pass `--confirm`.
 
 ### Export and import references
 
@@ -108,6 +111,8 @@ zinc manage-tags --op list --query learn --limit 20
 zinc export-items --format bibtex --collection-key COLL0001 --output-path refs.bib
 zinc import-items --file-path results.ris --dry-run
 ```
+
+Remove `--dry-run` when you are ready to import the records.
 
 ### Save a PDF page as a picture
 

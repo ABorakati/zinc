@@ -2,7 +2,7 @@
 
 The core serves a local HTTP API for the app's UI, the Word sidebar and add-in, the browser connector, and MCP clients. This page is an overview. It lists the route groups so you can find the code; it does not repeat every request and response shape.
 
-The pure-Rust desktop app serves this API in-process via `zn-services::connector_server` (on `http_server.rs`, which uses `ureq-proto`) on `127.0.0.1:23120` (plus Zotero's ports `23119` and `23116`; see [Architecture](architecture.md) and [Zotero port compatibility & background daemon](zotero-port-compat.md)). The legacy TypeScript/Bun server (`core/src/server.ts`, `core/src/api.ts`, `core/src/api-types.ts`) remains in the repository as a reference and test server:
+The pure-Rust desktop app serves this API in-process via `zn-services::connector_server` (on the `zn-http-server` crate, which uses `ureq-proto`) on `127.0.0.1:23120` (plus Zotero's ports `23119` and `23116`; see [Architecture](architecture.md) and [Zotero port compatibility & background daemon](zotero-port-compat.md)). The legacy TypeScript/Bun server (`core/src/server.ts`, `core/src/api.ts`, `core/src/api-types.ts`) remains in the repository as a reference and test server:
 
 ```
 bun core/src/server.ts --db <library copy> [--port 23120] [--host 127.0.0.1] [--mount /prefix/=<dir> ...]
@@ -12,7 +12,7 @@ For each request `fetch` tries, in order: the MCP endpoint (`handleMcp`), the or
 
 `handleApi(req, db)` returns `null` for paths outside `/api`, so it can also be called directly. The app does this in `ZN_CORE_DIRECT=1` mode, with no socket.
 
-The Rust server keeps at most 64 connections open. When all are taken, a waiting client gets the place of the one unused the longest. It ends an unused connection after 10 seconds, and answers 408 when a request's headers take longer than 30 seconds. Headers over 64 KB get 431, and requests that break the rules of HTTP/1.1 get 400. The limits are constants at the top of `http_server.rs`.
+The Rust server keeps at most 64 connections open. When all are taken, a waiting client gets the place of the one unused the longest. It ends an unused connection after 10 seconds, and answers 408 when a request's headers take longer than 30 seconds. Headers over 64 KB get 431, and requests that break the rules of HTTP/1.1 get 400. The limits are constants at the top of `gpui-rs/crates/zn-http-server/src/lib.rs`.
 
 ### Loopback guard and origin check
 
@@ -97,7 +97,7 @@ The Word add-in has a separate MCP server on port 23125; it is not part of the c
 
 Separately, `zn-services::word_processor_server` listens on `127.0.0.1:23116` using Zotero's binary-framed TCP protocol for the official LibreOffice Zotero plugin and WordCraft. Full protocol details, Local Web API v3 query parameters, and `--serve` / `--tray` lifecycle are documented in [Zotero port compatibility & background daemon](zotero-port-compat.md).
 
-The Windows browser-connector native host (`core/native/crates/zn-connector-host`) runs the same `zn-connector` handlers in-process against the database, with no port involved; see [Architecture](architecture.md).
+The browser-connector native host (`core/native/crates/zn-connector-host`, Windows, Linux and macOS) runs the same `zn-connector` handlers in-process against the database, with no port involved; see [Architecture](architecture.md).
 
 ## Adding a route
 

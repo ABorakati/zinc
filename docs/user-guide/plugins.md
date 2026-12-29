@@ -4,6 +4,8 @@ Plugins add features to Zinc: menu commands, item list columns, item pane sectio
 
 > **Looking for external Zotero plugins and tools?** Browser extensions (the official Zotero Connector), word-processor plugins (the official LibreOffice Zotero plugin and WordCraft), Better BibTeX clients, and Zotero 10 Local API tools (Obsidian, `pyzotero`, Raycast) work with Zinc unchanged over Zotero's standard local ports (`23119` and `23116`). See [Existing Zotero plugins & tools](zotero-plugins.md).
 
+![The Plugins section of Settings: install a plugin from a file or folder, and see what is installed](../screenshots/settings-plugins-light.png)
+
 ## Install a plugin
 
 Zinc supports installing plugins from any of these sources:
@@ -29,6 +31,8 @@ Both **Settings > Plugins** and the **Plugin Manager** modal list every installe
 
 A plugin that defines its own settings pane appears in Settings with its controls.
 
+Plugins can also add custom columns to the Classic table view (listed under **Plugin Columns** in the column menu; see [Library basics](library.md#list-and-classic-views)).
+
 ## Permissions
 
 A plugin can only perform actions its granted permissions allow. Registering menus, columns, item pane sections, settings panes, dialogs and notifications requires no data permission. Accessing or modifying your library, files, network or AI agent tools does:
@@ -39,7 +43,7 @@ A plugin can only perform actions its granted permissions allow. Registering men
 | `library.write` | Medium | Change items, add tags and notes. |
 | `library.trash`, `library.erase` | Medium, High | Move items to the trash; delete them permanently. |
 | `library.files.read` | Medium | Read attachment files. |
-| `library.files.write` | High | Rename attachment files. |
+| `library.files.write` | High | Rename attachment files (files Zinc leaves alone, such as those in Zotero's own folder, keep their names). |
 | `reader.ui` | Low | Add buttons and menu entries to the PDF reader. |
 | `mcp.expose` | Medium | Offer tools to AI agents (see below). |
 | web addresses | Shown by name | Connect to the listed hosts, and only those. |

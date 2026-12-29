@@ -2,7 +2,7 @@
 
 Click **Open PDF** on an item, or choose **Open** from its menu, to open the PDF in a tab of the main window. The reader draws the pages natively, remembers the page, zoom and rotation of each document, and stores annotations in the library so they are shared with Zotero on [sync](sync.md).
 
-![A PDF open in the reader with highlights, ink and the annotations sidebar](../screenshots/pdf-reader-annotations-light.png)
+![A PDF open in the reader with two highlights and the annotations sidebar](../screenshots/pdf-reader-annotations-light.png)
 
 ## The toolbar
 
@@ -134,7 +134,7 @@ An annotation you delete from a PDF stays hidden on this computer. **Save to PDF
 
 ### Making annotations
 
-Select text to get a small popup with **Copy**, **Cite Quote** (copies or inserts the highlighted quotation paired with its formatted citation and page number), a row of colour swatches, **Highlight**, **Underline**, and a comment button (a highlight with a comment box ready to type in). Or pick a tool in the toolbar first:
+Select text to get a small popup with **Copy**, **Cite Quote** (copies or inserts the highlighted quotation paired with its formatted citation and page number), **Ask AI** (when [AI Chat](ai-chat.md) is turned on; adds the quote and its location to the message box without sending), a row of colour swatches, **Highlight**, **Underline**, and a comment button (a highlight with a comment box ready to type in). Or pick a tool in the toolbar first:
 
 | Tool | What it does |
 |---|---|
@@ -161,7 +161,7 @@ The **Reading view** button reflows the PDF into a single column of text for com
 In the Reading view you can:
 
 - open **Contents** to jump between headings;
-- select text to highlight, underline, add a comment/note, or click **Read** (**Read from here**) to start Read Aloud from that exact spot;
+- select text to highlight, underline, add a comment/note, click **Ask AI** (when [AI Chat](ai-chat.md) is turned on, to quote the passage in the sidebar without sending), or click **Read** (**Read from here**) to start Read Aloud from that exact spot;
 - click **Annotations** to show the side panel;
 - follow citations and figure mentions (hover popups stay out of the way while you scroll, and **Back** returns you afterwards);
 - switch freely between **PDF** and **Reading view** — including during Read Aloud — without losing your reading position;
@@ -205,5 +205,7 @@ The side panels give the same information as lists:
 - **Supplementary**: the item's other attachments.
 
 These features depend on how well the PDF can be analysed. They can miss figures or leave a citation unresolved, and the cards say so ("No match in the resolved bibliography", "No figures or tables were detected in this PDF").
+
+When [AI Chat](ai-chat.md) is turned on, figures, tables and annotations also show an **Ask AI** button that adds the quote or caption and its location to the message box without sending it.
 
 Next: [Notes and web tabs](notes-and-web-tabs.md), [Find Full Text](find-full-text.md).
