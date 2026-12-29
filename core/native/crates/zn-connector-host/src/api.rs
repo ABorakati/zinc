@@ -2192,6 +2192,7 @@ fn handle_io(
                 format,
                 base_path: None,
                 collection_key,
+                library: None,
                 collection_name,
                 auto_tag: b.get("autoTag").and_then(Value::as_bool) != Some(false),
                 auto_attach_pdfs: false,

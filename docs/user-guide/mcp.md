@@ -40,7 +40,7 @@ The HTTP endpoint is stateless (JSON responses, POST only; a GET answers 405). I
 
 ### Tools
 
-Zinc ships **28 built-in MCP tools** covering library search and organisation, bulk adding, reference updates and preprint upgrades, citation and document formatting, and PDF inspection, rendering, annotation, and editing.
+Zinc ships **33 built-in MCP tools** covering library search and organisation, bulk adding, reference updates and preprint upgrades, notes/collections/tags management, bibliography export and import, citation and document formatting, and PDF inspection, rendering, annotation, and editing.
 
 Read-only (library):
 
@@ -83,6 +83,11 @@ Write (library):
 | `add_tags`, `remove_tags` | Add or remove tags on an item |
 | `update_item` | Patch Zotero fields on an item. The key, item type, tags, collections and trash state cannot be changed this way. Marked as destructive because it overwrites fields. |
 | `apply_reference_updates` | Apply only the chosen `fields` from a `find_reference_updates` `proposalId`. Writes the exact values shown in the proposal (never performs a second lookup), refuses unknown/expired proposals, changed items, empty or unknown field lists, and read-only libraries. Keeps citation keys, tags, collections, child notes and attachments, preserves preprint provenance in `Extra` when `itemType` or `DOI` is selected, logs the change and re-indexes search like `update_item`. |
+| `manage_notes` | Read or edit notes as Markdown (`op`: `get`, `create`, `update`, `append`; max 200,000 characters; `get` is paged). Cleans HTML inside Markdown and supports `expectedModified` conflict checks. Protects notes with images, colours, Zotero citations, or annotations (`append` inserts cleaned HTML after the existing HTML; `update` refuses unless `overwrite: true`). Delete notes with `trash_item`. |
+| `manage_collections` | Rename, move (`parentKey`, or `null` for top level), or delete a collection (`op`: `update`, `delete`). Refuses cycles and cross-library moves. Deleting requires `confirm: true` (otherwise returns affected counts and sample names); items stay in the library unless `trashItems: true`. |
+| `manage_tags` | List, rename/merge, or delete tags across a library (`op`: `list`, `rename`, `delete`). `list` is paged (default 50, max 200) with optional `query` and `automaticOnly` filters. `rename` merges into an existing tag and keeps tag colours. `delete` takes `tags` or `automaticOnly: true` and requires `confirm: true`. |
+| `export_items` | Export selected `itemKeys`, a `collectionKey` (optionally with subcollections), or `wholeLibrary: true` in `bibtex`, `biblatex`, `better-bibtex`, `better-biblatex`, `ris`, `csljson`, `better-csljson`, `csv`, `mods`, or `rdf`. Returns up to 100,000 characters inline (cut between entries), or writes a new file to `outputPath` without overwriting. |
+| `import_items` | Import bibliography entries from inline `content` or a local `filePath` (auto-detects format, optional `collectionKey` or `newCollectionName`, `duplicatePolicy`, and `dryRun`). Skips local attachment paths named in inline text or over HTTP. |
 | `trash_item`, `restore_item` | Move an item to the trash, or bring it back. Marked as destructive, though trashing is recoverable. |
 
 Write (PDF annotation & editing):

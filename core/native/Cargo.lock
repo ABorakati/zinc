@@ -2851,10 +2851,13 @@ dependencies = [
  "zn-base",
  "zn-core-workspace-hack",
  "zn-db",
+ "zn-notes",
  "zn-ocr",
+ "zn-ops",
  "zn-pdf",
  "zn-pdf-annot",
  "zn-search",
+ "zn-zport",
 ]
 
 [[package]]
@@ -3018,6 +3021,7 @@ dependencies = [
  "zn-bbt",
  "zn-core-workspace-hack",
  "zn-db",
+ "zn-io",
 ]
 
 [[package]]

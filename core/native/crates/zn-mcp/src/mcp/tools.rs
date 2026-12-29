@@ -713,7 +713,7 @@ pub(crate) fn write_hints(destructive: bool, idempotent: bool) -> ToolAnnotation
     }
 }
 
-/// Names of all 28 built-in library tools.
+/// Names of all 33 built-in library tools.
 pub const BUILTIN_TOOL_NAMES: &[&str] = &[
     "list_libraries",
     "search_library",
@@ -731,6 +731,11 @@ pub const BUILTIN_TOOL_NAMES: &[&str] = &[
     "update_item",
     "find_reference_updates",
     "apply_reference_updates",
+    "manage_notes",
+    "manage_collections",
+    "manage_tags",
+    "export_items",
+    "import_items",
     "trash_item",
     "restore_item",
     "get_file_path",
@@ -745,7 +750,7 @@ pub const BUILTIN_TOOL_NAMES: &[&str] = &[
     "pdf_edit",
 ];
 
-/// Return the 28 built-in MCP tool definitions with their exact JSON Schemas and annotations.
+/// Return the 33 built-in MCP tool definitions with their exact JSON Schemas and annotations.
 pub fn builtin_tool_defs() -> Vec<ToolDef> {
     let library_schema = json!({
         "type": "integer",
@@ -1400,6 +1405,8 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
         },
     ];
     defs.extend(crate::mcp::pdf_tools::pdf_tool_defs());
+    defs.extend(crate::mcp::manage_tools::tool_defs());
+    defs.extend(crate::mcp::library_io_tools::tool_defs());
     defs
 }
 
@@ -1461,7 +1468,7 @@ pub fn call_any_tool(
     ToolResult::fail(format!("Tool {name} not found"))
 }
 
-/// Call one of the 28 built-in library tools.
+/// Call one of the 33 built-in library tools.
 pub fn call_builtin_tool(
     db: &dyn SqlBackend,
     name: &str,
@@ -3299,7 +3306,15 @@ fn dispatch_builtin(
         "pdf_inspect" | "pdf_render_page" | "pdf_annotate" | "pdf_edit" => {
             crate::mcp::pdf_tools::dispatch_pdf_tool(db, name, obj, opts)
         }
-        _ => Ok(ToolResult::fail(format!("Tool {name} not found"))),
+        other => {
+            if let Some(res) = crate::mcp::manage_tools::call(db, other, obj, opts) {
+                return res;
+            }
+            if let Some(res) = crate::mcp::library_io_tools::call(db, other, obj, opts) {
+                return res;
+            }
+            Ok(ToolResult::fail(format!("Tool {other} not found")))
+        }
     }
 }
 
@@ -3522,9 +3537,9 @@ mod tests {
     }
 
     #[test]
-    fn lists_all_28_tools_with_annotations() {
+    fn lists_all_33_tools_with_annotations() {
         let defs = builtin_tool_defs();
-        assert_eq!(defs.len(), 28);
+        assert_eq!(defs.len(), 33);
         let mut names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
         names.sort();
         let mut expected = BUILTIN_TOOL_NAMES.to_vec();

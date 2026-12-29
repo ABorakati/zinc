@@ -250,6 +250,7 @@ fn run_text_import_on_db(
         format: format_opt,
         base_path,
         collection_key: None,
+        library: None,
         collection_name: collection_name.clone(),
         auto_tag,
         auto_attach_pdfs,

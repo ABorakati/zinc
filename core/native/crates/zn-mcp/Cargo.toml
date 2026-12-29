@@ -9,10 +9,13 @@ publish = false
 [dependencies]
 zn-base = { path = "../zn-base" }
 zn-db = { path = "../zn-db" }
+zn-notes = { path = "../zn-notes" }
+zn-ops = { path = "../zn-ops" }
 zn-search = { path = "../zn-search" }
 zn-pdf = { path = "../zn-pdf" }
 zn-pdf-annot = { path = "../zn-pdf-annot" }
 zn-ocr = { path = "../zn-ocr" }
+zn-zport = { path = "../zn-zport" }
 hayro = "0.10"
 png = "0.18"
 base64 = "0.23"

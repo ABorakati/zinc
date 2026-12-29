@@ -94,6 +94,21 @@ zinc apply-reference-updates --proposal-id ru-1234abcd-1 --fields itemType --fie
 
 Proposals are kept for 30 minutes, so you can review the diffs first and apply only the fields you choose.
 
+### Manage notes, collections, and tags
+
+```powershell
+zinc manage-notes --op create --parent-key ABCD1234 --markdown "## Summary`n- Key finding"
+zinc manage-collections --op update --key COLL0001 --name "Renamed"
+zinc manage-tags --op list --query learn --limit 20
+```
+
+### Export and import references
+
+```powershell
+zinc export-items --format bibtex --collection-key COLL0001 --output-path refs.bib
+zinc import-items --file-path results.ris --dry-run
+```
+
 ### Save a PDF page as a picture
 
 ```powershell

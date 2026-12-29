@@ -23,6 +23,7 @@ fn tool_list_is_exactly_the_documented_names_with_the_right_annotations() {
         "apply_reference_updates",
         "cite_cluster",
         "create_collection",
+        "export_items",
         "find_reference_updates",
         "format_bibliography",
         "format_document",
@@ -30,9 +31,13 @@ fn tool_list_is_exactly_the_documented_names_with_the_right_annotations() {
         "get_file_path",
         "get_fulltext",
         "get_item",
+        "import_items",
         "list_collections",
         "list_items",
         "list_libraries",
+        "manage_collections",
+        "manage_notes",
+        "manage_tags",
         "pdf_annotate",
         "pdf_edit",
         "pdf_inspect",
@@ -91,6 +96,11 @@ fn tool_list_is_exactly_the_documented_names_with_the_right_annotations() {
     assert!(by["apply_reference_updates"].annotations.destructive_hint);
     assert!(by["apply_reference_updates"].annotations.idempotent_hint);
     assert!(!by["apply_reference_updates"].annotations.open_world_hint);
+    for mgmt in ["manage_notes", "manage_collections", "manage_tags"] {
+        assert!(!by[mgmt].annotations.read_only_hint, "{mgmt}");
+        assert!(by[mgmt].annotations.destructive_hint, "{mgmt}");
+        assert!(!by[mgmt].annotations.open_world_hint, "{mgmt}");
+    }
 }
 
 #[test]

@@ -154,8 +154,11 @@ pub struct ImportTextRequest {
     /// Folder the import file came from. Attachment files are only read from inside it.
     pub base_path: Option<PathBuf>,
     /// File everything into this existing collection (a subtree for formats that carry
-    /// collections). Its library is the one imported into; otherwise the user library.
+    /// collections). Its library is the one imported into; otherwise [`Self::library`] or the user library.
     pub collection_key: Option<String>,
+    /// Target library id when `collection_key` is not set. Defaults to `USER_LIBRARY`.
+    /// When both are set, the collection must belong to this library.
+    pub library: Option<i64>,
     /// Name of the collection created when `collection_key` is not set. `None` uses
     /// `Imported <date>`. A blank name creates none: items without a collection of their own
     /// stay unfiled.
@@ -175,6 +178,7 @@ impl ImportTextRequest {
             format: None,
             base_path: None,
             collection_key: None,
+            library: None,
             collection_name: None,
             auto_tag: true,
             auto_attach_pdfs: false,
@@ -232,6 +236,8 @@ pub struct ImportTextPreview {
     pub attachments: usize,
     pub errors: Vec<String>,
     pub duplicates: Vec<DuplicateMatch>,
+    /// Titles of the first 20 items in file order.
+    pub titles: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -317,9 +323,20 @@ fn prepare(db: &dyn SqlBackend, req: &ImportTextRequest) -> CoreResult<Prepared>
     let format = resolve_format(req.format.as_deref(), &req.text)?;
     let root_collection = req.collection_key.as_deref().filter(|k| !k.is_empty());
     let library = match root_collection {
-        Some(key) => library_of_collection(db, key)?
-            .ok_or_else(|| CoreError::http(404, "collection not found"))?,
-        None => USER_LIBRARY,
+        Some(key) => {
+            let actual = library_of_collection(db, key)?
+                .ok_or_else(|| CoreError::http(404, "collection not found"))?;
+            if let Some(requested) = req.library
+                && requested != actual
+            {
+                return Err(CoreError::http(
+                    400,
+                    format!("collection {key} does not belong to library {requested}"),
+                ));
+            }
+            actual
+        }
+        None => req.library.unwrap_or(USER_LIBRARY),
     };
     assert_writable(db, library)?;
 
@@ -761,11 +778,15 @@ pub fn preview_import_text(
     let prepared = prepare(db, request)?;
     let mut known = KnownIds::load(db, prepared.library)?;
     let mut duplicates = Vec::new();
+    let mut titles = Vec::new();
     let mut notes = 0;
     let mut attachments = 0;
     for (i, item) in prepared.items.iter().enumerate() {
         notes += item.notes.len();
         attachments += item.attachments.len();
+        if titles.len() < 20 {
+            titles.push(title_of(&item.data));
+        }
         let ids = Identifiers::of(&item.data);
         match known.lookup(&ids) {
             Some(hit) => duplicates.push(hit.into_match(i, title_of(&item.data))),
@@ -779,6 +800,7 @@ pub fn preview_import_text(
         attachments,
         errors: prepared.errors,
         duplicates,
+        titles,
     })
 }
 
