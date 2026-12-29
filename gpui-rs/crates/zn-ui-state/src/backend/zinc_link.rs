@@ -4,8 +4,8 @@
 //! - `zinc://open-pdf/library/items/<KEY>?page=<N>` opens a file, or the main file of an item;
 //! - `?annotation=<KEY>` goes to a highlight or another annotation in the file;
 //! - `groups/<ID>` in place of `library` names a group library;
-//! - `@<citation key>` can stand in place of `<KEY>`, as with Better BibTeX for Zotero, which also
-//!   allows `zinc://select/items/@<citation key>`.
+//! - `@<citation key>` can stand in place of `<KEY>`, as with Better BibTeX for Zotero;
+//! - `library` can be left out: `zinc://select/items/<KEY>`.
 
 use gpui::{ClipboardItem, Context};
 use zn_base::traits::{SqlBackend, SqlValue};
@@ -66,8 +66,6 @@ pub fn parse_zinc_link(link: &str) -> Option<ZincLink> {
             key: key.to_owned(),
             group,
         },
-        // The short form without a library is for citation keys only.
-        None if parts.len() == 3 => return None,
         None if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric()) => return None,
         None => LinkItem::Key(key),
     };
@@ -350,6 +348,8 @@ mod tests {
             (" ZINC://select/library/items/ABCD1234/ ", link("ABCD1234", false, None)),
             ("zinc://select/groups/42/items/ABCD1234", link("ABCD1234", false, None)),
             ("zinc://open-pdf/library/items/ABCD1234", link("ABCD1234", true, None)),
+            ("zinc://select/items/ABCD1234", link("ABCD1234", false, None)),
+            ("zinc://open-pdf/items/ABCD1234?page=3", link("ABCD1234", true, Some(3))),
             (
                 "zinc://open-pdf/groups/42/items/ABCD1234?annotation=EFGH5678&page=3",
                 link("ABCD1234", true, Some(3)).map(|link| ZincLink {
@@ -379,7 +379,6 @@ mod tests {
             "zinc://select/groups/x/items/ABCD1234",
             "zinc://select/library/collections/ABCD1234",
             "zinc://delete/library/items/ABCD1234",
-            "zinc://select/items/ABCD1234",
             "zinc://select/items/@",
         ] {
             assert_eq!(parse_zinc_link(text), None, "{text}");
