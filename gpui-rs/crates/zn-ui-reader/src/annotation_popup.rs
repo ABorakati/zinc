@@ -35,6 +35,7 @@ pub enum AnnotationPopupAction {
     AddTag { id: String, tag: String },
     RemoveTag { id: String, tag: String },
     ExportAreaPng(String),
+    AskAi(String),
     Delete(String),
 }
 
@@ -91,11 +92,12 @@ pub fn anchor_rect_for_annotation(ann: &ReaderAnnotation) -> NormalizedRect {
     }
 }
 
-/// Render a Quiet Paper floating card for `ann` (color swatches, comment editor, tags, Export PNG, Delete).
+/// Render a Quiet Paper floating card for `ann` (color swatches, comment editor, tags, Export PNG, optional Ask AI, Delete).
 pub fn render_annotation_popup(
     ann: &ReaderAnnotation,
     is_editing_comment: bool,
     comment_input: &Entity<ZnTextInput>,
+    ai_chat_enabled: bool,
     theme: &ThemeTokens,
     on_action: impl Fn(AnnotationPopupAction, &mut Window, &mut App) + Clone + 'static,
 ) -> Div {
@@ -494,6 +496,42 @@ pub fn render_annotation_popup(
                         .text_color(theme.primary_deep)
                         .whitespace_nowrap()
                         .child("Export PNG"),
+                ),
+        );
+    }
+
+    if ai_chat_enabled {
+        let ai_cb = on_action.clone();
+        let ai_id = ann_id.clone();
+        footer_left = footer_left.child(
+            div()
+                .id("ann-pop-ask-ai")
+                .debug_selector(|| "ann-pop-ask-ai".into())
+                .flex()
+                .flex_none()
+                .flex_row()
+                .h(px(24.))
+                .items_center()
+                .gap(px(4.))
+                .px(px(8.))
+                .rounded(px(theme.radius_md))
+                .bg(theme.primary_soft)
+                .border_1()
+                .border_color(theme.primary_line)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(move |_: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    ai_cb(AnnotationPopupAction::AskAi(ai_id.clone()), window, cx);
+                })
+                .child(icon("sparkles", 11.5, theme.primary))
+                .child(
+                    div()
+                        .text_size(px(11. * theme.scale))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.primary_deep)
+                        .whitespace_nowrap()
+                        .child("Ask AI"),
                 ),
         );
     }

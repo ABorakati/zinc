@@ -57,6 +57,10 @@ use zn_ui_webview::{
     is_image_tab_content_type, is_web_tab_content_type, ImageViewerView, WebTabKind, WebTabView,
 };
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "chat_sidebar.rs"]
+pub mod chat_sidebar;
+
 use crate::layout_editor::{
     DockDropTarget, DockLayoutState, DragPanePayload, PaneLayoutPreset, PaneSlot, PaneStack,
     PresetPaneEffect,
@@ -69,6 +73,7 @@ actions!(
         OpenSettings,
         ToggleSidebar,
         ToggleItemPane,
+        ToggleChatSidebar,
         ToggleMenubar,
         DismissOverlay,
         ToggleLayoutEdit,
@@ -181,6 +186,8 @@ pub fn apply_app_shortcuts(cx: &mut App, registry: &ShortcutRegistry) {
 enum DragTarget {
     Sidebar,
     Inspector,
+    #[cfg(not(target_arch = "wasm32"))]
+    ChatSidebar,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -532,6 +539,40 @@ pub struct ZincApp {
     /// Active cross-platform global hotkey controller for Universal Quick Cite Anywhere.
     #[cfg(not(target_arch = "wasm32"))]
     global_hotkey: Option<crate::global_hotkey::GlobalHotkeyHandle>,
+    /// Optional desktop resizable AI Chat sidebar host slot (shared across Library and Reader).
+    #[cfg(not(target_arch = "wasm32"))]
+    chat_sidebar: chat_sidebar::ChatSidebarHost,
+    /// Desktop-only AI Research Chat controller (lazy: starts nothing while disabled).
+    #[cfg(not(target_arch = "wasm32"))]
+    chat_controller: Option<crate::chat_controller::ChatController>,
+    #[cfg(not(target_arch = "wasm32"))]
+    chat_sidebar_view: Option<Entity<zn_chat_ui::ChatSidebarView>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    queued_chat_quotes: Vec<zn_ui_state::ChatQuote>,
+    #[cfg(not(target_arch = "wasm32"))]
+    chat_semantic_snap: std::sync::Arc<std::sync::Mutex<Option<(String, String)>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    chat_pump_task: Option<Task<()>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    chat_db_tx: Option<
+        std::sync::mpsc::Sender<Box<dyn FnOnce(&dyn zn_base::traits::SqlBackend) + Send + 'static>>,
+    >,
+    #[cfg(not(target_arch = "wasm32"))]
+    chat_db_rx: Option<
+        std::sync::Arc<
+            std::sync::Mutex<
+                std::sync::mpsc::Receiver<
+                    Box<dyn FnOnce(&dyn zn_base::traits::SqlBackend) + Send + 'static>,
+                >,
+            >,
+        >,
+    >,
+    #[cfg(not(target_arch = "wasm32"))]
+    chat_db_task: Option<Task<()>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    ely_initialized: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    chat_snapshot_dirty: bool,
 }
 
 /// Open a standalone compact OS window hosting `IntegrationDialogView` (Add Citation, Document
@@ -1388,6 +1429,79 @@ impl ZincApp {
                 if this.last_synced_theme_key != Some(theme_key) {
                     this.last_synced_theme_key = Some(theme_key);
                     crate::sync_native_window_theme(theme);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if this.ely_initialized {
+                        let tokens_copy = theme.clone();
+                        sync_ely_theme(&tokens_copy, cx);
+                    }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let enabled = state.read(cx).ai_chat.enabled;
+                    let needs_sync = this
+                        .chat_controller
+                        .as_ref()
+                        .is_some_and(|c| c.is_enabled() != enabled)
+                        || (enabled && this.chat_controller.is_none());
+                    if needs_sync {
+                        if let Some(ctrl) = this.chat_controller.as_mut() {
+                            ctrl.set_enabled(enabled);
+                        } else if enabled {
+                            this.ensure_chat_controller(cx);
+                        }
+                        if enabled {
+                            this.ensure_chat_db_task(cx);
+                            this.ensure_chat_pump(cx);
+                        } else {
+                            this.chat_db_task = None;
+                        }
+                        this.chat_snapshot_dirty = true;
+                    }
+                    if enabled {
+                        let sem_snap = {
+                            let st = state.read(cx);
+                            if st.semantic.enabled && !st.semantic.arena.is_empty() {
+                                Some((
+                                    st.semantic.endpoint_url.clone(),
+                                    st.active_embedder_model_version(),
+                                ))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Ok(mut g) = this.chat_semantic_snap.lock() {
+                            *g = sem_snap;
+                        }
+                        let incoming = state.update(cx, |st, _| st.take_pending_chat_quotes());
+                        if !incoming.is_empty() {
+                            this.queued_chat_quotes.extend(incoming);
+                            this.chat_sidebar.open = true;
+                            this.chat_snapshot_dirty = true;
+                            cx.notify();
+                        }
+                    }
+                    if this.chat_sidebar.open {
+                        let host_ctx = this.chat_context_snapshot(cx);
+                        let (col_key, col_name) = {
+                            let st = state.read(cx);
+                            match &st.view {
+                                zn_ui_state::LibraryView::Collection(k) => {
+                                    let name = st
+                                        .collections
+                                        .iter()
+                                        .find(|c| c.key == *k)
+                                        .map(|c| c.name.clone());
+                                    (Some(k.clone()), name)
+                                }
+                                _ => (None, None),
+                            }
+                        };
+                        if let Some(ctrl) = this.chat_controller.as_mut() {
+                            ctrl.set_context(to_ui_chat_context(&host_ctx));
+                            ctrl.set_active_collection(col_key, col_name);
+                            this.chat_snapshot_dirty = true;
+                        }
+                    }
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 if state.update(cx, |st, _| st.take_pending_open_bib_picker()) {
@@ -1546,6 +1660,28 @@ impl ZincApp {
             edge_cite_sidebar_last_width: None,
             #[cfg(not(target_arch = "wasm32"))]
             global_hotkey: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            chat_sidebar: chat_sidebar::ChatSidebarHost::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            chat_controller: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            chat_sidebar_view: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            queued_chat_quotes: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            chat_semantic_snap: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(not(target_arch = "wasm32"))]
+            chat_pump_task: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            chat_db_tx: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            chat_db_rx: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            chat_db_task: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            ely_initialized: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            chat_snapshot_dirty: false,
         };
         app.sync_reader_views(&state, cx);
         app.sync_section_state(cx);
@@ -1579,6 +1715,7 @@ impl ZincApp {
                     .update(cx, |st, _| st.flush_standalone_bib_on_quit());
                 this.close_edge_cite_windows(cx);
                 this.close_integration_dialog_window(cx);
+                this.shutdown_chat_controller();
                 this.stop_global_hotkey();
                 this.stop_tray();
             });
@@ -2191,6 +2328,18 @@ impl ZincApp {
         });
     }
 
+    fn on_toggle_chat_sidebar(
+        &mut self,
+        _: &ToggleChatSidebar,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.toggle_chat_sidebar(cx);
+        #[cfg(target_arch = "wasm32")]
+        let _ = cx;
+    }
+
     fn on_toggle_menubar(&mut self, _: &ToggleMenubar, _: &mut Window, cx: &mut Context<Self>) {
         self.state.update(cx, |s, cx| {
             s.show_menubar = !s.show_menubar;
@@ -2312,6 +2461,8 @@ impl ZincApp {
             match target {
                 DragTarget::Sidebar => st.sidebar_width,
                 DragTarget::Inspector => st.itempane_width,
+                #[cfg(not(target_arch = "wasm32"))]
+                DragTarget::ChatSidebar => self.chat_sidebar.width,
             }
         };
         self.drag_split = Some(DragSplit::LibraryColumn {
@@ -2379,6 +2530,14 @@ impl ZincApp {
                             }
                         });
                     }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    DragTarget::ChatSidebar => {
+                        let next = chat_sidebar::clamp_chat_sidebar_width(start_w + dx);
+                        if (self.chat_sidebar.width - next).abs() > 0.1 {
+                            self.chat_sidebar.width = next;
+                            cx.notify();
+                        }
+                    }
                 }
             }
             DragSplit::TabSplit {
@@ -2401,7 +2560,16 @@ impl ZincApp {
 
     fn on_drag_end(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(drag) = self.drag_split.take() {
-            if matches!(drag, DragSplit::LibraryColumn { .. }) {
+            let save_layout_prefs = match drag {
+                #[cfg(not(target_arch = "wasm32"))]
+                DragSplit::LibraryColumn {
+                    target: DragTarget::ChatSidebar,
+                    ..
+                } => false,
+                DragSplit::LibraryColumn { .. } => true,
+                DragSplit::TabSplit { .. } => false,
+            };
+            if save_layout_prefs {
                 self.state.update(cx, |s, _cx| s.save_prefs_now());
             }
             cx.notify();
@@ -3662,6 +3830,60 @@ impl ZincApp {
             );
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let chat_toggle_btn = {
+            let chat_open = self.chat_sidebar.open;
+            let mut btn = div()
+                .id("status-chat-toggle")
+                .debug_selector(|| "status-chat-toggle".into())
+                .flex()
+                .h(px(18.))
+                .items_center()
+                .gap(px(4.))
+                .rounded(px(theme.radius_sm))
+                .px(px(if show_layout_label { 6. } else { 5. }))
+                .cursor_pointer()
+                .when(chat_open, |d| d.bg(with_alpha(theme.primary, 0.14)))
+                .when(!chat_open, |d| d.hover(move |s| s.bg(hover_bg)))
+                .tooltip(|_window, cx| {
+                    cx.new(|_| StatusTooltip("Toggle AI Chat sidebar".into()))
+                        .into()
+                })
+                .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                    this.toggle_chat_sidebar(cx);
+                }))
+                .child(icon(
+                    "messages-square",
+                    11.,
+                    if chat_open {
+                        theme.primary_deep
+                    } else {
+                        theme.muted_foreground
+                    },
+                ));
+            if show_layout_label {
+                btn = btn.child(
+                    div()
+                        .text_size(px(11. * theme.scale))
+                        .font_weight(if chat_open {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if chat_open {
+                            theme.primary_deep
+                        } else {
+                            theme.muted_foreground
+                        })
+                        .whitespace_nowrap()
+                        .child("AI Chat"),
+                );
+            }
+            Some(btn)
+        };
+        #[cfg(target_arch = "wasm32")]
+        let chat_toggle_btn: Option<gpui::AnyElement> = None;
+
         div()
             .id("zinc-status-bar")
             .debug_selector(|| "zinc-status-bar".into())
@@ -3743,6 +3965,7 @@ impl ZincApp {
                                 )
                             }),
                     )
+                    .children(chat_toggle_btn)
                     .child(layout_btn)
                     // Shortcut Help ("?") button
                     .child(
@@ -5127,6 +5350,73 @@ impl ZincApp {
                 )
             });
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let main_content: AnyElement = if self.chat_sidebar.open {
+            self.sync_chat_sidebar_snapshot(window, cx);
+            let chat_ctx = self.chat_context_snapshot(cx);
+            let close_btn = div()
+                .id("zinc-chat-sidebar-close")
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(20.))
+                .rounded(px(theme.radius_sm))
+                .cursor_pointer()
+                .hover(move |s| s.bg(with_alpha(theme.foreground, 0.08)))
+                .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                    this.set_chat_sidebar_open(false, cx);
+                }))
+                .child(icon("x", 13., theme.muted_foreground))
+                .into_any_element();
+            let chat_panel = self.chat_sidebar.render_panel(&chat_ctx, &theme, close_btn);
+            let resize_handle = div()
+                .id("chat-sidebar-resize-handle")
+                .flex()
+                .flex_none()
+                .w(px(6.))
+                .h_full()
+                .items_center()
+                .justify_center()
+                .cursor(CursorStyle::ResizeLeftRight)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
+                        this.start_split_drag(DragTarget::ChatSidebar, -1.0, ev, cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .w(px(2.))
+                        .h(px(36.))
+                        .rounded_full()
+                        .hover(move |s| s.bg(handle_hover)),
+                );
+            div()
+                .id("zinc-main-with-chat")
+                .flex()
+                .flex_row()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .w_full()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .h_full()
+                        .child(main_content),
+                )
+                .child(resize_handle)
+                .child(chat_panel)
+                .into_any_element()
+        } else {
+            main_content
+        };
+
         // Below the top bar, so the window can still be moved and closed.
         let main_area = div()
             .relative()
@@ -5161,6 +5451,7 @@ impl ZincApp {
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_toggle_item_pane))
+            .on_action(cx.listener(Self::on_toggle_chat_sidebar))
             .on_action(cx.listener(Self::on_toggle_menubar))
             .on_action(cx.listener(Self::on_toggle_layout_edit))
             .on_action(cx.listener(Self::on_open_shortcut_help))
@@ -5864,6 +6155,670 @@ impl ZincApp {
         cx.activate(true);
         window.activate_window();
         crate::win_native::force_show_and_lift(false);
+    }
+
+    // -----------------------------------------------------------------------
+    // Wave 2 desktop AI Chat sidebar host integration surface
+    // -----------------------------------------------------------------------
+
+    /// Returns whether the optional desktop AI Chat sidebar is currently open.
+    pub fn is_chat_sidebar_open(&self) -> bool {
+        self.chat_sidebar.open
+    }
+
+    /// Returns the current clamped width (logical px) of the AI Chat sidebar.
+    pub fn chat_sidebar_width(&self) -> f32 {
+        chat_sidebar::clamp_chat_sidebar_width(self.chat_sidebar.width)
+    }
+
+    /// Toggles visibility of the optional desktop AI Chat sidebar across Library and Reader.
+    pub fn toggle_chat_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.chat_sidebar.open = !self.chat_sidebar.open;
+        if self.chat_sidebar.open {
+            self.ensure_chat_sidebar_mounted(cx);
+        }
+        cx.notify();
+    }
+
+    /// Explicitly opens or closes the desktop AI Chat sidebar.
+    pub fn set_chat_sidebar_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.chat_sidebar.open != open {
+            self.chat_sidebar.open = open;
+            if open {
+                self.ensure_chat_sidebar_mounted(cx);
+            }
+            cx.notify();
+        }
+    }
+
+    /// Lazily creates the `ChatController` and connects `ResearchWorkflowBridge`.
+    /// When `ai_chat.enabled` is `false`, starts zero discovery, threads, processes, or sockets.
+    fn ensure_chat_controller(&mut self, cx: &mut Context<Self>) {
+        if self.chat_controller.is_some() {
+            return;
+        }
+        let (enabled, selected_agent_id, custom_agent, acknowledged_agents, attachments_base_dir) = {
+            let st = self.state.read(cx);
+            let custom = st.ai_chat.custom_executable.as_ref().map(|exe| {
+                crate::chat_controller::CustomAgentSetting {
+                    name: st
+                        .ai_chat
+                        .custom_name
+                        .clone()
+                        .unwrap_or_else(|| "Custom assistant".to_owned()),
+                    executable: exe.clone(),
+                    args: st.ai_chat.custom_args.clone(),
+                    env: st.ai_chat.custom_env.clone(),
+                }
+            });
+            (
+                st.ai_chat.enabled,
+                st.ai_chat
+                    .selected_agent_id
+                    .clone()
+                    .filter(|id| !matches!(id.as_str(), "gemini" | "gemini-cli")),
+                custom,
+                st.ai_chat.acknowledged_agents.clone(),
+                st.attachments_base_dir.clone(),
+            )
+        };
+
+        // Dedicated empty working directory inside Zinc's app data dir (never the library folder).
+        let workspace_dir = zn_ui_theme::platform::app_data_dir().join("ai-chat-workspace");
+
+        // Single live DB executor forwarding closures to the foreground GPUI task.
+        // The foreground polling task itself is only spawned once AI Chat is enabled.
+        let (db_tx, db_rx) = std::sync::mpsc::channel::<
+            Box<dyn FnOnce(&dyn zn_base::traits::SqlBackend) + Send + 'static>,
+        >();
+        struct AppStateDbExecutor {
+            tx: std::sync::Mutex<
+                std::sync::mpsc::Sender<
+                    Box<dyn FnOnce(&dyn zn_base::traits::SqlBackend) + Send + 'static>,
+                >,
+            >,
+        }
+        impl zn_chat_broker::LibraryExecutor for AppStateDbExecutor {
+            fn with_backend(
+                &self,
+                f: Box<dyn FnOnce(&dyn zn_base::traits::SqlBackend) + Send + 'static>,
+            ) {
+                if let Ok(tx) = self.tx.lock() {
+                    let _ = tx.send(f);
+                }
+            }
+        }
+        let executor = std::sync::Arc::new(AppStateDbExecutor {
+            tx: std::sync::Mutex::new(db_tx.clone()),
+        });
+        struct AppQueryEmbedder {
+            snap: std::sync::Arc<std::sync::Mutex<Option<(String, String)>>>,
+        }
+        impl zn_chat_broker::QueryEmbedder for AppQueryEmbedder {
+            fn embed_query(&self, text: &str) -> Option<(Vec<f32>, String)> {
+                let (endpoint_url, model_version) = {
+                    let g = self.snap.lock().ok()?;
+                    g.clone()?
+                };
+                zn_ui_state::backend::semantic_search::embed_query_for_chat(
+                    text,
+                    &endpoint_url,
+                    &model_version,
+                )
+            }
+        }
+        // Seed semantic snapshot before starting controller.
+        {
+            let st = self.state.read(cx);
+            let initial = if st.semantic.enabled && !st.semantic.arena.is_empty() {
+                Some((
+                    st.semantic.endpoint_url.clone(),
+                    st.active_embedder_model_version(),
+                ))
+            } else {
+                None
+            };
+            if let Ok(mut g) = self.chat_semantic_snap.lock() {
+                *g = initial;
+            }
+        }
+        let query_embedder: std::sync::Arc<dyn zn_chat_broker::QueryEmbedder> =
+            std::sync::Arc::new(AppQueryEmbedder {
+                snap: std::sync::Arc::clone(&self.chat_semantic_snap),
+            });
+        let ctrl = crate::chat_controller::ChatController::new(
+            crate::chat_controller::ChatControllerConfig {
+                enabled,
+                selected_agent_id,
+                custom_agent,
+                acknowledged_agents,
+                workspace_dir,
+                library_id: 1,
+                attachments_base_dir,
+                executor,
+                discovery_override: None,
+                custom_path_env: None,
+                session_ttl_ms: None,
+                connect_timeout_ms: None,
+                query_embedder: Some(query_embedder),
+            },
+        );
+        let bridge = ctrl.research_bridge();
+        self.state.update(cx, |st, _| {
+            st.set_research_workflow_bridge(Some(bridge));
+        });
+        self.chat_db_tx = Some(db_tx);
+        self.chat_db_rx = Some(std::sync::Arc::new(std::sync::Mutex::new(db_rx)));
+        self.chat_controller = Some(ctrl);
+        self.chat_snapshot_dirty = true;
+        if enabled {
+            self.ensure_chat_db_task(cx);
+        }
+    }
+
+    fn ensure_chat_db_task(&mut self, cx: &mut Context<Self>) {
+        if self.chat_db_task.is_some() {
+            return;
+        }
+        let Some(db_rx) = self.chat_db_rx.clone() else {
+            return;
+        };
+        let state_for_db = self.state.clone();
+        let db_task = cx.spawn(async move |_this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(12))
+                    .await;
+                let mut batch = Vec::new();
+                if let Ok(rx) = db_rx.lock() {
+                    while let Ok(job) = rx.try_recv() {
+                        batch.push(job);
+                    }
+                }
+                if !batch.is_empty() {
+                    let _ = state_for_db.update(cx, |st, _| {
+                        for job in batch {
+                            job(st.db());
+                        }
+                    });
+                }
+            }
+        });
+        self.chat_db_task = Some(db_task);
+    }
+
+    fn ensure_chat_sidebar_mounted(&mut self, cx: &mut Context<Self>) {
+        self.ensure_chat_controller(cx);
+        self.chat_snapshot_dirty = true;
+        self.ensure_chat_pump(cx);
+    }
+
+    fn ensure_chat_pump(&mut self, cx: &mut Context<Self>) {
+        if self.chat_pump_task.is_some() {
+            return;
+        }
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(32))
+                    .await;
+                let keep_running = this
+                    .update(cx, |app, cx| {
+                        app.pump_chat_once(cx);
+                        app.chat_sidebar.open
+                            || app.chat_controller.as_ref().is_some_and(|c| c.is_enabled())
+                    })
+                    .unwrap_or(false);
+                if !keep_running {
+                    let _ = this.update(cx, |app, _| {
+                        app.chat_pump_task = None;
+                    });
+                    break;
+                }
+            }
+        });
+        self.chat_pump_task = Some(task);
+    }
+
+    fn pump_chat_once(&mut self, cx: &mut Context<Self>) {
+        let events = self
+            .chat_sidebar_view
+            .as_ref()
+            .map(|v| v.read(cx).drain_events())
+            .unwrap_or_default();
+        let (changed, actions) = if let Some(ctrl) = self.chat_controller.as_mut() {
+            for ev in events {
+                ctrl.handle_event(ev);
+            }
+            let changed = ctrl.poll();
+            let actions = ctrl.drain_host_actions();
+            (changed, actions)
+        } else {
+            (false, Vec::new())
+        };
+        for action in actions {
+            match action {
+                crate::chat_controller::HostAction::OpenCitation(target) => {
+                    let _ = self.navigate_chat_citation(
+                        &target.item_key,
+                        target.locator.as_deref(),
+                        cx,
+                    );
+                }
+                crate::chat_controller::HostAction::CloseSidebar => {
+                    self.set_chat_sidebar_open(false, cx);
+                }
+                crate::chat_controller::HostAction::LibraryCommitted => {
+                    self.state
+                        .update(cx, |st, cx| st.reload_after_chat_commit(cx));
+                }
+                crate::chat_controller::HostAction::PersistPrefs {
+                    enabled,
+                    selected_agent_id,
+                    custom_agent,
+                    acknowledged_agents,
+                } => {
+                    self.state.update(cx, |st, cx| {
+                        st.ai_chat.enabled = enabled;
+                        st.ai_chat.selected_agent_id = selected_agent_id;
+                        st.ai_chat.acknowledged_agents = acknowledged_agents;
+                        match custom_agent {
+                            Some(c) => {
+                                st.ai_chat.custom_name = Some(c.name);
+                                st.ai_chat.custom_executable = Some(c.executable);
+                                st.ai_chat.custom_args = c.args;
+                                st.ai_chat.custom_env = c.env;
+                            }
+                            None => {
+                                st.ai_chat.custom_name = None;
+                                st.ai_chat.custom_executable = None;
+                                st.ai_chat.custom_args.clear();
+                                st.ai_chat.custom_env.clear();
+                            }
+                        }
+                        st.save_prefs_now();
+                        cx.notify();
+                    });
+                }
+            }
+        }
+        // Keep the foreground DB task aligned with controller enabled state regardless
+        // of whether AI Chat was toggled from Settings or from the sidebar.
+        let ctrl_enabled = self
+            .chat_controller
+            .as_ref()
+            .is_some_and(|c| c.is_enabled());
+        if ctrl_enabled {
+            self.ensure_chat_db_task(cx);
+            self.ensure_chat_pump(cx);
+        } else if self.chat_db_task.is_some() {
+            self.chat_db_task = None;
+        }
+        if changed {
+            self.chat_snapshot_dirty = true;
+            cx.notify();
+        }
+    }
+
+    fn ensure_chat_sidebar_entity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chat_sidebar_view.is_some() {
+            return;
+        }
+        self.ensure_chat_controller(cx);
+        if !self.ely_initialized {
+            self.ely_initialized = true;
+            if let Err(err) = ely_core::init(cx) {
+                log::error!("AI Chat UI init failed: {err}");
+            }
+            let tokens_copy = cx.global::<ThemeTokens>().clone();
+            sync_ely_theme(&tokens_copy, cx);
+        }
+        let host_ctx = self.chat_context_snapshot(cx);
+        let initial_snapshot = self
+            .chat_controller
+            .as_mut()
+            .map(|c| {
+                c.set_context(to_ui_chat_context(&host_ctx));
+                c.snapshot()
+            })
+            .unwrap_or_default();
+        let view = cx.new(|cx| {
+            zn_chat_ui::ChatSidebarView::new(
+                window,
+                cx,
+                zn_chat_ui::ChatSidebarConfig {
+                    initial_snapshot,
+                    ..Default::default()
+                },
+            )
+        });
+        self.chat_sidebar.mounted_view = Some(view.clone().into());
+        self.chat_sidebar_view = Some(view);
+        self.chat_snapshot_dirty = false;
+        self.ensure_chat_pump(cx);
+    }
+
+    fn sync_chat_sidebar_snapshot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.chat_sidebar.open {
+            return;
+        }
+        self.ensure_chat_sidebar_entity(window, cx);
+        if !self.chat_snapshot_dirty {
+            return;
+        }
+        self.chat_snapshot_dirty = false;
+        let (Some(view), Some(ctrl)) = (
+            self.chat_sidebar_view.clone(),
+            self.chat_controller.as_mut(),
+        ) else {
+            return;
+        };
+        let pending_quotes = std::mem::take(&mut self.queued_chat_quotes);
+        let snap = ctrl.snapshot();
+        let is_connected = matches!(
+            snap.connection,
+            zn_chat_ui::AgentConnectionState::Connected { .. }
+        );
+        let mut quote_items = Vec::new();
+        if !pending_quotes.is_empty() {
+            let st_read = self.state.read(cx);
+            for q in pending_quotes {
+                let paper_title = st_read
+                    .items
+                    .iter()
+                    .find(|it| it.key == q.item_key)
+                    .map(|it| it.title.clone())
+                    .unwrap_or_else(|| q.item_key.clone());
+                let short_author = st_read
+                    .items
+                    .iter()
+                    .find(|it| it.key == q.item_key)
+                    .and_then(|it| {
+                        let author = it
+                            .creators_summary
+                            .split([',', ';'])
+                            .next()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let year = it.year.filter(|&y| y > 0);
+                        match (author, year) {
+                            (Some(a), Some(y)) => Some(format!("{a} {y}")),
+                            (Some(a), None) => Some(a.to_owned()),
+                            _ => None,
+                        }
+                    });
+                let is_figure = q.kind == zn_ui_state::ChatQuoteKind::Figure;
+                let loc = q
+                    .locator
+                    .clone()
+                    .unwrap_or_else(|| format!("p={}", q.page + 1));
+                let cite_uri = format!("cite:{}#{loc}", q.item_key);
+                let short_label = match q.kind {
+                    zn_ui_state::ChatQuoteKind::Figure => {
+                        if let Some(f) = loc.strip_prefix("fig=") {
+                            format!("Fig. {f}")
+                        } else {
+                            format!("Fig., p. {}", q.page_label)
+                        }
+                    }
+                    zn_ui_state::ChatQuoteKind::Table => {
+                        if let Some(t) = loc.strip_prefix("tbl=") {
+                            format!("Table {t}")
+                        } else {
+                            format!("Table, p. {}", q.page_label)
+                        }
+                    }
+                    _ => match short_author {
+                        Some(a) => format!("{a}, p. {}", q.page_label),
+                        None => format!("p. {}", q.page_label),
+                    },
+                };
+                let in_scope = ctrl.is_item_in_active_scope(&q.item_key);
+                let out_of_scope = is_connected && !in_scope;
+                // Before connecting, add the quoted paper to the selection automatically.
+                if !is_connected {
+                    ctrl.ensure_item_in_selection(&q.item_key, &paper_title);
+                }
+                quote_items.push(zn_chat_ui::ChatQuoteItem {
+                    cite_uri,
+                    item_key: q.item_key,
+                    locator: Some(loc),
+                    short_label,
+                    paper_title,
+                    section: q.section,
+                    page_label: Some(q.page_label),
+                    text: q.text,
+                    context_before: None,
+                    context_after: None,
+                    is_figure,
+                    out_of_scope,
+                });
+            }
+        }
+        view.update(cx, |v, cx| {
+            if let Err(err) = v.apply_snapshot(snap, window, cx) {
+                log::error!("AI Chat snapshot rejected: {err}");
+                v.set_status_banner(
+                    Some("Could not refresh chat view. Try starting a new chat.".to_owned()),
+                    cx,
+                );
+            }
+            if !quote_items.is_empty() {
+                v.add_composer_quotes(quote_items, window, cx);
+            }
+        });
+    }
+
+    fn shutdown_chat_controller(&mut self) {
+        self.chat_pump_task = None;
+        if let Some(mut ctrl) = self.chat_controller.take() {
+            ctrl.shutdown();
+        }
+        self.chat_db_tx = None;
+        self.chat_db_rx = None;
+        self.chat_db_task = None;
+    }
+
+    /// Sets the sidebar width, clamped to `CHAT_SIDEBAR_MIN_W..=CHAT_SIDEBAR_MAX_W`.
+    pub fn set_chat_sidebar_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        let clamped = chat_sidebar::clamp_chat_sidebar_width(width);
+        if (self.chat_sidebar.width - clamped).abs() > 0.1 {
+            self.chat_sidebar.width = clamped;
+            cx.notify();
+        }
+    }
+
+    /// Mounts the real `zn_chat_ui::ChatSidebarView` entity (as `AnyView`) into
+    /// the resizable desktop sidebar slot once the app owner wires `zn-chat-ui`.
+    pub fn mount_chat_sidebar_view(&mut self, view: gpui::AnyView, cx: &mut Context<Self>) {
+        self.chat_sidebar.mounted_view = Some(view);
+        cx.notify();
+    }
+
+    /// Detaches the mounted chat sidebar view, reverting to the honest unattached shell.
+    pub fn unmount_chat_sidebar_view(&mut self, cx: &mut Context<Self>) {
+        if self.chat_sidebar.mounted_view.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Reads the current Zinc selection and active reader metadata without touching SQLite.
+    pub fn chat_context_snapshot(&self, cx: &App) -> chat_sidebar::HostChatContext {
+        let st = self.state.read(cx);
+        let selected_items = st
+            .selected_keys
+            .iter()
+            .filter_map(|key| {
+                st.items.iter().find(|item| item.key == *key).map(|item| {
+                    chat_sidebar::HostSelectionItem {
+                        item_key: item.key.clone(),
+                        title: item.title.clone(),
+                        creators_summary: (!item.creators_summary.is_empty())
+                            .then(|| item.creators_summary.clone()),
+                        year: item.year,
+                    }
+                })
+            })
+            .collect();
+        let active_reader = match &st.active_tab {
+            ActiveTab::Reader(tab_id) => {
+                st.reader_tabs
+                    .iter()
+                    .find(|tab| tab.id == *tab_id)
+                    .map(|tab| chat_sidebar::HostReaderContext {
+                        item_key: tab.item_key.clone(),
+                        tab_id: tab.id.clone(),
+                        title: tab.title.clone(),
+                    })
+            }
+            _ => None,
+        };
+        chat_sidebar::HostChatContext {
+            selected_items,
+            active_reader,
+        }
+    }
+
+    /// Navigates to a broker-approved citation target inside Zinc's Library/Reader.
+    ///
+    /// Strictly validates `item_key` (8-char uppercase ASCII alphanumeric) and
+    /// optional `locator` (`L120`, `L120-L124`, `fig=2`, `fig=S1`, `tbl=1`, `p=4`).
+    /// Never opens arbitrary URLs or paths.
+    pub fn navigate_chat_citation(
+        &mut self,
+        item_key: &str,
+        locator: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !chat_sidebar::is_valid_zinc_item_key(item_key) {
+            return false;
+        }
+        if let Some(loc) = locator
+            && !zn_chat_ui::is_valid_citation_locator(loc)
+        {
+            return false;
+        }
+        let page_0based = chat_sidebar::parse_page_locator(locator).ok().flatten();
+        // Resolve full evidence (line range / figure / table) from cached PaperMarkdown if available.
+        let pdf_path = {
+            let st = self.state.read(cx);
+            st.reader_tabs
+                .iter()
+                .find(|tab| tab.item_key == item_key)
+                .and_then(|tab| tab.file_path.clone())
+        };
+        let resolved_jump = match (pdf_path.as_deref(), locator) {
+            (Some(path), Some(loc)) => {
+                crate::chat_controller::load_cached_paper_markdown(std::path::Path::new(path))
+                    .ok()
+                    .and_then(|cached| cached.1.resolve(loc))
+                    .map(zn_ui_reader::ReaderJump::from_evidence)
+            }
+            _ => None,
+        };
+        let pending = match (&resolved_jump, page_0based) {
+            (Some(jump), _) => jump.to_pending(item_key),
+            (None, Some(page)) => {
+                zn_ui_state::PendingReaderJump::for_page(item_key, page, locator.map(str::to_owned))
+            }
+            (None, None) => {
+                zn_ui_state::PendingReaderJump::for_page(item_key, 0, locator.map(str::to_owned))
+            }
+        };
+        let open_att = locator.map(|_| "primary".to_owned());
+        let revealed = self.state.update(cx, |s, cx| {
+            if locator.is_some() {
+                s.pending_reader_evidence_jump = Some(pending.clone());
+            }
+            s.reveal_item_when_loaded(item_key, open_att, cx)
+        });
+        if locator.is_some() {
+            let reader_view = {
+                let st = self.state.read(cx);
+                st.reader_tabs
+                    .iter()
+                    .find(|tab| tab.item_key == item_key)
+                    .and_then(|tab| self.reader_views.get(&tab.id).cloned())
+            };
+            if let Some(rv) = reader_view {
+                let jump = resolved_jump
+                    .unwrap_or_else(|| zn_ui_reader::ReaderJump::from_pending(&pending, None));
+                rv.update(cx, |r, cx| {
+                    r.jump_to_evidence(jump, cx);
+                });
+            }
+        }
+        revealed
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn sync_ely_theme(tokens: &ThemeTokens, cx: &mut App) {
+    let mode = if tokens.dark {
+        ely_core::theme::Mode::Dark
+    } else {
+        ely_core::theme::Mode::Light
+    };
+    let mut palette = match mode {
+        ely_core::theme::Mode::Light => ely_core::theme::Palette::light(false),
+        ely_core::theme::Mode::Dark => ely_core::theme::Palette::dark(false),
+    };
+    palette.bg = tokens.background;
+    palette.surface = tokens.card;
+    palette.sunken = tokens.muted;
+    palette.overlay = tokens.popover;
+    palette.hover = tokens.accent;
+    palette.active = tokens.secondary;
+    palette.border = tokens.border;
+    palette.border_strong = tokens.input;
+    palette.fg = tokens.foreground;
+    palette.fg_muted = tokens.muted_foreground;
+    palette.fg_subtle = tokens.muted_foreground;
+    palette.accent = tokens.primary;
+    palette.accent_hover = tokens.primary_deep;
+    palette.on_accent = tokens.primary_foreground;
+    palette.focus = tokens.ring;
+    palette.link = tokens.primary;
+    palette.selection = tokens.primary_soft;
+    // Zinc's ThemeTokens.success / .warning are soft surface backgrounds;
+    // the foreground tokens carry the crisp icon/dot colors in both modes.
+    palette.success = tokens.success_foreground;
+    palette.warning = tokens.warning_foreground;
+    palette.danger = tokens.destructive;
+    palette.info = tokens.primary;
+    let tint = if tokens.dark { 0.16 } else { 0.10 };
+    palette.success_subtle = tokens.success;
+    palette.warning_subtle = tokens.warning;
+    palette.danger_subtle = tokens.destructive.opacity(tint);
+    palette.info_subtle = tokens.primary.opacity(tint);
+    ely_core::theme::Theme::set_palette(mode, Some(palette), cx);
+    ely_core::theme::Theme::set_mode_now(mode, cx);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn to_ui_chat_context(ctx: &chat_sidebar::HostChatContext) -> zn_chat_ui::ChatContextSnapshot {
+    zn_chat_ui::ChatContextSnapshot {
+        selected_items: ctx
+            .selected_items
+            .iter()
+            .map(|item| zn_chat_ui::SelectionItemRef {
+                item_key: item.item_key.clone(),
+                title: item.title.clone(),
+                creators_summary: item.creators_summary.clone(),
+                year: item.year,
+            })
+            .collect(),
+        active_reader: ctx
+            .active_reader
+            .as_ref()
+            .map(|r| zn_chat_ui::ReaderContextRef {
+                item_key: r.item_key.clone(),
+                attachment_key: None,
+                title: r.title.clone(),
+                current_page: None,
+                total_pages: None,
+            }),
+        include_in_prompt: true,
     }
 }
 

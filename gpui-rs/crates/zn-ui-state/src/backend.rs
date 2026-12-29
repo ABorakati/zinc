@@ -250,6 +250,50 @@ impl TraceSpan {
 #[cfg(target_arch = "wasm32")]
 fn trace_mark(_phase: &'static str, _detail: &str) {}
 
+/// Queued evidence jump for Zinc's reader (resolved or locator-based), preserved until
+/// the target attachment tab finishes loading.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingReaderJump {
+    /// Item key or attachment key identifying the target reader tab.
+    pub key: String,
+    /// 0-based PDF page index (best known; refined once the paper model is ready).
+    pub page: usize,
+    /// Optional citation locator after `cite:ITEMKEY#` (e.g. `"L120-L124"`, `"fig=2"`, `"tbl=1"`, `"p=4"`).
+    pub locator: Option<String>,
+    /// Optional fallback plain-text quote/snippet to match when word provenance is unavailable.
+    pub quote: Option<String>,
+    /// Optional canonical figure/table key (e.g. `"figure 2"`, `"figure s1"`, `"table 1"`).
+    pub figure_key: Option<String>,
+    /// Optional originating `ReflowBlock` index.
+    pub block_index: Option<usize>,
+    /// Optional 1-based line range `(start, end)` in `PaperMarkdown`.
+    pub line_range: Option<(usize, usize)>,
+    /// Optional originating PDF word references `(page_index, word_index)`.
+    pub words: Vec<(u32, u32)>,
+    /// Optional normalized bounding box `[x, y, w, h]` on `page`.
+    pub rect: Option<[f32; 4]>,
+    /// Optional short human label (e.g. `"p. 4"`, `"Fig. 2"`, `"Table 1"`).
+    pub short_label: Option<String>,
+}
+
+impl PendingReaderJump {
+    /// Construct a page-only jump with an optional locator string.
+    pub fn for_page(key: impl Into<String>, page: usize, locator: Option<String>) -> Self {
+        Self {
+            key: key.into(),
+            page,
+            locator,
+            quote: None,
+            figure_key: None,
+            block_index: None,
+            line_range: None,
+            words: Vec::new(),
+            rect: None,
+            short_label: None,
+        }
+    }
+}
+
 pub struct AppState {
     db: Box<dyn SqlBackend>,
     pub db_path: String,
@@ -263,6 +307,9 @@ pub struct AppState {
     cite_runtime: Arc<CiteRuntime>,
     translators: TranslatorCatalog,
     plugin_host: Arc<Mutex<PluginHostRuntime>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    research_bridge: Option<Arc<dyn zn_wasm_runtime::ResearchWorkflowBridge>>,
+    pub ai_chat: crate::types::AiChatPrefs,
     #[cfg(not(target_arch = "wasm32"))]
     plugin_reader_host: zn_wasm_runtime::PluginReaderHost,
     /// Wakes the event pump, whichever `plugin_host` raises it.
@@ -384,6 +431,8 @@ pub struct AppState {
     pub column_widths: HashMap<String, f32>,
     pub pending_table_column_action: Option<TableColumnAction>,
     pub pending_reader_jump: Option<(String, usize, Option<String>)>,
+    pub pending_reader_evidence_jump: Option<PendingReaderJump>,
+    pub pending_chat_quotes: Vec<crate::types::ChatQuote>,
 
     // Items & selection
     pub items: Vec<ItemSummary>,
@@ -1493,6 +1542,9 @@ impl AppState {
             translators,
             plugin_host,
             #[cfg(not(target_arch = "wasm32"))]
+            research_bridge: None,
+            ai_chat: prefs.ai_chat.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
             plugin_reader_host,
             #[cfg(not(target_arch = "wasm32"))]
             plugin_pump_signal,
@@ -1589,6 +1641,8 @@ impl AppState {
             column_widths: col_widths,
             pending_table_column_action: None,
             pending_reader_jump: None,
+            pending_reader_evidence_jump: None,
+            pending_chat_quotes: Vec::new(),
             items: Vec::new(),
             items_revision: 1,
             item_pane_revision: 1,
@@ -1910,6 +1964,92 @@ impl AppState {
 
     pub fn db(&self) -> &dyn SqlBackend {
         &*self.db
+    }
+
+    /// Refreshes library items and selected detail after a chat proposal commit.
+    pub fn reload_after_chat_commit(&mut self, cx: &mut Context<Self>) {
+        self.services.acknowledge_db_self_write();
+        self.reload_items_async_or_sync(cx);
+        self.load_selected_detail_sync();
+        cx.notify();
+    }
+
+    /// Turns optional AI Research Chat on or off and saves the setting immediately.
+    pub fn set_ai_chat_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.ai_chat.enabled != enabled {
+            self.ai_chat.enabled = enabled;
+            self.save_prefs_now();
+            cx.notify();
+        }
+    }
+
+    /// Queue a reader quote ("Ask AI") for the chat composer and notify observers.
+    pub fn send_to_chat(&mut self, quote: crate::types::ChatQuote, cx: &mut Context<Self>) {
+        self.pending_chat_quotes.push(quote);
+        cx.notify();
+    }
+
+    /// Drain all queued reader quotes waiting for the chat composer.
+    pub fn take_pending_chat_quotes(&mut self) -> Vec<crate::types::ChatQuote> {
+        std::mem::take(&mut self.pending_chat_quotes)
+    }
+
+    /// Connects or clears the host research workflow bridge for authorized plugins.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_research_workflow_bridge(
+        &mut self,
+        bridge: Option<Arc<dyn zn_wasm_runtime::ResearchWorkflowBridge>>,
+    ) {
+        self.research_bridge = bridge;
+        self.sync_research_bridge_to_host();
+    }
+
+    /// Authorizes a single plugin id (persisted in preferences) to invoke the research bridge.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn authorize_research_plugin(&mut self, plugin_id: &str) {
+        if !self.ai_chat.authorized_plugins.iter().any(|p| p == plugin_id) {
+            self.ai_chat.authorized_plugins.push(plugin_id.to_owned());
+            self.save_prefs_now();
+        }
+        if let Ok(mut host) = self.plugin_host.lock() {
+            host.authorize_research_plugin(plugin_id);
+        }
+    }
+
+    /// Revokes a plugin id's access to the research bridge and updates preferences.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn revoke_research_plugin(&mut self, plugin_id: &str) -> bool {
+        let before = self.ai_chat.authorized_plugins.len();
+        self.ai_chat.authorized_plugins.retain(|p| p != plugin_id);
+        if self.ai_chat.authorized_plugins.len() != before {
+            self.save_prefs_now();
+        }
+        self.plugin_host
+            .lock()
+            .map(|mut host| host.revoke_research_plugin(plugin_id))
+            .unwrap_or(false)
+    }
+
+    /// Returns whether `plugin_id` is authorized to invoke the research bridge.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn is_research_plugin_authorized(&self, plugin_id: &str) -> bool {
+        self.ai_chat.authorized_plugins.iter().any(|p| p == plugin_id)
+            && self
+                .plugin_host
+                .lock()
+                .map(|host| host.is_research_plugin_authorized(plugin_id))
+                .unwrap_or(false)
+    }
+
+    /// Applies the cached research bridge and persisted plugin allowlist to the active host.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn sync_research_bridge_to_host(&self) {
+        if let Ok(mut host) = self.plugin_host.lock() {
+            host.set_research_workflow_bridge(self.research_bridge.clone());
+            for id in &self.ai_chat.authorized_plugins {
+                host.authorize_research_plugin(id);
+            }
+        }
     }
 
     /// Returns the library file path when opening a secondary read-only SQLite connection
@@ -2687,6 +2827,8 @@ impl AppState {
             Ok(ready) => {
                 self.services_rt.bg_services_rx = None;
                 self.plugin_host = ready.plugin_host;
+                // Keep any connected research workflow bridge and user-approved plugin allowlist.
+                self.sync_research_bridge_to_host();
                 // Its plugins may have set timers while the pump still served the old host.
                 self.plugin_pump_signal.raise();
                 self.services = ready.services;

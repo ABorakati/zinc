@@ -682,9 +682,7 @@ impl ReaderView {
                 pinned_pages.insert(ann.page_index);
             }
         }
-        if let Some((hl_page, _)) = self.jump_highlight {
-            pinned_pages.insert(hl_page);
-        }
+        pinned_pages.extend(self.jump_highlight.iter().map(|(page, _)| *page));
         let mounted_window = pdf_virtualize::compute_mounted_rows(
             row_tops,
             row_heights,
@@ -1134,21 +1132,22 @@ impl ReaderView {
             );
         }
 
-        // Brief highlight on the bibliography entry reached via "Go to reference"
-        if let Some((_, hl_rect)) = self.jump_highlight.filter(|(pg, _)| *pg == page_idx) {
+        // Brief highlight on the place just jumped to: one box, or one strip per text line.
+        let strips = self.jump_highlight.len() > 1;
+        for (_, hl_rect) in self.jump_highlight.iter().filter(|(pg, _)| *pg == page_idx) {
             let r = hl_rect.rotate(rot);
-            sheet = sheet.child(
-                div()
-                    .absolute()
-                    .left(px((r.x * disp_w - 3.0).max(0.0)))
-                    .top(px((r.y * disp_h - 2.0).max(0.0)))
-                    .w(px((r.w * disp_w + 6.0).max(16.0)))
-                    .h(px((r.h * disp_h + 4.0).max(12.0)))
-                    .rounded(px(theme.radius_sm))
-                    .border_1()
-                    .border_color(with_alpha(theme.amber, 0.95))
-                    .bg(with_alpha(theme.amber, 0.28)),
-            );
+            let mut mark = div()
+                .absolute()
+                .left(px((r.x * disp_w - 3.0).max(0.0)))
+                .top(px((r.y * disp_h - 2.0).max(0.0)))
+                .w(px((r.w * disp_w + 6.0).max(16.0)))
+                .h(px((r.h * disp_h + 4.0).max(12.0)))
+                .rounded(px(theme.radius_sm))
+                .bg(with_alpha(theme.amber, 0.28));
+            if !strips {
+                mark = mark.border_1().border_color(with_alpha(theme.amber, 0.95));
+            }
+            sheet = sheet.child(mark);
         }
 
         sheet
@@ -1822,10 +1821,12 @@ impl ReaderView {
             .map(str::to_owned);
         let page_idx = ann.page_index;
         let is_area = is_area_annotation(&ann.annotation_type);
+        let ai_chat_enabled = self.state.read(cx).ai_chat.enabled;
         let card = render_annotation_popup(
             &ann,
             self.popup_editing_comment,
             &self.popup_comment_input,
+            ai_chat_enabled,
             theme,
             move |act, _win, cx| {
                 entity.update(cx, |this, cx| this.handle_annotation_popup_action(act, cx));
@@ -1834,7 +1835,12 @@ impl ReaderView {
 
         let mut card_host = div().relative().w(px(ANNOTATION_POPUP_WIDTH)).child(card);
         if let Some(quote) = cite_quote_opt {
-            let cite_left = if is_area { 108.0 } else { 11.0 };
+            let cite_left = match (is_area, ai_chat_enabled) {
+                (true, true) => 176.0,
+                (true, false) => 108.0,
+                (false, true) => 84.0,
+                (false, false) => 11.0,
+            };
             let cite_hover_bg = with_alpha(theme.primary, 0.16);
             card_host = card_host.child(
                 div()

@@ -7,6 +7,7 @@ mod find_text;
 pub mod gpu_render;
 pub mod hayro_render;
 pub mod ink_and_area;
+pub mod paper_markdown;
 pub mod pdf_engine;
 pub mod pdf_virtualize_tiles;
 pub mod plugin_pages;
@@ -32,6 +33,13 @@ pub use citations_overlay::{
 pub use ink_and_area::{
     append_ink_point, erase_ink_near, export_area_crop_png, save_annotations_to_pdf, AreaDraft,
     InkDraft,
+};
+pub use paper_markdown::{
+    build_paper_markdown, encode_figure_asset_png, format_figure_citation, format_line_citation,
+    render_figure_png, EncodedFigureImage, EvidenceKind, PaperFigureEntry, PaperFindMatch,
+    PaperLine, PaperLineKind, PaperMarkdown, PaperOverview, PaperReadWindow, PaperSectionEntry,
+    PaperWordRef, ReaderJump, ResolvedEvidence, DEFAULT_WINDOW_MAX_CHARS, DEFAULT_WINDOW_MAX_LINES,
+    MAX_FIGURE_IMAGE_DIM, MAX_LOCATOR_LINE_RANGE, NO_TEXT_LAYER_NOTICE,
 };
 pub use pdf_engine::{
     lookup_memory_pdf, register_memory_pdf, unregister_memory_pdf, NativePdfLink, NormalizedRect,

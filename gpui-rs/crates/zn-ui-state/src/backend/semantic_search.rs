@@ -1059,6 +1059,40 @@ fn run_hybrid_lexical_and_enrich(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+/// Embeds a chat search query using the active neural backend (if configured/downloaded)
+/// or the offline lexical hash embedder when the stored index uses it.
+///
+/// Returns `None` when no matching embedder is available. Never starts indexing or downloads.
+pub fn embed_query_for_chat(
+    query: &str,
+    endpoint_url: &str,
+    active_model_version: &str,
+) -> Option<(Vec<f32>, String)> {
+    let trimmed_ep = endpoint_url.trim();
+    let spec = if !trimmed_ep.is_empty() {
+        BEKKO_REMOTE_MODEL
+    } else {
+        BEKKO_LOCAL_MODEL
+    };
+    let (vec_opt, _provider, err) = embed_query_vector_bg(query, trimmed_ep, &spec);
+    if err.is_some() {
+        return None;
+    }
+    let vec_i8 = vec_opt?;
+    let is_lexical = active_model_version.starts_with(zn_search::semantic::LEXICAL_HASH_MODEL.name);
+    if !is_lexical && trimmed_ep.is_empty() {
+        #[cfg(feature = "wgpu-embeddings")]
+        if !bekko_model::is_model_downloaded() {
+            return None;
+        }
+        #[cfg(not(feature = "wgpu-embeddings"))]
+        return None;
+    }
+    let f32_vec: Vec<f32> = vec_i8.iter().map(|&v| v as f32 / 127.0).collect();
+    Some((f32_vec, active_model_version.to_owned()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn embed_query_vector_bg(
     query: &str,
     endpoint_url: &str,

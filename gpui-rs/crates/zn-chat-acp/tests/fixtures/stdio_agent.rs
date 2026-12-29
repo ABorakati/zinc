@@ -1,0 +1,477 @@
+use std::env;
+use std::io::{self, BufRead, Write};
+
+use serde_json::{Value, json};
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--child-sleeper") {
+        let pidfile = args.get(pos + 1).expect("pidfile arg");
+        std::fs::write(pidfile, std::process::id().to_string()).expect("write child pid");
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        return;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--ignore-eof-with-child") {
+        let pidfile = args.get(pos + 1).expect("pidfile arg").clone();
+        let exe = env::current_exe().expect("current_exe");
+        let mut child = std::process::Command::new(exe)
+            .args(["--child-sleeper", &pidfile])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn child sleeper");
+        // Drain stdin without exiting on EOF so only process-tree kill stops us.
+        let _ = io::read_to_string(io::stdin());
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        let _ = child.wait();
+        return;
+    }
+    if !args.iter().any(|a| a == "--serve-acp") {
+        // When invoked directly by the test harness without `--serve-acp`,
+        // exit cleanly without blocking on stdin.
+        return;
+    }
+
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+    let mut cancelled_seen = false;
+    let mut current_model = "model-a".to_string();
+    let mut current_mode = "default".to_string();
+    let extra_env = env::var("ZN_TEST_ECHO_ENV").unwrap_or_default();
+    let literal_args: Vec<String> = args
+        .iter()
+        .skip(1)
+        .filter(|a| *a != "--serve-acp")
+        .cloned()
+        .collect();
+
+    let mut lines = stdin.lock().lines();
+    while let Some(Ok(line)) = lines.next() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+        let id = msg.get("id").cloned();
+
+        match method {
+            "initialize" => {
+                if let Some(id) = id {
+                    write_json(
+                        &mut out,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": 1,
+                                "agentInfo": {
+                                    "name": "zn-test-stdio-fixture",
+                                    "version": "0.1.0"
+                                },
+                                "agentCapabilities": {
+                                    "loadSession": false,
+                                    "mcpCapabilities": { "http": true, "sse": false },
+                                    "promptCapabilities": { "image": false, "audio": false, "embeddedContext": false },
+                                    "sessionCapabilities": { "close": {} }
+                                },
+                                "authMethods": [
+                                    {
+                                        "id": "fixture-agent-login",
+                                        "name": "Fixture Login",
+                                        "description": "Sign in via agent"
+                                    }
+                                ]
+                            }
+                        }),
+                    );
+                }
+            }
+            "session/new" => {
+                if let Some(id) = id {
+                    let mcp_count = msg
+                        .pointer("/params/mcpServers")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len);
+                    write_json(
+                        &mut out,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "sessionId": "sess-stdio-1",
+                                "modes": {
+                                    "currentModeId": current_mode,
+                                    "availableModes": [
+                                        { "id": "default", "name": "Default" },
+                                        { "id": "plan", "name": "Plan" }
+                                    ]
+                                },
+                                "configOptions": [
+                                    {
+                                        "type": "select",
+                                        "id": "model",
+                                        "name": "Model",
+                                        "category": "model",
+                                        "currentValue": current_model,
+                                        "options": [
+                                            { "value": "model-a", "name": "Model A" },
+                                            { "value": "model-b", "name": "Model B" }
+                                        ]
+                                    }
+                                ],
+                                "_meta": { "mcpCount": mcp_count }
+                            }
+                        }),
+                    );
+                }
+            }
+            "session/set_config_option" => {
+                if let Some(id) = id {
+                    if let Some(val) = msg.pointer("/params/value").and_then(Value::as_str) {
+                        current_model = val.to_string();
+                    }
+                    write_json(
+                        &mut out,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "configOptions": [
+                                    {
+                                        "type": "select",
+                                        "id": "model",
+                                        "name": "Model",
+                                        "category": "model",
+                                        "currentValue": current_model,
+                                        "options": [
+                                            { "value": "model-a", "name": "Model A" },
+                                            { "value": "model-b", "name": "Model B" }
+                                        ]
+                                    }
+                                ]
+                            }
+                        }),
+                    );
+                }
+            }
+            "session/set_mode" => {
+                if let Some(id) = id {
+                    if let Some(mode) = msg.pointer("/params/modeId").and_then(Value::as_str) {
+                        current_mode = mode.to_string();
+                    }
+                    write_json(
+                        &mut out,
+                        &json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                    );
+                }
+            }
+            "session/cancel" => {
+                cancelled_seen = true;
+            }
+            "session/prompt" => {
+                if let Some(id) = id {
+                    let raw_prompt_text = msg
+                        .pointer("/params/prompt/0/text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if raw_prompt_text.contains("echo-prompt") {
+                        write_json(
+                            &mut out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "sess-stdio-1",
+                                    "update": {
+                                        "sessionUpdate": "agent_message_chunk",
+                                        "content": { "type": "text", "text": raw_prompt_text }
+                                    }
+                                }
+                            }),
+                        );
+                        write_json(
+                            &mut out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "stopReason": "end_turn" }
+                            }),
+                        );
+                        continue;
+                    }
+                    let prompt_text = raw_prompt_text
+                        .rsplit_once("\n\nUser question:\n")
+                        .map_or(raw_prompt_text, |(_, q)| q);
+                    if prompt_text == "crash-now" {
+                        std::process::exit(42);
+                    }
+                    if prompt_text == "unknown-notifs" {
+                        write_json(
+                            &mut out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "auth/status_update",
+                                "params": { "status": "ok" }
+                            }),
+                        );
+                        write_json(
+                            &mut out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "_auth/status_update",
+                                "params": { "status": "ok" }
+                            }),
+                        );
+                        // Malformed usage_update (missing required v1 used/size fields):
+                        // agent updates happen independently of Zinc, so the client must
+                        // ignore unparseable notifications without dropping the session.
+                        write_json(
+                            &mut out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "sess-stdio-1",
+                                    "update": { "sessionUpdate": "usage_update", "tokens": 12 }
+                                }
+                            }),
+                        );
+                        write_json(
+                            &mut out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "sess-stdio-1",
+                                    "update": {
+                                        "sessionUpdate": "agent_message_chunk",
+                                        "content": { "type": "text", "text": "after-unknown-notifs" }
+                                    }
+                                }
+                            }),
+                        );
+                        write_json(
+                            &mut out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "stopReason": "end_turn" }
+                            }),
+                        );
+                        continue;
+                    }
+                    if let Some(rest) = prompt_text.strip_prefix("ask-perm:") {
+                        let (title, kind, name) = if let Some(spec) = rest.strip_prefix("struct|") {
+                            let mut parts = spec.splitn(3, '|');
+                            let t = parts.next().unwrap_or("");
+                            let k = parts.next().unwrap_or("other");
+                            let n = parts.next().unwrap_or("");
+                            (t, Some(k), if n.is_empty() { None } else { Some(n) })
+                        } else {
+                            (rest, None, None)
+                        };
+                        let perm_id = 9001;
+                        let mut tool_call = json!({
+                            "toolCallId": format!("tc-{perm_id}"),
+                            "title": title,
+                        });
+                        if let Some(k) = kind {
+                            tool_call["kind"] = json!(k);
+                        }
+                        if let Some(n) = name {
+                            tool_call["name"] = json!(n);
+                        }
+                        write_json(
+                            &mut out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": perm_id,
+                                "method": "session/request_permission",
+                                "params": {
+                                    "sessionId": "sess-stdio-1",
+                                    "toolCall": tool_call,
+                                    "options": [
+                                        { "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" },
+                                        { "optionId": "reject_once", "name": "Reject", "kind": "reject_once" }
+                                    ]
+                                }
+                            }),
+                        );
+                        let mut perm_outcome = "unknown".to_string();
+                        while let Some(Ok(resp_line)) = lines.next() {
+                            if let Ok(v) = serde_json::from_str::<Value>(resp_line.trim())
+                                && v.get("id") == Some(&json!(perm_id))
+                            {
+                                perm_outcome = v
+                                    .pointer("/result/outcome/optionId")
+                                    .and_then(Value::as_str)
+                                    .or_else(|| {
+                                        v.pointer("/result/outcome/outcome").and_then(Value::as_str)
+                                    })
+                                    .unwrap_or("cancelled")
+                                    .to_string();
+                                break;
+                            }
+                        }
+                        write_json(
+                            &mut out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "sess-stdio-1",
+                                    "update": {
+                                        "sessionUpdate": "agent_message_chunk",
+                                        "content": { "type": "text", "text": format!("perm:{perm_outcome}") }
+                                    }
+                                }
+                            }),
+                        );
+                        write_json(
+                            &mut out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "stopReason": "end_turn" }
+                            }),
+                        );
+                        continue;
+                    }
+                    if let Some(cite) = prompt_text.strip_prefix("stream-cite:") {
+                        write_json(
+                            &mut out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "sess-stdio-1",
+                                    "update": {
+                                        "sessionUpdate": "agent_message_chunk",
+                                        "content": { "type": "text", "text": "Part 1 " }
+                                    }
+                                }
+                            }),
+                        );
+                        write_json(
+                            &mut out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "sess-stdio-1",
+                                    "update": {
+                                        "sessionUpdate": "agent_message_chunk",
+                                        "content": { "type": "text", "text": format!("Part 2 [Source](cite:{cite})") }
+                                    }
+                                }
+                            }),
+                        );
+                        write_json(
+                            &mut out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "stopReason": "end_turn" }
+                            }),
+                        );
+                        continue;
+                    }
+                    let payload = if prompt_text == "wait-cancel" {
+                        // Emit one chunk, then read until cancel notification arrives.
+                        write_json(
+                            &mut out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "sess-stdio-1",
+                                    "update": {
+                                        "sessionUpdate": "agent_message_chunk",
+                                        "content": { "type": "text", "text": "waiting..." }
+                                    }
+                                }
+                            }),
+                        );
+                        while let Some(Ok(inner_line)) = lines.next() {
+                            if inner_line.contains("session/cancel") {
+                                cancelled_seen = true;
+                                break;
+                            }
+                        }
+                        write_json(
+                            &mut out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "stopReason": if cancelled_seen { "cancelled" } else { "end_turn" }
+                                }
+                            }),
+                        );
+                        continue;
+                    } else {
+                        format!(
+                            "echo:{prompt_text}|model:{current_model}|mode:{current_mode}|env:{extra_env}|args:{}",
+                            literal_args.join(",")
+                        )
+                    };
+
+                    write_json(
+                        &mut out,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "sess-stdio-1",
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": payload }
+                                }
+                            }
+                        }),
+                    );
+                    write_json(
+                        &mut out,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "stopReason": "end_turn" }
+                        }),
+                    );
+                }
+            }
+            "session/close" => {
+                if let Some(id) = id {
+                    write_json(
+                        &mut out,
+                        &json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                    );
+                }
+                break;
+            }
+            _ => {
+                if let Some(id) = id {
+                    write_json(
+                        &mut out,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32601, "message": "method not found" }
+                        }),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn write_json(out: &mut io::BufWriter<io::StdoutLock<'_>>, value: &Value) {
+    let line = serde_json::to_string(value).expect("serialize fixture json");
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
+}

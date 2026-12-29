@@ -44,6 +44,9 @@ world plugin {
   // ---- ui area (ui.wit) ----------------------------------------------------------------------------------
   import ui;
 
+  // ---- research workflow area (research.wit) -------------------------------------------------------------
+  import research;
+
   // ---- reader area (reader.wit) --------------------------------------------------------------------------
   import annotations;
   import reader;
@@ -143,11 +146,13 @@ world plugin-extend {
 }
 
 /// `plugin-extend` plus plugin-drawn views (item pane sections, dialogs, windows, popovers): the `ui` imports and the
-/// `ui-events` callbacks. The biggest family by far (`ui.node-kind` has 40 cases, `ui.style` 50 fields).
+/// `ui-events` callbacks, plus the deny-by-default `research` workflow bridge. The biggest family by far (`ui.node-kind`
+/// has 40 cases, `ui.style` 50 fields).
 world plugin-ui {
   include plugin-extend;
 
   import ui;
+  import research;
 
   export ui-events;
 }

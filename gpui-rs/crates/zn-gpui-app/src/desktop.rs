@@ -3167,7 +3167,10 @@ pub fn run(first_picture_drawn: Option<extern "C" fn()>) {
     if !launch.tray {
         win_native::begin_start_priority();
     }
-    with_dock_reopen(gpui_platform::application().with_assets(ZincAssets::discover()))
+    with_dock_reopen(
+        gpui_platform::application()
+            .with_assets(ely_core::Assets::before(ZincAssets::discover())),
+    )
         .run(move |cx: &mut App| {
             telemetry::trace_mark("gpui_ready", "");
             // The main window ends it with its first picture. This is for the other windows and for

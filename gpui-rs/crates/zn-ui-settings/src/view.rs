@@ -789,6 +789,7 @@ pub(crate) struct SettingsSnapshot {
     semantic_legacy_model_needs_redownload: bool,
     semantic_model_downloading: bool,
     semantic_backend_label: String,
+    ai_chat_enabled: bool,
     #[cfg(not(target_arch = "wasm32"))]
     proxy_config: ProxyConfig,
 }
@@ -928,6 +929,7 @@ impl SettingsSnapshot {
             semantic_legacy_model_needs_redownload: s.semantic.legacy_model_needs_redownload,
             semantic_model_downloading: s.semantic.model_downloading,
             semantic_backend_label: s.semantic.active_backend_label.clone(),
+            ai_chat_enabled: s.ai_chat.enabled,
             #[cfg(not(target_arch = "wasm32"))]
             proxy_config: s.proxy_config().clone(),
         }

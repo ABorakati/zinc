@@ -133,6 +133,25 @@ pub enum ReadingViewAction {
     ClickFigureMention { label: String, page_index: usize },
     /// "Recognise text", where the document has none.
     RecogniseText,
+    /// Send a figure caption/label to the AI chat composer (only shown while AI chat is enabled).
+    AskAiFigure {
+        label: String,
+        caption: String,
+        page_index: usize,
+    },
+    /// Send a structured table (as Markdown) to the AI chat composer (only shown while AI chat is enabled).
+    AskAiTable {
+        label: Option<String>,
+        caption: String,
+        page_index: usize,
+        headers: Vec<String>,
+        rows: Vec<Vec<String>>,
+    },
+    /// Send an entire section starting at a heading to the AI chat composer (only shown while AI chat is enabled).
+    AskAiSection {
+        title: String,
+        page_index: usize,
+    },
     /// Explicit "Open in PDF" control: the only action that leaves Reading View.
     JumpToPdfPage(usize),
     /// Mouse is over an in-text citation; `x`/`y` are window coordinates of the pointer.
@@ -288,6 +307,8 @@ pub struct ReadingOverlay<'a> {
     pub active_find_highlight: Option<(usize, Range<usize>)>,
     /// Scanned pages can be recognised: offered where the view says there is no text.
     pub offer_recognition: bool,
+    /// Optional AI chat is turned on in Settings; controls visibility of "Ask AI" buttons.
+    pub ai_chat_enabled: bool,
 }
 
 const ARTICLE_PAD_TOP: f32 = 32.0;
@@ -3784,11 +3805,11 @@ fn shift_and_clip_runs(
 }
 
 #[derive(Debug, Clone)]
-struct ProvenancedBlock {
-    block: ReflowBlock,
-    runs: Vec<WordByteRun>,
-    y_top: f32,
-    y_bottom: f32,
+pub(crate) struct ProvenancedBlock {
+    pub(crate) block: ReflowBlock,
+    pub(crate) runs: Vec<WordByteRun>,
+    pub(crate) y_top: f32,
+    pub(crate) y_bottom: f32,
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -4987,7 +5008,7 @@ fn stitch_cross_page_paragraphs(blocks: Vec<ProvenancedBlock>) -> Vec<Provenance
     stitched
 }
 
-fn build_provenanced_blocks_cached(
+pub(crate) fn build_provenanced_blocks_cached(
     doc: &PdfDocumentData,
     layout_cache: &SharedPageLayoutCache,
 ) -> (Vec<ProvenancedBlock>, bool) {
@@ -7732,6 +7753,78 @@ impl ReadingViewCache {
         nearest.map(|(_, idx)| idx)
     }
 
+    /// Resolve a slice of PDF word references `(page_index, word_index)` directly to a Reading
+    /// View child index, intra-paragraph vertical fraction, and exact highlight byte range.
+    pub(crate) fn word_span_for_refs(&self, words: &[(u32, u32)]) -> Option<ReadingFindTarget> {
+        let model = self.tier_a.as_ref()?;
+        if model.items.is_empty() || words.is_empty() {
+            return None;
+        }
+        let mut hit_slot: Option<usize> = None;
+        let mut b_start = usize::MAX;
+        let mut b_end = 0usize;
+        for &(page_u32, w_idx) in words {
+            if let Some(&(slot_u32, s, e)) = model.word_to_span.get(&(page_u32, w_idx)) {
+                let slot = slot_u32 as usize;
+                match hit_slot {
+                    None => {
+                        hit_slot = Some(slot);
+                        b_start = s as usize;
+                        b_end = e as usize;
+                    }
+                    Some(existing) if existing == slot => {
+                        b_start = b_start.min(s as usize);
+                        b_end = b_end.max(e as usize);
+                    }
+                    _ => break,
+                }
+            }
+        }
+        let span_slot = hit_slot?;
+        let src = model.span_sources.get(span_slot)?;
+        let item = model.items.get(src.item_vec_idx)?;
+        let item_text: &str = match item {
+            CachedReadingItem::Paragraph { text, .. }
+            | CachedReadingItem::ReferenceItem { text, .. } => text.as_ref(),
+            CachedReadingItem::Figure { caption, .. } => caption.as_ref(),
+            _ => "",
+        };
+        let end = b_end.min(item_text.len());
+        let start = b_start.min(end);
+        let intra_frac = if !item_text.is_empty() {
+            (start as f32 / item_text.len() as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let active_span = (start < end).then_some((span_slot, start..end));
+        Some(ReadingFindTarget {
+            child_index: src.item_vec_idx,
+            intra_frac,
+            active_span,
+        })
+    }
+
+    /// Locate the Reading View child index for a canonical figure/table key (e.g. `"figure 2"`, `"figure s1"`, `"table 1"`).
+    pub(crate) fn child_for_figure_key(&self, canonical_key: &str) -> Option<usize> {
+        let model = self.tier_a.as_ref()?;
+        for (idx, item) in model.items.iter().enumerate() {
+            match item {
+                CachedReadingItem::Figure { label, .. }
+                    if canonical_figure_key(label).as_deref() == Some(canonical_key) =>
+                {
+                    return Some(idx);
+                }
+                CachedReadingItem::Table {
+                    label: Some(lbl), ..
+                } if canonical_figure_key(lbl).as_deref() == Some(canonical_key) => {
+                    return Some(idx);
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     /// Map a Reading View scroll offset `scroll_y` (px) back to its corresponding PDF
     /// `(page_index, y_frac)` position in O(log N) via `BlockHeightIndex`.
     pub(crate) fn pdf_position_for_scroll_y(&self, scroll_y: f32) -> Option<(usize, f32)> {
@@ -9402,6 +9495,7 @@ fn render_inline_figure_block(
     theme: &ThemeTokens,
     dispatch: &Rc<dyn Fn(ReadingViewAction, &mut Window, &mut App)>,
     select: &SelectionPaint<'_>,
+    ai_chat_enabled: bool,
 ) -> Div {
     let is_table = label.to_ascii_lowercase().starts_with("table");
     let icon_name = if is_table { "table" } else { "image" };
@@ -9536,6 +9630,46 @@ fn render_inline_figure_block(
                                     .whitespace_nowrap()
                                     .child(icon("zoom-in", 12., cite_color))
                                     .child("Enlarge"),
+                            )
+                        })
+                        .when(ai_chat_enabled, |d| {
+                            let ai_cb = Rc::clone(dispatch);
+                            let ai_label = label.to_owned();
+                            let ai_caption = caption.to_string();
+                            d.child(
+                                div()
+                                    .id(SharedString::from(format!("reading-fig-ask-ai-{item_idx}")))
+                                    .debug_selector(move || {
+                                        format!("reading-fig-ask-ai-{item_idx}")
+                                    })
+                                    .flex()
+                                    .flex_none()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .px(px(7.))
+                                    .py(px(2.))
+                                    .rounded(px(theme.radius_sm))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .on_click(move |_, window, cx| {
+                                        ai_cb(
+                                            ReadingViewAction::AskAiFigure {
+                                                label: ai_label.clone(),
+                                                caption: ai_caption.clone(),
+                                                page_index,
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    })
+                                    .text_size(px(11. * theme.scale))
+                                    .line_height(px((11. * theme.scale * 1.4).round()))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.primary_deep)
+                                    .whitespace_nowrap()
+                                    .child(icon("sparkles", 11.5, theme.primary))
+                                    .child("Ask AI"),
                             )
                         })
                         .child(
@@ -9766,6 +9900,7 @@ fn render_inline_table_block(
     accent: Hsla,
     theme: &ThemeTokens,
     dispatch: &Rc<dyn Fn(ReadingViewAction, &mut Window, &mut App)>,
+    ai_chat_enabled: bool,
 ) -> Div {
     let jump_cb = Rc::clone(dispatch);
     let cell_size = (font_size - 3.0).max(10.0);
@@ -9882,6 +10017,56 @@ fn render_inline_table_block(
                                     .whitespace_nowrap()
                                     .child(icon("zoom-in", 12., accent))
                                     .child("Enlarge"),
+                            )
+                        })
+                        .when(ai_chat_enabled, |d| {
+                            let ai_cb = Rc::clone(dispatch);
+                            let ai_label = label.map(str::to_owned);
+                            let ai_caption = display_caption
+                                .map(|(cap, _)| cap.clone())
+                                .unwrap_or_default();
+                            let ai_headers: Vec<String> =
+                                headers.iter().map(|(h, _)| h.clone()).collect();
+                            let ai_rows: Vec<Vec<String>> = rows
+                                .iter()
+                                .map(|r| r.iter().map(|(c, _)| c.clone()).collect())
+                                .collect();
+                            d.child(
+                                div()
+                                    .id(SharedString::from(format!("reading-tbl-ask-ai-{item_idx}")))
+                                    .debug_selector(move || {
+                                        format!("reading-tbl-ask-ai-{item_idx}")
+                                    })
+                                    .flex()
+                                    .flex_none()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .px(px(7.))
+                                    .py(px(2.))
+                                    .rounded(px(theme.radius_sm))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .on_click(move |_, window, cx| {
+                                        ai_cb(
+                                            ReadingViewAction::AskAiTable {
+                                                label: ai_label.clone(),
+                                                caption: ai_caption.clone(),
+                                                page_index,
+                                                headers: ai_headers.clone(),
+                                                rows: ai_rows.clone(),
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    })
+                                    .text_size(px(11. * theme.scale))
+                                    .line_height(px((11. * theme.scale * 1.4).round()))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.primary_deep)
+                                    .whitespace_nowrap()
+                                    .child(icon("sparkles", 11.5, theme.primary))
+                                    .child("Ask AI"),
                             )
                         })
                         .child(

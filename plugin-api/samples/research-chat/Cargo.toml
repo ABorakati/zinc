@@ -1,0 +1,18 @@
+[package]
+name = "zinc-sample-research-chat"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Optional Zinc WASM plugin for source-scoped research workflows, comparison, and save-as-note proposals."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+zinc-plugin = { path = "../../sdk/rust", features = ["ui"] }
+
+[profile.release]
+# profile settings are the plugin's own; the shared target dir and cache are set by the environment
+
+# Keep this crate standalone and out of any parent workspace.
+[workspace]

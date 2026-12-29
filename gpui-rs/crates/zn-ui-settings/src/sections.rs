@@ -1477,6 +1477,17 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
             "claude code", "codex", "cursor", "antigravity", "pi", "zinc command", "cli",
         ],
     },
+    SettingMeta {
+        id: "integrations.ai_chat",
+        section: SectionId::Integrations,
+        group: Some("AI Research Chat"),
+        label: "AI Research Chat (optional)",
+        description: Some("Off by default. Lets you chat about chosen papers with an assistant you already have installed. It runs with your own permissions and sends the chosen paper text to its provider."),
+        keywords: &[
+            "ai", "chat", "research", "assistant", "claude", "codex", "antigravity",
+            "custom", "sidebar", "optional",
+        ],
+    },
     // ---- Shortcuts
     SettingMeta {
         id: "shortcuts.reference",

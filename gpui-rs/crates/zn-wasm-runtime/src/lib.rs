@@ -24,6 +24,8 @@ pub mod host_extend;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod host_reader;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod host_research;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod host_ui;
 
 pub mod document_format;
@@ -84,6 +86,15 @@ pub use host_extend::{ExtendRegistry, SharedExtendRegistry};
 pub use host_reader::{
     dispatch_reader_import, PluginReaderHost, ReaderControlAction, ReaderSnapshot,
     ReaderThemeChoice, ReaderThemeSpec,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use host_research::{
+    dispatch_research_import, ResearchBridgeCapabilities, ResearchBridgeError,
+    ResearchCitationRef, ResearchComparisonCell, ResearchComparisonRow, ResearchHostState,
+    ResearchNoteProposal, ResearchProposalStatus, ResearchWorkflowBridge, ResearchWorkflowKind,
+    ResearchWorkflowRequest, ResearchWorkflowResult, DEFAULT_MAX_RESEARCH_PROMPT_BYTES,
+    DEFAULT_MAX_RESEARCH_SOURCES, HARD_MAX_RESEARCH_PROMPT_BYTES, HARD_MAX_RESEARCH_SOURCES,
+    MAX_RESEARCH_CRITERIA, RESEARCH_IFACE, RESEARCH_WORKFLOW_PERMISSION,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use host_ui::{

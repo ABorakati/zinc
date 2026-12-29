@@ -1,0 +1,23 @@
+{
+	"manifest_version": 1,
+	"id": "research-chat@zinc.example",
+	"name": "Research Chat",
+	"version": "0.1.0",
+	"description": "Optional research workflow plugin for comparing selected sources, synthesizing findings, and staging save-as-note proposals for user approval.",
+	"author": "Zinc samples",
+	"license": "Apache-2.0",
+	"zinc": { "api_version": "0.1" },
+	"main": { "wasm": "plugin.wasm", "world": "plugin-ui", "language": "rust" },
+	"activation_events": ["onStartup"],
+	"permissions": {
+		"capabilities": ["library.read"]
+	},
+	"permission_reasons": {
+		"library.read": "Read titles and metadata for the sources you select so the plugin can display them and pass their keys to the host research workflow."
+	},
+	"default_prefs": {
+		"defaultWorkflow": "compare-sources",
+		"defaultCriteria": "Method, Sample, Key findings, Limitations",
+		"preferredAgent": ""
+	}
+}

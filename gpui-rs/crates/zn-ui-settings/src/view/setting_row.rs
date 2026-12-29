@@ -2992,6 +2992,21 @@ impl SettingsView {
                 );
                 setting_row(meta.label, meta.description, last, ctrl, theme)
             }
+            "integrations.ai_chat" => {
+                #[cfg(not(target_arch = "wasm32"))]
+                let ctrl = toggle_switch("settings-ai-chat-enabled", snap.ai_chat_enabled, theme)
+                    .on_click(move |_ev, _window, cx| {
+                        state.update(cx, |s, cx| s.set_ai_chat_enabled(!s.ai_chat.enabled, cx));
+                    })
+                    .into_any_element();
+                #[cfg(target_arch = "wasm32")]
+                let ctrl = div()
+                    .text_size(px(11.5 * theme.scale))
+                    .text_color(theme.muted_foreground)
+                    .child("Desktop only")
+                    .into_any_element();
+                setting_row(meta.label, meta.description, last, ctrl, theme)
+            }
 
             // ======================== SHORTCUTS ========================
             "shortcuts.reference" => {

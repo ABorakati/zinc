@@ -48,6 +48,14 @@ subject to its own license terms:
   License: ISC
   Source: https://lucide.dev
 
+- Ely GPUI Components (ely-core, ely-chat, ely-agent, ely-documents)
+  License: MIT
+  Source: https://github.com/ELY-Open-Source/Ely-GPUI-Components
+  (Pinned to commit cdb891174279396320687b608ca10ef551685048. At this commit,
+  Ely's bundled icons are Lucide icons under ISC. If optional Reicon or Solar
+  icon packs are used in downstream builds, those packs are licensed under
+  CC BY 4.0.)
+
 - Microsoft Visual C++ Runtime (msvcp140*.dll, vcruntime140*.dll; Windows
   packages only, unmodified, as Visual Studio's redistribution terms allow)
   License: Microsoft Visual Studio License Terms (Distributable Code)

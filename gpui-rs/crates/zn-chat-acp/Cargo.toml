@@ -1,0 +1,30 @@
+[package]
+name = "zn-chat-acp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+agent-client-protocol = { version = "5.10.0", default-features = false }
+futures = { version = "0.3", default-features = false, features = ["std", "async-await", "executor"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+smol = "2"
+
+[[test]]
+name = "acp_stdio_fixture"
+path = "tests/fixtures/stdio_agent.rs"
+harness = false
+
+[lints]
+workspace = true

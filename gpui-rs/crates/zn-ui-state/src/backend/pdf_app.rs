@@ -40,7 +40,9 @@ impl AppState {
             },
         };
         // Other apps cannot be told the page.
-        if self.pending_reader_jump.as_ref().is_some_and(|(key, ..)| key == item_key) {
+        if self.pending_reader_jump.as_ref().is_some_and(|(key, ..)| key == item_key)
+            || self.pending_reader_evidence_jump.as_ref().is_some_and(|j| j.key == item_key)
+        {
             return false;
         }
         let Some(path) = self.pdf_file(att_key) else {

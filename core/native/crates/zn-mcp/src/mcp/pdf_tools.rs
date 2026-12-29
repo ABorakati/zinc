@@ -2181,6 +2181,89 @@ fn dispatch_pdf_ocr(
     })))
 }
 
+/// Plain metadata returned by [`inspect_pdf_file_for_chat`] for host-side chat PDF tools.
+pub struct ChatPdfInspectSummary {
+    pub page_count: u32,
+    pub outline: Vec<(String, u32)>,
+    pub page: Option<u32>,
+    pub page_text: Option<String>,
+}
+
+/// Inspect a local PDF file (info, outline, or single page text) using Zinc's
+/// existing `hayro` and `zn-pdf` extraction pipeline. Host-only: paths never
+/// leave the caller.
+pub fn inspect_pdf_file_for_chat(
+    path: &std::path::Path,
+    page: Option<u32>,
+    mode: Option<&str>,
+) -> CoreResult<ChatPdfInspectSummary> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| CoreError::InvalidInput(format!("failed to read PDF: {e}")))?;
+    let pdf = open_hayro_pdf(&bytes, None)?;
+    let page_count = pdf.pages().len() as u32;
+    let outline = if matches!(mode, None | Some("info") | Some("outline")) {
+        extract_pdf_outline(&pdf)
+            .into_iter()
+            .filter_map(|e| e.page.map(|p| (e.title, p)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let (resolved_page, page_text) = if let Some(p) = page {
+        if p == 0 || p > page_count {
+            return Err(CoreError::InvalidInput(format!(
+                "page {p} out of range (1..={page_count})"
+            )));
+        }
+        let extracted = extract_structured_pages(
+            &bytes,
+            &PdfExtractOptions {
+                password: None,
+                page_range: Some((p, p)),
+                dehyphenate: true,
+                skip_artifacts: true,
+            },
+        )?;
+        let text = extracted.into_iter().next().map(|ep| ep.text);
+        (Some(p), text)
+    } else {
+        (None, None)
+    };
+    Ok(ChatPdfInspectSummary {
+        page_count,
+        outline,
+        page: resolved_page,
+        page_text,
+    })
+}
+
+/// Render a single 1-based page of a local PDF file to PNG bytes (width, height, base64 PNG).
+pub fn render_pdf_file_page_for_chat(
+    path: &std::path::Path,
+    page_1based: u32,
+    dpi: f32,
+    max_width: u32,
+) -> CoreResult<(u32, u32, String)> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| CoreError::InvalidInput(format!("failed to read PDF: {e}")))?;
+    let pdf = open_hayro_pdf(&bytes, None)?;
+    let total_pages = pdf.pages().len() as u32;
+    if page_1based == 0 || page_1based > total_pages {
+        return Err(CoreError::InvalidInput(format!(
+            "page {page_1based} out of range (1..={total_pages})"
+        )));
+    }
+    let Some(page) = pdf.pages().get((page_1based - 1) as usize) else {
+        return Err(CoreError::InvalidInput(format!(
+            "page {page_1based} cannot be read"
+        )));
+    };
+    let rendered = render_page(page, dpi, Some(max_width), RenderContent::all())?;
+    let png_bytes = encode_rgba_png(&rendered.rgba, rendered.width, rendered.height)?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+    Ok((rendered.width, rendered.height, b64))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

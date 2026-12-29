@@ -90,10 +90,11 @@ pub use zn_doc_cite::{
 };
 pub use backend::{
     AppState, CitationCopy, CitePreviewRequest, CitePreviewResult, CitePreviewSample,
-    ExternalOpenHook, FILTER_QUERY_DEBOUNCE, MetadataHttpHook, WebSyncError, WebSyncErrorKind,
-    WebSyncHttpHook, WebSyncPhase, WebSyncProgress, WebSyncTracker, compute_cite_preview,
-    compute_cite_preview_items, evaluate_saved_search, item_matches_condition,
-    item_matches_saved_search, parse_date_ms, sample_preview_item, sample_preview_items,
+    ExternalOpenHook, FILTER_QUERY_DEBOUNCE, MetadataHttpHook, PendingReaderJump, WebSyncError,
+    WebSyncErrorKind, WebSyncHttpHook, WebSyncPhase, WebSyncProgress, WebSyncTracker,
+    compute_cite_preview, compute_cite_preview_items, evaluate_saved_search,
+    item_matches_condition, item_matches_saved_search, parse_date_ms, sample_preview_item,
+    sample_preview_items,
 };
 pub use backend::{
     DuplicateMergeField, DuplicateMergeItem, DuplicateMergeSession, DuplicateMergeUnion,

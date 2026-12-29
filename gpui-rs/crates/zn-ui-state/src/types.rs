@@ -1266,6 +1266,58 @@ pub enum PdfOpenWith {
     App,
 }
 
+/// Kind of content quoted from the PDF reader into the AI chat composer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatQuoteKind {
+    Text,
+    Figure,
+    Table,
+    Area,
+}
+
+/// Quote sent from the PDF reader ("Ask AI") into the AI chat composer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatQuote {
+    pub item_key: String,
+    pub attachment_key: String,
+    pub kind: ChatQuoteKind,
+    /// Locator after `cite:ITEMKEY#` (`"L120-L124"`, `"fig=2"`, `"tbl=1"`, or `"p=4"`).
+    pub locator: Option<String>,
+    /// 0-based PDF page index.
+    pub page: usize,
+    /// 1-based display page label.
+    pub page_label: String,
+    /// Section heading containing the quote, when known.
+    pub section: Option<String>,
+    /// Exact words, figure caption, or Markdown table (shortened with `"…"` past ~4,000 chars).
+    pub text: String,
+}
+
+/// Persisted preferences for the optional AI Research Chat sidebar.
+///
+/// Off by default: when `enabled` is `false`, Zinc performs no assistant
+/// discovery, starts no background processes or sockets, and sends nothing.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiChatPrefs {
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_agent_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom_executable: Option<String>,
+    pub custom_args: Vec<String>,
+    pub custom_env: std::collections::BTreeMap<String, String>,
+    pub authorized_plugins: Vec<String>,
+    /// Assistant ids for which the user has acknowledged the one-time privacy notice.
+    #[serde(default)]
+    pub acknowledged_agents: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sidebar_width: Option<f32>,
+}
+
 /// What `prefs.json` holds. A field the file lacks takes its [`Default`] value, so a file from
 /// another version still loads.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1503,6 +1555,9 @@ pub struct PersistedPrefs {
     /// Set once the user dismisses the one-time AI search model update notice after upgrading.
     #[serde(default)]
     pub semantic_model_update_dismissed: bool,
+    /// Optional AI Research Chat settings (off by default).
+    #[serde(default)]
+    pub ai_chat: AiChatPrefs,
 }
 
 impl PersistedPrefs {
@@ -1627,6 +1682,7 @@ impl Default for PersistedPrefs {
             semantic_index_pdf_chunks: false,
             semantic_endpoint_url: String::new(),
             semantic_model_update_dismissed: false,
+            ai_chat: AiChatPrefs::default(),
         }
     }
 }

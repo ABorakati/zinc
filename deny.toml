@@ -73,4 +73,8 @@ wildcards = "allow"
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = ["https://github.com/ABorakati/citeproc-rs"]
+allow-git = [
+    "https://github.com/ABorakati/citeproc-rs",
+    # The components of AI Chat (MIT), pinned to one commit in gpui-rs/Cargo.toml.
+    "https://github.com/ELY-Open-Source/Ely-GPUI-Components",
+]

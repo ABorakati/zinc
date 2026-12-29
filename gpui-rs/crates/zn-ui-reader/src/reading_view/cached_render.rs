@@ -21,6 +21,7 @@ struct ReadingItemContext<'a> {
     dispatch: &'a Rc<dyn Fn(ReadingViewAction, &mut Window, &mut App)>,
     select: &'a SelectionPaint<'a>,
     offer_recognition: bool,
+    ai_chat_enabled: bool,
 }
 
 /// Cached, viewport-virtualized renderer for the Quiet Paper scholarly Reading View.
@@ -174,13 +175,14 @@ pub(crate) fn render_reading_view_cached(
         dispatch: &dispatch,
         select: &select,
         offer_recognition: overlay.offer_recognition,
+        ai_chat_enabled: overlay.ai_chat_enabled,
     };
 
-    for (rel_idx, vec_idx) in (slice.start..slice.end).enumerate() {
+    for (_rel_idx, vec_idx) in (slice.start..slice.end).enumerate() {
         let gap_below = item_gap_below(&model.items, vec_idx);
         let child_el = render_reading_item(
             &model.items[vec_idx],
-            rel_idx,
+            vec_idx,
             &item_ctx,
             &mut mounted_refs,
         );
@@ -273,6 +275,7 @@ pub(crate) fn render_reading_view_cached(
         read_aloud_word_highlight: _,
         active_find_highlight: _,
         offer_recognition: _,
+        ai_chat_enabled: _,
     } = overlay;
 
     root = append_reading_overlay_popovers(
@@ -548,16 +551,70 @@ fn render_reading_item(
                     _ => (1.0, 6.0, FontWeight::MEDIUM),
                 };
                 let h_size = font_size + size_delta;
+                let heading_page = ctx
+                    .model
+                    .item_page_bounds
+                    .get(rel_idx)
+                    .and_then(|b| b.map(|(pg, _, _)| pg))
+                    .unwrap_or(0);
                 div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
                     .w_full()
                     .pt(px(top_pad))
-                    .when(*rtl, |d| d.text_right())
-                    .font_family(SharedString::from("Source Serif 4"))
-                    .text_size(px(h_size))
-                    .line_height(px((h_size * 1.34).round()))
-                    .font_weight(weight)
-                    .text_color(p.ink)
-                    .child(display_text.clone())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .when(*rtl, |d| d.text_right())
+                            .font_family(SharedString::from("Source Serif 4"))
+                            .text_size(px(h_size))
+                            .line_height(px((h_size * 1.34).round()))
+                            .font_weight(weight)
+                            .text_color(p.ink)
+                            .child(display_text.clone()),
+                    )
+                    .when(ctx.ai_chat_enabled, |d| {
+                        let ai_cb = Rc::clone(ctx.dispatch);
+                        let ai_title = display_text.clone();
+                        let hover_bg = p.hover_bg;
+                        d.child(
+                            div()
+                                .id(SharedString::from(format!("reading-sec-ask-ai-{rel_idx}")))
+                                .debug_selector(move || {
+                                    format!("reading-sec-ask-ai-{rel_idx}")
+                                })
+                                .flex()
+                                .flex_none()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.))
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(theme.radius_sm))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_click(move |_, window, cx| {
+                                    ai_cb(
+                                        ReadingViewAction::AskAiSection {
+                                            title: ai_title.clone(),
+                                            page_index: heading_page,
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                })
+                                .text_size(px(10.5 * theme.scale))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.primary_deep)
+                                .whitespace_nowrap()
+                                .child(icon("sparkles", 11., theme.primary))
+                                .child("Ask AI"),
+                        )
+                    })
             }
         }
         CachedReadingItem::Paragraph {
@@ -619,6 +676,7 @@ fn render_reading_item(
                 theme,
                 ctx.dispatch,
                 ctx.select,
+                ctx.ai_chat_enabled,
             )
         }
         CachedReadingItem::Table {
@@ -651,6 +709,7 @@ fn render_reading_item(
             p.accent,
             theme,
             ctx.dispatch,
+            ctx.ai_chat_enabled,
         ),
         CachedReadingItem::SynthesizedReferencesHeader => div()
             .flex()

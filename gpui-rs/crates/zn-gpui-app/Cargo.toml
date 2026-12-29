@@ -50,6 +50,11 @@ zn-services = { path = "../zn-services" }
 zn-engine-ctl = { path = "../zn-engine-ctl" }
 zn-updater = { path = "../zn-updater" }
 zn-wasm-runtime = { path = "../zn-wasm-runtime" }
+zn-chat-acp = { path = "../zn-chat-acp" }
+zn-chat-discovery = { path = "../zn-chat-discovery" }
+zn-chat-broker = { path = "../zn-chat-broker" }
+zn-chat-ui = { path = "../zn-chat-ui" }
+ely-core.workspace = true
 zn-mcp.workspace = true
 zn-base.workspace = true
 zn-cite-runtime = { path = "../zn-cite-runtime" }
@@ -66,9 +71,15 @@ embed-resource = "3.0"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 zn-db.workspace = true
+zn-search = { workspace = true, default-features = false }
 gpui = { workspace = true, features = ["test-support"] }
 zn-wasm-runtime = { path = "../zn-wasm-runtime", features = ["test-support"] }
 zn-ui-itempane = { path = "../zn-ui-itempane", features = ["test-support"] }
+
+[[test]]
+name = "chat_stdio_fixture"
+path = "../zn-chat-acp/tests/fixtures/stdio_agent.rs"
+harness = false
 
 [target.'cfg(windows)'.dependencies]
 zn-starter = { path = "../zn-starter" }

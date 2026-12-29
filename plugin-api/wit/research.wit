@@ -1,0 +1,162 @@
+package zinc:plugin@0.1.0;
+
+/// Host-mediated research workflow bridge for explicitly authorized plugins.
+///
+/// This interface lets an authorized plugin ask Zinc's trusted host controller to
+/// run a bounded research workflow (comparison, synthesis, or question answering)
+/// over explicitly selected library items, and to stage immutable save-as-note
+/// proposals for explicit user approval.
+///
+/// Security boundaries:
+/// - **Deny-by-default authorization**: the host refuses `run-workflow` and
+///   `stage-note-proposal` with `error::permission-denied("research.workflow")`
+///   unless the app controller explicitly authorized this plugin id.
+/// - **No agent-launch authority**: plugins cannot specify executables, CLI
+///   arguments, working directories, environment variables, profile directories,
+///   or network endpoints. `preferred-agent` is an opaque advisory slug (such as
+///   `"claude-code"`, `"codex"`, or `"antigravity"`); the host alone chooses an
+///   installed, user-signed-in ACP agent.
+/// - **No raw secrets**: API keys, tokens, cookies, credentials, and filesystem
+///   paths never cross this interface in either direction.
+/// - **Proposals, never direct writes**: `stage-note-proposal` only stages an
+///   immutable proposal awaiting explicit host approval (`status = pending-approval`).
+///   It never writes directly to the library database.
+interface research {
+  use types.{item-key, library-id, error};
+
+  /// Kind of research workflow requested over the selected sources.
+  enum workflow-kind {
+    /// Compare selected items across shared criteria.
+    compare-sources,
+    /// Synthesize findings across selected items.
+    synthesize-sources,
+    /// Answer a focused question over selected items.
+    ask-sources,
+  }
+
+  /// Lifecycle status of a save-as-note proposal.
+  enum proposal-status {
+    /// Composed by the plugin; not yet staged in the host broker.
+    draft,
+    /// Staged in the host broker, awaiting explicit user approval.
+    pending-approval,
+    /// Approved by the user in the host UI.
+    approved,
+    /// Committed by the host after approval and version check.
+    committed,
+    /// Rejected by the user or host policy.
+    rejected,
+    /// Invalidated because the target item changed before approval.
+    stale,
+  }
+
+  /// Host-reported availability and bounds for this plugin.
+  /// Contains no secrets, credentials, or filesystem paths.
+  record research-capabilities {
+    /// True when the app controller has installed a live research workflow bridge.
+    available: bool,
+    /// True when this plugin id is explicitly authorized by the app controller.
+    authorized: bool,
+    /// Workflows supported by the installed bridge.
+    supported-workflows: list<workflow-kind>,
+    /// Sanitized display labels of eligible installed ACP agents (e.g. "Claude Code").
+    agent-labels: list<string>,
+    /// Maximum number of source item keys accepted in one request.
+    max-sources: u32,
+    /// Maximum UTF-8 byte length of `prompt`.
+    max-prompt-bytes: u32,
+  }
+
+  /// Bounded request to run a host-mediated research workflow on selected sources.
+  record workflow-request {
+    workflow: workflow-kind,
+    /// Library id containing `sources` (`1` for My Library).
+    library: library-id,
+    /// Explicitly selected item keys in `library`.
+    sources: list<item-key>,
+    /// Focused user prompt or research question.
+    prompt: string,
+    /// Optional comparison dimensions (used for `compare-sources`).
+    criteria: list<string>,
+    /// When true, the bridge may return a `note-proposal` draft for user review.
+    propose-note: bool,
+    /// Optional parent item key for a proposed child note; must be in `sources`.
+    target-item: option<item-key>,
+    /// Optional opaque advisory hint (`"claude-code"`, `"codex"`, `"antigravity"`).
+    /// Must never be a path, command, or flag; host validates and may ignore.
+    preferred-agent: option<string>,
+  }
+
+  /// Verified citation pointing to an in-scope source item.
+  record citation-ref {
+    /// Item key; must belong to the request's `sources`.
+    item-key: item-key,
+    /// Optional locator such as `"p=4"` or `"sec=2.1"`.
+    locator: option<string>,
+    /// Optional sanitized excerpt supporting the claim.
+    excerpt: option<string>,
+  }
+
+  /// One cell of a structured comparison matrix.
+  record comparison-cell {
+    item-key: item-key,
+    value: string,
+    citations: list<citation-ref>,
+  }
+
+  /// One row (dimension) of a structured comparison matrix.
+  record comparison-row {
+    criterion: string,
+    cells: list<comparison-cell>,
+    synthesis: option<string>,
+  }
+
+  /// Immutable save-as-note proposal awaiting explicit host approval.
+  /// Never mutates the library directly.
+  record note-proposal {
+    /// Opaque host-assigned proposal id once staged (none while `draft`).
+    proposal-id: option<string>,
+    /// Target parent item key for the proposed child note.
+    target-item: item-key,
+    /// Short human-readable title for the proposed note.
+    title: string,
+    /// Proposed note content as plain Markdown.
+    body-markdown: string,
+    /// Optional rationale shown to the user in the approval prompt.
+    rationale: option<string>,
+    /// Optional base revision for stale-write detection by the host broker.
+    base-revision: option<u64>,
+    /// Optional SHA-256 digest computed by the host broker upon staging.
+    digest: option<string>,
+    status: proposal-status,
+  }
+
+  /// Structured result returned by a host-mediated research workflow.
+  record workflow-result {
+    /// Opaque correlation id assigned by the host.
+    request-id: string,
+    /// Sanitized display label of the ACP agent that executed the workflow.
+    agent-label: option<string>,
+    /// Main research response or comparison summary in plain Markdown.
+    summary-markdown: string,
+    /// Structured comparison rows (empty when not applicable).
+    comparison: list<comparison-row>,
+    /// Verified citations referencing only items in `request.sources`.
+    citations: list<citation-ref>,
+    /// Optional save-as-note proposal awaiting explicit user approval.
+    note-proposal: option<note-proposal>,
+  }
+
+  /// Query whether the host bridge is installed, whether this plugin is authorized,
+  /// and what workflow limits apply. Returns no secrets, paths, or credentials.
+  capabilities: func() -> result<research-capabilities, error>;
+
+  /// Run a bounded research workflow through the host's trusted ACP controller.
+  /// Fails with `permission-denied("research.workflow")` when not explicitly authorized,
+  /// or `unavailable` when no bridge is installed.
+  run-workflow: func(request: workflow-request) -> result<workflow-result, error>;
+
+  /// Stage an immutable save-as-note proposal for explicit user approval in the host UI.
+  /// Always returns `status = pending-approval` on success; never writes directly.
+  stage-note-proposal: func(library: library-id, proposal: note-proposal) -> result<note-proposal, error>;
+}

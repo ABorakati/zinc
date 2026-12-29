@@ -323,6 +323,7 @@ impl AppState {
                 semantic_index_pdf_chunks: self.semantic.index_pdf_chunks,
                 semantic_endpoint_url: self.semantic.endpoint_url.clone(),
                 semantic_model_update_dismissed: self.semantic.legacy_notice_dismissed,
+                ai_chat: self.ai_chat.clone(),
             };
             if let Some(path) = prefs_file_path() {
                 if let Ok(json) = serde_json::to_string_pretty(&prefs) {

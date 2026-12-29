@@ -39,6 +39,7 @@ use crate::host_bridge::{
 };
 use crate::host_extend::SharedExtendRegistry;
 use crate::host_reader::{dispatch_reader_import, PluginReaderHost};
+use crate::host_research::{dispatch_research_import, ResearchHostState, ResearchWorkflowBridge};
 use crate::host_ui::{dispatch_ui_import, ConfirmRequest, PluginUiHost};
 use crate::plugin_ui::{
     build_manifest_fallback_tree, default_mcp_input_schema, normalize_reader_event_kind,
@@ -208,6 +209,7 @@ struct SharedImportState {
     ui_host: PluginUiHost,
     extend_registry: SharedExtendRegistry,
     reader_host: PluginReaderHost,
+    research_host: ResearchHostState,
     runtime_contributions: Vec<PluginContribution>,
     runtime_mcp_tools: HashMap<String, BTreeMap<String, WitMcpToolDef>>,
     removed_static_mcp_tools: HashMap<String, HashSet<String>>,
@@ -308,6 +310,17 @@ impl InProcessHostDispatcher {
     ) -> std::result::Result<Value, ComponentImportError> {
         let sh = short_iface_name(iface);
         let fk = kebab_case(func);
+        if sh == "research" {
+            let research_host = self
+                .state
+                .lock()
+                .map_err(|_| ComponentImportError::Trap("host import state poisoned".to_owned()))?
+                .research_host
+                .clone();
+            if let Some(value) = dispatch_research_import(&research_host, plugin_id, &fk, args)? {
+                return Ok(value);
+            }
+        }
         if sh == "ui" || sh == "extend" || sh == "reader" {
             let (ui_host, extend_registry, reader_host, capabilities) = {
                 let st = self.state.lock().map_err(|_| {
@@ -1355,6 +1368,55 @@ impl PluginHostRuntime {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .reader_host = host;
+    }
+
+    /// Installs (or removes, with `None`) the trusted host-side bridge for
+    /// `zinc:plugin/research@0.1.0`. Even when installed, plugins are denied
+    /// unless explicitly authorized with [`Self::authorize_research_plugin`].
+    pub fn set_research_workflow_bridge(&mut self, bridge: Option<Arc<dyn ResearchWorkflowBridge>>) {
+        if let Ok(st) = self.shared_imports.lock() {
+            st.research_host.set_bridge(bridge);
+        }
+    }
+
+    /// Returns a clone of the installed [`ResearchWorkflowBridge`], if any.
+    pub fn research_workflow_bridge(&self) -> Option<Arc<dyn ResearchWorkflowBridge>> {
+        self.shared_imports
+            .lock()
+            .ok()
+            .and_then(|st| st.research_host.bridge())
+    }
+
+    /// Explicitly authorizes `plugin_id` to invoke the host research workflow bridge.
+    /// Deny-by-default: arbitrary plugins cannot launch agents or invoke research workflows.
+    pub fn authorize_research_plugin(&mut self, plugin_id: &str) {
+        if let Ok(st) = self.shared_imports.lock() {
+            st.research_host.authorize_plugin(plugin_id);
+        }
+    }
+
+    /// Revokes research workflow bridge authorization for `plugin_id`.
+    pub fn revoke_research_plugin(&mut self, plugin_id: &str) -> bool {
+        self.shared_imports
+            .lock()
+            .map(|st| st.research_host.revoke_plugin(plugin_id))
+            .unwrap_or(false)
+    }
+
+    /// Returns `true` if `plugin_id` is currently authorized to call the research workflow bridge.
+    pub fn is_research_plugin_authorized(&self, plugin_id: &str) -> bool {
+        self.shared_imports
+            .lock()
+            .map(|st| st.research_host.is_authorized(plugin_id))
+            .unwrap_or(false)
+    }
+
+    /// Lists plugin ids currently authorized to call the research workflow bridge.
+    pub fn authorized_research_plugins(&self) -> Vec<String> {
+        self.shared_imports
+            .lock()
+            .map(|st| st.research_host.authorized_plugins())
+            .unwrap_or_default()
     }
 
     /// Directly invokes an in-process `zinc:plugin@0.1.0` host-import handler (using the exact same

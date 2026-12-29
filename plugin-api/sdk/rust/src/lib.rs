@@ -162,6 +162,8 @@ pub mod host {
     pub use crate::bindings::zinc::plugin::extend;
     #[cfg(feature = "dialogs")]
     pub use crate::bindings::zinc::plugin::ui;
+    #[cfg(any(feature = "ui", feature = "full", all(feature = "dialogs", feature = "reader")))]
+    pub use crate::bindings::zinc::plugin::research;
     #[cfg(feature = "reader")]
     pub use crate::bindings::zinc::plugin::{annotations, note_editor, reader};
     #[cfg(any(feature = "mcp", feature = "full", all(feature = "dialogs", feature = "reader")))]

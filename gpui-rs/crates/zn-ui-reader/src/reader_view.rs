@@ -888,6 +888,36 @@ pub(crate) fn merge_words_to_rects(words: &[&TextWord]) -> Vec<NormalizedRect> {
     rects
 }
 
+/// What to highlight for a citation: each line of the cited words, else the figure's or
+/// table's box, else the quote found on the page.
+fn evidence_marks(
+    doc: &PdfDocumentData,
+    evidence: &crate::paper_markdown::ResolvedEvidence,
+    page: usize,
+) -> Vec<(usize, NormalizedRect)> {
+    if evidence.figure_key.is_none() {
+        let mut marks = Vec::new();
+        for run in evidence.words.chunk_by(|a, b| a.page_index == b.page_index) {
+            let run_page = run[0].page_index as usize;
+            let Some(page_words) = doc.page_words.get(run_page) else {
+                continue;
+            };
+            let words: Vec<&TextWord> =
+                run.iter().filter_map(|w| page_words.get(w.word_index as usize)).collect();
+            marks.extend(merge_words_to_rects(&words).into_iter().map(|r| (run_page, r)));
+        }
+        if !marks.is_empty() {
+            return marks;
+        }
+    }
+    evidence
+        .rect
+        .or_else(|| find_quote_rect_on_page(doc.page_words.get(page)?, &evidence.quote))
+        .map(|r| (page, r))
+        .into_iter()
+        .collect()
+}
+
 #[derive(Debug, Clone)]
 struct TextSelection {
     page_index: usize,
@@ -1456,9 +1486,20 @@ pub struct ReaderView {
     nav_back: Vec<NavLocation>,
     /// Places Back came from, so Forward can return to them. Cleared by any new jump.
     nav_forward: Vec<NavLocation>,
-    /// Briefly highlighted bibliography entry after "Go to reference": (raw page, rect).
-    jump_highlight: Option<(usize, NormalizedRect)>,
+    /// Briefly highlighted place after a jump: (raw page, rect), one per line of cited text.
+    jump_highlight: Vec<(usize, NormalizedRect)>,
     jump_highlight_gen: u64,
+    /// Brief Reading View highlight `(span_slot, byte_range)` from an evidence citation jump.
+    evidence_reading_highlight: Option<(usize, std::ops::Range<usize>)>,
+    evidence_reading_highlight_gen: u64,
+    /// Evidence jump queued while `doc` or the Reading View model is still loading.
+    pending_evidence_jump: Option<crate::paper_markdown::ReaderJump>,
+    /// Locator-based pending jump waiting for Phase 2 word extraction before resolution.
+    pending_evidence_locator: Option<zn_ui_state::PendingReaderJump>,
+    /// Cached Reading-View-backed `PaperMarkdown` keyed by `Arc::as_ptr(&doc) as usize`.
+    paper_markdown_cache: Option<(usize, Arc<crate::paper_markdown::PaperMarkdown>)>,
+    /// Doc pointer currently building `PaperMarkdown` on a background thread.
+    paper_markdown_loading_ptr: Option<usize>,
 
     // Live per-page ops (per-page rotations & deleted pages)
     page_order: Vec<usize>,
@@ -2136,7 +2177,11 @@ impl ReaderView {
                 let jump_matches = st_ref
                     .pending_reader_jump
                     .as_ref()
-                    .is_some_and(|(k, _, _)| this.matches_jump_target(k, st_ref));
+                    .is_some_and(|(k, _, _)| this.matches_jump_target(k, st_ref))
+                    || st_ref
+                        .pending_reader_evidence_jump
+                        .as_ref()
+                        .is_some_and(|j| this.matches_jump_target(&j.key, st_ref));
                 let next = ReaderObserveSnapshot::from_state(
                     st_ref,
                     cx.try_global::<ThemeTokens>(),
@@ -2308,8 +2353,14 @@ impl ReaderView {
             scroll_cooldown_task: None,
             nav_back: Vec::new(),
             nav_forward: Vec::new(),
-            jump_highlight: None,
+            jump_highlight: Vec::new(),
             jump_highlight_gen: 0,
+            evidence_reading_highlight: None,
+            evidence_reading_highlight_gen: 0,
+            pending_evidence_jump: None,
+            pending_evidence_locator: None,
+            paper_markdown_cache: None,
+            paper_markdown_loading_ptr: None,
             page_order: Vec::new(),
             page_rotations: HashMap::new(),
             color_menu_open: false,
@@ -2783,6 +2834,16 @@ impl ReaderView {
                                     }
                                 }
                                 view.analysis_ready = true;
+                                if let Some(pending_loc) = view.pending_evidence_locator.take() {
+                                    let pm = crate::paper_markdown::build_paper_markdown(&enriched_doc);
+                                    let jump = crate::paper_markdown::ReaderJump::from_pending(
+                                        &pending_loc,
+                                        Some(&pm),
+                                    );
+                                    view.apply_evidence_jump_loaded(jump, cx);
+                                } else if let Some(pending_ev) = view.pending_evidence_jump.take() {
+                                    view.apply_evidence_jump_loaded(pending_ev, cx);
+                                }
                                 view.look_for_scanned_pages(cx);
                                 zn_ui_theme::telemetry::trace_mark(
                                     "pdf_analysis_ready",
@@ -3291,7 +3352,9 @@ impl ReaderView {
                                         prebuilt,
                                     );
                                     if view.reading_view {
-                                        if let Some((rp, yf)) = pending_pos {
+                                        if let Some(pending_ev) = view.pending_evidence_jump.take() {
+                                            view.apply_evidence_jump_loaded(pending_ev, cx);
+                                        } else if let Some((rp, yf)) = pending_pos {
                                             let child_idx = view
                                                 .reading_cache
                                                 .borrow()
@@ -3376,9 +3439,223 @@ impl ReaderView {
             .is_some_and(|t| t.item_key == target_key)
     }
 
+    /// Jump to resolved citation evidence in whichever view (page view or Reading View) is
+    /// currently active, without switching views or opening the Find box.
+    ///
+    /// When the document is not yet loaded, the jump is queued on `AppState` and runs
+    /// automatically once the document finishes loading.
+    pub fn jump_to_evidence(
+        &mut self,
+        jump: crate::paper_markdown::ReaderJump,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.doc.is_none() {
+            let pending = jump.to_pending(self.attachment_key.clone());
+            self.pending_evidence_jump = Some(jump);
+            self.state.update(cx, |st, _cx| {
+                st.pending_reader_evidence_jump = Some(pending);
+            });
+            return false;
+        }
+        self.apply_evidence_jump_loaded(jump, cx)
+    }
+
+    fn apply_evidence_jump_loaded(
+        &mut self,
+        jump: crate::paper_markdown::ReaderJump,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(doc) = self.doc.clone() else {
+            self.pending_evidence_jump = Some(jump);
+            return false;
+        };
+        let count = self.page_count();
+        if count == 0 {
+            return false;
+        }
+        self.reset_all_elastic();
+        let target_raw_page = jump
+            .evidence
+            .as_ref()
+            .map(|e| e.page)
+            .unwrap_or(jump.page)
+            .min(doc.page_dims.len().saturating_sub(1));
+
+        if self.reading_view {
+            if self.reading_tier_a_loading {
+                self.pending_evidence_jump = Some(jump);
+                return true;
+            }
+            self.pending_scroll_target = None;
+            self.current_page = self
+                .display_page_for_raw(target_raw_page)
+                .unwrap_or_else(|| target_raw_page.min(count - 1));
+            self.sync_active_page_label(cx);
+
+            self.ensure_reading_figures();
+            self.reading_cache.borrow_mut().ensure_model(
+                &self.title,
+                Some(doc.as_ref()),
+                &self.reading_figures_cache,
+                self.doc_intel.links_by_page.as_slice(),
+            );
+
+            let mut target_child: Option<(usize, f32, Option<(usize, std::ops::Range<usize>)>)> =
+                None;
+            if let Some(ref ev) = jump.evidence {
+                if let Some(ref fk) = ev.figure_key
+                    && let Some(idx) = self.reading_cache.borrow().child_for_figure_key(fk)
+                {
+                    target_child = Some((idx, 0.0, None));
+                }
+                if target_child.is_none() && !ev.words.is_empty() {
+                    let word_pairs: Vec<(u32, u32)> = ev
+                        .words
+                        .iter()
+                        .map(|w| (w.page_index, w.word_index))
+                        .collect();
+                    if let Some(t) = self.reading_cache.borrow().word_span_for_refs(&word_pairs) {
+                        target_child = Some((t.child_index, t.intra_frac, t.active_span));
+                    }
+                }
+                if target_child.is_none() && !ev.quote.trim().is_empty() {
+                    let snip = ev.quote.trim().to_owned();
+                    let synthetic = SearchMatch {
+                        page: target_raw_page,
+                        rects: ev.rect.into_iter().collect(),
+                        snippet_match: 0..snip.len(),
+                        snippet: snip,
+                        word_range: None,
+                    };
+                    if let Some(t) = self
+                        .reading_cache
+                        .borrow()
+                        .resolve_search_match(&synthetic)
+                    {
+                        target_child = Some((t.child_index, t.intra_frac, t.active_span));
+                    }
+                }
+                if target_child.is_none() {
+                    let y_frac = ev.rect.map(|r| r.y).unwrap_or(0.0);
+                    if let Some(idx) = self
+                        .reading_cache
+                        .borrow()
+                        .child_for_pdf_position(target_raw_page, y_frac)
+                    {
+                        target_child = Some((idx, 0.0, None));
+                    }
+                }
+            } else if let Some(idx) = self
+                .reading_cache
+                .borrow()
+                .child_for_pdf_position(target_raw_page, 0.0)
+            {
+                target_child = Some((idx, 0.0, None));
+            }
+
+            if let Some((child_idx, intra_frac, active_span)) = target_child {
+                if let Some(new_y) = request_reading_child_jump_at(
+                    &self.reading_ref_bounds,
+                    &self.reading_scroll,
+                    child_idx,
+                    intra_frac,
+                    false,
+                ) {
+                    self.last_scroll_y = new_y;
+                }
+                self.evidence_reading_highlight = active_span;
+                if self.evidence_reading_highlight.is_some() {
+                    self.evidence_reading_highlight_gen =
+                        self.evidence_reading_highlight_gen.wrapping_add(1);
+                    let gen_at_start = self.evidence_reading_highlight_gen;
+                    cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(3200))
+                            .await;
+                        let _ = this.update(cx, |view, cx| {
+                            if view.evidence_reading_highlight_gen == gen_at_start
+                                && view.evidence_reading_highlight.is_some()
+                            {
+                                view.evidence_reading_highlight = None;
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            }
+            cx.notify();
+            return true;
+        }
+
+        // Page view: scroll to passage/figure/table and flash amber jump highlight without Find box.
+        let marks = jump
+            .evidence
+            .as_ref()
+            .map(|ev| evidence_marks(&doc, ev, target_raw_page))
+            .unwrap_or_default();
+        let y_frac = marks
+            .iter()
+            .find(|(page, _)| *page == target_raw_page)
+            .map_or(0.0, |(_, r)| (r.y - 0.16).clamp(0.0, 0.88));
+        self.go_to_page_at(target_raw_page, y_frac, cx);
+        self.jump_highlight = marks;
+        if !self.jump_highlight.is_empty() {
+            self.jump_highlight_gen = self.jump_highlight_gen.wrapping_add(1);
+            let gen_at_start = self.jump_highlight_gen;
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(3200))
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    if view.jump_highlight_gen == gen_at_start && !view.jump_highlight.is_empty() {
+                        view.jump_highlight.clear();
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+        true
+    }
+
     fn apply_pending_reader_jump(&mut self, cx: &mut Context<Self>) -> bool {
         if self.doc.is_none() {
             return false;
+        }
+        let evidence_jump = self.state.update(cx, |st, _cx| {
+            let matches = st
+                .pending_reader_evidence_jump
+                .as_ref()
+                .is_some_and(|j| self.matches_jump_target(&j.key, st));
+            if matches {
+                st.pending_reader_evidence_jump.take()
+            } else {
+                None
+            }
+        });
+        if let Some(pending) = evidence_jump {
+            let Some(doc) = self.doc.clone() else {
+                return false;
+            };
+            let needs_words = pending
+                .locator
+                .as_deref()
+                .is_some_and(|l| !l.starts_with("p="))
+                && pending.words.is_empty()
+                && pending.rect.is_none();
+            if needs_words && !self.analysis_ready && doc.page_words.iter().all(Vec::is_empty) {
+                self.pending_evidence_locator = Some(pending);
+                return true;
+            }
+            let jump = if pending.locator.is_some() {
+                let pm = crate::paper_markdown::build_paper_markdown(&doc);
+                crate::paper_markdown::ReaderJump::from_pending(&pending, Some(&pm))
+            } else {
+                crate::paper_markdown::ReaderJump::from_pending(&pending, None)
+            };
+            return self.apply_evidence_jump_loaded(jump, cx);
         }
         let jump = self.state.update(cx, |st, _cx| {
             let matches = st
@@ -4956,6 +5233,11 @@ impl ReaderView {
             AnnotationPopupAction::ExportAreaPng(id) => {
                 self.export_area_annotation_png(id, cx);
             }
+            AnnotationPopupAction::AskAi(id) => {
+                self.ask_ai_from_annotation(&id, cx);
+                self.selected_annotation_id = None;
+                cx.notify();
+            }
             AnnotationPopupAction::Delete(id) => {
                 if self.selected_annotation_id.as_deref() == Some(id.as_str()) {
                     self.selected_annotation_id = None;
@@ -6361,7 +6643,7 @@ impl ReaderView {
         self.reading_view = false;
         let y = entry.rect.map(|r| r.y).unwrap_or(0.0);
         self.go_to_page_at(page, (y - 0.12).clamp(0.0, 0.92), cx);
-        self.jump_highlight = entry.rect.map(|r| (page, r));
+        self.jump_highlight = entry.rect.map(|r| (page, r)).into_iter().collect();
         self.jump_highlight_gen = self.jump_highlight_gen.wrapping_add(1);
         let gen_at_start = self.jump_highlight_gen;
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
@@ -6369,8 +6651,8 @@ impl ReaderView {
                 .timer(std::time::Duration::from_millis(2600))
                 .await;
             let _ = this.update(cx, |view, cx| {
-                if view.jump_highlight_gen == gen_at_start && view.jump_highlight.is_some() {
-                    view.jump_highlight = None;
+                if view.jump_highlight_gen == gen_at_start && !view.jump_highlight.is_empty() {
+                    view.jump_highlight.clear();
                     cx.notify();
                 }
             });
@@ -6471,7 +6753,7 @@ impl ReaderView {
 
     fn restore_nav_location(&mut self, loc: NavLocation, cx: &mut Context<Self>) {
         self.reset_all_elastic();
-        self.jump_highlight = None;
+        self.jump_highlight.clear();
         if self.reading_view != loc.reading_view {
             self.clear_selection(cx);
         }
@@ -6908,7 +7190,31 @@ impl ReaderView {
     /// Test hook: whether a bibliography entry is currently highlighted, and on which page.
     #[doc(hidden)]
     pub fn jump_highlight_page_for_test(&self) -> Option<usize> {
-        self.jump_highlight.map(|(p, _)| p)
+        self.jump_highlight.first().map(|(p, _)| *p)
+    }
+
+    /// Test hook: active Reading View evidence highlight `(span_slot, byte_range)`.
+    #[doc(hidden)]
+    pub fn evidence_reading_highlight_for_test(&self) -> Option<(usize, std::ops::Range<usize>)> {
+        self.evidence_reading_highlight.clone()
+    }
+
+    /// Test hook: whether Reading View is currently active.
+    #[doc(hidden)]
+    pub fn reading_view_for_test(&self) -> bool {
+        self.reading_view
+    }
+
+    /// Test hook: directly toggle Reading View flag without switching through UI chrome.
+    #[doc(hidden)]
+    pub fn set_reading_view_for_test(&mut self, on: bool) {
+        self.reading_view = on;
+    }
+
+    /// Test hook: whether the Find box is open.
+    #[doc(hidden)]
+    pub fn find_open_for_test(&self) -> bool {
+        self.find_open
     }
 
     /// Test hook: whether the "Back" pill is available.
@@ -7302,6 +7608,25 @@ impl ReaderView {
                 rows,
             } => {
                 self.open_reading_table(label, caption, page_index, headers, rows, cx);
+            }
+            ReadingViewAction::AskAiFigure {
+                label,
+                caption,
+                page_index,
+            } => {
+                self.ask_ai_from_figure(&label, &caption, page_index, cx);
+            }
+            ReadingViewAction::AskAiTable {
+                label,
+                caption,
+                page_index,
+                headers,
+                rows,
+            } => {
+                self.ask_ai_from_table(label.as_deref(), &caption, page_index, &headers, &rows, cx);
+            }
+            ReadingViewAction::AskAiSection { title, page_index } => {
+                self.ask_ai_from_section(&title, page_index, cx);
             }
             ReadingViewAction::ZoomLightbox(factor) => {
                 self.lightbox_zoom_by(factor, cx);
@@ -9069,6 +9394,7 @@ impl ReaderView {
 
         let comment_open = self.selection_comment_open;
         let has_sel_text = !sel.is_note_pin && !sel.text.trim().is_empty();
+        let ai_chat_enabled = self.state.read(cx).ai_chat.enabled;
         let cite_quote = sel.text.trim().to_owned();
         let cite_page_idx = sel.page_index;
         let cite_hover_bg = theme.primary_soft;
@@ -9143,6 +9469,36 @@ impl ReaderView {
                                 .text_color(theme.primary_deep)
                                 .whitespace_nowrap()
                                 .child("Cite"),
+                        ),
+                )
+            })
+            .when(has_sel_text && ai_chat_enabled, |row| {
+                row.child(
+                    div()
+                        .id("reader-float-ask-ai")
+                        .debug_selector(|| "reader-float-ask-ai".into())
+                        .flex()
+                        .flex_none()
+                        .h(px(24.))
+                        .items_center()
+                        .gap(px(4.))
+                        .px(px(7.))
+                        .rounded(px(theme.radius_sm))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(cite_hover_bg))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.ask_ai_from_selection(cx);
+                            this.clear_selection(cx);
+                        }))
+                        .child(icon("sparkles", 12., theme.primary))
+                        .child(
+                            div()
+                                .text_size(px(11. * theme.scale))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.primary_deep)
+                                .whitespace_nowrap()
+                                .child("Ask AI"),
                         ),
                 )
             })
@@ -10005,13 +10361,25 @@ impl ReaderObserveSnapshot {
             h.finish()
         });
         let pending_jump_hash = if jump_matches {
-            st.pending_reader_jump.as_ref().map(|(k, p, q)| {
-                let mut h = DefaultHasher::new();
+            let mut h = DefaultHasher::new();
+            let mut any = false;
+            if let Some((k, p, q)) = st.pending_reader_jump.as_ref() {
+                any = true;
+                0u8.hash(&mut h);
                 k.hash(&mut h);
                 p.hash(&mut h);
                 q.hash(&mut h);
-                h.finish()
-            })
+            }
+            if let Some(j) = st.pending_reader_evidence_jump.as_ref() {
+                any = true;
+                1u8.hash(&mut h);
+                j.key.hash(&mut h);
+                j.page.hash(&mut h);
+                j.locator.hash(&mut h);
+                j.quote.hash(&mut h);
+                j.figure_key.hash(&mut h);
+            }
+            any.then(|| h.finish())
         } else {
             None
         };
@@ -10044,6 +10412,510 @@ impl ReaderObserveSnapshot {
             items_sig,
         }
     }
+}
+
+impl ReaderView {
+    // -------------------------------------------------------------------------------------------
+    // Reader -> AI Chat quotes ("Ask AI", only active while `state.ai_chat.enabled` is true)
+    // -------------------------------------------------------------------------------------------
+
+    fn item_key_for_chat(&self, cx: &App) -> String {
+        self.state
+            .read(cx)
+            .reader_tabs
+            .iter()
+            .find(|t| t.id == self.attachment_key)
+            .map(|t| t.item_key.clone())
+            .filter(|k| !k.is_empty())
+            .unwrap_or_else(|| self.attachment_key.clone())
+    }
+
+    fn ensure_paper_markdown_background(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<Arc<crate::paper_markdown::PaperMarkdown>> {
+        let doc = self.doc.clone()?;
+        let ptr = Arc::as_ptr(&doc) as usize;
+        if let Some((cached_ptr, pm)) = &self.paper_markdown_cache
+            && *cached_ptr == ptr
+        {
+            return Some(Arc::clone(pm));
+        }
+        if self.paper_markdown_loading_ptr != Some(ptr) {
+            self.paper_markdown_loading_ptr = Some(ptr);
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let built = cx
+                    .background_executor()
+                    .spawn(async move {
+                        Arc::new(crate::paper_markdown::build_paper_markdown(&doc))
+                    })
+                    .await;
+                let _ = this.update(cx, |view, _cx| {
+                    if view.paper_markdown_loading_ptr == Some(ptr) {
+                        view.paper_markdown_loading_ptr = None;
+                    }
+                    if view
+                        .doc
+                        .as_ref()
+                        .is_some_and(|d| Arc::as_ptr(d) as usize == ptr)
+                    {
+                        view.paper_markdown_cache = Some((ptr, built));
+                    }
+                });
+            })
+            .detach();
+        }
+        None
+    }
+
+    fn send_chat_quote_if_enabled(
+        &self,
+        quote: zn_ui_state::ChatQuote,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.update(cx, |st, cx| {
+            if st.ai_chat.enabled {
+                st.send_to_chat(quote, cx);
+            }
+        });
+    }
+
+    pub(crate) fn ask_ai_from_selection(&mut self, cx: &mut Context<Self>) {
+        if !self.state.read(cx).ai_chat.enabled {
+            return;
+        }
+        let Some(doc) = self.doc.clone() else {
+            return;
+        };
+        let pm = self.ensure_paper_markdown_background(cx);
+        let item_key = self.item_key_for_chat(cx);
+
+        let (page, word_pairs, raw_text) = if self.reading_view {
+            let Some(sel) = self.reading_selection.clone() else {
+                return;
+            };
+            let blocks = self.reading_text_blocks.borrow().clone();
+            let Some((_sel_page, text)) = sel.extract_text(&blocks) else {
+                return;
+            };
+            if text.trim().is_empty() {
+                return;
+            }
+            let prov = self.reading_cache.borrow().pdf_provenance_for_selection(
+                &sel,
+                &blocks,
+                |p| doc.page_words.get(p).map(Vec::as_slice),
+            );
+            match prov {
+                Some((pg, _rects, pairs)) => (pg, pairs, text),
+                None => (
+                    self.selection
+                        .as_ref()
+                        .map(|s| s.page_index)
+                        .unwrap_or(self.current_page),
+                    Vec::new(),
+                    text,
+                ),
+            }
+        } else {
+            let Some(sel) = self.selection.clone() else {
+                return;
+            };
+            let text = sel.text.trim().to_owned();
+            if text.is_empty() {
+                return;
+            }
+            let pairs = words_overlapping_rects(&doc, sel.page_index, &sel.rects);
+            (sel.page_index, pairs, text)
+        };
+
+        let (locator, section) = pm
+            .as_deref()
+            .and_then(|pm| locator_for_word_pairs(pm, &word_pairs))
+            .map(|(loc, sec)| (Some(loc), sec))
+            .unwrap_or_else(|| (Some(format!("p={}", page + 1)), None));
+
+        self.send_chat_quote_if_enabled(
+            zn_ui_state::ChatQuote {
+                item_key,
+                attachment_key: self.attachment_key.clone(),
+                kind: zn_ui_state::ChatQuoteKind::Text,
+                locator,
+                page,
+                page_label: (page + 1).to_string(),
+                section,
+                text: truncate_chat_quote_text(&raw_text),
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn ask_ai_from_annotation(&mut self, ann_id: &str, cx: &mut Context<Self>) {
+        if !self.state.read(cx).ai_chat.enabled {
+            return;
+        }
+        let Some(ann) = self.annotations.iter().find(|a| a.id == ann_id).cloned() else {
+            return;
+        };
+        let pm = self.ensure_paper_markdown_background(cx);
+        let item_key = self.item_key_for_chat(cx);
+        let page = ann.page_index;
+        let is_area = crate::annotation_popup::is_area_annotation(&ann.annotation_type);
+
+        if is_area {
+            let text = (!ann.comment.trim().is_empty())
+                .then_some(ann.comment.as_str())
+                .or_else(|| ann.text.as_deref().filter(|s| !s.trim().is_empty()))
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("Selected area on p. {}", page + 1));
+            self.send_chat_quote_if_enabled(
+                zn_ui_state::ChatQuote {
+                    item_key,
+                    attachment_key: self.attachment_key.clone(),
+                    kind: zn_ui_state::ChatQuoteKind::Area,
+                    locator: Some(format!("p={}", page + 1)),
+                    page,
+                    page_label: (page + 1).to_string(),
+                    section: None,
+                    text: truncate_chat_quote_text(&text),
+                },
+                cx,
+            );
+            return;
+        }
+
+        let word_pairs = self
+            .doc
+            .as_deref()
+            .map(|doc| words_overlapping_rects(doc, page, &ann.rects))
+            .unwrap_or_default();
+        let (locator, section) = pm
+            .as_deref()
+            .and_then(|pm| locator_for_word_pairs(pm, &word_pairs))
+            .map(|(loc, sec)| (Some(loc), sec))
+            .unwrap_or_else(|| (Some(format!("p={}", page + 1)), None));
+        let text = ann
+            .text
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| (!ann.comment.trim().is_empty()).then_some(ann.comment.as_str()))
+            .unwrap_or_default();
+        self.send_chat_quote_if_enabled(
+            zn_ui_state::ChatQuote {
+                item_key,
+                attachment_key: self.attachment_key.clone(),
+                kind: zn_ui_state::ChatQuoteKind::Text,
+                locator,
+                page,
+                page_label: (page + 1).to_string(),
+                section,
+                text: truncate_chat_quote_text(text),
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn ask_ai_from_figure(
+        &mut self,
+        label: &str,
+        caption: &str,
+        page_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.state.read(cx).ai_chat.enabled {
+            return;
+        }
+        let item_key = self.item_key_for_chat(cx);
+        let locator = crate::reading_view::canonical_figure_key(label)
+            .and_then(|k| figure_key_to_locator(&k))
+            .unwrap_or_else(|| format!("p={}", page_index + 1));
+        let text = if caption.trim().is_empty() {
+            format!("[{label}]")
+        } else {
+            format!("[{label}] {}", caption.trim())
+        };
+        let is_table = locator.starts_with("tbl=");
+        self.send_chat_quote_if_enabled(
+            zn_ui_state::ChatQuote {
+                item_key,
+                attachment_key: self.attachment_key.clone(),
+                kind: if is_table {
+                    zn_ui_state::ChatQuoteKind::Table
+                } else {
+                    zn_ui_state::ChatQuoteKind::Figure
+                },
+                locator: Some(locator),
+                page: page_index,
+                page_label: (page_index + 1).to_string(),
+                section: None,
+                text: truncate_chat_quote_text(&text),
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn ask_ai_from_table(
+        &mut self,
+        label: Option<&str>,
+        caption: &str,
+        page_index: usize,
+        headers: &[String],
+        rows: &[Vec<String>],
+        cx: &mut Context<Self>,
+    ) {
+        if !self.state.read(cx).ai_chat.enabled {
+            return;
+        }
+        let item_key = self.item_key_for_chat(cx);
+        let locator = label
+            .and_then(crate::reading_view::canonical_figure_key)
+            .and_then(|k| figure_key_to_locator(&k))
+            .unwrap_or_else(|| format!("p={}", page_index + 1));
+        let mut md_lines = Vec::new();
+        if let Some(lbl) = label.filter(|s| !s.trim().is_empty()) {
+            if caption.trim().is_empty() {
+                md_lines.push(format!("[{lbl}]"));
+            } else {
+                md_lines.push(format!("[{lbl}] {}", caption.trim()));
+            }
+        } else if !caption.trim().is_empty() {
+            md_lines.push(caption.trim().to_owned());
+        }
+        let col_count = headers
+            .len()
+            .max(rows.iter().map(Vec::len).max().unwrap_or(0));
+        if col_count > 0 {
+            if !headers.is_empty() {
+                let row = (0..col_count)
+                    .map(|i| {
+                        headers
+                            .get(i)
+                            .map(|s| s.trim().replace('|', "\\|"))
+                            .unwrap_or_default()
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                md_lines.push(format!("| {row} |"));
+                let sep = std::iter::repeat_n("---", col_count)
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                md_lines.push(format!("| {sep} |"));
+            }
+            for r in rows {
+                let row = (0..col_count)
+                    .map(|i| {
+                        r.get(i)
+                            .map(|s| s.trim().replace('|', "\\|"))
+                            .unwrap_or_default()
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                md_lines.push(format!("| {row} |"));
+            }
+        }
+        self.send_chat_quote_if_enabled(
+            zn_ui_state::ChatQuote {
+                item_key,
+                attachment_key: self.attachment_key.clone(),
+                kind: zn_ui_state::ChatQuoteKind::Table,
+                locator: Some(locator),
+                page: page_index,
+                page_label: (page_index + 1).to_string(),
+                section: None,
+                text: truncate_chat_quote_text(&md_lines.join("\n")),
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn ask_ai_from_section(
+        &mut self,
+        title: &str,
+        page_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.state.read(cx).ai_chat.enabled {
+            return;
+        }
+        let pm = self.ensure_paper_markdown_background(cx);
+        let item_key = self.item_key_for_chat(cx);
+        let needle = title.trim().to_ascii_lowercase();
+        let (locator, page, text) = if let Some((s, pm_ref)) = pm.as_deref().and_then(|pm| {
+            pm.sections
+                .iter()
+                .find(|s| s.title.trim().to_ascii_lowercase() == needle)
+                .map(|s| (s.clone(), pm))
+        }) {
+            let body = pm_ref
+                .lines
+                .iter()
+                .filter(|l| l.number >= s.start_line && l.number <= s.end_line)
+                .map(|l| l.markdown.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let loc = if s.start_line == s.end_line {
+                format!("L{}", s.start_line)
+            } else {
+                format!("L{}-L{}", s.start_line, s.end_line)
+            };
+            (Some(loc), s.page_index, body)
+        } else {
+            (
+                Some(format!("p={}", page_index + 1)),
+                page_index,
+                title.trim().to_owned(),
+            )
+        };
+        self.send_chat_quote_if_enabled(
+            zn_ui_state::ChatQuote {
+                item_key,
+                attachment_key: self.attachment_key.clone(),
+                kind: zn_ui_state::ChatQuoteKind::Text,
+                locator,
+                page,
+                page_label: (page + 1).to_string(),
+                section: Some(title.trim().to_owned()),
+                text: truncate_chat_quote_text(&text),
+            },
+            cx,
+        );
+    }
+}
+
+const MAX_CHAT_QUOTE_CHARS: usize = 4_000;
+
+fn truncate_chat_quote_text(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= MAX_CHAT_QUOTE_CHARS {
+        return trimmed.to_owned();
+    }
+    let mut out: String = trimmed.chars().take(MAX_CHAT_QUOTE_CHARS).collect();
+    out.push('…');
+    out
+}
+
+fn figure_key_to_locator(canonical_key: &str) -> Option<String> {
+    let (kind, num) = canonical_key.split_once(' ')?;
+    let prefix = if kind == "table" { "tbl" } else { "fig" };
+    let mut chars = num.chars();
+    let first = chars.next()?;
+    let norm = if matches!(first, 's' | 'S' | 'a' | 'A') {
+        format!("{}{}", first.to_ascii_uppercase(), chars.as_str())
+    } else {
+        num.to_owned()
+    };
+    Some(format!("{prefix}={norm}"))
+}
+
+fn words_overlapping_rects(
+    doc: &PdfDocumentData,
+    page_index: usize,
+    rects: &[NormalizedRect],
+) -> Vec<(usize, usize)> {
+    let Some(words) = doc.page_words.get(page_index) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (w_idx, w) in words.iter().enumerate() {
+        let cx = w.x + w.w * 0.5;
+        let cy = w.y + w.h * 0.5;
+        if rects.iter().any(|r| {
+            cx >= r.x - 0.004
+                && cx <= r.x + r.w + 0.004
+                && cy >= r.y - 0.004
+                && cy <= r.y + r.h + 0.004
+        }) {
+            out.push((page_index, w_idx));
+        }
+    }
+    out
+}
+
+fn locator_for_word_pairs(
+    pm: &crate::paper_markdown::PaperMarkdown,
+    pairs: &[(usize, usize)],
+) -> Option<(String, Option<String>)> {
+    if pairs.is_empty() {
+        return None;
+    }
+    let wanted: std::collections::HashSet<(u32, u32)> = pairs
+        .iter()
+        .map(|&(p, w)| (p as u32, w as u32))
+        .collect();
+    let mut first: Option<&crate::paper_markdown::PaperLine> = None;
+    let mut last: Option<&crate::paper_markdown::PaperLine> = None;
+    for line in &pm.lines {
+        if line
+            .words
+            .iter()
+            .any(|wr| wanted.contains(&(wr.page_index, wr.word_index)))
+        {
+            if first.is_none() {
+                first = Some(line);
+            }
+            last = Some(line);
+        }
+    }
+    let (f, l) = (first?, last?);
+    let loc = if f.number == l.number {
+        format!("L{}", f.number)
+    } else {
+        format!("L{}-L{}", f.number, l.number)
+    };
+    Some((loc, f.section.clone()))
+}
+
+fn find_quote_rect_on_page(page_words: &[TextWord], quote: &str) -> Option<NormalizedRect> {
+    let target_words: Vec<String> = quote
+        .split_whitespace()
+        .take(8)
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_alphanumeric())
+                .to_ascii_lowercase()
+        })
+        .filter(|w| !w.is_empty())
+        .collect();
+    if target_words.is_empty() {
+        return None;
+    }
+    let norm_page: Vec<String> = page_words
+        .iter()
+        .map(|w| {
+            w.text
+                .trim_matches(|c: char| !c.is_alphanumeric())
+                .to_ascii_lowercase()
+        })
+        .collect();
+    let max_start = norm_page.len().checked_sub(target_words.len())?;
+    for start in 0..=max_start {
+        if norm_page[start..start + target_words.len()] == target_words[..] {
+            let mut acc: Option<NormalizedRect> = None;
+            for w in &page_words[start..start + target_words.len()] {
+                acc = Some(match acc {
+                    None => NormalizedRect {
+                        x: w.x,
+                        y: w.y,
+                        w: w.w,
+                        h: w.h,
+                    },
+                    Some(prev) => {
+                        let x0 = prev.x.min(w.x);
+                        let y0 = prev.y.min(w.y);
+                        let x1 = (prev.x + prev.w).max(w.x + w.w);
+                        let y1 = (prev.y + prev.h).max(w.y + w.h);
+                        NormalizedRect {
+                            x: x0,
+                            y: y0,
+                            w: (x1 - x0).max(0.0),
+                            h: (y1 - y0).max(0.0),
+                        }
+                    }
+                });
+            }
+            return acc;
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -10960,5 +11832,418 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod evidence_jump_tests {
+    use super::*;
+    use crate::paper_markdown::{build_paper_markdown, ReaderJump};
+    use crate::pdf_engine::register_memory_pdf;
+    use gpui::{size, TestAppContext};
+
+    fn synthetic_text_pdf(pages: usize) -> Vec<u8> {
+        let mut bodies: Vec<Vec<u8>> = Vec::new();
+        let kids: Vec<String> = (0..pages).map(|i| format!("{} 0 R", 4 + 2 * i)).collect();
+        bodies.push(b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
+        bodies.push(
+            format!(
+                "<< /Type /Pages /Kids [ {} ] /Count {pages} >>",
+                kids.join(" ")
+            )
+            .into_bytes(),
+        );
+        bodies.push(
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+                .to_vec(),
+        );
+        for i in 0..pages {
+            let n = i + 1;
+            let content = format!(
+                "BT /F1 12 Tf 72 700 Td (Unique phrase on page {n} for citation jump testing.) Tj \
+                 0 -18 Td (Second sentence on page {n} confirms the quote.) Tj ET"
+            );
+            bodies.push(
+                format!(
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+                     /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>",
+                    5 + 2 * i
+                )
+                .into_bytes(),
+            );
+            bodies.push(
+                format!(
+                    "<< /Length {} >>\nstream\n{content}\nendstream",
+                    content.len()
+                )
+                .into_bytes(),
+            );
+        }
+        let mut out: Vec<u8> = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (k, body) in bodies.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n", k + 1).as_bytes());
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+        let xref = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n", bodies.len() + 1).as_bytes());
+        out.extend_from_slice(b"0000000000 65535 f \n");
+        for offset in &offsets {
+            out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                bodies.len() + 1
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    fn wait_for_ready(cx: &mut gpui::VisualTestContext, reader: &Entity<ReaderView>) {
+        for _ in 0..80 {
+            cx.run_until_parked();
+            if cx.read(|cx| reader.read(cx).is_ready_for_test()) {
+                return;
+            }
+            cx.executor().advance_clock(std::time::Duration::from_millis(50));
+        }
+        panic!("ReaderView did not finish loading synthetic PDF");
+    }
+
+    fn wait_for_analysis(cx: &mut gpui::VisualTestContext, reader: &Entity<ReaderView>) {
+        for _ in 0..80 {
+            cx.run_until_parked();
+            if cx.read(|cx| reader.read(cx).analysis_ready) {
+                return;
+            }
+            cx.executor().advance_clock(std::time::Duration::from_millis(50));
+        }
+    }
+
+    #[gpui::test]
+    fn evidence_jump_in_page_view_highlights_without_find_or_view_switch(cx: &mut TestAppContext) {
+        let path = "mem://ev-jump-page.pdf".to_owned();
+        let bytes = synthetic_text_pdf(4);
+        register_memory_pdf(&path, bytes.clone());
+        cx.executor().allow_parking();
+        let app_state =
+            AppState::open(Some(":memory:".to_owned()), false).expect("open in-memory db");
+        cx.update(|cx| cx.set_global(app_state.build_theme_tokens()));
+        let state = cx.update(|cx| cx.new(|_| app_state));
+        let (reader, vcx) = cx.add_window_view(move |_, cx| {
+            ReaderView::new("ATT_EV_PAGE".to_owned(), "Page PDF".to_owned(), Some(path), state, cx)
+        });
+        vcx.simulate_resize(size(px(1200.0), px(800.0)));
+        wait_for_ready(vcx, &reader);
+        wait_for_analysis(vcx, &reader);
+
+        let jumped = vcx.update(|_, cx| {
+            reader.update(cx, |view, cx| {
+                let doc = view.doc.clone().expect("doc loaded");
+                let pm = build_paper_markdown(&doc);
+                let line = pm
+                    .lines
+                    .iter()
+                    .find(|l| l.page_index == 2 && l.text.contains("Unique phrase on page 3"))
+                    .expect("line on page 3");
+                let ev = pm.resolve(&format!("L{}", line.number)).expect("resolve line");
+                // Only the cited words are marked, not their whole paragraph.
+                let words = &doc.page_words[2];
+                let cited: Vec<usize> = line.words.iter().map(|w| w.word_index as usize).collect();
+                let marks = evidence_marks(&doc, &ev, 2);
+                let marked = |w: &TextWord| {
+                    let (x, y) = (w.x + w.w / 2.0, w.y + w.h / 2.0);
+                    marks.iter().any(|(_, r)| {
+                        x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h
+                    })
+                };
+                for (i, word) in words.iter().enumerate() {
+                    assert_eq!(marked(word), cited.contains(&i), "word {:?}", word.text);
+                }
+                assert!(!view.reading_view_for_test());
+                view.jump_to_evidence(ReaderJump::from_evidence(ev), cx)
+            })
+        });
+        assert!(jumped);
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            let v = reader.read(cx);
+            assert!(!v.reading_view_for_test(), "must not switch view");
+            assert!(!v.find_open_for_test(), "must not open Find box");
+            assert_eq!(v.current_page_for_test(), 2);
+            assert_eq!(v.jump_highlight_page_for_test(), Some(2));
+        });
+    }
+
+    #[gpui::test]
+    fn evidence_jump_in_reading_view_highlights_without_find_or_view_switch(cx: &mut TestAppContext) {
+        let path = "mem://ev-jump-reading.pdf".to_owned();
+        register_memory_pdf(&path, synthetic_text_pdf(4));
+        cx.executor().allow_parking();
+        let app_state =
+            AppState::open(Some(":memory:".to_owned()), false).expect("open in-memory db");
+        cx.update(|cx| cx.set_global(app_state.build_theme_tokens()));
+        let state = cx.update(|cx| cx.new(|_| app_state));
+        let (reader, vcx) = cx.add_window_view(move |_, cx| {
+            ReaderView::new(
+                "ATT_EV_READ".to_owned(),
+                "Reading PDF".to_owned(),
+                Some(path),
+                state,
+                cx,
+            )
+        });
+        vcx.simulate_resize(size(px(1200.0), px(800.0)));
+        wait_for_ready(vcx, &reader);
+        wait_for_analysis(vcx, &reader);
+
+        let jumped = vcx.update(|_, cx| {
+            reader.update(cx, |view, cx| {
+                view.set_reading_view_for_test(true);
+                let doc = view.doc.clone().expect("doc loaded");
+                let pm = build_paper_markdown(&doc);
+                let line = pm
+                    .lines
+                    .iter()
+                    .find(|l| l.page_index == 3 && l.text.contains("Unique phrase on page 4"))
+                    .expect("line on page 4");
+                let ev = pm.resolve(&format!("L{}", line.number)).expect("resolve line");
+                view.jump_to_evidence(ReaderJump::from_evidence(ev), cx)
+            })
+        });
+        assert!(jumped);
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            let v = reader.read(cx);
+            assert!(v.reading_view_for_test(), "must stay in Reading View");
+            assert!(!v.find_open_for_test(), "must not open Find box");
+            assert_eq!(v.current_page_for_test(), 3);
+            assert!(
+                v.evidence_reading_highlight_for_test().is_some(),
+                "expected active Reading View evidence highlight"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn evidence_jump_before_doc_load_waits_and_applies_page_and_highlight(cx: &mut TestAppContext) {
+        let path = "mem://ev-jump-pending.pdf".to_owned();
+        register_memory_pdf(&path, synthetic_text_pdf(4));
+        cx.executor().allow_parking();
+        let mut app_state =
+            AppState::open(Some(":memory:".to_owned()), false).expect("open in-memory db");
+        app_state.pending_reader_evidence_jump = Some(zn_ui_state::PendingReaderJump {
+            key: "ATT_EV_WAIT".to_owned(),
+            page: 2,
+            locator: Some("p=3".to_owned()),
+            quote: Some("Unique phrase on page 3".to_owned()),
+            figure_key: None,
+            block_index: None,
+            line_range: None,
+            words: Vec::new(),
+            rect: None,
+            short_label: Some("p. 3".to_owned()),
+        });
+        cx.update(|cx| cx.set_global(app_state.build_theme_tokens()));
+        let state = cx.update(|cx| cx.new(|_| app_state));
+        let (reader, vcx) = cx.add_window_view(move |_, cx| {
+            ReaderView::new(
+                "ATT_EV_WAIT".to_owned(),
+                "Pending PDF".to_owned(),
+                Some(path),
+                state,
+                cx,
+            )
+        });
+        vcx.simulate_resize(size(px(1200.0), px(800.0)));
+        wait_for_ready(vcx, &reader);
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            let v = reader.read(cx);
+            assert!(!v.find_open_for_test(), "must not open Find box");
+            assert_eq!(v.current_page_for_test(), 2);
+        });
+    }
+
+    #[gpui::test]
+    fn pending_reader_jump_before_open_preserves_page(cx: &mut TestAppContext) {
+        let path = "mem://legacy-jump-pending.pdf".to_owned();
+        register_memory_pdf(&path, synthetic_text_pdf(4));
+        cx.executor().allow_parking();
+        let mut app_state =
+            AppState::open(Some(":memory:".to_owned()), false).expect("open in-memory db");
+        app_state.pending_reader_jump = Some(("ATT_LEG_WAIT".to_owned(), 3, None));
+        cx.update(|cx| cx.set_global(app_state.build_theme_tokens()));
+        let state = cx.update(|cx| cx.new(|_| app_state));
+        let (reader, vcx) = cx.add_window_view(move |_, cx| {
+            ReaderView::new(
+                "ATT_LEG_WAIT".to_owned(),
+                "Legacy Jump PDF".to_owned(),
+                Some(path),
+                state,
+                cx,
+            )
+        });
+        vcx.simulate_resize(size(px(1200.0), px(800.0)));
+        wait_for_ready(vcx, &reader);
+        vcx.run_until_parked();
+        vcx.read(|cx| {
+            let v = reader.read(cx);
+            assert_eq!(v.current_page_for_test(), 3);
+        });
+    }
+
+    #[gpui::test]
+    fn ask_ai_is_noop_when_ai_chat_is_disabled(cx: &mut TestAppContext) {
+        let path = "mem://ask-ai-off.pdf".to_owned();
+        register_memory_pdf(&path, synthetic_text_pdf(2));
+        cx.executor().allow_parking();
+        let app_state =
+            AppState::open(Some(":memory:".to_owned()), false).expect("open in-memory db");
+        assert!(!app_state.ai_chat.enabled);
+        cx.update(|cx| cx.set_global(app_state.build_theme_tokens()));
+        let state = cx.update(|cx| cx.new(|_| app_state));
+        let (reader, vcx) = cx.add_window_view(move |_, cx| {
+            ReaderView::new(
+                "ATT_AI_OFF".to_owned(),
+                "AI Off PDF".to_owned(),
+                Some(path),
+                state.clone(),
+                cx,
+            )
+        });
+        vcx.simulate_resize(size(px(1200.0), px(800.0)));
+        wait_for_ready(vcx, &reader);
+        wait_for_analysis(vcx, &reader);
+
+        vcx.update(|_, cx| {
+            reader.update(cx, |view, cx| {
+                view.ask_ai_from_figure("Figure 2", "Caption", 0, cx);
+                view.ask_ai_from_table(Some("Table 1"), "Cap", 0, &[], &[], cx);
+                view.ask_ai_from_section("Intro", 0, cx);
+                assert!(view.state.read(cx).pending_chat_quotes.is_empty());
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn ask_ai_figure_table_and_repeated_phrase_provenance(cx: &mut TestAppContext) {
+        let mut words = Vec::new();
+        let push = |out: &mut Vec<TextWord>, text: &str, y: f32, line: u32| {
+            let mut x = 0.08f32;
+            for tok in text.split_whitespace() {
+                let w = (tok.len() as f32 * 0.009).max(0.015);
+                out.push(TextWord {
+                    text: tok.to_owned(),
+                    x,
+                    y,
+                    w,
+                    h: 0.014,
+                    line,
+                    vertical: false,
+                });
+                x += w + 0.008;
+            }
+        };
+        // Same phrase appears TWICE in two different paragraphs.
+        push(&mut words, "Repeated phrase appears here.", 0.14, 0);
+        push(&mut words, "Another sentence separates them.", 0.17, 1);
+        push(&mut words, "Repeated phrase appears here.", 0.30, 2);
+        let doc = Arc::new(PdfDocumentData {
+            bytes: Arc::new(Vec::new()),
+            is_demo: true,
+            page_dims: vec![(612.0, 792.0)],
+            page_words: vec![words],
+            page_texts: vec!["Repeated phrase appears here.".to_owned()],
+            outline: Vec::new(),
+            annotations: Vec::new(),
+        });
+        let pm = build_paper_markdown(&doc);
+        let repeated_lines: Vec<_> = pm
+            .lines
+            .iter()
+            .filter(|l| l.text.contains("Repeated phrase"))
+            .collect();
+        assert_eq!(repeated_lines.len(), 2);
+
+        // Selecting the SECOND occurrence by rect resolves to the SECOND line, not the first.
+        let second_rect = NormalizedRect {
+            x: 0.07,
+            y: 0.29,
+            w: 0.60,
+            h: 0.03,
+        };
+        let second_words = words_overlapping_rects(&doc, 0, &[second_rect]);
+        let (loc2, _) = locator_for_word_pairs(&pm, &second_words).expect("loc2");
+        assert_eq!(loc2, format!("L{}", repeated_lines[1].number));
+
+        // Selecting across both occurrences gives a range covering both lines.
+        let span_rect = NormalizedRect {
+            x: 0.07,
+            y: 0.13,
+            w: 0.60,
+            h: 0.20,
+        };
+        let span_words = words_overlapping_rects(&doc, 0, &[span_rect]);
+        let (loc_span, _) = locator_for_word_pairs(&pm, &span_words).expect("loc_span");
+        assert_eq!(
+            loc_span,
+            format!(
+                "L{}-L{}",
+                repeated_lines[0].number, repeated_lines[1].number
+            )
+        );
+
+        // Truncation keeps full line range and ends with ellipsis.
+        let long = "x".repeat(4500);
+        let trunc = truncate_chat_quote_text(&long);
+        assert!(trunc.ends_with('…'));
+        assert_eq!(trunc.chars().count(), 4001);
+
+        // Figure/table actions emit fig=/tbl= when AI chat is enabled.
+        let path = "mem://ask-ai-on.pdf".to_owned();
+        register_memory_pdf(&path, synthetic_text_pdf(2));
+        cx.executor().allow_parking();
+        let mut app_state =
+            AppState::open(Some(":memory:".to_owned()), false).expect("open in-memory db");
+        app_state.ai_chat.enabled = true;
+        cx.update(|cx| cx.set_global(app_state.build_theme_tokens()));
+        let state = cx.update(|cx| cx.new(|_| app_state));
+        let state_for_view = state.clone();
+        let (reader, vcx) = cx.add_window_view(move |_, cx| {
+            ReaderView::new(
+                "ATT_AI_ON".to_owned(),
+                "AI On PDF".to_owned(),
+                Some(path),
+                state_for_view,
+                cx,
+            )
+        });
+        vcx.simulate_resize(size(px(1200.0), px(800.0)));
+        wait_for_ready(vcx, &reader);
+        vcx.update(|_, cx| {
+            reader.update(cx, |view, cx| {
+                view.ask_ai_from_figure("Figure S1", "Extra plot", 1, cx);
+                view.ask_ai_from_table(
+                    Some("Table 1"),
+                    "Metrics",
+                    0,
+                    &["A".to_owned(), "B".to_owned()],
+                    &[vec!["1".to_owned(), "2".to_owned()]],
+                    cx,
+                );
+            });
+        });
+        let quotes = vcx.update(|_, cx| state.update(cx, |st, _| st.take_pending_chat_quotes()));
+        assert_eq!(quotes.len(), 2);
+        assert_eq!(quotes[0].kind, zn_ui_state::ChatQuoteKind::Figure);
+        assert_eq!(quotes[0].locator.as_deref(), Some("fig=S1"));
+        assert_eq!(quotes[1].kind, zn_ui_state::ChatQuoteKind::Table);
+        assert_eq!(quotes[1].locator.as_deref(), Some("tbl=1"));
+        assert!(quotes[1].text.contains("| A | B |"));
     }
 }
