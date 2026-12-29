@@ -1073,12 +1073,11 @@ pub(crate) fn is_double_click(ev: &gpui::ClickEvent) -> bool {
     ev.click_count() % 2 == 0
 }
 
-/// The arrows and the page number at the bottom of a PDF preview. `can` says which of the two arrows moves it, and
+/// The arrows and `label`, the page number, at the bottom of a PDF preview. `can` says which of the two arrows moves it, and
 /// `on_step` gets -1 or 1.
 pub(crate) fn page_arrows(
     id: impl Into<SharedString>,
-    page_idx: usize,
-    total_pages: usize,
+    label: String,
     [can_prev, can_next]: [bool; 2],
     is_compact: bool,
     theme: &ThemeTokens,
@@ -1154,7 +1153,7 @@ pub(crate) fn page_arrows(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
                         .whitespace_nowrap()
-                        .child(format!("{} / {}", page_idx + 1, total_pages)),
+                        .child(label),
                 )
                 .child(
                     div()
@@ -1274,19 +1273,20 @@ fn render_header_preview_stage(
                         let total_pages = doc.sizes.len().max(1);
                         let stage_w = view.attachment_previews.header_stage_w();
                         let viewport_h = view.header_preview_viewport_h();
-                        let lay = HeaderPdfLayout::new(&doc.sizes, stage_w, viewport_h);
+                        let lay = HeaderPdfLayout::new(&doc.sizes, view.header_preview_columns(cx), stage_w, viewport_h);
                         let top = scroll_top(&view.header_preview_scroll);
                         let (first, last) = lay.visible_for_mode(top, expanded);
+                        let pages = lay.pages_of((first, last));
                         view.attachment_previews.set_header_layout(
                             &att.key,
                             LayoutNote {
                                 page_w: lay.sheet_w,
-                                first,
-                                last,
+                                first: pages.start,
+                                last: pages.end,
                                 pages: doc.sizes.len(),
                             },
                         );
-                        let page_idx = view.header_preview_page.min(total_pages - 1);
+                        let row_idx = view.header_preview_row.min(lay.row_count().saturating_sub(1));
 
                         let mut pages_column = div()
                             .flex()
@@ -1299,8 +1299,10 @@ fn render_header_preview_stage(
                             .pb(px(lay.bottom_pad))
                             .child(div().w_full().h(px(lay.offsets[first])).flex_none());
 
-                        for i in first..last {
-                            let page_h = lay.heights[i];
+                        let new_row = || div().flex().flex_none().items_start().w_full().gap(px(HEADER_PREVIEW_PAGE_GAP));
+                        let mut row = new_row();
+                        for i in pages {
+                            let page_h = lay.page_heights[i];
                             let page_img = view.attachment_previews.header_page_image(&att.key, i);
 
                             let sheet_inner: AnyElement = if let Some(rendered) = page_img {
@@ -1383,16 +1385,13 @@ fn render_header_preview_stage(
                                 }))
                                 .child(sheet_inner);
 
+                            row = row.child(page_sheet);
                             let has_next_gap = i + 1 < doc.sizes.len();
-                            pages_column = pages_column.child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .flex_none()
-                                    .w_full()
-                                    .when(has_next_gap, |d| d.pb(px(HEADER_PREVIEW_PAGE_GAP)))
-                                    .child(page_sheet),
-                            );
+                            if (i + 1) % lay.columns == 0 || !has_next_gap {
+                                let full = std::mem::replace(&mut row, new_row());
+                                pages_column = pages_column
+                                    .child(full.when(has_next_gap, |d| d.pb(px(HEADER_PREVIEW_PAGE_GAP))));
+                            }
                         }
 
                         pages_column = pages_column.child(
@@ -1463,7 +1462,7 @@ fn render_header_preview_stage(
                         let expand_hover = theme.card;
                         let expand_sz = if is_compact { 22.0 } else { 26.0 };
                         let show_controls = view.pointer_on_preview.get();
-                        let fit_btn = view.page_does_not_fit(page_idx, cx).then(|| {
+                        let fit_btn = view.page_does_not_fit(row_idx, cx).then(|| {
                             div()
                                 .id("ip-header-preview-fit")
                                 .debug_selector(|| "ip-header-preview-fit".into())
@@ -1485,6 +1484,33 @@ fn render_header_preview_stage(
                                 }))
                                 .child(icon("fit-height", 12., theme.foreground))
                         });
+                        let two_pages_btn = (expanded && total_pages > 1).then(|| {
+                            let (glyph, tip) = if lay.columns > 1 {
+                                ("file", "Show one page")
+                            } else {
+                                ("columns-2", "Show two pages side by side")
+                            };
+                            div()
+                                .id("ip-header-preview-two-pages")
+                                .debug_selector(|| "ip-header-preview-two-pages".into())
+                                .flex()
+                                .size(px(expand_sz))
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(theme.radius_md))
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(expand_bg)
+                                .shadow(theme.sm_shadow())
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(expand_hover))
+                                .tooltip(text_tooltip(tip))
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_two_page_preview(cx);
+                                }))
+                                .child(icon(glyph, 12., theme.foreground))
+                        });
                         let expand_btn = show_controls.then(|| div()
                             .absolute()
                             .top(px(if is_compact { 5. } else { 8. }))
@@ -1492,6 +1518,7 @@ fn render_header_preview_stage(
                             .flex()
                             .gap(px(4.))
                             .children(fit_btn)
+                            .children(two_pages_btn)
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .child(
                                 div()
@@ -1529,12 +1556,17 @@ fn render_header_preview_stage(
                             ));
 
                         let pager = (total_pages > 1 && show_controls).then(|| {
-                            let at_start = page_idx == 0 && crate::previews::scroll_top(&view.header_preview_scroll) <= 0.5;
+                            let at_start = row_idx == 0 && crate::previews::scroll_top(&view.header_preview_scroll) <= 0.5;
+                            let shown = lay.pages_of((row_idx, row_idx + 1));
+                            let label = if shown.len() > 1 {
+                                format!("{}\u{2013}{} / {total_pages}", shown.start + 1, shown.end)
+                            } else {
+                                format!("{} / {total_pages}", shown.start + 1)
+                            };
                             page_arrows(
                                 "ip-header-preview",
-                                page_idx,
-                                total_pages,
-                                [!at_start, page_idx + 1 < total_pages],
+                                label,
+                                [!at_start, row_idx + 1 < lay.row_count()],
                                 is_compact,
                                 theme,
                                 cx.listener(|this, delta: &isize, _, cx| this.step_header_preview_page(*delta, cx)),

@@ -174,7 +174,8 @@ pub struct ItemPaneView {
     pub(crate) header_splitter_drag: Rc<Cell<Option<(f32, f32)>>>,
     /// The pointer has moved by 2 px or more since the press on the splitter. A mere click changes nothing.
     pub(crate) header_splitter_moved: Rc<Cell<bool>>,
-    pub(crate) header_preview_page: usize,
+    /// The row of pages in view: one page, or two side by side.
+    pub(crate) header_preview_row: usize,
     pub(crate) header_preview_expanded: bool,
     pub(crate) header_preview_scroll: ScrollHandle,
     pub(crate) header_preview_inertia: ScrollInertia,
@@ -448,7 +449,7 @@ impl ItemPaneView {
             pane_size: Rc::new(Cell::new((init_pane_w, 760.0))),
             header_splitter_drag: Rc::new(Cell::new(None)),
             header_splitter_moved: Rc::new(Cell::new(false)),
-            header_preview_page: 0,
+            header_preview_row: 0,
             header_preview_expanded: init_header_expanded,
             header_preview_scroll: ScrollHandle::new(),
             header_preview_inertia: ScrollInertia::new(),
@@ -583,7 +584,7 @@ impl ItemPaneView {
             *self.header_scrollbar_bounds.borrow_mut() = None;
             *self.body_scrollbar_bounds.borrow_mut() = None;
             self.header_splitter_drag.set(None);
-            self.header_preview_page = 0;
+            self.header_preview_row = 0;
             self.header_preview_scroll
                 .set_offset(gpui::point(px(0.), px(0.)));
             self.header_preview_inertia.cancel();
@@ -2505,7 +2506,7 @@ impl ItemPaneView {
         self.keep_header_size(false, true);
         let has_page = {
             let s = self.state.read(cx);
-            s.selected_detail.as_ref().is_some_and(|d| self.header_preview_pdf_layout(d).is_some())
+            s.selected_detail.as_ref().is_some_and(|d| self.header_preview_pdf_layout(d, cx).is_some())
         };
         self.header_fit_page = if self.header_preview_expanded && has_page { 4 } else { 0 };
         self.header_fit_page_index = 0;
@@ -2522,7 +2523,7 @@ impl ItemPaneView {
         {
             return None;
         }
-        let (_, layout) = self.header_preview_pdf_layout(s.selected_detail.as_ref()?)?;
+        let (_, layout) = self.header_preview_pdf_layout(s.selected_detail.as_ref()?, cx)?;
         let page_h = layout.heights.get(page).copied()?;
         let around_page = self.rendered_header_h.get() - self.header_preview_viewport_h();
         let needed = around_page + page_h + 2. * previews::HEADER_PREVIEW_TOP_PAD;
@@ -2541,7 +2542,7 @@ impl ItemPaneView {
     pub(crate) fn fit_height_to_page(&mut self, cx: &mut Context<Self>) {
         self.step_header_preview_page(0, cx);
         self.header_fit_page = 4;
-        self.header_fit_page_index = self.header_preview_page;
+        self.header_fit_page_index = self.header_preview_row;
         self.header_expanded_height = self.header_height;
         self.keep_header_size(false, true);
         self.save_chosen_header_height(cx);
@@ -2709,6 +2710,7 @@ impl ItemPaneView {
     pub(crate) fn header_preview_pdf_layout(
         &self,
         detail: &zn_ui_state::ItemDetail,
+        cx: &gpui::App,
     ) -> Option<(String, previews::HeaderPdfLayout)> {
         let att = previews::header_preview_attachment(detail)?;
         if att.kind != zn_ui_state::AttachmentKind::Pdf {
@@ -2723,29 +2725,30 @@ impl ItemPaneView {
         }
         let lay = previews::HeaderPdfLayout::new(
             &doc.sizes,
+            self.header_preview_columns(cx),
             self.attachment_previews.header_stage_w(),
             self.header_preview_viewport_h(),
         );
         Some((att.key, lay))
     }
 
-    /// Keep `header_preview_page` synced with the scrollable header preview offset unless a recent
+    /// Keep `header_preview_row` synced with the scrollable header preview offset unless a recent
     /// prev/next arrow click is holding the chosen page against bottom-clamping.
-    fn sync_header_preview_page(&mut self, detail: &zn_ui_state::ItemDetail) {
-        let Some((_, lay)) = self.header_preview_pdf_layout(detail) else {
+    fn sync_header_preview_page(&mut self, detail: &zn_ui_state::ItemDetail, cx: &gpui::App) {
+        let Some((_, lay)) = self.header_preview_pdf_layout(detail, cx) else {
             return;
         };
-        let total = lay.page_count();
+        let total = lay.row_count();
         if total == 0 {
-            self.header_preview_page = 0;
+            self.header_preview_row = 0;
             return;
         }
         if self.header_preview_jump_pending.get() {
-            self.header_preview_page = self.header_preview_page.min(total - 1);
+            self.header_preview_row = self.header_preview_row.min(total - 1);
             return;
         }
         let scroll_y = previews::scroll_top(&self.header_preview_scroll);
-        self.header_preview_page = lay.current_page(scroll_y);
+        self.header_preview_row = lay.current_row(scroll_y);
     }
 
     /// Step the top header PDF preview by `delta` pages (`-1` for previous, `+1` for next),
@@ -2754,31 +2757,31 @@ impl ItemPaneView {
         let Some(detail) = self.state.read(cx).selected_detail.clone() else {
             return;
         };
-        let Some((_, lay)) = self.header_preview_pdf_layout(&detail) else {
+        let Some((_, lay)) = self.header_preview_pdf_layout(&detail, cx) else {
             return;
         };
-        let total = lay.page_count();
+        let total = lay.row_count();
         if total == 0 {
             return;
         }
         let cur = if self.header_preview_jump_pending.get() {
-            self.header_preview_page.min(total - 1)
+            self.header_preview_row.min(total - 1)
         } else {
             let scroll_y = previews::scroll_top(&self.header_preview_scroll);
-            lay.current_page(scroll_y)
+            lay.current_row(scroll_y)
         };
-        let next = if delta == -1 && previews::scroll_top(&self.header_preview_scroll) > lay.page_top(cur) + 0.5 {
+        let next = if delta == -1 && previews::scroll_top(&self.header_preview_scroll) > lay.row_top(cur) + 0.5 {
             cur
         } else if delta < 0 {
             cur.saturating_sub(delta.unsigned_abs())
         } else {
             cur.saturating_add(delta as usize).min(total - 1)
         };
-        let target_y = lay.page_top(next);
+        let target_y = lay.row_top(next);
         self.header_preview_inertia.cancel();
         self.header_preview_scroll
             .set_offset(gpui::point(px(0.), px(-target_y)));
-        self.header_preview_page = next;
+        self.header_preview_row = next;
         self.header_preview_jump_pending.set(true);
         cx.notify();
     }
@@ -2974,7 +2977,7 @@ impl ItemPaneView {
                     .iter()
                     .map(|&s| self.render_one_section(s, &detail, &theme, cx))
                     .collect();
-                self.sync_header_preview_page(&detail);
+                self.sync_header_preview_page(&detail, cx);
                 self.ensure_header_preview(&detail, cx);
                 self.schedule_header_favicon_refresh(&detail, cx);
                 div()

@@ -1421,6 +1421,9 @@ pub struct PersistedPrefs {
     /// Whether the PDF previews in the item pane's Files section ignore scrolling; the arrows still turn their pages.
     #[serde(default)]
     pub lock_preview_scrolling: bool,
+    /// Whether the PDF preview at the top of the item pane shows two pages side by side.
+    #[serde(default)]
+    pub two_page_preview: bool,
     /// Window and sidebar choices that used to reset on every start. Older preference files have
     /// none of these fields, so each one falls back to what the app did before.
     #[serde(default)]
@@ -1635,6 +1638,7 @@ impl Default for PersistedPrefs {
             item_section_order: Vec::new(),
             collapsed_itempane_sections: Vec::new(),
             lock_preview_scrolling: false,
+            two_page_preview: false,
             show_menubar: false,
             custom_titlebar: true,
             library_section_open: true,

@@ -614,6 +614,10 @@ pub(crate) struct HeaderPdfLayout {
     pub(crate) pad_left: f32,
     pub(crate) pad_right: f32,
     pub(crate) viewport_h: f32,
+    /// Pages in one row: 1, or 2 side by side.
+    pub(crate) columns: usize,
+    pub(crate) page_heights: Vec<f32>,
+    /// The height of each row, which is that of its highest page.
     pub(crate) heights: Vec<f32>,
     pub(crate) offsets: Vec<f32>,
     pub(crate) bottom_pad: f32,
@@ -628,23 +632,29 @@ pub(crate) fn header_preview_horizontal_pads(stage_w: f32) -> (f32, f32) {
 }
 
 impl HeaderPdfLayout {
-    pub(crate) fn new(sizes: &[(f32, f32)], stage_w: f32, viewport_h: f32) -> Self {
+    pub(crate) fn new(sizes: &[(f32, f32)], columns: usize, stage_w: f32, viewport_h: f32) -> Self {
         let (pad_left, pad_right) = header_preview_horizontal_pads(stage_w);
-        Self::new_with_pads(sizes, stage_w, viewport_h, pad_left, pad_right)
+        Self::new_with_pads(sizes, columns, stage_w, viewport_h, pad_left, pad_right)
     }
 
     pub(crate) fn new_with_pads(
         sizes: &[(f32, f32)],
+        columns: usize,
         stage_w: f32,
         viewport_h: f32,
         pad_left: f32,
         pad_right: f32,
     ) -> Self {
-        let sheet_w = (stage_w - pad_left - pad_right).floor().max(80.0);
-        let heights: Vec<f32> = sizes
+        // A PDF with one page has nothing to put beside it.
+        let columns = columns.min(sizes.len()).max(1);
+        let gaps = HEADER_PREVIEW_PAGE_GAP * (columns - 1) as f32;
+        let sheet_w = ((stage_w - pad_left - pad_right - gaps) / columns as f32).floor().max(80.0);
+        let page_heights: Vec<f32> = sizes
             .iter()
             .map(|(w, h)| (sheet_w * h / w.max(1.0)).round().max(1.0))
             .collect();
+        let heights: Vec<f32> =
+            page_heights.chunks(columns).map(|row| row.iter().copied().fold(1.0, f32::max)).collect();
         let mut offsets = Vec::with_capacity(heights.len() + 1);
         offsets.push(0.0);
         for &h in &heights {
@@ -661,14 +671,22 @@ impl HeaderPdfLayout {
             pad_left,
             pad_right,
             viewport_h: viewport_h.max(1.0),
+            columns,
+            page_heights,
             heights,
             offsets,
             bottom_pad,
         }
     }
 
-    pub(crate) fn page_count(&self) -> usize {
+    pub(crate) fn row_count(&self) -> usize {
         self.heights.len()
+    }
+
+    /// The pages of the rows `first..last`.
+    pub(crate) fn pages_of(&self, (first, last): (usize, usize)) -> std::ops::Range<usize> {
+        let page = |row: usize| (row * self.columns).min(self.page_heights.len());
+        page(first)..page(last)
     }
 
     /// Total height of all pages and inter-page gaps (excluding top/bottom stage padding).
@@ -686,17 +704,17 @@ impl HeaderPdfLayout {
         HEADER_PREVIEW_TOP_PAD + self.pages_span() + self.bottom_pad
     }
 
-    /// Scroll offset `y >= 0` that aligns the top of `page` with the top of the preview stage.
-    pub(crate) fn page_top(&self, page: usize) -> f32 {
+    /// Scroll offset `y >= 0` that aligns the top of `row` with the top of the preview stage.
+    pub(crate) fn row_top(&self, row: usize) -> f32 {
         if self.heights.is_empty() {
             return 0.0;
         }
-        let idx = page.min(self.heights.len() - 1);
+        let idx = row.min(self.heights.len() - 1);
         self.offsets[idx]
     }
 
-    /// Index of the page whose vertical band `[offsets[i], offsets[i+1])` contains `y`.
-    pub(crate) fn page_at(&self, y: f32) -> usize {
+    /// Index of the row whose vertical band `[offsets[i], offsets[i+1])` contains `y`.
+    pub(crate) fn row_at(&self, y: f32) -> usize {
         let n = self.heights.len();
         if n == 0 {
             return 0;
@@ -714,17 +732,17 @@ impl HeaderPdfLayout {
         lo
     }
 
-    /// Current 0-based page index displayed in the pager pill for scroll position `scroll_y`.
+    /// 0-based index of the row in view for scroll position `scroll_y`.
     ///
-    /// Guarantees `current_page(0.0, _) == 0` and `current_page(page_top(p), max) == p` whenever
-    /// `page_top(p)` is reachable, while transitioning cleanly to `p + 1` once less than a third
-    /// of the viewport (and less than half of page `p`) remains visible.
-    pub(crate) fn current_page(&self, scroll_y: f32) -> usize {
+    /// Guarantees `current_row(0.0, _) == 0` and `current_row(row_top(p), max) == p` whenever
+    /// `row_top(p)` is reachable, while transitioning cleanly to `p + 1` once less than a third
+    /// of the viewport (and less than half of row `p`) remains visible.
+    pub(crate) fn current_row(&self, scroll_y: f32) -> usize {
         let n = self.heights.len();
         if n <= 1 || scroll_y <= 0.5 {
             return 0;
         }
-        let p = self.page_at(scroll_y + 0.5);
+        let p = self.row_at(scroll_y + 0.5);
         if p + 1 < n {
             let remaining = (self.offsets[p] + self.heights[p]) - scroll_y;
             let threshold = (self.viewport_h * 0.35).min(self.heights[p] * 0.5);
@@ -735,13 +753,13 @@ impl HeaderPdfLayout {
         p
     }
 
-    /// Pages `first..last` in or near the visible header preview viewport (with overscan).
+    /// Rows `first..last` in or near the visible header preview viewport (with overscan).
     #[allow(dead_code)]
     pub(crate) fn visible(&self, top: f32) -> (usize, usize) {
         self.visible_for_mode(top, true)
     }
 
-    /// Pages `first..last` in or near the visible header preview viewport.
+    /// Rows `first..last` in or near the visible header preview viewport.
     /// In compact thumbnail mode (`expanded == false`), overscan is disabled so offscreen pages
     /// are not eagerly mounted or rasterized.
     pub(crate) fn visible_for_mode(&self, top: f32, expanded: bool) -> (usize, usize) {
@@ -754,24 +772,24 @@ impl HeaderPdfLayout {
         } else {
             0.0
         };
-        let first = self.page_at(top - overscan);
-        let last = (self.page_at(top + self.viewport_h + overscan) + 1).min(n);
+        let first = self.row_at(top - overscan);
+        let last = (self.row_at(top + self.viewport_h + overscan) + 1).min(n);
         (first, last)
     }
 
-    /// Pages strictly intersecting the visible header preview viewport (without overscan).
+    /// Rows strictly intersecting the visible header preview viewport (without overscan).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn strict_visible(&self, top: f32) -> (usize, usize) {
         let n = self.heights.len();
         if n == 0 {
             return (0, 0);
         }
-        let first = self.page_at(top);
-        let last = (self.page_at(top + self.viewport_h) + 1).min(n);
+        let first = self.row_at(top);
+        let last = (self.row_at(top + self.viewport_h) + 1).min(n);
         (first, last)
     }
 
-    /// Height of the virtualized bottom spacer after `first..last` (excluding the final page's
+    /// Height of the virtualized bottom spacer after `first..last` (excluding the final row's
     /// inter-page gap, since `pb(bottom_pad)` sits below the column).
     pub(crate) fn trailing_spacer(&self, last: usize) -> f32 {
         let n = self.heights.len();
@@ -1249,18 +1267,19 @@ impl ItemPaneView {
             let doc = Arc::clone(doc);
             let lay = HeaderPdfLayout::new(
                 &doc.sizes,
+                self.header_preview_columns(cx),
                 self.attachment_previews.header_stage_w(),
                 self.header_preview_viewport_h(),
             );
             let top = scroll_top(&self.header_preview_scroll);
-            let (first, last) = lay.visible_for_mode(top, self.header_preview_expanded);
-            let (vis_first, vis_last) = lay.strict_visible(top);
+            let pages = lay.pages_of(lay.visible_for_mode(top, self.header_preview_expanded));
+            let visible = lay.pages_of(lay.strict_visible(top));
             self.attachment_previews.set_header_layout(
                 &att.key,
                 LayoutNote {
                     page_w: lay.sheet_w,
-                    first,
-                    last,
+                    first: pages.start,
+                    last: pages.end,
                     pages: doc.sizes.len(),
                 },
             );
@@ -1268,9 +1287,9 @@ impl ItemPaneView {
             let mut visible_keys: HashSet<PageKey> = HashSet::new();
             let mut overscan_to_enqueue: Vec<PageKey> = Vec::new();
             let mut visible_to_enqueue: Vec<PageKey> = Vec::new();
-            for i in first..last {
+            for i in pages {
                 let pk: PageKey = (att.key.clone(), i, HEADER_PREVIEW_W_PX);
-                if (vis_first..vis_last).contains(&i) {
+                if visible.contains(&i) {
                     visible_keys.insert(pk.clone());
                     if !self.attachment_previews.pages.contains_key(&pk) {
                         visible_to_enqueue.push(pk);
@@ -1532,6 +1551,24 @@ impl ItemPaneView {
             None => ("No local file path on disk".to_owned(), None, ToastKind::Info),
         };
         self.state.update(cx, |s, cx| s.toast(title, detail, kind, cx));
+    }
+
+    /// Pages side by side in the preview at the top. The small preview has room for one.
+    pub(crate) fn header_preview_columns(&self, cx: &gpui::App) -> usize {
+        if self.header_preview_expanded && self.state.read(cx).two_page_preview { 2 } else { 1 }
+    }
+
+    /// Shows one or two pages side by side at the top, and saves that. The pages in view stay, and the preview gets
+    /// the height they need.
+    pub(crate) fn toggle_two_page_preview(&mut self, cx: &mut Context<Self>) {
+        let before = self.header_preview_columns(cx);
+        self.state.update(cx, |s, _| {
+            s.two_page_preview = !s.two_page_preview;
+            s.save_prefs_now();
+        });
+        self.header_preview_row = self.header_preview_row * before / self.header_preview_columns(cx);
+        self.header_preview_jump_pending.set(true);
+        self.fit_height_to_page(cx);
     }
 
     /// Locks or unlocks scrolling in every PDF preview, and saves that. The arrows turn the pages in both cases.
@@ -2098,8 +2135,7 @@ fn render_pdf_card(
         let handle = handle.clone();
         page_arrows(
             format!("ip-att-preview-{}", att.key),
-            current_idx,
-            pages,
+            format!("{} / {pages}", current_idx + 1),
             [page_tops[0] < top - 0.5, page_tops[1] > top + 0.5],
             false,
             theme,
@@ -2700,29 +2736,29 @@ mod tests {
     }
 
     #[test]
-    fn header_pdf_layout_positions_pages_and_tracks_current_page() {
+    fn header_pdf_layout_positions_pages_and_tracks_current_row() {
         let sizes = vec![(612.0, 792.0); 5];
-        let lay = HeaderPdfLayout::new(&sizes, 350.0, HEADER_PREVIEW_COLLAPSED_H);
-        assert_eq!(lay.page_count(), 5);
+        let lay = HeaderPdfLayout::new(&sizes, 1, 350.0, HEADER_PREVIEW_COLLAPSED_H);
+        assert_eq!(lay.row_count(), 5);
         assert_eq!(lay.sheet_w, 322.0);
-        assert_eq!(lay.page_top(0), 0.0);
+        assert_eq!(lay.row_top(0), 0.0);
 
         // Every page_top aligns cleanly and maps back to its exact page index.
         let max_offset = (lay.content_height() - lay.viewport_h).max(0.0);
-        assert!(max_offset > lay.page_top(4));
+        assert!(max_offset > lay.row_top(4));
         for p in 0..5 {
-            let y = lay.page_top(p);
+            let y = lay.row_top(p);
             if p > 0 {
-                assert_eq!(y, lay.page_top(p - 1) + lay.heights[p - 1] + HEADER_PREVIEW_PAGE_GAP);
+                assert_eq!(y, lay.row_top(p - 1) + lay.heights[p - 1] + HEADER_PREVIEW_PAGE_GAP);
             }
-            assert_eq!(lay.current_page(y), p);
+            assert_eq!(lay.current_row(y), p);
         }
 
         // Staying in the upper/middle portion of page 0 reports page 0; scrolling near the
         // transition into page 1 switches cleanly to page 1.
-        assert_eq!(lay.current_page(0.0), 0);
-        assert_eq!(lay.current_page(120.0), 0);
-        assert_eq!(lay.current_page(lay.heights[0] - 20.0), 1);
+        assert_eq!(lay.current_row(0.0), 0);
+        assert_eq!(lay.current_row(120.0), 0);
+        assert_eq!(lay.current_row(lay.heights[0] - 20.0), 1);
 
         // Virtualized height is invariant across every (first, last) window.
         for first in 0..5 {
@@ -2744,22 +2780,36 @@ mod tests {
         }
 
         // Compact docked portrait thumbnail uses compact horizontal pads (8px / 12px).
-        let compact_lay = HeaderPdfLayout::new(&sizes, 136.0, 154.0);
+        let compact_lay = HeaderPdfLayout::new(&sizes, 1, 136.0, 154.0);
         assert_eq!(compact_lay.pad_left, HEADER_PREVIEW_COMPACT_PAD_LEFT);
         assert_eq!(compact_lay.pad_right, HEADER_PREVIEW_COMPACT_PAD_RIGHT);
         assert_eq!(compact_lay.sheet_w, 116.0);
         assert_eq!(compact_lay.heights[0], 150.0);
-        assert_eq!(compact_lay.current_page(compact_lay.page_top(1) + 90.0), 1);
+        assert_eq!(compact_lay.current_row(compact_lay.row_top(1) + 90.0), 1);
         assert_eq!(compact_lay.visible_for_mode(0.0, false), (0, 1));
         assert!(compact_lay.visible_for_mode(0.0, true).1 > 1);
 
         // Short landscape slides in an expanded viewport report each slide at its exact page_top
         // and transition cleanly to the final slide near the bottom.
         let slides = vec![(800.0, 500.0); 3];
-        let slide_lay = HeaderPdfLayout::new(&slides, 350.0, HEADER_PREVIEW_EXPANDED_H);
+        let slide_lay = HeaderPdfLayout::new(&slides, 1, 350.0, HEADER_PREVIEW_EXPANDED_H);
         let slide_max = (slide_lay.content_height() - slide_lay.viewport_h).max(0.0);
-        assert_eq!(slide_lay.current_page(0.0), 0);
-        assert_eq!(slide_lay.current_page(slide_lay.page_top(1)), 1);
-        assert_eq!(slide_lay.current_page(slide_max), 2);
+        assert_eq!(slide_lay.current_row(0.0), 0);
+        assert_eq!(slide_lay.current_row(slide_lay.row_top(1)), 1);
+        assert_eq!(slide_lay.current_row(slide_max), 2);
+    }
+
+    #[test]
+    fn two_pages_share_a_row_with_the_height_of_the_higher_one() {
+        let sizes = [(600.0, 800.0), (600.0, 600.0), (600.0, 800.0), (600.0, 800.0), (600.0, 800.0)];
+        let lay = HeaderPdfLayout::new(&sizes, 2, 350.0, 300.0);
+        assert_eq!((lay.sheet_w, lay.row_count()), (156.0, 3));
+        assert_eq!(lay.page_heights, [208.0, 156.0, 208.0, 208.0, 208.0]);
+        assert_eq!(lay.heights, [208.0; 3]);
+        assert_eq!(lay.row_top(1), 208.0 + HEADER_PREVIEW_PAGE_GAP);
+        assert_eq!(lay.pages_of((0, 1)), 0..2);
+        assert_eq!(lay.pages_of((1, 3)), 2..5, "the last row has one page");
+        // One page alone keeps the whole width.
+        assert_eq!(HeaderPdfLayout::new(&sizes[..1], 2, 350.0, 300.0).sheet_w, 322.0);
     }
 }
