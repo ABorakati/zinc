@@ -1442,7 +1442,10 @@ fn wire_main_window(
             cx.defer(|cx| zn_wasm_runtime::set_app_in_focus(cx.active_window().is_some()));
             if window.is_window_active() {
                 let open = open_main_window_count(cx);
-                state.update(cx, |s, _| s.set_main_windows(open, Some(false)));
+                state.update(cx, |s, cx| {
+                    s.set_main_windows(open, Some(false));
+                    s.sync_after_return(cx);
+                });
             }
         })
         .detach();

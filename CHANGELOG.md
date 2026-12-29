@@ -6,6 +6,9 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Changed
+- **Sync when you come back to Zinc (#103, @alberti42):** with **Sync automatically** on, Zinc now also syncs when you switch to it from another program, unless it synced less than a minute ago. So changes from another computer or your tablet arrive before you go on working. Before, this could take up to 5 minutes.
+
 ### Fixed
 - **Linked files in your own base folder:** with a folder chosen under **Settings > Files & Storage > Linked attachment base directory**, or one set in Zotero, Zinc looked for linked files in another place and could not open them. Opening, previews, **Show File**, plugins and AI Chat now use that folder, and a change works at once.
 - **Attachments folder in Settings:** it named, and opened, a folder that Zinc does not use. It now shows where the files you add are stored.
