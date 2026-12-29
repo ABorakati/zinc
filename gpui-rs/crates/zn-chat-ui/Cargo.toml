@@ -16,6 +16,16 @@ ely-core.workspace = true
 ely-chat.workspace = true
 ely-agent.workspace = true
 ely-documents.workspace = true
+ely-charts.workspace = true
+# The versions Ely's documents crate already builds: diagrams, formulas and their pictures.
+mermaid-rs-renderer = { version = "0.3.1", default-features = false }
+ratex-layout = "0.1.16"
+ratex-parser = "0.1.16"
+ratex-svg = { version = "0.1.16", features = ["embed-fonts"] }
+ratex-types = "0.1.16"
+usvg = "0.49"
+resvg = { version = "0.49", default-features = false }
+quick_cache.workspace = true
 pulldown-cmark = { version = "0.13", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
