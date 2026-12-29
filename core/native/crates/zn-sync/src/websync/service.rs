@@ -1376,7 +1376,8 @@ impl WebSyncService {
         }
     }
 
-    fn group_libraries(&self, db: &dyn SqlBackend) -> CoreResult<Vec<Library>> {
+    /// The groups that this library knows, without the ones the account has left.
+    pub fn group_libraries(&self, db: &dyn SqlBackend) -> CoreResult<Vec<Library>> {
         Ok(list_libraries(db, false)?
             .into_iter()
             .filter(|l| l.library_type == zn_db::db::libraries::LibraryType::Group)
@@ -1546,7 +1547,8 @@ impl WebSyncService {
         serde_json::from_str(&raw).ok()
     }
 
-    fn discover_groups(&self, db: &dyn SqlBackend, http: &dyn HttpBackend) -> CoreResult<()> {
+    /// Asks zotero.org for the groups of the account, and notes their names and what the account may change.
+    pub fn discover_groups(&self, db: &dyn SqlBackend, http: &dyn HttpBackend) -> CoreResult<()> {
         let uid = self.user_id(db)?;
         let mut q = BTreeMap::new();
         q.insert("format".to_owned(), "versions".to_owned());
