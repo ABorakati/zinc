@@ -707,6 +707,20 @@ fn an_answer_with_citations_can_be_selected_and_copied(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+fn a_drag_goes_on_outside_the_message(cx: &mut TestAppContext) {
+    let (cx, view, _) = open_hosted(cx, cited_answer());
+    let row = row_bounds(cx, &view);
+    // To a place far below the answer: everything after the start is selected.
+    drag(
+        cx,
+        point(row.left(), row.top() + px(8.)),
+        point(row.left() + px(20.), row.bottom() + px(60.)),
+    );
+    keys(cx, "secondary-c");
+    assert_eq!(clipboard(cx).as_deref(), Some(CITED_TEXT));
+}
+
+#[gpui::test]
 fn the_copy_button_copies_readable_text_and_keeps_the_keyboard(cx: &mut TestAppContext) {
     let (cx, view, heard) = open_hosted(cx, cited_answer());
     click(cx, (5., 150.));
@@ -2876,6 +2890,9 @@ fn rich_answers_render_consistently_copy_correctly_and_host_widgets(cx: &mut Tes
 
     let (cx, view, heard) = open_hosted(cx, snap);
     // Select all and copy from an answer with NO citations yet (proves rich_markdown handles it).
+    // It is taller than the window, which opens at its end.
+    click(cx, (5., 150.));
+    keys(cx, "home");
     let row = row_bounds(cx, &view);
     click(cx, (f32::from(row.left()) + 6., f32::from(row.top()) + 10.));
     keys(cx, "secondary-a secondary-c");

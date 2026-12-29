@@ -376,8 +376,12 @@ pub(crate) fn build_image_resolver(
     None
 }
 
-/// Open a link from a note in the external browser and report the outcome via toast.
+/// Open a link from a note: one to an item in this window, any other in the browser.
 pub(crate) fn open_note_link(state: &Entity<AppState>, url: &str, cx: &mut App) {
+    if let Some(link) = zn_ui_state::backend::zinc_link::as_zinc_link(url) {
+        state.update(cx, |s, cx| s.open_zinc_link(&link, cx));
+        return;
+    }
     match open_external_url_in_app(url, cx) {
         Ok(()) => {}
         Err(err) => state.update(cx, |s, cx| {

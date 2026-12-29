@@ -512,6 +512,8 @@ pub(crate) fn normalize_link_target(raw: &str) -> Option<String> {
     if lower.starts_with("http://")
         || lower.starts_with("https://")
         || lower.starts_with("mailto:")
+        || lower.starts_with("zinc://")
+        || lower.starts_with("zotero://")
         || lower.starts_with('#')
     {
         Some(t.to_owned())
@@ -554,6 +556,8 @@ mod tests {
             normalize_link_target("mailto:a@b.c").as_deref(),
             Some("mailto:a@b.c")
         );
+        let item = "zinc://select/library/items/ABCD1234";
+        assert_eq!(normalize_link_target(item).as_deref(), Some(item));
     }
 
     #[test]

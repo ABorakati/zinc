@@ -166,6 +166,43 @@ fn clicking_empty_space_focuses_the_editor_and_puts_the_caret_at_the_end(cx: &mu
 }
 
 #[gpui::test]
+fn a_click_opens_a_pasted_link_and_a_drag_selects_it(cx: &mut TestAppContext) {
+    let editor_cell: Rc<RefCell<Option<Entity<RichTextEditor>>>> = Rc::new(RefCell::new(None));
+    let cell = editor_cell.clone();
+    let (_boxed, vcx) = cx.add_window_view(move |window, cx| {
+        let editor = cx.new(|cx| RichTextEditor::new(doc(&[""]), window, cx));
+        *cell.borrow_mut() = Some(editor.clone());
+        Boxed(editor)
+    });
+    let editor = editor_cell.borrow().clone().unwrap();
+    let link = "zinc://select/library/items/ABCD1234";
+    vcx.write_to_clipboard(gpui::ClipboardItem::new_string(link.into()));
+    vcx.update(|window, cx| editor.read(cx).focus.clone().focus(window, cx));
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-v" } else { "ctrl-v" });
+    let opened = Rc::new(RefCell::new(vec![]));
+    let sink = opened.clone();
+    vcx.update(|_, cx| {
+        cx.subscribe(&editor, move |_, e: &RichTextEvent, _| {
+            if let RichTextEvent::LinkClicked(href) = e {
+                sink.borrow_mut().push(href.clone());
+            }
+        })
+        .detach();
+    });
+    vcx.run_until_parked();
+    let line = editor.read_with(vcx, |ed, _| ed.cache.borrow().values().next().expect("a drawn line").bounds);
+    let (a, b) = (point(line.left() + px(12.), line.top() + px(6.)), point(line.left() + px(60.), line.top() + px(6.)));
+    vcx.simulate_click(a, gpui::Modifiers::default());
+    assert_eq!(*opened.borrow(), [link]);
+    vcx.simulate_mouse_down(a, MouseButton::Left, gpui::Modifiers::default());
+    vcx.simulate_mouse_move(b, MouseButton::Left, gpui::Modifiers::default());
+    vcx.simulate_mouse_up(b, MouseButton::Left, gpui::Modifiers::default());
+    assert_eq!(opened.borrow().len(), 1, "a drag selects the text of the link");
+    assert!(!editor.read_with(vcx, |ed, _| ed.core.sel.is_collapsed()));
+}
+
+#[gpui::test]
 fn clicking_an_empty_editor_below_its_first_line_focuses_it(cx: &mut TestAppContext) {
     let editor_cell: Rc<RefCell<Option<Entity<RichTextEditor>>>> = Rc::new(RefCell::new(None));
     let cell = editor_cell.clone();

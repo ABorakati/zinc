@@ -570,7 +570,6 @@ mod tests {
     use super::*;
     use gpui::{AppContext as _, TestAppContext};
     use std::time::Duration;
-    use zn_base::traits::SqlBackend as _;
     use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 
     /// The list shows what a plugin changed, and nothing says that another program changed the library.

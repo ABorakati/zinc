@@ -42,7 +42,7 @@ pub enum RichTextEvent {
     Changed,
     /// The selection or its formatting changed; the payload is `selection_state()`.
     SelectionChanged(Value),
-    /// A link was opened (ctrl/cmd-click, or any click when read-only).
+    /// A link was clicked.
     LinkClicked(String),
     /// A citation chip was clicked; the payload is the citation node's attrs.
     CitationClicked(Value),

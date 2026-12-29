@@ -26,7 +26,8 @@ Notes save automatically a moment after you stop typing, and again when you swit
 Links inside a note work as follows:
 
 - web and email links open in your browser;
-- a `zotero://` link to an item selects it in the library, and one to a PDF opens it;
+- an address that you type or paste becomes a link, and a click opens it;
+- a `zinc://` or `zotero://` link to an item selects it in the library, and one to a PDF opens it;
 - on a citation inside a note, **Show Item** selects the cited item and **Show on Page** opens its PDF at the cited page;
 - on an annotation highlight, **Show on Page** opens the PDF at that annotation.
 

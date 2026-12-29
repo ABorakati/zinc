@@ -24,6 +24,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **Links in notes:** a web address or a `zinc://` link that you paste into a note is now a link, and a click opens it. A link to an item selects the item in the same window. Before, only a typed web address became a link, and you had to hold `Ctrl` to open it.
 - **Page links in notes:** a click on a highlight that you added to a note opened the PDF, but not at its page.
 - **Typing in AI Chat with a PDF open:** keys such as space scrolled the PDF instead of reaching the message box. While the chat has the focus, every key now stays there.
 - **Buttons of plugins (#94, @alberti42):** after a click on a button or a menu entry of a plugin, Zinc no longer shows a message with internal names, such as "Plugin action: refresh", or says "Library updated externally". A message now appears only when something went wrong. Buttons that a plugin turns off are greyed out.

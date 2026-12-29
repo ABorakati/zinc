@@ -178,6 +178,9 @@ pub struct RichTextEditor {
     goal_x: Option<Pixels>,
     dragging: bool,
     drag_at: Option<Point<Pixels>>,
+    /// The link under the button that was pressed; it opens unless a drag selects text.
+    pressed_link: Option<String>,
+    over_link: bool,
     reveal: u8,
     blink_anchor: Instant,
     blink_task: Option<Task<()>>,
@@ -214,6 +217,8 @@ impl RichTextEditor {
             goal_x: None,
             dragging: false,
             drag_at: None,
+            pressed_link: None,
+            over_link: false,
             reveal: 0,
             blink_anchor: Instant::now(),
             blink_task: None,
@@ -744,6 +749,7 @@ impl RichTextEditor {
             self.core.insert_text(&format!("\n{indent}"));
             self.core.break_coalescing();
         } else if !self.core.markdown_enter_shortcut() {
+            self.core.autolink_at_caret();
             self.core.enter();
         }
         self.changed(cx);
@@ -1059,6 +1065,7 @@ impl RichTextEditor {
         window.focus(&self.focus, cx);
         let Some((pos, at_row_end)) = self.pos_at(ev.position) else { return };
         let plain_click = ev.click_count == 1 && !ev.modifiers.shift;
+        self.pressed_link = None;
         if plain_click {
             if let Some(attrs) = self.citation_at(ev.position, pos.block) {
                 cx.emit(RichTextEvent::CitationClicked(attrs));
@@ -1072,14 +1079,12 @@ impl RichTextEditor {
                     return;
                 }
             }
-            // ctrl/cmd-click, or any click when the note is read-only
-            if self.read_only || ev.modifiers.control || ev.modifiers.platform {
-                if let Some(href) = self.link_at(ev.position, pos.block) {
+            if let Some(href) = self.link_at(ev.position, pos.block) {
+                if self.read_only {
                     cx.emit(RichTextEvent::LinkClicked(href));
-                    if self.read_only {
-                        return;
-                    }
+                    return;
                 }
+                self.pressed_link = Some(href);
             }
         }
         self.core.clear_block_sel();
@@ -1128,6 +1133,11 @@ impl RichTextEditor {
         if self.dragging {
             self.dragging = false;
             self.drag_at = None;
+            if let Some(href) = self.pressed_link.take()
+                && self.core.sel.is_collapsed()
+            {
+                cx.emit(RichTextEvent::LinkClicked(href));
+            }
             cx.notify();
         }
     }
@@ -1235,7 +1245,14 @@ impl RichTextEditor {
             .key_context(k::KEY_CONTEXT)
             .track_focus(&self.focus)
             .debug_selector(|| "rich-editor".into())
-            .cursor(CursorStyle::IBeam)
+            .cursor(if self.over_link { CursorStyle::PointingHand } else { CursorStyle::IBeam })
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                let over = !this.dragging
+                    && this.pos_at(ev.position).is_some_and(|(pos, _)| this.link_at(ev.position, pos.block).is_some());
+                if std::mem::replace(&mut this.over_link, over) != over {
+                    cx.notify();
+                }
+            }))
             .relative()
             .flex()
             .flex_col()

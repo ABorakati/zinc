@@ -132,6 +132,18 @@ pub(crate) fn spot(pieces: &[Piece], position: Point<Pixels>) -> Option<Spot> {
                         .unwrap_or(Ordering::Equal)
                 })
         })?;
+    // Above or below all of the text: its start or its end.
+    let (mut top, mut bottom) = (bounds.top(), bounds.bottom());
+    for b in pieces.iter().map(Piece::bounds).filter(|b| b.size.height > px(0.)) {
+        (top, bottom) = (top.min(b.top()), bottom.max(b.bottom()));
+    }
+    if position.y < top {
+        return Some(Spot::default());
+    }
+    if position.y > bottom {
+        let last = pieces.len() - 1;
+        return Some(Spot { piece: last, offset: pieces[last].text.len() });
+    }
     let len = pieces[piece].text.len();
     let offset = if position.y < bounds.top() {
         0

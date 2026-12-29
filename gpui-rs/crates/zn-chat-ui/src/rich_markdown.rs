@@ -1266,9 +1266,29 @@ impl RichRenderCtx<'_> {
             )
     }
 
+    /// Whether the selection goes on past the last piece, so that it covers the space after it.
+    fn goes_on(&self) -> bool {
+        let next = self.pieces.len();
+        self.span.is_some_and(|(from, to)| from.piece < next && next <= to.piece)
+    }
+
     /// What a citation reads as: the chip's words in parentheses.
     fn citation_text(&self, target: &SafeCitationTarget, label: &str) -> String {
         citation_text(self.trusted, self.citation_previews, target, label)
+    }
+}
+
+/// A run of text with the space after it, which is coloured when the selection goes on past it.
+fn spaced(run: Div, space_after: bool, selected: bool, selection: gpui::Hsla) -> Div {
+    if !space_after {
+        run
+    } else if selected {
+        div()
+            .flex()
+            .child(run.min_w_0())
+            .child(div().flex_none().w(px(3.5)).bg(selection))
+    } else {
+        run.pr(px(3.5))
     }
 }
 
@@ -2033,6 +2053,8 @@ fn render_inlines(
 ) -> AnyElement {
     let theme = cx.theme();
     let colors = theme.colors.clone();
+    // The space between the lines is part of them, so that a selection has no stripes.
+    let line_height = line_height + px(2.);
 
     let mut row = div()
         .w_full()
@@ -2043,8 +2065,7 @@ fn render_inlines(
         .items_center()
         .when(align == TableAlign::Center, |e| e.justify_center())
         .when(align == TableAlign::Right, |e| e.justify_end())
-        .gap_x(px(0.))
-        .gap_y(px(2.));
+        .gap(px(0.));
 
     let mut sep = "";
     for (tok, space_after) in flow_tokens(inlines, base_bold) {
@@ -2060,17 +2081,20 @@ fn render_inlines(
                 row = row.child(div().w_full().h(px(0.)));
             }
             FlowToken::Code { text: code, .. } => {
+                let code = div()
+                    .px(px(4.))
+                    .py(px(0.5))
+                    .rounded(theme.radius(Radius::Sm))
+                    .bg(colors.sunken)
+                    .font_family(theme.mono_family.clone())
+                    .text_size(theme.text_size(TextSize::Xs))
+                    .text_color(colors.fg)
+                    .child(ctx.run(code, sep, cx));
                 row = row.child(
                     div()
-                        .when(space_after, |e| e.mr(px(4.)))
-                        .px(px(4.))
-                        .py(px(0.5))
-                        .rounded(theme.radius(Radius::Sm))
-                        .bg(colors.sunken)
-                        .font_family(theme.mono_family.clone())
-                        .text_size(theme.text_size(TextSize::Xs))
-                        .text_color(colors.fg)
-                        .child(ctx.run(code, sep, cx)),
+                        .when(space_after, |e| e.pr(px(4.)))
+                        .when(space_after && ctx.goes_on(), |e| e.bg(colors.selection))
+                        .child(code),
                 );
             }
             FlowToken::InlineMath { tex, .. } => {
@@ -2098,7 +2122,7 @@ fn render_inlines(
                 };
                 row = row.child(
                     ctx.whole(copy, sep, math_el, cx)
-                        .when(space_after, |e| e.mr(px(3.5))),
+                        .when(space_after, |e| e.pr(px(3.5))),
                 );
             }
             FlowToken::Word {
@@ -2109,15 +2133,13 @@ fn render_inlines(
                 glued: _,
             } => {
                 row = row.child(
-                    div()
-                        .when(space_after, |e| e.pr(px(3.5)))
+                    spaced(ctx.run(text, sep, cx), space_after, ctx.goes_on(), colors.selection)
                         .text_size(text_size)
                         .line_height(line_height)
                         .text_color(base_color)
                         .when(bold, |e| e.font_weight(FontWeight::BOLD))
                         .when(italic, |e| e.italic())
-                        .when(strike, |e| e.line_through())
-                        .child(ctx.run(text, sep, cx)),
+                        .when(strike, |e| e.line_through()),
                 );
             }
             FlowToken::Citation {
@@ -2163,9 +2185,12 @@ fn render_inlines(
                         .child(shown)
                         .into_any_element()
                 };
-                let chip_el = ctx.whole(read_as, sep, chip_el, cx);
+                let ends = trailing_punct.is_empty();
+                let chip_el = ctx
+                    .whole(read_as, sep, chip_el, cx)
+                    .when(space_after && ends, |e| e.pr(px(3.5)));
                 let punct = (!trailing_punct.is_empty()).then(|| {
-                    ctx.run(trailing_punct, "", cx)
+                    spaced(ctx.run(trailing_punct, "", cx), space_after, ctx.goes_on(), colors.selection)
                         .text_size(text_size)
                         .line_height(line_height)
                         .text_color(base_color)
@@ -2176,7 +2201,6 @@ fn render_inlines(
                         .flex_row()
                         .flex_nowrap()
                         .items_center()
-                        .when(space_after, |e| e.pr(px(3.5)))
                         .child(chip_el)
                         .children(punct),
                 );

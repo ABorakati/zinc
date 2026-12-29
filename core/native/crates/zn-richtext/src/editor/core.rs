@@ -2021,7 +2021,7 @@ impl Core {
         true
     }
 
-    /// A URL followed by a typed space becomes a link (`http(s)://…`, `www.…`).
+    /// An address followed by a typed space becomes a link, see [`linked_address`].
     pub fn autolink(&mut self) -> bool {
         let p = self.sel.head;
         if !self.sel.is_collapsed() || !self.markdown_enabled(p.block) {
@@ -2029,25 +2029,34 @@ impl Core {
         }
         let Some(t) = self.text_of(p.block) else { return false };
         let Some(before) = t.text[..p.offset].strip_suffix(' ') else { return false };
+        let end = before.len();
+        self.link_last_word(p.block, end)
+    }
+
+    /// As [`Self::autolink`], for an address that ends at the caret (Enter).
+    pub fn autolink_at_caret(&mut self) -> bool {
+        let p = self.sel.head;
+        self.sel.is_collapsed() && self.markdown_enabled(p.block) && self.link_last_word(p.block, p.offset)
+    }
+
+    /// Link the word of `block` that ends at `end`, if it is an address.
+    fn link_last_word(&mut self, block: BlockId, end: usize) -> bool {
+        let Some(t) = self.text_of(block) else { return false };
+        let before = &t.text[..end];
         // the end of the last white space char, which may take more than one byte (NBSP, U+2028)
         let start = before.char_indices().rfind(|(_, c)| c.is_whitespace()).map_or(0, |(i, c)| i + c.len_utf8());
-        let word = before[start..].trim_end_matches(|c: char| ".,;:!?)]}'\"。，；：！？）】、".contains(c));
-        let lower = word.to_ascii_lowercase();
-        let rest = ["https://", "http://", "www."].iter().find_map(|s| lower.strip_prefix(s));
-        if !rest.is_some_and(|r| r.len() > 1 && r.contains(|c: char| c.is_alphanumeric())) {
+        self.link_addresses(block, start..end)
+    }
+
+    /// Link every address in `range` of `block`, as an undo step of its own.
+    fn link_addresses(&mut self, block: BlockId, range: Range<usize>) -> bool {
+        let Some(mut t) = self.text_of(block).cloned() else { return false };
+        if !link_addresses_in(&mut t, range) {
             return false;
         }
-        let range = start..start + word.len();
-        if t.slice(range.clone()).runs.iter().any(|r| r.marks.link.is_some() || r.marks.code || r.marks.inline.is_some()) {
-            return false;
-        }
-        let href = if lower.starts_with("www.") { format!("https://{word}") } else { word.to_string() };
         self.checkpoint(EditKind::Other);
         self.break_coalescing();
-        self.text_mut(p.block).unwrap().update_marks(range, |m| {
-            m.link = Some(href.clone());
-            m.link_attrs = None;
-        });
+        *self.text_mut(block).unwrap() = t;
         true
     }
 
@@ -2288,9 +2297,25 @@ impl Core {
             self.break_coalescing();
             self.insert_text(&s);
             self.break_coalescing();
+            let p = self.sel.head;
+            if self.markdown_enabled(p.block) {
+                // `insert_text` can leave characters out, so the start is only as far back as the text goes.
+                let start = p.offset.saturating_sub(s.len());
+                if self.text_of(p.block).is_some_and(|t| t.text.is_char_boundary(start)) {
+                    self.link_addresses(p.block, start..p.offset);
+                }
+            }
             return;
         }
-        let blocks: Vec<Block> = s.split('\n').map(Block::text).collect();
+        let blocks: Vec<Block> = s
+            .split('\n')
+            .map(|line| {
+                let mut block = Block::text(line);
+                let len = block.text.len();
+                link_addresses_in(&mut block.text, 0..len);
+                block
+            })
+            .collect();
         self.paste_blocks(blocks);
     }
 
@@ -2333,6 +2358,41 @@ impl Core {
     }
 }
 
+
+/// Where in `word` there is an address (`http(s)://…`, `www.…`, `zinc://…`, `zotero://…`) without the
+/// punctuation around it, and where it leads.
+fn linked_address(word: &str) -> Option<(Range<usize>, String)> {
+    let start = word.len() - word.trim_start_matches(|c: char| "([{<'\"“‘（".contains(c)).len();
+    let word = &word[start..];
+    let word = word.trim_end_matches(|c: char| ".,;:!?)]}'\"。，；：！？）】、".contains(c));
+    let lower = word.to_ascii_lowercase();
+    let rest = ["https://", "http://", "www.", "zinc://", "zotero://"].iter().find_map(|s| lower.strip_prefix(s))?;
+    if rest.len() < 2 || !rest.contains(|c: char| c.is_alphanumeric()) {
+        return None;
+    }
+    let href = if lower.starts_with("www.") { format!("https://{word}") } else { word.to_string() };
+    Some((start..start + word.len(), href))
+}
+
+/// Link the addresses in `range`, except in code, objects and text that is a link already.
+fn link_addresses_in(t: &mut RichText, range: Range<usize>) -> bool {
+    let mut found = vec![];
+    let mut start = range.start;
+    for word in t.text[range].split_inclusive(char::is_whitespace) {
+        if let Some((address, href)) = linked_address(word.trim_end_matches(char::is_whitespace)) {
+            found.push((start + address.start..start + address.end, href));
+        }
+        start += word.len();
+    }
+    found.retain(|(r, _)| !t.slice(r.clone()).runs.iter().any(|r| r.marks.link.is_some() || r.marks.code || r.marks.inline.is_some()));
+    for (r, href) in &found {
+        t.update_marks(r.clone(), |m| {
+            m.link = Some(href.clone());
+            m.link_attrs = None;
+        });
+    }
+    !found.is_empty()
+}
 
 fn prune_after(b: &mut Block, end: Pos, pos: &HashMap<BlockId, usize>) {
     let ei = pos.get(&end.block).copied().unwrap_or(usize::MAX);
@@ -2637,6 +2697,38 @@ mod tests {
         assert!(!c.autolink());
         assert_eq!(dump(&c), "p 见 <a>www.a.com/x</a>). https:// \n");
         assert_eq!(c.text_of(id(&c, 0)).unwrap().runs.iter().find_map(|r| r.marks.link.clone()).as_deref(), Some("https://www.a.com/x"));
+    }
+
+    #[test]
+    fn pasted_addresses_become_links() {
+        let links = |c: &Core| -> Vec<(String, String)> {
+            c.doc.blocks.iter().flat_map(|b| b.text.spans().filter_map(|(r, m)| Some((b.text.text[r].to_string(), m.link.clone()?)))).collect()
+        };
+        let item = "zinc://select/library/items/ABCD1234";
+        let own = |s: &str| (s.to_string(), s.to_string());
+        let mut c = doc("p see ");
+        at(&mut c, 0, 4);
+        c.paste_text(item);
+        assert_eq!(links(&c), [own(item)]);
+        // The link and the paste are two steps, so that the text can stay plain.
+        c.undo();
+        assert_eq!((links(&c).len(), dump(&c)), (0, format!("p see {item}\n")));
+
+        let mut c = doc("p ");
+        at(&mut c, 0, 0);
+        c.paste_text("é (www.a.com/x), and zotero://select/library/items/ABCD1234.");
+        assert_eq!(links(&c), [("www.a.com/x".into(), "https://www.a.com/x".into()), own("zotero://select/library/items/ABCD1234")]);
+
+        let mut c = doc("p ");
+        at(&mut c, 0, 0);
+        c.paste_text("https://a.example/1\nno link\nzinc:// javascript://x\nhttps://a.example/2");
+        assert_eq!(links(&c), [own("https://a.example/1"), own("https://a.example/2")]);
+
+        let mut c = doc("p https://a.example");
+        let b = id(&c, 0);
+        c.sel = Selection::caret(Pos::new(b, 17));
+        assert!(c.autolink_at_caret() && !c.autolink_at_caret());
+        assert_eq!(links(&c), [own("https://a.example")]);
     }
 
     #[test]

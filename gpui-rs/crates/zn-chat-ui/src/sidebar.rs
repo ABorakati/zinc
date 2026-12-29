@@ -55,7 +55,7 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, Task, Window,
     canvas, div, ease_in_out, img, list, prelude::FluentBuilder as _, px, relative,
 };
-use gpui::{CursorStyle, DispatchPhase, MouseButton, MouseDownEvent};
+use gpui::{CursorStyle, DispatchPhase, MouseButton, MouseDownEvent, MouseMoveEvent};
 use zn_ui_theme::{ElasticScroll, ScrollEdges, elastic_viewport};
 
 /// Key context of the pane. The host keeps its single-key and editing shortcuts out of it.
@@ -5292,19 +5292,31 @@ impl ChatSidebarView {
                         cx.notify();
                     });
                 })
-                .on_mouse_move(move |event, _, cx| {
-                    drag.update(cx, |selection, cx| {
-                        if selection.dragging
-                            && event.dragging()
-                            && selection.row == drag_row
-                            && let Some(at) = selection::spot(&drag_pieces, event.position)
-                            && at != selection.head
-                        {
-                            selection.head = at;
-                            cx.notify();
-                        }
-                    });
-                })
+                // Heard in the whole window: the selection also follows a pointer outside the message.
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |_, _, window, _| {
+                            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                                if phase != DispatchPhase::Capture || !event.dragging() {
+                                    return;
+                                }
+                                drag.update(cx, |selection, cx| {
+                                    if selection.dragging
+                                        && selection.row == drag_row
+                                        && let Some(at) = selection::spot(&drag_pieces, event.position)
+                                        && at != selection.head
+                                    {
+                                        selection.head = at;
+                                        cx.notify();
+                                    }
+                                });
+                            });
+                        },
+                    )
+                    .absolute()
+                    .size_0(),
+                )
                 .on_mouse_up(MouseButton::Left, move |_, _, cx| stop_drag(&up, cx))
                 .on_mouse_up_out(MouseButton::Left, move |_, _, cx| stop_drag(&up_out, cx))
                 .on_key_down(move |event, _, cx| {
@@ -5363,22 +5375,12 @@ impl ChatSidebarView {
             let _ = view.update(cx, |this, cx| this.copy_message(&id, cx));
         });
         let own = matches!(row.role, ChatRole::User);
-        let colors = &cx.theme().colors;
-        el.pb(px(if own { 8. } else { 26. })).child(
+        // Below the message, on the side where it stands.
+        el.pb(px(26.)).child(
             div()
                 .absolute()
                 .bottom_0()
-                .map(|el| {
-                    if own {
-                        el.right(px(8.))
-                            .rounded(px(6.))
-                            .border_1()
-                            .border_color(colors.border)
-                            .bg(colors.surface)
-                    } else {
-                        el.left_0()
-                    }
-                })
+                .map(|el| if own { el.right_0() } else { el.left_0() })
                 .opacity(0.)
                 .group_hover(group, |style| style.opacity(1.))
                 .when(show, |el| el.opacity(1.))

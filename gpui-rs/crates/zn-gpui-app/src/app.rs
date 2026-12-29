@@ -473,6 +473,10 @@ impl Render for StatusTooltip {
 /// tab switches.
 const MAX_INACTIVE_PDF_LRU: usize = 8;
 
+/// The strip between the library and AI Chat that resizes the chat.
+#[cfg(not(target_arch = "wasm32"))]
+const CHAT_HANDLE_W: f32 = 6.;
+
 pub struct ZincApp {
     pub(crate) state: Entity<AppState>,
     top_bar: Entity<TopBarView>,
@@ -4940,6 +4944,16 @@ impl ZincApp {
         };
         let library_visible = visible_tabs.iter().any(|t| *t == ActiveTab::Library);
 
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // With its resize handle and the border of the drop zone.
+            let beside = if self.chat_sidebar.open {
+                self.chat_sidebar_width() + CHAT_HANDLE_W + 2.
+            } else {
+                0.
+            };
+            self.items_pane.update(cx, |pane, _| pane.set_width_beside(beside));
+        }
         let viewport_w: f32 = window.viewport_size().width.into();
         let library_viewport_w = match &tab_split {
             Some(split) if split.orientation == SplitTabOrientation::Vertical => {
@@ -5525,7 +5539,7 @@ impl ZincApp {
                 .id("chat-sidebar-resize-handle")
                 .flex()
                 .flex_none()
-                .w(px(6.))
+                .w(px(CHAT_HANDLE_W))
                 .h_full()
                 .items_center()
                 .justify_center()

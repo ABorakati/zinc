@@ -442,6 +442,7 @@ pub struct ItemsPaneView {
     pub(crate) toolbar_width: std::rc::Rc<std::cell::Cell<f32>>,
     pub(crate) tag_bar_width: std::rc::Rc<std::cell::Cell<f32>>,
     last_pane_layout: Option<crate::cards::PaneLayoutSnapshot>,
+    width_beside: f32,
     pub(crate) table_scroll_handle: UniformListScrollHandle,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) file_drop_paper: file_drop::FileDropPaper,
@@ -632,6 +633,7 @@ impl ItemsPaneView {
             toolbar_width: std::rc::Rc::new(std::cell::Cell::new(0.0)),
             tag_bar_width: std::rc::Rc::new(std::cell::Cell::new(0.0)),
             last_pane_layout: None,
+            width_beside: 0.,
             table_scroll_handle,
             table_rows: Vec::new(),
             table_rows_key: None,
@@ -809,6 +811,12 @@ impl ItemsPaneView {
     }
 
     /// Put the keyboard in the quick search box (Ctrl+F or Ctrl+Shift+K).
+    /// The width of what the app shows beside the library, such as AI Chat. The list then has its new layout in the
+    /// first frame after that opens or closes.
+    pub fn set_width_beside(&mut self, width: f32) {
+        self.width_beside = width;
+    }
+
     pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let handle = self.search_input.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
@@ -1810,7 +1818,7 @@ impl ItemsPaneView {
         let (next_layout, qmode) = {
             let st = self.state.read(cx);
             (
-                crate::cards::PaneLayoutSnapshot::from_state(st, viewport_w),
+                crate::cards::PaneLayoutSnapshot::from_state(st, viewport_w, self.width_beside),
                 st.qmode,
             )
         };

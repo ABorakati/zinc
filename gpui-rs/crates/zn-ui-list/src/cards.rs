@@ -861,16 +861,19 @@ pub(crate) struct PaneLayoutSnapshot {
     pub(crate) sidebar_width_px: i32,
     pub(crate) itempane_width_px: i32,
     pub(crate) viewport_width_px: i32,
+    /// What the app shows beside the library and its panes: AI Chat.
+    pub(crate) beside_px: i32,
 }
 
 impl PaneLayoutSnapshot {
-    pub(crate) fn from_state(st: &AppState, viewport_w: f32) -> Self {
+    pub(crate) fn from_state(st: &AppState, viewport_w: f32, beside_w: f32) -> Self {
         Self {
             left_open: st.left_open,
             right_open: st.right_open,
             sidebar_width_px: st.sidebar_width.round() as i32,
             itempane_width_px: st.itempane_width.round() as i32,
             viewport_width_px: viewport_w.round() as i32,
+            beside_px: beside_w.round() as i32,
         }
     }
 }
@@ -973,7 +976,8 @@ pub(crate) fn estimate_center_pane_width(
         next.sidebar_width_px as f32,
         next.itempane_width_px as f32,
     )?;
-    let delta = (next_vp - prev_vp) - (next_side - prev_side);
+    let beside = (next.beside_px - prev.beside_px) as f32;
+    let delta = (next_vp - prev_vp) - (next_side - prev_side) - beside;
     if delta.abs() < 0.5 {
         return None;
     }
@@ -4844,6 +4848,7 @@ mod tests {
             sidebar_width_px: 240,
             itempane_width_px: 360,
             viewport_width_px: 1400,
+            beside_px: 0,
         };
         // Closing flush left sidebar returns exactly `sidebar_width` (`+240`).
         let no_left = PaneLayoutSnapshot {
@@ -4887,6 +4892,14 @@ mod tests {
         assert_eq!(estimate_center_pane_width(636.0, med_both, med_no_right), None);
 
         // Unmeasured, unchanged, or narrow `< 760px` layouts return `None`.
+        // AI Chat opens beside the library, and closes.
+        let with_chat = PaneLayoutSnapshot {
+            beside_px: 368,
+            ..base
+        };
+        assert_eq!(estimate_center_pane_width(764.0, base, with_chat), Some(396.0));
+        assert_eq!(estimate_center_pane_width(396.0, with_chat, base), Some(764.0));
+
         assert_eq!(estimate_center_pane_width(0.0, base, no_left), None);
         assert_eq!(estimate_center_pane_width(764.0, base, base), None);
         let narrow = PaneLayoutSnapshot {

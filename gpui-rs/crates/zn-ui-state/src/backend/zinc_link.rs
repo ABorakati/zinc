@@ -51,6 +51,17 @@ fn is_plain_key(key: &str) -> bool {
     !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
+/// The `zinc://` form of a link in a note that leads to something in the library. Notes from Zotero have `zotero://`.
+pub fn as_zinc_link(link: &str) -> Option<String> {
+    let link = link.trim();
+    let (scheme, rest) = link.split_once("://")?;
+    if scheme.eq_ignore_ascii_case("zinc") {
+        return Some(link.to_owned());
+    }
+    let zinc = format!("zinc://{rest}");
+    (scheme.eq_ignore_ascii_case("zotero") && parse_zinc_link(&zinc).is_some()).then_some(zinc)
+}
+
 /// Reads a `zinc://` link.
 pub fn parse_zinc_link(link: &str) -> Option<ZincLink> {
     let link = link.trim();
@@ -473,8 +484,7 @@ impl AppState {
             self.link_library("items", file),
             percent_encode_component(annotation)
         );
-        cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
-        self.toast("Copied link", Some(link), ToastKind::Success, cx);
+        cx.write_to_clipboard(ClipboardItem::new_string(link));
     }
 
     /// Copy the link of a collection or a saved search.
@@ -493,20 +503,15 @@ impl AppState {
             }
             _ => return,
         };
-        cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
-        self.toast("Copied link", Some(link), ToastKind::Success, cx);
+        cx.write_to_clipboard(ClipboardItem::new_string(link));
     }
 
     pub(super) fn copy_zinc_links(&mut self, keys: &[String], cx: &mut Context<Self>) {
         let links: Vec<String> = keys.iter().map(|key| self.zinc_link(key)).collect();
-        let title = match links.len() {
-            0 => return,
-            1 => "Copied link".to_owned(),
-            n => format!("Copied {n} links"),
-        };
-        let first = links.first().cloned();
+        if links.is_empty() {
+            return;
+        }
         cx.write_to_clipboard(ClipboardItem::new_string(links.join("\n")));
-        self.toast(title, first, ToastKind::Success, cx);
     }
 }
 
@@ -593,6 +598,16 @@ mod tests {
             let wanted = ZincLink { group, view, item, open, page: None, annotation: None };
             assert_eq!(parse_zinc_link(text), Some(wanted), "{text}");
         }
+    }
+
+    #[test]
+    fn a_link_in_a_note_can_be_from_zotero() {
+        let item = "select/library/items/ABCD1234";
+        for scheme in ["zinc", "zotero", "ZOTERO"] {
+            assert_eq!(as_zinc_link(&format!("{scheme}://{item}")).and_then(|l| parse_zinc_link(&l)), parse_zinc_link(&format!("zinc://{item}")));
+        }
+        assert_eq!(as_zinc_link("https://example.org/select/library/items/ABCD1234"), None);
+        assert_eq!(as_zinc_link("zotero://debug"), None);
     }
 
     #[test]
