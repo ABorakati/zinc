@@ -1,7 +1,8 @@
 //! `zinc://` links to items and files, in the form of Zotero's `zotero://` links:
 //!
 //! - `zinc://select/library/items/<KEY>` selects an item;
-//! - `zinc://open-pdf/library/items/<KEY>?page=<N>` opens a file, or the main file of an item;
+//! - `zinc://open-file/library/items/<KEY>?page=<N>` opens a file, or the main file of an item;
+//! - `open-pdf` is Zotero's name for `open-file`, so that its links work with only the scheme changed;
 //! - `?annotation=<KEY>` goes to a highlight or another annotation in the file;
 //! - `groups/<ID>` in place of `library` names a group library;
 //! - `@<citation key>` can stand in place of `<KEY>`, as with Better BibTeX for Zotero;
@@ -56,7 +57,8 @@ pub fn parse_zinc_link(link: &str) -> Option<ZincLink> {
     };
     let open = match action {
         "select" => false,
-        "open-pdf" => true,
+        // Zotero says `open-pdf` for every kind of file.
+        "open-file" | "open-pdf" => true,
         _ => return None,
     };
     let key = percent_decode_component(key);
@@ -252,9 +254,21 @@ impl AppState {
             .is_ok_and(|rows| !rows.is_empty())
     }
 
-    /// The link that selects an item in Zinc.
+    /// The link that selects an item in Zinc, or opens a file of a paper. The link of a file stays
+    /// with this file when the paper gets another main file.
     pub fn zinc_link(&self, key: &str) -> String {
-        format!("zinc://select/{}/items/{key}", self.link_library(key))
+        let action = if self.is_file_of_a_paper(key) { "open-file" } else { "select" };
+        format!("zinc://{action}/{}/items/{key}", self.link_library(key))
+    }
+
+    fn is_file_of_a_paper(&self, key: &str) -> bool {
+        self.db()
+            .query_rows(
+                "SELECT 1 AS found FROM items i JOIN attachments a ON a.item_key = i.key
+                 WHERE i.key = ? AND COALESCE(i.parent_key, '') <> '' AND a.link_mode <> 'linked_url'",
+                &[SqlValue::Text(key.to_owned())],
+            )
+            .is_ok_and(|rows| !rows.is_empty())
     }
 
     /// The library part of a link to this item.
@@ -292,7 +306,7 @@ impl AppState {
             return;
         }
         let link = format!(
-            "zinc://open-pdf/{}/items/{file}?annotation={annotation}",
+            "zinc://open-file/{}/items/{file}?annotation={annotation}",
             self.link_library(file)
         );
         cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
@@ -348,6 +362,8 @@ mod tests {
             (" ZINC://select/library/items/ABCD1234/ ", link("ABCD1234", false, None)),
             ("zinc://select/groups/42/items/ABCD1234", link("ABCD1234", false, None)),
             ("zinc://open-pdf/library/items/ABCD1234", link("ABCD1234", true, None)),
+            ("zinc://open-file/library/items/ABCD1234", link("ABCD1234", true, None)),
+            ("zinc://open-file/groups/42/items/ABCD1234?page=3", link("ABCD1234", true, Some(3))),
             ("zinc://select/items/ABCD1234", link("ABCD1234", false, None)),
             ("zinc://open-pdf/items/ABCD1234?page=3", link("ABCD1234", true, Some(3))),
             (

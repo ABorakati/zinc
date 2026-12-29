@@ -73,12 +73,13 @@ On a child row:
   - **Open** opens it as a double-click does.
   - **Open in Default App** opens the file in the app that your computer uses for it. The menu of the paper has it too, for its main file. If you [open PDFs in another app](reader.md#open-pdfs-in-another-app), there is also **Open in Zinc**.
   - **Show in Finder** shows the file in its folder. On Windows the entry is **Show in Explorer**, on Linux **Show in Files**.
+  - **Copy Link** copies a [link](#links-to-papers) that opens this file. The link of a web link or a note shows it in the item pane.
   - **Rename File…** shows the name of the file, so that you can change it.
   - **Rename from Metadata** names the file after its item.
   - **Move into Zinc** is there for a linked file, and moves it into Zinc's own storage.
   - **Move to Trash** removes only this attachment or note. The item stays.
 
-  A web link has only **Open** and **Move to Trash**, and a note only **Move to Trash**.
+  A web link has only **Open**, **Copy Link** and **Move to Trash**, and a note only **Copy Link** and **Move to Trash**.
 
   When the file of an attachment is not on this computer, the entries that need it are grey. **Open** still works for a saved web page: it opens its web address. In a read-only library, the entries that rename, move or delete are grey.
 
@@ -150,17 +151,19 @@ A link that starts with `zinc://` opens a paper in Zinc from another program, fo
 | Link | What it does |
 |---|---|
 | `zinc://select/library/items/ABCD1234` | selects the paper |
-| `zinc://open-pdf/library/items/ABCD1234` | opens its PDF |
-| `zinc://open-pdf/library/items/ABCD1234?page=3` | opens its PDF at page 3 |
-| `zinc://open-pdf/library/items/ABCD1234?annotation=EFGH5678` | opens the PDF at a highlight or another annotation |
+| `zinc://open-file/library/items/ABCD1234` | opens its main file, usually the PDF |
+| `zinc://open-file/library/items/ABCD1234?page=3` | opens it at page 3 |
+| `zinc://open-file/library/items/ABCD1234?annotation=EFGH5678` | opens it at a highlight or another annotation |
 
 - `ABCD1234` stands for the key of the paper. The key of an attachment works too.
 - `@` and the citation key can stand in place of `ABCD1234`, for example `zinc://select/library/items/@miller2025`. Such a link stops working when the citation key changes; the key in **Copy Link** never changes.
 - `library/` can be left out: `zinc://select/items/ABCD1234`.
+- To get the link of one file of a paper, right-click the file below the paper, or press **More actions** in the item pane, and choose **Copy Link**.
+- For a page or a passage, use the link of the file or of a highlight. The link of the paper opens its main file, which can change: when you add the published version to a preprint, page 3 may show something else. The links of the preprint's file and of its highlights keep working as long as you keep the file.
 - To get the link of a highlight, click the highlight in the PDF, then the link button next to **Delete**. The link keeps working when you change the colour or the comment. If you delete the highlight, the link only opens the PDF.
 - The page is counted from the first page of the PDF, not the number printed on it. Files without pages, such as books in EPUB format and saved web pages, open without going to a page.
 - For a paper in a group library, the link has `groups/` and the number of the group in place of `library`.
-- The links in the table are Zotero's links with `zinc` in place of `zotero`. Papers synced through zotero.org have the same key in both apps, so you can turn a Zotero link into a Zinc link by changing this word.
+- Zotero's links work with `zinc` in place of `zotero`, because papers synced through zotero.org have the same key in both apps. Zotero writes `open-pdf` instead of `open-file`; Zinc accepts `open-pdf` only for these links.
 - `zotero://` links in other programs still open Zotero.
 
 ### Keyboard shortcuts

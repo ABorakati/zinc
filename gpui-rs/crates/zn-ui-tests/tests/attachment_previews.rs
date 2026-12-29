@@ -721,14 +721,15 @@ fn each_attachment_has_one_card_with_its_own_menu(cx: &mut TestAppContext) {
         // The files of this test are linked, the one of the fixture is stored.
         let linked = !key.starts_with("ATT0");
         let show = format!("Show in {}", zn_ui_theme::platform::file_manager_name());
-        let mut expected = vec!["Open", "Open in Default App", &show, "Rename File…", "Rename from Metadata", "Move into Zinc", "Move to Trash"];
+        let mut expected = vec!["Open", "Open in Default App", &show, "Copy Link", "Rename File…", "Rename from Metadata", "Move into Zinc", "Move to Trash"];
         if !linked {
-            expected.remove(5);
+            expected.remove(6);
         }
         assert_eq!(labels, expected, "{key}");
-        // Without the file on this computer, only "Move to Trash" is on.
-        let off: Vec<bool> = entries.iter().map(|e| e.1).collect();
+        // Without the file on this computer, only "Copy Link" and "Move to Trash" are on.
+        let off: Vec<bool> = entries.iter().filter(|e| e.0 != "Copy Link").map(|e| e.1).collect();
         let (trash, rest) = off.split_last().expect("entries");
+        assert!(entries.iter().any(|e| e.0 == "Copy Link" && !e.1), "{key}: {entries:?}");
         assert!(!trash && rest.iter().all(|off| *off == missing), "{key}: {entries:?}");
         assert!(entries.iter().all(|e| e.2.contains(key.as_str())), "{key}: {entries:?}");
         r.settle();
@@ -849,6 +850,7 @@ fn the_card_menu_hides_file_actions_in_trash_and_disables_them_in_readonly_libra
             ("Open".to_owned(), false),
             ("Open in Default App".to_owned(), false),
             (show, false),
+            ("Copy Link".to_owned(), false),
             ("Rename File…".to_owned(), true),
             ("Rename from Metadata".to_owned(), true),
             ("Move into Zinc".to_owned(), true),

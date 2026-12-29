@@ -58,7 +58,7 @@ fn a_link_to_a_file_selects_its_paper_and_shows_the_file(cx: &mut TestAppContext
 fn a_link_opens_a_pdf_at_its_page(cx: &mut TestAppContext) {
     let mut r = rig(cx, ViewMode::Cards);
     look_elsewhere(&mut r);
-    open(&mut r, "zinc://open-pdf/library/items/ATTPDF01?page=3");
+    open(&mut r, "zinc://open-file/library/items/ATTPDF01?page=3");
     assert_eq!(read(&r, |s| s.active_tab.clone()), ActiveTab::Reader(PDF.into()));
     assert_eq!(read(&r, |s| s.pending_reader_jump.clone()), Some((PDF.into(), 2, None)));
 }
@@ -68,7 +68,7 @@ fn the_reader_goes_to_the_page_of_the_link(cx: &mut TestAppContext) {
     let mut r = rig(cx, ViewMode::Cards);
     std::fs::write(&r.pdf, make_multi_page_pdf(5)).expect("a PDF with 5 pages");
     r.cx.executor().allow_parking();
-    open(&mut r, "zinc://open-pdf/library/items/ATTPDF01?page=3");
+    open(&mut r, "zinc://open-file/library/items/ATTPDF01?page=3");
     let (state, path) = (r.state.clone(), r.pdf.clone());
     let (reader, window) = r.cx.add_window_view(move |_, cx| {
         ReaderView::new(PDF.into(), "The PDF".into(), Some(path), state, cx)
@@ -77,13 +77,13 @@ fn the_reader_goes_to_the_page_of_the_link(cx: &mut TestAppContext) {
     // page after the end.
     for (link, page) in [
         (None, 3),
-        (Some("zinc://open-pdf/library/items/ATTPDF01?page=5"), 5),
-        (Some("zinc://open-pdf/library/items/ATTPDF01"), 5),
-        (Some("zinc://open-pdf/library/items/PARENT01?page=2"), 2),
-        (Some("zinc://open-pdf/library/items/PARENT01?page=4"), 4),
+        (Some("zinc://open-file/library/items/ATTPDF01?page=5"), 5),
+        (Some("zinc://open-file/library/items/ATTPDF01"), 5),
+        (Some("zinc://open-file/library/items/PARENT01?page=2"), 2),
+        (Some("zinc://open-file/library/items/PARENT01?page=4"), 4),
         (None, 1),
-        (Some("zinc://open-pdf/library/items/PARENT01?page=4"), 4),
-        (Some("zinc://open-pdf/library/items/PARENT01?page=99"), 5),
+        (Some("zinc://open-file/library/items/PARENT01?page=4"), 4),
+        (Some("zinc://open-file/library/items/PARENT01?page=99"), 5),
     ] {
         if let Some(link) = link {
             r.state.update(window, |s, cx| s.open_zinc_link(link, cx));
@@ -113,7 +113,7 @@ fn the_page_of_a_link_is_dropped_for_a_file_without_pages(cx: &mut TestAppContex
     let db = r._fixture.open_db().expect("db");
     zn_base::traits::SqlBackend::execute(&db, &sql, &[]).expect("make it a book");
     drop(db);
-    open(&mut r, "zinc://open-pdf/library/items/ATTGONE1?page=3&annotation=HIGHLT03");
+    open(&mut r, "zinc://open-file/library/items/ATTGONE1?page=3&annotation=HIGHLT03");
     assert_eq!(read(&r, |s| s.active_tab.clone()), ActiveTab::Reader("ATTGONE1".into()));
     assert_eq!(read(&r, |s| s.pending_reader_jump.clone()), None);
     assert_eq!(read(&r, |s| s.extra.pending_reader_annotation.clone()), None);
@@ -143,7 +143,7 @@ fn a_link_goes_to_a_highlight_and_the_card_copies_it(cx: &mut TestAppContext) {
         s.save_reader_annotations(PDF, &[highlight("HIGHLT03", 2), highlight("HIGHLT05", 4)], &[])
             .expect("save the highlights");
     });
-    // The page in the link is an old one: the highlight decides.
+    // A link from Zotero, with an old page: the highlight decides.
     open(&mut r, "zinc://open-pdf/library/items/ATTPDF01?page=1&annotation=HIGHLT03");
     let (state, path) = (r.state.clone(), r.pdf.clone());
     let (reader, window) = r.cx.add_window_view(move |_, cx| {
@@ -167,7 +167,7 @@ fn a_link_goes_to_a_highlight_and_the_card_copies_it(cx: &mut TestAppContext) {
     let follow = |window: &mut gpui::VisualTestContext, link: &str| {
         r.state.update(window, |s, cx| s.open_zinc_link(link, cx));
     };
-    follow(window, "zinc://open-pdf/library/items/PARENT01?annotation=HIGHLT05");
+    follow(window, "zinc://open-file/library/items/PARENT01?annotation=HIGHLT05");
     assert_eq!(wait(window), (5, Some("HIGHLT05".into())));
 
     // The card is in its place after the page has scrolled.
@@ -178,7 +178,7 @@ fn a_link_goes_to_a_highlight_and_the_card_copies_it(cx: &mut TestAppContext) {
     let button = window.debug_bounds("ann-pop-copy-link").expect("Copy Link on the card");
     window.simulate_click(button.center(), gpui::Modifiers::default());
     let link = window.read_from_clipboard().and_then(|c| c.text()).expect("a copied link");
-    assert_eq!(link, "zinc://open-pdf/library/items/ATTPDF01?annotation=HIGHLT05");
+    assert_eq!(link, "zinc://open-file/library/items/ATTPDF01?annotation=HIGHLT05");
 
     // The same link again, from another page.
     reader.update(window, |view, cx| view.go_to_page(0, cx));
@@ -187,7 +187,7 @@ fn a_link_goes_to_a_highlight_and_the_card_copies_it(cx: &mut TestAppContext) {
     assert_eq!(wait(window), (5, Some("HIGHLT05".into())));
 
     // A highlight that is gone: the page of the link still counts.
-    follow(window, "zinc://open-pdf/library/items/ATTPDF01?page=2&annotation=GONE0001");
+    follow(window, "zinc://open-file/library/items/ATTPDF01?page=2&annotation=GONE0001");
     assert_eq!(wait(window).0, 2);
     let title = window.read(|cx| r.state.read(cx).toasts.last().map(|t| t.title.to_string()));
     assert_eq!(title.as_deref(), Some("The annotation of this link is not in the PDF"));
@@ -196,7 +196,7 @@ fn a_link_goes_to_a_highlight_and_the_card_copies_it(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_link_to_a_paper_opens_its_main_file(cx: &mut TestAppContext) {
     let mut r = rig(cx, ViewMode::Cards);
-    open(&mut r, "zinc://open-pdf/library/items/PARENT01");
+    open(&mut r, "zinc://open-file/library/items/PARENT01");
     assert_eq!(read(&r, |s| s.active_tab.clone()), ActiveTab::Reader(PDF.into()));
     assert_eq!(read(&r, |s| s.pending_reader_jump.clone()), None);
 }
@@ -264,7 +264,7 @@ fn a_link_with_a_citation_key_finds_the_paper(cx: &mut TestAppContext) {
     open(&mut r, "zinc://select/items/@miller2025");
     assert_eq!(read(&r, |s| s.selected_keys.clone()), [PAPER]);
 
-    open(&mut r, "zinc://open-pdf/library/items/@miller2025?page=2");
+    open(&mut r, "zinc://open-file/library/items/@miller2025?page=2");
     assert_eq!(read(&r, |s| s.active_tab.clone()), ActiveTab::Reader(PDF.into()));
 
     // It belongs to My Library, not to a group.
@@ -276,11 +276,33 @@ fn a_link_with_a_citation_key_finds_the_paper(cx: &mut TestAppContext) {
 fn copy_link_gives_one_link_per_line(cx: &mut TestAppContext) {
     let r = rig(cx, ViewMode::Cards);
     r.state.update(r.cx, |s, cx| {
-        s.run_menu_action(MenuAction::CopyLinks(vec![PAPER.into(), PDF.into()]), cx);
+        s.run_menu_action(MenuAction::CopyLinks(vec![PAPER.into(), "NOTE0001".into()]), cx);
     });
     let copied = r.cx.read_from_clipboard().and_then(|c| c.text());
     assert_eq!(
         copied.as_deref(),
-        Some("zinc://select/library/items/PARENT01\nzinc://select/library/items/ATTPDF01")
+        Some("zinc://select/library/items/PARENT01\nzinc://select/library/items/NOTE0001")
     );
+}
+
+/// The links of a preprint must not lead to the published PDF.
+#[gpui::test]
+fn the_link_of_a_file_opens_this_file_and_not_the_main_one(cx: &mut TestAppContext) {
+    let mut r = rig(cx, ViewMode::Table);
+    let preprint = r._fixture.dir.join("preprint.pdf");
+    std::fs::write(&preprint, make_multi_page_pdf(2)).expect("write the preprint");
+    let sql = format!("UPDATE attachments SET path = '{}' WHERE item_key = 'ATTGONE1'", preprint.display());
+    crate::child_menu::change_library(&r, &sql);
+
+    let menu = r.menu_of("ATTGONE1");
+    r.run(menu, "Copy Link");
+    let link = r.cx.read_from_clipboard().and_then(|c| c.text()).expect("a copied link");
+    assert_eq!(link, "zinc://open-file/library/items/ATTGONE1");
+    look_elsewhere(&mut r);
+    open(&mut r, &format!("{link}?page=2"));
+    assert_eq!(read(&r, |s| s.active_tab.clone()), ActiveTab::Reader("ATTGONE1".into()));
+
+    // The paper itself opens its main file.
+    open(&mut r, "zinc://open-file/library/items/PARENT01");
+    assert_eq!(read(&r, |s| s.active_tab.clone()), ActiveTab::Reader(PDF.into()));
 }
