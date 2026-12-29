@@ -10,7 +10,7 @@ use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 use zn_ui_chrome::SidebarView;
 use zn_ui_settings::SettingsView;
 use zn_ui_state::SidebarSection::{self, *};
-use zn_ui_state::{AppState, LibraryView};
+use zn_ui_state::{AppState, ItemSection, LibraryView};
 
 const HEADINGS: [(&str, SidebarSection); 4] = [
     ("sidebar-hdr-library", Library),
@@ -88,6 +88,17 @@ fn dragging_a_heading_moves_its_section_and_the_order_is_kept(cx: &mut TestAppCo
     assert!(cx.read(|cx| state.read(cx).library_section_open), "a drag does not fold the section");
     assert_eq!(open(&fixture).sidebar_section_order, drawn(cx), "the next start uses the order");
 
+    // The free space below the sections is the last place.
+    drag(cx, "sidebar-hdr-library", "sidebar-below-sections");
+    assert_eq!(drawn(cx), [SavedSearches, GroupLibraries, Collections, Library]);
+    drag(cx, "sidebar-hdr-library", "sidebar-hdr-collections");
+    assert_eq!(drawn(cx), [SavedSearches, GroupLibraries, Library, Collections]);
+
+    // A click during which the pointer moves a little still folds the section, and moves nothing.
+    drag(cx, "sidebar-hdr-collections", "sidebar-hdr-collections");
+    assert!(!cx.read(|cx| state.read(cx).collections_section_open));
+    assert_eq!(drawn(cx), [SavedSearches, GroupLibraries, Library, Collections]);
+
     // The arrow keys follow the order on the screen: My Library now comes after the group.
     cx.update(|window, cx| window.focus(&gpui::Focusable::focus_handle(sidebar.read(cx), cx), cx));
     state.update(cx, |st, cx| st.set_view(LibraryView::MyLibrary, cx));
@@ -104,7 +115,7 @@ fn the_buttons_in_settings_move_a_section_and_reset_restores_the_order(cx: &mut 
     state.update(cx, |s, cx| s.open_settings(Some("sidebars"), cx));
     let st = state.clone();
     let (settings, cx) = cx.add_window_view(move |_, cx| SettingsView::new(st, cx));
-    let mut click = |id: &'static str| {
+    let click = |cx: &mut VisualTestContext, id: &'static str| {
         for clicked in [false, true] {
             cx.run_until_parked();
             let settings = settings.clone();
@@ -119,14 +130,27 @@ fn the_buttons_in_settings_move_a_section_and_reset_restores_the_order(cx: &mut 
         cx.read(|cx| state.read(cx).sidebar_section_order.clone())
     };
     assert_eq!(
-        click("settings-sidebar-up-group-libraries"),
+        click(cx, "settings-sidebar-up-group-libraries"),
         [Library, SavedSearches, GroupLibraries, Collections]
     );
     assert_eq!(
-        click("settings-sidebar-down-library"),
+        click(cx, "settings-sidebar-down-library"),
         [SavedSearches, Library, GroupLibraries, Collections]
     );
     // The first one cannot go up.
-    assert_eq!(click("settings-sidebar-up-saved-searches")[0], SavedSearches);
-    assert_eq!(click("settings-sidebars-reset"), SidebarSection::DEFAULT_ORDER);
+    assert_eq!(click(cx, "settings-sidebar-up-saved-searches")[0], SavedSearches);
+
+    // Without a group, the sidebar does not show Group Libraries: one click moves past it.
+    state.update(cx, |s, cx| {
+        s.libraries.retain(|l| l.id == 1);
+        s.move_item_section_before(ItemSection::Tags, Some(ItemSection::Info), cx);
+    });
+    click(cx, "settings-sidebar-up-collections");
+    let shown = cx.read(|cx| state.read(cx).shown_sidebar_sections());
+    assert_eq!(shown, [SavedSearches, Collections, Library]);
+    assert!(cx.debug_bounds("settings-sidebar-up-group-libraries").is_none());
+
+    assert_eq!(click(cx, "settings-sidebars-reset"), SidebarSection::DEFAULT_ORDER);
+    let item_pane = cx.read(|cx| state.read(cx).item_section_order.clone());
+    assert_eq!(item_pane, ItemSection::DEFAULT_ORDER);
 }

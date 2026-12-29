@@ -7,7 +7,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ## [Unreleased]
 
 ### Added
-- **Your own order for the sidebar (#106, @alberti42):** drag a heading, such as **Group Libraries**, to move that part of the left sidebar up or down. **Settings > Appearance > Sidebars** has **Up** and **Down** buttons for it, and **Reset** restores the usual order. Tags stays at the bottom.
+- **Your own order for the sidebar (#106, @alberti42):** drag a heading, such as **Group Libraries**, to move that part of the left sidebar up or down. **Settings > Appearance > Sidebars** has **Up** and **Down** buttons for it, and **Reset** restores the default order. Tags stays at the bottom.
 
 ### Fixed
 - **Linked files in your own base folder:** with a folder chosen under **Settings > Files & Storage > Linked attachment base directory**, or one set in Zotero, Zinc looked for linked files in another place and could not open them. Opening, previews, **Show File**, plugins and AI Chat now use that folder, and a change works at once.

@@ -1208,6 +1208,7 @@ impl SettingsView {
                         s.left_open = true;
                         s.right_open = true;
                         s.sidebar_section_order = SidebarSection::DEFAULT_ORDER.to_vec();
+                        s.reset_item_section_order(cx);
                         s.library_section_open = true;
                         s.collections_section_open = true;
                         s.set_tags_section_open(true, cx);

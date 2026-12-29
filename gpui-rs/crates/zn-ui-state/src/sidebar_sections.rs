@@ -72,6 +72,13 @@ pub fn sidebar_order_to_ids(order: &[SidebarSection]) -> Vec<String> {
 }
 
 impl AppState {
+    /// The sections the sidebar shows, top to bottom. Group Libraries is left out without a group.
+    pub fn shown_sidebar_sections(&self) -> Vec<SidebarSection> {
+        let groups = self.libraries.iter().any(|l| l.id != 1 && !l.removed);
+        let order = self.sidebar_section_order.iter().copied();
+        order.filter(|s| groups || *s != SidebarSection::GroupLibraries).collect()
+    }
+
     /// Move `section` to the place of `target`, and save the order. The sections in between shift
     /// by one.
     pub fn move_sidebar_section(

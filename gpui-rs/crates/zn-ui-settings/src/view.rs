@@ -842,7 +842,7 @@ impl SettingsSnapshot {
             right_open: s.right_open,
             show_menubar: s.show_menubar,
             custom_titlebar: s.custom_titlebar,
-            sidebar_section_order: s.sidebar_section_order.clone(),
+            sidebar_section_order: s.shown_sidebar_sections(),
             library_section_open: s.library_section_open,
             collections_section_open: s.collections_section_open,
             tags_section_open: s.tags_section_open,

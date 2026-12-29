@@ -1,6 +1,6 @@
 # Library basics
 
-The main window has three panes: the sidebar on the left (library views, saved searches, collections and tags), the item list in the middle, and the item pane on the right. The two side panes can be hidden from the top bar or from **Settings > General** ("Show the sidebar", "Show the item pane"). Under **Settings > Appearance > [Sidebars](settings.md#sidebars)** you can also choose which groups the sidebar shows and which sections the item pane shows, and in what order.
+The main window has three panes: the sidebar on the left (library views, saved searches, collections and tags), the item list in the middle, and the item pane on the right. The two side panes can be hidden from the top bar or from **Settings > General** ("Show the sidebar", "Show the item pane"). Under **Settings > Appearance > [Sidebars](settings.md#sidebars)** you can also choose the order of the sidebar's groups.
 
 ![The library in the List view: sidebar, item list grouped by year, and the item pane](../screenshots/library-cards-light.png)
 
