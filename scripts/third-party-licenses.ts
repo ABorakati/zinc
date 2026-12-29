@@ -29,6 +29,7 @@ while (stack.length) {
 }
 // Zinc's own crates (path dependencies) are left out; vendored third-party copies are listed.
 const vendored = new Set([
+  "accesskit_macos",
   "citationberg",
   "gpui",
   "gpui_platform_linux",
