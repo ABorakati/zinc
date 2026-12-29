@@ -636,7 +636,7 @@ fn combine_locator_and_suffix(
     }
 }
 
-fn percent_encode_component(input: &str) -> String {
+pub fn percent_encode_component(input: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(input.len());
     for &b in input.as_bytes() {

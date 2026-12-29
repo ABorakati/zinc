@@ -532,7 +532,8 @@ fn fuzz_zinc_links_from_other_programs() {
     let is_key = |key: &str| !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric());
     run_fuzz_target("fuzz_zinc_links_from_other_programs", |rng, _| {
         let mut key = || -> String { (0..8).map(|_| char::from(KEYS[rng.gen_usize(KEYS.len())])).collect() };
-        let (item, annotation, view_key) = (key(), key(), key());
+        let (item, view_key) = (key(), key());
+        let annotation = format!("a{}", rng.gen_mixed_utf8(3));
         let group = rng.gen_bool().then(|| i64::try_from(rng.gen_usize(9_999_999)).unwrap());
         let citation_key = rng.gen_bool().then(|| format!("k{}", rng.gen_mixed_utf8(3)));
         let open = rng.gen_bool();
@@ -551,16 +552,18 @@ fn fuzz_zinc_links_from_other_programs() {
             _ => (format!("searches/{view_key}/"), Some(LibraryView::SavedSearch(view_key))),
         };
         let link = format!(
-            "zinc://{}/{library}{within}items/{place}?page={page}&annotation={annotation}",
-            if open { *rng.choose(&["open-file", "open-pdf"]) } else { "select" }
+            "zinc://{}/{library}{within}items/{place}?page={page}&annotation={}",
+            if open { *rng.choose(&["open-file", "open-pdf"]) } else { "select" },
+            zn_doc_cite::universal_cite::percent_encode_component(&annotation)
         );
 
         // A link that is written correctly is read back exactly.
         let read = parse_zinc_link(&link).unwrap_or_else(|| panic!("refused {link}"));
         let wanted = match citation_key {
-            Some(key) => LinkItem::CitationKey { key, group },
+            Some(key) => LinkItem::CitationKey(key),
             None => LinkItem::Key(item),
         };
+        assert_eq!(read.group, group, "{link}");
         assert_eq!(read.view, view, "{link}");
         assert_eq!(read.item, Some(wanted), "{link}");
         assert_eq!(read.open, open, "{link}");
@@ -572,14 +575,14 @@ fn fuzz_zinc_links_from_other_programs() {
         if let Some(read) = parse_zinc_link(&broken) {
             match &read.item {
                 Some(LinkItem::Key(key)) => assert!(is_key(key), "{broken:?}"),
-                Some(LinkItem::CitationKey { key, .. }) => assert!(!key.is_empty(), "{broken:?}"),
+                Some(LinkItem::CitationKey(key)) => assert!(!key.is_empty(), "{broken:?}"),
                 None => assert!(read.view.is_some() && !read.open, "{broken:?}"),
             }
             if let Some(LibraryView::Collection(key) | LibraryView::SavedSearch(key)) = &read.view {
                 assert!(is_key(key), "{broken:?}");
             }
             assert_ne!(read.page, Some(0), "{broken:?}");
-            assert!(read.annotation.as_deref().is_none_or(is_key), "{broken:?}");
+            assert!(read.annotation.as_deref().is_none_or(|key| !key.is_empty()), "{broken:?}");
         }
     });
 }

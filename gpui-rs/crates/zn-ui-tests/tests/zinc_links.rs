@@ -212,9 +212,8 @@ fn a_link_that_leads_nowhere_says_so_and_changes_nothing(cx: &mut TestAppContext
     assert_eq!(read(&r, |s| (s.selected_keys.clone(), s.view.clone())), before);
 }
 
-#[gpui::test]
-fn a_link_into_a_group_library_switches_to_it_and_back(cx: &mut TestAppContext) {
-    let mut r = rig(cx, ViewMode::Cards);
+/// A group library with a paper and a note below it. Gives the number of the library.
+fn add_group(r: &Rig) -> i64 {
     let db = r._fixture.open_db().expect("db");
     let group = GroupInfo {
         group_id: 77,
@@ -224,17 +223,109 @@ fn a_link_into_a_group_library_switches_to_it_and_back(cx: &mut TestAppContext) 
         version: 1,
     };
     let group = upsert_group_library(&db, &group).expect("a group").id;
-    zn_base::traits::SqlBackend::execute(
-        &db,
-        &format!(
-            "INSERT INTO items(key, item_type, title, data, date_added, date_modified, deleted, library_id)
-             VALUES('GROUPED1', 'book', 'A shared book', '{{}}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 0, {group})"
-        ),
-        &[],
-    )
-    .expect("an item in the group");
-    drop(db);
+    for (key, item_type, parent) in [("GROUPED1", "book", "NULL"), ("GRPNOTE1", "note", "'GROUPED1'")] {
+        zn_base::traits::SqlBackend::execute(
+            &db,
+            &format!(
+                "INSERT INTO items(key, item_type, parent_key, title, data, date_added, date_modified, deleted, library_id)
+                 VALUES('{key}', '{item_type}', {parent}, 'A shared book', '{{}}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 0, {group})"
+            ),
+            &[],
+        )
+        .expect("an item in the group");
+    }
+    group
+}
 
+/// Lets the list load until `done`.
+fn wait_for(r: &mut Rig, done: impl Fn(&AppState) -> bool) {
+    for _ in 0..200 {
+        if read(r, &done) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        r.state.update(r.cx, |s, cx| {
+            s.poll_services(cx);
+        });
+        r.cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+fn a_link_to_a_note_in_another_library_shows_the_note(cx: &mut TestAppContext) {
+    let mut r = rig(cx, ViewMode::Cards);
+    add_group(&r);
+    r.state.update(r.cx, |s, _| s.right_open = false);
+    open(&mut r, "zinc://select/groups/77/items/GRPNOTE1");
+    wait_for(&mut r, |s| s.selected_keys == ["GROUPED1"]);
+    assert_eq!(read(&r, |s| s.selected_keys.clone()), ["GROUPED1"]);
+    assert_eq!(read(&r, |s| s.editing_note_key.clone()).as_deref(), Some("GRPNOTE1"));
+    assert!(read(&r, |s| s.right_open), "the item pane opens to show it");
+}
+
+#[gpui::test]
+fn a_saved_search_of_a_group_opens_in_the_group(cx: &mut TestAppContext) {
+    let mut r = rig(cx, ViewMode::Cards);
+    let group = add_group(&r);
+    let search = add_saved_search(&r);
+    r.state.update(r.cx, |s, cx| {
+        s.reload_all_sync();
+        s.switch_library(group, LibraryView::MyLibrary, cx);
+        s.run_menu_action(MenuAction::CopyViewLink(LibraryView::SavedSearch(search.clone())), cx);
+    });
+    let link = r.cx.read_from_clipboard().and_then(|c| c.text()).expect("a copied link");
+    assert_eq!(link, format!("zinc://select/groups/77/searches/{search}"));
+    r.state.update(r.cx, |s, cx| s.switch_library(1, LibraryView::MyLibrary, cx));
+    open(&mut r, &link);
+    assert_eq!(read(&r, |s| (s.library_id, s.view.clone())), (group, LibraryView::SavedSearch(search.clone())));
+    open(&mut r, &format!("zinc://select/library/searches/{search}"));
+    assert_eq!(read(&r, |s| (s.library_id, s.view.clone())), (1, LibraryView::SavedSearch(search)));
+}
+
+/// A search that finished earlier can leave a page behind that no reader took.
+#[gpui::test]
+fn a_link_without_a_page_forgets_the_place_of_an_earlier_action(cx: &mut TestAppContext) {
+    let mut r = rig(cx, ViewMode::Cards);
+    r.state.update(r.cx, |s, _| s.pending_reader_jump = Some(("OTHER001".into(), 7, Some("old words".into()))));
+    open(&mut r, "zinc://open-file/library/items/ATTPDF01");
+    assert_eq!(read(&r, |s| s.reader_tabs.len()), 1);
+    assert_eq!(read(&r, |s| s.pending_reader_jump.clone()), None);
+}
+
+/// Other programs give their highlights keys that are not like Zotero's.
+#[gpui::test]
+fn a_highlight_of_another_program_has_a_link(cx: &mut TestAppContext) {
+    const HIGHLIGHT: &str = "3f2a9c1e-7b4d-4e0a-9c1f-0a1b2c3d4e5f";
+    let mut r = rig(cx, ViewMode::Cards);
+    let highlight = serde_json::json!({
+        "id": HIGHLIGHT, "type": "highlight", "color": "#ffd400", "text": "a sentence", "comment": "mine",
+        "pageLabel": "1", "sortIndex": "00000|000000|00100", "tags": [],
+        "position": { "pageIndex": 0, "rects": [[20.0, 100.0, 120.0, 112.0]] },
+        "dateCreated": "2026-03-01T09:00:00Z", "dateModified": "2026-03-01T09:30:00Z"
+    });
+    r.state.update(r.cx, |s, cx| {
+        s.save_reader_annotations(PDF, &[highlight], &[]).expect("save the highlight");
+        s.copy_annotation_link(PDF, HIGHLIGHT, cx);
+    });
+    let link = r.cx.read_from_clipboard().and_then(|c| c.text()).expect("a copied link");
+    open(&mut r, &link);
+    let wanted = read(&r, |s| s.extra.pending_reader_annotation.clone());
+    assert_eq!(wanted, Some((PDF.into(), HIGHLIGHT.into())), "{link}");
+}
+
+#[gpui::test]
+fn a_paper_is_selected_also_when_the_collection_of_its_link_is_gone(cx: &mut TestAppContext) {
+    let mut r = rig(cx, ViewMode::Cards);
+    look_elsewhere(&mut r);
+    open(&mut r, "zinc://select/library/collections/GONE2345/items/PARENT01");
+    assert_eq!(read(&r, |s| s.selected_keys.clone()), [PAPER]);
+    assert_eq!(last_toast(&r), None);
+}
+
+#[gpui::test]
+fn a_link_into_a_group_library_switches_to_it_and_back(cx: &mut TestAppContext) {
+    let mut r = rig(cx, ViewMode::Cards);
+    let group = add_group(&r);
     let link = read(&r, |s| s.zinc_link("GROUPED1"));
     assert_eq!(link, "zinc://select/groups/77/items/GROUPED1");
     for (link, library, key) in [
@@ -242,16 +333,7 @@ fn a_link_into_a_group_library_switches_to_it_and_back(cx: &mut TestAppContext) 
         ("zinc://select/library/items/PARENT01", 1, PAPER),
     ] {
         open(&mut r, link);
-        for _ in 0..200 {
-            if read(&r, |s| s.selected_keys == [key]) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            r.state.update(r.cx, |s, cx| {
-                s.poll_services(cx);
-            });
-            r.cx.run_until_parked();
-        }
+        wait_for(&mut r, |s| s.selected_keys == [key]);
         assert_eq!(read(&r, |s| (s.library_id, s.selected_keys.clone())), (library, vec![key.into()]));
     }
 }
@@ -394,11 +476,9 @@ fn a_link_to_a_collection_of_a_group_switches_to_the_group(cx: &mut TestAppConte
     assert!(read(&r, |s| s.collections.iter().any(|c| c.key == "GRPCOL23")), "the sidebar has the group");
 }
 
-#[gpui::test]
-fn the_sidebar_copies_the_link_of_a_saved_search(cx: &mut TestAppContext) {
-    let r = rig(cx, ViewMode::Cards);
+fn add_saved_search(r: &Rig) -> String {
     let db = r._fixture.open_db().expect("db");
-    let search = zn_search::searches::store::create_saved_search(
+    zn_search::searches::store::create_saved_search(
         &db,
         &serde_json::json!({
             "name": "Everything",
@@ -407,8 +487,13 @@ fn the_sidebar_copies_the_link_of_a_saved_search(cx: &mut TestAppContext) {
         &zn_search::searches::store::SystemClock,
     )
     .expect("a saved search")
-    .key;
-    drop(db);
+    .key
+}
+
+#[gpui::test]
+fn the_sidebar_copies_the_link_of_a_saved_search(cx: &mut TestAppContext) {
+    let r = rig(cx, ViewMode::Cards);
+    let search = add_saved_search(&r);
     let state = r.state.clone();
     state.update(r.cx, |s, _| s.reload_all_sync());
     let (_, window) = r.cx.add_window_view(move |_, cx| zn_ui_chrome::SidebarView::new(state, cx));

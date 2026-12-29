@@ -3242,6 +3242,7 @@ impl AppState {
         if let Some(att) = open_attachment.as_deref() {
             self.open_revealed_attachment(&key, att, cx);
         }
+        self.show_linked_child(&key);
         cx.notify();
         true
     }

@@ -117,7 +117,7 @@ Old blackletter print, such as German Fraktur, comes out with many mistakes. Win
 Zinc opens PDFs in its own reader. To use another app instead, go to **Settings > Reader > Open PDFs with** and choose **Default app**, the app that your computer uses for PDFs, or **Another app**. **Open PDF**, `Enter` and a double-click then use that app.
 
 - The right-click menu of a paper, and of a PDF below it, always offers the other ways: **Open in Zinc** and **Open in Default App**.
-- Search results, links to a page in your notes and **References…** still open in Zinc, because they lead to a place in the PDF.
+- Search results, links to a page in your notes and **References…** still open in Zinc, because they lead to a place in the PDF. So do `zinc://` links.
 - Other apps do not show the highlights and notes that you made in Zinc, until you click **Save to PDF** in the Annotations tab of the reader.
 - If the app is not there any more, Zinc says so and opens the PDF itself.
 - EPUBs, saved web pages and images are not affected. The setting belongs to this computer and does not sync.
