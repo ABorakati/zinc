@@ -8,7 +8,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 
-- **Two pages side by side in the PDF previews (#107, @alberti42):** a new button on the preview at the top of the item pane, and on the previews under **Files**, shows two pages next to each other, in about half the height. So you can recognise a paper by the figures on its first pages, also on a small screen. The arrows then turn two pages. Zinc remembers your choice, separately for the top and for **Files**.
+- **Two pages side by side in the PDF previews (#107, @alberti42):** a new button on the preview at the top of the item pane, and on the previews under **Files**, shows two pages next to each other, in about half the height. So you can recognise a paper by the figures on its first pages, also on a small screen. The arrows then turn two pages. Zinc keeps this choice after a restart, separately for the top and for **Files**.
 - **Your own order for the sidebar (#106, @alberti42):** drag a heading, such as **Group Libraries**, to move that part of the left sidebar up or down. **Settings > Appearance > Sidebars** has **Up** and **Down** buttons for it, and **Reset** restores the default order. Tags stays at the bottom.
 - **Links to papers (#95, @alberti42):** a `zinc://` link in your notes or in another program now selects the paper in Zinc, or opens its PDF at a page or at a highlight. The link can also contain the citation key (`@miller2025`). **Copy Link** in the right-click menu gives you the link of a paper, of one of its files, of a collection or of a saved search, and the link button on the card of a highlight gives you the link of that highlight. Links from Zotero work when you write `zinc` in place of `zotero`.
 

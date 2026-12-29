@@ -534,7 +534,7 @@ fn header_pdf_preview_starts_at_top_scrolls_with_touchpad_and_scrollbar_and_step
         initial_scroll_y.abs() <= 0.5,
         "header PDF preview must start at scroll_y=0 (got {initial_scroll_y})"
     );
-    assert_eq!(r.cx.read(|cx| r.view.read(cx).test_header_preview_page()), 0);
+    assert_eq!(r.cx.read(|cx| r.view.read(cx).test_header_preview_row()), 0);
     assert!(
         max_scroll_y > 500.0,
         "multi-page PDF header preview must be vertically scrollable (max_scroll_y={max_scroll_y})"
@@ -573,11 +573,11 @@ fn header_pdf_preview_starts_at_top_scrolls_with_touchpad_and_scrollbar_and_step
     // Scroll further into page 2 (index 1), stopping partway down page 2.
     let page1_top = r
         .cx
-        .read(|cx| r.view.read(cx).test_header_preview_page_top(1, cx))
+        .read(|cx| r.view.read(cx).test_header_preview_row_top(1, cx))
         .expect("page 1 top offset");
     let page2_top = r
         .cx
-        .read(|cx| r.view.read(cx).test_header_preview_page_top(2, cx))
+        .read(|cx| r.view.read(cx).test_header_preview_row_top(2, cx))
         .expect("page 2 top offset");
     let delta_into_page1 = -((page1_top + 90.0) - after_touchpad_y);
     r.cx.simulate_event(ScrollEvent {
@@ -590,7 +590,7 @@ fn header_pdf_preview_starts_at_top_scrolls_with_touchpad_and_scrollbar_and_step
     settle_window(&mut r);
     let after_second_y = r.cx.read(|cx| r.view.read(cx).test_header_preview_scroll_y());
     assert_eq!(
-        r.cx.read(|cx| r.view.read(cx).test_header_preview_page()),
+        r.cx.read(|cx| r.view.read(cx).test_header_preview_row()),
         1,
         "touchpad scrolling into page 2 must update the pager to page 2 (index 1); after_touchpad_y={after_touchpad_y}, delta={delta_into_page1}, after_second_y={after_second_y}, page1_top={page1_top}, max={max_scroll_y}"
     );
@@ -603,7 +603,7 @@ fn header_pdf_preview_starts_at_top_scrolls_with_touchpad_and_scrollbar_and_step
         .expect("next page arrow button");
     r.cx.simulate_click(next_btn.center(), Modifiers::default());
     settle_window(&mut r);
-    assert_eq!(r.cx.read(|cx| r.view.read(cx).test_header_preview_page()), 2);
+    assert_eq!(r.cx.read(|cx| r.view.read(cx).test_header_preview_row()), 2);
     let y_on_page2 = r.cx.read(|cx| r.view.read(cx).test_header_preview_scroll_y());
     assert!(
         (y_on_page2 - page2_top).abs() <= 1.5,
@@ -626,7 +626,7 @@ fn header_pdf_preview_starts_at_top_scrolls_with_touchpad_and_scrollbar_and_step
         .expect("previous page arrow button");
     r.cx.simulate_click(prev_btn.center(), Modifiers::default());
     settle_window(&mut r);
-    assert_eq!(r.cx.read(|cx| r.view.read(cx).test_header_preview_page()), 1);
+    assert_eq!(r.cx.read(|cx| r.view.read(cx).test_header_preview_row()), 1);
     let y_on_page1 = r.cx.read(|cx| r.view.read(cx).test_header_preview_scroll_y());
     assert!(
         (y_on_page1 - page1_top).abs() <= 1.5,
@@ -635,7 +635,7 @@ fn header_pdf_preview_starts_at_top_scrolls_with_touchpad_and_scrollbar_and_step
 
     r.cx.simulate_click(prev_btn.center(), Modifiers::default());
     settle_window(&mut r);
-    assert_eq!(r.cx.read(|cx| r.view.read(cx).test_header_preview_page()), 0);
+    assert_eq!(r.cx.read(|cx| r.view.read(cx).test_header_preview_row()), 0);
     let y_back_to_0 = r.cx.read(|cx| r.view.read(cx).test_header_preview_scroll_y());
     assert!(
         y_back_to_0.abs() <= 1.0,
@@ -664,7 +664,7 @@ fn header_pdf_preview_starts_at_top_scrolls_with_touchpad_and_scrollbar_and_step
         y_bottom >= max_scroll_y - 4.0,
         "dragging scrollbar to bottom must scroll to end of PDF (y={y_bottom}, max={max_scroll_y})"
     );
-    assert_eq!(r.cx.read(|cx| r.view.read(cx).test_header_preview_page()), 4);
+    assert_eq!(r.cx.read(|cx| r.view.read(cx).test_header_preview_row()), 4);
 
     r.cx.simulate_mouse_move(sb_top, Some(MouseButton::Left), Modifiers::default());
     settle_window(&mut r);
@@ -675,7 +675,7 @@ fn header_pdf_preview_starts_at_top_scrolls_with_touchpad_and_scrollbar_and_step
         y_top <= 1.0,
         "dragging scrollbar back to top must return to top of page 1 (y={y_top})"
     );
-    assert_eq!(r.cx.read(|cx| r.view.read(cx).test_header_preview_page()), 0);
+    assert_eq!(r.cx.read(|cx| r.view.read(cx).test_header_preview_row()), 0);
     assert_eq!(
         r.cx.read(|cx| r.state.read(cx).reader_tabs.len()),
         tabs_before,
@@ -692,7 +692,7 @@ fn the_arrow_back_goes_to_the_top_of_the_page(cx: &mut TestAppContext) {
         r.hover_preview();
         let stage = r.cx.debug_bounds("ip-header-preview").expect("the preview");
         heights.push(stage.size.height);
-        let top = |r: &Rig<'_>, page| r.cx.read(|cx| r.view.read(cx).test_header_preview_page_top(page, cx)).expect("a page");
+        let top = |r: &Rig<'_>, page| r.cx.read(|cx| r.view.read(cx).test_header_preview_row_top(page, cx)).expect("a page");
         let (second, third) = (top(&r, 1), top(&r, 2));
         for (from, arrow, page, wanted) in [
             (0., "ip-header-preview-prev", 0, 0.),
@@ -714,7 +714,7 @@ fn the_arrow_back_goes_to_the_top_of_the_page(cx: &mut TestAppContext) {
             r.settle_window();
             let (y, shown) = r.cx.read(|cx| {
                 let view = r.view.read(cx);
-                (view.test_header_preview_scroll_y(), view.test_header_preview_page())
+                (view.test_header_preview_scroll_y(), view.test_header_preview_row())
             });
             assert!((y - wanted).abs() <= 1., "{arrow} from {from}: at {y}, not {wanted}");
             assert_eq!(shown, page, "{arrow} from {from}");
@@ -2396,7 +2396,7 @@ fn two_pages_side_by_side_need_about_half_the_height(cx: &mut TestAppContext) {
         let name: &'static str = ["ip-header-preview-page-0", "ip-header-preview-page-1", "ip-header-preview-page-2"][i];
         r.cx.debug_bounds(name)
     };
-    let row = |r: &Rig| r.cx.read(|cx| r.view.read(cx).test_header_preview_page());
+    let row = |r: &Rig| r.cx.read(|cx| r.view.read(cx).test_header_preview_row());
     r.click("ip-header-preview-fit");
     let (one_high, one) = (height(&r), page(&mut r, 0).expect("page 1").size);
 
@@ -2445,6 +2445,39 @@ fn two_pages_side_by_side_need_about_half_the_height(cx: &mut TestAppContext) {
     r.click("ip-header-preview-two-pages");
     assert_eq!(row(&r), 2);
     assert_eq!(height(&r), one_high);
+}
+
+#[gpui::test]
+fn the_page_in_view_stays_when_the_preview_gets_large_or_small(cx: &mut TestAppContext) {
+    let mut r = open_pdf_item_rig(cx, "header-two-pages-sizes", 512.0, 1100.0);
+    // The row in view, and how far the preview is from the top of that row.
+    let place = |r: &Rig| {
+        r.cx.read(|cx| {
+            let view = r.view.read(cx);
+            let row = view.test_header_preview_row();
+            let top = view.test_header_preview_row_top(row, cx).expect("a row");
+            (row, (view.test_header_preview_scroll_y() - top).abs() < 1.0)
+        })
+    };
+    r.click("ip-header-preview-two-pages");
+    r.click("ip-header-preview-next");
+    assert_eq!(place(&r), (1, true), "pages 3 and 4");
+    r.click("ip-header-preview-expand");
+    assert_eq!(place(&r), (2, true), "page 3");
+    r.click("ip-header-preview-expand");
+    for _ in 0..4 {
+        r.settle_window();
+    }
+    assert_eq!(place(&r), (1, true), "pages 3 and 4");
+
+    // A window so low that only the small preview fits.
+    r.resize_window(512.0, 400.0);
+    for _ in 0..4 {
+        r.settle_window();
+    }
+    r.hover_preview();
+    assert!(r.cx.debug_bounds("ip-header-preview-two-pages").is_none());
+    assert_eq!(place(&r), (2, true), "page 3");
 }
 
 #[gpui::test]

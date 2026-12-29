@@ -1477,7 +1477,7 @@ fn render_header_preview_stage(
                         let expand_hover = theme.card;
                         let expand_sz = if is_compact { 22.0 } else { 26.0 };
                         let show_controls = view.pointer_on_preview.get();
-                        let fit_btn = view.page_does_not_fit(row_idx, cx).then(|| {
+                        let fit_btn = view.row_does_not_fit(row_idx, cx).then(|| {
                             div()
                                 .id("ip-header-preview-fit")
                                 .debug_selector(|| "ip-header-preview-fit".into())
@@ -1499,7 +1499,7 @@ fn render_header_preview_stage(
                                 }))
                                 .child(icon("fit-height", 12., theme.foreground))
                         });
-                        let two_pages_btn = (expanded && total_pages > 1).then(|| {
+                        let two_pages_btn = (expanded && !is_compact && total_pages > 1).then(|| {
                             let (glyph, tip) = two_pages_button(lay.columns);
                             div()
                                 .id("ip-header-preview-two-pages")

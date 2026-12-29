@@ -1134,6 +1134,8 @@ impl AttachmentPreviews {
         self.later_missing.clear();
         self.later_epoch += 1;
         *self.header_layout.borrow_mut() = None;
+        // Otherwise the pages of earlier items count as in view, and can push out those of this item.
+        self.layouts.borrow_mut().clear();
         self.strips_in_view.borrow_mut().clear();
         self.pointer_on_strip.borrow_mut().take();
         self.strip_scrolls.borrow_mut().clear();
@@ -1574,19 +1576,21 @@ impl ItemPaneView {
 
     /// Pages side by side in the preview at the top. The small preview has room for one.
     pub(crate) fn header_preview_columns(&self, cx: &gpui::App) -> usize {
-        if self.header_preview_expanded && self.state.read(cx).two_page_preview { 2 } else { 1 }
+        let is_large = self.header_preview_expanded
+            && self.header_height.min(self.max_header_height()) >= HEADER_STAGE_THRESHOLD_H;
+        if is_large && self.state.read(cx).two_page_preview { 2 } else { 1 }
     }
 
     /// Shows one or two pages side by side at the top, and saves that. The pages in view stay, and the preview gets
     /// the height they need.
     pub(crate) fn toggle_two_page_preview(&mut self, cx: &mut Context<Self>) {
-        let before = self.header_preview_columns(cx);
         self.state.update(cx, |s, _| {
             s.two_page_preview = !s.two_page_preview;
             s.save_prefs_now();
         });
-        self.header_preview_row = self.header_preview_row * before / self.header_preview_columns(cx);
-        self.header_preview_jump_pending.set(true);
+        if let Some(detail) = self.state.read(cx).selected_detail.clone() {
+            self.sync_header_preview_row(&detail, cx);
+        }
         self.fit_height_to_page(cx);
     }
 
@@ -1607,24 +1611,29 @@ impl ItemPaneView {
         let previews = &self.attachment_previews;
         let pressed = previews.scrolls.get(att_key).map(|handle| handle.bounds().top());
         let mut moved = 0.0;
-        // Only the strips drawn last have a layout and a place in the pane.
         let state = self.state.read(cx);
-        for child in state.selected_detail.iter().flat_map(|d| &d.children) {
-            let (Some(PreviewState::Pdf { doc, .. }), Some(handle)) =
-                (previews.entries.get(&child.key), previews.scrolls.get(&child.key))
-            else {
+        let in_pane = |key: &str| state.selected_detail.iter().flat_map(|d| &d.children).any(|c| c.key == key);
+        // Also the strips of items seen earlier, which keep their place.
+        for (key, handle) in &previews.scrolls {
+            let Some(PreviewState::Pdf { doc, .. }) = previews.entries.get(key) else {
                 continue;
             };
             let old = pdf_layout(&doc.sizes, before, previews.avail());
             let new = pdf_layout(&doc.sizes, after, previews.avail());
             let row = old.current_row(scroll_top(handle)) * old.columns / new.columns;
             handle.set_offset(gpui::point(px(0.), px(-new.row_top(row))));
-            if pressed.is_some_and(|top| handle.bounds().top() < top) {
+            if in_pane(key) && pressed.is_some_and(|top| handle.bounds().top() < top) {
                 moved += new.strip_h - old.strip_h;
             }
         }
-        let body = if self.only_section.is_some() { &self.panel_scroll } else { &self.body_scroll };
-        body.set_offset(body.offset() - gpui::point(px(0.), px(moved)));
+        if moved != 0.0 {
+            // As when the reader scrolls: the pane no longer holds a section or a card at its top.
+            self.section_anchor.borrow_mut().take();
+            self.held_attachment.borrow_mut().take();
+            self.held_attachment_top.set(None);
+            let body = if self.only_section.is_some() { &self.panel_scroll } else { &self.body_scroll };
+            body.set_offset(body.offset() - gpui::point(px(0.), px(moved)));
+        }
         cx.notify();
     }
 
@@ -2888,6 +2897,27 @@ mod tests {
         assert_eq!(slide_lay.current_row(0.0), 0);
         assert_eq!(slide_lay.current_row(slide_lay.row_top(1)), 1);
         assert_eq!(slide_lay.current_row(slide_max), 2);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pages_of_earlier_items_do_not_push_out_those_of_the_item_on_screen() {
+        let mut previews = AttachmentPreviews::default();
+        // The last key is the first that a full cache drops among pages of equal rank.
+        for item in (0..12).map(|i| format!("ITEM{i:02}")) {
+            previews.on_item_switch();
+            let note = LayoutNote { page_w: 168.0, first: 0, last: 4, pages: 9 };
+            previews.layouts.borrow_mut().insert(item.clone(), note);
+            for page in 0..4 {
+                let image = Arc::new(RenderImage::new(Vec::new()));
+                // Any state that is kept when another item is selected.
+                let state = PreviewState::Image { path: PathBuf::new(), size: 0, modified: None };
+                previews.entries.insert(item.clone(), state);
+                previews.pages.insert((item.clone(), page, 168), image);
+                previews.trim_pages();
+            }
+            assert_eq!(previews.cached_pages(&item), [0, 1, 2, 3], "{item}");
+        }
     }
 
     #[test]

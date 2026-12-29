@@ -945,6 +945,32 @@ fn the_previews_under_files_have_their_own_choice_of_two_pages(cx: &mut TestAppC
 }
 
 #[gpui::test]
+fn the_pressed_preview_stays_under_the_pointer_while_the_pane_holds_the_section(cx: &mut TestAppContext) {
+    const STRIP: &str = "ip-att-preview-strip-ATTLONG1";
+    let mut r = rig_with(cx, None, true);
+    // Two pages and a small preview at the top leave room for the second preview below the first.
+    r.state.update(r.cx, |s, _| s.two_page_files_preview = true);
+    let top = r.cx.debug_bounds("ip-header-preview").expect("the preview at the top").center();
+    r.cx.simulate_mouse_move(top, None, Modifiers::default());
+    r.settle();
+    let small = r.cx.debug_bounds("ip-header-preview-expand").expect("the button").center();
+    r.cx.simulate_click(small, Modifiers::default());
+    r.settle_n(3);
+    let tab = r.cx.debug_bounds("ip-tab-attachments").expect("the tab").center();
+    r.cx.simulate_click(tab, Modifiers::default());
+    r.settle_n(8);
+    let before = r.cx.debug_bounds(STRIP).expect("the strip");
+    r.cx.simulate_mouse_move(point(before.center().x, before.top() + px(20.)), None, Modifiers::default());
+    r.settle();
+    let button = r.cx.debug_bounds("ip-att-preview-two-pages-ATTLONG1").expect("the button").center();
+    r.cx.simulate_click(button, Modifiers::default());
+    r.settle_n(8);
+    let after = r.cx.debug_bounds(STRIP).expect("the strip");
+    assert!(after.size.height > before.size.height);
+    assert!(f32::from(after.top() - before.top()).abs() < 1.0, "{after:?}, before {before:?}");
+}
+
+#[gpui::test]
 fn each_scroll_movement_moves_the_pdf_or_the_pane_but_not_both(cx: &mut TestAppContext) {
     let mut r = rig(cx);
     r.show_long_pdf();
@@ -1126,7 +1152,7 @@ fn a_pdf_that_exists_goes_before_an_older_one_that_is_gone(cx: &mut TestAppConte
             assert_eq!(s.main_file_of(PARENT).as_deref(), Some("PDFGOOD1"), "to open, in_storage={in_storage}");
         });
         r.select_article();
-        let shown = r.cx.read(|cx| r.view.read(cx).test_header_preview_page_top(0, cx));
+        let shown = r.cx.read(|cx| r.view.read(cx).test_header_preview_row_top(0, cx));
         assert!(shown.is_some(), "the preview at the top, in_storage={in_storage}");
     }
     r.state.update(r.cx, |s, cx| {
