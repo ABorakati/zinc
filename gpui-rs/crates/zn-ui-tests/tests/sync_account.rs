@@ -896,7 +896,7 @@ fn the_status_bar_shows_the_percentage_and_opens_the_details(cx: &mut TestAppCon
 #[derive(Default)]
 struct CalmZotero {
     offline: AtomicBool,
-    /// Seconds to ask for in the `Backoff` header of the answer to a change.
+    /// Seconds to ask for in the `Backoff` header of the last answer.
     backoff: AtomicUsize,
     /// Every sync starts with one look at the key.
     syncs: AtomicUsize,
@@ -918,6 +918,7 @@ impl HttpBackend for CalmZotero {
     fn send(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
         let key_check = req.url.ends_with("/keys/current");
         let sends = req.method == "POST";
+        let lists_groups = req.url.contains("/groups?");
         if key_check {
             self.syncs.fetch_add(1, Ordering::SeqCst);
         }
@@ -947,8 +948,8 @@ impl HttpBackend for CalmZotero {
         let version = self.version.load(Ordering::SeqCst).to_string();
         let mut headers = std::collections::BTreeMap::from([("Last-Modified-Version".to_owned(), version)]);
         let backoff = self.backoff.load(Ordering::SeqCst);
-        // Sending is the last request of a sync here. A later one would wait in real time.
-        if backoff > 0 && sends {
+        // The list of groups is the last request of a sync here. A later one would wait in real time.
+        if backoff > 0 && lists_groups {
             headers.insert("Backoff".to_owned(), backoff.to_string());
         }
         Ok(HttpResponse { status: 200, headers, body: body.to_string().into_bytes() })

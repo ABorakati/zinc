@@ -15,7 +15,7 @@ use serde_json::{Map, Value};
 use zn_base::traits::SqlRow;
 use zn_base::traits::{HttpBackend, SqlBackend, SqlValue};
 use zn_db::db::items::{CreateItemOptions, create_item, get_item_detail, patch_item};
-use zn_db::db::libraries::USER_LIBRARY;
+use zn_db::db::libraries::{USER_LIBRARY, library_of_item};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_db::db::rusqlite_backend::RusqliteBackend;
 #[cfg(not(target_arch = "wasm32"))]
@@ -31,7 +31,7 @@ use zn_sync::websync::client::{SyncObserver, SyncStep, ZoteroWebClient, is_preco
 #[cfg(not(target_arch = "wasm32"))]
 use zn_sync::websync::keystore::{KeyStore, MemoryKeyStore};
 #[cfg(not(target_arch = "wasm32"))]
-use zn_sync::websync::library::{LibraryRef, user_ref, web_versions};
+use zn_sync::websync::library::{LibraryRef, group_ref, user_ref, web_versions};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_sync::websync::pull::{PullContext, PullResult, pull_once};
 #[cfg(not(target_arch = "wasm32"))]
@@ -137,6 +137,9 @@ pub struct FullSyncSummary {
     /// Why the WebDAV server could not be used; no attachment file was synced then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webdav_error: Option<String>,
+    /// The group libraries that could not be synced, and why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub group_errors: Vec<String>,
     /// Local metadata writes zotero.org rejected one by one; they stay queued for the next sync.
     #[serde(default)]
     pub rejected_writes: usize,
@@ -465,10 +468,11 @@ pub fn resolve_conflict(
                 );
             }
 
+            let library = library_of_item(db, &conflict.item_key).ok().flatten().unwrap_or(USER_LIBRARY);
             let created = create_item(
                 db,
                 &copy_map,
-                Some(USER_LIBRARY),
+                Some(library),
                 CreateItemOptions::default(),
             )
             .map_err(|e| anyhow::anyhow!("failed creating conflict copy item: {e}"))?;
@@ -549,6 +553,14 @@ struct Entries {
 }
 
 impl Entries {
+    /// Counts what another library moved. The version stays the one of the first library.
+    fn add(&mut self, other: Entries) {
+        self.pulled += other.pulled;
+        self.pushed += other.pushed;
+        self.rejected += other.rejected;
+        self.first_write_error = self.first_write_error.take().or(other.first_write_error);
+    }
+
     fn received(&mut self, pull: &PullResult) {
         self.pulled += pull.applied;
         self.library_version = self.library_version.max(pull.library_version);
@@ -747,6 +759,27 @@ pub fn run_full_zotero_sync_with_progress(
     let can_write = cfg.push && status.account.can_write.unwrap_or(false);
     let mut entries = run.sync_entries(&my_library, can_write)?;
 
+    // The entries of the groups come before all files, which can take hours. A group that fails stops
+    // neither the other groups nor My Library.
+    let mut group_errors = Vec::new();
+    let mut groups = Vec::new();
+    match svc.discover_groups(db, http).and_then(|()| svc.group_libraries(db)) {
+        Ok(found) => {
+            for group in found {
+                let Some(group_id) = group.group_id else { continue };
+                let library = group_ref(group.id, group_id);
+                match run.sync_entries(&library, cfg.push && group.editable) {
+                    Ok(synced) => {
+                        entries.add(synced);
+                        groups.push((group, library));
+                    }
+                    Err(e) => group_errors.push(format!("{}: {e}", group.name)),
+                }
+            }
+        }
+        Err(e) => group_errors.push(format!("the list of your groups: {e}")),
+    }
+
     // 2. Reconcile attachment files (upload new files, reconcile modified files, download missing),
     //    as far as the attachment files setting allows.
     let mut attachments = AttachmentSync::default();
@@ -797,6 +830,24 @@ pub fn run_full_zotero_sync_with_progress(
                     "Attachment files: the server stopped answering, so the remaining files were left for the next sync"
                         .to_owned(),
                 );
+            }
+        }
+    }
+
+    // The files of groups are always on zotero.org.
+    if cfg.files != FilesMode::Off {
+        for (group, library) in &groups {
+            let upload = cfg.push && cfg.files == FilesMode::Sync && group.files_editable;
+            let mut files = AttachmentSync::default();
+            let (too_large, server_lost) = run.sync_files(library, None, upload, &mut files);
+            files_too_large += too_large;
+            attachments.add(files, &group.name);
+            if server_lost {
+                attachments.phase_errors.push(
+                    "Attachment files of groups: zotero.org stopped answering, so the remaining files were left for the next sync"
+                        .to_owned(),
+                );
+                break;
             }
         }
     }
@@ -876,6 +927,7 @@ pub fn run_full_zotero_sync_with_progress(
         rejected_writes,
         first_write_error,
         webdav_error,
+        group_errors,
         conflicts,
         library_version,
         message,
@@ -1674,6 +1726,21 @@ mod tests {
     }
 
     #[test]
+    fn the_copy_of_an_item_in_a_group_stays_in_the_group() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        db.execute("INSERT INTO libraries(id, type, group_id, name, editable) VALUES(2, 'group', 10, 'Lab', 1)", &[]).unwrap();
+        let version = |title: &str| json!({ "itemType": "book", "title": title });
+        let options = CreateItemOptions { key: Some("ITEM0001".to_owned()), now_iso: None };
+        let (mine, theirs) = (version("Mine"), version("Theirs"));
+        create_item(&db, mine.as_object().unwrap(), Some(2), options).unwrap();
+        let conflict =
+            detect_sync_conflict("ITEM0001", mine.as_object().unwrap(), theirs.as_object().unwrap()).unwrap();
+        resolve_conflict(&db, &conflict, ConflictResolution::KeepBoth, theirs.as_object()).unwrap();
+        let rows = db.query_rows("SELECT count(*) AS n FROM items WHERE library_id = 2", &[]).unwrap();
+        assert_eq!(rows[0].get_i64("n"), Some(2));
+    }
+
+    #[test]
     fn sync_conflict_detection_and_resolution_modes() {
         let db = RusqliteBackend::open_library(":memory:").expect("open memory DB");
 
@@ -1980,7 +2047,7 @@ mod tests {
                 )
             } else if req.url.contains("/items?") && req.url.contains("format=versions") {
                 (200, json!({ "REM00001": 10 }))
-            } else if req.url.contains("/collections?") {
+            } else if req.url.contains("/collections?") || req.url.contains("/groups?") {
                 (200, json!({}))
             } else {
                 panic!("unexpected request: {} {}", req.method, req.url);
