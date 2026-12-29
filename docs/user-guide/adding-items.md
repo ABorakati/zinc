@@ -13,10 +13,9 @@ New items go into the collection you have selected, or into **My Library** when 
 
 ## Drag files in, paste identifiers
 
-**Drag and drop.** Drop files anywhere on the window. A file dropped on a collection in the sidebar is added to that collection. A file dropped on the item pane is attached to the paper shown there, and a file dropped on an expanded paper in the list, or on the attachments below it, is attached to that paper. Elsewhere, two kinds of file are handled differently:
+**Drag and drop.** Drop files anywhere on the window. A file dropped on a collection in the sidebar is added to that collection. A file dropped on the item pane is attached to the paper shown there, and a file dropped on an expanded paper in the list, or on the attachments below it, is attached to that paper. Elsewhere, each file becomes a stored attachment of its own, and a PDF is then recognised in the background (see [Retrieve Metadata for PDF](#retrieve-metadata-for-pdf)).
 
-- Files ending in `.bib`, `.bibtex`, `.ris`, `.rdf` or `.json` are imported as reference lists (see [Import and export](import-export.md)).
-- Everything else becomes a stored attachment. A standalone PDF is then recognised in the background (see [Retrieve Metadata for PDF](#retrieve-metadata-for-pdf)).
+To import a list of references, such as a `.bib` or `.ris` file, use **Import…** instead (see [Import and export](import-export.md)).
 
 **Paste.** With the item list focused, press `Ctrl+V` when the clipboard contains only identifiers (DOIs, PMIDs, PMCIDs, arXiv IDs, ISBNs, or `doi.org`, arXiv and PubMed links). They are added straight away, exactly as if you had used **Add Item by Identifier…**.
 

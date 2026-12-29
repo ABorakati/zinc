@@ -11,6 +11,7 @@ pub(crate) type FileDropPaper = Rc<RefCell<Option<String>>>;
 
 /// Makes the row `row` of the expanded paper `paper_key` take files. The row of the paper and those below it are
 /// highlighted together.
+#[expect(clippy::too_many_arguments, reason = "the two views of the list differ in the row, its width and the viewport")]
 pub(crate) fn paper_drop_row(
     row: impl IntoElement,
     paper_key: &str,

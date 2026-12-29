@@ -20,7 +20,7 @@ pub(super) static IMPORT_LOCK: Mutex<()> = Mutex::new(());
 
 /// Where dropped files go.
 enum DropTarget {
-    /// New entries of their own, in this collection if there is one.
+    /// New items of their own, in this collection if there is one.
     Library(Option<String>),
     /// Attachments of this item.
     Item(String),
@@ -111,6 +111,9 @@ impl AppState {
     pub fn attach_files_label(&self, title: &str, count: usize) -> String {
         if self.is_active_library_readonly() {
             return self.read_only_message();
+        }
+        if self.view == LibraryView::Trash {
+            return "Files cannot be attached to an item in the Trash.".to_owned();
         }
         let title = if title.trim().is_empty() { "(untitled)" } else { title.trim() };
         match count {

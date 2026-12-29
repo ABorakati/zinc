@@ -111,7 +111,7 @@ impl Rig<'_> {
         titles
     }
 
-    /// The number of entries that are attached to nothing, without the two papers.
+    /// The number of items that are attached to nothing, without the two papers.
     fn on_their_own(&self) -> usize {
         let db = self.fixture.open_db().unwrap();
         db.query_rows("SELECT key FROM items WHERE parent_key IS NULL", &[])
@@ -183,7 +183,7 @@ fn check_list(mode: ViewMode, child_row: &'static str, cx: &mut TestAppContext) 
 
     let third = r.file("own.txt");
     r.drop_at(vec![third], point(px(350.), px(880.)));
-    assert_eq!(r.on_their_own(), 1, "an empty part of the list still makes a new entry");
+    assert_eq!(r.on_their_own(), 1, "an empty part of the list still makes a new item");
     assert!(r.cx.debug_bounds("file-drop-label").is_none(), "the label goes away after the drop");
     assert!(r.attached(OTHER).is_empty());
 }
@@ -199,7 +199,7 @@ fn files_dropped_on_an_expanded_paper_in_the_cards_are_attached_to_it(cx: &mut T
 }
 
 #[gpui::test]
-fn a_file_dropped_on_a_paper_that_is_not_expanded_makes_a_new_entry(cx: &mut TestAppContext) {
+fn a_file_dropped_on_a_paper_that_is_not_expanded_makes_a_new_item(cx: &mut TestAppContext) {
     let mut r = rig(Pane::List(ViewMode::Table), cx);
     r.state.update(r.cx, |s, cx| s.toggle_item_children(PAPER, cx));
     r.cx.run_until_parked();
@@ -210,7 +210,7 @@ fn a_file_dropped_on_a_paper_that_is_not_expanded_makes_a_new_entry(cx: &mut Tes
     assert!(r.attached(PAPER).is_empty() && r.attached(OTHER).is_empty());
 }
 
-/// The window around the item pane takes dropped files too, and makes new entries of them.
+/// The window around the item pane takes dropped files too, and makes new items of them.
 #[gpui::test]
 fn in_the_whole_window_the_item_pane_takes_the_files_first(cx: &mut TestAppContext) {
     let mut r = rig(Pane::Window, cx);
@@ -235,8 +235,20 @@ fn the_label_names_the_place_and_the_number_of_files(cx: &mut TestAppContext) {
         s.reload_all_sync();
         s.view = LibraryView::Collection(collection.key.clone());
         assert_eq!(s.add_files_label(3), "Add as 3 new items to “Atoms”");
+        s.view = LibraryView::Trash;
+        assert_eq!(s.attach_files_label("A paper", 1), "Files cannot be attached to an item in the Trash.");
         s.library_read_only = true;
         assert_eq!(s.add_files_label(1), "This library is read-only.");
         assert_eq!(s.attach_files_label("A paper", 1), "This library is read-only.");
     });
+}
+
+/// A key press hides the hover of the pointer until the pointer moves. Files that are dragged in must still arrive.
+#[gpui::test]
+fn files_can_be_dropped_after_a_key_press(cx: &mut TestAppContext) {
+    let mut r = rig(Pane::Item, cx);
+    r.cx.simulate_keystrokes("down");
+    let file = r.file("one.txt");
+    r.drop_at(vec![file], point(px(300.), px(600.)));
+    assert_eq!(r.attached(PAPER), ["one.txt"]);
 }
