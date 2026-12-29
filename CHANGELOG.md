@@ -7,8 +7,12 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ## [Unreleased]
 
 ### Added
+- **Previews that are there at once (@alberti42):** when you stop at a paper, Zinc draws the first pages of the papers above and below it in the background, so their preview at the top of the item pane appears without a wait. On battery it does not, unless you choose **Always** under **Settings > Layout > Prepare nearby previews**.
 
 - **Pictures in What's New:** the notes about a new version can now show what changed.
+
+### Changed
+- **Faster previews (@alberti42):** when you select a single paper, Zinc draws its preview right away. It still waits while you hold an arrow key.
 
 ## [0.9.6] - 2026-12-30
 

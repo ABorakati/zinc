@@ -44,6 +44,7 @@ zn-gpui-workspace-hack = { version = "0.1", path = "../zn-gpui-workspace-hack" }
 # current user can read. The browser edition keeps it in memory for the session.)
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "3.6.3", default-features = false, features = ["windows-native"] }
+windows-sys = { version = "0.61", features = ["Win32_System_Power"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3.6.3", default-features = false, features = ["apple-native"] }

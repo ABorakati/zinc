@@ -7,6 +7,7 @@ pub mod item_sections;
 pub mod sidebar_sections;
 pub mod locate;
 pub mod menu_layout;
+pub mod power;
 pub mod read_aloud;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod saved_search_full;

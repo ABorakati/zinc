@@ -12169,6 +12169,7 @@ dependencies = [
  "keyring",
  "serde",
  "serde_json",
+ "windows-sys 0.61.2",
  "zn-base",
  "zn-bbt",
  "zn-cite-format",

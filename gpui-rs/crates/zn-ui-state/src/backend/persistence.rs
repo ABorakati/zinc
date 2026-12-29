@@ -246,6 +246,7 @@ impl AppState {
                 lock_preview_scrolling: self.lock_preview_scrolling,
                 two_page_preview: self.two_page_preview,
                 two_page_files_preview: self.two_page_files_preview,
+                prepare_previews: self.prepare_previews,
                 cite_engine: self.cite_engine,
                 cite_paper_article_urls: self.cite_paper_article_urls,
                 cite_style: self.cite_style.clone(),

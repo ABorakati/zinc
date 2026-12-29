@@ -48,7 +48,7 @@ const MAX_CACHED: usize = 24;
 const MAX_PDF_BYTES: u64 = 256 * 1024 * 1024;
 /// Pages are drawn this many times wider than they are shown, so they stay sharp on dense screens.
 #[cfg(not(target_arch = "wasm32"))]
-const RENDER_OVERSAMPLE: f32 = 1.5;
+pub(crate) const RENDER_OVERSAMPLE: f32 = 1.5;
 const MIN_PAGE_W: f32 = 96.0;
 /// Widest a page gets when fitted to the pane (a US Letter page at 100%).
 const MAX_FIT_W: f32 = 816.0;
@@ -71,7 +71,7 @@ const MAX_PREVIEW_IN_FLIGHT: usize = 2;
 /// Maximum queued preview page rasterization requests.
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_PREVIEW_QUEUE: usize = 32;
-/// Coalescing interval for repainting the item pane after preview pages finish rasterizing.
+/// Coalescing interval for repainting the item pane after preview pages out of view finish rasterizing.
 #[cfg(not(target_arch = "wasm32"))]
 const PREVIEW_NOTIFY_COALESCE_MS: u64 = 40;
 /// How far below or above the visible part of the pane a strip starts to load its pages.
@@ -442,6 +442,12 @@ pub(crate) struct AttachmentPreviews {
     pub(crate) header_avail_h_bits: Arc<AtomicU32>,
     /// Last drawn header PDF preview layout window (used by cache trimming and headless tests).
     header_layout: RefCell<Option<(String, LayoutNote)>>,
+    /// Previews of the papers around the selected one, made ahead.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) prepared: crate::prepared::PreparedPreviews,
+    /// Whether the selected item was looked up in `prepared`.
+    #[cfg(not(target_arch = "wasm32"))]
+    looked_in_prepared: bool,
 }
 
 impl Default for AttachmentPreviews {
@@ -467,6 +473,10 @@ impl Default for AttachmentPreviews {
             header_avail_bits: Arc::new(AtomicU32::new(0)),
             header_avail_h_bits: Arc::new(AtomicU32::new(HEADER_PREVIEW_COLLAPSED_H.to_bits())),
             header_layout: RefCell::new(None),
+            #[cfg(not(target_arch = "wasm32"))]
+            prepared: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            looked_in_prepared: false,
         }
     }
 }
@@ -975,6 +985,14 @@ impl AttachmentPreviews {
         v
     }
 
+    #[cfg(all(feature = "test-support", not(target_arch = "wasm32")))]
+    pub(crate) fn header_pages(&self, att_key: &str) -> Vec<usize> {
+        let mut pages: Vec<usize> =
+            self.pages.keys().filter(|(k, _, w)| k == att_key && *w == HEADER_PREVIEW_W_PX).map(|(_, i, _)| *i).collect();
+        pages.sort_unstable();
+        pages
+    }
+
     pub(crate) fn cached_page_width(&self, att_key: &str, page: usize) -> Option<i32> {
         // The page as drawn for the width the strip uses now.
         let w = self.layout_note(att_key)?.page_w as u32;
@@ -1102,7 +1120,10 @@ impl AttachmentPreviews {
         *self.header_layout.borrow_mut() = None;
         self.evict_pages_not_in_entries();
         #[cfg(not(target_arch = "wasm32"))]
-        self.page_queue.reset_item();
+        {
+            self.page_queue.reset_item();
+            self.prepared = Default::default();
+        }
         true
     }
 
@@ -1143,6 +1164,35 @@ impl AttachmentPreviews {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.page_queue.reset_item();
+            self.looked_in_prepared = false;
+        }
+    }
+
+    /// Shows the pages that were made ahead for the attachment, if there are any. Its file is still looked at again,
+    /// as for an item seen earlier.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn show_prepared(&mut self, att_key: &str) {
+        if std::mem::replace(&mut self.looked_in_prepared, true) {
+            return;
+        }
+        let Some(pdf) = self.prepared.get(att_key) else {
+            return;
+        };
+        match self.entries.get(att_key) {
+            Some(PreviewState::Pdf { doc, size, modified })
+                if doc.path == pdf.doc.path && *size == pdf.size && *modified == pdf.modified => {}
+            Some(_) => return,
+            None => {
+                let (doc, size, modified) = (Arc::clone(&pdf.doc), pdf.size, pdf.modified);
+                self.entries.insert(att_key.to_owned(), PreviewState::Pdf { doc, size, modified });
+                self.recheck.insert(att_key.to_owned());
+            }
+        }
+        for (page, image) in pdf.drawn_pages() {
+            let key = (att_key.to_owned(), page, HEADER_PREVIEW_W_PX);
+            if !self.pages.contains_key(&key) {
+                insert_cached_page(&mut self.pages, &mut self.pending_gpu_drops, key, image);
+            }
         }
     }
 }
@@ -1150,7 +1200,7 @@ impl AttachmentPreviews {
 /// Make the preview for one file: look at the file and, for a PDF, read its page sizes via an
 /// ephemeral call-scoped mmap without retaining the file bytes in heap memory.
 #[cfg(not(target_arch = "wasm32"))]
-fn load_preview(path: Option<String>, kind: AttachmentKind) -> PreviewState {
+pub(crate) fn load_preview(path: Option<String>, kind: AttachmentKind) -> PreviewState {
     let Some(path) = path else {
         return PreviewState::Missing;
     };
@@ -1227,6 +1277,7 @@ impl ItemPaneView {
                         gpui::ImageSource::from(path).remove_asset(cx);
                     }
                 }
+                previews.prepared.forget(&key);
                 previews.entries.insert(key, state);
                 cx.notify();
             });
@@ -1248,6 +1299,8 @@ impl ItemPaneView {
         if !matches!(att.kind, AttachmentKind::Pdf | AttachmentKind::Image) {
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.attachment_previews.show_prepared(&att.key);
         #[cfg(not(target_arch = "wasm32"))]
         let wait = !self.selection_settled && self.attachment_previews.needs_load(&att.key);
         #[cfg(target_arch = "wasm32")]
@@ -1525,9 +1578,14 @@ impl ItemPaneView {
                                 .page_queue
                                 .complete_ok(job_epoch, &pk);
                             if accepted {
+                                let in_view = view.attachment_previews.page_queue.visible.contains(&pk);
                                 view.attachment_previews.insert_rendered_page(pk, img);
                                 view.attachment_previews.trim_pages();
-                                view.schedule_preview_notify(cx);
+                                if in_view {
+                                    cx.notify();
+                                } else {
+                                    view.schedule_preview_notify(cx);
+                                }
                             }
                         }
                         None => {

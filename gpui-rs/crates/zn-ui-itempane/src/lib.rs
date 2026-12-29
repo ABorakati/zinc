@@ -5,6 +5,8 @@ mod note_session;
 pub mod note_tab;
 mod note_toolbar;
 pub mod plugin_view;
+#[cfg(not(target_arch = "wasm32"))]
+mod prepared;
 mod previews;
 pub(crate) mod related_discovery;
 pub mod rich_note;
@@ -729,6 +731,8 @@ impl ItemPaneView {
     /// item. Nor during a mouse press on the pane: its release must not click a button of an earlier
     /// item.
     fn draw_new_item(&mut self, cx: &mut Context<Self>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.attachment_previews.prepared.stop();
         if self.last_item_key.is_none() || self.pressed {
             self.selection_moves = None;
             self.selection_settled = true;
@@ -736,7 +740,8 @@ impl ItemPaneView {
             cx.notify();
             return;
         }
-        self.selection_settled = false;
+        // A single step also starts to draw the preview at once. Only quick steps wait.
+        self.selection_settled = self.selection_moves.is_none();
         if self.selection_moves.is_some() {
             self.behind_selection = true;
         } else {
@@ -749,6 +754,10 @@ impl ItemPaneView {
                 if view.behind_selection || view.header_preview_deferred {
                     view.header_preview_deferred = false;
                     cx.notify();
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if view.attachment_previews.prepared.wanted {
+                    view.prepare_papers_around(cx);
                 }
             });
             cx.background_executor().timer(NEXT_IS_A_NEW_MOVE).await;
@@ -2976,6 +2985,8 @@ impl ItemPaneView {
                     .collect();
                 self.sync_header_preview_row(&detail, cx);
                 self.ensure_header_preview(&detail, cx);
+                #[cfg(not(target_arch = "wasm32"))]
+                self.prepare_papers_around(cx);
                 self.schedule_header_favicon_refresh(&detail, cx);
                 div()
                     .flex()

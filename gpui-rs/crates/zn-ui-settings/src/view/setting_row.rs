@@ -1347,6 +1347,23 @@ impl SettingsView {
                 .into_any_element();
                 setting_row(meta.label, meta.description, last, ctrl, theme)
             }
+            "layout.prepare_previews" => {
+                let ctrl = segmented(
+                    "settings-prepare-previews",
+                    snap.prepare_previews,
+                    &[(PreparePreviews::PluggedIn, "Only when plugged in"), (PreparePreviews::Always, "Always")],
+                    theme,
+                    move |when, _window, cx| {
+                        state.update(cx, |s, cx| {
+                            s.prepare_previews = when;
+                            s.save_prefs_now();
+                            cx.notify();
+                        });
+                    },
+                )
+                .into_any_element();
+                setting_row(meta.label, meta.description, last, ctrl, theme)
+            }
             "layout.reset" => {
                 let ctrl = button(
                     "settings-layout-reset",

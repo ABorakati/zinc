@@ -212,6 +212,16 @@ pub enum CardTileMode {
     PdfOnly,
 }
 
+/// When Zinc makes the previews of the papers around the selected one ahead (`Settings > Layout`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PreparePreviews {
+    /// Not while the computer runs on its battery.
+    #[default]
+    PluggedIn,
+    Always,
+}
+
 /// Default layout of the top header in the right-hand item pane (`Settings > Layout`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -1435,6 +1445,9 @@ pub struct PersistedPrefs {
     /// Whether the PDF previews in the item pane's Files section show two pages side by side.
     #[serde(default)]
     pub two_page_files_preview: bool,
+    /// When the previews of the papers around the selected one are made ahead.
+    #[serde(default)]
+    pub prepare_previews: PreparePreviews,
     /// Window and sidebar choices that used to reset on every start. Older preference files have
     /// none of these fields, so each one falls back to what the app did before.
     #[serde(default)]
@@ -1652,6 +1665,7 @@ impl Default for PersistedPrefs {
             lock_preview_scrolling: false,
             two_page_preview: false,
             two_page_files_preview: false,
+            prepare_previews: PreparePreviews::default(),
             show_menubar: false,
             custom_titlebar: true,
             library_section_open: true,
