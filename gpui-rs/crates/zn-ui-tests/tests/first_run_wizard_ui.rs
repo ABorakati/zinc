@@ -1,6 +1,6 @@
-//! Headless GPUI UI tests for the 4-step First-Run Onboarding Wizard:
+//! Headless GPUI UI tests for the 5-step First-Run Onboarding Wizard:
 //! Step 1 (Library & Import) → Step 2 (Citation Engine) → Step 3 (Web & Word Connectors)
-//! → Step 4 (Sync & Sign In) → Finish.
+//! → Step 4 (AI) → Step 5 (Sync & Sign In) → Finish.
 
 use std::fs;
 
@@ -60,8 +60,8 @@ fn click_selector<V: gpui::Render + 'static>(
 }
 
 #[gpui::test]
-fn first_run_wizard_walks_through_all_four_steps_and_persists_engine(cx: &mut TestAppContext) {
-    let fixture = TempLibraryFixture::empty("first-run-wizard-4-steps").expect("fixture");
+fn first_run_wizard_walks_through_all_five_steps_and_persists_engine(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("first-run-wizard-5-steps").expect("fixture");
     let (state, _env) = open_first_run_state(cx, &fixture);
     let (overlay, vcx) = cx.add_window_view(|_, cx| OverlayHostView::new(state.clone(), cx));
 
@@ -131,7 +131,6 @@ fn first_run_wizard_walks_through_all_four_steps_and_persists_engine(cx: &mut Te
         "first-run-connector-word",
         "first-run-connector-libreoffice",
         "first-run-connector-universal",
-        "first-run-connector-ai",
         "first-run-get-extension",
         "first-run-next",
     ] {
@@ -141,7 +140,21 @@ fn first_run_wizard_walks_through_all_four_steps_and_persists_engine(cx: &mut Te
         );
     }
 
-    // Step 4: Sync & Sign In (Optional)
+    // Step 4: AI (Optional). AI Chat stays off until it is turned on here.
+    click_selector(vcx, &overlay, "first-run-next", 1200., 860.);
+    assert_eq!(
+        overlay.read_with(vcx, |o, _| o.first_run_step()),
+        FirstRunStep::Ai
+    );
+    assert!(vcx.debug_bounds("first-run-connector-ai").is_some());
+    assert!(!state.read_with(vcx, |s, _| s.ai_chat.enabled));
+    click_selector(vcx, &overlay, "first-run-ai-chat", 1200., 860.);
+    assert!(state.read_with(vcx, |s, _| s.ai_chat.enabled));
+    click_selector(vcx, &overlay, "first-run-ai-chat", 1200., 860.);
+    assert!(!state.read_with(vcx, |s, _| s.ai_chat.enabled));
+    click_selector(vcx, &overlay, "first-run-ai-chat", 1200., 860.);
+
+    // Step 5: Sync & Sign In (Optional)
     click_selector(vcx, &overlay, "first-run-next", 1200., 860.);
     assert_eq!(
         overlay.read_with(vcx, |o, _| o.first_run_step()),
@@ -157,7 +170,7 @@ fn first_run_wizard_walks_through_all_four_steps_and_persists_engine(cx: &mut Te
     ] {
         assert!(
             vcx.debug_bounds(sel).is_some(),
-            "Step 4 must render `{sel}`"
+            "Step 5 must render `{sel}`"
         );
     }
 
@@ -166,6 +179,10 @@ fn first_run_wizard_walks_through_all_four_steps_and_persists_engine(cx: &mut Te
     assert!(
         state.read_with(vcx, |s, _| s.open_dialog.is_none()),
         "Finish must close the first-run wizard"
+    );
+    assert!(
+        state.read_with(vcx, |s, _| s.ai_chat.enabled),
+        "the choice for AI Chat must stay after setup"
     );
     assert_eq!(
         overlay.read_with(vcx, |o, _| o.first_run_step()),
@@ -221,7 +238,7 @@ fn first_run_import_reference_file_creates_library_and_imports_bibtex(cx: &mut T
 }
 
 #[gpui::test]
-fn first_run_connectors_ai_skill_button_adds_and_removes_in_temp_home(cx: &mut TestAppContext) {
+fn first_run_ai_skill_button_adds_and_removes_in_temp_home(cx: &mut TestAppContext) {
     use zn_engine_ctl::ai_skill::{AiSkill, SkillPlace};
     use zn_engine_ctl::terminal_command::BundledCommand;
 
@@ -241,11 +258,12 @@ fn first_run_connectors_ai_skill_button_adds_and_removes_in_temp_home(cx: &mut T
             BundledCommand::Direct(fake_zinc.clone()),
         ));
     });
-    // Step 2 → Step 3 (Connectors, which probes integrations & AI skill status)
+    // Step 2 → Step 3 → Step 4 (AI, which probes the AI skill status)
+    click_selector(vcx, &overlay, "first-run-next", 1200., 860.);
     click_selector(vcx, &overlay, "first-run-next", 1200., 860.);
     assert_eq!(
         overlay.read_with(vcx, |o, _| o.first_run_step()),
-        FirstRunStep::Connectors
+        FirstRunStep::Ai
     );
     draw_view(vcx, &overlay, 1200., 960.);
 
@@ -264,7 +282,7 @@ fn first_run_connectors_ai_skill_button_adds_and_removes_in_temp_home(cx: &mut T
     assert!(!claude_skill.exists());
     assert!(!agents_skill.exists());
 
-    // Click "Add AI Skill" on Step 3 → installs both files in temp home.
+    // Click "Add AI Skill" on Step 4 → installs both files in temp home.
     click_selector(vcx, &overlay, "first-run-ai-skill", 1200., 960.);
     assert_eq!(state.read_with(vcx, |s, _| s.ai_skill), AiSkill::On);
     assert!(claude_skill.is_file());

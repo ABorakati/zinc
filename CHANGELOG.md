@@ -7,6 +7,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ## [Unreleased]
 
 ### Added
+- **AI Chat (optional):** ask about your papers in a sidebar, with links that open the exact lines, figures and tables. It uses Claude Code, Codex or Antigravity with the sign-in you already have. It is off until you turn it on during first setup or in **Settings > Integrations**, and changes to your library need your approval.
 - **Manage notes, collections, tags, export, and import from AI assistants:** AI assistants and the `zinc` command can now read and edit notes as Markdown while protecting images, colours, citations, and annotations (`manage_notes`), rename, move, or delete collections with confirmation (`manage_collections`), list, rename/merge, or delete tags while keeping tag colours (`manage_tags`), export libraries or collections in standard formats (`export_items`), and preview or import reference files (`import_items`).
 - **Find and apply reference updates from AI assistants (#96):** AI assistants can now check papers for missing details and published versions of preprints (`find_reference_updates`), then apply only the fields you choose (`apply_reference_updates`) while keeping citation keys, tags, collections, notes, attachments, and preprint details in Extra.
 - **Open PDFs in another app:** **Settings > Reader > Open PDFs with** opens them in your computer's default app or an app you choose, instead of Zinc's reader. **Open in Default App** is now in the right-click menu of a paper too.

@@ -1,4 +1,4 @@
-//! Guided 4-step first-run onboarding wizard:
+//! Guided 5-step first-run onboarding wizard:
 //! 1. **Library & Import** — create a new library, open an existing Zinc library, import from
 //!    Zotero, import from EndNote / Mendeley / Citavi / Papers 3 / BibTeX / RIS / CSV, or explore
 //!    the demo library.
@@ -6,13 +6,14 @@
 //!    `citeproc-js` (with inline one-click Download / Remove), or `Hayagriva` quick preview.
 //! 3. **Browser & Word Processor Connectors** — set up the Zinc Browser Connector / official
 //!    Zotero Connector (`:23119`), Microsoft Word add-in (Windows), LibreOffice Writer &
-//!    WordCraft (`:23116`), the Floating Citation Picker for LaTeX / Markdown / RTF, and the
-//!    `zinc` terminal command.
-//! 4. **Sync & Sign In (Optional)** — connect a Zotero.org account (via browser OAuth or API
+//!    WordCraft (`:23116`), and the Floating Citation Picker for LaTeX / Markdown / RTF.
+//! 4. **AI (Optional)** — turn AI Chat on or off (off unless chosen), and add the `zinc`
+//!    terminal command or the skill for other AI assistants.
+//! 5. **Sync & Sign In (Optional)** — connect a Zotero.org account (via browser OAuth or API
 //!    key) or stay 100% local and open the library.
 //!
 //! Choosing or importing a library in Step 1 opens it in-process immediately (saving it in the
-//! shared library setting with zero restart needed), then advances through Steps 2–4. Users can
+//! shared library setting with zero restart needed), then advances through Steps 2–5. Users can
 //! skip directly into the library from Steps 2–4 at any time.
 
 use gpui::prelude::FluentBuilder as _;
@@ -35,23 +36,25 @@ use crate::overlays::{OverlayHostView, open_browser_url};
 #[cfg(target_arch = "wasm32")]
 const ZINC_RELEASES_URL: &str = "https://github.com/ABorakati/zinc/releases/latest";
 
-/// The 4 steps of the first-run onboarding wizard.
+/// The 5 steps of the first-run onboarding wizard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FirstRunStep {
     Library,
     CitationEngine,
     Connectors,
+    Ai,
     Sync,
 }
 
 impl FirstRunStep {
-    /// 1-based step index for display ("Step X of 4").
+    /// 1-based step index for display ("Step X of 5").
     pub const fn number(self) -> usize {
         match self {
             Self::Library => 1,
             Self::CitationEngine => 2,
             Self::Connectors => 3,
-            Self::Sync => 4,
+            Self::Ai => 4,
+            Self::Sync => 5,
         }
     }
 
@@ -60,6 +63,7 @@ impl FirstRunStep {
             Self::Library => "Library",
             Self::CitationEngine => "Citations",
             Self::Connectors => "Connectors",
+            Self::Ai => "AI",
             Self::Sync => "Sync",
         }
     }
@@ -69,14 +73,16 @@ impl FirstRunStep {
             Self::Library => "first-run-step-library",
             Self::CitationEngine => "first-run-step-citations",
             Self::Connectors => "first-run-step-connectors",
+            Self::Ai => "first-run-step-ai",
             Self::Sync => "first-run-step-sync",
         }
     }
 
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::Library,
         Self::CitationEngine,
         Self::Connectors,
+        Self::Ai,
         Self::Sync,
     ];
 }
@@ -193,7 +199,7 @@ fn start_card(
         .child(icon("chevron-right", 15., theme.muted_foreground))
 }
 
-/// Top 4-step progress strip. Once a library is open (Steps 2–4), users can click between Steps 2–4.
+/// Top 5-step progress strip. Once a library is open (Steps 2–5), users can click between Steps 2–5.
 fn render_stepper(
     current: FirstRunStep,
     library_ready: bool,
@@ -288,6 +294,12 @@ pub(crate) fn render_first_run_page(
                 "Save papers in one click from the web and insert live Zotero-compatible citations while you write.",
             ),
         ),
+        FirstRunStep::Ai => (
+            "Use AI With Your Papers (Optional)",
+            SharedString::from(
+                "Zinc works fully without AI. Everything here is off until you turn it on.",
+            ),
+        ),
         FirstRunStep::Sync => (
             "Sign In & Sync (Optional)",
             SharedString::from(
@@ -300,6 +312,7 @@ pub(crate) fn render_first_run_page(
         FirstRunStep::Library => render_step_library(host, theme, cx),
         FirstRunStep::CitationEngine => render_step_citation_engine(host, theme, cx),
         FirstRunStep::Connectors => render_step_connectors(host, theme, cx),
+        FirstRunStep::Ai => render_step_ai(host, theme, cx),
         FirstRunStep::Sync => render_step_sync(host, theme, cx),
     };
 
@@ -361,7 +374,7 @@ pub(crate) fn render_first_run_page(
                                         .text_size(px(11. * theme.scale))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.muted_foreground)
-                                        .child(format!("Step {} of 4", step.number())),
+                                        .child(format!("Step {} of 5", step.number())),
                                 ),
                         )
                         .child(render_stepper(step, library_ready, theme, cx))
@@ -858,13 +871,11 @@ fn render_step_connectors(
     cx: &mut Context<OverlayHostView>,
 ) -> Div {
     #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
-    let (int_status, busy, terminal, skill, zotero_port, wp_port) = {
+    let (int_status, busy, zotero_port, wp_port) = {
         let st = host.state.read(cx);
         (
             st.integrations_status.clone(),
             st.integrations_busy.clone(),
-            st.terminal_command,
-            st.ai_skill,
             st.service_status.zotero_port_state,
             st.service_status.word_processor_port_state,
         )
@@ -1090,7 +1101,99 @@ fn render_step_connectors(
         );
     }
 
-    // 5. AI assistants, and the same tools in a terminal
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .w_full()
+        .child(connector_card(
+            "first-run-connector-browser",
+            "globe",
+            "Web Browser Connector (Chrome, Edge & Firefox)",
+            browser_badge,
+            browser_tone,
+            "Save papers, webpages, and PDFs into your Zinc library in one click. Works with Zinc Desktop, Background Host, or Web-only Browser Library.",
+            Some(browser_actions),
+            theme,
+        ))
+        .child(connector_card(
+            "first-run-connector-universal",
+            "panel-right",
+            "Zinc Citation Manager (Sidebar & Quick Search)",
+            edge_badge,
+            edge_tone,
+            format!(
+                "Pin the right-edge Citation Manager sidebar or press {picker_hotkey} anywhere to insert and refresh citations in Word, LibreOffice, Google Docs, Word for the Web, Notepad, LaTeX, or Markdown."
+            ),
+            Some(universal_actions),
+            theme,
+        ))
+        .child(connector_card(
+            "first-run-connector-word",
+            "file-text",
+            "Microsoft Word",
+            word_badge,
+            word_tone,
+            word_desc,
+            word_actions,
+            theme,
+        ))
+        .child(connector_card(
+            "first-run-connector-libreoffice",
+            "file-pen",
+            "LibreOffice Writer & WordCraft",
+            lo_badge,
+            lo_tone,
+            "Connects automatically over port 23116 with the official Zotero LibreOffice plugin and WordCraft — or scan .docx/.odt files directly with Watch-on-Save.",
+            None,
+            theme,
+        ))
+}
+
+/// Step 4: turn AI Chat on or off, and add the tools for other assistants.
+fn render_step_ai(
+    host: &OverlayHostView,
+    theme: &ThemeTokens,
+    cx: &mut Context<OverlayHostView>,
+) -> Div {
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+    let (chat_on, any_busy, terminal, skill) = {
+        let st = host.state.read(cx);
+        (
+            st.ai_chat.enabled,
+            st.integrations_busy.is_some(),
+            st.terminal_command,
+            st.ai_skill,
+        )
+    };
+
+    #[cfg(target_arch = "wasm32")]
+    let (chat_badge, chat_tone, chat_actions) = ("Desktop App", PillTone::Neutral, None);
+    #[cfg(not(target_arch = "wasm32"))]
+    let (chat_badge, chat_tone, chat_actions) = {
+        let (badge, tone, label, variant) = if chat_on {
+            ("On", PillTone::Success, "Turn Off AI Chat", ButtonVariant::Outline)
+        } else {
+            ("Off", PillTone::Neutral, "Turn On AI Chat", ButtonVariant::Primary)
+        };
+        let toggle = button(
+            "first-run-ai-chat",
+            label,
+            Some("message-square-sparkle"),
+            variant,
+            26.,
+            theme,
+        )
+        .debug_selector(|| "first-run-ai-chat".to_owned())
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.state
+                .update(cx, |st, cx| st.set_ai_chat_enabled(!chat_on, cx));
+        }));
+        (badge, tone, Some(div().flex().pl(px(44.)).child(toggle)))
+    };
+
+    // Other AI assistants, and the same tools in a terminal
     #[cfg(target_arch = "wasm32")]
     let ai_actions: Option<Div> = None;
     #[cfg(not(target_arch = "wasm32"))]
@@ -1162,45 +1265,13 @@ fn render_step_connectors(
         .gap(px(8.))
         .w_full()
         .child(connector_card(
-            "first-run-connector-browser",
-            "globe",
-            "Web Browser Connector (Chrome, Edge & Firefox)",
-            browser_badge,
-            browser_tone,
-            "Save papers, webpages, and PDFs into your Zinc library in one click. Works with Zinc Desktop, Background Host, or Web-only Browser Library.",
-            Some(browser_actions),
-            theme,
-        ))
-        .child(connector_card(
-            "first-run-connector-universal",
-            "panel-right",
-            "Zinc Citation Manager (Sidebar & Quick Search)",
-            edge_badge,
-            edge_tone,
-            format!(
-                "Pin the right-edge Citation Manager sidebar or press {picker_hotkey} anywhere to insert and refresh citations in Word, LibreOffice, Google Docs, Word for the Web, Notepad, LaTeX, or Markdown."
-            ),
-            Some(universal_actions),
-            theme,
-        ))
-        .child(connector_card(
-            "first-run-connector-word",
-            "file-text",
-            "Microsoft Word",
-            word_badge,
-            word_tone,
-            word_desc,
-            word_actions,
-            theme,
-        ))
-        .child(connector_card(
-            "first-run-connector-libreoffice",
-            "file-pen",
-            "LibreOffice Writer & WordCraft",
-            lo_badge,
-            lo_tone,
-            "Connects automatically over port 23116 with the official Zotero LibreOffice plugin and WordCraft — or scan .docx/.odt files directly with Watch-on-Save.",
-            None,
+            "first-run-connector-ai-chat",
+            "message-square-sparkle",
+            "AI Chat",
+            chat_badge,
+            chat_tone,
+            "Ask about your papers in a sidebar, with links to the exact lines. It uses Claude Code, Codex or Antigravity with the sign-in you already have. The text of the papers and notes you choose goes to that provider, and changes to your library need your approval. You can turn it on or off later in Settings > Integrations.",
+            chat_actions,
             theme,
         ))
         .child(connector_card(
@@ -1474,6 +1545,60 @@ fn render_footer(
             .child(
                 button(
                     "first-run-next",
+                    "Next: AI",
+                    Some("arrow-right"),
+                    ButtonVariant::Primary,
+                    30.,
+                    theme,
+                )
+                .debug_selector(|| "first-run-next".to_owned())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.go_to_first_run_step(FirstRunStep::Ai, cx);
+                })),
+            ),
+        FirstRunStep::Ai => div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .pt(px(2.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        button(
+                            "first-run-back",
+                            "Back",
+                            Some("arrow-left"),
+                            ButtonVariant::Ghost,
+                            30.,
+                            theme,
+                        )
+                        .debug_selector(|| "first-run-back".to_owned())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.go_to_first_run_step(FirstRunStep::Connectors, cx);
+                        })),
+                    )
+                    .child(
+                        button(
+                            "first-run-skip",
+                            "Skip & open library",
+                            None,
+                            ButtonVariant::Ghost,
+                            30.,
+                            theme,
+                        )
+                        .debug_selector(|| "first-run-skip".to_owned())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.finish_first_run_wizard(cx);
+                        })),
+                    ),
+            )
+            .child(
+                button(
+                    "first-run-next",
                     "Next: Sync & Sign In",
                     Some("arrow-right"),
                     ButtonVariant::Primary,
@@ -1509,7 +1634,7 @@ fn render_footer(
                             )
                             .debug_selector(|| "first-run-back".to_owned())
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.go_to_first_run_step(FirstRunStep::Connectors, cx);
+                                this.go_to_first_run_step(FirstRunStep::Ai, cx);
                             })),
                         )
                         .when_some(summary, |d, _| {
@@ -1555,7 +1680,7 @@ impl OverlayHostView {
 
     pub(crate) fn go_to_first_run_step(&mut self, step: FirstRunStep, cx: &mut Context<Self>) {
         self.first_run_step = step;
-        if step == FirstRunStep::Connectors {
+        if matches!(step, FirstRunStep::Connectors | FirstRunStep::Ai) {
             self.state.update(cx, |st, cx| {
                 st.refresh_integrations_status(false, cx);
             });

@@ -17,7 +17,7 @@ If Zinc is already running, starting it again brings the open window to the fron
 
 1. Download `Zinc-win-Setup.exe` (or `Zinc-win-Portable.zip` for a portable folder).
 2. Run `Zinc-win-Setup.exe`. If Windows SmartScreen warns about an unknown publisher, click **More info**, then **Run anyway**.
-3. Follow the **First-Run Setup** wizard to create/import a library, choose your citation engine, and set up the Word add-in and browser connector.
+3. Follow the **First-Run Setup** wizard to create/import a library, choose your citation engine, set up the Word add-in and browser connector, and turn on AI Chat if you want it.
 
 The Velopack installer places Zinc in `%LOCALAPPDATA%\Zinc` without administrator rights and never touches your library, settings, or logs on upgrade or uninstall.
 

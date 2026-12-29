@@ -10,6 +10,8 @@ The first time you start Zinc on a machine, no library is configured. Instead of
 
 A new library is created at the default location for your system (see [Folders](#folders)). If that name is taken, `library-2.sqlite`, `library-3.sqlite` and so on are used; an existing library is never overwritten.
 
+After that, a few optional pages let you choose a citation engine, connect your browser and word processor, turn on **AI Chat**, and sign in to sync. AI Chat is off unless you turn it on there, or later in **Settings > Integrations**. You can skip these pages.
+
 The screen also appears if a library you set earlier has gone (for example it was on a drive that is unplugged). It then says why.
 
 ## Where the library is found
