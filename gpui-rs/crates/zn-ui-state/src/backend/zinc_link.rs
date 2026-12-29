@@ -1,9 +1,11 @@
-//! `zinc://` links to items and files, in the form of Zotero's `zotero://` links:
+//! `zinc://` links to items, files, collections and saved searches, in the form of Zotero's `zotero://` links:
 //!
 //! - `zinc://select/library/items/<KEY>` selects an item;
 //! - `zinc://open-file/library/items/<KEY>?page=<N>` opens a file, or the main file of an item;
 //! - `open-pdf` is Zotero's name for `open-file`, so that its links work with only the scheme changed;
 //! - `?annotation=<KEY>` goes to a highlight or another annotation in the file;
+//! - `zinc://select/library/collections/<KEY>` and `zinc://select/library/searches/<KEY>` show a
+//!   collection or a saved search; with `/items/<KEY>` after it, they select the item there;
 //! - `groups/<ID>` in place of `library` names a group library;
 //! - `@<citation key>` can stand in place of `<KEY>`, as with Better BibTeX for Zotero;
 //! - `library` can be left out: `zinc://select/items/<KEY>`.
@@ -16,7 +18,7 @@ use zn_doc_cite::universal_cite::percent_decode_component;
 use zn_services::bbt_service::items_for_citekey;
 
 use crate::attachment_kind::{AttachmentKind, classify_attachment};
-use crate::types::{ActiveTab, LibraryView, ToastKind};
+use crate::types::{ActiveTab, LibraryView, MenuAction, PopupMenuItem, ToastKind};
 
 use super::AppState;
 
@@ -30,13 +32,19 @@ pub enum LinkItem {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZincLink {
-    pub item: LinkItem,
+    /// The collection or saved search to show. A link has this, an item, or both.
+    pub view: Option<LibraryView>,
+    pub item: Option<LinkItem>,
     /// Open the file, not only select the item.
     pub open: bool,
     /// The page to open, counted from 1.
     pub page: Option<usize>,
     /// The key of the annotation to go to.
     pub annotation: Option<String>,
+}
+
+fn is_plain_key(key: &str) -> bool {
+    !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
 /// Reads a `zinc://` link.
@@ -49,10 +57,26 @@ pub fn parse_zinc_link(link: &str) -> Option<ZincLink> {
     let rest = rest.split('#').next()?;
     let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
     let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
-    let (action, group, key) = match parts.as_slice() {
-        [action, "library", "items", key] => (*action, None, *key),
-        [action, "groups", group, "items", key] => (*action, Some(group.parse().ok()?), *key),
-        [action, "items", key] => (*action, None, *key),
+    let (action, group, target) = match parts.as_slice() {
+        [action, "library", target @ ..] => (*action, None, target),
+        [action, "groups", group, target @ ..] => (*action, Some(group.parse().ok()?), target),
+        [action, target @ ..] => (*action, None, target),
+        [] => return None,
+    };
+    let (view, key) = match target {
+        ["items", key] => (None, Some(*key)),
+        [kind, view, rest @ ..] if is_plain_key(view) => {
+            let view = match *kind {
+                "collections" => LibraryView::Collection((*view).to_owned()),
+                "searches" => LibraryView::SavedSearch((*view).to_owned()),
+                _ => return None,
+            };
+            match rest {
+                [] => (Some(view), None),
+                ["items", key] => (Some(view), Some(*key)),
+                _ => return None,
+            }
+        }
         _ => return None,
     };
     let open = match action {
@@ -61,15 +85,22 @@ pub fn parse_zinc_link(link: &str) -> Option<ZincLink> {
         "open-file" | "open-pdf" => true,
         _ => return None,
     };
-    let key = percent_decode_component(key);
-    let item = match key.strip_prefix('@') {
-        Some("") => return None,
-        Some(key) => LinkItem::CitationKey {
-            key: key.to_owned(),
-            group,
-        },
-        None if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric()) => return None,
-        None => LinkItem::Key(key),
+    let item = match key {
+        // There is no file to open.
+        None if open => return None,
+        None => None,
+        Some(key) => {
+            let key = percent_decode_component(key);
+            Some(match key.strip_prefix('@') {
+                Some("") => return None,
+                Some(key) => LinkItem::CitationKey {
+                    key: key.to_owned(),
+                    group,
+                },
+                None if !is_plain_key(&key) => return None,
+                None => LinkItem::Key(key),
+            })
+        }
     };
     let value = |name: &str| {
         let mut pairs = query.split('&').filter_map(|pair| pair.split_once('='));
@@ -77,9 +108,10 @@ pub fn parse_zinc_link(link: &str) -> Option<ZincLink> {
     };
     let page = value("page").and_then(|page| page.parse().ok()).filter(|page| *page > 0);
     let annotation = value("annotation")
-        .filter(|key| !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .filter(|key| is_plain_key(key))
         .map(str::to_owned);
     Some(ZincLink {
+        view,
         item,
         open,
         page,
@@ -145,6 +177,32 @@ fn link_target(db: &dyn SqlBackend, key: &str) -> Option<LinkTarget> {
     })
 }
 
+/// The library of a collection or a saved search, when it exists.
+fn library_of_view(db: &dyn SqlBackend, view: &LibraryView) -> Option<i64> {
+    let (sql, key) = match view {
+        LibraryView::Collection(key) => ("SELECT library_id FROM collections WHERE key = ?", key),
+        // Saved searches belong to My Library.
+        LibraryView::SavedSearch(key) => ("SELECT 1 AS library_id FROM saved_searches WHERE key = ?", key),
+        _ => return None,
+    };
+    let rows = db.query_rows(sql, &[SqlValue::Text(key.clone())]).ok()?;
+    rows.first()?.get_i64("library_id")
+}
+
+/// The menu entry that copies the link of a collection or a saved search. The browser version does
+/// not open `zinc://` links.
+pub fn copy_view_link_entry(view: LibraryView) -> Option<PopupMenuItem> {
+    (!cfg!(target_arch = "wasm32")).then(|| PopupMenuItem::Action {
+        label: "Copy Link".into(),
+        icon: Some("link".into()),
+        shortcut: None,
+        checked: false,
+        danger: false,
+        disabled: false,
+        action: MenuAction::CopyViewLink(view),
+    })
+}
+
 impl AppState {
     /// Follow a `zinc://` link and bring the window to the front.
     pub fn open_zinc_link(&mut self, link: &str, cx: &mut Context<Self>) {
@@ -159,7 +217,28 @@ impl AppState {
             );
             return;
         };
-        let key = match &wanted.item {
+        let place = match &wanted.view {
+            None => None,
+            Some(view) => {
+                let Some(library_id) = library_of_view(self.db(), view) else {
+                    let title = match view {
+                        LibraryView::SavedSearch(_) => "The saved search of this link is not in your library",
+                        _ => "The collection of this link is not in your library",
+                    };
+                    self.toast(title, Some(link.chars().take(200).collect()), ToastKind::Error, cx);
+                    return;
+                };
+                Some((library_id, view.clone()))
+            }
+        };
+        let Some(item) = &wanted.item else {
+            if let Some((library_id, view)) = place {
+                self.unfold_sidebar_to(&view);
+                self.switch_library(library_id, view, cx);
+            }
+            return;
+        };
+        let key = match item {
             LinkItem::Key(key) => Some(key.clone()),
             LinkItem::CitationKey { key, group } => {
                 let found = item_with_citation_key(self.db(), key, *group);
@@ -178,8 +257,22 @@ impl AppState {
             );
             return;
         };
+        // An item of another library is not in this collection.
+        let view = place.filter(|(library_id, _)| *library_id == target.library_id).map(|(_, view)| view);
         if target.library_id != self.library_id {
-            self.switch_library(target.library_id, LibraryView::MyLibrary, cx);
+            let view = view.clone().unwrap_or(LibraryView::MyLibrary);
+            self.switch_library(target.library_id, view, cx);
+        }
+        if let Some(view) = view {
+            // The list is loaded at once: the item is looked up in it, and in the whole library
+            // only when it is no longer there.
+            self.unfold_sidebar_to(&view);
+            if let LibraryView::Collection(key) = &view {
+                self.record_recent_collection(key);
+            }
+            self.selected_views.clear();
+            self.view = view;
+            self.reload_items_sync();
         }
         let file = target
             .child
@@ -227,6 +320,22 @@ impl AppState {
         }
     }
 
+    /// Unfold the collections above this one, so that the sidebar shows it.
+    fn unfold_sidebar_to(&mut self, view: &LibraryView) {
+        let LibraryView::Collection(key) = view else { return };
+        self.collections_section_open = true;
+        let above = self.db().query_rows(
+            "WITH RECURSIVE above(key) AS (
+                 SELECT parent_key FROM collections WHERE key = ?
+                 UNION SELECT c.parent_key FROM collections c JOIN above ON c.key = above.key
+             ) SELECT key FROM above WHERE COALESCE(key, '') <> ''",
+            &[SqlValue::Text(key.clone())],
+        );
+        for row in above.unwrap_or_default() {
+            self.expanded_collections.extend(row.get_str("key").map(str::to_owned));
+        }
+    }
+
     /// Only the PDF reader goes to a page or an annotation. The place in a link must not wait for
     /// another file of the paper.
     fn keep_place_for_the_open_pdf(&mut self, annotation: Option<String>) {
@@ -258,7 +367,7 @@ impl AppState {
     /// with this file when the paper gets another main file.
     pub fn zinc_link(&self, key: &str) -> String {
         let action = if self.is_file_of_a_paper(key) { "open-file" } else { "select" };
-        format!("zinc://{action}/{}/items/{key}", self.link_library(key))
+        format!("zinc://{action}/{}/items/{key}", self.link_library("items", key))
     }
 
     fn is_file_of_a_paper(&self, key: &str) -> bool {
@@ -271,13 +380,15 @@ impl AppState {
             .is_ok_and(|rows| !rows.is_empty())
     }
 
-    /// The library part of a link to this item.
-    fn link_library(&self, key: &str) -> String {
+    /// The library part of a link to this row of `items` or `collections`.
+    fn link_library(&self, table: &'static str, key: &str) -> String {
         let group = self
             .db()
             .query_rows(
-                "SELECT l.group_id AS group_id FROM items i JOIN libraries l ON l.id = i.library_id
-                 WHERE i.key = ? AND l.type = 'group'",
+                &format!(
+                    "SELECT l.group_id AS group_id FROM {table} t JOIN libraries l ON l.id = t.library_id
+                     WHERE t.key = ? AND l.type = 'group'"
+                ),
                 &[SqlValue::Text(key.to_owned())],
             )
             .ok()
@@ -307,8 +418,21 @@ impl AppState {
         }
         let link = format!(
             "zinc://open-file/{}/items/{file}?annotation={annotation}",
-            self.link_library(file)
+            self.link_library("items", file)
         );
+        cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
+        self.toast("Copied link", Some(link), ToastKind::Success, cx);
+    }
+
+    /// Copy the link of a collection or a saved search.
+    pub(super) fn copy_view_link(&mut self, view: &LibraryView, cx: &mut Context<Self>) {
+        let link = match view {
+            LibraryView::Collection(key) => {
+                format!("zinc://select/{}/collections/{key}", self.link_library("collections", key))
+            }
+            LibraryView::SavedSearch(key) => format!("zinc://select/library/searches/{key}"),
+            _ => return,
+        };
         cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
         self.toast("Copied link", Some(link), ToastKind::Success, cx);
     }
@@ -332,7 +456,8 @@ mod tests {
 
     fn link(key: &str, open: bool, page: Option<usize>) -> Option<ZincLink> {
         Some(ZincLink {
-            item: LinkItem::Key(key.into()),
+            view: None,
+            item: Some(LinkItem::Key(key.into())),
             open,
             page,
             annotation: None,
@@ -351,7 +476,7 @@ mod tests {
                 key: wanted.into(),
                 group: wanted_group,
             };
-            assert_eq!(parse_zinc_link(text).map(|link| link.item), Some(item), "{text}");
+            assert_eq!(parse_zinc_link(text).and_then(|link| link.item), Some(item), "{text}");
         }
     }
 
@@ -383,6 +508,25 @@ mod tests {
     }
 
     #[test]
+    fn reads_collections_and_saved_searches() {
+        let collection = || Some(LibraryView::Collection("COLL2345".into()));
+        let search = || Some(LibraryView::SavedSearch("SRCH2345".into()));
+        let item = || Some(LinkItem::Key("ABCD1234".into()));
+        for (text, view, item, open) in [
+            ("zinc://select/library/collections/COLL2345", collection(), None, false),
+            ("zinc://select/collections/COLL2345/", collection(), None, false),
+            ("zinc://select/groups/42/collections/COLL2345", collection(), None, false),
+            ("zinc://select/library/collections/COLL2345/items/ABCD1234", collection(), item(), false),
+            ("zinc://open-pdf/library/collections/COLL2345/items/ABCD1234", collection(), item(), true),
+            ("zinc://select/library/searches/SRCH2345", search(), None, false),
+            ("zinc://select/library/searches/SRCH2345/items/ABCD1234", search(), item(), false),
+        ] {
+            let wanted = ZincLink { view, item, open, page: None, annotation: None };
+            assert_eq!(parse_zinc_link(text), Some(wanted), "{text}");
+        }
+    }
+
+    #[test]
     fn refuses_everything_else() {
         for text in [
             "",
@@ -393,7 +537,12 @@ mod tests {
             "zinc://select/library/items/../x",
             "zinc://select/library/items/AB%2FCD",
             "zinc://select/groups/x/items/ABCD1234",
-            "zinc://select/library/collections/ABCD1234",
+            "zinc://select/library/collections/",
+            "zinc://select/library/collections/..",
+            "zinc://select/library/collections/COLL2345/items",
+            "zinc://select/library/collections/COLL2345/collections/COLL2346",
+            "zinc://select/library/tags/COLL2345",
+            "zinc://open-file/library/collections/COLL2345",
             "zinc://delete/library/items/ABCD1234",
             "zinc://select/items/@",
         ] {

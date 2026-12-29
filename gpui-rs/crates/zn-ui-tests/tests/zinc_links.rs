@@ -306,3 +306,125 @@ fn the_link_of_a_file_opens_this_file_and_not_the_main_one(cx: &mut TestAppConte
     open(&mut r, "zinc://open-file/library/items/PARENT01");
     assert_eq!(read(&r, |s| s.active_tab.clone()), ActiveTab::Reader(PDF.into()));
 }
+
+/// The paper is in "Below", which is in "Above". "Other" is empty.
+fn add_collections(r: &Rig) {
+    for sql in [
+        "INSERT INTO collections(key, name, parent_key, library_id) VALUES('ABOVE234', 'Above', NULL, 1)",
+        "INSERT INTO collections(key, name, parent_key, library_id) VALUES('BELOW234', 'Below', 'ABOVE234', 1)",
+        "INSERT INTO collections(key, name, parent_key, library_id) VALUES('OTHER234', 'Other', NULL, 1)",
+        "INSERT INTO collection_items(collection_key, item_key) VALUES('BELOW234', 'PARENT01')",
+    ] {
+        crate::child_menu::change_library(r, sql);
+    }
+}
+
+#[gpui::test]
+fn a_link_shows_a_collection_or_a_paper_in_it(cx: &mut TestAppContext) {
+    let mut r = rig(cx, ViewMode::Cards);
+    add_collections(&r);
+    let below = LibraryView::Collection("BELOW234".into());
+    look_elsewhere(&mut r);
+    open(&mut r, "zinc://select/library/collections/BELOW234");
+    assert_eq!(read(&r, |s| s.view.clone()), below);
+    assert!(read(&r, |s| s.expanded_collections.contains("ABOVE234")), "the sidebar shows it");
+    assert_eq!(read(&r, |s| s.items.len()), 1);
+
+    look_elsewhere(&mut r);
+    open(&mut r, "zinc://select/library/collections/BELOW234/items/PARENT01");
+    assert_eq!(read(&r, |s| (s.view.clone(), s.selected_keys.clone())), (below.clone(), vec![PAPER.into()]));
+
+    // A paper that is no longer in the collection is still found.
+    open(&mut r, "zinc://select/library/collections/OTHER234/items/PARENT01");
+    assert_eq!(
+        read(&r, |s| (s.view.clone(), s.selected_keys.clone())),
+        (LibraryView::MyLibrary, vec![PAPER.into()])
+    );
+
+    open(&mut r, "zinc://open-pdf/library/collections/BELOW234/items/PARENT01?page=2");
+    assert_eq!(read(&r, |s| s.active_tab.clone()), ActiveTab::Reader(PDF.into()));
+
+    look_elsewhere(&mut r);
+    open(&mut r, "zinc://select/library/collections/GONE2345");
+    assert_eq!(last_toast(&r).as_deref(), Some("The collection of this link is not in your library"));
+    open(&mut r, "zinc://select/library/searches/GONE2345");
+    assert_eq!(last_toast(&r).as_deref(), Some("The saved search of this link is not in your library"));
+    assert_eq!(read(&r, |s| s.view.clone()), LibraryView::Trash);
+}
+
+#[gpui::test]
+fn a_link_to_a_collection_of_a_group_switches_to_the_group(cx: &mut TestAppContext) {
+    let mut r = rig(cx, ViewMode::Cards);
+    let db = r._fixture.open_db().expect("db");
+    let group = GroupInfo {
+        group_id: 77,
+        name: "The group".into(),
+        editable: true,
+        files_editable: true,
+        version: 1,
+    };
+    let group = upsert_group_library(&db, &group).expect("a group").id;
+    drop(db);
+    for sql in [
+        format!("INSERT INTO collections(key, name, parent_key, library_id) VALUES('GRPCOL23', 'Shared', NULL, {group})"),
+        format!(
+            "INSERT INTO items(key, item_type, title, data, date_added, date_modified, deleted, library_id)
+             VALUES('GROUPED1', 'book', 'A shared book', '{{}}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 0, {group})"
+        ),
+        "INSERT INTO collection_items(collection_key, item_key) VALUES('GRPCOL23', 'GROUPED1')".to_owned(),
+    ] {
+        crate::child_menu::change_library(&r, &sql);
+    }
+    let shared = LibraryView::Collection("GRPCOL23".into());
+    r.state.update(r.cx, |s, cx| s.run_menu_action(MenuAction::CopyViewLink(shared.clone()), cx));
+    let link = r.cx.read_from_clipboard().and_then(|c| c.text()).expect("a copied link");
+    assert_eq!(link, "zinc://select/groups/77/collections/GRPCOL23");
+    open(&mut r, &format!("{link}/items/GROUPED1"));
+    for _ in 0..100 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        r.state.update(r.cx, |s, cx| {
+            s.poll_services(cx);
+        });
+        r.cx.run_until_parked();
+    }
+    assert_eq!(
+        read(&r, |s| (s.library_id, s.view.clone(), s.selected_keys.clone())),
+        (group, shared, vec!["GROUPED1".into()])
+    );
+    assert!(read(&r, |s| s.collections.iter().any(|c| c.key == "GRPCOL23")), "the sidebar has the group");
+}
+
+#[gpui::test]
+fn the_sidebar_copies_the_link_of_a_saved_search(cx: &mut TestAppContext) {
+    let r = rig(cx, ViewMode::Cards);
+    let db = r._fixture.open_db().expect("db");
+    let search = zn_search::searches::store::create_saved_search(
+        &db,
+        &serde_json::json!({
+            "name": "Everything",
+            "conditions": [{ "field": "title", "operator": "isNot", "value": "nothing" }]
+        }),
+        &zn_search::searches::store::SystemClock,
+    )
+    .expect("a saved search")
+    .key;
+    drop(db);
+    let state = r.state.clone();
+    state.update(r.cx, |s, _| s.reload_all_sync());
+    let (_, window) = r.cx.add_window_view(move |_, cx| zn_ui_chrome::SidebarView::new(state, cx));
+    window.run_until_parked();
+    let row = window.debug_bounds("saved-search-row-0").expect("the search in the sidebar").center();
+    window.simulate_mouse_down(row, gpui::MouseButton::Right, gpui::Modifiers::default());
+    let action = r.state.update(window, |s, _| {
+        s.open_menu.take().expect("the menu").items.into_iter().find_map(|item| match item {
+            zn_ui_state::PopupMenuItem::Action { label, action, .. } if label == "Copy Link" => Some(action),
+            _ => None,
+        })
+    });
+    r.state.update(window, |s, cx| s.run_menu_action(action.expect("Copy Link"), cx));
+    let link = window.read_from_clipboard().and_then(|c| c.text()).expect("a copied link");
+    assert_eq!(link, format!("zinc://select/library/searches/{search}"));
+    r.state.update(window, |s, cx| s.open_zinc_link(&link, cx));
+    window.run_until_parked();
+    assert_eq!(r.state.read_with(window, |s, _| s.view.clone()), LibraryView::SavedSearch(search));
+}

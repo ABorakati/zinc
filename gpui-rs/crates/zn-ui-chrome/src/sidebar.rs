@@ -12,6 +12,7 @@ use gpui::{
     MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, Role, ScrollHandle,
     SharedString, StatefulInteractiveElement, Styled, Window, div, point, px, relative,
 };
+use zn_ui_state::backend::zinc_link::copy_view_link_entry;
 use zn_ui_state::{
     build_collection_rows, palette_hex, ActiveDialog, AppState, Collection,
     CollectionGroupKey, CollectionHeaderRow, CollectionItemRow, CollectionListRow,
@@ -28,6 +29,54 @@ use zn_ui_theme::{
 use crate::top_bar::topbar_tooltip;
 
 const TAG_LIMIT: usize = 500;
+
+/// The right-click menu of a saved search.
+fn saved_search_menu(k: String, nm: String) -> Vec<PopupMenuItem> {
+    let mut menu = vec![
+        PopupMenuItem::Action {
+            label: "Edit Search…".into(),
+            icon: Some("pencil".into()),
+            shortcut: None,
+            checked: false,
+            danger: false,
+            disabled: false,
+            action: MenuAction::EditSavedSearch(k.clone()),
+        },
+        PopupMenuItem::Action {
+            label: "Duplicate".into(),
+            icon: Some("copy".into()),
+            shortcut: None,
+            checked: false,
+            danger: false,
+            disabled: false,
+            action: MenuAction::DuplicateSavedSearch(k.clone()),
+        },
+        PopupMenuItem::Action {
+            label: "Rename…".into(),
+            icon: Some("pen-line".into()),
+            shortcut: None,
+            checked: false,
+            danger: false,
+            disabled: false,
+            action: MenuAction::OpenRenameSavedSearchDialog {
+                key: k.clone(),
+                current: nm,
+            },
+        },
+    ];
+    menu.extend(copy_view_link_entry(LibraryView::SavedSearch(k.clone())));
+    menu.push(PopupMenuItem::Separator);
+    menu.push(PopupMenuItem::Action {
+        label: "Delete".into(),
+        icon: Some("trash-2".into()),
+        shortcut: None,
+        checked: false,
+        danger: true,
+        disabled: false,
+        action: MenuAction::DeleteSavedSearch(k),
+    });
+    menu
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SidebarNavTarget {
@@ -427,48 +476,7 @@ impl SidebarView {
                     let nm = search.name.clone();
                     (
                         190.,
-                        vec![
-                            PopupMenuItem::Action {
-                                label: "Edit Search…".into(),
-                                icon: Some("pencil".into()),
-                                shortcut: None,
-                                checked: false,
-                                danger: false,
-                                disabled: false,
-                                action: MenuAction::EditSavedSearch(k.clone()),
-                            },
-                            PopupMenuItem::Action {
-                                label: "Duplicate".into(),
-                                icon: Some("copy".into()),
-                                shortcut: None,
-                                checked: false,
-                                danger: false,
-                                disabled: false,
-                                action: MenuAction::DuplicateSavedSearch(k.clone()),
-                            },
-                            PopupMenuItem::Action {
-                                label: "Rename…".into(),
-                                icon: Some("pen-line".into()),
-                                shortcut: None,
-                                checked: false,
-                                danger: false,
-                                disabled: false,
-                                action: MenuAction::OpenRenameSavedSearchDialog {
-                                    key: k.clone(),
-                                    current: nm,
-                                },
-                            },
-                            PopupMenuItem::Separator,
-                            PopupMenuItem::Action {
-                                label: "Delete".into(),
-                                icon: Some("trash-2".into()),
-                                shortcut: None,
-                                checked: false,
-                                danger: true,
-                                disabled: false,
-                                action: MenuAction::DeleteSavedSearch(k),
-                            },
-                        ],
+                        saved_search_menu(k, nm),
                     )
                 }
                 LibraryView::Collection(k) => {
@@ -536,6 +544,7 @@ impl SidebarView {
                             },
                         },
                     ];
+                    menu.extend(copy_view_link_entry(LibraryView::Collection(k.clone())));
                     if is_nested {
                         menu.push(PopupMenuItem::Action {
                             label: "Move to top level".into(),
@@ -1265,6 +1274,7 @@ impl SidebarView {
                 sec = sec.child(
                     div()
                         .id(("saved-search", idx))
+                        .debug_selector(move || format!("saved-search-row-{idx}"))
                         .flex()
                         .min_h(px(28.))
                         .mb(px(1.))
@@ -1320,48 +1330,7 @@ impl SidebarView {
                                     st.open_popup_menu(
                                         pos,
                                         190.,
-                                        vec![
-                                            PopupMenuItem::Action {
-                                                label: "Edit Search…".into(),
-                                                icon: Some("pencil".into()),
-                                                shortcut: None,
-                                                checked: false,
-                                                danger: false,
-                                                disabled: false,
-                                                action: MenuAction::EditSavedSearch(k.clone()),
-                                            },
-                                            PopupMenuItem::Action {
-                                                label: "Duplicate".into(),
-                                                icon: Some("copy".into()),
-                                                shortcut: None,
-                                                checked: false,
-                                                danger: false,
-                                                disabled: false,
-                                                action: MenuAction::DuplicateSavedSearch(k.clone()),
-                                            },
-                                            PopupMenuItem::Action {
-                                                label: "Rename…".into(),
-                                                icon: Some("pen-line".into()),
-                                                shortcut: None,
-                                                checked: false,
-                                                danger: false,
-                                                disabled: false,
-                                                action: MenuAction::OpenRenameSavedSearchDialog {
-                                                    key: k.clone(),
-                                                    current: nm,
-                                                },
-                                            },
-                                            PopupMenuItem::Separator,
-                                            PopupMenuItem::Action {
-                                                label: "Delete".into(),
-                                                icon: Some("trash-2".into()),
-                                                shortcut: None,
-                                                checked: false,
-                                                danger: true,
-                                                disabled: false,
-                                                action: MenuAction::DeleteSavedSearch(k),
-                                            },
-                                        ],
+                                        saved_search_menu(k, nm),
                                         cx,
                                     );
                                 });
@@ -2104,6 +2073,7 @@ impl SidebarView {
                                 name: n.clone(),
                             },
                         });
+                        menu.extend(copy_view_link_entry(LibraryView::Collection(k.clone())));
                         menu.push(PopupMenuItem::Separator);
                         menu.push(PopupMenuItem::Action {
                             label: "Delete collection…".into(),

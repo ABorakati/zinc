@@ -827,6 +827,8 @@ pub enum MenuAction {
     CopyDoi(String),
     /// Put the `zinc://` links of these items on the clipboard, one per line.
     CopyLinks(Vec<String>),
+    /// Put the `zinc://` link of a collection or a saved search on the clipboard.
+    CopyViewLink(LibraryView),
     ToggleStar(String),
     MoveItemsToTrash(Vec<String>),
     RestoreItems(Vec<String>),

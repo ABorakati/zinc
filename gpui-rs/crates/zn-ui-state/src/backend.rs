@@ -6738,6 +6738,7 @@ impl AppState {
                 self.toast("Copied DOI", Some(doi), ToastKind::Success, cx);
             }
             MenuAction::CopyLinks(keys) => self.copy_zinc_links(&keys, cx),
+            MenuAction::CopyViewLink(view) => self.copy_view_link(&view, cx),
             MenuAction::ToggleStar(k) => self.toggle_star(&k, cx),
             MenuAction::MoveItemsToTrash(keys) => self.confirm_move_to_trash(keys, cx),
             MenuAction::ConfirmDeletePermanently(keys) => {

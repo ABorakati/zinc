@@ -527,11 +527,12 @@ fn fuzz_bbt_extra_citation_key_parse_and_strip_agree() {
 #[test]
 fn fuzz_zinc_links_from_other_programs() {
     use zn_ui_state::backend::zinc_link::{parse_zinc_link, LinkItem};
+    use zn_ui_state::LibraryView;
     const KEYS: &[u8] = b"23456789ABCDEFGHIJKLMNPQRSTUVWXYZ";
     let is_key = |key: &str| !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric());
     run_fuzz_target("fuzz_zinc_links_from_other_programs", |rng, _| {
         let mut key = || -> String { (0..8).map(|_| char::from(KEYS[rng.gen_usize(KEYS.len())])).collect() };
-        let (item, annotation) = (key(), key());
+        let (item, annotation, view_key) = (key(), key(), key());
         let group = rng.gen_bool().then(|| i64::try_from(rng.gen_usize(9_999_999)).unwrap());
         let citation_key = rng.gen_bool().then(|| format!("k{}", rng.gen_mixed_utf8(3)));
         let open = rng.gen_bool();
@@ -544,8 +545,13 @@ fn fuzz_zinc_links_from_other_programs() {
             Some(key) => format!("@{}", key.bytes().map(|b| format!("%{b:02X}")).collect::<String>()),
             None => item.clone(),
         };
+        let (within, view) = match rng.gen_usize(3) {
+            0 => (String::new(), None),
+            1 => (format!("collections/{view_key}/"), Some(LibraryView::Collection(view_key))),
+            _ => (format!("searches/{view_key}/"), Some(LibraryView::SavedSearch(view_key))),
+        };
         let link = format!(
-            "zinc://{}/{library}items/{place}?page={page}&annotation={annotation}",
+            "zinc://{}/{library}{within}items/{place}?page={page}&annotation={annotation}",
             if open { *rng.choose(&["open-file", "open-pdf"]) } else { "select" }
         );
 
@@ -555,7 +561,8 @@ fn fuzz_zinc_links_from_other_programs() {
             Some(key) => LinkItem::CitationKey { key, group },
             None => LinkItem::Key(item),
         };
-        assert_eq!(read.item, wanted, "{link}");
+        assert_eq!(read.view, view, "{link}");
+        assert_eq!(read.item, Some(wanted), "{link}");
         assert_eq!(read.open, open, "{link}");
         assert_eq!(read.page, open.then_some(page), "{link}");
         assert_eq!(read.annotation, open.then_some(annotation), "{link}");
@@ -564,8 +571,12 @@ fn fuzz_zinc_links_from_other_programs() {
         let broken = rng.mutate_utf8(&link, 120);
         if let Some(read) = parse_zinc_link(&broken) {
             match &read.item {
-                LinkItem::Key(key) => assert!(is_key(key), "{broken:?}"),
-                LinkItem::CitationKey { key, .. } => assert!(!key.is_empty(), "{broken:?}"),
+                Some(LinkItem::Key(key)) => assert!(is_key(key), "{broken:?}"),
+                Some(LinkItem::CitationKey { key, .. }) => assert!(!key.is_empty(), "{broken:?}"),
+                None => assert!(read.view.is_some() && !read.open, "{broken:?}"),
+            }
+            if let Some(LibraryView::Collection(key) | LibraryView::SavedSearch(key)) = &read.view {
+                assert!(is_key(key), "{broken:?}");
             }
             assert_ne!(read.page, Some(0), "{broken:?}");
             assert!(read.annotation.as_deref().is_none_or(is_key), "{broken:?}");
