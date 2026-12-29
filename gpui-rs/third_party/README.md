@@ -281,3 +281,25 @@ Remove `gpui-rs/third_party/citationberg/`, the `[patch.crates-io]` entries in
 `scripts/third-party-licenses.ts` once crates.io has a `citationberg` release
 with `quick-xml >= 0.41` (see `typst/citationberg#49`) and a compatible
 `hayagriva` release.
+
+---
+
+# Vendored AccessKit for macOS 0.26.3
+
+`accesskit_macos/` is the crates.io release `0.26.3` (MIT OR Apache-2.0, AccessKit), patched through
+`[patch.crates-io]` in `gpui-rs/Cargo.toml`. It connects GPUI's windows to VoiceOver and other
+accessibility programs. `CHANGELOG.md`, `Cargo.lock` and `Cargo.toml.orig` are left out.
+
+- **`src/subclass.rs`.** This is the file of `accesskit_macos` `0.27.2`. AccessKit swaps the class of a
+  window's view, and AppKit does the same when it watches the view (key-value observing). When a
+  window closed, `0.26.3` put the old class back; AppKit then found its observer missing and aborted
+  Zinc. `0.27.2` keeps the class if AppKit has swapped it too.
+- **`src/subclass.rs`, `new_internal` (marked `Zinc:`).** `0.27.2` panics if AppKit already watches the
+  view before AccessKit gets it. Zinc keeps the behaviour of `0.26.3` there.
+
+Test: `zn-gpui-app` `tests/mac_window_close.rs` (macOS).
+
+## Dropping
+
+Remove `gpui-rs/third_party/accesskit_macos/`, its line in `gpui-rs/Cargo.toml` and its name in
+`scripts/third-party-licenses.ts` once GPUI uses `accesskit_macos` `0.27.2` or newer.
