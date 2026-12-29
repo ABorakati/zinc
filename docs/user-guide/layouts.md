@@ -51,13 +51,11 @@ Click a pane's **⋯** button, or right-click its header or tab, for the same ch
 - **Return to item pane** (item pane sections only)
 - **Hide** (not offered for the item list)
 
-From the keyboard, focus a tab and press **Shift+F10** or the Menu key to open the same menu.
-
 ### Tabs and sizes
 
-Panes stacked as tabs show a tab strip, also when you are not editing the layout. Click a tab to switch. With a tab focused, **Left** and **Right** move between tabs, **Home** and **End** go to the first and last tab, and **Ctrl+Shift+Left** or **Ctrl+Shift+Right** moves the tab.
+Panes stacked as tabs show a tab strip, also when you are not editing the layout. Click a tab to switch.
 
-Drag the dividers between columns and between panes to resize them, in or out of edit mode. A focused divider moves with the arrow keys (Shift for bigger steps). Tools > **Reset pane sizes** puts the sizes back.
+Drag the dividers between columns and between panes to resize them, in or out of edit mode. Tools > **Reset pane sizes** puts the sizes back.
 
 ### Finish
 

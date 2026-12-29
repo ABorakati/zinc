@@ -1544,11 +1544,11 @@ impl AppState {
             // Ctrl+F finds in a document; in the library it goes to the quick search box.
             "reader.find" if on_library => return GlobalKey::FocusSearch,
             "library.focus_search" => {
-                if on_library {
-                    return GlobalKey::FocusSearch;
+                if !on_library {
+                    let tab = self.active_library_tab_id.clone();
+                    self.activate_library_tab(tab.as_deref(), cx);
                 }
-                self.active_tab = ActiveTab::Library;
-                cx.notify();
+                return GlobalKey::FocusSearch;
             }
             "library.new_item" => {
                 self.run_menu_action(MenuAction::OpenNewItemDialog("journalArticle".into()), cx)
@@ -1556,7 +1556,7 @@ impl AppState {
             "library.add_by_identifier" => {
                 self.run_menu_action(MenuAction::OpenAddByIdentifierDialog, cx)
             }
-            "library.advanced_search" if on_library => {
+            "library.advanced_search" => {
                 self.run_menu_action(MenuAction::OpenSavedSearchBuilder, cx)
             }
             _ => return GlobalKey::Ignored,

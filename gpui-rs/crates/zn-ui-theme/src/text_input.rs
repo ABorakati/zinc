@@ -75,6 +75,7 @@ fn bindings(mac: bool) -> Vec<KeyBinding> {
         KeyBinding::new("cmd-x", Cut, c),
         KeyBinding::new("cmd-z", Undo, c),
         KeyBinding::new("cmd-shift-z", Redo, c),
+        KeyBinding::new("cmd-y", Redo, c),
         KeyBinding::new("home", Home, c),
         KeyBinding::new("end", End, c),
         KeyBinding::new("shift-home", SelectHome, c),
@@ -1260,6 +1261,11 @@ impl Render for ZnTextInput {
             .overflow_hidden()
             .key_context("ZnTextInput")
             .track_focus(&self.focus_handle)
+            // Tests click a text box by its name.
+            .debug_selector({
+                let name = a11y_label.clone();
+                move || format!("text-input {}", name.unwrap_or_default())
+            })
             // Without a background of its own it sits in a box that belongs to its parent: there
             // the caret shows the focus, and a ring would cut through that box.
             .when(!self.transparent_bg, |d| d.focus_visible(move |s| s.shadow(ring)))

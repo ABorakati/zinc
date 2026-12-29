@@ -13,7 +13,7 @@ Click **Open PDF** on an item, or choose **Open** from its menu, to open the PDF
 | Page box | Type a page number to jump to it. |
 | Zoom out (`Ctrl+-`), Zoom in (`Ctrl+=`) | Change the zoom. `Ctrl` plus the mouse wheel also zooms. |
 | Fit width (`Ctrl+0`), Fit page | Set the zoom to fit the window. |
-| Rotate left (`Ctrl+[`), Rotate right (`Ctrl+]`) | Rotate the view. |
+| Rotate left, Rotate right | Rotate the current page in the PDF file (Zinc asks first). The keys `Ctrl+[` and `Ctrl+]` turn the view and leave the file as it is. |
 | Page appearance | Tint the pages (see [Page appearance](#page-appearance)). |
 | View menu | Page layout, page commands and Print (see below). |
 | Print (`Ctrl+P`) | Print the document. |
@@ -41,7 +41,7 @@ Click **Open PDF** on an item, or choose **Open** from its menu, to open the PDF
 | `Ctrl+P` | Print. |
 | `Alt+Left`, `Alt+Right` | Go back, and forward again, after following an internal link. |
 | `Alt+Down`, `Alt+Up` | Next and previous page. |
-| `Ctrl+Alt+G` | Put the cursor in the page-number box. |
+| `Ctrl+Alt+G` | Type a page number and press `Enter` (or click the page number in the toolbar). |
 | `Esc` | Deselect the annotation, clear the text selection, or close an open card or menu. |
 
 These follow Zotero 7's reader, for the tools Zinc has:
@@ -52,7 +52,7 @@ These follow Zotero 7's reader, for the tools Zinc has:
 | `Alt+6`, `Alt+7` | Ink and eraser tools (page view). |
 | `S` | Back to the select tool (no drawing tool). |
 | `Alt+8` | Next annotation colour (`Alt+4` in the reading view). |
-| `1` to `8` | Pick a colour while a tool is active. |
+| `1` to `5` | Pick a colour while a tool is active. |
 | `Ctrl+Alt+1`, `Ctrl+Alt+2` | Highlight or underline the selected text. |
 | `Delete`, `Backspace` | Delete the selected annotation. |
 

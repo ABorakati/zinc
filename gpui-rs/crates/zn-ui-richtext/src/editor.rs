@@ -1234,6 +1234,7 @@ impl RichTextEditor {
             .id("zn-richtext-editor")
             .key_context(k::KEY_CONTEXT)
             .track_focus(&self.focus)
+            .debug_selector(|| "rich-editor".into())
             .cursor(CursorStyle::IBeam)
             .relative()
             .flex()

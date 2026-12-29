@@ -1948,7 +1948,7 @@ pub const ALL_SHORTCUTS: &[ShortcutEntry] = &[
     },
     ShortcutEntry {
         group: "Reader",
-        label: "Previous / next PDF page",
+        label: "Scroll the document by most of a screen",
         keys: "PageUp / PageDown",
         keywords: "page scroll navigate pdf",
     },

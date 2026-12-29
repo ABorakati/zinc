@@ -6379,7 +6379,7 @@ impl SettingsView {
                                 .flex_none()
                                 .items_center()
                                 .gap(px(10.))
-                                .child(kbd_chord(entry.keys, theme))
+                                .child(kbd_chord(&zn_ui_state::platform_keys(entry.keys), theme))
                                 .child(
                                     div()
                                         .w(px(56.))

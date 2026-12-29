@@ -1202,11 +1202,33 @@ impl ItemsPaneView {
             } else if !st.filter_query.is_empty() {
                 st.set_filter_query(String::new(), cx);
                 cleared_filter = true;
+            } else {
+                st.clear_tag_filter(cx);
             }
         });
         if cleared_filter {
             self.search_input.update(cx, |inp, cx| inp.set_text("", cx));
         }
+    }
+
+    /// The list's keys that also work while the sidebar or the details pane has the keyboard:
+    /// Copy Citation, Copy Bibliography and Esc. Returns `true` when the key was one of them.
+    pub fn handle_library_key(&mut self, ks: &gpui::Keystroke, cx: &mut Context<Self>) -> bool {
+        let (citation, bibliography) = {
+            let shortcuts = &self.state.read(cx).shortcuts;
+            (
+                shortcuts.matches("library.copy_citation", ks),
+                shortcuts.matches("library.copy_bibliography", ks),
+            )
+        };
+        if citation || bibliography {
+            self.quick_copy_selected(bibliography, cx);
+        } else if ks.key == "escape" && !ks.modifiers.modified() {
+            self.handle_escape(cx);
+        } else {
+            return false;
+        }
+        true
     }
 
     fn quick_copy_selected(&mut self, bibliography: bool, cx: &mut Context<Self>) {

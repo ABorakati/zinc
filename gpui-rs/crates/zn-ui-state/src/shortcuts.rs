@@ -428,6 +428,20 @@ impl fmt::Display for Chord {
     }
 }
 
+/// Keys written for Windows and Linux (`Ctrl+Shift+T`), as this computer spells them.
+pub fn platform_keys(keys: &str) -> String {
+    platform_keys_for(keys, is_macos_platform())
+}
+
+/// Like [`platform_keys`] for a chosen platform (`mac` spells Ctrl as Cmd and Alt as Option).
+pub fn platform_keys_for(keys: &str, mac: bool) -> String {
+    if mac {
+        keys.replace("Ctrl+", "Cmd+").replace("Alt+", "Option+")
+    } else {
+        keys.to_owned()
+    }
+}
+
 fn prefix_len(text: &str, prefixes: &[&str]) -> Option<usize> {
     prefixes
         .iter()

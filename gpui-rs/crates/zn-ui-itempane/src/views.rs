@@ -1155,7 +1155,7 @@ fn render_batch_edit_section(
                             .text_size(px(10.5 * theme.scale))
                             .text_color(theme.muted_foreground)
                             .child(icon("rotate-ccw", 10., theme.muted_foreground))
-                            .child("Undo with Ctrl+Z"),
+                            .child(zn_ui_state::platform_keys("Undo with Ctrl+Z")),
                     )
                 }),
         )

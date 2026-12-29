@@ -913,9 +913,9 @@ pub enum ReaderKey {
     /// Ctrl/Cmd with [ or ] (all pages; Shift: the current page only).
     RotateDoc(i16),
     RotatePage(i16),
-    /// Ctrl/Cmd+G, Ctrl/Cmd+Shift+G (next / previous page).
-    NextPage,
-    PreviousPage,
+    /// Ctrl/Cmd+G, Ctrl/Cmd+Shift+G (next / previous match).
+    FindNext,
+    FindPrevious,
     /// Ctrl/Cmd+P.
     Print,
     /// Ctrl/Cmd+C (copy the selection).
@@ -948,9 +948,9 @@ pub fn reader_key(key: &str, ctrl: bool, shift: bool, alt: bool) -> Option<Reade
                 ReaderKey::RotateDoc(-90)
             }),
             "g" => Some(if shift {
-                ReaderKey::PreviousPage
+                ReaderKey::FindPrevious
             } else {
-                ReaderKey::NextPage
+                ReaderKey::FindNext
             }),
             "p" => Some(ReaderKey::Print),
             "c" => Some(ReaderKey::Copy),
@@ -1853,11 +1853,11 @@ mod tests {
         );
         assert_eq!(
             reader_key("g", true, false, false),
-            Some(ReaderKey::NextPage)
+            Some(ReaderKey::FindNext)
         );
         assert_eq!(
             reader_key("g", true, true, false),
-            Some(ReaderKey::PreviousPage)
+            Some(ReaderKey::FindPrevious)
         );
         assert_eq!(
             reader_key("]", true, false, false),

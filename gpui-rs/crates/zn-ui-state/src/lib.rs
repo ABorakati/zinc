@@ -125,7 +125,9 @@ pub use sidebar_sections::{
     DragSidebarSectionPayload, SidebarSection, merge_sidebar_order, sidebar_order_to_ids,
 };
 pub use backend::menus_extra::{ExtraAction, ExtraState, GlobalKey, LocateFetchHook, MenuNav, UrlOpenHook};
-pub use shortcuts::{COMMANDS, Chord, CommandDef, ShortcutError, ShortcutRegistry};
+pub use shortcuts::{
+    COMMANDS, Chord, CommandDef, ShortcutError, ShortcutRegistry, platform_keys, platform_keys_for,
+};
 pub use types::*;
 pub use undo::*;
 pub use zn_ui_theme::tokens::{

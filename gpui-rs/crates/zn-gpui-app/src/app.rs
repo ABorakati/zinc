@@ -125,7 +125,7 @@ fn action_for_command(id: &str) -> Option<Box<dyn Action>> {
 }
 
 /// Key bindings for the app's own actions, from the shortcuts now in force. Uses Cmd on macOS and
-/// Ctrl elsewhere. Escape (close the open dialog or menu) is fixed.
+/// Ctrl elsewhere.
 pub fn app_key_bindings(registry: &ShortcutRegistry, cx: &App) -> Vec<KeyBinding> {
     let mut out = system_key_bindings(registry, cx);
     for id in ACTION_COMMANDS {
@@ -138,7 +138,6 @@ pub fn app_key_bindings(registry: &ShortcutRegistry, cx: &App) -> Vec<KeyBinding
             }
         }
     }
-    out.push(KeyBinding::new("escape", DismissOverlay, None));
     out
 }
 
@@ -176,10 +175,13 @@ fn system_key_bindings(_registry: &ShortcutRegistry, _cx: &App) -> Vec<KeyBindin
 /// again. Call it at start-up and whenever a shortcut changes.
 pub fn apply_app_shortcuts(cx: &mut App, registry: &ShortcutRegistry) {
     cx.clear_key_bindings();
-    zn_ui_theme::bind_text_input_keys(cx);
-    zn_ui_richtext::rebind_richtext_keys(cx);
     let bindings = app_key_bindings(registry, cx);
     cx.bind_keys(bindings);
+    // Later bindings win: in a text box or a note its own keys come first (Ctrl+B is bold there).
+    zn_ui_theme::bind_text_input_keys(cx);
+    zn_ui_richtext::rebind_richtext_keys(cx);
+    // Except Esc (fixed), which closes an open dialog or menu before a text box gets it.
+    cx.bind_keys([KeyBinding::new("escape", DismissOverlay, None)]);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -458,6 +460,7 @@ pub struct ZincApp {
     focus_handle: FocusHandle,
     inspector_focus_handle: FocusHandle,
     last_focused_slot: Option<PaneSlot>,
+    focus_lost: Option<gpui::Subscription>,
     last_focused_reader_tab: Option<String>,
     drag_split: Option<DragSplit>,
     dragging_pane: Option<PaneSlot>,
@@ -1335,6 +1338,15 @@ impl ZincApp {
             _ => None,
         }
     }
+    /// Test hook: the image tab on screen.
+    #[doc(hidden)]
+    pub fn active_image_for_test(&self, cx: &App) -> Option<Entity<ImageViewerView>> {
+        match &self.state.read(cx).active_tab {
+            ActiveTab::Reader(id) => self.image_views.get(id).cloned(),
+            _ => None,
+        }
+    }
+
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let _app_span = TraceSpan::start("zinc_app_new", "")
             .with_slow_warn(std::time::Duration::from_millis(250));
@@ -1610,6 +1622,7 @@ impl ZincApp {
             focus_handle: cx.focus_handle(),
             inspector_focus_handle: cx.focus_handle(),
             last_focused_slot: None,
+            focus_lost: None,
             last_focused_reader_tab: None,
             drag_split: None,
             dragging_pane: None,
@@ -2137,6 +2150,10 @@ impl ZincApp {
             return;
         }
         let m = &ev.keystroke.modifiers;
+        let text_input_focused = window
+            .context_stack()
+            .iter()
+            .any(|c| c.contains("ZnTextInput") || c.contains("RichText"));
         let has_accel = (m.control || m.platform) && !m.alt && !m.function;
         let is_global_undo = has_accel && !m.shift && ev.keystroke.key.eq_ignore_ascii_case("z");
         let is_global_redo = has_accel
@@ -2150,10 +2167,6 @@ impl ZincApp {
                     || st.tabs_switcher_open
                     || st.pending_group_attachment_confirm.is_some()
             };
-            let text_input_focused = window
-                .context_stack()
-                .iter()
-                .any(|c| c.contains("ZnTextInput") || c.contains("RichText"));
             if !has_overlay && !text_input_focused {
                 let handled = self.state.update(cx, |st, cx| {
                     if is_global_undo {
@@ -2168,26 +2181,61 @@ impl ZincApp {
                 }
             }
         }
-        let active_reader = {
+        let active_tab = {
             let st = self.state.read(cx);
-            if st.open_dialog.is_none()
-                && st.open_menu.is_none()
-                && !st.tabs_switcher_open
-                && st.pending_group_attachment_confirm.is_none()
+            if st.open_dialog.is_some()
+                || st.open_menu.is_some()
+                || st.tabs_switcher_open
+                || st.pending_group_attachment_confirm.is_some()
             {
-                match &st.active_tab {
-                    ActiveTab::Reader(id) => self.reader_views.get(id).cloned(),
-                    _ => None,
-                }
-            } else {
-                None
+                return;
             }
+            st.active_tab.clone()
         };
-        if let Some(reader) = active_reader
-            && reader.update(cx, |r, cx| r.handle_window_key_down(ev, window, cx))
-        {
+        let handled = match &active_tab {
+            ActiveTab::Library => {
+                !text_input_focused
+                    && self
+                        .items_pane
+                        .update(cx, |pane, cx| pane.handle_library_key(&ev.keystroke, cx))
+            }
+            // A text box outside the document keeps the keys that type and move in it.
+            ActiveTab::Reader(_)
+                if text_input_focused && !(m.control || m.platform || ev.keystroke.key == "f3") =>
+            {
+                false
+            }
+            ActiveTab::Reader(id) => {
+                if let Some(reader) = self.reader_views.get(id).cloned() {
+                    reader.update(cx, |r, cx| r.handle_window_key_down(ev, window, cx))
+                } else if let Some(image) = self.image_views.get(id).cloned() {
+                    image.update(cx, |v, cx| v.on_key(ev, cx))
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        if handled {
             cx.stop_propagation();
         }
+    }
+
+    /// The element with the keyboard left the window (a closed dialog, tab or pane): give it
+    /// back, or no shortcut would arrive until the next click.
+    fn restore_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // After this update: an element focused just now counts once it has been drawn.
+        cx.defer_in(window, |this, window, cx| {
+            if this.focus_handle.contains_focused(window, cx) {
+                return;
+            }
+            let target = if this.state.read(cx).active_tab == ActiveTab::Library {
+                this.items_pane.read(cx).focus_handle(cx)
+            } else {
+                this.focus_handle.clone()
+            };
+            window.focus(&target, cx);
+        });
     }
 
     fn apply_preset_effect(&mut self, effect: PresetPaneEffect, cx: &mut Context<Self>) {
@@ -2225,8 +2273,9 @@ impl ZincApp {
             self.sync_section_state(cx);
             let label = dragged.label();
             self.state.update(cx, |s, cx| {
+                let undo = s.shortcuts.display("layout.undo");
                 s.toast(
-                    format!("Moved {label} — press Ctrl+Z or Undo to revert"),
+                    format!("Moved {label} — press {undo} or Undo to revert"),
                     None,
                     ToastKind::Info,
                     cx,
@@ -2250,8 +2299,9 @@ impl ZincApp {
         if self.dock_layout.move_left(slot) {
             let label = slot.label();
             self.state.update(cx, |s, cx| {
+                let undo = s.shortcuts.display("layout.undo");
                 s.toast(
-                    format!("Moved {label} — press Ctrl+Z or Undo to revert"),
+                    format!("Moved {label} — press {undo} or Undo to revert"),
                     None,
                     ToastKind::Info,
                     cx,
@@ -2265,8 +2315,9 @@ impl ZincApp {
         if self.dock_layout.move_right(slot) {
             let label = slot.label();
             self.state.update(cx, |s, cx| {
+                let undo = s.shortcuts.display("layout.undo");
                 s.toast(
-                    format!("Moved {label} — press Ctrl+Z or Undo to revert"),
+                    format!("Moved {label} — press {undo} or Undo to revert"),
                     None,
                     ToastKind::Info,
                     cx,
@@ -3290,6 +3341,7 @@ impl ZincApp {
                         .id(SharedString::from(format!(
                             "pane-hdr-right-{col_idx}-{stack_idx}"
                         )))
+                        .debug_selector(move || format!("pane-hdr-right-{col_idx}-{stack_idx}"))
                         .flex()
                         .size(px(20.))
                         .items_center()
@@ -5662,6 +5714,9 @@ impl Focusable for ZincApp {
 
 impl Render for ZincApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.focus_lost.is_none() {
+            self.focus_lost = Some(cx.on_focus_lost(window, Self::restore_focus));
+        }
         hot_call(|| self.render_inner(window, cx))
     }
 }

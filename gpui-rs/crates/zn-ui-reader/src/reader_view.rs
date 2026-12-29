@@ -75,9 +75,12 @@ mod read_aloud;
 mod reading_hover;
 #[cfg_attr(target_arch = "wasm32", path = "reader_view/recognise_text_web.rs")]
 mod recognise_text;
+#[path = "reader_view/tool_keys.rs"]
+mod tool_keys;
 pub(crate) use find_results::match_snippet_text;
 pub use read_aloud::ReadAloudProbe;
 pub use reading_hover::ReadingViewProbe;
+pub use tool_keys::ReaderKeysProbe;
 
 /// Small hover tooltip for compact / icon-only reader toolbar controls.
 struct ToolbarTooltip(SharedString);
@@ -1463,6 +1466,8 @@ pub struct ReaderView {
     load_error: Option<String>,
     pdf_password_input: Entity<ZnTextInput>,
     needs_password_focus: bool,
+    /// The page-number box, while it replaces the page readout in the toolbar.
+    page_box: Option<tool_keys::PageBox>,
     pending_restore_page: usize,
     pending_saved_rotations: Vec<(usize, u16)>,
     pending_saved_order: Vec<usize>,
@@ -2358,6 +2363,7 @@ impl ReaderView {
             load_error: None,
             pdf_password_error: None,
             pdf_password_input,
+            page_box: None,
             needs_password_focus: false,
             pending_restore_page: restore_page,
             pending_saved_rotations: saved_rotations,
@@ -4127,7 +4133,8 @@ impl ReaderView {
             &self.popup_comment_input,
             &self.pdf_password_input,
         ]
-        .iter()
+        .into_iter()
+        .chain(self.page_box.as_ref().map(|page| &page.input))
         .any(|inp| inp.read(cx).focus_handle(cx).is_focused(window))
     }
 
@@ -4281,8 +4288,15 @@ impl ReaderView {
             return true;
         }
 
-        // F3 / Shift+F3 steps through find matches even while find input is focused
-        if key.eq_ignore_ascii_case("f3") {
+        // F3 / Shift+F3 and Ctrl+G / Ctrl+Shift+G step through find matches, also from the find input
+        let ctrl = mods.control || mods.platform;
+        if key.eq_ignore_ascii_case("f3")
+            || (!mods.alt
+                && matches!(
+                    controls::reader_key(key, ctrl, mods.shift, false),
+                    Some(controls::ReaderKey::FindNext | controls::ReaderKey::FindPrevious)
+                ))
+        {
             cx.stop_propagation();
             if !self.find_open {
                 self.open_find(cx);
@@ -4370,12 +4384,11 @@ impl ReaderView {
             return handled;
         }
 
-        if self.try_nav_shortcut(key, mods, cx) {
+        if self.try_nav_shortcut(key, mods, cx) || self.try_tool_key(&ev.keystroke, window, cx) {
             cx.stop_propagation();
             return true;
         }
 
-        let ctrl = mods.control || mods.platform;
         let action = controls::reader_key(key, ctrl, mods.shift, mods.alt).or_else(|| {
             if mods.alt {
                 return None;
@@ -4394,14 +4407,14 @@ impl ReaderView {
                     if self.reading_view {
                         self.scroll_reading_view_by_pages(delta, cx);
                     } else {
-                        self.step_page(delta, cx);
+                        self.screen_in_page_view(delta, cx);
                     }
                 }
                 controls::ReaderKey::ScrollStep(delta) => {
                     if self.reading_view {
                         self.scroll_reading_view_by_step(delta, cx);
                     } else {
-                        self.step_page(delta, cx);
+                        self.arrow_in_page_view(matches!(key, "left" | "right"), delta, cx);
                     }
                 }
                 controls::ReaderKey::StepPage(delta) => self.step_page(delta, cx),
@@ -4454,11 +4467,10 @@ impl ReaderView {
                         cx.notify();
                     }
                 }
-                controls::ReaderKey::NextPage => self.step_page(1, cx),
-                controls::ReaderKey::PreviousPage => self.step_page(-1, cx),
-                controls::ReaderKey::RotateDoc(turns) | controls::ReaderKey::RotatePage(turns) => {
-                    self.rotate_current_page(turns, cx)
-                }
+                // Handled above, also while the find input has the keyboard.
+                controls::ReaderKey::FindNext | controls::ReaderKey::FindPrevious => {}
+                controls::ReaderKey::RotateDoc(turns) => self.rotate_view(turns, cx),
+                controls::ReaderKey::RotatePage(turns) => self.rotate_current_page(turns, cx),
                 controls::ReaderKey::Print => self.print_document(cx),
                 controls::ReaderKey::Copy => {
                     // Ctrl+Shift+C belongs to Copy Bibliography.
@@ -4469,23 +4481,6 @@ impl ReaderView {
                 }
             }
             cx.stop_propagation();
-            return true;
-        }
-        if key == "pagedown" {
-            cx.stop_propagation();
-            if self.reading_view {
-                self.scroll_reading_view_by_pages(1, cx);
-            } else {
-                self.step_page(1, cx);
-            }
-            return true;
-        } else if key == "pageup" {
-            cx.stop_propagation();
-            if self.reading_view {
-                self.scroll_reading_view_by_pages(-1, cx);
-            } else {
-                self.step_page(-1, cx);
-            }
             return true;
         }
         false
@@ -8579,6 +8574,36 @@ impl ReaderView {
             parse_hex_color(ZOTERO_COLORS[self.tool_color_idx % ZOTERO_COLORS.len()].1)
                 .unwrap_or(theme.amber);
 
+        // The page readout, or the box to type a page number into (a click, or Ctrl+Alt+G).
+        let page_readout = div()
+            .id("reader-page-number")
+            .debug_selector(|| "reader-page-number".into())
+            .flex()
+            .flex_none()
+            .h(px(26.))
+            .min_w(px(if is_narrow { 44. } else { 58. }))
+            .items_center()
+            .justify_center()
+            .px(px(if is_narrow { 5. } else { 8. }))
+            .rounded(px(theme.radius_md))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .text_size(px(11.5 * theme.scale))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme.foreground)
+            .whitespace_nowrap();
+        let page_readout = match &self.page_box {
+            Some(page) => page_readout.w(px(64.)).child(page.input.clone()),
+            None => page_readout
+                .cursor_pointer()
+                .tooltip(toolbar_tooltip(zn_ui_state::platform_keys(
+                    "Go to page (Ctrl+Alt+G)",
+                )))
+                .on_click(cx.listener(|this, _, window, cx| this.open_page_box(window, cx)))
+                .child(page_display),
+        };
+
         // Left group: sidebar toggle + page navigation
         let left_group = div()
             .debug_selector(|| "reader-toolbar-left".into())
@@ -8622,25 +8647,7 @@ impl ReaderView {
                 .tooltip(toolbar_tooltip("Previous page"))
                 .on_click(cx.listener(|this, _, _, cx| this.step_page(-1, cx))),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .h(px(26.))
-                    .min_w(px(if is_narrow { 44. } else { 58. }))
-                    .items_center()
-                    .justify_center()
-                    .px(px(if is_narrow { 5. } else { 8. }))
-                    .rounded(px(theme.radius_md))
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.background)
-                    .text_size(px(11.5 * theme.scale))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.foreground)
-                    .whitespace_nowrap()
-                    .child(page_display),
-            )
+            .child(page_readout)
             .child(
                 icon_button(
                     "reader-next-page",
@@ -9067,7 +9074,9 @@ impl ReaderView {
         let print_btn = if layout.overflow_secondary_tools {
             icon_button("reader-print-btn", "printer", 28., 14., false, false, theme)
                 .debug_selector(|| "reader-print-btn".into())
-                .tooltip(toolbar_tooltip("Print (Ctrl+P)"))
+                .tooltip(toolbar_tooltip(zn_ui_state::platform_keys(
+                    "Print (Ctrl+P)",
+                )))
                 .on_click(cx.listener(|this, _, _, cx| this.print_document(cx)))
                 .into_any_element()
         } else {
@@ -9087,7 +9096,9 @@ impl ReaderView {
                 .bg(theme.background)
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
-                .tooltip(toolbar_tooltip("Print (Ctrl+P)"))
+                .tooltip(toolbar_tooltip(zn_ui_state::platform_keys(
+                    "Print (Ctrl+P)",
+                )))
                 .on_click(cx.listener(|this, _, _, cx| this.print_document(cx)))
                 .child(icon("printer", 14., theme.muted_foreground))
                 .when(!is_compact, |d| {
@@ -9318,7 +9329,10 @@ impl ReaderView {
                         theme,
                     )
                     .debug_selector(|| "reader-find-open".into())
-                    .tooltip(toolbar_tooltip("Find in document (Ctrl+F)"))
+                    .tooltip(toolbar_tooltip(format!(
+                        "Find in document ({})",
+                        self.state.read(cx).shortcuts.display("reader.find")
+                    )))
                     .on_click(cx.listener(|this, _, window, cx| {
                         if this.find_open {
                             this.close_find(window, cx);
@@ -9712,6 +9726,7 @@ impl ReaderView {
             .child(
                 div()
                     .id("reader-float-add-comment")
+                    .debug_selector(|| "reader-add-comment".into())
                     .flex()
                     .flex_none()
                     .h(px(24.))

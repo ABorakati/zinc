@@ -4892,9 +4892,8 @@ impl OverlayHostView {
             ("tabs.previous", "Previous tab"),
             ("tabs.close", "Close the current tab"),
         ]);
-        let main_key = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
         view_rows.push((
-            format!("{main_key}+1 – 9"),
+            zn_ui_state::platform_keys("Ctrl+1 – 9"),
             "Go to tab 1–9 (9 is the last)".to_owned(),
         ));
         view_rows.push(("Esc".to_owned(), "Close menus & dialogs".to_owned()));

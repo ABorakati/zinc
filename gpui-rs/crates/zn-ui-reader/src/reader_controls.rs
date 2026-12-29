@@ -217,7 +217,7 @@ fn keys_move_pages_zoom_and_print() {
         Some(ReaderKey::LastRow)
     );
 
-    // Ctrl/Cmd zoom, fit, go to page, rotate and print.
+    // Ctrl/Cmd zoom, fit, find next, rotate and print.
     assert_eq!(reader_key("+", true, false, false), Some(ReaderKey::ZoomIn));
     assert_eq!(
         reader_key("-", true, false, false),
@@ -229,11 +229,11 @@ fn keys_move_pages_zoom_and_print() {
     );
     assert_eq!(
         reader_key("g", true, false, false),
-        Some(ReaderKey::NextPage)
+        Some(ReaderKey::FindNext)
     );
     assert_eq!(
         reader_key("g", true, true, false),
-        Some(ReaderKey::PreviousPage)
+        Some(ReaderKey::FindPrevious)
     );
     assert_eq!(
         reader_key("]", true, false, false),

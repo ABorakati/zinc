@@ -29,6 +29,16 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Linked files in your own base folder:** with a folder chosen under **Settings > Files & Storage > Linked attachment base directory**, or one set in Zotero, Zinc looked for linked files in another place and could not open them. Opening, previews, **Show File**, plugins and AI Chat now use that folder, and a change works at once.
 - **Attachments folder in Settings:** it named, and opened, a folder that Zinc does not use. It now shows where the files you add are stored.
 - **Copy text in the reader with the keyboard:** `Ctrl+C` (`Cmd+C` on a Mac) did nothing for text selected in a PDF or in Reading View, and only the **Copy** button worked. It now copies the selected text, whichever annotation tool is on.
+- **The reader's annotation keys work:** `Alt+1`, `2`, `3`, `6`, `7` for the tools, `Alt+8` (`Alt+4` in Reading View) for the next colour, `1` to `5` to pick one, `S` to select, `Ctrl+Alt+1` and `2` to mark selected text, and `Delete` for the selected annotation did nothing.
+- **Go to a page:** `Ctrl+Alt+G`, or a click on the page number in the reader's toolbar, now lets you type a page. Before, there was no box.
+- **Moving in a PDF:** `Page Down`, `Page Up`, `Space` and the up and down arrows jumped a whole page. They now scroll, and the left and right arrows move sideways across a page that is wider than the window.
+- **Find next and rotate in the reader:** `Ctrl+G` turned the page instead of going to the next match, and `Ctrl+]` and `Ctrl+[` asked to change the file. They now step through the matches and turn the view; with `Shift`, the current page is rotated in the file.
+- **Text boxes:** undo and redo (`Ctrl+Z`, `Ctrl+Y`) now work in every text box, and `Cmd+Left` and `Cmd+Right` go to the start and end of the line on a Mac.
+- **Bold in a note:** `Ctrl+B` showed or hid the sidebar instead. In a note, the note's own keys now come first.
+- **Keys after closing a dialog or tab:** shortcuts could stop working until you clicked somewhere.
+- **Keys that depended on where you last clicked:** copying a citation or bibliography and `Esc` now also work from the sidebar and the details pane, and the zoom keys of a picture tab work wherever you clicked. `Ctrl+1` there goes to the first tab again.
+- **Search from anywhere:** `Ctrl+Shift+K` in a document now puts the cursor in the search box, and `Ctrl+Shift+F` opens Advanced Search from every tab. `Esc` also clears a tag filter.
+- **Keys shown on a Mac:** menus, tooltips and Settings said `Ctrl` where the key is `Cmd`.
 
 ## [0.9.5] - 2026-12-29
 

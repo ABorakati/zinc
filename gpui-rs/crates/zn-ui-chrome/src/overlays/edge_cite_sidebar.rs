@@ -3291,8 +3291,8 @@ impl Render for EdgeCiteSidebarView {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.primary_deep)
                                     .whitespace_nowrap()
-                                    .child(SharedString::from(format!(
-                                        "Copied ({count}) · Ctrl+V"
+                                    .child(SharedString::from(zn_ui_state::platform_keys(
+                                        &format!("Copied ({count}) · Ctrl+V"),
                                     ))),
                             ),
                     );
@@ -3566,7 +3566,7 @@ impl Render for EdgeCiteSidebarView {
 
             let has_copy_target = !self.cluster.is_empty() || !self.cached_matches.is_empty();
             let footer_hint = if !self.cluster.is_empty() {
-                format!("{} selected · Ctrl+Enter", self.cluster.len())
+                zn_ui_state::platform_keys(&format!("{} selected · Ctrl+Enter", self.cluster.len()))
             } else if let Some(top) = self.cached_matches.first() {
                 format!("Top match: {}", truncate_chars(&top.title, 24))
             } else {

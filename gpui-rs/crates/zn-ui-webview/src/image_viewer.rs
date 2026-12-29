@@ -128,20 +128,28 @@ impl ImageViewerView {
         }
     }
 
-    fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+    /// Test hook: the chosen zoom (`None` while the picture is fitted to the window).
+    #[doc(hidden)]
+    pub fn zoom_for_test(&self) -> Option<f32> {
+        self.zoom
+    }
+
+    /// The zoom keys (Ctrl/Cmd with +, - and 0). Returns `true` when the key was one of them.
+    pub fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
         let m = &ev.keystroke.modifiers;
         if !(m.control || m.platform) || m.alt {
-            return;
+            return false;
         }
         match ev.keystroke.key.as_str() {
             "=" | "+" | "plus" => self.zoom_by(STEP),
             "-" | "minus" => self.zoom_by(1.0 / STEP),
             "0" => self.fit(),
-            "1" => self.actual_size(),
-            _ => return,
+            // Ctrl+1 is left alone: it goes to the first tab.
+            _ => return false,
         }
         cx.stop_propagation();
         cx.notify();
+        true
     }
 
     fn on_scroll(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) {
@@ -496,7 +504,9 @@ impl Render for ImageViewerView {
         div()
             .id(SharedString::from(format!("image-viewer-{tab_id}")))
             .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_key(ev, cx)))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                this.on_key(ev, cx);
+            }))
             .flex()
             .flex_col()
             .size_full()

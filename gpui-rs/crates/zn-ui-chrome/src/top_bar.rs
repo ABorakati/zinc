@@ -397,7 +397,7 @@ impl TopBarView {
                     menu_action(
                         "New Window",
                         Some("layout"),
-                        Some("Ctrl+Alt+N"),
+                        Some(&zn_ui_state::platform_keys("Ctrl+Alt+N")),
                         false,
                         false,
                         false,
@@ -538,7 +538,7 @@ impl TopBarView {
                     menu_action(
                         &undo_text,
                         Some("rotate-ccw"),
-                        Some("Ctrl+Z"),
+                        Some(&zn_ui_state::platform_keys("Ctrl+Z")),
                         false,
                         false,
                         undo_disabled,
@@ -547,7 +547,7 @@ impl TopBarView {
                     menu_action(
                         &redo_text,
                         Some("rotate-cw"),
-                        Some("Ctrl+Y"),
+                        Some(&zn_ui_state::platform_keys("Ctrl+Y")),
                         false,
                         false,
                         redo_disabled,
@@ -1536,7 +1536,9 @@ impl TopBarView {
             .border_color(Hsla::transparent_black())
             .cursor_pointer()
             .hover(move |s| s.bg(tab_hover_bg))
-            .tooltip(topbar_tooltip("Search open tabs (Ctrl+;)"))
+            .tooltip(topbar_tooltip(zn_ui_state::platform_keys(
+                "Search open tabs (Ctrl+;)",
+            )))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.state.update(cx, |st, cx| {
                     st.open_tabs_switcher(cx);
@@ -1891,7 +1893,7 @@ fn build_tab_context_menu(st: &AppState, tab: &ActiveTab) -> Vec<PopupMenuItem> 
         items.push(menu_action(
             "Reopen Closed Tab",
             Some("history"),
-            Some("Ctrl+Shift+T"),
+            Some(&zn_ui_state::platform_keys("Ctrl+Shift+T")),
             false,
             false,
             false,

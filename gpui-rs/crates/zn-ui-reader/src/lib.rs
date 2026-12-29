@@ -47,7 +47,7 @@ pub use pdf_engine::{
     ReaderAnnotation, SearchMatch, TextWord,
 };
 pub use reader_view::{
-    LinkCardProbe, ReadAloudProbe, ReaderView, ReadingViewProbe, ToolbarLayout,
+    LinkCardProbe, ReadAloudProbe, ReaderKeysProbe, ReaderView, ReadingViewProbe, ToolbarLayout,
 };
 pub use reading_view::{ReadingFigureAsset, ReadingViewAction, ReadingViewOptions, ReflowBlock};
 pub use references_engine::{
