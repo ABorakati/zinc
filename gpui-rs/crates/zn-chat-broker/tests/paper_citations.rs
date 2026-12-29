@@ -307,6 +307,7 @@ fn setup_broker() -> (
     let scope = SessionScope {
         library_id: lib,
         allowed_items,
+        allowed_notes: BTreeSet::new(),
         allowed_attachments,
         attachment_parents,
         allowed_read_tools,

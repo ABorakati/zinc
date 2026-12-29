@@ -244,6 +244,8 @@ impl HostReadPort for MockHost {
                             snippet: Some("matched snippet".to_owned()),
                             score: Some(1.0),
                             evidence: None,
+                            matched_in: None,
+                            note_key: None,
                         }
                     })
                     .collect();
@@ -320,6 +322,7 @@ fn default_scope() -> SessionScope {
     SessionScope {
         library_id: LibraryId::new(LIB_1).unwrap(),
         allowed_items,
+        allowed_notes: BTreeSet::new(),
         allowed_attachments,
         attachment_parents,
         allowed_read_tools,
@@ -353,6 +356,8 @@ fn setup_fixture() -> (Arc<MockHost>, Arc<ChatBroker>, HostAuthority) {
             )),
             url: Some("https://example.org/paper".to_owned()),
             tags: vec!["ml".to_owned()],
+            fields: BTreeMap::new(),
+            collections: vec![],
             attachments: vec![
                 AttachmentSummaryProjection {
                     library_id: lib1,
@@ -386,12 +391,18 @@ fn setup_fixture() -> (Arc<MockHost>, Arc<ChatBroker>, HostAuthority) {
                 NoteSummaryProjection {
                     library_id: lib1,
                     key: ItemKey::new("ITEM0001").unwrap(),
+                    title: Some("Allowed".to_owned()),
                     text: "Allowed note".to_owned(),
+                    total_chars: 12,
+                    truncated: false,
                 },
                 NoteSummaryProjection {
                     library_id: lib1,
                     key: ItemKey::new("ITEM0002").unwrap(),
+                    title: Some("Hidden".to_owned()),
                     text: "Out-of-scope note".to_owned(),
+                    total_chars: 17,
+                    truncated: false,
                 },
             ],
             version: ResourceVersion::new(3),
@@ -438,6 +449,8 @@ fn setup_fixture() -> (Arc<MockHost>, Arc<ChatBroker>, HostAuthority) {
             abstract_note: None,
             url: None,
             tags: vec![],
+            fields: BTreeMap::new(),
+            collections: vec![],
             attachments: vec![],
             notes: vec![],
             version: ResourceVersion::new(1),
@@ -459,6 +472,8 @@ fn setup_fixture() -> (Arc<MockHost>, Arc<ChatBroker>, HostAuthority) {
             abstract_note: None,
             url: None,
             tags: vec![],
+            fields: BTreeMap::new(),
+            collections: vec![],
             attachments: vec![],
             notes: vec![],
             version: ResourceVersion::new(1),
@@ -667,6 +682,7 @@ fn positive_init_list_and_strict_typed_projections() {
             "abstractNote",
             "url",
             "tags",
+            "fields",
             "attachments",
             "notes",
             "version",
@@ -1099,6 +1115,8 @@ fn fails_closed_on_mismatched_outputs_bad_url_bad_mime_and_wrong_authority() {
         abstract_note: None,
         url: None,
         tags: vec![],
+        fields: BTreeMap::new(),
+        collections: vec![],
         attachments: vec![],
         notes: vec![],
         version: ResourceVersion::new(1),
@@ -1125,6 +1143,8 @@ fn fails_closed_on_mismatched_outputs_bad_url_bad_mime_and_wrong_authority() {
         abstract_note: None,
         url: Some("file:///C:/Users/alice/secret.pdf".to_owned()),
         tags: vec![],
+        fields: BTreeMap::new(),
+        collections: vec![],
         attachments: vec![],
         notes: vec![],
         version: ResourceVersion::new(3),

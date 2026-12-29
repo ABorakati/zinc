@@ -32,8 +32,9 @@ pub mod token;
 pub mod transport;
 
 pub use adapter::{
-    DEFAULT_BROKER_ORIGIN, LibraryExecutor, MAX_PASSAGE_LINE_MAPPINGS, PdfBackend, QueryEmbedder,
-    SEMANTIC_OFF_NOTICE, SingleConnDb, ZincAdapterConfig, ZincHostAdapter, exec_on,
+    DEFAULT_BROKER_ORIGIN, LibraryExecutor, MAX_NOTE_SUMMARY_CHARS, MAX_PASSAGE_LINE_MAPPINGS,
+    PdfBackend, QueryEmbedder, SEMANTIC_OFF_NOTICE, SingleConnDb, ZincAdapterConfig,
+    ZincHostAdapter, exec_on, format_note_preview,
 };
 pub use broker::{
     BROKER_SERVER_NAME, BROKER_SERVER_VERSION, BrokerConfig, ChatBroker, CommitResult,

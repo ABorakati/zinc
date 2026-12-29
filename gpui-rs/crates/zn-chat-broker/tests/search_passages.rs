@@ -228,6 +228,7 @@ fn make_scope(item_keys: &[&str], att_keys: &[&str]) -> SessionScope {
     SessionScope {
         library_id: LibraryId::new(1).unwrap(),
         allowed_items,
+        allowed_notes: BTreeSet::new(),
         allowed_attachments,
         attachment_parents: BTreeMap::new(),
         allowed_read_tools,

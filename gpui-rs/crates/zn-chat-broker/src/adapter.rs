@@ -37,7 +37,7 @@ use zn_db::db::libraries::{assert_item_writable, assert_writable, library_of_ite
 use zn_db::db::rusqlite_backend::RusqliteBackend;
 use zn_ops::changes::{BatchChange, BatchError, BatchOptions, run_batch};
 use zn_search::search::fts::{SearchHit, index_item};
-use zn_search::search::query::{MatchedIn, SNIPPET_SQL, parse_query, strip_html, term_to_fts};
+use zn_search::search::query::{MatchedIn, SNIPPET_SQL, parse_query, term_to_fts};
 use zn_search::semantic::simd::{ChunkMeta, VectorArena, quantize_i8_256};
 use zn_search::semantic::store::fuse_rrf;
 use zn_search::semantic::{EMBED_DIM, LEXICAL_HASH_MODEL};
@@ -54,6 +54,88 @@ use crate::host::{
 };
 use crate::proposal::ProposalAction;
 use crate::scope::{AttachmentKey, ItemKey, LibraryId, ResourceTarget, ResourceVersion};
+
+/// Maximum characters returned per note summary inside `get_item`.
+pub const MAX_NOTE_SUMMARY_CHARS: usize = 4_000;
+
+/// Extract `(title, preview_text)` from a note's HTML body using `zn-notes`.
+///
+/// The returned preview text is bounded to `max_chars` Unicode scalar values.
+pub fn format_note_preview(html: &str, max_chars: usize) -> (Option<String>, String) {
+    let (plain, raw_title) = zn_notes::note_plain_text_and_title(html);
+    let title = (!raw_title.trim().is_empty()).then(|| raw_title.trim().to_owned());
+    let collapsed = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+    let preview = if collapsed.chars().count() <= max_chars {
+        collapsed
+    } else {
+        let head: String = collapsed.chars().take(max_chars).collect();
+        format!("{head}…")
+    };
+    (title, preview)
+}
+
+fn format_note_markdown_and_title(html: &str) -> (String, Option<String>) {
+    let md = zn_notes::html_to_markdown(html);
+    let (_, raw_title) = zn_notes::note_plain_text_and_title(html);
+    let title = (!raw_title.trim().is_empty()).then(|| raw_title.trim().to_owned());
+    (md, title)
+}
+
+fn clip_note_summary(text: &str, max_chars: usize) -> (String, u64, bool) {
+    let total_chars = text.chars().count() as u64;
+    if total_chars <= max_chars as u64 {
+        (text.to_owned(), total_chars, false)
+    } else {
+        (text.chars().take(max_chars).collect(), total_chars, true)
+    }
+}
+
+fn is_excluded_metadata_field(key: &str) -> bool {
+    matches!(
+        key,
+        "itemType"
+            | "title"
+            | "creators"
+            | "date"
+            | "publicationTitle"
+            | "DOI"
+            | "abstractNote"
+            | "url"
+            | "tags"
+            | "note"
+            | "attachments"
+            | "notes"
+            | "key"
+            | "version"
+            | "deleted"
+            | "parentItem"
+            | "libraryID"
+            | "libraryId"
+            | "collections"
+            | "relations"
+            | "dateAdded"
+            | "dateModified"
+            | "citationKey"
+            | "path"
+            | "localPath"
+            | "filePath"
+            | "storedPath"
+            | "resolvedPath"
+            | "storagePath"
+            | "linkMode"
+            | "contentType"
+            | "charset"
+            | "md5"
+            | "mtime"
+            | "indexedPages"
+            | "totalPages"
+            | "schemaVersion"
+            | "syncStatus"
+            | "syncVersion"
+            | "clientDateModified"
+            | "parsedDate"
+    )
+}
 
 /// Default `change_log.origin` recorded for approved broker commits.
 pub const DEFAULT_BROKER_ORIGIN: &str = "chat-broker";
@@ -445,6 +527,17 @@ impl HostReadPort for ZincHostAdapter {
         allowed_items: &BTreeSet<ItemKey>,
         allowed_attachments: &BTreeSet<AttachmentKey>,
     ) -> Result<HostReadOutput, HostError> {
+        let empty_notes = BTreeSet::new();
+        self.execute_scoped_search_with_notes(req, allowed_items, allowed_attachments, &empty_notes)
+    }
+
+    fn execute_scoped_search_with_notes(
+        &self,
+        req: &ScopedReadRequest,
+        allowed_items: &BTreeSet<ItemKey>,
+        allowed_attachments: &BTreeSet<AttachmentKey>,
+        allowed_notes: &BTreeSet<ItemKey>,
+    ) -> Result<HostReadOutput, HostError> {
         match req {
             ScopedReadRequest::SearchLibrary {
                 library_id,
@@ -458,6 +551,7 @@ impl HostReadPort for ZincHostAdapter {
                 let offset = *offset as usize;
                 let allowed_items = allowed_items.clone();
                 let allowed_attachments = allowed_attachments.clone();
+                let allowed_notes = allowed_notes.clone();
                 exec_on(self.executor.as_ref(), move |db| {
                     read_scoped_search(
                         db,
@@ -467,6 +561,7 @@ impl HostReadPort for ZincHostAdapter {
                         offset,
                         &allowed_items,
                         &allowed_attachments,
+                        &allowed_notes,
                     )
                 })
             }
@@ -482,6 +577,7 @@ impl HostReadPort for ZincHostAdapter {
                 keys.as_deref(),
                 allowed_items,
                 allowed_attachments,
+                allowed_notes,
             ),
             _ => self.execute_read(req),
         }
@@ -631,21 +727,12 @@ impl ZincHostAdapter {
         requested_keys: Option<&[String]>,
         allowed_items: &BTreeSet<ItemKey>,
         allowed_attachments: &BTreeSet<AttachmentKey>,
+        allowed_notes: &BTreeSet<ItemKey>,
     ) -> Result<HostReadOutput, HostError> {
         let scope_keys: Vec<String> = if let Some(req_keys) = requested_keys {
             req_keys.to_vec()
         } else {
-            let mut ks: Vec<String> = allowed_items
-                .iter()
-                .map(|k| k.as_str().to_owned())
-                .collect();
-            for ak in allowed_attachments {
-                let s = ak.as_str();
-                if !ks.iter().any(|existing| existing == s) {
-                    ks.push(s.to_owned());
-                }
-            }
-            ks
+            scope_key_strings(allowed_items, allowed_attachments, allowed_notes)
         };
         if scope_keys.is_empty() {
             return Ok(HostReadOutput::Passages(PassagesSearchProjection {
@@ -744,31 +831,59 @@ impl ZincHostAdapter {
                 .map(split_fulltext_pages)
                 .unwrap_or_default();
 
-            let (mut page, mut passage) = choose_best_page_and_passage(
-                &fulltext_pages,
-                fh.matched_page,
-                lex_by_key.get(fh.key.as_str()).map(|h| h.snippet.as_str()),
-                &terms,
-            );
+            let lex_hit = lex_by_key.get(fh.key.as_str()).copied();
+            let note_key = snapshot.note_keys.get(&fh.key).cloned();
+            let note_only_match = lex_hit.is_some_and(|h| {
+                h.matched_in.contains(&MatchedIn::Notes)
+                    && !h.matched_in.contains(&MatchedIn::Fulltext)
+            }) || note_key.as_deref() == Some(fh.key.as_str());
+
+            let (mut page, mut passage) = if note_only_match {
+                let clean_snip = lex_hit
+                    .map(|h| {
+                        h.snippet
+                            .replace("<mark>", "")
+                            .replace("</mark>", "")
+                    })
+                    .unwrap_or_default();
+                (0, clean_snip)
+            } else {
+                choose_best_page_and_passage(
+                    &fulltext_pages,
+                    fh.matched_page,
+                    lex_hit.map(|h| h.snippet.as_str()),
+                    &terms,
+                )
+            };
 
             let matched_by = match (fh.lexical_rank.is_some(), fh.semantic_score.is_some()) {
                 (true, true) => "hybrid",
+                (true, false) if note_only_match => "notes",
                 (true, false) => "fulltext",
                 (false, true) => "semantic",
                 (false, false) => "fulltext",
             };
 
             let mut section: Option<String> = None;
-            let mut citation = EvidenceRef::from_raw(&fh.key, page)
-                .ok()
-                .map(|e| e.format_ref());
-            let mut hint: Option<String> = Some(
-                "Call find_in_paper or read_paper around this page for exact line citations."
-                    .to_owned(),
-            );
+            let mut citation = if note_only_match {
+                note_key.as_ref().map(|nk| format!("cite:{nk}"))
+            } else {
+                EvidenceRef::from_raw(&fh.key, page)
+                    .ok()
+                    .map(|e| e.format_ref())
+            };
+            let mut hint: Option<String> = if note_only_match {
+                Some("Call get_item or get_fulltext on noteKey to read the full note.".to_owned())
+            } else {
+                Some(
+                    "Call find_in_paper or read_paper around this page for exact line citations."
+                        .to_owned(),
+                )
+            };
 
             // Map at most the top 3 hits to exact PaperMarkdown line numbers via PdfBackend.
-            if idx < MAX_PASSAGE_LINE_MAPPINGS
+            if !note_only_match
+                && idx < MAX_PASSAGE_LINE_MAPPINGS
                 && let Some(ref pdf) = self.pdf_backend
                 && let Some(ref ak) = att_key
                 && let Some(path) = meta.and_then(|m| m.resolved_path.as_deref())
@@ -800,7 +915,7 @@ impl ZincHostAdapter {
             hits.push(PassageHitProjection {
                 library_id,
                 key: fh.key.clone(),
-                attachment_key: att_key,
+                attachment_key: if note_only_match { None } else { att_key },
                 title,
                 page,
                 section,
@@ -812,6 +927,7 @@ impl ZincHostAdapter {
                     .then_some(fh.hybrid_score as f64),
                 citation,
                 hint,
+                note_key,
             });
         }
 
@@ -879,6 +995,7 @@ impl ZincHostAdapter {
                             score: None,
                             citation: m.citation,
                             hint: None,
+                            note_key: None,
                         }
                     }));
                 }
@@ -1281,21 +1398,120 @@ fn read_item_or_attachment(
                             &[SqlValue::Text(child.key)],
                         )
                         .map_err(core_err_to_host)?;
-                    let raw = note_rows
-                        .first()
-                        .and_then(|r| r.get_str("data"))
-                        .unwrap_or("{}");
+                    let Some(raw) = note_rows.first().and_then(|r| r.get_str("data")) else {
+                        continue;
+                    };
                     let html = serde_json::from_str::<Value>(raw)
                         .ok()
                         .and_then(|v| v.get("note").and_then(Value::as_str).map(str::to_owned))
                         .unwrap_or_default();
+                    let (md, note_title) = format_note_markdown_and_title(&html);
+                    let (text, total_chars, truncated) =
+                        clip_note_summary(&md, MAX_NOTE_SUMMARY_CHARS);
                     notes.push(NoteSummaryProjection {
                         library_id: *library_id,
                         key: nk,
-                        text: strip_html(&html),
+                        title: note_title,
+                        text,
+                        total_chars,
+                        truncated,
                     });
                 }
             }
+
+            let item_type = str_field("itemType").unwrap_or_else(|| "document".to_owned());
+            let mut item_title = str_field("title");
+            if item_type == "note" {
+                let html = detail
+                    .data
+                    .get("note")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let (md, note_title) = format_note_markdown_and_title(html);
+                if item_title.is_none() {
+                    item_title = note_title.clone();
+                }
+                let (text, total_chars, truncated) =
+                    clip_note_summary(&md, MAX_NOTE_SUMMARY_CHARS);
+                notes.push(NoteSummaryProjection {
+                    library_id: *library_id,
+                    key: item_key.clone(),
+                    title: note_title,
+                    text,
+                    total_chars,
+                    truncated,
+                });
+            }
+
+            let mut fields = BTreeMap::new();
+            for (k, v) in &detail.data {
+                if is_excluded_metadata_field(k) || crate::sanitize::looks_like_forbidden_key(k) {
+                    continue;
+                }
+                let Some(s) = v.as_str() else {
+                    continue;
+                };
+                if s.trim().is_empty() || crate::sanitize::looks_like_local_path_or_file_uri(s) {
+                    continue;
+                }
+                fields.insert(k.clone(), s.to_owned());
+            }
+
+            // Citation key: pinned field first, otherwise stored Better BibTeX key.
+            let citation_key = detail
+                .data
+                .get("citationKey")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let citation_key = match citation_key {
+                Some(ck) => Some(ck),
+                None => db
+                    .query_rows(
+                        "SELECT key FROM bbt_keys WHERE item_key = ?",
+                        &[SqlValue::Text(item_key.as_str().to_owned())],
+                    )
+                    .map_err(core_err_to_host)?
+                    .first()
+                    .and_then(|r| r.get_str("key"))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+            };
+            if let Some(ck) = citation_key {
+                fields.insert("citationKey".to_owned(), ck);
+            }
+
+            if let Ok(date_rows) = db.query_rows(
+                "SELECT date_added, date_modified FROM items WHERE key = ?",
+                &[SqlValue::Text(item_key.as_str().to_owned())],
+            ) && let Some(dr) = date_rows.first()
+            {
+                if let Some(da) = dr.get_str("date_added").filter(|s| !s.trim().is_empty()) {
+                    fields.insert("dateAdded".to_owned(), da.to_owned());
+                }
+                if let Some(dm) = dr.get_str("date_modified").filter(|s| !s.trim().is_empty()) {
+                    fields.insert("dateModified".to_owned(), dm.to_owned());
+                }
+            }
+
+            let collections = db
+                .query_rows(
+                    "SELECT c.name FROM collection_items ci
+                     JOIN collections c ON c.key = ci.collection_key
+                     WHERE ci.item_key = ?
+                     ORDER BY c.name COLLATE NOCASE",
+                    &[SqlValue::Text(item_key.as_str().to_owned())],
+                )
+                .map_err(core_err_to_host)?
+                .into_iter()
+                .filter_map(|r| {
+                    let name = r.get_str("name")?.trim();
+                    (!name.is_empty() && !crate::sanitize::looks_like_local_path_or_file_uri(name))
+                        .then(|| name.to_owned())
+                })
+                .collect::<Vec<_>>();
 
             let url = str_field("url").filter(|u| {
                 let lower = u.trim_start().to_ascii_lowercase();
@@ -1305,8 +1521,8 @@ fn read_item_or_attachment(
             Ok(HostReadOutput::Item(ItemProjection {
                 library_id: *library_id,
                 key: item_key.clone(),
-                item_type: str_field("itemType").unwrap_or_else(|| "document".to_owned()),
-                title: str_field("title"),
+                item_type,
+                title: item_title,
                 creators,
                 date: str_field("date"),
                 publication_title: str_field("publicationTitle"),
@@ -1314,6 +1530,8 @@ fn read_item_or_attachment(
                 abstract_note: str_field("abstractNote"),
                 url,
                 tags: detail.tags.into_iter().map(|t| t.tag).collect(),
+                fields,
+                collections,
                 attachments,
                 notes,
                 version: resolved.version,
@@ -1328,39 +1546,68 @@ fn read_fulltext(
     max_chars: u64,
     offset: u64,
 ) -> Result<HostReadOutput, HostError> {
-    let attachment_key = match target {
-        ResourceTarget::Attachment { attachment_key, .. } => attachment_key.as_str().to_owned(),
+    let content = match target {
         ResourceTarget::Item { item_key, .. } => {
-            let rows = db
+            let item_rows = db
                 .query_rows(
-                    "SELECT i.key, a.content_type
-                     FROM items i
-                     LEFT JOIN attachments a ON a.item_key = i.key
-                     JOIN fulltext f ON f.attachment_key = i.key
-                     WHERE i.parent_key = ? AND i.item_type = 'attachment' AND i.deleted = 0
-                       AND length(f.content) > 0",
+                    "SELECT item_type, data FROM items WHERE key = ? AND deleted = 0",
                     &[SqlValue::Text(item_key.as_str().to_owned())],
                 )
                 .map_err(core_err_to_host)?;
-            let candidates: Vec<(&str, Option<&str>)> = rows
-                .iter()
-                .filter_map(|r| Some((r.get_str("key")?, r.get_str("content_type"))))
-                .collect();
-            pick_primary(&candidates)
-                .map(|p| p.key)
-                .or_else(|| candidates.first().map(|(k, _)| (*k).to_owned()))
+            let Some(ir) = item_rows.first() else {
+                return Err(HostError::NotFound);
+            };
+            if ir.get_str("item_type") == Some("note") {
+                let raw = ir.get_str("data").unwrap_or("{}");
+                let html = serde_json::from_str::<Value>(raw)
+                    .ok()
+                    .and_then(|v| v.get("note").and_then(Value::as_str).map(str::to_owned))
+                    .unwrap_or_default();
+                zn_notes::html_to_markdown(&html)
+            } else {
+                let rows = db
+                    .query_rows(
+                        "SELECT i.key, a.content_type
+                         FROM items i
+                         LEFT JOIN attachments a ON a.item_key = i.key
+                         JOIN fulltext f ON f.attachment_key = i.key
+                         WHERE i.parent_key = ? AND i.item_type = 'attachment' AND i.deleted = 0
+                           AND length(f.content) > 0",
+                        &[SqlValue::Text(item_key.as_str().to_owned())],
+                    )
+                    .map_err(core_err_to_host)?;
+                let candidates: Vec<(&str, Option<&str>)> = rows
+                    .iter()
+                    .filter_map(|r| Some((r.get_str("key")?, r.get_str("content_type"))))
+                    .collect();
+                let att_key = pick_primary(&candidates)
+                    .map(|p| p.key)
+                    .or_else(|| candidates.first().map(|(k, _)| (*k).to_owned()))
+                    .ok_or(HostError::NotFound)?;
+                let ft_rows = db
+                    .query_rows(
+                        "SELECT content FROM fulltext WHERE attachment_key = ?",
+                        &[SqlValue::Text(att_key)],
+                    )
+                    .map_err(core_err_to_host)?;
+                ft_rows
+                    .first()
+                    .and_then(|r| r.get_str("content").map(str::to_owned))
+                    .ok_or(HostError::NotFound)?
+            }
+        }
+        ResourceTarget::Attachment { attachment_key, .. } => {
+            let ft_rows = db
+                .query_rows(
+                    "SELECT content FROM fulltext WHERE attachment_key = ?",
+                    &[SqlValue::Text(attachment_key.as_str().to_owned())],
+                )
+                .map_err(core_err_to_host)?;
+            ft_rows
+                .first()
+                .and_then(|r| r.get_str("content").map(str::to_owned))
                 .ok_or(HostError::NotFound)?
         }
-    };
-
-    let rows = db
-        .query_rows(
-            "SELECT content FROM fulltext WHERE attachment_key = ?",
-            &[SqlValue::Text(attachment_key)],
-        )
-        .map_err(core_err_to_host)?;
-    let Some(content) = rows.first().and_then(|r| r.get_str("content")) else {
-        return Err(HostError::NotFound);
     };
     let total_chars = content.chars().count() as u64;
     let start = offset.min(total_chars) as usize;
@@ -1539,17 +1786,9 @@ fn read_scoped_search(
     offset: usize,
     allowed_items: &BTreeSet<ItemKey>,
     allowed_attachments: &BTreeSet<AttachmentKey>,
+    allowed_notes: &BTreeSet<ItemKey>,
 ) -> Result<HostReadOutput, HostError> {
-    let mut scope_keys: Vec<String> = allowed_items
-        .iter()
-        .map(|k| k.as_str().to_owned())
-        .collect();
-    for ak in allowed_attachments {
-        let s = ak.as_str();
-        if !scope_keys.iter().any(|existing| existing == s) {
-            scope_keys.push(s.to_owned());
-        }
-    }
+    let scope_keys = scope_key_strings(allowed_items, allowed_attachments, allowed_notes);
     if scope_keys.is_empty() {
         return Ok(HostReadOutput::Search(SearchProjection {
             library_id,
@@ -1558,16 +1797,29 @@ fn read_scoped_search(
     }
 
     // Restrict inside the FTS SQL query via `json_each` (no post-filtering of a 200-hit cap!).
-    let fts_hits = query_scoped_fts(db, library_id, query, &scope_keys, limit, offset)?;
+    let (fts_hits, note_keys) =
+        query_scoped_fts_with_notes(db, library_id, query, &scope_keys, limit, offset)?;
     let mut page_hits = Vec::with_capacity(fts_hits.len());
     for hit in fts_hits {
         let is_att = allowed_attachments.iter().any(|k| k.as_str() == hit.key)
-            && !allowed_items.iter().any(|k| k.as_str() == hit.key);
+            && !allowed_items.iter().any(|k| k.as_str() == hit.key)
+            && !allowed_notes.iter().any(|k| k.as_str() == hit.key);
         let kind = if is_att {
             SearchHitKind::Attachment
         } else {
             SearchHitKind::Item
         };
+        let note_key = note_keys.get(&hit.key).cloned();
+        let matched_in = (!hit.matched_in.is_empty()).then(|| {
+            hit.matched_in
+                .iter()
+                .map(|m| match m {
+                    MatchedIn::Metadata => "metadata".to_owned(),
+                    MatchedIn::Notes => "notes".to_owned(),
+                    MatchedIn::Fulltext => "fulltext".to_owned(),
+                })
+                .collect::<Vec<_>>()
+        });
         let evidence = hit
             .matched_page
             .and_then(|p| EvidenceRef::from_raw(&hit.key, p).ok())
@@ -1581,6 +1833,8 @@ fn read_scoped_search(
             snippet: (!snippet.is_empty()).then_some(snippet),
             score: hit.rank.is_finite().then_some(hit.rank),
             evidence,
+            matched_in,
+            note_key,
         });
     }
 
@@ -1599,23 +1853,103 @@ struct PassageItemMeta {
 
 struct PassageSearchSnapshot {
     lexical_hits: Vec<SearchHit>,
+    note_keys: HashMap<String, String>,
     stored_model_version: Option<String>,
     chunks: Vec<(ChunkMeta, [i8; EMBED_DIM])>,
     item_meta: HashMap<String, PassageItemMeta>,
 }
 
+/// Every key the session may search, each once.
+fn scope_key_strings(
+    items: &BTreeSet<ItemKey>,
+    attachments: &BTreeSet<AttachmentKey>,
+    notes: &BTreeSet<ItemKey>,
+) -> Vec<String> {
+    items
+        .iter()
+        .chain(notes)
+        .map(ItemKey::as_str)
+        .chain(attachments.iter().map(AttachmentKey::as_str))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Standalone notes among the scope (a JSON array) that hold every search term, newest first.
+/// The search index has no rows for them, so their text is read here.
+fn matching_standalone_notes(
+    db: &dyn SqlBackend,
+    library_id: i64,
+    scope_keys: &str,
+    term_lowers: &[String],
+) -> Result<Vec<SearchHit>, HostError> {
+    let rows = db
+        .query_rows(
+            "SELECT i.key, i.title, i.data FROM json_each(?1) j
+             JOIN items i ON i.key = j.value
+             WHERE i.item_type = 'note' AND (i.parent_key IS NULL OR i.parent_key = '')
+               AND i.deleted = 0 AND i.library_id = ?2
+             ORDER BY i.date_modified DESC, i.key",
+            &[
+                SqlValue::Text(scope_keys.to_owned()),
+                SqlValue::Integer(library_id),
+            ],
+        )
+        .map_err(core_err_to_host)?;
+    let mut hits = Vec::new();
+    for row in rows {
+        let html = row
+            .get_str("data")
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|v| v.get("note").and_then(Value::as_str).map(str::to_owned))
+            .unwrap_or_default();
+        let (plain, note_title) = zn_notes::note_plain_text_and_title(&html);
+        let lower = plain.to_lowercase();
+        if !term_lowers.iter().all(|t| lower.contains(t.as_str())) {
+            continue;
+        }
+        // Lowercasing can change the length, so the match is located in characters.
+        let before = term_lowers
+            .iter()
+            .filter_map(|t| lower.find(t.as_str()))
+            .min()
+            .map_or(0, |at| lower[..at].chars().count());
+        let snippet: String = plain
+            .chars()
+            .skip(before.saturating_sub(60))
+            .take(240)
+            .collect();
+        hits.push(SearchHit {
+            key: row.get_str("key").unwrap_or_default().to_owned(),
+            title: row
+                .get_str("title")
+                .filter(|t| !t.is_empty())
+                .map_or(note_title, str::to_owned),
+            creators_summary: String::new(),
+            year: None,
+            snippet: snippet.split_whitespace().collect::<Vec<_>>().join(" "),
+            matched_in: vec![MatchedIn::Notes],
+            rank: 0.0,
+            matched_attachment_key: None,
+            matched_page: None,
+        });
+    }
+    Ok(hits)
+}
+
 /// Drive FTS5 matching strictly over `scope_keys` using `json_each(?)` — no global 200-hit cap.
-fn query_scoped_fts(
+fn query_scoped_fts_with_notes(
     db: &dyn SqlBackend,
     library_id: LibraryId,
     query: &str,
     scope_keys: &[String],
     limit: usize,
     offset: usize,
-) -> Result<Vec<SearchHit>, HostError> {
+) -> Result<(Vec<SearchHit>, HashMap<String, String>), HostError> {
     let terms = parse_query(query);
     if terms.is_empty() || scope_keys.is_empty() || limit == 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), HashMap::new()));
     }
     let match_expr = terms.iter().map(term_to_fts).collect::<Vec<_>>().join(" ");
     let lib_i64 = i64::try_from(library_id.get())
@@ -1623,9 +1957,29 @@ fn query_scoped_fts(
     let keys_json = serde_json::to_string(scope_keys)
         .map_err(|_| HostError::Internal("failed to encode scope keys".to_owned()))?;
 
+    let term_lowers: Vec<String> = terms.iter().map(|t| t.text.to_lowercase()).collect();
+
+    // The user's own standalone notes come first, then the index hits, as one paged list.
+    let notes = matching_standalone_notes(db, lib_i64, &keys_json, &term_lowers)?;
+    let note_total = notes.len();
+    let mut out: Vec<SearchHit> = notes.into_iter().skip(offset).take(limit).collect();
+    let mut note_keys: HashMap<String, String> =
+        out.iter().map(|h| (h.key.clone(), h.key.clone())).collect();
+    let (limit, offset) = (limit - out.len(), offset.saturating_sub(note_total));
+    if limit == 0 {
+        return Ok((out, note_keys));
+    }
+
     let sql = format!(
         "SELECT i.key, i.title, i.creators_summary, i.year, {SNIPPET_SQL},
-                bm25(search, 10.0, 5.0, 3.0, 2.0, 2.0, 1.0, 1.0) AS rank
+                bm25(search, 10.0, 5.0, 3.0, 2.0, 2.0, 1.0, 1.0) AS rank,
+                highlight(search, 0, '\x01', '\x02') AS c0,
+                highlight(search, 1, '\x01', '\x02') AS c1,
+                highlight(search, 2, '\x01', '\x02') AS c2,
+                highlight(search, 3, '\x01', '\x02') AS c3,
+                highlight(search, 4, '\x01', '\x02') AS c4,
+                highlight(search, 5, '\x01', '\x02') AS c5,
+                highlight(search, 6, '\x01', '\x02') AS c6
          FROM json_each(?1) j
          JOIN items i ON i.key = j.value
          CROSS JOIN search s ON s.rowid = i.rowid
@@ -1648,8 +2002,6 @@ fn query_scoped_fts(
         )
         .map_err(core_err_to_host)?;
 
-    let mut out = Vec::with_capacity(rows.len());
-    let term_lowers: Vec<String> = terms.iter().map(|t| t.text.to_ascii_lowercase()).collect();
     for r in rows {
         let Some(key) = r.get_str("key").map(str::to_owned) else {
             continue;
@@ -1659,20 +2011,72 @@ fn query_scoped_fts(
         let year = r.get_i64("year");
         let snippet = r.get_str("snippet").unwrap_or("").to_owned();
         let rank = r.get_f64("rank").unwrap_or(0.0);
-        let matched_page = resolve_fts_matched_page(db, &key, &term_lowers);
+        let has_col = |name: &str| r.get_str(name).is_some_and(|s| s.contains('\x01'));
+        let mut matched_in = Vec::with_capacity(3);
+        if ["c0", "c1", "c2", "c3", "c4"].into_iter().any(has_col) {
+            matched_in.push(MatchedIn::Metadata);
+        }
+        if has_col("c5") {
+            matched_in.push(MatchedIn::Notes);
+            if let Some(nk) = resolve_matching_child_note_key(db, &key, &term_lowers)? {
+                note_keys.insert(key.clone(), nk);
+            }
+        }
+        if has_col("c6") {
+            matched_in.push(MatchedIn::Fulltext);
+        }
+        if matched_in.is_empty() {
+            matched_in.push(MatchedIn::Fulltext);
+        }
+        let matched_page = if matched_in.contains(&MatchedIn::Fulltext) {
+            resolve_fts_matched_page(db, &key, &term_lowers)
+        } else {
+            None
+        };
         out.push(SearchHit {
             key,
             title,
             creators_summary,
             year,
             snippet,
-            matched_in: vec![MatchedIn::Fulltext],
+            matched_in,
             rank,
             matched_attachment_key: None,
             matched_page,
         });
     }
-    Ok(out)
+    Ok((out, note_keys))
+}
+
+fn resolve_matching_child_note_key(
+    db: &dyn SqlBackend,
+    parent_key: &str,
+    term_lowers: &[String],
+) -> Result<Option<String>, HostError> {
+    let rows = db
+        .query_rows(
+            "SELECT key, data FROM items
+             WHERE parent_key = ?1 AND item_type = 'note' AND deleted = 0
+             ORDER BY date_added, key",
+            &[SqlValue::Text(parent_key.to_owned())],
+        )
+        .map_err(core_err_to_host)?;
+    for row in rows {
+        let Some(nk) = row.get_str("key") else {
+            continue;
+        };
+        let raw = row.get_str("data").unwrap_or("{}");
+        let html = serde_json::from_str::<Value>(raw)
+            .ok()
+            .and_then(|v| v.get("note").and_then(Value::as_str).map(str::to_owned))
+            .unwrap_or_default();
+        let (plain, _) = zn_notes::note_plain_text_and_title(&html);
+        let lower = plain.to_lowercase();
+        if term_lowers.iter().any(|t| lower.contains(t.as_str())) {
+            return Ok(Some(nk.to_owned()));
+        }
+    }
+    Ok(None)
 }
 
 fn resolve_fts_matched_page(
@@ -1790,7 +2194,8 @@ fn read_passage_search_snapshot(
     base_dir: Option<&str>,
 ) -> Result<PassageSearchSnapshot, HostError> {
     let lex_limit = limit.clamp(20, 100);
-    let lexical_hits = query_scoped_fts(db, library_id, query, scope_keys, lex_limit, 0)?;
+    let (lexical_hits, note_keys) =
+        query_scoped_fts_with_notes(db, library_id, query, scope_keys, lex_limit, 0)?;
 
     let mut stored_model_version = None;
     let mut chunks: Vec<(ChunkMeta, [i8; EMBED_DIM])> = Vec::new();
@@ -1912,6 +2317,7 @@ fn read_passage_search_snapshot(
 
     Ok(PassageSearchSnapshot {
         lexical_hits,
+        note_keys,
         stored_model_version,
         chunks,
         item_meta,

@@ -50,6 +50,7 @@ fn full_scope(
     SessionScope {
         library_id: LibraryId::new(lib).unwrap(),
         allowed_items: items.iter().map(|k| ItemKey::new(k).unwrap()).collect(),
+        allowed_notes: BTreeSet::new(),
         allowed_attachments: atts
             .iter()
             .map(|k| AttachmentKey::new(k).unwrap())

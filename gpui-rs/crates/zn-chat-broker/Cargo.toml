@@ -16,6 +16,7 @@ thiserror = "2"
 zeroize = { version = "1.9.2", features = ["derive"] }
 zn-base.workspace = true
 zn-db.workspace = true
+zn-notes.workspace = true
 zn-ops.workspace = true
 zn-search = { workspace = true, default-features = false }
 

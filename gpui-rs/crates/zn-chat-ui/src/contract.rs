@@ -302,6 +302,7 @@ pub enum CitationKind {
     Table,
     Page,
     Paper,
+    Note,
 }
 
 /// Zinc-authored preview shown in a citation chip and its hover card.
@@ -941,8 +942,8 @@ impl TrustWarningState {
 /// Plain-language disclosure shown before sending prompts to an external assistant.
 pub fn default_external_cli_trust_notice() -> &'static str {
     "This assistant runs outside Zinc with your own permissions and sends the text of the papers \
-     you choose to its provider. Zinc does not read or store your sign-in details. Replies and \
-     links are treated as untrusted, and library changes always need your approval."
+     and notes you choose to its provider. Zinc does not read or store your sign-in details. \
+     Replies and links are treated as untrusted, and library changes always need your approval."
 }
 
 /// One choice inside a generic session option advertised by the connected assistant.

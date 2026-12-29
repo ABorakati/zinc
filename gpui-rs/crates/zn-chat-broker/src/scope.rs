@@ -219,6 +219,13 @@ pub struct SessionScope {
     pub library_id: LibraryId,
     /// Explicitly allowed item keys in `library_id`.
     pub allowed_items: BTreeSet<ItemKey>,
+    /// Explicitly allowed read-only note keys in `library_id`.
+    ///
+    /// Notes placed here are readable via `get_item` / `get_fulltext` (and may
+    /// appear in child note lists / search hits) but are never valid targets
+    /// for `propose_*` tools or PDF tools.
+    #[serde(default)]
+    pub allowed_notes: BTreeSet<ItemKey>,
     /// Explicitly allowed attachment keys in `library_id`.
     pub allowed_attachments: BTreeSet<AttachmentKey>,
     /// Optional verified parent binding for each allowed attachment.
@@ -240,9 +247,12 @@ pub struct SessionScope {
 impl SessionScope {
     /// Validate internal consistency of the scope before creating a session.
     pub fn validate(&self) -> Result<(), BrokerError> {
-        if self.allowed_items.is_empty() && self.allowed_attachments.is_empty() {
+        if self.allowed_items.is_empty()
+            && self.allowed_notes.is_empty()
+            && self.allowed_attachments.is_empty()
+        {
             return Err(BrokerError::InvalidConfig(
-                "scope must allow at least one item or attachment",
+                "scope must allow at least one item, note, or attachment",
             ));
         }
         for (att, parent) in &self.attachment_parents {
@@ -279,10 +289,23 @@ impl SessionScope {
         Ok(())
     }
 
-    /// Ensure `(library_id, item_key)` is explicitly allowed.
+    /// Ensure `(library_id, item_key)` is explicitly allowed for write proposals / full item access.
     pub fn check_item(&self, library_id: LibraryId, item_key: &ItemKey) -> Result<(), BrokerError> {
         self.check_library(library_id)?;
         if !self.allowed_items.contains(item_key) {
+            return Err(BrokerError::ScopeDenied);
+        }
+        Ok(())
+    }
+
+    /// Ensure `(library_id, key)` is explicitly allowed as either an item or a read-only note.
+    pub fn check_item_or_note(
+        &self,
+        library_id: LibraryId,
+        key: &ItemKey,
+    ) -> Result<(), BrokerError> {
+        self.check_library(library_id)?;
+        if !self.allowed_items.contains(key) && !self.allowed_notes.contains(key) {
             return Err(BrokerError::ScopeDenied);
         }
         Ok(())
@@ -322,9 +345,10 @@ impl SessionScope {
         }
     }
 
-    /// Check whether a raw key string belongs to either allowed items or allowed attachments.
+    /// Check whether a raw key string belongs to allowed items, allowed notes, or allowed attachments.
     pub fn contains_any_key(&self, raw_key: &str) -> bool {
         self.allowed_items.iter().any(|k| k.as_str() == raw_key)
+            || self.allowed_notes.iter().any(|k| k.as_str() == raw_key)
             || self
                 .allowed_attachments
                 .iter()
