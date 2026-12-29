@@ -13,7 +13,7 @@ New items go into the collection you have selected, or into **My Library** when 
 
 ## Drag files in, paste identifiers
 
-**Drag and drop.** Drop files anywhere on the window. A file dropped on a collection in the sidebar is added to that collection. A file dropped on the item pane is attached to the paper shown there, and a file dropped on an expanded paper in the list, or on the attachments below it, is attached to that paper. Elsewhere, each file becomes a stored attachment of its own, and a PDF is then recognised in the background (see [Retrieve Metadata for PDF](#retrieve-metadata-for-pdf)).
+**Drag and drop.** Drop files anywhere on the window. A file dropped on a collection in the sidebar is added to that collection. A file dropped on the item pane is attached to the paper shown there, and a file dropped on an expanded paper in the list, or on the attachments below it, is attached to that paper. Elsewhere, each file becomes a stored attachment of its own, and a PDF is then recognised in the background (see [Retrieve Metadata for PDF](#retrieve-metadata-for-pdf)). The Trash takes no files.
 
 To import a list of references, such as a `.bib` or `.ris` file, use **Import…** instead (see [Import and export](import-export.md)).
 

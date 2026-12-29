@@ -18,6 +18,8 @@ use super::fulltext_index;
 // Use one import connection at a time even when multiple batches are dropped in quick succession.
 pub(super) static IMPORT_LOCK: Mutex<()> = Mutex::new(());
 
+const NOT_IN_THE_TRASH: &str = "Files cannot be added to the Trash.";
+
 /// Where dropped files go.
 enum DropTarget {
     /// New items of their own, in this collection if there is one.
@@ -127,6 +129,9 @@ impl AppState {
         if self.is_active_library_readonly() {
             return self.read_only_message();
         }
+        if self.view == LibraryView::Trash {
+            return NOT_IN_THE_TRASH.to_owned();
+        }
         let collection = match &self.view {
             LibraryView::Collection(key) => self.collections.iter().find(|c| c.key == *key).map(|c| c.name.as_str()),
             _ => None,
@@ -148,6 +153,11 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         if paths.is_empty() || !self.guard_writable(cx) {
+            return;
+        }
+        // A collection in the sidebar takes files also while the Trash is open.
+        if self.view == LibraryView::Trash && collection.is_none() {
+            self.toast(NOT_IN_THE_TRASH, None, ToastKind::Error, cx);
             return;
         }
         if self.db_path.is_empty() || self.db_path == ":memory:" {

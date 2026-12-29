@@ -210,6 +210,25 @@ fn a_file_dropped_on_a_paper_that_is_not_expanded_makes_a_new_item(cx: &mut Test
     assert!(r.attached(PAPER).is_empty() && r.attached(OTHER).is_empty());
 }
 
+#[gpui::test]
+fn the_trash_takes_no_files(cx: &mut TestAppContext) {
+    let mut r = rig(Pane::List(ViewMode::Table), cx);
+    r.state.update(r.cx, |s, cx| s.set_view(LibraryView::Trash, cx));
+    r.cx.run_until_parked();
+    let file = r.file("own.txt");
+    r.drop_at(vec![file.clone()], point(px(350.), px(600.)));
+    assert_eq!(r.on_their_own(), 0);
+    assert_eq!(r.toasts(), ["Files cannot be added to the Trash."]);
+    // A collection in the sidebar still takes them.
+    let collection = {
+        let db = r.fixture.open_db().unwrap();
+        create_collection(&db, "Atoms", None, None, CreateCollectionOptions::default()).expect("collection")
+    };
+    r.state.update(r.cx, |s, cx| s.add_dropped_files(vec![file], Some(collection.key.clone()), cx));
+    r.cx.run_until_parked();
+    assert_eq!(r.on_their_own(), 1);
+}
+
 /// The window around the item pane takes dropped files too, and makes new items of them.
 #[gpui::test]
 fn in_the_whole_window_the_item_pane_takes_the_files_first(cx: &mut TestAppContext) {
@@ -237,6 +256,7 @@ fn the_label_names_the_place_and_the_number_of_files(cx: &mut TestAppContext) {
         assert_eq!(s.add_files_label(3), "Add as 3 new items to “Atoms”");
         s.view = LibraryView::Trash;
         assert_eq!(s.attach_files_label("A paper", 1), "Files cannot be attached to an item in the Trash.");
+        assert_eq!(s.add_files_label(1), "Files cannot be added to the Trash.");
         s.library_read_only = true;
         assert_eq!(s.add_files_label(1), "This library is read-only.");
         assert_eq!(s.attach_files_label("A paper", 1), "This library is read-only.");
