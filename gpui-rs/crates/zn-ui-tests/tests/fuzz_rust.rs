@@ -525,6 +525,55 @@ fn fuzz_bbt_extra_citation_key_parse_and_strip_agree() {
 }
 
 #[test]
+fn fuzz_zinc_links_from_other_programs() {
+    use zn_ui_state::backend::zinc_link::{parse_zinc_link, LinkItem};
+    const KEYS: &[u8] = b"23456789ABCDEFGHIJKLMNPQRSTUVWXYZ";
+    let is_key = |key: &str| !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric());
+    run_fuzz_target("fuzz_zinc_links_from_other_programs", |rng, _| {
+        let mut key = || -> String { (0..8).map(|_| char::from(KEYS[rng.gen_usize(KEYS.len())])).collect() };
+        let (item, annotation) = (key(), key());
+        let group = rng.gen_bool().then(|| i64::try_from(rng.gen_usize(9_999_999)).unwrap());
+        let citation_key = rng.gen_bool().then(|| format!("k{}", rng.gen_mixed_utf8(3)));
+        let open = rng.gen_bool();
+        let page = rng.gen_range_usize(1, 5_000);
+        let library = match group {
+            Some(group) => format!("groups/{group}/"),
+            None => (*rng.choose(&["library/", ""])).to_owned(),
+        };
+        let place = match &citation_key {
+            Some(key) => format!("@{}", key.bytes().map(|b| format!("%{b:02X}")).collect::<String>()),
+            None => item.clone(),
+        };
+        let link = format!(
+            "zinc://{}/{library}items/{place}?page={page}&annotation={annotation}",
+            if open { *rng.choose(&["open-file", "open-pdf"]) } else { "select" }
+        );
+
+        // A link that is written correctly is read back exactly.
+        let read = parse_zinc_link(&link).unwrap_or_else(|| panic!("refused {link}"));
+        let wanted = match citation_key {
+            Some(key) => LinkItem::CitationKey { key, group },
+            None => LinkItem::Key(item),
+        };
+        assert_eq!(read.item, wanted, "{link}");
+        assert_eq!(read.open, open, "{link}");
+        assert_eq!(read.page, open.then_some(page), "{link}");
+        assert_eq!(read.annotation, open.then_some(annotation), "{link}");
+
+        // A broken one is refused, or gives nothing but plain keys and pages from 1.
+        let broken = rng.mutate_utf8(&link, 120);
+        if let Some(read) = parse_zinc_link(&broken) {
+            match &read.item {
+                LinkItem::Key(key) => assert!(is_key(key), "{broken:?}"),
+                LinkItem::CitationKey { key, .. } => assert!(!key.is_empty(), "{broken:?}"),
+            }
+            assert_ne!(read.page, Some(0), "{broken:?}");
+            assert!(read.annotation.as_deref().is_none_or(is_key), "{broken:?}");
+        }
+    });
+}
+
+#[test]
 fn fuzz_sync_http_date_parser_stays_in_range() {
     use zn_sync::websync::client::parse_http_or_iso_date_ms;
     const MONTHS: &[&str] = &["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
