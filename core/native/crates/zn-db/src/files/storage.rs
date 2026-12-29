@@ -850,6 +850,22 @@ pub fn effective_base_dir(cfg: &FilesConfig, zotero_base: Option<&str>) -> Optio
     base_dir_info(cfg, zotero_base).effective
 }
 
+/// Resolve the effective linked-attachment base directory from Zinc's library config and
+/// Zotero's preferences (skipping Zotero profile reads when Zinc has an explicit Custom or None
+/// base directory configured).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn current_effective_base_dir(
+    db_file: Option<&str>,
+    profiles_dir: Option<&str>,
+) -> Option<String> {
+    let cfg = read_config(db_file);
+    let z_base = match &cfg.base_dir {
+        Some(Some(_)) | Some(None) => None,
+        _ => zotero_base_pref(profiles_dir),
+    };
+    effective_base_dir(&cfg, z_base.as_deref())
+}
+
 /// Resolve a stored `attachments.path` value into a file-system path.
 pub fn resolve_stored_path_with_base(raw: Option<&str>, base: Option<&str>) -> Option<String> {
     let raw = raw.filter(|s| !s.is_empty())?;

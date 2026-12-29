@@ -76,7 +76,7 @@ fn tool_list_is_exactly_the_documented_names_with_the_right_annotations() {
     }
     assert!(!by["scan_document_citations"].annotations.destructive_hint);
     assert!(!by["pdf_annotate"].annotations.read_only_hint);
-    assert!(!by["pdf_annotate"].annotations.destructive_hint);
+    assert!(by["pdf_annotate"].annotations.destructive_hint);
     assert!(!by["pdf_edit"].annotations.read_only_hint);
     assert!(by["pdf_edit"].annotations.destructive_hint);
     assert!(!by["add_items"].annotations.read_only_hint);

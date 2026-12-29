@@ -29,7 +29,6 @@ use zn_db::files::storage::resolve_stored_path_with_base;
 use zn_base::http::{header, text_response};
 use zn_base::traits::{FsBackend, SqlBackend, SqlValue};
 use zn_base::types::{ApiRequest, ApiResponse};
-use zn_base::util::os_open::is_absolute as os_is_absolute;
 
 const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
@@ -37,34 +36,6 @@ const INVALID_PARAMETERS: i64 = -32602;
 const INTERNAL_ERROR: i64 = -32603;
 const PARSE_ERROR: i64 = -32700;
 const LIBRARY_NAME: &str = "My Library";
-const PROTECTED_EXPORT_DIRS: &[&str] = &[
-    "c:/windows",
-    "c:/program files",
-    "c:/program files (x86)",
-    "c:/programdata",
-    "c:/system volume information",
-    "/etc",
-    "/bin",
-    "/sbin",
-    "/usr",
-    "/boot",
-    "/lib",
-    "/lib64",
-    "/proc",
-    "/sys",
-    "/dev",
-    "/system",
-    "/library",
-    "/private/etc",
-];
-const PROTECTED_EXPORT_FRAGMENTS: &[&str] = &[
-    "/start menu/",
-    "/startup/",
-    "/appdata/roaming/microsoft/",
-    "/.ssh/",
-    "/.gnupg/",
-    "/.config/autostart/",
-];
 
 // -----------------------------------------------------------------------------
 // Host hooks (selection, interactive CAYW picker, clipboard, CSL formatting)
@@ -1902,49 +1873,8 @@ fn search_items_rpc(
 }
 
 pub fn check_export_target(path: &str) -> Result<(), (i64, String)> {
-    if path.trim().is_empty() {
-        return Err((INVALID_PARAMETERS, "path is required".to_owned()));
-    }
-    if !(os_is_absolute("win32", path) || os_is_absolute("linux", path)) {
-        return Err((
-            INVALID_PARAMETERS,
-            "path must be an absolute file path".to_owned(),
-        ));
-    }
-    if path.starts_with("\\\\") || path.starts_with("//") {
-        return Err((
-            INVALID_PARAMETERS,
-            "network and device paths are not allowed as export targets".to_owned(),
-        ));
-    }
-    if path.chars().any(|c| (c as u32) <= 0x1f)
-        || path.chars().skip(2).any(|c| c == ':')
-    {
-        return Err((INVALID_PARAMETERS, "invalid export path".to_owned()));
-    }
-    if path.split(['/', '\\']).any(|seg| seg == "..") {
-        return Err((
-            INVALID_PARAMETERS,
-            "export path must not contain \"..\" segments".to_owned(),
-        ));
-    }
-    let normalized = path.replace('\\', "/").to_ascii_lowercase();
-    let protected_system_dir = PROTECTED_EXPORT_DIRS.iter().any(|dir| {
-        normalized.as_str() == *dir
-            || normalized
-                .strip_prefix(*dir)
-                .is_some_and(|rest| rest.starts_with('/'))
-    });
-    let normalized_with_separator = format!("{normalized}/");
-    let protected_sensitive_fragment = PROTECTED_EXPORT_FRAGMENTS
-        .iter()
-        .any(|fragment| normalized_with_separator.contains(fragment));
-    if protected_system_dir || protected_sensitive_fragment {
-        return Err((
-            INVALID_PARAMETERS,
-            "exports cannot be written into system or startup folders".to_owned(),
-        ));
-    }
+    zn_base::util::safe_path::check_output_path_rules(path)
+        .map_err(|msg| (INVALID_PARAMETERS, msg))?;
     let ext = path
         .rsplit(['/', '\\'])
         .next()

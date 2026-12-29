@@ -40,7 +40,7 @@ use zn_pdf_annot::{
     text_layer_refusal,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use zn_pdf_annot::atomic_write_verified_pdf;
+use zn_pdf_annot::{atomic_write_verified_pdf, reserve_new_file, verify_pdf_bytes};
 use zn_search::extract::service::{SCANNED_CHARS_PER_PAGE, store_recognised_text};
 
 use crate::mcp::tools::{
@@ -363,7 +363,7 @@ pub fn pdf_tool_defs() -> Vec<ToolDef> {
                 "required": ["op", "key"]
             }),
             output_schema: None,
-            annotations: write_hints(false, false),
+            annotations: write_hints(true, false),
         },
         ToolDef {
             name: "pdf_edit".into(),
@@ -371,6 +371,8 @@ pub fn pdf_tool_defs() -> Vec<ToolDef> {
             description: concat!(
                 "Structurally edit PDF files or run OCR: extract_pages, split, merge, rotate, crop, delete_pages, or ocr. ",
                 "Page-modifying operations write compact verified PDFs atomically. ",
+                "New output_path files are never overwritten (returns an error if a file already exists), and system, startup, credential, ",
+                "network/device, Zinc library/storage, and Zotero data folders are refused. Relative paths work only over stdio (zinc CLI), not HTTP. ",
                 "ocr renders scanned pages (pictures without text), recognizes text, optionally embeds invisible searchable text layers, and updates Zinc full-text search. ",
                 "A signed, read-only or protected PDF is left unchanged. ",
                 "On a computer without its own text recognition (Linux) the models must first be downloaded in Zinc under Settings > Reader."
@@ -400,11 +402,11 @@ pub fn pdf_tool_defs() -> Vec<ToolDef> {
                     },
                     "output_path": {
                         "type": "string",
-                        "description": "Destination .pdf file path (required for extract_pages, split, merge)"
+                        "description": "New destination .pdf file path (required for extract_pages, split, merge). Never overwrites an existing file; refuses network/device, '..', system/startup/credential, Zinc library/storage, and Zotero data folders. Must be absolute over HTTP; relative paths are resolved against the current folder over stdio. Passing output_path with in_place: true is an error unless both name the same file."
                     },
                     "in_place": {
                         "type": "boolean",
-                        "description": "Modify the attachment PDF in place for rotate, crop, delete_pages, or ocr"
+                        "description": "Modify the attachment PDF in place for rotate, crop, delete_pages, or ocr (cannot be combined with a different output_path)"
                     },
                     "angle": {
                         "type": "integer",
@@ -571,11 +573,87 @@ fn write_verified_pdf(path: &str, bytes: &[u8], opts: &McpOptions<'_>) -> CoreRe
     }
 }
 
-fn validate_pdf_output_path(path: &str) -> CoreResult<()> {
-    let trimmed = path.trim();
+#[cfg(not(target_arch = "wasm32"))]
+struct ReservedNewFiles {
+    paths: Vec<std::path::PathBuf>,
+    armed: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ReservedNewFiles {
+    fn reserve(paths: &[String]) -> CoreResult<Self> {
+        let mut guard = Self {
+            paths: Vec::with_capacity(paths.len()),
+            armed: true,
+        };
+        for p in paths {
+            let pb = std::path::PathBuf::from(p);
+            reserve_new_file(&pb)?;
+            guard.paths.push(pb);
+        }
+        Ok(guard)
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for ReservedNewFiles {
+    fn drop(&mut self) {
+        if self.armed {
+            for p in &self.paths {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+}
+
+fn write_new_verified_pdfs(targets: &[(String, &[u8])], opts: &McpOptions<'_>) -> CoreResult<()> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = opts;
+        for (_, bytes) in targets {
+            verify_pdf_bytes(bytes)?;
+        }
+        let paths: Vec<String> = targets.iter().map(|(p, _)| p.clone()).collect();
+        let mut reserved = ReservedNewFiles::reserve(&paths)?;
+        for (path, bytes) in targets {
+            atomic_write_verified_pdf(std::path::Path::new(path), bytes)?;
+        }
+        reserved.disarm();
+        Ok(())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        for (path, bytes) in targets {
+            write_verified_pdf(path, bytes, opts)?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_and_resolve_new_pdf_output(raw: &str, opts: &McpOptions<'_>) -> CoreResult<String> {
+    let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(CoreError::InvalidInput(
             "output_path must be a non-empty .pdf path".into(),
+        ));
+    }
+    if trimmed.chars().any(|c| (c as u32) <= 0x1f || c == '\x7f') {
+        return Err(CoreError::InvalidInput(
+            "invalid output_path (control character)".into(),
+        ));
+    }
+    if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
+        return Err(CoreError::InvalidInput(
+            "network and device paths are not allowed".into(),
+        ));
+    }
+    if trimmed.split(['/', '\\']).any(|seg| seg == "..") {
+        return Err(CoreError::InvalidInput(
+            "output_path must not contain \"..\" segments".into(),
         ));
     }
     if !trimmed.to_ascii_lowercase().ends_with(".pdf") {
@@ -585,18 +663,130 @@ fn validate_pdf_output_path(path: &str) -> CoreResult<()> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let p = std::path::Path::new(trimmed);
-        if let Some(parent) = p.parent()
-            && !parent.as_os_str().is_empty()
-            && !parent.is_dir()
-        {
+        let is_abs = trimmed.starts_with('/') || {
+            let b = trimmed.as_bytes();
+            b.len() >= 3
+                && b[0].is_ascii_alphabetic()
+                && b[1] == b':'
+                && (b[2] == b'\\' || b[2] == b'/')
+        };
+        let abs_str = if is_abs {
+            trimmed.to_owned()
+        } else {
+            if !opts.allow_relative_output_paths {
+                return Err(CoreError::InvalidInput(
+                    "output_path must be an absolute file path (relative paths are not allowed over HTTP)".into(),
+                ));
+            }
+            if trimmed.contains(':') {
+                return Err(CoreError::InvalidInput(
+                    "invalid output_path (unexpected ':')".into(),
+                ));
+            }
+            let cwd = std::env::current_dir()
+                .map_err(|e| CoreError::Io(format!("cannot read current directory: {e}")))?;
+            cwd.join(trimmed).to_string_lossy().into_owned()
+        };
+
+        zn_base::util::safe_path::check_output_path_rules(&abs_str)
+            .map_err(CoreError::InvalidInput)?;
+
+        let p = std::path::Path::new(&abs_str);
+        let file_name = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| CoreError::InvalidInput("output_path must include a file name".into()))?;
+        let parent = p
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .ok_or_else(|| CoreError::InvalidInput("output_path must have a parent directory".into()))?;
+        let (canon_parent, canon_parent_str) =
+            zn_base::util::safe_path::canonicalize_parent_dir(parent)
+                .map_err(CoreError::InvalidInput)?;
+
+        let resolved = canon_parent.join(file_name);
+        let resolved_str = resolved.to_string_lossy().into_owned();
+        zn_base::util::safe_path::check_output_path_rules(&resolved_str)
+            .map_err(CoreError::InvalidInput)?;
+
+        if let Some(resolver) = opts.forbidden_output_dirs {
+            for dir in resolver() {
+                if dir.trim().is_empty() {
+                    continue;
+                }
+                if zn_base::util::safe_path::is_path_inside(&resolved_str, &dir)
+                    || zn_base::util::safe_path::is_path_inside(&canon_parent_str, &dir)
+                {
+                    return Err(CoreError::InvalidInput(
+                        "output_path cannot be inside Zinc's library, storage, or Zotero data folder".into(),
+                    ));
+                }
+                if let Ok(canon_dir) = std::fs::canonicalize(&dir) {
+                    let cd_str = canon_dir.to_string_lossy();
+                    if let Some(stripped) = zn_base::util::safe_path::strip_windows_verbatim(&cd_str)
+                        && (zn_base::util::safe_path::is_path_inside(&resolved_str, stripped)
+                            || zn_base::util::safe_path::is_path_inside(&canon_parent_str, stripped))
+                    {
+                        return Err(CoreError::InvalidInput(
+                            "output_path cannot be inside Zinc's library, storage, or Zotero data folder".into(),
+                        ));
+                    }
+                }
+            }
+        }
+
+        if std::fs::symlink_metadata(&resolved).is_ok() {
             return Err(CoreError::InvalidInput(format!(
-                "output directory does not exist: {}",
-                parent.display()
+                "output file already exists and will not be overwritten: {}",
+                resolved.display()
             )));
         }
+
+        Ok(resolved_str)
     }
-    Ok(())
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = opts;
+        zn_base::util::safe_path::check_output_path_rules(trimmed)
+            .map_err(CoreError::InvalidInput)?;
+        Ok(trimmed.to_owned())
+    }
+}
+
+fn is_same_existing_file(raw_out: &str, src_path: &str, allow_relative: bool) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let trimmed = raw_out.trim();
+        if trimmed.is_empty() || trimmed.split(['/', '\\']).any(|seg| seg == "..") {
+            return false;
+        }
+        let candidate = {
+            let p = std::path::Path::new(trimmed);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else if allow_relative {
+                let Ok(cwd) = std::env::current_dir() else {
+                    return false;
+                };
+                cwd.join(p)
+            } else {
+                return false;
+            }
+        };
+        let (Ok(c_out), Ok(c_src)) = (
+            std::fs::canonicalize(&candidate),
+            std::fs::canonicalize(src_path),
+        ) else {
+            return false;
+        };
+        c_out == c_src
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = allow_relative;
+        raw_out.trim() == src_path
+    }
 }
 
 fn require_attachment_bytes(att: &AttachmentInfo, opts: &McpOptions<'_>) -> CoreResult<(String, Vec<u8>)> {
@@ -1650,7 +1840,7 @@ fn dispatch_pdf_edit(
     match op {
         "merge" => {
             let output_path = req_nonempty_str(obj, "output_path")?;
-            validate_pdf_output_path(output_path)?;
+            let resolved_output = validate_and_resolve_new_pdf_output(output_path, opts)?;
             let Some(Value::Array(raw_keys)) = obj.get("keys") else {
                 return Err(CoreError::InvalidInput(
                     "merge requires a keys array with at least 2 item/attachment keys".into(),
@@ -1677,11 +1867,11 @@ fn dispatch_pdf_edit(
                 .map(|(_, b)| (b.as_slice(), password.as_deref()))
                 .collect();
             let merged = merge_pdfs(&inputs)?;
-            write_verified_pdf(output_path, &merged, opts)?;
+            write_new_verified_pdfs(&[(resolved_output.clone(), merged.as_slice())], opts)?;
             let total_pages = open_hayro_pdf(&merged, None)?.pages().len();
             let sources: Vec<&str> = loaded.iter().map(|(k, _)| k.as_str()).collect();
             Ok(ToolResult::json_value(&json!({
-                "outputPath": output_path,
+                "outputPath": resolved_output,
                 "sources": sources,
                 "totalPages": total_pages,
                 "sizeBytes": merged.len(),
@@ -1690,18 +1880,18 @@ fn dispatch_pdf_edit(
         "extract_pages" => {
             let key = req_nonempty_str(obj, "key")?;
             let output_path = req_nonempty_str(obj, "output_path")?;
-            validate_pdf_output_path(output_path)?;
+            let resolved_output = validate_and_resolve_new_pdf_output(output_path, opts)?;
             let pages_spec = req_nonempty_str(obj, "pages")?;
             let att = resolve_pdf_attachment(db, key, library, opts)?;
             let (_path, bytes) = require_attachment_bytes(&att, opts)?;
             let total_pages = open_hayro_pdf(&bytes, password.as_deref())?.pages().len();
             let indices = parse_page_indices_0based(pages_spec, total_pages)?;
             let extracted = extract_pages(&bytes, &indices, password.as_deref())?;
-            write_verified_pdf(output_path, &extracted, opts)?;
+            write_new_verified_pdfs(&[(resolved_output.clone(), extracted.as_slice())], opts)?;
             Ok(ToolResult::json_value(&json!({
                 "key": key,
                 "attachment": att.key,
-                "outputPath": output_path,
+                "outputPath": resolved_output,
                 "extractedPages": indices.len(),
                 "sizeBytes": extracted.len(),
             })))
@@ -1709,16 +1899,25 @@ fn dispatch_pdf_edit(
         "split" => {
             let key = req_nonempty_str(obj, "key")?;
             let output_path = req_nonempty_str(obj, "output_path")?;
-            validate_pdf_output_path(output_path)?;
+            let resolved_base = validate_and_resolve_new_pdf_output(output_path, opts)?;
             let att = resolve_pdf_attachment(db, key, library, opts)?;
             let (_path, bytes) = require_attachment_bytes(&att, opts)?;
             let total_pages = open_hayro_pdf(&bytes, password.as_deref())?.pages().len();
             let groups = parse_split_groups(obj, total_pages)?;
+            let mut part_paths = Vec::with_capacity(groups.len());
+            for i in 0..groups.len() {
+                let raw_part = split_part_path(&resolved_base, i + 1);
+                part_paths.push(validate_and_resolve_new_pdf_output(&raw_part, opts)?);
+            }
             let parts = split_pdf(&bytes, &groups, password.as_deref())?;
+            let targets: Vec<(String, &[u8])> = part_paths
+                .iter()
+                .zip(parts.iter())
+                .map(|(p, b)| (p.clone(), b.as_slice()))
+                .collect();
+            write_new_verified_pdfs(&targets, opts)?;
             let mut outputs = Vec::with_capacity(parts.len());
-            for (i, part_bytes) in parts.into_iter().enumerate() {
-                let part_path = split_part_path(output_path, i + 1);
-                write_verified_pdf(&part_path, &part_bytes, opts)?;
+            for (i, (part_path, part_bytes)) in part_paths.into_iter().zip(parts.into_iter()).enumerate() {
                 outputs.push(json!({
                     "part": i + 1,
                     "path": part_path,
@@ -1738,16 +1937,26 @@ fn dispatch_pdf_edit(
             let in_place = opt_bool(obj, "in_place")?.unwrap_or(false);
             let output_path = opt_nonempty_str(obj, "output_path")?;
             let (src_path, bytes) = require_attachment_bytes(&att, opts)?;
-            let target_path = if let Some(out) = output_path {
-                validate_pdf_output_path(&out)?;
-                out
-            } else if in_place {
-                assert_item_writable(db, &att.key)?;
-                src_path.clone()
-            } else {
-                return Err(CoreError::InvalidInput(format!(
-                    "{op} requires output_path or in_place: true"
-                )));
+            let (target_path, is_in_place) = match (output_path, in_place) {
+                (Some(out), true) => {
+                    if !is_same_existing_file(&out, &src_path, opts.allow_relative_output_paths) {
+                        return Err(CoreError::InvalidInput(
+                            "cannot pass both output_path and in_place: true unless output_path is the attachment's own file".into(),
+                        ));
+                    }
+                    assert_item_writable(db, &att.key)?;
+                    (src_path.clone(), true)
+                }
+                (Some(out), false) => (validate_and_resolve_new_pdf_output(&out, opts)?, false),
+                (None, true) => {
+                    assert_item_writable(db, &att.key)?;
+                    (src_path.clone(), true)
+                }
+                (None, false) => {
+                    return Err(CoreError::InvalidInput(format!(
+                        "{op} requires output_path or in_place: true"
+                    )));
+                }
             };
 
             let total_pages = open_hayro_pdf(&bytes, password.as_deref())?.pages().len();
@@ -1781,13 +1990,17 @@ fn dispatch_pdf_edit(
                 }
                 _ => unreachable!(),
             };
-            write_verified_pdf(&target_path, &edited, opts)?;
+            if is_in_place {
+                write_verified_pdf(&target_path, &edited, opts)?;
+            } else {
+                write_new_verified_pdfs(&[(target_path.clone(), edited.as_slice())], opts)?;
+            }
             Ok(ToolResult::json_value(&json!({
                 "key": key,
                 "attachment": att.key,
                 "op": op,
                 "outputPath": target_path,
-                "inPlace": in_place && target_path == src_path,
+                "inPlace": is_in_place,
                 "affectedPages": indices.len(),
                 "sizeBytes": edited.len(),
             })))
@@ -1814,20 +2027,30 @@ fn dispatch_pdf_ocr(
     let output_path = opt_nonempty_str(obj, "output_path")?;
     let in_place = opt_bool(obj, "in_place")?.unwrap_or(embed_in_pdf && output_path.is_none());
 
-    let target_path = if embed_in_pdf {
-        if let Some(out) = output_path {
-            validate_pdf_output_path(&out)?;
-            Some(out)
-        } else if in_place {
-            assert_item_writable(db, &att.key)?;
-            Some(src_path.clone())
-        } else {
-            return Err(CoreError::InvalidInput(
-                "ocr with embed_in_pdf=true requires output_path or in_place: true".into(),
-            ));
+    let (target_path, is_in_place) = if embed_in_pdf {
+        match (output_path, in_place) {
+            (Some(out), true) => {
+                if !is_same_existing_file(&out, &src_path, opts.allow_relative_output_paths) {
+                    return Err(CoreError::InvalidInput(
+                        "cannot pass both output_path and in_place: true unless output_path is the attachment's own file".into(),
+                    ));
+                }
+                assert_item_writable(db, &att.key)?;
+                (Some(src_path.clone()), true)
+            }
+            (Some(out), false) => (Some(validate_and_resolve_new_pdf_output(&out, opts)?), false),
+            (None, true) => {
+                assert_item_writable(db, &att.key)?;
+                (Some(src_path.clone()), true)
+            }
+            (None, false) => {
+                return Err(CoreError::InvalidInput(
+                    "ocr with embed_in_pdf=true requires output_path or in_place: true".into(),
+                ));
+            }
         }
     } else {
-        None
+        (None, false)
     };
 
     let languages: Vec<String> = match obj.get("languages") {
@@ -1929,7 +2152,11 @@ fn dispatch_pdf_ocr(
         };
         if left_unchanged.is_none() {
             let updated = embed_ocr_text_layers(&bytes, &layer_specs, password.as_deref())?;
-            write_verified_pdf(path, &updated, opts)?;
+            if is_in_place {
+                write_verified_pdf(path, &updated, opts)?;
+            } else {
+                write_new_verified_pdfs(&[(path.clone(), updated.as_slice())], opts)?;
+            }
             wrote_pdf = true;
         }
     }
@@ -2453,6 +2680,239 @@ mod tests {
             let rot_pdf = open_hayro_pdf(&rot_bytes, None).unwrap();
             assert_eq!(rotation_degrees(rot_pdf.pages()[0].rotation()), 90);
             assert_eq!(rotation_degrees(rot_pdf.pages()[1].rotation()), 0);
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn pdf_edit_output_safety_rules_and_no_overwrite() {
+            let dir = temp_dir("safety");
+            let lib_dir = dir.join("library");
+            let storage_dir = lib_dir.join("storage");
+            let zotero_dir = dir.join("zotero");
+            let desktop_dir = dir.join("Desktop");
+            let docs_dir = dir.join("Documents");
+            for d in [&lib_dir, &storage_dir, &zotero_dir, &desktop_dir, &docs_dir] {
+                std::fs::create_dir_all(d).unwrap();
+            }
+
+            let (db, src_pdf) = setup_db_with_pdf(&dir, "safe_src.pdf");
+            let forbidden = || {
+                vec![
+                    lib_dir.to_string_lossy().into_owned(),
+                    storage_dir.to_string_lossy().into_owned(),
+                    zotero_dir.to_string_lossy().into_owned(),
+                ]
+            };
+            let http_opts = McpOptions {
+                forbidden_output_dirs: Some(&forbidden),
+                allow_relative_output_paths: false,
+                ..Default::default()
+            };
+            let stdio_opts = McpOptions {
+                forbidden_output_dirs: Some(&forbidden),
+                allow_relative_output_paths: true,
+                ..Default::default()
+            };
+
+            // 1. Existing file is refused and stays byte-for-byte identical.
+            let existing = desktop_dir.join("existing.pdf");
+            let sentinel = b"KEEP-ME-EXACT-BYTES".to_vec();
+            std::fs::write(&existing, &sentinel).unwrap();
+            let err_exists = call_builtin_tool(
+                &db,
+                "pdf_edit",
+                &json!({
+                    "op": "extract_pages",
+                    "key": "PAPER001",
+                    "pages": "1",
+                    "output_path": existing.to_string_lossy()
+                }),
+                &http_opts,
+            );
+            assert_eq!(err_exists.is_error, Some(true));
+            assert_eq!(std::fs::read(&existing).unwrap(), sentinel);
+
+            // 2. Refused path kinds write nothing.
+            let bad_paths = [
+                r"\\server\share\out.pdf".to_owned(),
+                r"\\.\COM1.pdf".to_owned(),
+                "//server/share/out.pdf".to_owned(),
+                dir.join("..").join("escape.pdf").to_string_lossy().into_owned(),
+                format!("{}/bad\x01.pdf", desktop_dir.display()),
+                format!("{}:stream.pdf", desktop_dir.join("ads.pdf").display()),
+                desktop_dir.join("wrong.txt").to_string_lossy().into_owned(),
+                r"C:\Windows\System32\nope.pdf".to_owned(),
+                r"C:\Users\Ada\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\nope.pdf".to_owned(),
+                "/etc/nope.pdf".to_owned(),
+                "/home/ada/.ssh/nope.pdf".to_owned(),
+                "/home/ada/.gnupg/nope.pdf".to_owned(),
+                "/home/ada/.config/autostart/nope.pdf".to_owned(),
+                lib_dir.join("in_lib.pdf").to_string_lossy().into_owned(),
+                storage_dir.join("in_storage.pdf").to_string_lossy().into_owned(),
+                zotero_dir.join("in_zotero.pdf").to_string_lossy().into_owned(),
+            ];
+            for bad in &bad_paths {
+                let res = call_builtin_tool(
+                    &db,
+                    "pdf_edit",
+                    &json!({
+                        "op": "extract_pages",
+                        "key": "PAPER001",
+                        "pages": "1",
+                        "output_path": bad
+                    }),
+                    &http_opts,
+                );
+                assert_eq!(res.is_error, Some(true), "expected refusal for {bad:?}");
+            }
+            assert!(!lib_dir.join("in_lib.pdf").exists());
+            assert!(!storage_dir.join("in_storage.pdf").exists());
+            assert!(!zotero_dir.join("in_zotero.pdf").exists());
+
+            // 3. Desktop-like and Documents-like temp folders work.
+            let ok_desktop = desktop_dir.join("out.pdf");
+            let ok_docs = docs_dir.join("out.pdf");
+            for ok_path in [&ok_desktop, &ok_docs] {
+                let res = call_builtin_tool(
+                    &db,
+                    "pdf_edit",
+                    &json!({
+                        "op": "extract_pages",
+                        "key": "PAPER001",
+                        "pages": "1",
+                        "output_path": ok_path.to_string_lossy()
+                    }),
+                    &http_opts,
+                );
+                assert_ne!(res.is_error, Some(true), "{}", res.content[0].text);
+                assert!(ok_path.is_file());
+            }
+
+            // 4. Relative path refused over HTTP, allowed over stdio.
+            let rel_err = call_builtin_tool(
+                &db,
+                "pdf_edit",
+                &json!({
+                    "op": "extract_pages",
+                    "key": "PAPER001",
+                    "pages": "1",
+                    "output_path": "rel_http_blocked.pdf"
+                }),
+                &http_opts,
+            );
+            assert_eq!(rel_err.is_error, Some(true));
+            assert!(rel_err.content[0].text.to_ascii_lowercase().contains("relative"));
+
+            let rel_name = format!("zn_stdio_rel_test_{}.pdf", std::process::id());
+            let rel_abs = std::env::current_dir().unwrap().join(&rel_name);
+            let _ = std::fs::remove_file(&rel_abs);
+            let rel_ok = call_builtin_tool(
+                &db,
+                "pdf_edit",
+                &json!({
+                    "op": "extract_pages",
+                    "key": "PAPER001",
+                    "pages": "1",
+                    "output_path": rel_name
+                }),
+                &stdio_opts,
+            );
+            let existed = rel_abs.is_file();
+            let _ = std::fs::remove_file(&rel_abs);
+            assert_ne!(rel_ok.is_error, Some(true), "{}", rel_ok.content[0].text);
+            assert!(existed);
+
+            // 5. output_path + in_place: true is refused unless both name the same file.
+            let conflict = call_builtin_tool(
+                &db,
+                "pdf_edit",
+                &json!({
+                    "op": "rotate",
+                    "key": "PAPER001",
+                    "pages": "1",
+                    "angle": 90,
+                    "in_place": true,
+                    "output_path": desktop_dir.join("other.pdf").to_string_lossy()
+                }),
+                &http_opts,
+            );
+            assert_eq!(conflict.is_error, Some(true));
+            assert!(!desktop_dir.join("other.pdf").exists());
+
+            let same_in_place = call_builtin_tool(
+                &db,
+                "pdf_edit",
+                &json!({
+                    "op": "rotate",
+                    "key": "PAPER001",
+                    "pages": "1",
+                    "angle": 90,
+                    "in_place": true,
+                    "output_path": src_pdf.to_string_lossy()
+                }),
+                &http_opts,
+            );
+            assert_ne!(same_in_place.is_error, Some(true), "{}", same_in_place.content[0].text);
+
+            // 6. split with an existing third part writes nothing and leaves part 3 intact.
+            let split_base = desktop_dir.join("chapter.pdf");
+            let part1 = desktop_dir.join("chapter_part1.pdf");
+            let part2 = desktop_dir.join("chapter_part2.pdf");
+            let part3 = desktop_dir.join("chapter_part3.pdf");
+            std::fs::write(&part3, &sentinel).unwrap();
+            let split_err = call_builtin_tool(
+                &db,
+                "pdf_edit",
+                &json!({
+                    "op": "split",
+                    "key": "PAPER001",
+                    "output_path": split_base.to_string_lossy(),
+                    "groups": ["1", "2", "1"]
+                }),
+                &http_opts,
+            );
+            assert_eq!(split_err.is_error, Some(true));
+            assert!(!part1.exists());
+            assert!(!part2.exists());
+            assert_eq!(std::fs::read(&part3).unwrap(), sentinel);
+
+            // 7. Symlink or Windows junction into a protected (forbidden) folder is refused.
+            let link_path = dir.join("link_to_lib");
+            let link_created = {
+                #[cfg(unix)]
+                {
+                    std::os::unix::fs::symlink(&lib_dir, &link_path).is_ok()
+                }
+                #[cfg(windows)]
+                {
+                    std::process::Command::new("cmd")
+                        .args(["/C", "mklink", "/J"])
+                        .arg(&link_path)
+                        .arg(&lib_dir)
+                        .output()
+                        .is_ok_and(|o| o.status.success())
+                }
+            };
+            if link_created {
+                let through_link = link_path.join("sneaky.pdf");
+                let link_err = call_builtin_tool(
+                    &db,
+                    "pdf_edit",
+                    &json!({
+                        "op": "extract_pages",
+                        "key": "PAPER001",
+                        "pages": "1",
+                        "output_path": through_link.to_string_lossy()
+                    }),
+                    &http_opts,
+                );
+                assert_eq!(link_err.is_error, Some(true));
+                assert!(!lib_dir.join("sneaky.pdf").exists());
+                let _ = std::fs::remove_dir(&link_path);
+            } else {
+                eprintln!("skipped symlink/junction test: OS did not allow creating link");
+            }
 
             let _ = std::fs::remove_dir_all(&dir);
         }

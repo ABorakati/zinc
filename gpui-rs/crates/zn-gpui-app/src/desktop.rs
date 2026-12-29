@@ -3006,8 +3006,13 @@ pub fn run(first_picture_drawn: Option<extern "C" fn()>) {
                 Some(path.clone()),
                 platform::app_data_dir().join(zn_services::mcp_ref_updates::PROPOSALS_FILENAME),
             );
+            let base_dir_resolver = || zn_services::mcp_effective_base_dir(Some(&path), None);
+            let forbidden_dirs = || zn_services::mcp_forbidden_output_dirs(Some(&path), None);
             let plugin_provider = StdioPluginToolProvider::discover(&path);
             let opts = zn_mcp::mcp::tools::McpOptions {
+                base_dir_resolver: Some(&base_dir_resolver),
+                forbidden_output_dirs: Some(&forbidden_dirs),
+                allow_relative_output_paths: true,
                 cite: Some(&formatter),
                 add: Some(&adder),
                 ref_updates: Some(&ref_updates),

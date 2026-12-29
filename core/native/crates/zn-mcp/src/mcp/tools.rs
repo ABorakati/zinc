@@ -663,6 +663,12 @@ pub trait ReferenceUpdater {
 pub struct McpOptions<'a> {
     /// Base directory for resolving `attachments:<rel>` paths.
     pub base_dir: Option<String>,
+    /// Optional lazy resolver for `base_dir` (called only when a tool resolves attachment paths).
+    pub base_dir_resolver: Option<&'a dyn Fn() -> Option<String>>,
+    /// Optional lazy resolver returning folders where `pdf_edit` may never create new files.
+    pub forbidden_output_dirs: Option<&'a dyn Fn() -> Vec<String>>,
+    /// Allow relative `output_path` values in `pdf_edit` (true for `--mcp-stdio`, false for HTTP).
+    pub allow_relative_output_paths: bool,
     /// Optional portable filesystem backend (falls back to native `file_exists` on non-wasm32).
     pub fs: Option<&'a dyn FsBackend>,
     /// Optional bibliography formatter (`format_bibliography`).
@@ -1583,9 +1589,22 @@ fn pending_count(db: &dyn SqlBackend, library_id: i64) -> CoreResult<i64> {
     Ok(rows.first().and_then(|r| r.get_i64("n")).unwrap_or(0))
 }
 
-fn attachments_of(
+/// Resolve the effective linked-attachment base directory lazily (zero disk reads when unused).
+pub(crate) fn effective_base_dir<'a>(
+    opts: &'a McpOptions<'a>,
+) -> Option<std::borrow::Cow<'a, str>> {
+    if let Some(ref b) = opts.base_dir {
+        return Some(std::borrow::Cow::Borrowed(b.as_str()));
+    }
+    opts.base_dir_resolver
+        .and_then(|f| f())
+        .map(std::borrow::Cow::Owned)
+}
+
+fn attachments_of_with_base(
     db: &dyn SqlBackend,
     parent_key: &str,
+    base_dir: Option<&str>,
     opts: &McpOptions<'_>,
 ) -> CoreResult<Vec<AttachmentInfo>> {
     let rows = db.query_rows(
@@ -1599,7 +1618,7 @@ fn attachments_of(
     Ok(rows
         .into_iter()
         .map(|r| {
-            let path = resolve_stored_path_with_base(r.get_str("path"), opts.base_dir.as_deref());
+            let path = resolve_stored_path_with_base(r.get_str("path"), base_dir);
             let has_file = check_file_exists(path.as_deref(), opts);
             AttachmentInfo {
                 key: r.get_str("key").unwrap_or("").to_owned(),
@@ -1630,8 +1649,9 @@ pub(crate) fn resolve_attachments(
     let Some(ty) = item_type_of(db, key)? else {
         return Err(CoreError::http(404, format!("item not found: {key}")));
     };
+    let base = effective_base_dir(opts);
     if ty == "attachment" {
-        let Some(a) = get_attachment_with_base(db, key, opts.base_dir.as_deref())? else {
+        let Some(a) = get_attachment_with_base(db, key, base.as_deref())? else {
             return Err(CoreError::http(
                 404,
                 format!("attachment row not found: {key}"),
@@ -1658,7 +1678,7 @@ pub(crate) fn resolve_attachments(
             format!("{key} is a {ty}, not an item with attachments"),
         ));
     }
-    attachments_of(db, key, opts)
+    attachments_of_with_base(db, key, base.as_deref(), opts)
 }
 
 pub(crate) fn best_of<'a>(
@@ -2780,8 +2800,9 @@ fn dispatch_builtin(
         }
         "get_item" => {
             let key = req_nonempty_str(obj, "key")?;
+            let base = effective_base_dir(opts);
             let Some(d) =
-                get_item_detail_with(db, key, opts.base_dir.as_deref(), &|p| {
+                get_item_detail_with(db, key, base.as_deref(), &|p| {
                     check_file_exists(Some(p), opts)
                 })?
             else {
@@ -2801,10 +2822,11 @@ fn dispatch_builtin(
                     note_text.insert(nk.to_owned(), strip_html(note_html));
                 }
             }
-            let paths: HashMap<String, Option<String>> = attachments_of(db, key, opts)?
-                .into_iter()
-                .map(|a| (a.key, a.path))
-                .collect();
+            let paths: HashMap<String, Option<String>> =
+                attachments_of_with_base(db, key, base.as_deref(), opts)?
+                    .into_iter()
+                    .map(|a| (a.key, a.path))
+                    .collect();
 
             let children: Vec<Value> = d
                 .children

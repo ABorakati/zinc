@@ -3,6 +3,7 @@ pub mod library_location;
 pub mod netguard;
 pub mod os_open;
 pub mod platform_dirs;
+pub mod safe_path;
 pub mod sha256;
 pub mod taskpane_cors;
 pub mod venue;

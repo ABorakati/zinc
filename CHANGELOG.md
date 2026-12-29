@@ -37,6 +37,8 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Less battery use on Linux with X11 (#66, @MDrueke):** the shortcut that opens the citation picker from other apps no longer looks for key presses 25 times a second. It now waits for the key.
 
 ### Fixed
+- **Linked files with a base folder in AI tools:** AI assistants and the `zinc` command now resolve linked attachments saved relative to your chosen base folder (or Zotero's linked-file folder) in `get_item`, `get_file_path`, `get_fulltext`, and the PDF tools, and pick up setting changes without restarting Zinc.
+- **Safer PDF output files in AI tools:** `pdf_edit` no longer overwrites existing output files, blocks system, startup, credential, network, device, Zinc library/storage, and Zotero data folders (including through links), checks every part of `split` before writing, and rejects relative output paths over HTTP (they continue to work with the `zinc` command). `pdf_annotate` is now marked as destructive because it can delete annotations.
 - **Changes by other programs:** when another program changed the library, Zinc could miss it and keep showing the old list. It could also say "Library updated externally" after your browser saved a paper.
 - **Web links below an item (#76, @alberti42):** a double-click or `Enter` on a web link in the list now opens it in your browser. Before, it opened a tab in Zinc or said "File not found".
 - **No menu for a hidden item (#76, @alberti42):** when the selected item was in a collapsed group, `Shift+F10` opened its menu over the other items. **Move to Trash** then removed an item that you could not see.

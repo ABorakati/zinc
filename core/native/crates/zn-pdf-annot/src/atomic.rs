@@ -95,6 +95,58 @@ pub fn atomic_write_verified_pdf(path: &Path, new_pdf_bytes: &[u8]) -> CoreResul
     Ok(())
 }
 
+/// Reserve a brand-new output file with `create_new(true)` so an existing file is never replaced,
+/// even if it appears between a prior check and the write.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn reserve_new_file(path: &Path) -> CoreResult<()> {
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                CoreError::InvalidInput(format!(
+                    "output file already exists and will not be overwritten: {}",
+                    path.display()
+                ))
+            } else {
+                CoreError::Io(format!("failed to create output file {}: {e}", path.display()))
+            }
+        })?;
+    drop(f);
+    Ok(())
+}
+
+/// Verify `new_pdf_bytes` and write it into a brand-new file at `path` (never overwriting an
+/// existing file). Creates an empty placeholder with `create_new`, then atomically replaces that
+/// placeholder; removes the placeholder on any failure.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_new_verified_pdf(path: &Path, new_pdf_bytes: &[u8]) -> CoreResult<()> {
+    verify_pdf_bytes(new_pdf_bytes)?;
+    reserve_new_file(path)?;
+    if let Err(e) = atomic_write_verified_pdf(path, new_pdf_bytes) {
+        let _ = std::fs::remove_file(path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Stub for `wasm32-unknown-unknown` targets where direct filesystem access does not exist.
+#[cfg(target_arch = "wasm32")]
+pub fn reserve_new_file(_path: &Path) -> CoreResult<()> {
+    Err(CoreError::InvalidInput(
+        "atomic file save is unavailable on wasm32".to_owned(),
+    ))
+}
+
+/// Stub for `wasm32-unknown-unknown` targets where direct filesystem access does not exist.
+#[cfg(target_arch = "wasm32")]
+pub fn write_new_verified_pdf(_path: &Path, _new_pdf_bytes: &[u8]) -> CoreResult<()> {
+    Err(CoreError::InvalidInput(
+        "atomic file save is unavailable on wasm32".to_owned(),
+    ))
+}
+
 /// Stub for `wasm32-unknown-unknown` targets where direct filesystem access does not exist.
 #[cfg(target_arch = "wasm32")]
 pub fn atomic_write_verified_pdf(_path: &Path, _new_pdf_bytes: &[u8]) -> CoreResult<()> {

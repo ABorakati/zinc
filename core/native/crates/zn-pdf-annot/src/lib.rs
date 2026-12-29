@@ -21,7 +21,9 @@ pub mod write;
 /// Starts the id [`read_pdf_annotations`] makes up for an annotation the file gives none.
 pub const DERIVED_ID_PREFIX: &str = "zn-pdf-";
 
-pub use atomic::atomic_write_verified_pdf;
+pub use atomic::{
+    atomic_write_verified_pdf, reserve_new_file, verify_pdf_bytes, write_new_verified_pdf,
+};
 pub use pages::{
     OcrFontSpec, OcrPageLayerSpec, crop_pages, delete_pages, embed_ocr_text_layers, extract_pages,
     merge_pdfs, rotate_pages, split_pdf, without_ocr_layers,

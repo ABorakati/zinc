@@ -120,6 +120,42 @@ pub use word_processor_server::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use connector_server::PromptWake;
 
+/// Resolve the effective linked-attachment base directory from Zinc's library config and
+/// Zotero's preferences. Called lazily by MCP tools that need attachment paths.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn mcp_effective_base_dir(db_path: Option<&str>, profiles_dir: Option<&str>) -> Option<String> {
+    zn_db::files::storage::current_effective_base_dir(db_path, profiles_dir)
+}
+
+/// Folders where MCP `pdf_edit` may never create new files (only `in_place: true` may edit
+/// an attachment's own file).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn mcp_forbidden_output_dirs(db_path: Option<&str>, profiles_dir: Option<&str>) -> Vec<String> {
+    let mut dirs = Vec::new();
+    if let Some(f) = zn_db::files::storage::db_file_of(db_path) {
+        if let Some(parent) = std::path::Path::new(f).parent()
+            && !parent.as_os_str().is_empty()
+        {
+            dirs.push(parent.to_string_lossy().into_owned());
+        }
+        if let Some(storage) = zn_db::files::storage::own_storage_dir(Some(f)) {
+            dirs.push(storage);
+        }
+        if let Some(zdir) = zn_db::files::storage::configured_zotero_data_dir(f, None) {
+            dirs.push(zdir);
+        }
+    } else if let Ok(v) = std::env::var("ZN_ZOTERO_DIR")
+        && !v.is_empty()
+    {
+        dirs.push(v);
+    }
+    let z_found = zn_sync::zotero_db::names::find_zotero_data_dir(profiles_dir);
+    if !z_found.is_empty() && !dirs.iter().any(|d| d == &z_found) {
+        dirs.push(z_found);
+    }
+    dirs
+}
+
 /// Unified service events drained by the GPUI event loop.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ServiceEvent {
