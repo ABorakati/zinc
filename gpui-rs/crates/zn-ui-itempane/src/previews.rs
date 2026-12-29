@@ -35,7 +35,7 @@ use zn_ui_state::backend::child_menu::CHILD_MENU_W;
 use zn_ui_theme::{ThemeTokens, icon, icon_button, with_alpha};
 
 use crate::ItemPaneView;
-use crate::header::{is_double_click, page_arrows, preview_pointer_probe, text_tooltip};
+use crate::header::{is_double_click, page_arrows, page_label, preview_pointer_probe, text_tooltip, two_pages_button};
 use crate::sections::resolve_attachment_path_and_url;
 use crate::util::{file_manager_name, reveal_in_file_manager};
 
@@ -471,27 +471,34 @@ impl Default for AttachmentPreviews {
     }
 }
 
-/// Geometry of a PDF's strip: one column of pages, each as wide as `page_w`.
+/// Geometry of a PDF's strip: rows of one or two pages, each as wide as `page_w`.
 pub(crate) struct PdfLayout {
     pub(crate) page_w: f32,
+    columns: usize,
+    page_heights: Vec<f32>,
+    /// The height of each row, which is that of its highest page.
     heights: Vec<f32>,
     offsets: Vec<f32>,
     pub(crate) strip_h: f32,
 }
 
-/// The strip of a PDF with pages of these sizes. It is as high as its first page.
-pub(crate) fn pdf_layout(sizes: &[(f32, f32)], avail: f32) -> PdfLayout {
+/// The strip of a PDF with pages of these sizes. It is as high as its first row.
+pub(crate) fn pdf_layout(sizes: &[(f32, f32)], columns: usize, avail: f32) -> PdfLayout {
+    // A PDF with one page has nothing to put beside it.
+    let columns = columns.min(sizes.len()).max(1);
+    let gaps = ROW_GAP * (columns - 1) as f32;
     // Steps of 8 pixels so resizing the pane redraws the pages only now and then.
-    let stepped = ((avail - 2.0 * GUTTER) / 8.0).floor() * 8.0;
+    let stepped = ((avail - 2.0 * GUTTER - gaps) / columns as f32 / 8.0).floor() * 8.0;
     let mut page_w = stepped.clamp(MIN_PAGE_W, MAX_FIT_W);
     if let Some((w, h)) = sizes.first() {
         let room = MAX_STRIP_H - 2.0 * ROW_GAP;
         page_w = page_w.min((room * w / h.max(1.0)).floor()).max(1.0);
     }
-    let heights: Vec<f32> = sizes
+    let page_heights: Vec<f32> = sizes
         .iter()
         .map(|(w, h)| (page_w * h / w.max(1.0)).round().max(1.0))
         .collect();
+    let heights = row_heights(&page_heights, columns);
     let mut offsets = Vec::with_capacity(heights.len() + 1);
     offsets.push(0.0);
     for h in &heights {
@@ -500,16 +507,30 @@ pub(crate) fn pdf_layout(sizes: &[(f32, f32)], avail: f32) -> PdfLayout {
     }
     let first_h = heights.first().copied().unwrap_or(page_w * 1.294);
     let strip_h = (first_h + 2.0 * ROW_GAP).clamp(MIN_STRIP_H, MAX_STRIP_H);
-    PdfLayout { page_w, heights, offsets, strip_h: strip_h.round() }
+    PdfLayout { page_w, columns, page_heights, heights, offsets, strip_h: strip_h.round() }
+}
+
+/// The height of each row of `columns` pages, which is that of its highest page.
+fn row_heights(page_heights: &[f32], columns: usize) -> Vec<f32> {
+    page_heights.chunks(columns).map(|row| row.iter().copied().fold(1.0, f32::max)).collect()
+}
+
+/// The pages of the rows `first..last`, of `pages` in all.
+fn row_pages((first, last): (usize, usize), columns: usize, pages: usize) -> std::ops::Range<usize> {
+    (first * columns).min(pages)..(last * columns).min(pages)
 }
 
 impl PdfLayout {
+    fn pages_of(&self, rows: (usize, usize)) -> std::ops::Range<usize> {
+        row_pages(rows, self.columns, self.page_heights.len())
+    }
+
     fn total(&self) -> f32 {
         *self.offsets.last().unwrap_or(&0.0)
     }
 
-    /// The page at height `y` of the strip's content.
-    fn page_at(&self, y: f32) -> usize {
+    /// The row at height `y` of the strip's content.
+    fn row_at(&self, y: f32) -> usize {
         let n = self.heights.len();
         if n == 0 {
             return 0;
@@ -530,28 +551,28 @@ impl PdfLayout {
         (self.total() + ROW_GAP - self.strip_h).max(0.0)
     }
 
-    /// The page at the top of the strip, or the next one once that page takes less than half of its height, or of the
-    /// strip if the page is higher. At the end, the last one.
-    fn current_page(&self, top: f32) -> usize {
+    /// The row at the top of the strip, or the next one once that row takes less than half of its height, or of the
+    /// strip if the row is higher. At the end, the last one.
+    fn current_row(&self, top: f32) -> usize {
         let last = self.heights.len().saturating_sub(1);
         if top > 0.5 && top >= self.max_top() - 0.5 {
             return last;
         }
-        let page = self.page_at(top + 0.5);
-        let left = self.offsets[page] + self.heights.get(page).copied().unwrap_or(0.0) - top;
-        let height = self.heights.get(page).copied().unwrap_or(0.0);
-        if left < height.min(self.strip_h) / 2.0 { (page + 1).min(last) } else { page }
+        let row = self.row_at(top + 0.5);
+        let left = self.offsets[row] + self.heights.get(row).copied().unwrap_or(0.0) - top;
+        let height = self.heights.get(row).copied().unwrap_or(0.0);
+        if left < height.min(self.strip_h) / 2.0 { (row + 1).min(last) } else { row }
     }
 
-    /// Where the page arrows move the strip, and where it stays while scrolling is locked: the top of each page, and
-    /// further down a page that is higher than the strip. Several short pages at the end can share one position.
+    /// Where the page arrows move the strip, and where it stays while scrolling is locked: the top of each row, and
+    /// further down a row that is higher than the strip. Several short rows at the end can share one position.
     fn stops(&self) -> Vec<f32> {
         let mut stops = Vec::with_capacity(self.heights.len());
-        for page in 0..self.heights.len() {
-            let mut stop = self.page_top(page);
+        for row in 0..self.heights.len() {
+            let mut stop = self.row_top(row);
             stops.push(stop);
-            // The gap below the page may stay out of view.
-            let end = (self.offsets[page + 1] + ROW_GAP - self.strip_h).min(self.max_top());
+            // The gap below the row may stay out of view.
+            let end = (self.offsets[row + 1] + ROW_GAP - self.strip_h).min(self.max_top());
             while end - stop > ROW_GAP {
                 stop = (stop + self.strip_h - 2.0 * ROW_GAP).min(end);
                 stops.push(stop);
@@ -574,31 +595,31 @@ impl PdfLayout {
         self.stops().into_iter().min_by(|a, b| (a - top).abs().total_cmp(&(b - top).abs())).unwrap_or(0.0)
     }
 
-    /// Where the strip is when page `i` is in it.
-    fn page_top(&self, i: usize) -> f32 {
+    /// Where the strip is when row `i` is in it.
+    fn row_top(&self, i: usize) -> f32 {
         self.offsets.get(i).copied().unwrap_or(0.0).min(self.max_top())
     }
 
-    /// Pages `first..last` are in or near the visible part of the strip.
+    /// Rows `first..last` are in or near the visible part of the strip.
     pub(crate) fn visible(&self, top: f32) -> (usize, usize) {
         let n = self.heights.len();
         if n == 0 {
             return (0, 0);
         }
-        let first = self.page_at(top - OVERSCAN * self.strip_h);
-        let last = (self.page_at(top + (1.0 + OVERSCAN) * self.strip_h) + 1).min(n);
+        let first = self.row_at(top - OVERSCAN * self.strip_h);
+        let last = (self.row_at(top + (1.0 + OVERSCAN) * self.strip_h) + 1).min(n);
         (first, last)
     }
 
-    /// Pages strictly intersecting the visible strip viewport (without overscan).
+    /// Rows strictly intersecting the visible strip viewport (without overscan).
     #[cfg(not(target_arch = "wasm32"))]
     fn strict_visible(&self, top: f32) -> (usize, usize) {
         let n = self.heights.len();
         if n == 0 {
             return (0, 0);
         }
-        let first = self.page_at(top);
-        let last = (self.page_at(top + self.strip_h) + 1).min(n);
+        let first = self.row_at(top);
+        let last = (self.row_at(top + self.strip_h) + 1).min(n);
         (first, last)
     }
 }
@@ -653,8 +674,7 @@ impl HeaderPdfLayout {
             .iter()
             .map(|(w, h)| (sheet_w * h / w.max(1.0)).round().max(1.0))
             .collect();
-        let heights: Vec<f32> =
-            page_heights.chunks(columns).map(|row| row.iter().copied().fold(1.0, f32::max)).collect();
+        let heights = row_heights(&page_heights, columns);
         let mut offsets = Vec::with_capacity(heights.len() + 1);
         offsets.push(0.0);
         for &h in &heights {
@@ -684,9 +704,8 @@ impl HeaderPdfLayout {
     }
 
     /// The pages of the rows `first..last`.
-    pub(crate) fn pages_of(&self, (first, last): (usize, usize)) -> std::ops::Range<usize> {
-        let page = |row: usize| (row * self.columns).min(self.page_heights.len());
-        page(first)..page(last)
+    pub(crate) fn pages_of(&self, rows: (usize, usize)) -> std::ops::Range<usize> {
+        row_pages(rows, self.columns, self.page_heights.len())
     }
 
     /// Total height of all pages and inter-page gaps (excluding top/bottom stage padding).
@@ -1406,14 +1425,12 @@ impl ItemPaneView {
     #[cfg(not(target_arch = "wasm32"))]
     fn ensure_pdf_pages(&mut self, keys: &[String], cx: &mut Context<Self>) {
         let avail = self.attachment_previews.avail();
+        let columns = self.files_preview_columns(cx);
         let mut visible_keys: HashSet<PageKey> = HashSet::new();
         let mut overscan_to_enqueue: Vec<PageKey> = Vec::new();
         let mut visible_to_enqueue: Vec<PageKey> = Vec::new();
 
         for key in keys {
-            if !self.attachment_previews.strips_in_view.borrow().contains(key) {
-                continue;
-            }
             let Some(PreviewState::Pdf { doc, .. }) = self.attachment_previews.entries.get(key)
             else {
                 continue;
@@ -1425,15 +1442,17 @@ impl ItemPaneView {
                 .entry(key.clone())
                 .or_insert_with(ScrollHandle::new)
                 .clone();
-            let lay = pdf_layout(&doc.sizes, avail);
+            if !self.attachment_previews.strips_in_view.borrow().contains(key) {
+                continue;
+            }
+            let lay = pdf_layout(&doc.sizes, columns, avail);
             let top = scroll_top(&handle);
-            let (first, last) = lay.visible(top);
-            let (vis_first, vis_last) = lay.strict_visible(top);
+            let visible = lay.pages_of(lay.strict_visible(top));
             let w_px = lay.page_w as u32;
 
-            for i in first..last {
+            for i in lay.pages_of(lay.visible(top)) {
                 let pk: PageKey = (key.clone(), i, w_px);
-                if (vis_first..vis_last).contains(&i) {
+                if visible.contains(&i) {
                     visible_keys.insert(pk.clone());
                     if !self.attachment_previews.pages.contains_key(&pk) {
                         visible_to_enqueue.push(pk);
@@ -1569,6 +1588,44 @@ impl ItemPaneView {
         self.header_preview_row = self.header_preview_row * before / self.header_preview_columns(cx);
         self.header_preview_jump_pending.set(true);
         self.fit_height_to_page(cx);
+    }
+
+    /// Pages side by side in the previews under Files.
+    fn files_preview_columns(&self, cx: &gpui::App) -> usize {
+        if self.state.read(cx).two_page_files_preview { 2 } else { 1 }
+    }
+
+    /// Shows one or two pages side by side in every preview under Files, and saves that. The pages in view stay, and
+    /// so does the preview of `att_key`, whose button was pressed.
+    fn toggle_two_page_files_preview(&mut self, att_key: &str, cx: &mut Context<Self>) {
+        let before = self.files_preview_columns(cx);
+        self.state.update(cx, |s, _| {
+            s.two_page_files_preview = !s.two_page_files_preview;
+            s.save_prefs_now();
+        });
+        let after = self.files_preview_columns(cx);
+        let previews = &self.attachment_previews;
+        let pressed = previews.scrolls.get(att_key).map(|handle| handle.bounds().top());
+        let mut moved = 0.0;
+        // Only the strips drawn last have a layout and a place in the pane.
+        let state = self.state.read(cx);
+        for child in state.selected_detail.iter().flat_map(|d| &d.children) {
+            let (Some(PreviewState::Pdf { doc, .. }), Some(handle)) =
+                (previews.entries.get(&child.key), previews.scrolls.get(&child.key))
+            else {
+                continue;
+            };
+            let old = pdf_layout(&doc.sizes, before, previews.avail());
+            let new = pdf_layout(&doc.sizes, after, previews.avail());
+            let row = old.current_row(scroll_top(handle)) * old.columns / new.columns;
+            handle.set_offset(gpui::point(px(0.), px(-new.row_top(row))));
+            if pressed.is_some_and(|top| handle.bounds().top() < top) {
+                moved += new.strip_h - old.strip_h;
+            }
+        }
+        let body = if self.only_section.is_some() { &self.panel_scroll } else { &self.body_scroll };
+        body.set_offset(body.offset() - gpui::point(px(0.), px(moved)));
+        cx.notify();
     }
 
     /// Locks or unlocks scrolling in every PDF preview, and saves that. The arrows turn the pages in both cases.
@@ -1948,7 +2005,7 @@ fn render_pdf_card(
     let tab_title = if parent.1.is_empty() { attachment_title(att) } else { parent.1.to_owned() };
     let previews = &view.attachment_previews;
     let locked = view.state.read(cx).lock_preview_scrolling;
-    let lay = pdf_layout(&doc.sizes, previews.avail());
+    let lay = pdf_layout(&doc.sizes, view.files_preview_columns(cx), previews.avail());
     let handle = previews.scroll_handle(&att.key).unwrap_or_else(ScrollHandle::new);
     let mut top = scroll_top(&handle);
     if locked {
@@ -1958,12 +2015,13 @@ fn render_pdf_card(
             handle.set_offset(gpui::point(px(0.), px(-top)));
         }
     }
-    let current_idx = lay.current_page(top);
+    let current_row = lay.current_row(top);
     let (first, last) = lay.visible(top);
+    let shown = lay.pages_of((first, last));
     let pages = doc.sizes.len();
     previews.layouts.borrow_mut().insert(
         att.key.clone(),
-        LayoutNote { page_w: lay.page_w, first, last, pages },
+        LayoutNote { page_w: lay.page_w, first: shown.start, last: shown.end, pages },
     );
     let w_px = lay.page_w as u32;
 
@@ -1991,11 +2049,18 @@ fn render_pdf_card(
         .flex_none()
         .pt(px(ROW_GAP))
         .child(div().w_full().h(px(lay.offsets[first])).flex_none());
-    for i in first..last {
-        let page_h = lay.heights[i];
+    let new_row = || {
+        // As wide as a full row, so that a last page alone is on the left.
+        let w = lay.page_w * lay.columns as f32 + ROW_GAP * (lay.columns - 1) as f32;
+        div().flex().flex_none().items_start().w(px(w)).gap(px(ROW_GAP))
+    };
+    let mut row = new_row();
+    for i in shown {
+        let page_h = lay.page_heights[i];
         let image = previews.pages.get(&(att.key.clone(), i, w_px)).cloned();
         let page = div()
             .id(SharedString::from(format!("ip-att-preview-page-{}-{i}", att.key)))
+            .debug_selector(|| format!("ip-att-preview-page-{}-{i}", att.key))
             .relative()
             .flex_none()
             .w(px(lay.page_w))
@@ -2014,22 +2079,26 @@ fn render_pdf_card(
                         .object_fit(ObjectFit::Fill),
                 )
             });
-        column = column.child(
-            div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .flex_none()
-                .w_full()
-                .pb(px(ROW_GAP))
-                .child(page),
-        );
+        row = row.child(page);
+        if (i + 1) % lay.columns == 0 || i + 1 == pages {
+            let full = std::mem::replace(&mut row, new_row());
+            column = column.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .flex_none()
+                    .w_full()
+                    .pb(px(ROW_GAP))
+                    .child(full),
+            );
+        }
     }
     column = column.child(
         div()
             .w_full()
             .flex_none()
-            .h(px((lay.total() - lay.offsets[last.min(pages)]).max(0.))),
+            .h(px((lay.total() - lay.offsets[last]).max(0.))),
     );
 
     let strip = div()
@@ -2099,34 +2168,50 @@ fn render_pdf_card(
         cx,
     );
     let button_hover = theme.muted;
-    let lock_button = (show_controls && pages > 1).then(|| {
+    let button = |id: String, glyph: &'static str, tip: &'static str| {
+        div()
+            .id(SharedString::from(id.clone()))
+            .debug_selector(move || id)
+            .flex()
+            .size(px(24.))
+            .items_center()
+            .justify_center()
+            .rounded(px(theme.radius_md))
+            .border_1()
+            .border_color(theme.border)
+            .bg(with_alpha(theme.card, 0.94))
+            .shadow(theme.sm_shadow())
+            .cursor_pointer()
+            .hover(move |s| s.bg(button_hover))
+            .tooltip(text_tooltip(tip))
+            .child(icon(glyph, 12., theme.foreground))
+    };
+    let buttons = (show_controls && pages > 1).then(|| {
+        let (columns_glyph, columns_tip) = two_pages_button(lay.columns);
+        let (lock_glyph, lock_tip) =
+            if locked { ("lock", "Unlock scrolling") } else { ("lock-open", "Lock scrolling") };
+        let att_key = att.key.clone();
         div()
             .absolute()
             .top(px(8.))
             .right(px(8.))
+            .flex()
+            .gap(px(6.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
-                div()
-                    .id(SharedString::from(format!("ip-att-preview-lock-{}", att.key)))
-                    .debug_selector(|| format!("ip-att-preview-lock-{}", att.key))
-                    .flex()
-                    .size(px(24.))
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(theme.radius_md))
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(with_alpha(theme.card, 0.94))
-                    .shadow(theme.sm_shadow())
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(button_hover))
-                    .tooltip(text_tooltip(if locked { "Unlock scrolling" } else { "Lock scrolling" }))
-                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                button(format!("ip-att-preview-two-pages-{}", att.key), columns_glyph, columns_tip).on_click(
+                    cx.listener(move |this, _ev, _w, cx| {
                         cx.stop_propagation();
-                        this.set_lock_preview_scrolling(!locked, cx);
-                    }))
-                    .child(icon(if locked { "lock" } else { "lock-open" }, 12., theme.foreground)),
+                        this.toggle_two_page_files_preview(&att_key, cx);
+                    }),
+                ),
             )
+            .child(button(format!("ip-att-preview-lock-{}", att.key), lock_glyph, lock_tip).on_click(cx.listener(
+                move |this, _ev, _w, cx| {
+                    cx.stop_propagation();
+                    this.set_lock_preview_scrolling(!locked, cx);
+                },
+            )))
     });
 
     let arrows = (show_controls && pages > 1).then(|| {
@@ -2134,7 +2219,7 @@ fn render_pdf_card(
         let handle = handle.clone();
         page_arrows(
             format!("ip-att-preview-{}", att.key),
-            format!("{} / {pages}", current_idx + 1),
+            page_label(lay.pages_of((current_row, current_row + 1)), pages),
             [page_tops[0] < top - 0.5, page_tops[1] > top + 0.5],
             false,
             theme,
@@ -2167,7 +2252,7 @@ fn render_pdf_card(
                 .on_click(cx.listener(open(att.key.clone(), tab_title, parent_key)))
                 .child(attachment_heading(view, att, false, meta, parent, theme, cx)),
         )
-        .child(div().relative().w_full().h(px(lay.strip_h)).child(measure).child(scroll_owner).child(strip).child(probe).children(lock_button).children(arrows));
+        .child(div().relative().w_full().h(px(lay.strip_h)).child(measure).child(scroll_owner).child(strip).child(probe).children(buttons).children(arrows));
     held_card_frame(view, &att.key).child(card)
 }
 
@@ -2686,11 +2771,11 @@ mod tests {
         // A page in portrait format, then slides.
         let mut sizes = vec![(612.0, 792.0)];
         sizes.resize(9, (960.0, 540.0));
-        let lay = pdf_layout(&sizes, 420.0);
+        let lay = pdf_layout(&sizes, 1, 420.0);
         for page in 0..sizes.len() {
-            let top = lay.page_top(page);
+            let top = lay.row_top(page);
             if top < lay.max_top() - 0.5 {
-                assert_eq!(lay.current_page(top), page);
+                assert_eq!(lay.current_row(top), page);
             }
         }
         let mut top = 0.0;
@@ -2700,7 +2785,7 @@ mod tests {
             assert!(top > stops[stops.len() - 1], "{stops:?}");
             stops.push(top);
         }
-        assert_eq!(lay.current_page(top), sizes.len() - 1);
+        assert_eq!(lay.current_row(top), sizes.len() - 1);
         while let Some(stop) = stops.pop() {
             assert_eq!(top, stop);
             top = lay.arrow_tops(top)[0];
@@ -2712,7 +2797,7 @@ mod tests {
         // A slide, then pages in portrait format.
         let mut sizes = vec![(960.0, 540.0)];
         sizes.resize(4, (612.0, 792.0));
-        let lay = pdf_layout(&sizes, 360.0);
+        let lay = pdf_layout(&sizes, 1, 360.0);
         assert!(lay.heights[1] > lay.strip_h);
         let stops = lay.stops();
         let mut seen = 0.0;
@@ -2721,7 +2806,7 @@ mod tests {
             // Nothing between two stops is left out, and the page number is the page in view.
             assert!(*stop <= seen, "{stops:?}");
             seen = stop + lay.strip_h;
-            let page = lay.current_page(*stop);
+            let page = lay.current_row(*stop);
             assert!(page == last || page == last + 1, "page {page} after {last}");
             assert!(lay.offsets[page] < seen && lay.offsets[page] + lay.heights[page] > *stop);
             assert_eq!(lay.nearest_stop(stop + 3.0), *stop);
@@ -2730,7 +2815,7 @@ mod tests {
         assert_eq!(stops.last(), Some(&lay.max_top()));
         assert_eq!(last, 3);
         // Pages that differ by a few pixels get one stop each.
-        let lay = pdf_layout(&[(595.0, 842.0), (595.0, 850.0), (612.0, 792.0)], 360.0);
+        let lay = pdf_layout(&[(595.0, 842.0), (595.0, 850.0), (612.0, 792.0)], 1, 360.0);
         assert_eq!(lay.stops().len(), 3);
     }
 
@@ -2796,6 +2881,18 @@ mod tests {
         assert_eq!(slide_lay.current_row(0.0), 0);
         assert_eq!(slide_lay.current_row(slide_lay.row_top(1)), 1);
         assert_eq!(slide_lay.current_row(slide_max), 2);
+    }
+
+    #[test]
+    fn a_strip_with_two_pages_in_a_row_is_lower() {
+        let sizes = [(600.0, 800.0); 5];
+        let (one, two) = (pdf_layout(&sizes, 1, 370.0), pdf_layout(&sizes, 2, 370.0));
+        assert_eq!((one.page_w, two.page_w), (344.0, 168.0));
+        assert_eq!((one.strip_h, two.strip_h), (479.0, 244.0));
+        assert_eq!(two.stops().len(), 3);
+        assert_eq!(two.pages_of((1, 3)), 2..5);
+        // The first page decides the height of one page, and the higher page that of a row.
+        assert_eq!(pdf_layout(&[(600.0, 600.0), (600.0, 800.0)], 2, 370.0).strip_h, 244.0);
     }
 
     #[test]

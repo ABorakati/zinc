@@ -2434,7 +2434,7 @@ fn two_pages_side_by_side_need_about_half_the_height(cx: &mut TestAppContext) {
 
     // It is remembered, and the small preview still shows one page.
     let saved = AppState::open(Some(r.fixture.db_path_str().unwrap().to_owned()), false).expect("open library");
-    assert!(saved.two_page_preview);
+    assert!(saved.two_page_preview && !saved.two_page_files_preview, "only at the top");
     r.click("ip-header-preview-expand");
     r.hover_preview();
     assert!(r.cx.debug_bounds("ip-header-preview-two-pages").is_none());

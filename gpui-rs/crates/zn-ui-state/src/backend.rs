@@ -473,6 +473,8 @@ pub struct AppState {
     pub lock_preview_scrolling: bool,
     /// Whether the PDF preview at the top of the item pane shows two pages side by side.
     pub two_page_preview: bool,
+    /// Whether the PDF previews in the item pane's Files section show two pages side by side.
+    pub two_page_files_preview: bool,
     /// Order of the item pane's movable sections, top to bottom (all sections, saved with prefs).
     pub item_section_order: Vec<ItemSection>,
     /// Which entries the item right-click menu shows at the top level, and their order (saved with prefs).
@@ -1694,6 +1696,7 @@ impl AppState {
             collapsed_itempane_sections: prefs.collapsed_itempane_sections.iter().cloned().collect(),
             lock_preview_scrolling: prefs.lock_preview_scrolling,
             two_page_preview: prefs.two_page_preview,
+            two_page_files_preview: prefs.two_page_files_preview,
             item_section_order: merge_section_order(&prefs.item_section_order),
             item_menu: crate::item_menu::ItemMenuLayout::from_prefs(
                 &prefs.item_menu_order,

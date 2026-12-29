@@ -1073,6 +1073,20 @@ pub(crate) fn is_double_click(ev: &gpui::ClickEvent) -> bool {
     ev.click_count() % 2 == 0
 }
 
+/// The icon and the tip of the button that switches a preview with `columns` pages in a row.
+pub(crate) fn two_pages_button(columns: usize) -> (&'static str, &'static str) {
+    if columns > 1 { ("file", "Show one page") } else { ("columns-2", "Show two pages side by side") }
+}
+
+/// "3 / 9" for one page, "3–4 / 9" for two.
+pub(crate) fn page_label(shown: std::ops::Range<usize>, total: usize) -> String {
+    if shown.len() > 1 {
+        format!("{}\u{2013}{} / {total}", shown.start + 1, shown.end)
+    } else {
+        format!("{} / {total}", shown.start + 1)
+    }
+}
+
 /// The arrows and `label`, the page number, at the bottom of a PDF preview. `can` says which of the two arrows moves it, and
 /// `on_step` gets -1 or 1.
 pub(crate) fn page_arrows(
@@ -1484,11 +1498,7 @@ fn render_header_preview_stage(
                                 .child(icon("fit-height", 12., theme.foreground))
                         });
                         let two_pages_btn = (expanded && total_pages > 1).then(|| {
-                            let (glyph, tip) = if lay.columns > 1 {
-                                ("file", "Show one page")
-                            } else {
-                                ("columns-2", "Show two pages side by side")
-                            };
+                            let (glyph, tip) = two_pages_button(lay.columns);
                             div()
                                 .id("ip-header-preview-two-pages")
                                 .debug_selector(|| "ip-header-preview-two-pages".into())
@@ -1557,14 +1567,9 @@ fn render_header_preview_stage(
                         let pager = (total_pages > 1 && show_controls).then(|| {
                             let at_start = row_idx == 0 && crate::previews::scroll_top(&view.header_preview_scroll) <= 0.5;
                             let shown = lay.pages_of((row_idx, row_idx + 1));
-                            let label = if shown.len() > 1 {
-                                format!("{}\u{2013}{} / {total_pages}", shown.start + 1, shown.end)
-                            } else {
-                                format!("{} / {total_pages}", shown.start + 1)
-                            };
                             page_arrows(
                                 "ip-header-preview",
-                                label,
+                                page_label(shown, total_pages),
                                 [!at_start, row_idx + 1 < lay.row_count()],
                                 is_compact,
                                 theme,

@@ -108,7 +108,7 @@ fn rig_with<'a>(cx: &'a mut TestAppContext, collapsed: Option<&str>, other_main:
     seed_attachment(&fixture, "ATTWEB01", "text/html", "saved.html", &page);
     seed_attachment(&fixture, "ATTGONE1", "application/pdf", "vanished.pdf", &gone);
     if other_main {
-        write_file(&fixture, "vanished.pdf", &make_pdf(1));
+        write_file(&fixture, "vanished.pdf", &make_pdf(2));
     }
     let long = write_file(&fixture, "long.pdf", &make_pdf(6));
     seed_attachment(&fixture, LONG, "application/pdf", "long.pdf", &long);
@@ -889,6 +889,57 @@ fn the_preview_under_the_pointer_has_a_button_to_lock_scrolling(cx: &mut TestApp
     r.cx.simulate_mouse_move(above, None, Modifiers::default());
     r.settle();
     assert!(r.cx.debug_bounds(LOCK).is_none());
+}
+
+#[gpui::test]
+fn the_previews_under_files_have_their_own_choice_of_two_pages(cx: &mut TestAppContext) {
+    const STRIP: &str = "ip-att-preview-strip-ATTLONG1";
+    const TWO: &str = "ip-att-preview-two-pages-ATTLONG1";
+    // The card above it has a PDF with two pages.
+    let mut r = rig_with(cx, None, true);
+    r.show_long_pdf();
+    let strip = r.cx.debug_bounds(STRIP).expect("the strip");
+    let page_h = f32::from(strip.size.height) - 20.0;
+    r.scroll_to(2.0 * (page_h + 10.0));
+    let above = r.cx.debug_bounds("ip-att-preview-strip-ATTGONE1").expect("the strip above").size.height;
+    let press = |r: &mut Rig| {
+        let strip = r.cx.debug_bounds(STRIP).expect("the strip");
+        r.cx.simulate_mouse_move(point(strip.center().x, strip.top() + px(60.)), None, Modifiers::default());
+        r.settle();
+        let button = r.cx.debug_bounds(TWO).expect("the button").center();
+        r.cx.simulate_click(button, Modifiers::default());
+        r.settle_n(8);
+    };
+
+    press(&mut r);
+    let two = r.cx.debug_bounds(STRIP).expect("the strip");
+    assert!(two.size.height < strip.size.height * 0.55, "{two:?}, before {strip:?}");
+    assert!(r.cx.debug_bounds("ip-att-preview-strip-ATTGONE1").expect("the strip above").size.height < above);
+    assert!((f32::from(two.top() - strip.top())).abs() < 1.0, "the preview stays where it was: {two:?}, {strip:?}");
+    let page = |r: &mut Rig, id: &'static str| r.cx.debug_bounds(id).expect(id);
+    let (third, fourth) =
+        (page(&mut r, "ip-att-preview-page-ATTLONG1-2"), page(&mut r, "ip-att-preview-page-ATTLONG1-3"));
+    assert_eq!(third.top(), fourth.top());
+    assert!(third.right() < fourth.left() && fourth.right() < two.right());
+    assert!((f32::from(third.top() - two.top()) - 10.0).abs() < 1.0, "page 3 is still in view: {third:?}, {two:?}");
+    assert!(r.cached().contains(&2) && r.cached().contains(&3), "both are drawn: {:?}", r.cached());
+
+    // The arrow turns two pages.
+    let next = r.cx.debug_bounds("ip-att-preview-ATTLONG1-next").expect("the arrow").center();
+    r.cx.simulate_click(next, Modifiers::default());
+    r.settle_n(3);
+    let fifth = page(&mut r, "ip-att-preview-page-ATTLONG1-4");
+    assert!((f32::from(fifth.top() - two.top()) - 10.0).abs() < 1.0, "{fifth:?}, {two:?}");
+
+    // Kept after a restart, without a change to the preview at the top.
+    let saved = AppState::open(Some(r._fixture.db_path_str().unwrap().to_owned()), false).expect("open library");
+    assert!(saved.two_page_files_preview && !saved.two_page_preview);
+
+    press(&mut r);
+    let one = r.cx.debug_bounds(STRIP).expect("the strip");
+    assert_eq!(one.size, strip.size);
+    let fifth = page(&mut r, "ip-att-preview-page-ATTLONG1-4");
+    assert!((f32::from(fifth.top() - one.top()) - 10.0).abs() < 1.0, "{fifth:?}, {one:?}");
 }
 
 #[gpui::test]
