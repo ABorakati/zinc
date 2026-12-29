@@ -46,7 +46,7 @@ use zn_db::db::items::{
 use zn_db::db::libraries::library_by_group_id;
 use zn_db::db::rusqlite_backend::RusqliteBackend;
 use zn_db::files::storage::NativeFs;
-use zn_services::{ConflictResolution, FullSyncSummary, ServicesManager, ZoteroSyncConfig};
+use zn_services::{resolve_conflict, ConflictResolution, FullSyncSummary, ServicesManager, ZoteroSyncConfig};
 use zn_http_fetch::UreqHttpBackend;
 use zn_sync::import::resolve_files::md5_bytes;
 use zn_sync::websync::keystore::MemoryKeyStore;
@@ -2322,6 +2322,37 @@ fn files_of_groups_are_on_zotero_org_while_my_library_uses_webdav() {
 }
 
 #[test]
+fn keeping_both_versions_of_a_deleted_group_item_stays_in_the_group() {
+    let env = with_groups("app-groups-deleted-conflict");
+    assert!(env.sync().groups_changed);
+    let lab = library_of_group(&env, LAB);
+    env.db.execute("DELETE FROM items WHERE key IN ('LABFILE1', 'LABPAPER')", &[]).unwrap();
+    env.fake.with(|st| {
+        st.groups.get_mut(&LAB).unwrap().lib.put_item(
+            "LABPAPER",
+            json!({"title": "Changed there", "dateModified": "2020-01-01T00:00:00Z"}),
+        );
+    });
+    let summary = env.sync();
+    let [conflict] = &summary.conflicts[..] else { panic!("one conflict: {summary:?}") };
+    assert_eq!((conflict.library_id, item_library(&env.db, "LABPAPER")), (Some(lab), None));
+    let outcome = resolve_conflict(&env.db, conflict, ConflictResolution::KeepBoth, None).unwrap();
+    assert_eq!(item_library(&env.db, &outcome.created_copy_key.unwrap()), Some(lab));
+}
+
+#[test]
+fn leaving_a_group_counts_as_a_change() {
+    let env = with_groups("app-groups-left");
+    env.sync();
+    let summary = env.sync();
+    assert!(!summary.changed_library(), "{summary:?}");
+    env.fake.with(|st| st.groups.remove(&READ_ONLY));
+    let summary = env.sync();
+    assert!(summary.groups_changed && summary.changed_library(), "{summary:?}");
+    assert!(library_by_group_id(&env.db, READ_ONLY).unwrap().unwrap().removed);
+}
+
+#[test]
 fn a_group_that_fails_does_not_stop_the_others() {
     let env = with_groups("app-groups-error");
     env.fake.with(|st| {
@@ -2330,6 +2361,8 @@ fn a_group_that_fails_does_not_stop_the_others() {
     let summary = env.sync();
     assert_eq!(summary.group_errors.len(), 1, "{summary:?}");
     assert!(summary.group_errors[0].starts_with("Journal Club: "), "{summary:?}");
+    assert!(!summary.group_errors[0].contains("Web API"), "{summary:?}");
+    assert!(summary.message.contains("Journal Club"), "{summary:?}");
     assert_eq!(item_library(&env.db, "LABPAPER"), Some(library_of_group(&env, LAB)));
     assert_eq!(item_library(&env.db, "MYPAPER1"), Some(1));
     assert_eq!(item_library(&env.db, "ROPAPER1"), None);

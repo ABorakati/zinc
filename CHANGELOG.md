@@ -11,6 +11,9 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 - **Pictures in What's New:** the notes about a new version can now show what changed.
 
+### Fixed
+- **Files that nobody uploaded no longer count as failed (#102, @alberti42):** when an entry on zotero.org names a file that was never uploaded there, Zinc does not ask for it any more. Before, the message after each sync said that it could not be synced.
+
 ## [0.9.6] - 2026-12-30
 
 ### Added
