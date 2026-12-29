@@ -7,7 +7,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ## [Unreleased]
 
 ### Fixed
-- **Files dropped on a paper:** a file that you drop on the item pane, or on an expanded paper and its attachments in the list, is now attached to that paper. Before, Zinc added it to the library as an item of its own. Dropping a file elsewhere on the list still adds a new item. While you drag, a label says what will happen, such as "Attach to “Paper title”".
+- **Files dropped on a paper (#93, @alberti42):** a file that you drop on the item pane, or on an expanded paper and its attachments in the list, is now attached to that paper. Before, Zinc added it to the library as an item of its own. Dropping a file elsewhere on the list still adds a new item. While you drag, a label says what will happen, such as "Attach to “Paper title”".
 - **Linked files in your own base folder:** with a folder chosen under **Settings > Files & Storage > Linked attachment base directory**, or one set in Zotero, Zinc looked for linked files in another place and could not open them. Opening, previews, **Show File**, plugins and AI Chat now use that folder, and a change works at once.
 - **Attachments folder in Settings:** it named, and opened, a folder that Zinc does not use. It now shows where the files you add are stored.
 
