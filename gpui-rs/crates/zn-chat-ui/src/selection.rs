@@ -115,10 +115,22 @@ pub(crate) fn spot(pieces: &[Piece], position: Point<Pixels>) -> Option<Spot> {
         .iter()
         .map(Piece::bounds)
         .enumerate()
+        .filter(|(_, b)| b.size.width > px(0.) || b.size.height > px(0.))
         .min_by(|a, b| {
             distance(&a.1)
                 .partial_cmp(&distance(&b.1))
                 .unwrap_or(Ordering::Equal)
+        })
+        .or_else(|| {
+            pieces
+                .iter()
+                .map(Piece::bounds)
+                .enumerate()
+                .min_by(|a, b| {
+                    distance(&a.1)
+                        .partial_cmp(&distance(&b.1))
+                        .unwrap_or(Ordering::Equal)
+                })
         })?;
     let len = pieces[piece].text.len();
     let offset = if position.y < bounds.top() {

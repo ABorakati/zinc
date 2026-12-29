@@ -1,7 +1,7 @@
 //! Fast standalone preview window for `ChatSidebarView` (`zn-chat-ui`).
 //!
 //! Usage:
-//!   preview [off|choose|connecting|connected|streaming|permission|edits|settings] [--dark] [--width 360]
+//!   preview [off|choose|connecting|connected|streaming|permission|edits|settings|rich|rich-streaming] [--dark] [--width 360]
 
 use std::collections::BTreeMap;
 
@@ -1151,6 +1151,117 @@ fn sample_snapshot(state: &str) -> (ChatSidebarSnapshot, bool, bool) {
             true,
             false,
         ),
+        "rich" => (
+            ChatSidebarSnapshot {
+                selected_model_id: Some("sonnet-5-6".into()),
+                connection: AgentConnectionState::Connected {
+                    agent_name: "Claude Code".into(),
+                    protocol_version: Some("1".into()),
+                },
+                messages: vec![
+                    ChatMessageSpec::new(
+                        "u-rich",
+                        ChatRole::User,
+                        "You",
+                        "Summarize the cohorts, equations, and costs in this study.",
+                    ),
+                    ChatMessageSpec {
+                        id: "a-rich".into(),
+                        role: ChatRole::Assistant,
+                        sender: "Claude Code".into(),
+                        markdown: concat!(
+                            "# Histopathology Review\n\n",
+                            "## Findings\n\n",
+                            "Agreement stayed high with $p < 0.05$ and \\(\\kappa = 0.91\\) ",
+                            "([Chen 2026, p. 2](cite:SY002ED3#p=2)). Preparation cost $10 to $20 per slide ",
+                            "(kits $450, range $320–$610). See [appendix](https://example.invalid).\n\n",
+                            "### Loss & Checks\n\n",
+                            "$$\n\\mathcal{L}(\\theta) = -\\sum_{i=1}^{N} y_i \\log p_\\theta(y_i \\mid x_i)\n$$\n\n",
+                            "#### Notes\n\n",
+                            "- [x] Verify **inter-rater** agreement (`weighted_kappa`)\n",
+                            "- [ ] Recheck ~~legacy~~ external calibration\n",
+                            "  - Nested *detail* (`n = 440`)\n\n",
+                            "> Cohort #11986 comprises 1,240 whole-slide images scored by two pathologists.\n\n",
+                            "| Cohort | Slides | Kappa | Cost | Status |\n",
+                            "|:---|---:|:---:|---:|:---|\n",
+                            "| Hosp. A | 420 | 0.92 | $12 | Checked |\n",
+                            "| Hosp. C | 440 | 0.91 | $18 | External |\n\n",
+                            "---\n\n",
+                            "```rust\nfn kappa(po: f64, pe: f64) -> f64 { (po - pe) / (1.0 - pe) }\n```\n\n",
+                            "```mermaid\nflowchart LR\n  Slide --> Transformer --> Grade\n```\n\n",
+                            "```zinc-ui\n{\"type\":\"choices\",\"items\":[\"Compare Hosp. C\",\"Check costs\"]}\n```"
+                        )
+                        .into(),
+                        status: ChatStreamStatus::Complete,
+                        tool_calls: vec![ToolCallView {
+                            id: "t-rich".into(),
+                            name: "get_item".into(),
+                            label: "Read paper details".into(),
+                            done: true,
+                            failed: false,
+                            summary: None,
+                        }],
+                        quotes: vec![],
+                    },
+                ],
+                ..base
+            },
+            false,
+            false,
+        ),
+        "rich-streaming" => (
+            ChatSidebarSnapshot {
+                selected_model_id: Some("sonnet-5-6".into()),
+                connection: AgentConnectionState::Connected {
+                    agent_name: "Claude Code".into(),
+                    protocol_version: Some("1".into()),
+                },
+                messages: vec![
+                    ChatMessageSpec::new(
+                        "u-rs-1",
+                        ChatRole::User,
+                        "You",
+                        "Sketch the grading pipeline and show a cohort comparison.",
+                    ),
+                    ChatMessageSpec {
+                        id: "a-rs-1".into(),
+                        role: ChatRole::Assistant,
+                        sender: "Claude Code".into(),
+                        markdown: concat!(
+                            "The pipeline scores whole-slide patches with $p < 0.05$ ",
+                            "([Chen 2026, p. 2](cite:SY002ED3#p=2)).\n\n",
+                            "```mermaid\nflowchart LR\n  Slide --> Patch"
+                        )
+                        .into(),
+                        status: ChatStreamStatus::Streaming,
+                        tool_calls: vec![],
+                        quotes: vec![],
+                    },
+                    ChatMessageSpec {
+                        id: "a-rs-2".into(),
+                        role: ChatRole::Assistant,
+                        sender: "Claude Code".into(),
+                        markdown: concat!(
+                            "Preparing the cohort breakdown for costs between $10 and $20:\n\n",
+                            "```zinc-ui\n{\"type\":\"table\",\"columns\":[\"Cohort\""
+                        )
+                        .into(),
+                        status: ChatStreamStatus::Streaming,
+                        tool_calls: vec![],
+                        quotes: vec![],
+                    },
+                ],
+                active_turn: Some(ActiveTurnState {
+                    turn_id: "turn-rich-stream".into(),
+                    streaming_message_id: Some("a-rs-2".into()),
+                    phase: TurnPhase::Streaming,
+                    cancellable: true,
+                }),
+                ..base
+            },
+            false,
+            false,
+        ),
         "citations" => (
             ChatSidebarSnapshot {
                 selected_model_id: Some("sonnet-5-6".into()),
@@ -1276,6 +1387,67 @@ fn sample_snapshot(state: &str) -> (ChatSidebarSnapshot, bool, bool) {
     }
 }
 
+fn run_2000_word_bench() {
+    use std::sync::Arc;
+    use std::time::Instant;
+    use zn_chat_ui::BlockedImageLog;
+    use zn_chat_ui::rich_markdown::parse_safe_markdown_ast;
+
+    let mut long_answer = String::from("# Systematic Review Synthesis\n\n");
+    for section in 1..=20 {
+        long_answer.push_str(&format!(
+            "## Section {section}: Cohort Analysis\n\n\
+             Across hospital cohort {section}, transformer models achieved consistent grading \
+             agreement with $p < 0.05$ and $\\kappa_{{{section}}} = 0.91$ \
+             ([Chen 2026, p. 2](cite:SY002ED3#p=2)). Per-slide preparation costs ranged from \
+             $10 to $20 across centers, with total reagent spending around $450 ($320–$610) \
+             per batch. External validation confirmed low calibration drift across staining \
+             protocols and scanners without requiring manual region annotations.\n\n\
+             - [x] Verified sample count and inclusion criteria for site {section}\n\
+             - [ ] Audited stain normalization variance across batches\n\
+               - Recorded confidence intervals and slide resolution metrics\n\n\
+             | Metric | Train | Val | Test | Note |\n\
+             |:---|---:|---:|---:|:---|\n\
+             | Kappa | 0.94 | 0.92 | 0.91 | Stable |\n\n"
+        ));
+    }
+    let words = long_answer.split_whitespace().count();
+    let bytes = long_answer.len();
+    let trusted = TrustedCitations::from_keys(["SY002ED3"]);
+    let log = BlockedImageLog::new(8);
+    let passes = 200usize;
+
+    // Before: re-parsing the 2,000-word answer on every render pass.
+    let t_before = Instant::now();
+    for _ in 0..passes {
+        let blocks = parse_safe_markdown_ast(&long_answer, &trusted, &log);
+        std::hint::black_box(blocks);
+    }
+    let before = t_before.elapsed();
+
+    // After: parse once and reuse cached Arc<Vec<MdBlock>> when text is unchanged.
+    let t_after = Instant::now();
+    let mut cached_text = String::new();
+    let mut cached_blocks = Arc::new(Vec::new());
+    for _ in 0..passes {
+        if cached_text != long_answer {
+            cached_text = long_answer.clone();
+            cached_blocks = Arc::new(parse_safe_markdown_ast(&long_answer, &trusted, &log));
+        }
+        std::hint::black_box(cached_blocks.clone());
+    }
+    let after = t_after.elapsed();
+
+    println!(
+        "2000-word bench ({words} words, {bytes} bytes, {passes} passes): before={:.2}ms ({:.3}ms/pass), after={:.2}ms ({:.3}ms/pass), speedup={:.1}x",
+        before.as_secs_f64() * 1000.0,
+        before.as_secs_f64() * 1000.0 / passes as f64,
+        after.as_secs_f64() * 1000.0,
+        after.as_secs_f64() * 1000.0 / passes as f64,
+        before.as_secs_f64() / after.as_secs_f64().max(1e-9),
+    );
+}
+
 fn main() {
     let mut state = "connected".to_owned();
     let mut dark = false;
@@ -1284,6 +1456,10 @@ fn main() {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--bench" => {
+                run_2000_word_bench();
+                return;
+            }
             "--dark" => dark = true,
             "--width" => {
                 if let Some(v) = args.next()

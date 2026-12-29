@@ -1,8 +1,9 @@
-//! AST-based Markdown parser and GPUI renderer for assistant messages with inline citation chips.
+//! AST-based Markdown parser and GPUI renderer for assistant messages.
 //!
-//! Uses `pulldown-cmark` (the same parser Ely uses) so lists (including nested lists),
-//! bold, italic, strikethrough, inline code, headings, tables, block quotes, and
-//! multiple paragraphs all keep their full structure when citation chips sit inside them.
+//! Uses `pulldown-cmark` so headings, lists (including nested and task lists),
+//! bold, italic, strikethrough, inline code, LaTeX formulas, tables, block quotes,
+//! code blocks, Mermaid diagrams, and interactive `zinc-ui` widgets all render
+//! through one consistent path from the first streamed word to the last.
 //!
 //! Security & streaming guarantees:
 //! - Raw HTML blocks/inline HTML are dropped/never parsed.
@@ -10,10 +11,13 @@
 //! - Only broker-trusted `cite:<KEY>[#<locator>]` links become citation chips; all other
 //!   links flatten to plain text (`App::open_url` is never invoked).
 //! - Unfinished streaming tails (e.g. half a `[label](cite:KEY#L1` link or stray `cite:`
-//!   URI prefix) are trimmed before parsing so raw `cite:` addresses never flash on screen.
+//!   URI prefix outside fenced code blocks) are trimmed before parsing so raw `cite:`
+//!   addresses never flash on screen.
 
+use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{
     Arc, Mutex,
@@ -22,28 +26,63 @@ use std::sync::{
 
 use ely_chat::CodeBlock;
 use ely_core::{
+    layout::on_axis,
     overlays::HoverCard,
-    primitives::Tooltip,
-    theme::{ActiveTheme, Radius, TextSize},
+    primitives::{Icon, IconName, Tooltip},
+    theme::{ActiveTheme, IconSize, Radius, TextSize},
 };
 use gpui::{
     AnyElement, App, Div, FontWeight, HighlightStyle, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    StyledText, canvas, div, prelude::FluentBuilder as _, px,
+    MouseButton, ParentElement as _, Pixels, Role, SharedString, StatefulInteractiveElement as _,
+    Styled as _, StyledText, canvas, div, prelude::FluentBuilder as _, px, relative,
 };
-use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 use crate::contract::{
     ChatControllerEnvelope, ChatSidebarEvent, CitationPreview, SafeCitationTarget, TrustedCitations,
 };
-use crate::security::{BlockedImageLog, parse_trusted_citation_uri, sanitize_display_text};
+use crate::security::{
+    BlockedImageLog, fence_marker, find_bracket_math_end, find_display_dollar_math_end,
+    find_inline_dollar_math_end, parse_trusted_citation_uri, sanitize_display_text,
+};
 use crate::selection::{Piece, PieceAt, Spot, part};
 use crate::sidebar::SidebarEventSink;
+use crate::widgets::WidgetHost;
 
 /// Maximum blockquote nesting depth preserved in the rendered AST.
 const MAX_BLOCKQUOTE_DEPTH: usize = 16;
 
-/// Parsed block node for citation-bearing assistant Markdown.
+/// Body text line-height multiplier shared between prose runs and inline formulas.
+const BODY_LINE_HEIGHT: f32 = 1.5;
+
+/// Table column alignment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableAlign {
+    None,
+    Left,
+    Center,
+    Right,
+}
+
+impl From<Alignment> for TableAlign {
+    fn from(value: Alignment) -> Self {
+        match value {
+            Alignment::None => Self::None,
+            Alignment::Left => Self::Left,
+            Alignment::Center => Self::Center,
+            Alignment::Right => Self::Right,
+        }
+    }
+}
+
+/// One item in a Markdown list, optionally carrying a task-list checkbox state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MdListItem {
+    pub task: Option<bool>,
+    pub blocks: Vec<MdBlock>,
+}
+
+/// Parsed block node for assistant Markdown.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MdBlock {
     Paragraph(Vec<MdInline>),
@@ -54,20 +93,23 @@ pub enum MdBlock {
     CodeBlock {
         lang: Option<String>,
         code: String,
+        closed: bool,
     },
+    DisplayMath(String),
     BlockQuote(Vec<MdBlock>),
     List {
         ordered_start: Option<u64>,
-        items: Vec<Vec<MdBlock>>,
+        items: Vec<MdListItem>,
     },
     Table {
+        alignments: Vec<TableAlign>,
         head: Vec<Vec<MdInline>>,
         rows: Vec<Vec<Vec<MdInline>>>,
     },
     Rule,
 }
 
-/// Parsed inline node for citation-bearing assistant Markdown.
+/// Parsed inline node for assistant Markdown.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MdInline {
     Text(String),
@@ -75,6 +117,7 @@ pub enum MdInline {
     Emphasis(Vec<MdInline>),
     Strikethrough(Vec<MdInline>),
     Code(String),
+    InlineMath(String),
     Citation {
         target: SafeCitationTarget,
         label: String,
@@ -98,42 +141,111 @@ pub fn format_section_label(raw: &str) -> String {
     }
 }
 
-/// Strips incomplete streaming link/URI tails so a partial `[Table 2](cite:ABCD`
-/// or bare `cite:ABCD1234#L1` never flashes on screen while streaming.
-pub fn trim_incomplete_streaming_cite(raw: &str) -> String {
-    let mut s = raw.to_owned();
-
-    // Trim any unclosed `[...](cite:...` tail (no closing `)` yet).
-    if let Some(idx) = s.rfind("](cite:")
-        && !s[idx..].contains(')')
-    {
-        if let Some(open_br) = s[..idx].rfind('[') {
-            let label = s[open_br + 1..idx].to_owned();
-            // Also trim a trailing `(` right before the link if present while streaming.
-            let mut prefix = s[..open_br].to_owned();
-            if prefix.ends_with('(') {
-                prefix.pop();
-            }
-            s = format!("{prefix}{label}");
+/// Strips optional blockquote markers (`> `) and leading spaces from a line.
+fn strip_quote_prefix(mut line: &str) -> &str {
+    loop {
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        if let Some(rest) = trimmed.strip_prefix('>') {
+            line = rest;
         } else {
-            s.truncate(idx);
+            return trimmed;
         }
     }
+}
 
-    // Also trim any partial `](ci` / `](cit` / `](cite` tail immediately before completion.
-    for pat in ["](cite:", "](cite", "](cit", "](ci", "](c", "]("] {
-        if let Some(rest) = s.strip_suffix(pat) {
-            if let Some(open_br) = rest.rfind('[') {
-                let label = rest[open_br + 1..].to_owned();
-                let mut prefix = rest[..open_br].to_owned();
+/// Strips incomplete streaming link/URI tails so a partial `[Table 2](cite:ABCD`
+/// or bare `cite:ABCD1234#L1` never flashes on screen while streaming.
+/// Fenced code blocks are left untouched so `zinc-ui` JSON can keep its `cite:` addresses.
+pub fn trim_incomplete_streaming_cite(raw: &str) -> String {
+    trim_incomplete_streaming_cite_cow(raw).into_owned()
+}
+
+fn trim_incomplete_streaming_cite_cow(raw: &str) -> Cow<'_, str> {
+    if !raw.contains("cite:") && !raw.contains("](") {
+        return Cow::Borrowed(raw);
+    }
+
+    // Split by fenced code blocks so code fences (including `zinc-ui` JSON) are never altered.
+    let mut out = String::with_capacity(raw.len());
+    let mut prose = String::new();
+    let mut in_fence = false;
+    let mut fence_char = '`';
+    let mut fence_len = 0usize;
+
+    let flush_prose = |buf: &mut String, dst: &mut String, is_final: bool| {
+        if buf.is_empty() {
+            return;
+        }
+        let cleaned = trim_prose_cites(buf, is_final);
+        dst.push_str(&cleaned);
+        buf.clear();
+    };
+
+    for segment in raw.split_inclusive('\n') {
+        let stripped = strip_quote_prefix(segment.trim_end_matches(['\n', '\r']));
+        if let Some((ch, count)) = fence_marker(stripped) {
+            if !in_fence {
+                flush_prose(&mut prose, &mut out, false);
+                in_fence = true;
+                fence_char = ch;
+                fence_len = count;
+                out.push_str(segment);
+                continue;
+            }
+            if ch == fence_char
+                && count >= fence_len
+                && stripped[count..].bytes().all(|b| matches!(b, b' ' | b'\t'))
+            {
+                in_fence = false;
+                out.push_str(segment);
+                continue;
+            }
+        }
+        if in_fence {
+            out.push_str(segment);
+        } else {
+            prose.push_str(segment);
+        }
+    }
+    flush_prose(&mut prose, &mut out, true);
+    Cow::Owned(out)
+}
+
+fn trim_prose_cites(raw: &str, trim_tail: bool) -> String {
+    let mut s = raw.to_owned();
+
+    if trim_tail {
+        // Trim any unclosed `[...](cite:...` tail (no closing `)` yet).
+        if let Some(idx) = s.rfind("](cite:")
+            && !s[idx..].contains(')')
+        {
+            if let Some(open_br) = s[..idx].rfind('[') {
+                let label = s[open_br + 1..idx].to_owned();
+                let mut prefix = s[..open_br].to_owned();
                 if prefix.ends_with('(') {
                     prefix.pop();
                 }
                 s = format!("{prefix}{label}");
+            } else {
+                s.truncate(idx);
+            }
+        }
+
+        // Also trim any partial `](ci` / `](cit` / `](cite` tail immediately before completion.
+        for pat in ["](cite:", "](cite", "](cit", "](ci", "](c", "]("] {
+            if let Some(rest) = s.strip_suffix(pat) {
+                if let Some(open_br) = rest.rfind('[') {
+                    let label = rest[open_br + 1..].to_owned();
+                    let mut prefix = rest[..open_br].to_owned();
+                    if prefix.ends_with('(') {
+                        prefix.pop();
+                    }
+                    s = format!("{prefix}{label}");
+                    break;
+                }
+                s.truncate(s.len() - pat.len());
                 break;
             }
-            s.truncate(s.len() - pat.len());
-            break;
         }
     }
 
@@ -144,7 +256,7 @@ pub fn trim_incomplete_streaming_cite(raw: &str) -> String {
         while let Some(pos) = rest.find("cite:") {
             // Keep `cite:` when it is strictly inside a completed markdown link `](cite:...)`.
             if pos >= 2 && &rest[pos - 2..pos] == "](" && rest[pos..].contains(')') {
-                let close = rest[pos..].find(')').unwrap();
+                let close = rest[pos..].find(')').unwrap_or(0);
                 out.push_str(&rest[..pos + close + 1]);
                 rest = &rest[pos + close + 1..];
                 continue;
@@ -163,6 +275,259 @@ pub fn trim_incomplete_streaming_cite(raw: &str) -> String {
     s
 }
 
+/// Normalizes math delimiters before passing Markdown to `pulldown-cmark`:
+/// - Outside fenced code blocks, inline code spans, and link destinations:
+///   - `\( ... \)` becomes `$...$` (inline math).
+///   - `\[ ... \]` becomes `$$...$$` (display math).
+///   - Currency dollar signs such as `$10 to $20` or `$450 ($320–$610)` are escaped as `\$`
+///     so `pulldown-cmark` leaves them as plain text while still parsing real formulas.
+fn normalize_math_for_markdown(input: &str) -> Cow<'_, str> {
+    if !input.contains('$') && !input.contains("\\(") && !input.contains("\\[") {
+        return Cow::Borrowed(input);
+    }
+
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len() + 16);
+    let mut i = 0usize;
+    let mut at_line_start = true;
+    let mut in_fence = false;
+    let mut fence_char = '`';
+    let mut fence_len = 0usize;
+
+    while i < bytes.len() {
+        if at_line_start {
+            let line_end = input[i..]
+                .find('\n')
+                .map_or(bytes.len(), |rel| i + rel + 1);
+            let line_no_nl = input[i..line_end].trim_end_matches(['\n', '\r']);
+            let stripped = strip_quote_prefix(line_no_nl);
+            if let Some((ch, count)) = fence_marker(stripped) {
+                if !in_fence {
+                    in_fence = true;
+                    fence_char = ch;
+                    fence_len = count;
+                    out.push_str(&input[i..line_end]);
+                    i = line_end;
+                    at_line_start = true;
+                    continue;
+                }
+                if ch == fence_char
+                    && count >= fence_len
+                    && stripped[count..].bytes().all(|b| matches!(b, b' ' | b'\t'))
+                {
+                    in_fence = false;
+                    out.push_str(&input[i..line_end]);
+                    i = line_end;
+                    at_line_start = true;
+                    continue;
+                }
+            }
+            if in_fence {
+                out.push_str(&input[i..line_end]);
+                i = line_end;
+                at_line_start = true;
+                continue;
+            }
+        }
+
+        let b = bytes[i];
+        if b == b'\n' {
+            out.push('\n');
+            i += 1;
+            at_line_start = true;
+            continue;
+        }
+        at_line_start = false;
+
+        // Skip inline code spans (matching exact backtick run length).
+        if b == b'`' {
+            let ticks = bytes[i..].iter().take_while(|&&c| c == b'`').count();
+            if let Some(close_end) = find_code_span_end(bytes, i + ticks, ticks) {
+                out.push_str(&input[i..close_end]);
+                at_line_start = input[i..close_end].ends_with('\n');
+                i = close_end;
+            } else {
+                out.push_str(&input[i..i + ticks]);
+                i += ticks;
+            }
+            continue;
+        }
+
+        // Skip Markdown link destinations `](...)` so URLs stay untouched.
+        if b == b']' && bytes.get(i + 1) == Some(&b'(') {
+            if let Some(rel_close) = input[i + 2..].find(')') {
+                let dest = &input[i + 2..i + 2 + rel_close];
+                if !dest.contains('\n') {
+                    let end = i + 2 + rel_close + 1;
+                    out.push_str(&input[i..end]);
+                    i = end;
+                    continue;
+                }
+            }
+            out.push(']');
+            i += 1;
+            continue;
+        }
+
+        // Backslash escapes and `\( ... \)` / `\[ ... \]`.
+        if b == b'\\' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'\\' | b'$' => {
+                    out.push('\\');
+                    out.push(bytes[i + 1] as char);
+                    i += 2;
+                    continue;
+                }
+                b'(' => {
+                    if let Some(end) = find_bracket_math_end(input, i, b')', true) {
+                        let inner = input[i + 2..end - 2].trim();
+                        if !inner.is_empty() {
+                            out.push('$');
+                            push_escaped_bare_dollars(inner, &mut out);
+                            out.push('$');
+                            at_line_start = input[i..end].ends_with('\n');
+                            i = end;
+                            continue;
+                        }
+                    }
+                    out.push_str("\\(");
+                    i += 2;
+                    continue;
+                }
+                b'[' => {
+                    if let Some(end) = find_bracket_math_end(input, i, b']', false) {
+                        let inner = &input[i + 2..end - 2];
+                        if !inner.trim().is_empty() {
+                            out.push_str("$$");
+                            push_escaped_bare_dollars(inner, &mut out);
+                            out.push_str("$$");
+                            at_line_start = input[i..end].ends_with('\n');
+                            i = end;
+                            continue;
+                        }
+                    }
+                    out.push_str("\\[");
+                    i += 2;
+                    continue;
+                }
+                _ => {
+                    out.push('\\');
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+
+        // Dollar-delimited math (`$$...$$` or `$...$`) vs currency prices.
+        if b == b'$' {
+            if bytes.get(i + 1) == Some(&b'$') {
+                if let Some(end) = find_display_dollar_math_end(input, i) {
+                    out.push_str(&input[i..end]);
+                    at_line_start = input[i..end].ends_with('\n');
+                    i = end;
+                } else {
+                    out.push_str("$$");
+                    i += 2;
+                }
+                continue;
+            }
+            if let Some(end) = find_inline_dollar_math_end(input, i) {
+                out.push_str(&input[i..end]);
+                at_line_start = input[i..end].ends_with('\n');
+                i = end;
+            } else {
+                // Escape non-math dollar signs so `pulldown-cmark` keeps prices as plain text.
+                out.push_str("\\$");
+                i += 1;
+            }
+            continue;
+        }
+
+        // Copy full UTF-8 character safely.
+        let ch = input[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    Cow::Owned(out)
+}
+
+fn find_code_span_end(bytes: &[u8], mut i: usize, ticks: usize) -> Option<usize> {
+    while i < bytes.len() {
+        if bytes[i] == b'\n' && bytes.get(i + 1) == Some(&b'\n') {
+            return None;
+        }
+        if bytes[i] == b'`' {
+            let run = bytes[i..].iter().take_while(|&&c| c == b'`').count();
+            if run == ticks {
+                return Some(i + run);
+            }
+            i += run;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn push_escaped_bare_dollars(inner: &str, out: &mut String) {
+    let bytes = inner.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            out.push('\\');
+            let ch = inner[i + 1..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += 1 + ch.len_utf8();
+            continue;
+        }
+        if bytes[i] == b'$' {
+            out.push_str("\\$");
+            i += 1;
+            continue;
+        }
+        let ch = inner[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+}
+
+/// Checks whether a `pulldown-cmark` code block span has an explicit closing fence.
+fn is_code_block_closed(source: &str, range: Range<usize>, kind: &CodeBlockKind<'_>) -> bool {
+    if matches!(kind, CodeBlockKind::Indented) {
+        return true;
+    }
+    let Some(slice) = source.get(range) else {
+        return true;
+    };
+    let mut lines = slice.lines();
+    let Some(first) = lines.next() else {
+        return false;
+    };
+    let Some((open_ch, open_len)) = fence_marker(strip_quote_prefix(first)) else {
+        return true;
+    };
+    let mut last_non_empty: Option<&str> = None;
+    for line in lines {
+        if !line.trim().is_empty() {
+            last_non_empty = Some(line);
+        }
+    }
+    let Some(last) = last_non_empty else {
+        return false;
+    };
+    let stripped = strip_quote_prefix(last);
+    if let Some((close_ch, close_len)) = fence_marker(stripped) {
+        close_ch == open_ch
+            && close_len >= open_len
+            && stripped[close_len..]
+                .bytes()
+                .all(|b| matches!(b, b' ' | b'\t' | b'\r'))
+    } else {
+        false
+    }
+}
+
 /// Parses untrusted Markdown once into a safe block AST using `pulldown-cmark`.
 pub fn parse_safe_markdown_ast(
     raw: &str,
@@ -170,14 +535,18 @@ pub fn parse_safe_markdown_ast(
     blocked_images: &BlockedImageLog,
 ) -> Vec<MdBlock> {
     let cleaned = sanitize_display_text(raw, raw.len().saturating_add(16), true);
-    let stream_safe = trim_incomplete_streaming_cite(&cleaned);
+    let stream_safe = trim_incomplete_streaming_cite_cow(&cleaned);
+    let normalized = normalize_math_for_markdown(&stream_safe);
 
-    let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH;
-    let parser = Parser::new_ext(&stream_safe, options);
+    let options = Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_MATH;
+    let parser = Parser::new_ext(&normalized, options).into_offset_iter();
 
-    let mut builder = AstBuilder::new(trusted, blocked_images);
-    for event in parser {
-        builder.push(event);
+    let mut builder = AstBuilder::new(trusted, blocked_images, &normalized);
+    for (event, range) in parser {
+        builder.push(event, range);
     }
     builder.finish()
 }
@@ -189,14 +558,14 @@ pub fn ast_has_citations(blocks: &[MdBlock]) -> bool {
             inlines_have_citations(inl)
         }
         MdBlock::BlockQuote(inner) => ast_has_citations(inner),
-        MdBlock::List { items, .. } => items.iter().any(|it| ast_has_citations(it)),
-        MdBlock::Table { head, rows } => {
+        MdBlock::List { items, .. } => items.iter().any(|it| ast_has_citations(&it.blocks)),
+        MdBlock::Table { head, rows, .. } => {
             head.iter().any(|c| inlines_have_citations(c))
                 || rows
                     .iter()
                     .any(|r| r.iter().any(|c| inlines_have_citations(c)))
         }
-        MdBlock::CodeBlock { .. } | MdBlock::Rule => false,
+        MdBlock::CodeBlock { .. } | MdBlock::DisplayMath(_) | MdBlock::Rule => false,
     })
 }
 
@@ -206,8 +575,138 @@ fn inlines_have_citations(inlines: &[MdInline]) -> bool {
         MdInline::Strong(c) | MdInline::Emphasis(c) | MdInline::Strikethrough(c) => {
             inlines_have_citations(c)
         }
-        MdInline::Text(_) | MdInline::Code(_) | MdInline::SoftBreak | MdInline::HardBreak => false,
+        MdInline::Text(_)
+        | MdInline::Code(_)
+        | MdInline::InlineMath(_)
+        | MdInline::SoftBreak
+        | MdInline::HardBreak => false,
     })
+}
+
+/// Collects all unique trusted canonical citation URIs from parsed blocks, including
+/// Markdown citation links and finished `zinc-ui` widget blocks.
+pub fn extract_citation_uris(blocks: &[MdBlock], trusted: &TrustedCitations) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    collect_block_citations(blocks, trusted, &mut seen, &mut out);
+    out
+}
+
+/// Parses untrusted Markdown and returns all unique trusted canonical citation URIs
+/// referenced in prose, lists, tables, or finished `zinc-ui` widget blocks.
+pub fn collect_markdown_citation_uris(raw: &str, trusted: &TrustedCitations) -> Vec<String> {
+    let log = BlockedImageLog::new(0);
+    let blocks = parse_safe_markdown_ast(raw, trusted, &log);
+    extract_citation_uris(&blocks, trusted)
+}
+
+fn collect_block_citations(
+    blocks: &[MdBlock],
+    trusted: &TrustedCitations,
+    seen: &mut BTreeSet<String>,
+    out: &mut Vec<String>,
+) {
+    for block in blocks {
+        match block {
+            MdBlock::Paragraph(inlines) | MdBlock::Heading { inlines, .. } => {
+                collect_inline_citations(inlines, trusted, seen, out);
+            }
+            MdBlock::CodeBlock {
+                lang,
+                code,
+                closed: true,
+            } if is_widget_lang(lang.as_deref()) => {
+                for raw_uri in crate::widgets::citations(code) {
+                    if let Some(target) = parse_trusted_citation_uri(raw_uri.trim(), trusted) {
+                        let canon = target.canonical_uri();
+                        if seen.insert(canon.clone()) {
+                            out.push(canon);
+                        }
+                    }
+                }
+            }
+            MdBlock::BlockQuote(inner) => collect_block_citations(inner, trusted, seen, out),
+            MdBlock::List { items, .. } => {
+                for item in items {
+                    collect_block_citations(&item.blocks, trusted, seen, out);
+                }
+            }
+            MdBlock::Table { head, rows, .. } => {
+                for cell in head {
+                    collect_inline_citations(cell, trusted, seen, out);
+                }
+                for row in rows {
+                    for cell in row {
+                        collect_inline_citations(cell, trusted, seen, out);
+                    }
+                }
+            }
+            MdBlock::CodeBlock { .. } | MdBlock::DisplayMath(_) | MdBlock::Rule => {}
+        }
+    }
+}
+
+fn collect_inline_citations(
+    inlines: &[MdInline],
+    trusted: &TrustedCitations,
+    seen: &mut BTreeSet<String>,
+    out: &mut Vec<String>,
+) {
+    for inline in inlines {
+        match inline {
+            MdInline::Citation { target, .. } => {
+                if trusted.allows(target) {
+                    let canon = target.canonical_uri();
+                    if seen.insert(canon.clone()) {
+                        out.push(canon);
+                    }
+                }
+            }
+            MdInline::Strong(c) | MdInline::Emphasis(c) | MdInline::Strikethrough(c) => {
+                collect_inline_citations(c, trusted, seen, out);
+            }
+            MdInline::Text(_)
+            | MdInline::Code(_)
+            | MdInline::InlineMath(_)
+            | MdInline::SoftBreak
+            | MdInline::HardBreak => {}
+        }
+    }
+}
+
+fn is_mermaid_lang(lang: Option<&str>) -> bool {
+    lang.is_some_and(|l| l.eq_ignore_ascii_case("mermaid"))
+}
+
+fn is_widget_lang(lang: Option<&str>) -> bool {
+    lang.is_some_and(|l| l.eq_ignore_ascii_case("zinc-ui"))
+}
+
+fn fenced_source(lang: &str, code: &str) -> String {
+    let trimmed = code.trim_end_matches('\n');
+    let mut max_run = 0usize;
+    let mut run = 0usize;
+    for b in trimmed.bytes() {
+        if b == b'`' {
+            run += 1;
+            max_run = max_run.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    let fence = "`".repeat((max_run + 1).max(3));
+    format!("{fence}{lang}\n{trimmed}\n{fence}")
+}
+
+fn code_block_copy_text(lang: Option<&str>, code: &str) -> String {
+    if is_mermaid_lang(lang) {
+        fenced_source("mermaid", code)
+    } else if is_widget_lang(lang) {
+        crate::widgets::plain_text(code)
+            .unwrap_or_else(|| code.trim_end_matches('\n').to_owned())
+    } else {
+        code.trim_end_matches('\n').to_owned()
+    }
 }
 
 enum BlockFrame {
@@ -220,14 +719,19 @@ enum BlockFrame {
     CodeBlock {
         lang: Option<String>,
         code: String,
+        closed: bool,
     },
     BlockQuote(Vec<MdBlock>),
     List {
         ordered_start: Option<u64>,
-        items: Vec<Vec<MdBlock>>,
+        items: Vec<MdListItem>,
     },
-    ListItem(Vec<MdBlock>),
+    ListItem {
+        task: Option<bool>,
+        blocks: Vec<MdBlock>,
+    },
     Table {
+        alignments: Vec<TableAlign>,
         head: Vec<Vec<MdInline>>,
         rows: Vec<Vec<Vec<MdInline>>>,
         in_head: bool,
@@ -252,16 +756,18 @@ enum InlineFrame {
 struct AstBuilder<'a> {
     trusted: &'a TrustedCitations,
     blocked_images: &'a BlockedImageLog,
+    source: &'a str,
     blocks: Vec<BlockFrame>,
     inlines: Vec<InlineFrame>,
     blockquote_depth: usize,
 }
 
 impl<'a> AstBuilder<'a> {
-    fn new(trusted: &'a TrustedCitations, blocked_images: &'a BlockedImageLog) -> Self {
+    fn new(trusted: &'a TrustedCitations, blocked_images: &'a BlockedImageLog, source: &'a str) -> Self {
         Self {
             trusted,
             blocked_images,
+            source,
             blocks: vec![BlockFrame::Root(Vec::new())],
             inlines: Vec::new(),
             blockquote_depth: 0,
@@ -269,7 +775,7 @@ impl<'a> AstBuilder<'a> {
     }
 
     fn finish(mut self) -> Vec<MdBlock> {
-        // Close any unfinished frames cleanly (common while streaming!).
+        // Close any unfinished frames cleanly (common while streaming).
         while !self.inlines.is_empty() {
             self.close_inline_frame();
         }
@@ -310,7 +816,7 @@ impl<'a> AstBuilder<'a> {
                     v.push(node);
                     return;
                 }
-                BlockFrame::ListItem(items) => {
+                BlockFrame::ListItem { blocks: items, .. } => {
                     if let Some(MdBlock::Paragraph(v)) = items.last_mut() {
                         v.push(node);
                     } else {
@@ -332,7 +838,9 @@ impl<'a> AstBuilder<'a> {
     fn push_block(&mut self, block: MdBlock) {
         for frame in self.blocks.iter_mut().rev() {
             match frame {
-                BlockFrame::Root(v) | BlockFrame::BlockQuote(v) | BlockFrame::ListItem(v) => {
+                BlockFrame::Root(v)
+                | BlockFrame::BlockQuote(v)
+                | BlockFrame::ListItem { blocks: v, .. } => {
                     v.push(block);
                     return;
                 }
@@ -396,8 +904,8 @@ impl<'a> AstBuilder<'a> {
             BlockFrame::Heading { level, inlines } => {
                 self.push_block(MdBlock::Heading { level, inlines });
             }
-            BlockFrame::CodeBlock { lang, code } => {
-                self.push_block(MdBlock::CodeBlock { lang, code });
+            BlockFrame::CodeBlock { lang, code, closed } => {
+                self.push_block(MdBlock::CodeBlock { lang, code, closed });
             }
             BlockFrame::BlockQuote(children) => {
                 self.blockquote_depth = self.blockquote_depth.saturating_sub(1);
@@ -416,23 +924,33 @@ impl<'a> AstBuilder<'a> {
                     });
                 }
             }
-            BlockFrame::ListItem(item_blocks) => {
+            BlockFrame::ListItem { task, blocks } => {
                 if let Some(BlockFrame::List { items, .. }) = self.blocks.last_mut() {
-                    items.push(item_blocks);
+                    items.push(MdListItem { task, blocks });
                 } else {
-                    for b in item_blocks {
+                    for b in blocks {
                         self.push_block(b);
                     }
                 }
             }
-            BlockFrame::Table { head, rows, .. } => {
-                self.push_block(MdBlock::Table { head, rows });
+            BlockFrame::Table {
+                alignments,
+                head,
+                rows,
+                ..
+            } => {
+                self.push_block(MdBlock::Table {
+                    alignments,
+                    head,
+                    rows,
+                });
             }
             BlockFrame::TableRow(cells) => {
                 if let Some(BlockFrame::Table {
                     head,
                     rows,
                     in_head,
+                    ..
                 }) = self.blocks.last_mut()
                 {
                     if *in_head {
@@ -450,7 +968,7 @@ impl<'a> AstBuilder<'a> {
         }
     }
 
-    fn push(&mut self, event: Event<'_>) {
+    fn push(&mut self, event: Event<'_>, range: Range<usize>) {
         match event {
             Event::Start(tag) => match tag {
                 Tag::Paragraph => self.blocks.push(BlockFrame::Paragraph(Vec::new())),
@@ -465,24 +983,30 @@ impl<'a> AstBuilder<'a> {
                     }
                 }
                 Tag::CodeBlock(kind) => {
+                    let closed = is_code_block_closed(self.source, range, &kind);
                     let lang = match kind {
-                        pulldown_cmark::CodeBlockKind::Fenced(info) => {
+                        CodeBlockKind::Fenced(info) => {
                             let first = info.split_whitespace().next().unwrap_or("");
                             (!first.is_empty()).then(|| first.to_owned())
                         }
-                        pulldown_cmark::CodeBlockKind::Indented => None,
+                        CodeBlockKind::Indented => None,
                     };
                     self.blocks.push(BlockFrame::CodeBlock {
                         lang,
                         code: String::new(),
+                        closed,
                     });
                 }
                 Tag::List(start) => self.blocks.push(BlockFrame::List {
                     ordered_start: start,
                     items: Vec::new(),
                 }),
-                Tag::Item => self.blocks.push(BlockFrame::ListItem(Vec::new())),
-                Tag::Table(_) => self.blocks.push(BlockFrame::Table {
+                Tag::Item => self.blocks.push(BlockFrame::ListItem {
+                    task: None,
+                    blocks: Vec::new(),
+                }),
+                Tag::Table(aligns) => self.blocks.push(BlockFrame::Table {
+                    alignments: aligns.into_iter().map(TableAlign::from).collect(),
                     head: Vec::new(),
                     rows: Vec::new(),
                     in_head: false,
@@ -537,15 +1061,14 @@ impl<'a> AstBuilder<'a> {
                         *in_head = false;
                     }
                 }
-                TagEnd::BlockQuote(_) => {
+                TagEnd::BlockQuote(_)
                     if self.blockquote_depth > 0
                         && self
                             .blocks
                             .iter()
-                            .any(|f| matches!(f, BlockFrame::BlockQuote(_)))
-                    {
-                        self.close_block_frame();
-                    }
+                            .any(|f| matches!(f, BlockFrame::BlockQuote(_))) =>
+                {
+                    self.close_block_frame();
                 }
                 _ => {}
             },
@@ -566,14 +1089,58 @@ impl<'a> AstBuilder<'a> {
             }
             Event::HardBreak => self.push_inline(MdInline::HardBreak),
             Event::Rule => self.push_block(MdBlock::Rule),
-            // Block all raw HTML & inline HTML completely.
-            Event::Html(_)
-            | Event::InlineHtml(_)
-            | Event::TaskListMarker(_)
-            | Event::FootnoteReference(_) => {}
-            Event::InlineMath(m) | Event::DisplayMath(m) => {
-                self.push_inline(MdInline::Code(m.into_string()));
+            Event::TaskListMarker(checked) => {
+                for frame in self.blocks.iter_mut().rev() {
+                    if let BlockFrame::ListItem { task, .. } = frame {
+                        if task.is_none() {
+                            *task = Some(checked);
+                        }
+                        break;
+                    }
+                }
             }
+            Event::InlineMath(m) => {
+                let tex = m.trim();
+                if !tex.is_empty() {
+                    self.push_inline(MdInline::InlineMath(tex.to_owned()));
+                }
+            }
+            Event::DisplayMath(m) => {
+                let tex = m.trim();
+                if tex.is_empty() {
+                    return;
+                }
+                // Lift display math out of paragraphs into a standalone block when not inside
+                // a heading, table cell, or inline styling span.
+                if self.inlines.is_empty() {
+                    if let Some(BlockFrame::Paragraph(inlines)) = self.blocks.last_mut() {
+                        let leading = std::mem::take(inlines);
+                        let para = self.blocks.pop();
+                        if !leading.is_empty() {
+                            self.push_block(MdBlock::Paragraph(leading));
+                        }
+                        self.push_block(MdBlock::DisplayMath(tex.to_owned()));
+                        if let Some(p) = para {
+                            self.blocks.push(p);
+                        }
+                        return;
+                    }
+                    if matches!(
+                        self.blocks.last(),
+                        Some(
+                            BlockFrame::Root(_)
+                                | BlockFrame::BlockQuote(_)
+                                | BlockFrame::ListItem { .. }
+                        )
+                    ) {
+                        self.push_block(MdBlock::DisplayMath(tex.to_owned()));
+                        return;
+                    }
+                }
+                self.push_inline(MdInline::InlineMath(tex.to_owned()));
+            }
+            // Block all raw HTML & inline HTML completely.
+            Event::Html(_) | Event::InlineHtml(_) | Event::FootnoteReference(_) => {}
         }
     }
 }
@@ -589,11 +1156,26 @@ fn heading_level_num(level: HeadingLevel) -> u8 {
     }
 }
 
+fn heading_scale(level: u8) -> f32 {
+    match level {
+        1 => 1.55,
+        2 => 1.35,
+        3 => 1.18,
+        4 => 1.06,
+        _ => 1.0,
+    }
+}
+
 fn flatten_inlines_text(inlines: &[MdInline]) -> String {
     let mut out = String::new();
     for item in inlines {
         match item {
             MdInline::Text(t) | MdInline::Code(t) => out.push_str(t),
+            MdInline::InlineMath(tex) => {
+                out.push('$');
+                out.push_str(tex);
+                out.push('$');
+            }
             MdInline::Strong(c) | MdInline::Emphasis(c) | MdInline::Strikethrough(c) => {
                 out.push_str(&flatten_inlines_text(c));
             }
@@ -605,15 +1187,22 @@ fn flatten_inlines_text(inlines: &[MdInline]) -> String {
     out
 }
 
-/// Shared click/preview state threaded into rendered citation chips.
+/// Callback invoked when a trusted citation chip is activated.
+pub type CitationHandler = Arc<dyn Fn(SafeCitationTarget, &mut App)>;
+
+/// Shared click, preview, and widget state threaded into rendered assistant Markdown.
 pub struct RichRenderCtx<'a> {
     pub id_prefix: &'a str,
     pub rev: u64,
+    pub rem_size: Pixels,
+    pub streaming: bool,
     pub trusted: &'a Arc<TrustedCitations>,
     pub citation_previews: &'a Arc<BTreeMap<String, CitationPreview>>,
     pub next_seq: &'a Arc<AtomicU64>,
     pub event_sink: &'a Option<SidebarEventSink>,
     pub queued_events: &'a Arc<Mutex<Vec<ChatControllerEnvelope>>>,
+    pub on_citation: Option<CitationHandler>,
+    pub widget_host: Option<WidgetHost>,
     pub counter: usize,
     /// The selectable text, filled in reading order as the message is drawn.
     pub(crate) pieces: Vec<Piece>,
@@ -660,7 +1249,7 @@ impl RichRenderCtx<'_> {
             .child(styled.with_highlights(highlight))
     }
 
-    /// A chip or a code block, selected whole and copied as `text`.
+    /// A chip, formula, diagram, widget, or code block, selected whole and copied as `text`.
     fn whole(&mut self, text: String, sep: &str, element: AnyElement, cx: &App) -> Div {
         let selection = cx.theme().colors.selection;
         let bounds = Rc::new(Cell::new(Default::default()));
@@ -716,15 +1305,34 @@ fn citation_text(
     }
 }
 
-fn list_marker(ordered_start: Option<u64>, ix: usize) -> String {
+fn list_bullet(depth: usize) -> &'static str {
+    match depth {
+        0 => "•",
+        1 => "◦",
+        _ => "▪",
+    }
+}
+
+fn list_marker(ordered_start: Option<u64>, ix: usize, depth: usize) -> String {
     match ordered_start {
         Some(start) => format!("{}.", start + ix as u64),
-        None => "•".to_owned(),
+        None => list_bullet(depth).to_owned(),
+    }
+}
+
+fn list_copy_lead(ordered_start: Option<u64>, task: Option<bool>, ix: usize, depth: usize) -> String {
+    let indent = "  ".repeat(depth);
+    match (task, ordered_start) {
+        (Some(true), _) => format!("\n{indent}[x] "),
+        (Some(false), _) => format!("\n{indent}[ ] "),
+        (None, Some(start)) => format!("\n{indent}{}. ", start + ix as u64),
+        (None, None) => format!("\n{indent}- "),
     }
 }
 
 /// The message as readable text: what selecting all of it in the chat copies. Citations read as
-/// their labels, never as `cite:` addresses.
+/// their labels, formulas as LaTeX with dollar signs, diagrams as fenced source, and widgets as
+/// their plain-text summary.
 pub(crate) fn plain_text(
     blocks: &[MdBlock],
     trusted: &TrustedCitations,
@@ -753,7 +1361,13 @@ pub(crate) fn plain_text(
                         sep = "\n";
                         continue;
                     }
-                    FlowToken::Code(text) | FlowToken::Word { text, .. } => self.push(&text, sep),
+                    FlowToken::Code { text, .. } | FlowToken::Word { text, .. } => {
+                        self.push(&text, sep)
+                    }
+                    FlowToken::InlineMath { tex, .. } => {
+                        let text = format!("${tex}$");
+                        self.push(&text, sep);
+                    }
                     FlowToken::Citation {
                         target,
                         label,
@@ -761,35 +1375,46 @@ pub(crate) fn plain_text(
                     } => {
                         let text = citation_text(self.trusted, self.previews, &target, &label);
                         self.push(&text, sep);
-                        self.push(&trailing_punct, "");
+                        if !trailing_punct.is_empty() {
+                            self.push(&trailing_punct, "");
+                        }
                     }
                 }
                 sep = if space_after { " " } else { "" };
             }
         }
 
-        fn block(&mut self, block: &MdBlock) {
+        fn block(&mut self, block: &MdBlock, list_depth: usize) {
             match block {
                 MdBlock::Paragraph(inlines) | MdBlock::Heading { inlines, .. } => {
                     separate(&mut self.lead);
                     self.inlines(inlines);
                 }
-                MdBlock::CodeBlock { code, .. } => {
+                MdBlock::CodeBlock { lang, code, .. } => {
                     separate(&mut self.lead);
-                    self.push(code.trim_end_matches('\n'), "");
+                    let copy = code_block_copy_text(lang.as_deref(), code);
+                    self.push(&copy, "");
                 }
-                MdBlock::BlockQuote(inner) => inner.iter().for_each(|b| self.block(b)),
+                MdBlock::DisplayMath(tex) => {
+                    separate(&mut self.lead);
+                    let copy = format!("$$\n{tex}\n$$");
+                    self.push(&copy, "");
+                }
+                MdBlock::BlockQuote(inner) => {
+                    inner.iter().for_each(|b| self.block(b, list_depth));
+                }
                 MdBlock::List {
                     ordered_start,
                     items,
                 } => {
                     for (ix, item) in items.iter().enumerate() {
-                        let marker = list_marker(*ordered_start, ix);
-                        self.lead = format!("\n{} ", if marker == "•" { "-" } else { &marker });
-                        item.iter().for_each(|b| self.block(b));
+                        self.lead = list_copy_lead(*ordered_start, item.task, ix, list_depth);
+                        item.blocks
+                            .iter()
+                            .for_each(|b| self.block(b, list_depth + 1));
                     }
                 }
-                MdBlock::Table { head, rows } => {
+                MdBlock::Table { head, rows, .. } => {
                     self.lead = "\n\n".to_owned();
                     let head = (!head.is_empty()).then_some(head);
                     for (r, row) in head.into_iter().chain(rows).enumerate() {
@@ -814,7 +1439,7 @@ pub(crate) fn plain_text(
         trusted,
         previews,
     };
-    blocks.iter().for_each(|b| plain.block(b));
+    blocks.iter().for_each(|b| plain.block(b, 0));
     plain.out
 }
 
@@ -825,9 +1450,7 @@ fn flow_tokens(inlines: &[MdInline], bold: bool) -> impl Iterator<Item = (FlowTo
     let mut tokens = normalize_flow_tokens(raw).into_iter().peekable();
     std::iter::from_fn(move || {
         let token = tokens.next()?;
-        let space_after = tokens
-            .peek()
-            .is_some_and(|next| !matches!(next, FlowToken::Word { glued: true, .. }));
+        let space_after = tokens.peek().is_some_and(|next| !next.is_glued());
         Some((token, space_after))
     })
 }
@@ -842,13 +1465,31 @@ enum FlowToken {
         /// No space before it in the source, as the comma in `**bold**,`.
         glued: bool,
     },
-    Code(String),
+    Code {
+        text: String,
+        glued: bool,
+    },
+    InlineMath {
+        tex: String,
+        glued: bool,
+    },
     Citation {
         target: SafeCitationTarget,
         label: String,
         trailing_punct: String,
     },
     Break,
+}
+
+impl FlowToken {
+    fn is_glued(&self) -> bool {
+        match self {
+            Self::Word { glued, .. }
+            | Self::Code { glued, .. }
+            | Self::InlineMath { glued, .. } => *glued,
+            Self::Citation { .. } | Self::Break => false,
+        }
+    }
 }
 
 /// `space` says whether a space stands before the next token.
@@ -881,8 +1522,16 @@ fn flatten_for_flow(
             MdInline::Emphasis(c) => flatten_for_flow(c, bold, true, strike, space, out),
             MdInline::Strikethrough(c) => flatten_for_flow(c, bold, italic, true, space, out),
             MdInline::Code(code) => {
-                out.push(FlowToken::Code(code.clone()));
-                *space = false;
+                out.push(FlowToken::Code {
+                    text: code.clone(),
+                    glued: !std::mem::replace(space, false),
+                });
+            }
+            MdInline::InlineMath(tex) => {
+                out.push(FlowToken::InlineMath {
+                    tex: tex.clone(),
+                    glued: !std::mem::replace(space, false),
+                });
             }
             MdInline::Citation { target, label } => {
                 out.push(FlowToken::Citation {
@@ -975,61 +1624,198 @@ fn normalize_flow_tokens(mut tokens: Vec<FlowToken>) -> Vec<FlowToken> {
     out
 }
 
-/// Renders a citation-bearing Markdown AST with full structure and inline chips.
+/// Renders an assistant Markdown AST with full structure, formulas, diagrams, widgets, and chips.
 pub fn render_safe_markdown_ast(
     blocks: &[MdBlock],
     ctx: &mut RichRenderCtx<'_>,
     cx: &App,
 ) -> AnyElement {
-    let mut col = div().w_full().min_w_0().flex().flex_col().gap(px(8.));
-    for block in blocks {
-        col = col.child(render_block(block, ctx, cx));
+    let fg = cx.theme().colors.fg;
+    let mut col = div().w_full().min_w_0().flex().flex_col().gap(px(10.));
+    for (ix, block) in blocks.iter().enumerate() {
+        col = col.child(render_block(block, fg, 0, ix == 0, ctx, cx));
     }
     col.into_any_element()
 }
 
-fn render_block(block: &MdBlock, ctx: &mut RichRenderCtx<'_>, cx: &App) -> AnyElement {
+fn render_streaming_placeholder(id: SharedString, label: &'static str, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let colors = theme.colors.clone();
+    div()
+        .id(id)
+        .role(Role::Status)
+        .aria_label(label)
+        .w_full()
+        .min_w_0()
+        .px(px(10.))
+        .py(px(8.))
+        .rounded(theme.radius(Radius::Md))
+        .border_1()
+        .border_color(colors.border)
+        .bg(colors.sunken)
+        .text_size(theme.text_size(TextSize::Xs))
+        .text_color(colors.fg_muted)
+        .child(label)
+        .into_any_element()
+}
+
+fn render_block(
+    block: &MdBlock,
+    text_color: gpui::Hsla,
+    list_depth: usize,
+    is_first: bool,
+    ctx: &mut RichRenderCtx<'_>,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let colors = theme.colors.clone();
+    let base_rem = theme.text_size(TextSize::Sm);
+    let base_px = base_rem.to_pixels(ctx.rem_size);
     match block {
         MdBlock::Paragraph(inlines) => {
             separate(&mut ctx.lead);
-            render_inlines(inlines, TextSize::Sm, false, colors.fg, ctx, cx)
+            render_inlines(
+                inlines,
+                base_px,
+                base_px * BODY_LINE_HEIGHT,
+                false,
+                text_color,
+                TableAlign::None,
+                ctx,
+                cx,
+            )
         }
         MdBlock::Heading { level, inlines } => {
-            let size = match level {
-                1 | 2 => TextSize::Md,
-                _ => TextSize::Sm,
+            let size_px = base_px * heading_scale(*level);
+            let line_px = size_px * 1.3;
+            let color = if *level >= 6 {
+                colors.fg_muted
+            } else {
+                text_color
+            };
+            let top_pad = if is_first {
+                px(0.)
+            } else {
+                match level {
+                    1 => px(6.),
+                    2 => px(5.),
+                    3 => px(4.),
+                    4 => px(2.),
+                    _ => px(0.),
+                }
             };
             separate(&mut ctx.lead);
-            render_inlines(inlines, size, true, colors.fg, ctx, cx)
+            div()
+                .w_full()
+                .min_w_0()
+                .pt(top_pad)
+                .child(render_inlines(
+                    inlines,
+                    size_px,
+                    line_px,
+                    true,
+                    color,
+                    TableAlign::None,
+                    ctx,
+                    cx,
+                ))
+                .into_any_element()
         }
-        MdBlock::CodeBlock { lang, code } => {
+        MdBlock::DisplayMath(tex) => {
+            ctx.counter += 1;
+            let id = SharedString::from(format!("{}-math-{}", ctx.id_prefix, ctx.counter));
+            let copy = format!("$$\n{tex}\n$$");
+            let rendered = if let Some(el) = crate::math::display(id.clone(), tex, text_color, cx) {
+                on_axis(div().id(SharedString::from(format!("{id}-scroll"))))
+                    .w_full()
+                    .min_w_0()
+                    .overflow_x_scroll()
+                    .py(px(4.))
+                    .flex()
+                    .justify_center()
+                    .child(el)
+                    .into_any_element()
+            } else {
+                on_axis(div().id(SharedString::from(format!("{id}-fallback"))))
+                    .role(Role::Math)
+                    .aria_label(tex.clone())
+                    .w_full()
+                    .min_w_0()
+                    .overflow_x_scroll()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(theme.radius(Radius::Md))
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.sunken)
+                    .font_family(theme.mono_family.clone())
+                    .text_size(theme.text_size(TextSize::Xs))
+                    .line_height(relative(1.5))
+                    .text_color(colors.fg_muted)
+                    .whitespace_nowrap()
+                    .child(tex.clone())
+                    .into_any_element()
+            };
+            separate(&mut ctx.lead);
+            ctx.whole(copy, "", rendered, cx)
+                .w_full()
+                .into_any_element()
+        }
+        MdBlock::CodeBlock { lang, code, closed } => {
             ctx.counter += 1;
             let id = SharedString::from(format!("{}-cb-{}", ctx.id_prefix, ctx.counter));
+            let copy = code_block_copy_text(lang.as_deref(), code);
+            separate(&mut ctx.lead);
+
+            if is_mermaid_lang(lang.as_deref()) {
+                if !*closed && ctx.streaming {
+                    let placeholder = render_streaming_placeholder(id, "Drawing a diagram…", cx);
+                    return ctx.whole(copy, "", placeholder, cx).w_full().into_any_element();
+                }
+                if *closed
+                    && let Some(drawn) = crate::diagram::diagram(id.clone(), code, cx)
+                {
+                    return ctx.whole(copy, "", drawn, cx).w_full().into_any_element();
+                }
+            } else if is_widget_lang(lang.as_deref()) {
+                if !*closed && ctx.streaming {
+                    let placeholder = render_streaming_placeholder(id, "Preparing a view…", cx);
+                    return ctx.whole(copy, "", placeholder, cx).w_full().into_any_element();
+                }
+                if *closed
+                    && let Some(host) = &ctx.widget_host
+                    && let Some(drawn) = crate::widgets::widget(id.clone(), code, host, cx)
+                {
+                    return ctx.whole(copy, "", drawn, cx).w_full().into_any_element();
+                }
+            }
+
             let cb = CodeBlock::new(id, code.clone());
             let cb = match lang {
                 Some(l) => cb.language(l.clone()),
                 None => cb,
             };
-            separate(&mut ctx.lead);
-            ctx.whole(
-                code.trim_end_matches('\n').to_owned(),
-                "",
-                cb.into_any_element(),
-                cx,
-            )
-            .w_full()
-            .into_any_element()
+            ctx.whole(copy, "", cb.into_any_element(), cx)
+                .w_full()
+                .into_any_element()
         }
         MdBlock::BlockQuote(inner) => {
             let mut body = div().flex_1().min_w_0().flex().flex_col().gap(px(6.));
-            for b in inner {
-                body = body.child(render_block(b, ctx, cx));
+            for (ix, b) in inner.iter().enumerate() {
+                body = body.child(render_block(
+                    b,
+                    colors.fg_muted,
+                    list_depth,
+                    ix == 0,
+                    ctx,
+                    cx,
+                ));
             }
             div()
                 .w_full()
-                .pl(px(10.))
+                .min_w_0()
+                .pl(px(12.))
+                .py(px(2.))
                 .border_l_2()
                 .border_color(colors.border_strong)
                 .text_color(colors.fg_muted)
@@ -1040,13 +1826,65 @@ fn render_block(block: &MdBlock, ctx: &mut RichRenderCtx<'_>, cx: &App) -> AnyEl
             ordered_start,
             items,
         } => {
+            let line_h = base_px * BODY_LINE_HEIGHT;
             let mut list_el = div().w_full().min_w_0().flex().flex_col().gap(px(4.));
-            for (ix, item_blocks) in items.iter().enumerate() {
-                let marker = list_marker(*ordered_start, ix);
-                ctx.lead = format!("\n{} ", if marker == "•" { "-" } else { &marker });
+            for (ix, item) in items.iter().enumerate() {
+                ctx.lead = list_copy_lead(*ordered_start, item.task, ix, list_depth);
+                let item_color = if item.task == Some(true) {
+                    colors.fg_muted
+                } else {
+                    text_color
+                };
+                let marker_el: AnyElement = match item.task {
+                    Some(done) => {
+                        ctx.counter += 1;
+                        div()
+                            .id(SharedString::from(format!(
+                                "{}-task-{}",
+                                ctx.id_prefix, ctx.counter
+                            )))
+                            .h(line_h)
+                            .flex()
+                            .items_center()
+                            .role(Role::CheckBox)
+                            .aria_label(if done { "Completed item" } else { "Open item" })
+                            .child(
+                                Icon::new(if done {
+                                    IconName::SquareCheck
+                                } else {
+                                    IconName::Square
+                                })
+                                .size(IconSize::Sm)
+                                .color(if done {
+                                    colors.accent
+                                } else {
+                                    colors.fg_subtle
+                                }),
+                            )
+                            .into_any_element()
+                    }
+                    None => {
+                        let marker = list_marker(*ordered_start, ix, list_depth);
+                        div()
+                            .h(line_h)
+                            .flex()
+                            .items_center()
+                            .text_size(base_px)
+                            .text_color(colors.fg_muted)
+                            .child(marker)
+                            .into_any_element()
+                    }
+                };
                 let mut item_body = div().flex_1().min_w_0().flex().flex_col().gap(px(4.));
-                for b in item_blocks {
-                    item_body = item_body.child(render_block(b, ctx, cx));
+                for (b_ix, b) in item.blocks.iter().enumerate() {
+                    item_body = item_body.child(render_block(
+                        b,
+                        item_color,
+                        list_depth + 1,
+                        b_ix == 0,
+                        ctx,
+                        cx,
+                    ));
                 }
                 list_el = list_el.child(
                     div()
@@ -1056,30 +1894,37 @@ fn render_block(block: &MdBlock, ctx: &mut RichRenderCtx<'_>, cx: &App) -> AnyEl
                         .flex_row()
                         .items_start()
                         .gap(px(6.))
-                        .pl(px(6.))
+                        .pl(px(4.))
                         .child(
                             div()
                                 .flex_none()
-                                .min_w(px(12.))
-                                .text_size(theme.text_size(TextSize::Sm))
-                                .text_color(colors.fg_muted)
-                                .child(marker),
+                                .min_w(px(16.))
+                                .flex()
+                                .justify_end()
+                                .child(marker_el),
                         )
                         .child(item_body),
                 );
             }
             list_el.into_any_element()
         }
-        MdBlock::Table { head, rows } => {
-            let mut table = div()
-                .w_full()
-                .min_w_0()
-                .rounded(theme.radius(Radius::Md))
-                .border_1()
-                .border_color(colors.border)
-                .overflow_hidden()
-                .flex()
-                .flex_col();
+        MdBlock::Table {
+            alignments,
+            head,
+            rows,
+        } => {
+            ctx.counter += 1;
+            let table_id = SharedString::from(format!("{}-tbl-{}", ctx.id_prefix, ctx.counter));
+            let col_count = head
+                .len()
+                .max(rows.iter().map(Vec::len).max().unwrap_or(0))
+                .max(1);
+            let cell_min_w = if col_count >= 4 { px(76.) } else { px(64.) };
+            let cell_size_px = theme.text_size(TextSize::Xs).to_pixels(ctx.rem_size);
+            let cell_line_px = cell_size_px * 1.45;
+            let empty_cell: Vec<MdInline> = Vec::new();
+
+            let mut inner = div().min_w_full().flex().flex_col();
             ctx.lead = "\n\n".to_owned();
             if !head.is_empty() {
                 let mut header_row = div()
@@ -1089,20 +1934,31 @@ fn render_block(block: &MdBlock, ctx: &mut RichRenderCtx<'_>, cx: &App) -> AnyEl
                     .bg(colors.sunken)
                     .border_b_1()
                     .border_color(colors.border);
-                for (c, cell) in head.iter().enumerate() {
+                for c in 0..col_count {
                     if c > 0 {
                         ctx.lead.push('\t');
                     }
+                    let cell = head.get(c).unwrap_or(&empty_cell);
+                    let align = alignments.get(c).copied().unwrap_or(TableAlign::None);
                     header_row = header_row.child(
                         div()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(cell_min_w)
                             .px(px(8.))
                             .py(px(5.))
-                            .child(render_inlines(cell, TextSize::Xs, true, colors.fg, ctx, cx)),
+                            .child(render_inlines(
+                                cell,
+                                cell_size_px,
+                                cell_line_px,
+                                true,
+                                colors.fg,
+                                align,
+                                ctx,
+                                cx,
+                            )),
                     );
                 }
-                table = table.child(header_row);
+                inner = inner.child(header_row);
             }
             for (r_ix, row) in rows.iter().enumerate() {
                 let mut row_el = div()
@@ -1113,31 +1969,65 @@ fn render_block(block: &MdBlock, ctx: &mut RichRenderCtx<'_>, cx: &App) -> AnyEl
                 if r_ix > 0 || !head.is_empty() {
                     ctx.lead.push('\n');
                 }
-                for (c, cell) in row.iter().enumerate() {
+                for c in 0..col_count {
                     if c > 0 {
                         ctx.lead.push('\t');
                     }
-                    row_el = row_el.child(div().flex_1().min_w_0().px(px(8.)).py(px(5.)).child(
-                        render_inlines(cell, TextSize::Xs, false, colors.fg, ctx, cx),
-                    ));
+                    let cell = row.get(c).unwrap_or(&empty_cell);
+                    let align = alignments.get(c).copied().unwrap_or(TableAlign::None);
+                    row_el = row_el.child(
+                        div()
+                            .flex_1()
+                            .min_w(cell_min_w)
+                            .px(px(8.))
+                            .py(px(5.))
+                            .child(render_inlines(
+                                cell,
+                                cell_size_px,
+                                cell_line_px,
+                                false,
+                                text_color,
+                                align,
+                                ctx,
+                                cx,
+                            )),
+                    );
                 }
-                table = table.child(row_el);
+                inner = inner.child(row_el);
             }
-            table.into_any_element()
+            div()
+                .w_full()
+                .min_w_0()
+                .rounded(theme.radius(Radius::Md))
+                .border_1()
+                .border_color(colors.border)
+                .overflow_hidden()
+                .child(
+                    on_axis(div().id(table_id))
+                        .w_full()
+                        .min_w_0()
+                        .overflow_x_scroll()
+                        .child(inner),
+                )
+                .into_any_element()
         }
         MdBlock::Rule => div()
             .w_full()
+            .my(px(4.))
             .h(px(1.))
-            .bg(colors.border)
+            .bg(colors.border_strong)
             .into_any_element(),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_inlines(
     inlines: &[MdInline],
-    size: TextSize,
+    text_size: Pixels,
+    line_height: Pixels,
     base_bold: bool,
     base_color: gpui::Hsla,
+    align: TableAlign,
     ctx: &mut RichRenderCtx<'_>,
     cx: &App,
 ) -> AnyElement {
@@ -1151,6 +2041,8 @@ fn render_inlines(
         .flex_row()
         .flex_wrap()
         .items_center()
+        .when(align == TableAlign::Center, |e| e.justify_center())
+        .when(align == TableAlign::Right, |e| e.justify_end())
         .gap_x(px(0.))
         .gap_y(px(2.));
 
@@ -1167,7 +2059,7 @@ fn render_inlines(
             FlowToken::Break => {
                 row = row.child(div().w_full().h(px(0.)));
             }
-            FlowToken::Code(code) => {
+            FlowToken::Code { text: code, .. } => {
                 row = row.child(
                     div()
                         .when(space_after, |e| e.mr(px(4.)))
@@ -1175,9 +2067,38 @@ fn render_inlines(
                         .py(px(0.5))
                         .rounded(theme.radius(Radius::Sm))
                         .bg(colors.sunken)
+                        .font_family(theme.mono_family.clone())
                         .text_size(theme.text_size(TextSize::Xs))
                         .text_color(colors.fg)
                         .child(ctx.run(code, sep, cx)),
+                );
+            }
+            FlowToken::InlineMath { tex, .. } => {
+                ctx.counter += 1;
+                let id = SharedString::from(format!("{}-imath-{}", ctx.id_prefix, ctx.counter));
+                let copy = format!("${tex}$");
+                let math_el = if let Some(el) =
+                    crate::math::inline(id.clone(), &tex, text_size, line_height, base_color, cx)
+                {
+                    el
+                } else {
+                    div()
+                        .id(SharedString::from(format!("{id}-fallback")))
+                        .role(Role::Math)
+                        .aria_label(tex.clone())
+                        .px(px(4.))
+                        .py(px(0.5))
+                        .rounded(theme.radius(Radius::Sm))
+                        .bg(colors.sunken)
+                        .font_family(theme.mono_family.clone())
+                        .text_size(theme.text_size(TextSize::Xs))
+                        .text_color(colors.fg_muted)
+                        .child(tex)
+                        .into_any_element()
+                };
+                row = row.child(
+                    ctx.whole(copy, sep, math_el, cx)
+                        .when(space_after, |e| e.mr(px(3.5))),
                 );
             }
             FlowToken::Word {
@@ -1190,7 +2111,8 @@ fn render_inlines(
                 row = row.child(
                     div()
                         .when(space_after, |e| e.pr(px(3.5)))
-                        .text_size(theme.text_size(size))
+                        .text_size(text_size)
+                        .line_height(line_height)
                         .text_color(base_color)
                         .when(bold, |e| e.font_weight(FontWeight::BOLD))
                         .when(italic, |e| e.italic())
@@ -1211,17 +2133,22 @@ fn render_inlines(
                 {
                     let chip_id =
                         SharedString::from(format!("{}-cite-{}", ctx.id_prefix, ctx.counter));
-                    render_citation_chip(
-                        chip_id,
-                        target,
-                        preview.clone(),
-                        ctx.rev,
-                        ctx.next_seq.clone(),
-                        ctx.event_sink.clone(),
-                        ctx.queued_events.clone(),
-                        cx,
-                    )
-                    .into_any_element()
+                    if let Some(on_cite) = ctx.on_citation.clone() {
+                        render_citation_chip_with_handler(chip_id, target, preview.clone(), on_cite, cx)
+                            .into_any_element()
+                    } else {
+                        render_citation_chip(
+                            chip_id,
+                            target,
+                            preview.clone(),
+                            ctx.rev,
+                            ctx.next_seq.clone(),
+                            ctx.event_sink.clone(),
+                            ctx.queued_events.clone(),
+                            cx,
+                        )
+                        .into_any_element()
+                    }
                 } else {
                     let shown = sanitize_display_text(&label, 48, false);
                     div()
@@ -1229,7 +2156,8 @@ fn render_inlines(
                             "{}-cite-unresolved-{}",
                             ctx.id_prefix, ctx.counter
                         )))
-                        .text_size(theme.text_size(size))
+                        .text_size(text_size)
+                        .line_height(line_height)
                         .text_color(colors.fg_subtle)
                         .tooltip(Tooltip::text("Not found in this paper"))
                         .child(shown)
@@ -1238,7 +2166,8 @@ fn render_inlines(
                 let chip_el = ctx.whole(read_as, sep, chip_el, cx);
                 let punct = (!trailing_punct.is_empty()).then(|| {
                     ctx.run(trailing_punct, "", cx)
-                        .text_size(theme.text_size(size))
+                        .text_size(text_size)
+                        .line_height(line_height)
                         .text_color(base_color)
                 });
                 row = row.child(
@@ -1258,37 +2187,6 @@ fn render_inlines(
     row.into_any_element()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn styled_text_keeps_the_spaces_of_the_source() {
-        let text = |t: &str| MdInline::Text(t.to_owned());
-        let inlines = [
-            text("varies the "),
-            MdInline::Strong(vec![text("Transformer architecture")]),
-            text(", with "),
-            MdInline::Code("d_k".to_owned()),
-            text("."),
-            MdInline::SoftBreak,
-            text("Next"),
-        ];
-        let mut tokens = Vec::new();
-        flatten_for_flow(&inlines, false, false, false, &mut true, &mut tokens);
-        let glued: Vec<&str> = tokens
-            .iter()
-            .filter_map(|t| match t {
-                FlowToken::Word {
-                    text, glued: true, ..
-                } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(glued, [",", "."]);
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn render_citation_chip(
     id: SharedString,
@@ -1298,6 +2196,29 @@ pub fn render_citation_chip(
     next_seq: Arc<AtomicU64>,
     event_sink: Option<SidebarEventSink>,
     queued_events: Arc<Mutex<Vec<ChatControllerEnvelope>>>,
+    cx: &App,
+) -> impl IntoElement {
+    let on_click: CitationHandler = Arc::new(move |target: SafeCitationTarget, _cx: &mut App| {
+        let seq = next_seq.fetch_add(1, Ordering::Relaxed);
+        let env = ChatControllerEnvelope {
+            seq,
+            rev,
+            event: ChatSidebarEvent::OpenCitation { target },
+        };
+        if let Some(sink) = &event_sink {
+            sink(env.clone());
+        }
+        let mut guard = queued_events.lock().unwrap_or_else(|p| p.into_inner());
+        guard.push(env);
+    });
+    render_citation_chip_with_handler(id, target, preview, on_click, cx)
+}
+
+fn render_citation_chip_with_handler(
+    id: SharedString,
+    target: SafeCitationTarget,
+    preview: CitationPreview,
+    on_activate: CitationHandler,
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme();
@@ -1325,7 +2246,7 @@ pub fn render_citation_chip(
     let target_click = target;
     let pill = div()
         .id(SharedString::from(format!("{id}-pill")))
-        .role(gpui::Role::Link)
+        .role(Role::Link)
         .aria_label(short_label.clone())
         .px_1p5()
         .py(px(1.))
@@ -1338,20 +2259,8 @@ pub fn render_citation_chip(
         .cursor_pointer()
         .hover(|s| s.bg(colors.active).border_color(colors.accent))
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-        .on_click(move |_, _, _| {
-            let seq = next_seq.fetch_add(1, Ordering::Relaxed);
-            let env = ChatControllerEnvelope {
-                seq,
-                rev,
-                event: ChatSidebarEvent::OpenCitation {
-                    target: target_click.clone(),
-                },
-            };
-            if let Some(sink) = &event_sink {
-                sink(env.clone());
-            }
-            let mut guard = queued_events.lock().unwrap_or_else(|p| p.into_inner());
-            guard.push(env);
+        .on_click(move |_, _, cx| {
+            on_activate(target_click.clone(), cx);
         })
         .child(short_label);
 
@@ -1386,4 +2295,45 @@ pub fn render_citation_chip(
         }
         card
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn styled_text_keeps_the_spaces_of_the_source() {
+        let text = |t: &str| MdInline::Text(t.to_owned());
+        let inlines = [
+            text("varies the "),
+            MdInline::Strong(vec![text("Transformer architecture")]),
+            text(", with ("),
+            MdInline::Code("d_k".to_owned()),
+            text(") and ("),
+            MdInline::InlineMath("p < 0.05".to_owned()),
+            text(")."),
+            MdInline::SoftBreak,
+            text("Next"),
+        ];
+        let mut tokens = Vec::new();
+        flatten_for_flow(&inlines, false, false, false, &mut true, &mut tokens);
+        let glued_words: Vec<&str> = tokens
+            .iter()
+            .filter_map(|t| match t {
+                FlowToken::Word {
+                    text, glued: true, ..
+                } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(glued_words, [",", ")", ")."]);
+        assert!(tokens.iter().any(|t| matches!(
+            t,
+            FlowToken::Code { text, glued: true } if text == "d_k"
+        )));
+        assert!(tokens.iter().any(|t| matches!(
+            t,
+            FlowToken::InlineMath { tex, glued: true } if tex == "p < 0.05"
+        )));
+    }
 }

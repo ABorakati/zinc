@@ -10,10 +10,10 @@
 //! - Only citations present in the broker-supplied [`TrustedCitations`]
 //!   allowlist are clickable or emit `CitationActivate`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
 use ely_chat::{CodeBlock, MessageBubble, MessageList, PromptInput, Role, StreamingCursor};
@@ -26,12 +26,15 @@ use ely_core::{
 use ely_documents::MarkdownRenderer;
 use gpui::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, SharedString, Styled as _, Subscription, Window, div, px,
+    Pixels, Render, SharedString, Styled as _, Subscription, Window, div, px,
 };
 
 use crate::contract::{
     ChatEventPayload, ChatLimits, ChatMessageSpec, ChatPolicyError, ChatRole, ChatStreamStatus,
-    ChatUiEvent, ChatViewSpec, TrustedCitations, contains_nul,
+    ChatUiEvent, ChatViewSpec, CitationPreview, SafeCitationTarget, TrustedCitations, contains_nul,
+};
+use crate::rich_markdown::{
+    CitationHandler, MdBlock, RichRenderCtx, parse_safe_markdown_ast, render_safe_markdown_ast,
 };
 use crate::security::{
     BlockedImageLog, parse_trusted_citation_uri, sanitize_display_text, sanitize_untrusted_markdown,
@@ -77,6 +80,7 @@ pub struct PluginChatView {
     limits: ChatLimits,
     trusted_citations: Arc<TrustedCitations>,
     messages: Vec<ChatMessageItem>,
+    parsed: Vec<Arc<Vec<MdBlock>>>,
     message_index: HashMap<String, usize>,
     composer: Entity<TextInput>,
     event_sink: Option<EventSink>,
@@ -114,6 +118,7 @@ impl PluginChatView {
             limits: config.limits,
             trusted_citations: Arc::new(config.trusted_citations),
             messages: Vec::new(),
+            parsed: Vec::new(),
             message_index: HashMap::new(),
             composer,
             event_sink: config.event_sink,
@@ -160,7 +165,19 @@ impl PluginChatView {
 
     /// Replaces the broker-authoritative trusted citation allowlist and redraws.
     pub fn set_trusted_citations(&mut self, trusted: TrustedCitations, cx: &mut Context<Self>) {
+        if *self.trusted_citations == trusted {
+            return;
+        }
         self.trusted_citations = Arc::new(trusted);
+        for (item, blocks) in self.messages.iter().zip(self.parsed.iter_mut()) {
+            if matches!(item.role, ChatRole::Assistant) {
+                *blocks = Arc::new(parse_safe_markdown_ast(
+                    &item.markdown,
+                    &self.trusted_citations,
+                    &self.blocked_images,
+                ));
+            }
+        }
         cx.notify();
     }
 
@@ -174,9 +191,30 @@ impl PluginChatView {
         spec.validate(&self.limits)?;
 
         let mut new_messages = Vec::with_capacity(spec.messages.len());
+        let mut new_parsed = Vec::with_capacity(spec.messages.len());
         let mut new_index = HashMap::with_capacity(spec.messages.len());
         for (ix, msg) in spec.messages.into_iter().enumerate() {
+            let blocks = if matches!(msg.role, ChatRole::Assistant) {
+                self.message_index
+                    .get(&msg.id)
+                    .and_then(|&old_ix| {
+                        let old = self.messages.get(old_ix)?;
+                        (old.role == msg.role && old.markdown == msg.markdown)
+                            .then(|| self.parsed.get(old_ix).cloned())
+                            .flatten()
+                    })
+                    .unwrap_or_else(|| {
+                        Arc::new(parse_safe_markdown_ast(
+                            &msg.markdown,
+                            &self.trusted_citations,
+                            &self.blocked_images,
+                        ))
+                    })
+            } else {
+                Arc::new(Vec::new())
+            };
             new_index.insert(msg.id.clone(), ix);
+            new_parsed.push(blocks);
             new_messages.push(ChatMessageItem {
                 id: msg.id.into(),
                 role: msg.role,
@@ -192,6 +230,7 @@ impl PluginChatView {
         self.composer_node_key = spec.composer_node_key;
         self.disabled = spec.disabled;
         self.messages = new_messages;
+        self.parsed = new_parsed;
         self.message_index = new_index;
 
         let disabled = spec.disabled;
@@ -219,7 +258,17 @@ impl PluginChatView {
         }
 
         let idx = self.messages.len();
+        let blocks = if matches!(spec.role, ChatRole::Assistant) {
+            Arc::new(parse_safe_markdown_ast(
+                &spec.markdown,
+                &self.trusted_citations,
+                &self.blocked_images,
+            ))
+        } else {
+            Arc::new(Vec::new())
+        };
         self.message_index.insert(spec.id.clone(), idx);
+        self.parsed.push(blocks);
         self.messages.push(ChatMessageItem {
             id: spec.id.into(),
             role: spec.role,
@@ -277,6 +326,15 @@ impl PluginChatView {
             return Ok(());
         }
         item.markdown.push_str(chunk);
+        if matches!(item.role, ChatRole::Assistant)
+            && let Some(slot) = self.parsed.get_mut(idx)
+        {
+            *slot = Arc::new(parse_safe_markdown_ast(
+                &item.markdown,
+                &self.trusted_citations,
+                &self.blocked_images,
+            ));
+        }
         self.rev = self.rev.saturating_add(1);
         cx.notify();
         Ok(())
@@ -375,34 +433,37 @@ impl PluginChatView {
     #[allow(clippy::too_many_arguments)]
     fn render_message_row(
         item: &ChatMessageItem,
+        parsed: &[MdBlock],
         rev: u64,
+        rem_size: Pixels,
         citation_handler: String,
         trusted: Arc<TrustedCitations>,
         event_sink: Option<EventSink>,
         queued_events: Arc<Mutex<Vec<ChatUiEvent>>>,
         blocked_images: BlockedImageLog,
         rejected_clicks: Arc<AtomicUsize>,
+        cx: &gpui::App,
     ) -> impl IntoElement {
-        let sanitized = sanitize_untrusted_markdown(&item.markdown, &trusted, &blocked_images);
+        let is_streaming = matches!(item.status, ChatStreamStatus::Streaming);
         let node_key = item.id.to_string();
-        let trusted_for_click = trusted.clone();
 
-        let body = if matches!(item.status, ChatStreamStatus::Streaming) && sanitized.is_empty() {
-            StreamingCursor::new(SharedString::from(format!("cur-{}", item.id))).into_any_element()
-        } else {
-            MarkdownRenderer::new(SharedString::from(format!("md-{}", item.id)), sanitized)
-                .text_size(TextSize::Sm)
-                .code(|id, lang, code| {
-                    let block = CodeBlock::new(id, code);
-                    match lang {
-                        Some(l) => block.language(l),
-                        None => block,
-                    }
+        let body = if matches!(item.role, ChatRole::Assistant) {
+            if is_streaming && parsed.is_empty() && item.markdown.trim().is_empty() {
+                StreamingCursor::new(SharedString::from(format!("cur-{}", item.id)))
                     .into_any_element()
-                })
-                .on_link(move |url, _window, _cx| {
-                    // Defense in depth: never invoke `cx.open_url`.
-                    if let Some(target) = parse_trusted_citation_uri(url, &trusted_for_click) {
+            } else {
+                let empty_previews: Arc<BTreeMap<String, CitationPreview>> =
+                    Arc::new(BTreeMap::new());
+                let dummy_seq = Arc::new(AtomicU64::new(0));
+                let dummy_queue = Arc::new(Mutex::new(Vec::new()));
+                let no_sink = None;
+                let trusted_click = trusted.clone();
+                let on_citation: CitationHandler =
+                    Arc::new(move |target: SafeCitationTarget, _cx: &mut gpui::App| {
+                        if !trusted_click.allows(&target) {
+                            rejected_clicks.fetch_add(1, Ordering::SeqCst);
+                            return;
+                        }
                         let event = ChatUiEvent {
                             handler: citation_handler.clone(),
                             node_key: node_key.clone(),
@@ -415,11 +476,64 @@ impl PluginChatView {
                         }
                         let mut guard = queued_events.lock().unwrap_or_else(|p| p.into_inner());
                         guard.push(event);
-                    } else {
-                        rejected_clicks.fetch_add(1, Ordering::SeqCst);
-                    }
-                })
-                .into_any_element()
+                    });
+                let mut rctx = RichRenderCtx {
+                    id_prefix: item.id.as_ref(),
+                    rev,
+                    rem_size,
+                    streaming: is_streaming,
+                    trusted: &trusted,
+                    citation_previews: &empty_previews,
+                    next_seq: &dummy_seq,
+                    event_sink: &no_sink,
+                    queued_events: &dummy_queue,
+                    on_citation: Some(on_citation),
+                    widget_host: None,
+                    counter: 0,
+                    pieces: Vec::new(),
+                    span: None,
+                    lead: String::new(),
+                };
+                render_safe_markdown_ast(parsed, &mut rctx, cx)
+            }
+        } else {
+            let sanitized = sanitize_untrusted_markdown(&item.markdown, &trusted, &blocked_images);
+            let trusted_for_click = trusted.clone();
+            if is_streaming && sanitized.is_empty() {
+                StreamingCursor::new(SharedString::from(format!("cur-{}", item.id)))
+                    .into_any_element()
+            } else {
+                MarkdownRenderer::new(SharedString::from(format!("md-{}", item.id)), sanitized)
+                    .text_size(TextSize::Sm)
+                    .code(|id, lang, code| {
+                        let block = CodeBlock::new(id, code);
+                        match lang {
+                            Some(l) => block.language(l),
+                            None => block,
+                        }
+                        .into_any_element()
+                    })
+                    .on_link(move |url, _window, _cx| {
+                        // Defense in depth: never invoke `cx.open_url`.
+                        if let Some(target) = parse_trusted_citation_uri(url, &trusted_for_click) {
+                            let event = ChatUiEvent {
+                                handler: citation_handler.clone(),
+                                node_key: node_key.clone(),
+                                kind: "press".to_owned(),
+                                rev,
+                                payload: ChatEventPayload::CitationActivate { target },
+                            };
+                            if let Some(sink) = &event_sink {
+                                sink(event.clone());
+                            }
+                            let mut guard = queued_events.lock().unwrap_or_else(|p| p.into_inner());
+                            guard.push(event);
+                        } else {
+                            rejected_clicks.fetch_add(1, Ordering::SeqCst);
+                        }
+                    })
+                    .into_any_element()
+            }
         };
 
         let row = match item.role {
@@ -477,22 +591,30 @@ impl Render for PluginChatView {
                     .child(MessageList::new(
                         "plugin-chat-messages",
                         count,
-                        move |ix, _, cx| {
+                        move |ix, window, cx| {
                             let this = view.read(cx);
                             let Some(item) = this.messages.get(ix) else {
                                 return div().into_any_element();
                             };
+                            let parsed = this
+                                .parsed
+                                .get(ix)
+                                .map(|b| b.as_slice())
+                                .unwrap_or(&[]);
                             div()
                                 .pb(px(10.))
                                 .child(Self::render_message_row(
                                     item,
+                                    parsed,
                                     this.rev,
+                                    window.rem_size(),
                                     this.citation_handler.clone(),
                                     this.trusted_citations.clone(),
                                     this.event_sink.clone(),
                                     this.queued_events.clone(),
                                     this.blocked_images.clone(),
                                     this.rejected_clicks.clone(),
+                                    cx,
                                 ))
                                 .into_any_element()
                         },

@@ -72,8 +72,8 @@ use crate::contract::{
     TrustWarningState, TrustedCitations, TurnPhase, contains_nul,
 };
 use crate::rich_markdown::{
-    RichRenderCtx, ast_has_citations, parse_safe_markdown_ast, plain_text,
-    render_safe_markdown_ast, trim_incomplete_streaming_cite,
+    MdBlock, RichRenderCtx, extract_citation_uris, parse_safe_markdown_ast, plain_text,
+    render_safe_markdown_ast,
 };
 use crate::selection::{self, Piece, Selection, Spot};
 use crate::scrollbar::{ScrollTarget, render_chat_scrollbar};
@@ -81,6 +81,7 @@ use crate::security::{
     BlockedImageLog, parse_trusted_citation_uri, sanitize_display_text,
     sanitize_untrusted_markdown, validate_trusted_source,
 };
+use crate::widgets::WidgetHost;
 
 /// Callback sink for sequenced Wave 2 sidebar events routed to the chat controller.
 pub type SidebarEventSink = Arc<dyn Fn(ChatControllerEnvelope) + Send + Sync>;
@@ -103,6 +104,9 @@ struct SidebarMessageRow {
     role: ChatRole,
     status: ChatStreamStatus,
     markdown: String,
+    /// Cached safe Markdown AST for assistant messages, re-parsed only when text or trusted
+    /// citations change.
+    parsed: Arc<Vec<MdBlock>>,
     tool_calls: Vec<ToolCallView>,
     quotes: Vec<ChatQuoteItem>,
 }
@@ -545,6 +549,10 @@ pub struct ChatSidebarView {
     message_index: HashMap<String, usize>,
     composer: Entity<TextInput>,
     composer_quotes: Vec<ChatQuoteItem>,
+    /// Deferred composer focus requested by a widget reply action.
+    pending_focus_composer: bool,
+    /// Total number of assistant Markdown parses performed by this sidebar (for speed checks).
+    parse_count: u64,
     event_sink: Option<SidebarEventSink>,
     queued_events: Arc<Mutex<Vec<ChatControllerEnvelope>>>,
     blocked_images: BlockedImageLog,
@@ -673,6 +681,8 @@ impl ChatSidebarView {
             message_index: HashMap::new(),
             composer,
             composer_quotes: Vec::new(),
+            pending_focus_composer: false,
+            parse_count: 0,
             event_sink: config.event_sink,
             queued_events: Arc::new(Mutex::new(Vec::new())),
             blocked_images,
@@ -1472,15 +1482,47 @@ impl ChatSidebarView {
         let now_connected = matches!(snapshot.connection, AgentConnectionState::Connected { .. });
         let was_catalog_open = self.catalog.is_some();
 
+        let trusted_changed = *self.trusted_citations != snapshot.trusted_citations;
+        let next_trusted = if trusted_changed {
+            Arc::new(snapshot.trusted_citations)
+        } else {
+            self.trusted_citations.clone()
+        };
+
         let mut new_messages = Vec::with_capacity(snapshot.messages.len());
         let mut new_index = HashMap::with_capacity(snapshot.messages.len());
         for (ix, msg) in snapshot.messages.into_iter().enumerate() {
+            let parsed = if matches!(msg.role, ChatRole::Assistant) {
+                let reused = (!trusted_changed)
+                    .then(|| {
+                        self.message_index
+                            .get(&msg.id)
+                            .and_then(|&old_ix| self.messages.get(old_ix))
+                            .filter(|old| old.role == msg.role && old.markdown == msg.markdown)
+                            .map(|old| old.parsed.clone())
+                    })
+                    .flatten();
+                match reused {
+                    Some(cached) => cached,
+                    None => {
+                        self.parse_count = self.parse_count.saturating_add(1);
+                        Arc::new(parse_safe_markdown_ast(
+                            &msg.markdown,
+                            &next_trusted,
+                            &self.blocked_images,
+                        ))
+                    }
+                }
+            } else {
+                Arc::new(Vec::new())
+            };
             new_index.insert(msg.id.clone(), ix);
             new_messages.push(SidebarMessageRow {
                 id: msg.id.into(),
                 role: msg.role,
                 status: msg.status,
                 markdown: msg.markdown,
+                parsed,
                 tool_calls: msg.tool_calls,
                 quotes: msg.quotes,
             });
@@ -1570,7 +1612,7 @@ impl ChatSidebarView {
         self.connection = snapshot.connection;
         self.active_turn = snapshot.active_turn;
         self.context = snapshot.context;
-        self.trusted_citations = Arc::new(snapshot.trusted_citations);
+        self.trusted_citations = next_trusted;
         self.citation_previews = Arc::new(snapshot.citation_previews);
         self.sources = snapshot.sources;
         self.proposals = snapshot.proposals;
@@ -1614,7 +1656,20 @@ impl ChatSidebarView {
 
     /// Replaces the broker-authoritative trusted citation allowlist and redraws.
     pub fn set_trusted_citations(&mut self, trusted: TrustedCitations, cx: &mut Context<Self>) {
+        if *self.trusted_citations == trusted {
+            return;
+        }
         self.trusted_citations = Arc::new(trusted);
+        for row in &mut self.messages {
+            if matches!(row.role, ChatRole::Assistant) {
+                self.parse_count = self.parse_count.saturating_add(1);
+                row.parsed = Arc::new(parse_safe_markdown_ast(
+                    &row.markdown,
+                    &self.trusted_citations,
+                    &self.blocked_images,
+                ));
+            }
+        }
         cx.notify();
     }
 
@@ -1663,12 +1718,23 @@ impl ChatSidebarView {
             return Err(ChatPolicyError::DuplicateMessageId { id: spec.id });
         }
         let idx = self.messages.len();
+        let parsed = if matches!(spec.role, ChatRole::Assistant) {
+            self.parse_count = self.parse_count.saturating_add(1);
+            Arc::new(parse_safe_markdown_ast(
+                &spec.markdown,
+                &self.trusted_citations,
+                &self.blocked_images,
+            ))
+        } else {
+            Arc::new(Vec::new())
+        };
         self.message_index.insert(spec.id.clone(), idx);
         self.messages.push(SidebarMessageRow {
             id: spec.id.into(),
             role: spec.role,
             status: spec.status,
             markdown: spec.markdown,
+            parsed,
             tool_calls: spec.tool_calls,
             quotes: spec.quotes,
         });
@@ -1723,6 +1789,14 @@ impl ChatSidebarView {
             return Ok(());
         }
         row.markdown.push_str(chunk);
+        if matches!(row.role, ChatRole::Assistant) {
+            row.parsed = Arc::new(parse_safe_markdown_ast(
+                &row.markdown,
+                &self.trusted_citations,
+                &self.blocked_images,
+            ));
+            self.parse_count = self.parse_count.saturating_add(1);
+        }
         self.rev = self.rev.saturating_add(1);
         cx.notify();
         Ok(())
@@ -5315,13 +5389,8 @@ impl ChatSidebarView {
 
     /// A message as readable text: citations by their labels, never as `cite:` addresses.
     fn readable_text(&self, row: &SidebarMessageRow) -> String {
-        let plain = |markdown: &str| {
-            let blocks =
-                parse_safe_markdown_ast(markdown, &self.trusted_citations, &self.blocked_images);
-            plain_text(&blocks, &self.trusted_citations, &self.citation_previews)
-        };
         if matches!(row.role, ChatRole::Assistant) {
-            return plain(&row.markdown);
+            return plain_text(&row.parsed, &self.trusted_citations, &self.citation_previews);
         }
         let mut text = String::new();
         for quote in &row.quotes {
@@ -5331,7 +5400,16 @@ impl ChatSidebarView {
         }
         // The user's own words stay as typed, unless they hold a citation address.
         if row.markdown.contains("cite:") {
-            text.push_str(&plain(&row.markdown));
+            let blocks = parse_safe_markdown_ast(
+                &row.markdown,
+                &self.trusted_citations,
+                &self.blocked_images,
+            );
+            text.push_str(&plain_text(
+                &blocks,
+                &self.trusted_citations,
+                &self.citation_previews,
+            ));
         } else {
             text.push_str(&row.markdown);
         }
@@ -5362,6 +5440,100 @@ impl ChatSidebarView {
         cx.notify();
     }
 
+    /// All unique trusted canonical citation addresses referenced by assistant answers in this
+    /// sidebar, including those inside finished `zinc-ui` widgets.
+    pub fn citation_uris(&self) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for row in &self.messages {
+            if !matches!(row.role, ChatRole::Assistant) {
+                continue;
+            }
+            for uri in extract_citation_uris(&row.parsed, &self.trusted_citations) {
+                if seen.insert(uri.clone()) {
+                    out.push(uri);
+                }
+            }
+        }
+        out
+    }
+
+    /// Trusted canonical citation addresses referenced by assistant answers (including widgets)
+    /// that do not yet have a preview in `citation_previews`.
+    pub fn unresolved_citation_uris(&self) -> Vec<String> {
+        self.citation_uris()
+            .into_iter()
+            .filter(|uri| !self.citation_previews.contains_key(uri))
+            .collect()
+    }
+
+    /// Builds the [`WidgetHost`] passed to `zinc-ui` blocks rendered in this sidebar.
+    fn build_widget_host(
+        &self,
+        window: &Window,
+        view: gpui::WeakEntity<Self>,
+    ) -> WidgetHost {
+        let trusted = self.trusted_citations.clone();
+        let previews = self.citation_previews.clone();
+        let next_seq = self.next_seq.clone();
+        let rev = self.rev;
+        let event_sink = self.event_sink.clone();
+        let queued_events = self.queued_events.clone();
+        let trusted_emit = trusted.clone();
+        let emit = Arc::new(move |event: ChatSidebarEvent, _cx: &mut gpui::App| {
+            if let ChatSidebarEvent::OpenCitation { ref target } = event
+                && !trusted_emit.allows(target)
+            {
+                return;
+            }
+            let seq = next_seq.fetch_add(1, Ordering::Relaxed);
+            let env = ChatControllerEnvelope { seq, rev, event };
+            if let Some(sink) = &event_sink {
+                sink(env.clone());
+            }
+            let mut guard = queued_events.lock().unwrap_or_else(|p| p.into_inner());
+            guard.push(env);
+        });
+
+        let max_composer_bytes = self.chat_limits.max_composer_bytes;
+        let window_handle = window.window_handle();
+        let reply = Arc::new(move |text: String, cx: &mut gpui::App| {
+            let text = sanitize_display_text(&text, max_composer_bytes, true);
+            let _ = view.update(cx, |this, cx| {
+                this.fill_composer(text, cx);
+                this.pending_focus_composer = true;
+            });
+            let view_focus = view.clone();
+            cx.defer(move |cx| {
+                let _ = window_handle.update(cx, |_, window, cx| {
+                    let _ = view_focus.update(cx, |this, cx| {
+                        if this.pending_focus_composer {
+                            this.pending_focus_composer = false;
+                            this.focus_composer(window, cx);
+                        }
+                    });
+                });
+            });
+        });
+
+        WidgetHost {
+            trusted,
+            previews,
+            emit,
+            reply,
+        }
+    }
+
+    /// Test hook: builds the sidebar's [`WidgetHost`] for headless verification.
+    pub fn widget_host_for_test(&self, window: &Window, cx: &Context<Self>) -> WidgetHost {
+        self.build_widget_host(window, cx.entity().downgrade())
+    }
+
+    /// Test hook: total assistant Markdown parses performed by this sidebar.
+    pub fn parse_count_for_test(&self) -> u64 {
+        self.parse_count
+    }
+
     /// Test hook: the scroll positions of the settings and the catalog.
     pub fn page_scrolls_for_test(&self) -> [ScrollHandle; 2] {
         [self.settings_scroll.clone(), self.catalog_scroll.clone()]
@@ -5376,6 +5548,7 @@ impl ChatSidebarView {
     fn render_message_row(
         row: &SidebarMessageRow,
         rev: u64,
+        rem_size: Pixels,
         suppress_cursor: bool,
         trusted: Arc<TrustedCitations>,
         citation_previews: Arc<BTreeMap<String, CitationPreview>>,
@@ -5384,99 +5557,92 @@ impl ChatSidebarView {
         queued_events: Arc<Mutex<Vec<ChatControllerEnvelope>>>,
         blocked_images: BlockedImageLog,
         rejected_clicks: Arc<AtomicUsize>,
+        widget_host: WidgetHost,
         span: Option<(Spot, Spot)>,
         cx: &gpui::App,
     ) -> (gpui::AnyElement, Vec<Piece>) {
-        // The selectable text of an answer with citation chips.
         let mut pieces = Vec::new();
         let is_assistant = matches!(row.role, ChatRole::Assistant);
-        let ast = if is_assistant {
-            Some(parse_safe_markdown_ast(
-                &row.markdown,
-                &trusted,
-                &blocked_images,
-            ))
-        } else {
-            None
-        };
-        let has_cite_links = ast.as_deref().is_some_and(ast_has_citations);
-        let sanitized = if has_cite_links {
-            String::new()
-        } else {
-            let trimmed = if is_assistant {
-                trim_incomplete_streaming_cite(&row.markdown)
-            } else {
-                row.markdown.clone()
-            };
-            sanitize_untrusted_markdown(&trimmed, &trusted, &blocked_images)
-        };
+        let is_streaming = matches!(row.status, ChatStreamStatus::Streaming);
 
-        let body = if matches!(row.status, ChatStreamStatus::Streaming)
-            && !suppress_cursor
-            && ((has_cite_links && ast.as_ref().is_none_or(Vec::is_empty))
-                || (!has_cite_links && sanitized.is_empty()))
-        {
-            StreamingCursor::new(SharedString::from(format!("cur-{}", row.id))).into_any_element()
-        } else if matches!(row.status, ChatStreamStatus::Streaming)
-            && suppress_cursor
-            && row.tool_calls.is_empty()
-            && ((has_cite_links && ast.as_ref().is_none_or(Vec::is_empty))
-                || (!has_cite_links && sanitized.is_empty()))
-        {
-            return (div().into_any_element(), pieces);
-        } else if has_cite_links && let Some(blocks) = ast.as_ref() {
-            let mut rctx = RichRenderCtx {
-                id_prefix: row.id.as_ref(),
-                rev,
-                trusted: &trusted,
-                citation_previews: &citation_previews,
-                next_seq: &next_seq,
-                event_sink: &event_sink,
-                queued_events: &queued_events,
-                counter: 0,
-                pieces: Vec::new(),
-                span,
-                lead: String::new(),
-            };
-            let element = render_safe_markdown_ast(blocks, &mut rctx, cx);
-            pieces = rctx.pieces;
-            element
-        } else {
-            let trusted_for_click = trusted.clone();
-            let next_seq_c = next_seq.clone();
-            let sink_c = event_sink.clone();
-            let queue_c = queued_events.clone();
-            MarkdownRenderer::new(SharedString::from(format!("md-{}", row.id)), sanitized)
-                .text_size(TextSize::Sm)
-                // Drag to select; Ctrl+C copies, Ctrl+A selects the whole answer.
-                .selectable(|_, _, _| {})
-                .code(|id, lang, code| {
-                    let block = CodeBlock::new(id, code);
-                    match lang {
-                        Some(l) => block.language(l),
-                        None => block,
-                    }
+        let body = if is_assistant {
+            let empty_stream = row.parsed.is_empty() && row.markdown.trim().is_empty();
+            if is_streaming && !suppress_cursor && empty_stream {
+                StreamingCursor::new(SharedString::from(format!("cur-{}", row.id)))
                     .into_any_element()
-                })
-                .on_link(move |url, _window, _cx| {
-                    // Defense in depth: never invoke `cx.open_url`.
-                    if let Some(target) = parse_trusted_citation_uri(url, &trusted_for_click) {
-                        let seq = next_seq_c.fetch_add(1, Ordering::Relaxed);
-                        let env = ChatControllerEnvelope {
-                            seq,
-                            rev,
-                            event: ChatSidebarEvent::OpenCitation { target },
-                        };
-                        if let Some(sink) = &sink_c {
-                            sink(env.clone());
+            } else if is_streaming && suppress_cursor && row.tool_calls.is_empty() && empty_stream {
+                return (div().into_any_element(), pieces);
+            } else {
+                let mut rctx = RichRenderCtx {
+                    id_prefix: row.id.as_ref(),
+                    rev,
+                    rem_size,
+                    streaming: is_streaming,
+                    trusted: &trusted,
+                    citation_previews: &citation_previews,
+                    next_seq: &next_seq,
+                    event_sink: &event_sink,
+                    queued_events: &queued_events,
+                    on_citation: None,
+                    widget_host: Some(widget_host),
+                    counter: 0,
+                    pieces: Vec::new(),
+                    span,
+                    lead: String::new(),
+                };
+                let element = render_safe_markdown_ast(&row.parsed, &mut rctx, cx);
+                pieces = rctx.pieces;
+                element
+            }
+        } else {
+            let sanitized =
+                sanitize_untrusted_markdown(&row.markdown, &trusted, &blocked_images);
+            if is_streaming && !suppress_cursor && sanitized.is_empty() {
+                StreamingCursor::new(SharedString::from(format!("cur-{}", row.id)))
+                    .into_any_element()
+            } else if is_streaming
+                && suppress_cursor
+                && row.tool_calls.is_empty()
+                && sanitized.is_empty()
+            {
+                return (div().into_any_element(), pieces);
+            } else {
+                let trusted_for_click = trusted.clone();
+                let next_seq_c = next_seq.clone();
+                let sink_c = event_sink.clone();
+                let queue_c = queued_events.clone();
+                MarkdownRenderer::new(SharedString::from(format!("md-{}", row.id)), sanitized)
+                    .text_size(TextSize::Sm)
+                    // Drag to select; Ctrl+C copies, Ctrl+A selects the whole answer.
+                    .selectable(|_, _, _| {})
+                    .code(|id, lang, code| {
+                        let block = CodeBlock::new(id, code);
+                        match lang {
+                            Some(l) => block.language(l),
+                            None => block,
                         }
-                        let mut guard = queue_c.lock().unwrap_or_else(|p| p.into_inner());
-                        guard.push(env);
-                    } else {
-                        rejected_clicks.fetch_add(1, Ordering::SeqCst);
-                    }
-                })
-                .into_any_element()
+                        .into_any_element()
+                    })
+                    .on_link(move |url, _window, _cx| {
+                        // Defense in depth: never invoke `cx.open_url`.
+                        if let Some(target) = parse_trusted_citation_uri(url, &trusted_for_click) {
+                            let seq = next_seq_c.fetch_add(1, Ordering::Relaxed);
+                            let env = ChatControllerEnvelope {
+                                seq,
+                                rev,
+                                event: ChatSidebarEvent::OpenCitation { target },
+                            };
+                            if let Some(sink) = &sink_c {
+                                sink(env.clone());
+                            }
+                            let mut guard = queue_c.lock().unwrap_or_else(|p| p.into_inner());
+                            guard.push(env);
+                        } else {
+                            rejected_clicks.fetch_add(1, Ordering::SeqCst);
+                        }
+                    })
+                    .into_any_element()
+            }
         };
 
         let tool_el = Self::render_tool_calls(row, cx);
@@ -5850,9 +6016,11 @@ impl ChatSidebarView {
                             px(10.)
                         };
                         let suppress_cursor = is_last_before_working;
+                        let widget_host = this.build_widget_host(window, view.downgrade());
                         let (content, pieces) = Self::render_message_row(
                             row,
                             this.rev,
+                            window.rem_size(),
                             suppress_cursor,
                             this.trusted_citations.clone(),
                             this.citation_previews.clone(),
@@ -5861,6 +6029,7 @@ impl ChatSidebarView {
                             this.queued_events.clone(),
                             this.blocked_images.clone(),
                             this.rejected_clicks.clone(),
+                            widget_host,
                             this.selection.read(cx).span(&row.id),
                             cx,
                         );
@@ -6550,6 +6719,10 @@ impl ChatSidebarView {
 
 impl Render for ChatSidebarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_focus_composer {
+            self.pending_focus_composer = false;
+            self.focus_composer(window, cx);
+        }
         let (colors, drop_radius) = {
             let theme = cx.theme();
             (theme.colors.clone(), theme.radius(Radius::Lg))

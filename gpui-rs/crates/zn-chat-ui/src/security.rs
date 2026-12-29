@@ -223,15 +223,18 @@ pub fn sanitize_untrusted_markdown(
         body_lines.push(line.to_owned());
     }
 
-    // Second pass: sanitize lines outside fenced code blocks.
+    // Second pass: sanitize lines outside fenced code blocks and closed display math blocks.
     let mut out = String::with_capacity(cleaned.len());
     in_fence = false;
+    let mut math_block_close: Option<&'static str> = None;
     for (idx, line) in body_lines.iter().enumerate() {
         if idx > 0 {
             out.push('\n');
         }
         let trimmed_start = line.trim_start();
-        if let Some((ch, count)) = fence_marker(trimmed_start) {
+        if math_block_close.is_none()
+            && let Some((ch, count)) = fence_marker(trimmed_start)
+        {
             if !in_fence {
                 in_fence = true;
                 fence_char = ch;
@@ -246,6 +249,18 @@ pub fn sanitize_untrusted_markdown(
             out.push_str(line);
             continue;
         }
+        if let Some(close_tok) = math_block_close {
+            out.push_str(line);
+            if line_closes_math_block(trimmed_start, close_tok) {
+                math_block_close = None;
+            }
+            continue;
+        }
+        if let Some(close_tok) = line_opens_closed_math_block(&body_lines, idx) {
+            math_block_close = Some(close_tok);
+            out.push_str(line);
+            continue;
+        }
 
         let capped = cap_blockquote_depth(line, MAX_BLOCKQUOTE_DEPTH);
         let sanitized = sanitize_inline_markdown(&capped, trusted, &ref_defs, blocked_images);
@@ -255,7 +270,272 @@ pub fn sanitize_untrusted_markdown(
     out
 }
 
-fn fence_marker(trimmed_start: &str) -> Option<(char, usize)> {
+/// Strips optional blockquote markers (`> `) and leading spaces from a line.
+fn strip_quote_prefix(mut line: &str) -> &str {
+    loop {
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        if let Some(rest) = trimmed.strip_prefix('>') {
+            line = rest;
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+/// Returns the closing token (`"$$"` or `"\\]"`) when `body_lines[idx]` opens a multi-line
+/// display math block that actually closes before EOF or a fenced code block.
+fn line_opens_closed_math_block(body_lines: &[String], idx: usize) -> Option<&'static str> {
+    let trimmed = strip_quote_prefix(&body_lines[idx]);
+    let (open_tok, close_tok) = if trimmed.starts_with("$$") {
+        ("$$", "$$")
+    } else if trimmed.starts_with("\\[") {
+        ("\\[", "\\]")
+    } else {
+        return None;
+    };
+    let rest = &trimmed[open_tok.len()..];
+    // Single-line `$$...$$` or `\[...\]` is handled inline, not as a multi-line block.
+    if find_unescaped_token(rest, close_tok).is_some() {
+        return None;
+    }
+    for future in &body_lines[idx + 1..] {
+        let f_trimmed = strip_quote_prefix(future);
+        if fence_marker(f_trimmed).is_some() {
+            return None;
+        }
+        if line_closes_math_block(f_trimmed, close_tok) {
+            return Some(close_tok);
+        }
+    }
+    None
+}
+
+fn line_closes_math_block(trimmed_start: &str, close_tok: &str) -> bool {
+    let stripped = strip_quote_prefix(trimmed_start);
+    find_unescaped_token(stripped, close_tok).is_some()
+}
+
+fn find_unescaped_token(s: &str, tok: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let tbytes = tok.as_bytes();
+    let mut i = 0;
+    while i + tbytes.len() <= bytes.len() {
+        if bytes[i] == b'\\' {
+            if tok.starts_with('\\') && &bytes[i..i + tbytes.len()] == tbytes {
+                return Some(i);
+            }
+            i += 2;
+            continue;
+        }
+        if &bytes[i..i + tbytes.len()] == tbytes {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Finds the closing byte offset (exclusive) of a `\( ... \)` or `\[ ... \]` math span starting at
+/// `start` (where `s[start..]` begins with `\(` or `\[`). Stops at blank lines if `same_paragraph`
+/// is true and never crosses fenced code lines.
+pub(crate) fn find_bracket_math_end(
+    s: &str,
+    start: usize,
+    close_second: u8,
+    same_paragraph: bool,
+) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = start + 2;
+    let mut has_non_ws = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' {
+            if same_paragraph && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                return None;
+            }
+            let next_line = strip_quote_prefix(&s[i + 1..]);
+            if fence_marker(next_line).is_some() {
+                return None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            if bytes[i + 1] == close_second {
+                return has_non_ws.then_some(i + 2);
+            }
+            // Skip escaped pair (e.g. `\\`, `\)`, `\]`, `\$`) so `\\]` is not a closer.
+            has_non_ws = true;
+            i += 2;
+            continue;
+        }
+        if !b.is_ascii_whitespace() {
+            has_non_ws = true;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Returns `true` when the text inside `$...$` starting with an ASCII digit looks like a currency
+/// amount in prose (e.g. `$100 per patient ($p`) rather than a mathematical expression.
+pub(crate) fn looks_like_currency_span(inner: &str) -> bool {
+    let bytes = inner.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return true;
+    };
+    if !first.is_ascii_digit() {
+        return false;
+    }
+    // Ending with an opening delimiter or range punctuation (e.g. `100 per patient (` or `10-`)
+    // means the closing `$` belongs to a following price or formula, not this number.
+    if let Some(last_ch) = inner.chars().next_back()
+        && matches!(
+            last_ch,
+            '(' | '[' | '-' | '\u{2013}' | '\u{2014}' | '/' | ',' | ';' | ':'
+        )
+    {
+        return true;
+    }
+    let has_ws = bytes.iter().any(u8::is_ascii_whitespace);
+    if !has_ws {
+        return false;
+    }
+    let has_math_syntax = inner.chars().any(|c| {
+        matches!(
+            c,
+            '\\' | '^'
+                | '_'
+                | '='
+                | '<'
+                | '>'
+                | '+'
+                | '*'
+                | '{'
+                | '}'
+                | '|'
+                | '~'
+                | '\u{00D7}'
+                | '\u{00B1}'
+                | '\u{2264}'
+                | '\u{2265}'
+                | '\u{2248}'
+                | '\u{2260}'
+        )
+    });
+    if !has_math_syntax {
+        return true;
+    }
+    // Reject prose containing two or more plain multi-letter words (e.g. `million to`).
+    let mut consecutive_words = 0usize;
+    for tok in inner.split_whitespace() {
+        let word = tok.trim_matches(|c: char| !c.is_ascii_alphabetic());
+        if word.len() >= 2 && tok.bytes().all(|b| b.is_ascii_alphabetic() || matches!(b, b',' | b'.' | b';' | b':' | b'(' | b')' | b'-')) {
+            consecutive_words += 1;
+            if consecutive_words >= 2 {
+                return true;
+            }
+        } else {
+            consecutive_words = 0;
+        }
+    }
+    false
+}
+
+/// Finds the closing byte offset (exclusive) of a single-dollar `$ ... $` inline math span
+/// starting at `start` (where `s.as_bytes()[start] == b'$'` and `start + 1` is not `$`).
+/// Returns `None` for currency prices, unclosed spans, or spans crossing blank lines/code.
+pub(crate) fn find_inline_dollar_math_end(s: &str, start: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.get(start) != Some(&b'$') {
+        return None;
+    }
+    let next = *bytes.get(start + 1)?;
+    if next == b'$' || next.is_ascii_whitespace() {
+        return None;
+    }
+    let mut i = start + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                return None;
+            }
+            let next_line = strip_quote_prefix(&s[i + 1..]);
+            if fence_marker(next_line).is_some() {
+                return None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if b == b'`' {
+            return None;
+        }
+        if b == b'$' {
+            // Double `$$` inside cannot close a single-dollar math span.
+            if bytes.get(i + 1) == Some(&b'$') {
+                return None;
+            }
+            // Closing `$` cannot follow whitespace (e.g. `$10 to $20` or `$50 and $p`).
+            if bytes[i - 1].is_ascii_whitespace() {
+                return None;
+            }
+            // Pandoc/GitHub rule: closing `$` followed immediately by a digit is currency
+            // (e.g. `$10-$20`, `$450 ($320`).
+            if bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+                return None;
+            }
+            let inner = &s[start + 1..i];
+            if inner.is_empty() || looks_like_currency_span(inner) {
+                return None;
+            }
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Finds the closing byte offset (exclusive) of a `$$ ... $$` display math span starting at
+/// `start`. Stops before fenced code blocks.
+pub(crate) fn find_display_dollar_math_end(s: &str, start: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.get(start) != Some(&b'$') || bytes.get(start + 1) != Some(&b'$') {
+        return None;
+    }
+    let mut i = start + 2;
+    let mut has_non_ws = false;
+    while i + 1 < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' {
+            let next_line = strip_quote_prefix(&s[i + 1..]);
+            if fence_marker(next_line).is_some() {
+                return None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            has_non_ws = true;
+            i += 2;
+            continue;
+        }
+        if b == b'$' && bytes[i + 1] == b'$' {
+            return has_non_ws.then_some(i + 2);
+        }
+        if !b.is_ascii_whitespace() {
+            has_non_ws = true;
+        }
+        i += 1;
+    }
+    None
+}
+
+pub(crate) fn fence_marker(trimmed_start: &str) -> Option<(char, usize)> {
     let ch = trimmed_start.chars().next()?;
     if ch != '`' && ch != '~' {
         return None;
@@ -330,6 +610,42 @@ fn sanitize_inline_markdown(
             out.push(ch);
             i += 1;
             continue;
+        }
+
+        // Preserve closed math spans so `<` inside formulas like `$a < b$` stays intact.
+        if ch == '\\' && i + 1 < chars.len() {
+            let next_ch = chars[i + 1].1;
+            if next_ch == '\\' || next_ch == '$' {
+                out.push('\\');
+                out.push(next_ch);
+                i += 2;
+                continue;
+            }
+            if matches!(next_ch, '(' | '[') {
+                let close_second = if next_ch == '(' { b')' } else { b']' };
+                if let Some(end) = find_bracket_math_end(line, byte_pos, close_second, true) {
+                    out.push_str(&line[byte_pos..end]);
+                    while i < chars.len() && chars[i].0 < end {
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+        }
+        if ch == '$' {
+            let is_display = i + 1 < chars.len() && chars[i + 1].1 == '$';
+            let math_end = if is_display {
+                find_display_dollar_math_end(line, byte_pos)
+            } else {
+                find_inline_dollar_math_end(line, byte_pos)
+            };
+            if let Some(end) = math_end {
+                out.push_str(&line[byte_pos..end]);
+                while i < chars.len() && chars[i].0 < end {
+                    i += 1;
+                }
+                continue;
+            }
         }
 
         // Neutralize raw HTML tags and autolinks completely.
