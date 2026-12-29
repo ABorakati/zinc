@@ -154,6 +154,7 @@ A link that starts with `zinc://` opens a paper in Zinc from another program, fo
 | `zinc://open-pdf/library/items/ABCD1234?page=3` | opens its PDF at page 3 |
 
 - `ABCD1234` stands for the key of the paper. The key of an attachment works too.
+- The page is counted from the first page of the PDF, not the number printed on it. Files without pages, such as books in EPUB format and saved web pages, open without going to a page.
 - For a paper in a group library, the link has `groups/` and the number of the group in place of `library`.
 - These are Zotero's links with `zinc` in place of `zotero`. Papers synced through zotero.org have the same key in both apps, so you can turn a Zotero link into a Zinc link by changing this word.
 - `zotero://` links in other programs still open Zotero.

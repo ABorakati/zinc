@@ -7,7 +7,8 @@
 use gpui::{ClipboardItem, Context};
 use zn_base::traits::{SqlBackend, SqlValue};
 
-use crate::types::{LibraryView, ToastKind};
+use crate::attachment_kind::{AttachmentKind, classify_attachment};
+use crate::types::{ActiveTab, LibraryView, ToastKind};
 
 use super::AppState;
 
@@ -141,7 +142,9 @@ impl AppState {
             self.pending_reader_jump =
                 Some((tab.unwrap_or_else(|| target.root.clone()), page - 1, None));
         }
-        self.reveal_item_when_loaded(&target.root, open, cx);
+        if self.reveal_item_when_loaded(&target.root, open, cx) && wanted.page.is_some() {
+            self.keep_page_for_the_open_pdf();
+        }
         // A link to a file or a note of a paper shows it in the item pane.
         if !wanted.open
             && self.right_open
@@ -156,6 +159,21 @@ impl AppState {
                 self.pending_attachment_jump = Some(child);
             }
         }
+    }
+
+    /// Only a PDF has pages. The page of a link must not wait for another file of the paper.
+    fn keep_page_for_the_open_pdf(&mut self) {
+        let ActiveTab::Reader(id) = &self.active_tab else {
+            self.pending_reader_jump = None;
+            return;
+        };
+        let pdf = self.reader_tabs.iter().find(|tab| tab.id == *id).filter(|tab| {
+            classify_attachment(&tab.content_type, tab.file_path.as_deref()) == AttachmentKind::Pdf
+        });
+        self.pending_reader_jump = pdf
+            .map(|tab| tab.id.clone())
+            .zip(self.pending_reader_jump.take())
+            .map(|(file, (_, page, quote))| (file, page, quote));
     }
 
     fn is_attachment(&self, key: &str) -> bool {

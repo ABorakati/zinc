@@ -1,9 +1,11 @@
 //! `zinc://` links that other programs open, and the menu entry that copies one.
 use gpui::TestAppContext;
 use zn_db::db::libraries::{GroupInfo, upsert_group_library};
+use zn_ui_reader::ReaderView;
 use zn_ui_state::{ActiveTab, AppState, LibraryView, MenuAction, ViewMode};
 
 use crate::child_menu::{Rig, rig};
+use crate::reader_zoom_and_thumbs_ui::make_multi_page_pdf;
 
 const PAPER: &str = "PARENT01";
 const PDF: &str = "ATTPDF01";
@@ -59,6 +61,56 @@ fn a_link_opens_a_pdf_at_its_page(cx: &mut TestAppContext) {
     open(&mut r, "zinc://open-pdf/library/items/ATTPDF01?page=3");
     assert_eq!(read(&r, |s| s.active_tab.clone()), ActiveTab::Reader(PDF.into()));
     assert_eq!(read(&r, |s| s.pending_reader_jump.clone()), Some((PDF.into(), 2, None)));
+}
+
+#[gpui::test]
+fn the_reader_goes_to_the_page_of_the_link(cx: &mut TestAppContext) {
+    let mut r = rig(cx, ViewMode::Cards);
+    std::fs::write(&r.pdf, make_multi_page_pdf(5)).expect("a PDF with 5 pages");
+    r.cx.executor().allow_parking();
+    open(&mut r, "zinc://open-pdf/library/items/ATTPDF01?page=3");
+    let (state, path) = (r.state.clone(), r.pdf.clone());
+    let (reader, window) = r.cx.add_window_view(move |_, cx| {
+        ReaderView::new(PDF.into(), "The PDF".into(), Some(path), state, cx)
+    });
+    // The first link opened the file. The others find it open; the last one names the paper and a
+    // page after the end.
+    for (link, page) in [
+        (None, 3),
+        (Some("zinc://open-pdf/library/items/ATTPDF01?page=5"), 5),
+        (Some("zinc://open-pdf/library/items/ATTPDF01"), 5),
+        (Some("zinc://open-pdf/library/items/PARENT01?page=2"), 2),
+        (Some("zinc://open-pdf/library/items/PARENT01?page=99"), 5),
+    ] {
+        if let Some(link) = link {
+            r.state.update(window, |s, cx| s.open_zinc_link(link, cx));
+        }
+        for _ in 0..50 {
+            window.run_until_parked();
+            if window.read(|cx| reader.read(cx).is_ready_for_test()) {
+                break;
+            }
+            window.executor().advance_clock(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(window.read(|cx| reader.read(cx).current_page_for_test()) + 1, page, "{link:?}");
+    }
+}
+
+#[gpui::test]
+fn the_page_of_a_link_is_dropped_for_a_file_without_pages(cx: &mut TestAppContext) {
+    let mut r = rig(cx, ViewMode::Cards);
+    let book = r._fixture.dir.join("book.epub");
+    std::fs::write(&book, b"PK").expect("write the book");
+    let sql = format!(
+        "UPDATE attachments SET content_type = 'application/epub+zip', path = '{}' WHERE item_key = 'ATTGONE1'",
+        book.display()
+    );
+    let db = r._fixture.open_db().expect("db");
+    zn_base::traits::SqlBackend::execute(&db, &sql, &[]).expect("make it a book");
+    drop(db);
+    open(&mut r, "zinc://open-pdf/library/items/ATTGONE1?page=3");
+    assert_eq!(read(&r, |s| s.active_tab.clone()), ActiveTab::Reader("ATTGONE1".into()));
+    assert_eq!(read(&r, |s| s.pending_reader_jump.clone()), None);
 }
 
 #[gpui::test]
