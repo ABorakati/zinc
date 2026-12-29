@@ -2389,6 +2389,65 @@ fn the_fit_button_gives_the_page_the_height_it_needs(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn two_pages_side_by_side_need_about_half_the_height(cx: &mut TestAppContext) {
+    let mut r = open_pdf_item_rig(cx, "header-two-pages", 512.0, 1100.0);
+    let height = |r: &Rig| r.cx.read(|cx| r.view.read(cx).test_header_height());
+    let page = |r: &mut Rig, i: usize| {
+        let name: &'static str = ["ip-header-preview-page-0", "ip-header-preview-page-1", "ip-header-preview-page-2"][i];
+        r.cx.debug_bounds(name)
+    };
+    let row = |r: &Rig| r.cx.read(|cx| r.view.read(cx).test_header_preview_page());
+    r.click("ip-header-preview-fit");
+    let (one_high, one) = (height(&r), page(&mut r, 0).expect("page 1").size);
+
+    r.click("ip-header-preview-two-pages");
+    let (left, right) = (page(&mut r, 0).expect("page 1"), page(&mut r, 1).expect("page 2"));
+    assert_eq!(left.top(), right.top());
+    assert!(right.left() > left.right());
+    let stage = r.cx.debug_bounds("ip-header-preview-scroll").expect("preview");
+    assert!(right.right() < stage.right() && left.bottom() < stage.bottom(), "both pages fit");
+    let saved_height = f32::from(one.height - left.size.height);
+    assert!((one_high - height(&r) - saved_height).abs() < 2.0, "the preview is lower by {saved_height}");
+
+    let room = f32::from(stage.size.height - left.size.height);
+    assert!((0.0..50.0).contains(&room), "{room} px more than the two pages need");
+
+    // After the splitter was moved, the fit button gives the two pages their height again.
+    let two_high = height(&r);
+    let from = r.cx.debug_bounds("ip-header-splitter").expect("splitter").center();
+    let to = point(from.x, from.y + px(120.0));
+    r.cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+    r.cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::default());
+    r.cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+    for _ in 0..4 {
+        r.settle_window();
+    }
+    assert!(height(&r) > two_high + 100.0);
+    r.click("ip-header-preview-fit");
+    assert_eq!(height(&r), two_high);
+
+    // An arrow turns two pages.
+    r.click("ip-header-preview-next");
+    assert_eq!(row(&r), 1);
+    let third = page(&mut r, 2).expect("page 3");
+    assert!((f32::from(third.top() - stage.top()) - 10.0).abs() < 2.0, "{third:?} in {stage:?}");
+
+    // It is remembered, and the small preview still shows one page.
+    let saved = AppState::open(Some(r.fixture.db_path_str().unwrap().to_owned()), false).expect("open library");
+    assert!(saved.two_page_preview && !saved.two_page_files_preview, "only at the top");
+    r.click("ip-header-preview-expand");
+    r.hover_preview();
+    assert!(r.cx.debug_bounds("ip-header-preview-two-pages").is_none());
+
+    // Back to one page: page 3, the first one in view, stays in view.
+    r.click("ip-header-preview-expand");
+    assert_eq!(row(&r), 1);
+    r.click("ip-header-preview-two-pages");
+    assert_eq!(row(&r), 2);
+    assert_eq!(height(&r), one_high);
+}
+
+#[gpui::test]
 fn a_click_on_the_card_of_a_missing_pdf_does_not_change_the_height(cx: &mut TestAppContext) {
     let mut r = pdf_item_rig(cx, "header-missing-pdf", 512.0, 1100.0, false);
     let expanded = |r: &Rig| r.cx.read(|cx| r.view.read(cx).test_is_header_expanded());

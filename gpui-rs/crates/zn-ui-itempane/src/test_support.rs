@@ -328,14 +328,14 @@ impl ItemPaneView {
 
     /// Current 0-based page index tracked by the top header PDF preview.
     pub fn test_header_preview_page(&self) -> usize {
-        self.header_preview_page
+        self.header_preview_row
     }
 
     /// Expected scroll offset `y` for the top of `page` (0-based) in the top header PDF preview.
     pub fn test_header_preview_page_top(&self, page: usize, cx: &gpui::App) -> Option<f32> {
         let detail = self.state.read(cx).selected_detail.as_ref()?;
-        let (_, lay) = self.header_preview_pdf_layout(detail)?;
-        Some(lay.page_top(page))
+        let (_, lay) = self.header_preview_pdf_layout(detail, cx)?;
+        Some(lay.row_top(page))
     }
 
     /// Painted bounds of the top header PDF preview's right-edge scrollbar strip, if scrollable.

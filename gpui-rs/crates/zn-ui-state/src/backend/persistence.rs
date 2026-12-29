@@ -244,6 +244,8 @@ impl AppState {
                 itempane_header_mode: self.itempane_header_mode,
                 itempane_header_height: self.itempane_header_height,
                 lock_preview_scrolling: self.lock_preview_scrolling,
+                two_page_preview: self.two_page_preview,
+                two_page_files_preview: self.two_page_files_preview,
                 cite_engine: self.cite_engine,
                 cite_paper_article_urls: self.cite_paper_article_urls,
                 cite_style: self.cite_style.clone(),
