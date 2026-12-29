@@ -12,7 +12,7 @@ use gpui::{
 use zn_engine_ctl::zotero_compat::on_demand::EngineStart;
 use zn_engine_ctl::zotero_compat::{BackgroundServiceMode, ZoteroPortState};
 use zn_engine_ctl::{DEFAULT_CONNECTOR_PORT, DEFAULT_WORD_PROCESSOR_PORT};
-use zn_ui_state::{AppState, ServiceStatus, ToastKind};
+use zn_ui_state::{AppState, ServiceStatus};
 use zn_ui_theme::{ButtonVariant, ThemeTokens, button, divider, icon, toggle_switch};
 
 use crate::controls::{BadgeTone, segmented, setting_row_block, status_badge};
@@ -542,7 +542,6 @@ pub(crate) fn render_zotero_port_row(
         );
 
         if compat.zotero_local_api_enabled && svc.zotero_port_state == ZoteroPortState::Active {
-            let st_copy = state.clone();
             local_api_block = local_api_block.child(
                 div()
                     .flex()
@@ -579,14 +578,6 @@ pub(crate) fn render_zotero_port_row(
                             cx.write_to_clipboard(ClipboardItem::new_string(
                                 ZOTERO_LOCAL_API_ITEMS_URL.to_owned(),
                             ));
-                            st_copy.update(cx, |s, cx| {
-                                s.toast(
-                                    "Copied Zotero Local API URL",
-                                    Some(ZOTERO_LOCAL_API_ITEMS_URL.to_owned()),
-                                    ToastKind::Success,
-                                    cx,
-                                );
-                            });
                         })),
                     ),
             );

@@ -469,15 +469,7 @@ impl AppState {
                 st.sync_plugins_ui();
                 st.refresh_plugin_sections_off_lock(cx);
                 match outcome {
-                    Ok(()) => {
-                        let state_label = if next_enabled { "enabled" } else { "disabled" };
-                        st.toast(
-                            format!("Plugin {state_label}"),
-                            Some(name),
-                            ToastKind::Info,
-                            cx,
-                        );
-                    }
+                    Ok(()) => cx.notify(),
                     Err(err) => {
                         st.toast(
                             "Could not update plugin state",

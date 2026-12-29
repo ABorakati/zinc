@@ -526,10 +526,11 @@ fn view_edit_view_keeps_the_same_editor(cx: &mut TestAppContext) {
     assert_eq!(r.editor(), view_ed);
 }
 
-// 13. A link clicked in View reaches the pane (the same event Edit uses).
+// 13. A link clicked in View reaches the pane (the same event Edit uses). The pane refuses this kind of link, so
+// the test opens no browser.
 #[gpui::test]
 fn link_click_in_view_emits_link_clicked(cx: &mut TestAppContext) {
-    let mut r = rig(cx, true, &[wrap("<p>see <a href=\"https://example.org/x\">here</a></p>")]);
+    let mut r = rig(cx, true, &[wrap("<p>see <a href=\"ftp://example.org/x\">here</a></p>")]);
     let ed = r.editor();
     let seen = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
     let log = seen.clone();
@@ -540,12 +541,11 @@ fn link_click_in_view_emits_link_clicked(cx: &mut TestAppContext) {
             }
         })
     });
-    let before = r.toast_titles().len();
-    r.cx.update(|_, cx| ed.update(cx, |_, cx| cx.emit(RichTextEvent::LinkClicked("https://example.org/x".into()))));
+    r.cx.update(|_, cx| ed.update(cx, |_, cx| cx.emit(RichTextEvent::LinkClicked("ftp://example.org/x".into()))));
     r.settle(0);
-    assert_eq!(*seen.borrow(), vec!["https://example.org/x".to_owned()]);
+    assert_eq!(*seen.borrow(), vec!["ftp://example.org/x".to_owned()]);
     let titles = r.toast_titles();
-    assert!(titles.len() > before, "the pane handled the click: {titles:?}");
+    assert!(titles.iter().any(|t| t == "Could not open link"), "the pane handled the click: {titles:?}");
 }
 
 // 14. A note that fails to parse is still shown in View (old renderer), with no empty view.

@@ -140,13 +140,6 @@ pub fn palette_hex(id: &str) -> Option<&'static str> {
         .map(|(_, _, hex)| *hex)
 }
 
-pub fn palette_name(id: &str) -> Option<&'static str> {
-    COLLECTION_PALETTE
-        .iter()
-        .find(|(cid, _, _)| *cid == id)
-        .map(|(_, name, _)| *name)
-}
-
 /// Exact 24 Lucide icons a collection can use (`folder` is the default and not stored).
 pub const COLLECTION_ICONS: &[&str] = &[
     "book",

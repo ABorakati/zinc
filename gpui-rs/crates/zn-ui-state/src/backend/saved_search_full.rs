@@ -398,16 +398,6 @@ impl AppState {
         self.active_advanced_search_level = SearchResultLevel::TopLevelItems;
         self.apply_saved_search_update_sync_full(&saved_key, final_name, match_all, active, options);
         self.set_view(LibraryView::SavedSearch(saved_key), cx);
-        self.toast(
-            if edit_key.is_some() {
-                format!("Updated saved search \"{final_name}\"")
-            } else {
-                format!("Created saved search \"{final_name}\"")
-            },
-            None,
-            ToastKind::Success,
-            cx,
-        );
     }
 
     /// Reconciles an edited/created saved search in memory and immediately refreshes the list

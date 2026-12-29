@@ -751,9 +751,9 @@ impl AppState {
             return;
         }
         match bbt_service::pin_key(&*self.db, item_key, value) {
-            Ok(info) => {
+            Ok(_) => {
                 self.bbt_after_key_edit(cx);
-                self.toast("Pinned the citation key", Some(info.key), ToastKind::Success, cx);
+                cx.notify();
             }
             Err(e) => self.bbt_report("Could not pin the citation key", &e, cx),
         }
@@ -765,14 +765,9 @@ impl AppState {
             return;
         }
         match bbt_service::unpin_key(&*self.db, item_key) {
-            Ok(info) => {
+            Ok(_) => {
                 self.bbt_after_key_edit(cx);
-                self.toast(
-                    "Unpinned the citation key",
-                    Some(info.key),
-                    ToastKind::Success,
-                    cx,
-                );
+                cx.notify();
             }
             Err(e) => self.bbt_report("Could not unpin the citation key", &e, cx),
         }
@@ -1040,22 +1035,6 @@ impl AppState {
             Ok(text) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                 self.services.acknowledge_db_self_write();
-                let n = item_keys.len();
-                let shown = if text.chars().count() > 120 {
-                    format!("{}…", text.chars().take(117).collect::<String>())
-                } else {
-                    text
-                };
-                self.toast(
-                    if n == 1 {
-                        "Copied the citation key".to_owned()
-                    } else {
-                        format!("Copied the citation keys of {n} items")
-                    },
-                    Some(shown),
-                    ToastKind::Success,
-                    cx,
-                );
             }
             Err(msg) => {
                 self.toast("Could not copy the citation key", Some(msg), ToastKind::Error, cx);
@@ -1191,8 +1170,6 @@ impl AppState {
                         ToastKind::Error,
                         cx,
                     );
-                } else {
-                    self.toast("Automatic export added", None, ToastKind::Success, cx);
                 }
                 cx.notify();
                 Ok(())

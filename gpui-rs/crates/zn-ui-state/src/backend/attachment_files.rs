@@ -276,14 +276,7 @@ mod native {
         pub fn save_attachment_storage(&mut self, patch: StoragePatch, cx: &mut Context<Self>) {
             let db_file = self.attachment_db_file().map(str::to_owned);
             match set_storage(db_file.as_deref(), &patch) {
-                Ok(_) => {
-                    self.toast(
-                        "Saved Files & Storage settings",
-                        None,
-                        ToastKind::Success,
-                        cx,
-                    );
-                }
+                Ok(_) => cx.notify(),
                 Err(e) => {
                     self.toast(
                         "Could not save the file settings",
@@ -304,17 +297,9 @@ mod native {
         ) {
             let db_file = self.attachment_db_file().map(str::to_owned);
             match set_base_dir(db_file.as_deref(), None, mode, path.as_deref()) {
-                Ok(info) => {
+                Ok(_) => {
                     self.follow_linked_base_dir(cx);
-                    let description = info
-                        .effective
-                        .map(|d| format!("Relative link files resolve under {d}"));
-                    self.toast(
-                        "Saved the linked file base directory",
-                        description,
-                        ToastKind::Success,
-                        cx,
-                    );
+                    cx.notify();
                 }
                 Err(e) => {
                     self.toast(
@@ -496,7 +481,6 @@ mod native {
                 };
                 let _ = this.update(cx, |state, cx| {
                     let Some(dir) = chosen else {
-                        state.toast("Folder not changed", None, ToastKind::Info, cx);
                         return;
                     };
                     let dir = dir.to_string_lossy().into_owned();
@@ -508,12 +492,7 @@ mod native {
                             ..Default::default()
                         },
                     ) {
-                        Ok(_) => state.toast(
-                            "Linked files folder changed",
-                            Some(dir),
-                            ToastKind::Success,
-                            cx,
-                        ),
+                        Ok(_) => cx.notify(),
                         Err(e) => state.toast(
                             "Could not save the folder",
                             Some(e.to_string()),
@@ -541,7 +520,6 @@ mod native {
                 };
                 let _ = this.update(cx, |state, cx| {
                     let Some(dir) = chosen else {
-                        state.toast("Base directory not changed", None, ToastKind::Info, cx);
                         return;
                     };
                     state.save_attachment_base_dir(
@@ -602,7 +580,6 @@ mod native {
             }
             let trimmed = new_name.trim().to_owned();
             if trimmed.is_empty() {
-                self.toast("Rename cancelled", None, ToastKind::Info, cx);
                 return;
             }
             let Some(db_path) = self.attachment_db_file().map(str::to_owned) else {
@@ -894,7 +871,7 @@ mod native {
                 return;
             };
             match open_file_folder(&path) {
-                Ok(()) => self.toast("Opened the file's folder", Some(path), ToastKind::Info, cx),
+                Ok(()) => {}
                 Err(e) => self.toast("Could not open the folder", Some(e), ToastKind::Error, cx),
             }
         }

@@ -34,7 +34,7 @@ use zn_ui_state::backend::child_menu::CHILD_MENU_W;
 use zn_ui_state::{
     ActiveAdvancedSearch, ActiveTab, AppState, CardDensity, CardTileMode, CardViewConfig,
     CitationCopy, GroupBy, LibraryView, MenuAction, PopupMenuItem, QuickSearchMode, SortLevel,
-    TableColumnAction, ToastKind, ViewMode,
+    TableColumnAction, ViewMode,
 };
 use zn_ui_theme::{
     ElasticScroll, ScrollInertia, TextInputEvent, ThemeTokens, WhenExt, ZnTextInput, auto_bidi,
@@ -1142,22 +1142,10 @@ impl ItemsPaneView {
                 for k in &keys {
                     st.remove_tag_from_item(k, &tag_name, cx);
                 }
-                st.toast(
-                    format!("Removed tag #{tag_name}"),
-                    Some(format!("{} item(s)", keys.len())),
-                    ToastKind::Info,
-                    cx,
-                );
             } else {
                 for k in &keys {
                     st.add_tag_to_item(k, &tag_name, cx);
                 }
-                st.toast(
-                    format!("Assigned tag #{tag_name}"),
-                    Some(format!("{} item(s)", keys.len())),
-                    ToastKind::Success,
-                    cx,
-                );
             }
         });
     }
@@ -1173,14 +1161,7 @@ impl ItemsPaneView {
             };
 
             // The toggle saves the read marks as well, so Space and M survive a restart.
-            let all_read = keys.iter().all(|k| !st.is_key_unread_in_list(k));
             st.toggle_read(&keys, cx);
-            st.toast(
-                if all_read { "Marked unread" } else { "Marked read" },
-                Some(format!("{} item(s)", keys.len())),
-                ToastKind::Info,
-                cx,
-            );
             cx.notify();
         });
     }
@@ -1254,7 +1235,6 @@ impl ItemsPaneView {
                         keys,
                         bibliography,
                         toast_title,
-                        show_text: true,
                         start_drag: false,
                     },
                     cx,

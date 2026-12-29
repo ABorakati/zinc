@@ -19,18 +19,12 @@ impl AppState {
             Some(self.library_id),
             CreateCollectionOptions::default(),
         ) {
-            Ok(col) => {
+            Ok(_) => {
                 self.services.acknowledge_db_self_write();
                 if let Some(pk) = parent_key {
                     self.expanded_collections.insert(pk.to_owned());
                 }
                 self.reload_after_write(cx);
-                self.toast(
-                    format!("Created collection \"{}\"", col.name),
-                    None,
-                    ToastKind::Success,
-                    cx,
-                );
             }
             Err(e) => {
                 self.toast(
@@ -296,36 +290,15 @@ impl AppState {
     }
 
     pub fn toggle_pin_collection(&mut self, key: &str, cx: &mut Context<Self>) {
-        let pinned = self.collection_styles.toggle_pin(key);
+        self.collection_styles.toggle_pin(key);
         let _ = self.collection_styles.save_atomic();
-        let name = self
-            .collections
-            .iter()
-            .find(|c| c.key == key)
-            .map(|c| c.name.clone())
-            .unwrap_or_else(|| "Collection".into());
-        self.toast(
-            if pinned {
-                format!("Pinned \"{name}\"")
-            } else {
-                format!("Unpinned \"{name}\"")
-            },
-            None,
-            ToastKind::Info,
-            cx,
-        );
+        cx.notify();
     }
 
     pub fn set_collection_color(&mut self, key: &str, color: Option<&str>, cx: &mut Context<Self>) {
         self.collection_styles.set_color(key, color);
         let _ = self.collection_styles.save_atomic();
-        let label = color.and_then(palette_name).unwrap_or("Default");
-        self.toast(
-            format!("Collection colour: {label}"),
-            None,
-            ToastKind::Info,
-            cx,
-        );
+        cx.notify();
     }
 
     pub fn set_collection_icon(&mut self, key: &str, icon: Option<&str>, cx: &mut Context<Self>) {
@@ -373,12 +346,7 @@ impl AppState {
         self.collection_styles
             .set_group(CollectionGroupKey::Section);
         let _ = self.collection_styles.save_atomic();
-        self.toast(
-            format!("Created section \"{clean}\""),
-            None,
-            ToastKind::Success,
-            cx,
-        );
+        cx.notify();
     }
 
     pub fn rename_collection_section(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
@@ -388,12 +356,7 @@ impl AppState {
         }
         if self.collection_styles.rename_section(from, clean) {
             let _ = self.collection_styles.save_atomic();
-            self.toast(
-                format!("Renamed section to \"{clean}\""),
-                None,
-                ToastKind::Success,
-                cx,
-            );
+            cx.notify();
         } else {
             self.toast(
                 format!("A section named \"{clean}\" already exists"),

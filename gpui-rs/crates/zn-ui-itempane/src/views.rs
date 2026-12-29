@@ -8,7 +8,7 @@ use gpui::{
 };
 use zn_ui_state::{
     ActiveDialog, AppState, BulkFieldEditMode, CitationCopy, Collection, ItemDetail, ItemSummary,
-    LibraryView, MenuAction, SharedFieldValue, ToastKind,
+    LibraryView, MenuAction, SharedFieldValue,
 };
 use zn_ui_theme::bidi::{auto_bidi, is_rtl};
 use zn_ui_theme::{
@@ -1547,7 +1547,6 @@ pub fn render_multi_select(
                                     toast_title: format!("Copied {} citations", keys.len()),
                                     keys,
                                     bibliography: false,
-                                    show_text: true,
                                     start_drag: false,
                                 },
                                 cx,
@@ -1573,7 +1572,6 @@ pub fn render_multi_select(
                                     toast_title: format!("Copied bibliography ({} items)", keys.len()),
                                     keys,
                                     bibliography: true,
-                                    show_text: false,
                                     start_drag: false,
                                 },
                                 cx,
@@ -1620,25 +1618,9 @@ pub fn render_multi_select(
                     .flex_1()
                     .on_click(cx.listener(move |this, _ev, _window, cx| {
                         this.state.update(cx, |s, cx| {
-                            if all_read {
-                                s.set_keys_read(&keys_read, false);
-                                s.save_read_state_now();
-                                s.toast(
-                                    format!("Marked {} item(s) unread", keys_read.len()),
-                                    None,
-                                    ToastKind::Info,
-                                    cx,
-                                );
-                            } else {
-                                s.set_keys_read(&keys_read, true);
-                                s.save_read_state_now();
-                                s.toast(
-                                    format!("Marked {} item(s) read", keys_read.len()),
-                                    None,
-                                    ToastKind::Success,
-                                    cx,
-                                );
-                            }
+                            s.set_keys_read(&keys_read, !all_read);
+                            s.save_read_state_now();
+                            cx.notify();
                         });
                     })),
                 ),

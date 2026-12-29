@@ -379,9 +379,7 @@ pub(crate) fn build_image_resolver(
 /// Open a link from a note in the external browser and report the outcome via toast.
 pub(crate) fn open_note_link(state: &Entity<AppState>, url: &str, cx: &mut App) {
     match open_external_url_in_app(url, cx) {
-        Ok(()) => state.update(cx, |s, cx| {
-            s.toast("Opened link", Some(url.to_owned()), ToastKind::Info, cx);
-        }),
+        Ok(()) => {}
         Err(err) => state.update(cx, |s, cx| {
             s.toast("Could not open link", Some(err), ToastKind::Error, cx);
         }),
@@ -437,9 +435,6 @@ pub(crate) fn open_cited_item(
 
     if let Some(text) = fallback_copy_text {
         cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
-        state.update(cx, |s, cx| {
-            s.toast("Copied citation", Some(text.to_owned()), ToastKind::Success, cx);
-        });
     }
 }
 
@@ -448,7 +443,6 @@ pub(crate) fn open_annotation_backlink(
     state: &Entity<AppState>,
     parent_key: &str,
     attachment_key: Option<&str>,
-    page_label: Option<&str>,
     page_index: Option<usize>,
     cx: &mut App,
 ) {
@@ -481,19 +475,10 @@ pub(crate) fn open_annotation_backlink(
             .unwrap_or_else(|| "PDF Reader".to_owned());
 
         if let Some(ak) = resolved_att {
-            st.open_attachment_tab(&ak, &tab_title, parent_key, cx);
-            if let Some(lbl) = page_label
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .or_else(|| page_index.map(|i| (i + 1).to_string()))
-            {
-                st.toast(
-                    format!("Opened PDF at page {lbl}"),
-                    Some(tab_title),
-                    ToastKind::Info,
-                    cx,
-                );
+            if let Some(page) = page_index {
+                st.pending_reader_jump = Some((parent_key.to_owned(), page, None));
             }
+            st.open_attachment_tab(&ak, &tab_title, parent_key, cx);
         } else {
             st.toast(
                 "No linked PDF attachment found",

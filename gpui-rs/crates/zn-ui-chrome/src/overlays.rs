@@ -1006,9 +1006,7 @@ impl OverlayHostView {
             Some(ActiveDialog::RenameAttachmentFile { keys, current_name }) => {
                 self.state.update(cx, |st, cx| {
                     st.open_dialog = None;
-                    if text.is_empty() {
-                        st.toast("Rename cancelled", None, ToastKind::Info, cx);
-                    } else if text != current_name {
+                    if !text.is_empty() && text != current_name {
                         st.execute_rename_attachment_file(keys, text, cx);
                     } else {
                         cx.notify();
@@ -5208,18 +5206,10 @@ impl OverlayHostView {
                                     30.,
                                     theme,
                                 )
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(cx.listener(move |_, _, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
                                         plain_report.clone(),
                                     ));
-                                    this.state.update(cx, |st, cx| {
-                                        st.toast(
-                                            "Copied diagnostic report",
-                                            None,
-                                            ToastKind::Success,
-                                            cx,
-                                        );
-                                    });
                                 })),
                             )
                             .child(
@@ -5345,12 +5335,6 @@ impl OverlayHostView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.update(cx, |st, cx| {
                             st.set_zotero_sync_conflicts(pol_id, cx);
-                            st.toast(
-                                format!("Conflict policy: {pol_label}"),
-                                None,
-                                ToastKind::Info,
-                                cx,
-                            );
                         });
                         cx.notify();
                     }))
@@ -6582,14 +6566,6 @@ impl OverlayHostView {
                                                 Ok(()) => {
                                                     let fh = this.dialog_input.read(cx).focus_handle(cx);
                                                     window.focus(&fh, cx);
-                                                    this.state.update(cx, |st, cx| {
-                                                        st.toast(
-                                                            "Opened Zotero API key page",
-                                                            Some("Generate a key and paste it below.".into()),
-                                                            ToastKind::Info,
-                                                            cx,
-                                                        );
-                                                    });
                                                 }
                                                 Err(e) => {
                                                     this.state.update(cx, |st, cx| {

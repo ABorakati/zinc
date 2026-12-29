@@ -17,27 +17,6 @@ use zn_doc_cite::{UniversalCiteItem, wrap_citation_html_with_anchor};
 /// Selection size at which `copy_citations` shows an in-progress toast.
 const LARGE_COPY_THRESHOLD: usize = 200;
 
-/// Maximum characters shown in a copy confirmation toast; the clipboard keeps the full text.
-const TOAST_TEXT_MAX_CHARS: usize = 200;
-
-fn truncate_toast_text(text: &str) -> String {
-    match text.char_indices().nth(TOAST_TEXT_MAX_CHARS) {
-        Some((at, _)) => format!("{}\u{2026}", text[..at].trim_end()),
-        None => text.to_owned(),
-    }
-}
-
-fn copied_toast_payload(text: Option<String>, fallback: bool) -> (Option<String>, ToastKind) {
-    if !fallback {
-        return (text, ToastKind::Success);
-    }
-    let detail = match text {
-        Some(text) => format!("{FALLBACK_NOTE}\n{text}"),
-        None => FALLBACK_NOTE.to_owned(),
-    };
-    (Some(detail), ToastKind::Info)
-}
-
 fn load_citekeys(db: &dyn SqlBackend, keys: &[String]) -> HashMap<String, String> {
     zn_services::bbt_service::get_key_infos(db, keys)
         .ok()
@@ -193,10 +172,8 @@ pub struct CitePreviewResult {
 pub struct CitationCopy {
     pub keys: Vec<String>,
     pub bibliography: bool,
-    /// Title of the toast shown once the text is on the clipboard.
+    /// Title of the message shown when another formatter than the chosen one made the text.
     pub toast_title: String,
-    /// Show the copied text in the toast.
-    pub show_text: bool,
     /// Also hand the formatted text (plain and HTML) to the quick-copy drag.
     pub start_drag: bool,
 }
@@ -717,7 +694,6 @@ impl AppState {
                     "Copied citation"
                 }
                 .to_owned(),
-                show_text: true,
                 start_drag: false,
             },
             cx,
@@ -752,7 +728,7 @@ impl AppState {
         ) {
             Ok(copied) => {
                 if copied.fallback {
-                    self.toast_copied("Bibliography ready to drag", None, true, cx);
+                    self.toast_fallback("Bibliography ready to drag", cx);
                 }
                 self.pending_drag_out = Some((copied.plain, copied.html));
                 cx.notify();
@@ -762,7 +738,7 @@ impl AppState {
     }
 
     /// Read and format the requested items in the background, then put them on the clipboard as
-    /// formatted and plain text and show a toast. An in-text citation carries the link that
+    /// formatted and plain text. An in-text citation carries the link that
     /// Refresh Clipboard updates it by, like one from the citation picker. Nothing is copied if
     /// no item could be loaded or the style cannot format them.
     pub fn copy_citations(&mut self, request: CitationCopy, cx: &mut Context<Self>) {
@@ -995,8 +971,10 @@ impl AppState {
             let result = job.await;
             let _ = this.update(cx, |st, cx| match result {
                 Ok((combined, fallback)) => {
-                    cx.write_to_clipboard(ClipboardItem::new_string(combined.clone()));
-                    st.toast_copied(toast_title, Some(combined), fallback, cx);
+                    cx.write_to_clipboard(ClipboardItem::new_string(combined));
+                    if fallback {
+                        st.toast_fallback(toast_title, cx);
+                    }
                 }
                 Err(err) => st.toast(COPY_FAILED, Some(err), ToastKind::Error, cx),
             });
@@ -1031,28 +1009,20 @@ impl AppState {
         if request.start_drag {
             self.pending_drag_out = Some((copied.plain.clone(), copied.html));
         }
-        let text = request
-            .show_text
-            .then(|| truncate_toast_text(&copied.plain));
-        if let Some(id) = progress_toast {
-            let (detail, kind) = copied_toast_payload(text, copied.fallback);
-            self.upsert_toast(Some(id), request.toast_title, detail, kind, cx);
-        } else {
-            self.toast_copied(request.toast_title, text, copied.fallback, cx);
+        match progress_toast {
+            Some(id) if copied.fallback => {
+                let note = Some(FALLBACK_NOTE.to_owned());
+                self.upsert_toast(Some(id), request.toast_title, note, ToastKind::Info, cx);
+            }
+            Some(id) => self.dismiss_notification(id, cx),
+            None if copied.fallback => self.toast_fallback(request.toast_title, cx),
+            None => {}
         }
     }
 
-    /// The toast after a copy or drag; it also says when another formatter than the chosen one
-    /// made the text.
-    fn toast_copied(
-        &mut self,
-        title: impl Into<String>,
-        text: Option<String>,
-        fallback: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let (detail, kind) = copied_toast_payload(text, fallback);
-        self.toast(title, detail, kind, cx);
+    /// Says that another formatter than the chosen one made the copied or dragged text.
+    fn toast_fallback(&mut self, title: impl Into<String>, cx: &mut Context<Self>) {
+        self.toast(title, Some(FALLBACK_NOTE.to_owned()), ToastKind::Info, cx);
     }
 }
 
@@ -1498,17 +1468,6 @@ mod tests {
     }
 
     #[test]
-    fn truncate_toast_text_preserves_short_and_slices_utf8_safely() {
-        assert_eq!(truncate_toast_text("Short (Smith, 2024)"), "Short (Smith, 2024)");
-        let exact = "a".repeat(TOAST_TEXT_MAX_CHARS);
-        assert_eq!(truncate_toast_text(&exact), exact);
-        let long = format!("{}é   trailing", "x".repeat(TOAST_TEXT_MAX_CHARS - 1));
-        let out = truncate_toast_text(&long);
-        assert!(out.ends_with('\u{2026}') && out.contains('é'));
-        assert_eq!(out.chars().count(), TOAST_TEXT_MAX_CHARS + 1);
-    }
-
-    #[test]
     fn single_run_citeproc_rs_citations_match_two_run_output() {
         let rt = CiteRuntime::new();
         let items = vec![
@@ -1561,7 +1520,7 @@ mod tests {
                 }));
             });
             state.update(cx, |st, cx| {
-                st.copy_citations(CitationCopy { keys: mixed.clone(), bibliography: false, toast_title: "Copied".into(), show_text: true, start_drag: true }, cx);
+                st.copy_citations(CitationCopy { keys: mixed.clone(), bibliography: false, toast_title: "Copied".into(), start_drag: true }, cx);
             });
             cx.run_until_parked();
             assert_eq!(captured.lock().unwrap().take(), Some((exp_cit_p.clone(), exp_cit_h.clone())));
@@ -1570,14 +1529,12 @@ mod tests {
                 assert!(zn_services::bbt_service::key_info(&*st.db, "KEY_B2").unwrap().is_some());
             });
             state.update(cx, |st, cx| {
-                st.copy_citations(CitationCopy { keys: mixed.clone(), bibliography: true, toast_title: "Copied bib".into(), show_text: true, start_drag: false }, cx);
+                st.copy_citations(CitationCopy { keys: mixed.clone(), bibliography: true, toast_title: "Copied bib".into(), start_drag: false }, cx);
             });
             cx.run_until_parked();
             assert_eq!(captured.lock().unwrap().take(), Some((exp_bib_p.clone(), exp_bib_h.clone())));
             state.read_with(cx, |st, _| {
-                let desc = st.toasts.last().and_then(|t| t.description.as_deref()).unwrap();
-                assert!(exp_bib_p.chars().count() > TOAST_TEXT_MAX_CHARS && desc.ends_with('\u{2026}'));
-                assert_eq!(desc.chars().count(), TOAST_TEXT_MAX_CHARS + 1);
+                assert!(st.toasts.is_empty(), "a copy that worked says nothing");
             });
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -1602,7 +1559,7 @@ mod tests {
             st.db_path = missing;
             assert!(st.background_reads_ok());
             st.cite_engine = CiteEngine::CiteprocRs;
-            st.copy_citations(CitationCopy { keys: vec!["K1".into()], bibliography: false, toast_title: "Copied".into(), show_text: false, start_drag: false }, cx);
+            st.copy_citations(CitationCopy { keys: vec!["K1".into()], bibliography: false, toast_title: "Copied".into(), start_drag: false }, cx);
         });
         cx.run_until_parked();
         state.read_with(cx, |st, _| {
@@ -1615,16 +1572,15 @@ mod tests {
         let many = vec![key; LARGE_COPY_THRESHOLD];
         demo.update(cx, |st, cx| {
             st.cite_engine = CiteEngine::CiteprocRs;
-            st.copy_citations(CitationCopy { keys: many.clone(), bibliography: false, toast_title: "First".into(), show_text: false, start_drag: false }, cx);
+            st.copy_citations(CitationCopy { keys: many.clone(), bibliography: false, toast_title: "First".into(), start_drag: false }, cx);
             let (g1, t1) = (st.cite_rt.copy_generation, st.cite_rt.copy_progress_toast.expect("toast 1"));
-            st.copy_citations(CitationCopy { keys: many, bibliography: false, toast_title: "Second".into(), show_text: false, start_drag: false }, cx);
+            st.copy_citations(CitationCopy { keys: many, bibliography: false, toast_title: "Second".into(), start_drag: false }, cx);
             assert!(st.cite_rt.copy_generation > g1);
             assert!(!st.toasts.iter().any(|t| t.id == t1), "older progress toast must close");
         });
         cx.run_until_parked();
         demo.read_with(cx, |st, _| {
-            assert!(st.toasts.iter().any(|t| t.title == "Second"));
-            assert!(!st.toasts.iter().any(|t| t.title == "First"));
+            assert!(st.toasts.is_empty(), "the progress message closes when the copy is done");
         });
     }
 }

@@ -57,7 +57,7 @@ fn sidebar_order_rows(
 
 /// The command that opens the citation picker, with a button that copies it.
 #[cfg(not(target_arch = "wasm32"))]
-fn cite_picker_command_row(state: Entity<AppState>, theme: &ThemeTokens) -> Div {
+fn cite_picker_command_row(theme: &ThemeTokens) -> Div {
     let command = SharedString::from(zn_ui_state::cite_picker_command());
     let shown = command.clone();
     div()
@@ -92,9 +92,6 @@ fn cite_picker_command_row(state: Entity<AppState>, theme: &ThemeTokens) -> Div 
             .debug_selector(|| "settings-cite-picker-command-copy".into())
             .on_click(move |_ev, _window, cx| {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(command.to_string()));
-                state.update(cx, |s, cx| {
-                    s.toast("Copied the command", None, ToastKind::Success, cx);
-                });
             }),
         )
 }
@@ -1217,7 +1214,7 @@ impl SettingsView {
                         s.sidebar_width = 244.0;
                         s.itempane_width = 390.0;
                         s.save_prefs_now();
-                        s.toast("Sidebars reset", None, ToastKind::Success, cx);
+                        cx.notify();
                     });
                 })
                 .into_any_element();
@@ -1370,7 +1367,7 @@ impl SettingsView {
                         s.collections_fraction = 0.62;
                         s.view_mode = ViewMode::Cards;
                         s.reset_card_defaults(cx);
-                        s.toast("Layout reset", None, ToastKind::Success, cx);
+                        cx.notify();
                     });
                 })
                 .into_any_element();
@@ -1631,7 +1628,7 @@ impl SettingsView {
                         s.pdf_open_with = PdfOpenWith::Zinc;
                         s.pdf_gpu_rendering = true;
                         s.save_prefs_now();
-                        s.toast("Reader defaults restored", None, ToastKind::Info, cx);
+                        cx.notify();
                     });
                 })
                 .into_any_element();
@@ -1840,7 +1837,7 @@ impl SettingsView {
                                  keyboard settings that runs this command:"
                                     .to_owned(),
                             ))
-                            .child(cite_picker_command_row(state.clone(), theme));
+                            .child(cite_picker_command_row(theme));
                     }
                     setting_row_block(
                         meta.label,
@@ -2212,12 +2209,6 @@ impl SettingsView {
                     move |policy, _window, cx| {
                         state.update(cx, |s, cx| {
                             s.set_zotero_sync_conflicts(policy, cx);
-                            s.toast(
-                                format!("Conflict policy: {}", policy.label()),
-                                None,
-                                ToastKind::Info,
-                                cx,
-                            );
                         });
                     },
                 )
@@ -2380,12 +2371,7 @@ impl SettingsView {
                                     );
                                     let state = this.state.clone();
                                     state.update(cx, |s, cx| match shown {
-                                        Ok(()) => s.toast(
-                                            "Opened the library's folder",
-                                            Some(snap_clone_db.db_path.clone()),
-                                            ToastKind::Info,
-                                            cx,
-                                        ),
+                                        Ok(()) => {}
                                         Err(e) => s.toast(
                                             "Could not open the folder",
                                             Some(e),
@@ -2457,12 +2443,7 @@ impl SettingsView {
                                     let shown = open_directory_in_file_manager(&dir);
                                     let state = this.state.clone();
                                     state.update(cx, |s, cx| match shown {
-                                        Ok(()) => s.toast(
-                                            "Opened the attachments folder",
-                                            Some(show_path.clone()),
-                                            ToastKind::Info,
-                                            cx,
-                                        ),
+                                        Ok(()) => {}
                                         Err(e) => s.toast(
                                             "Could not open the folder",
                                             Some(e),
@@ -3145,14 +3126,6 @@ impl SettingsView {
                             this.extra.update_channel = channel;
                             this.extra.save();
                             this.update_state = UpdateUiState::Idle;
-                            this.state.update(cx, |s, cx| {
-                                s.toast(
-                                    format!("Update channel set to {}", channel.label()),
-                                    None,
-                                    ToastKind::Info,
-                                    cx,
-                                );
-                            });
                             cx.notify();
                         });
                     },
@@ -3294,7 +3267,6 @@ impl SettingsView {
                     manifest,
                     manual_reason.as_ref(),
                     install_error.as_ref(),
-                    &self.state,
                     theme,
                     cx,
                 ),

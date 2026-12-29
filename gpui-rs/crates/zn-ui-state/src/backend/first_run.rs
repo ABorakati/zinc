@@ -170,12 +170,7 @@ impl AppState {
         }
         match self.open_as_library(&path) {
             Ok(opened) => {
-                self.toast(
-                    "New library created",
-                    Some(opened.clone()),
-                    ToastKind::Success,
-                    cx,
-                );
+                cx.notify();
                 Ok(opened)
             }
             Err(e) => {
@@ -212,11 +207,7 @@ impl AppState {
         }
         match self.open_as_library(path) {
             Ok(opened) => {
-                let detail = match info.items {
-                    Some(items) => format!("{items} top-level items"),
-                    None => opened.clone(),
-                };
-                self.toast("Library opened", Some(detail), ToastKind::Success, cx);
+                cx.notify();
                 Ok(opened)
             }
             Err(e) => {

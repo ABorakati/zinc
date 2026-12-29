@@ -718,7 +718,6 @@ fn render_rich_text(
             let state = ctx.state.clone();
             let parent_key = ctx.parent_item_key.to_owned();
             let att_key = parsed.attachment_key.clone();
-            let page_lbl = parsed.page_label.clone();
             let page_idx = parsed.page_index;
 
             row = row.child(
@@ -744,7 +743,6 @@ fn render_rich_text(
                             &state,
                             &parent_key,
                             att_key.as_deref(),
-                            page_lbl.as_deref(),
                             page_idx,
                             cx,
                         );

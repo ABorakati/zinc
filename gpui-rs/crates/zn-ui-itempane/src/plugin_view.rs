@@ -2021,16 +2021,7 @@ fn render_ui_node(
                             return;
                         }
                         match open_external_url_in_app(href, cx) {
-                            Ok(()) => {
-                                this.state.update(cx, |st, cx| {
-                                    st.toast(
-                                        "Opened link",
-                                        Some(href.clone()),
-                                        ToastKind::Info,
-                                        cx,
-                                    );
-                                });
-                            }
+                            Ok(()) => {}
                             Err(err) => {
                                 this.state.update(cx, |st, cx| {
                                     st.toast(
@@ -2607,11 +2598,8 @@ fn render_ui_node(
                             .py(px(2.))
                             .cursor_pointer()
                             .hover(move |s| s.bg(hover_bg))
-                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            .on_click(cx.listener(move |_this, _ev, _window, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(src_copy.clone()));
-                                this.state.update(cx, |st, cx| {
-                                    st.toast("Copied code to clipboard", None, ToastKind::Success, cx);
-                                });
                             }))
                             .child(icon("copy", 10.5, theme.muted_foreground))
                             .child(
@@ -2979,16 +2967,7 @@ fn render_ui_node(
                             .hover(move |s| s.bg(hover_bg))
                             .on_click(cx.listener(move |this, _ev, _window, cx| {
                                 match open_external_url_in_app(&href, cx) {
-                                    Ok(()) => {
-                                        this.state.update(cx, |st, cx| {
-                                            st.toast(
-                                                "Opened in tab",
-                                                Some(href.clone()),
-                                                ToastKind::Info,
-                                                cx,
-                                            );
-                                        });
-                                    }
+                                    Ok(()) => {}
                                     Err(err) => {
                                         this.state.update(cx, |st, cx| {
                                             st.toast(

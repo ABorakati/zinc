@@ -619,7 +619,7 @@ impl ItemPaneView {
 
     /// Click an item in the "Add Related" list.
     pub fn test_add_related(&mut self, parent_key: &str, target_key: &str, cx: &mut Context<Self>) {
-        self.add_related_item(parent_key, target_key, "", cx);
+        self.add_related_item(parent_key, target_key, cx);
     }
 
     /// Click the remove button on a related item.

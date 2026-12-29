@@ -1644,12 +1644,6 @@ impl SettingsView {
         self.cancel_shortcut_edit(cx);
         self.state.update(cx, |s, cx| {
             s.reset_all_shortcuts(cx);
-            s.toast(
-                "Shortcuts are back to their defaults",
-                None,
-                ToastKind::Success,
-                cx,
-            );
         });
     }
 
@@ -1931,7 +1925,7 @@ impl SettingsView {
         self.proxy_input.update(cx, |inp, cx| inp.set_text("", cx));
         self.state.update(cx, |s, cx| {
             s.set_proxy_config(cfg, cx);
-            s.toast("Proxy added", None, ToastKind::Success, cx);
+            cx.notify();
         });
         cx.notify();
     }
@@ -1953,7 +1947,7 @@ impl SettingsView {
         self.state.update(cx, |s, cx| {
             s.openurl_resolver = cleaned;
             s.save_prefs_now();
-            s.toast("OpenURL resolver saved", None, ToastKind::Success, cx);
+            cx.notify();
         });
         cx.notify();
     }
@@ -1963,7 +1957,6 @@ impl SettingsView {
         self.custom_theme_status = None;
         let (accent, journal) = self.state.update(cx, |s, cx| {
             s.reset_appearance_defaults(cx);
-            s.toast("Appearance reset to defaults", None, ToastKind::Info, cx);
             (s.custom_accent.clone(), s.custom_journal.clone())
         });
         self.accent_input
@@ -2612,16 +2605,7 @@ impl SettingsView {
         let spawn_res = open_directory_in_file_manager(&dir);
 
         match spawn_res {
-            Ok(_) => {
-                self.state.update(cx, |s, cx| {
-                    s.toast(
-                        "Opened data directory",
-                        Some(dir.display().to_string()),
-                        ToastKind::Info,
-                        cx,
-                    );
-                });
-            }
+            Ok(_) => {}
             Err(err) => {
                 self.state.update(cx, |s, cx| {
                     s.toast(
@@ -2638,16 +2622,7 @@ impl SettingsView {
     fn open_official_zotero_connector_page(&mut self, cx: &mut Context<Self>) {
         let url = "https://www.zotero.org/download/connectors";
         match open_external_url(url, cx) {
-            Ok(_) => {
-                self.state.update(cx, |s, cx| {
-                    s.toast(
-                        "Opened official Zotero Connector page",
-                        Some(url.to_owned()),
-                        ToastKind::Info,
-                        cx,
-                    );
-                });
-            }
+            Ok(_) => {}
             Err(err) => {
                 self.state.update(cx, |s, cx| {
                     s.toast(
@@ -4200,14 +4175,8 @@ impl SettingsView {
                     .on_click(move |_ev, _window, cx| {
                         let _ = std::fs::create_dir_all(&folder);
                         let res = open_directory_in_file_manager(&folder);
-                        let dir_display = folder.display().to_string();
                         st_open.update(cx, |s, cx| match res {
-                            Ok(_) => s.toast(
-                                "Opened vendor folder",
-                                Some(dir_display),
-                                ToastKind::Info,
-                                cx,
-                            ),
+                            Ok(_) => {}
                             Err(err) => s.toast(
                                 "Could not open vendor folder",
                                 Some(err),
@@ -7669,18 +7638,10 @@ impl SettingsView {
                     26.,
                     theme,
                 )
-                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                .on_click(cx.listener(move |_this, _ev, _window, cx| {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(
                         connector_url_copy.clone(),
                     ));
-                    this.state.update(cx, |s, cx| {
-                        s.toast(
-                            "Copied connection address",
-                            Some(connector_url_copy.clone()),
-                            ToastKind::Success,
-                            cx,
-                        );
-                    });
                 })),
             );
         }

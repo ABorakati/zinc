@@ -755,7 +755,7 @@ impl AppState {
     pub fn locate_restore_defaults(&mut self, cx: &mut Context<Self>) {
         self.extra.locate_engines = default_engines();
         self.extra.save();
-        self.toast("Default engines restored", None, ToastKind::Success, cx);
+        cx.notify();
     }
 
     /// Add an engine from the address of its OpenSearch description (an XML file a search
@@ -988,16 +988,6 @@ impl AppState {
                 if self.set_keys_read(&keys, read) {
                     self.save_read_state_now();
                 }
-                self.toast(
-                    format!(
-                        "Marked {} {}",
-                        plural(keys.len(), "item", "items"),
-                        if read { "read" } else { "unread" }
-                    ),
-                    None,
-                    ToastKind::Info,
-                    cx,
-                );
                 cx.notify();
             }
             ExtraAction::SetInPublications { keys, publish } => {
@@ -1013,7 +1003,6 @@ impl AppState {
                             "Copied bibliography of {}",
                             plural(n, "item", "items")
                         ),
-                        show_text: false,
                         start_drag: false,
                     },
                     cx,
@@ -1074,32 +1063,13 @@ impl AppState {
         if !self.guard_writable(cx) {
             return;
         }
-        let mut changed = 0usize;
         for key in keys {
             let mut patch = Map::new();
             patch.insert("inPublications".into(), Value::Bool(publish));
-            if patch_item(&*self.db, key, &patch).is_ok() {
-                changed += 1;
-            }
+            let _ = patch_item(&*self.db, key, &patch);
         }
         self.services.acknowledge_db_self_write();
         self.reload_after_write(cx);
-        self.toast(
-            if publish {
-                format!(
-                    "Added {} to My Publications",
-                    plural(changed, "item", "items")
-                )
-            } else {
-                format!(
-                    "Removed {} from My Publications",
-                    plural(changed, "item", "items")
-                )
-            },
-            None,
-            ToastKind::Success,
-            cx,
-        );
     }
 
     /// "Open": the best file of the item (PDF, then EPUB, then a snapshot, then any file), else

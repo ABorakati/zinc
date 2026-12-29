@@ -369,13 +369,6 @@ fn ctrl_shift_c_copies_bibliography_and_ctrl_shift_a_copies_citation(cx: &mut Te
         bib_lower.contains("diagnostic accuracy") || bib_lower.contains("lancet digital health"),
         "bibliography must include article title or journal text: {bib}"
     );
-    vcx.read(|cx| {
-        assert_eq!(
-            state.read(cx).toasts.last().map(|t| t.title.as_str()),
-            Some("Copied bibliography"),
-            "Ctrl+Shift+C should report bibliography copy toast"
-        );
-    });
 
     // Dispatch Ctrl+Shift+A (Cmd+Shift+A on macOS) -> short in-text citation.
     vcx.simulate_keystrokes(&format!("{MAIN_KEY}-shift-a"));
@@ -402,13 +395,7 @@ fn ctrl_shift_c_copies_bibliography_and_ctrl_shift_a_copies_citation(cx: &mut Te
         !citation_lower.contains("diagnostic accuracy of foundation models"),
         "in-text citation must not contain the full article title: {citation}"
     );
-    vcx.read(|cx| {
-        assert_eq!(
-            state.read(cx).toasts.last().map(|t| t.title.as_str()),
-            Some("Copied citation"),
-            "Ctrl+Shift+A should report citation copy toast"
-        );
-    });
+    assert!(vcx.read(|cx| state.read(cx).toasts.is_empty()), "copying says nothing");
 }
 
 // ---------------------------------------------------------------------------------------------

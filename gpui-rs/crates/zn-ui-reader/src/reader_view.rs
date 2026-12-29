@@ -5758,14 +5758,6 @@ impl ReaderView {
                 self.annotations.push(created);
                 self.record_annotation_undo("Create area annotation", None, after, cx);
                 self.save_annotations(cx);
-                self.state.update(cx, |s, cx| {
-                    s.toast(
-                        "Created area annotation",
-                        Some(format!("Page {}", draft.page_index + 1)),
-                        ToastKind::Success,
-                        cx,
-                    );
-                });
                 cx.notify();
             } else {
                 // A click, not a drag: the tool stays on after an area is drawn, and the area
@@ -6006,11 +5998,7 @@ impl ReaderView {
         if text.is_empty() {
             return;
         }
-        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-        let preview = safe_truncate_chars(&text, 64);
-        self.state.update(cx, |s, cx| {
-            s.toast("Copied selected text", Some(preview), ToastKind::Success, cx);
-        });
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.selection = None;
         self.clear_plugin_pdf_selection(cx);
         self.reading_selection = None;
@@ -6508,16 +6496,7 @@ impl ReaderView {
             return;
         };
         match zn_ui_theme::platform::open_external_url_in_app(valid, cx) {
-            Ok(()) => {
-                self.state.update(cx, |s, cx| {
-                    s.toast(
-                        "Opened link in browser",
-                        Some(valid.to_owned()),
-                        ToastKind::Info,
-                        cx,
-                    );
-                });
-            }
+            Ok(()) => {}
             Err(err) => {
                 self.state.update(cx, |s, cx| {
                     s.toast("Could not open URL", Some(err), ToastKind::Error, cx);
@@ -6667,9 +6646,6 @@ impl ReaderView {
             RightPanelAction::CopyRefBibtex(r) => {
                 let bib = reference_to_bibtex(&r);
                 cx.write_to_clipboard(ClipboardItem::new_string(bib));
-                self.state.update(cx, |s, cx| {
-                    s.toast("Copied reference BibTeX", Some(r.title.clone()), ToastKind::Success, cx);
-                });
             }
             RightPanelAction::RefreshOnline => {
                 self.refresh_online_references(cx);
@@ -6750,9 +6726,6 @@ impl ReaderView {
             }
             PopoverAction::CopyExternalUrl(url) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
-                self.state.update(cx, |s, cx| {
-                    s.toast("Copied link address", Some(url), ToastKind::Success, cx);
-                });
             }
             PopoverAction::ShowAdjacentPage { previous } => {
                 self.show_adjacent_link_page(previous, cx);

@@ -212,10 +212,7 @@ fn copy_citation_writes_the_clipboard_once_formatting_finishes(cx: &mut TestAppC
     let r = rig(cx, false);
     r.state
         .update(cx, |s, cx| s.copy_citation(seed_keys::ITEM_LANCET, false, cx));
-    assert!(
-        cx.read(|cx| r.state.read(cx).toasts.is_empty()),
-        "nothing is copied before formatting finishes"
-    );
+    assert!(cx.read_from_clipboard().is_none(), "nothing is copied before formatting finishes");
 
     cx.run_until_parked();
     let copied = cx
@@ -223,8 +220,5 @@ fn copy_citation_writes_the_clipboard_once_formatting_finishes(cx: &mut TestAppC
         .and_then(|c| c.text())
         .expect("clipboard text");
     assert!(copied.contains("Patel"), "{copied}");
-    cx.read(|cx| {
-        let toasts = &r.state.read(cx).toasts;
-        assert_eq!(toasts.last().map(|t| t.title.as_str()), Some("Copied citation"));
-    });
+    assert!(cx.read(|cx| r.state.read(cx).toasts.is_empty()), "copying says nothing");
 }

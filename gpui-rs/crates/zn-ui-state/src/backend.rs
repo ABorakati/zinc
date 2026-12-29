@@ -79,7 +79,6 @@ use zn_wasm_runtime::{
 
 use crate::collection_style::{
     CollectionGroupKey, CollectionSortKey, CollectionStyleStore, collection_style_path,
-    palette_name,
 };
 use crate::demo::seed_demo_library;
 use crate::item_sections::{ItemSection, SectionDestination, merge_section_order};
@@ -3574,16 +3573,6 @@ impl AppState {
         self.reindex_items(item_keys);
         self.services.acknowledge_db_self_write();
         self.reload_after_write(cx);
-        self.toast(
-            if all_have {
-                format!("Removed #{tag_name}")
-            } else {
-                format!("Tagged with #{tag_name}")
-            },
-            Some(format!("Slot {slot_1_to_9} · {} item(s)", item_keys.len())),
-            ToastKind::Success,
-            cx,
-        );
     }
 
     pub fn toggle_star(&mut self, key: &str, cx: &mut Context<Self>) {
@@ -4075,16 +4064,6 @@ impl AppState {
         self.services.acknowledge_db_self_write();
         self.apply_saved_search_update_sync(&saved_key, final_name, match_all, active);
         self.set_view(LibraryView::SavedSearch(saved_key), cx);
-        self.toast(
-            if edit_key.is_some() {
-                format!("Updated saved search \"{final_name}\"")
-            } else {
-                format!("Created saved search \"{final_name}\"")
-            },
-            None,
-            ToastKind::Success,
-            cx,
-        );
     }
 
     /// Reconciles an edited/created saved search in memory and immediately refreshes
@@ -4167,12 +4146,6 @@ impl AppState {
             d.name = clean.to_owned();
         }
         self.reload_after_write(cx);
-        self.toast(
-            format!("Renamed saved search to \"{clean}\""),
-            None,
-            ToastKind::Success,
-            cx,
-        );
     }
 
     pub fn delete_saved_search(&mut self, key: &str, cx: &mut Context<Self>) {
@@ -4295,7 +4268,7 @@ impl AppState {
                     self.primary_selected = Some(key);
                     self.load_selected_detail_sync();
                 }
-                self.toast("Created item", None, ToastKind::Success, cx);
+                cx.notify();
             }
             Err(e) => {
                 self.toast(
@@ -4376,7 +4349,6 @@ impl AppState {
             zn_notes::markdown_to_html(markdown)
         );
         self.patch_item_field(note_key, "note", Value::String(html), cx);
-        self.toast("Note saved", None, ToastKind::Success, cx);
     }
 
     /// Apply the in-memory UI state updates for items whose `deleted` flag just flipped.
@@ -5714,12 +5686,6 @@ impl AppState {
                 }
                 Ok(None) => {
                     cx.open_url(DOWNLOADS);
-                    st.toast(
-                        "Opened Zinc extension downloads",
-                        Some(DOWNLOADS.to_owned()),
-                        ToastKind::Info,
-                        cx,
-                    );
                 }
                 Err(error) => st.toast(
                     "Could not prepare the extension folder",
@@ -6199,9 +6165,7 @@ impl AppState {
                 }
                 ServiceEvent::Reveal(req) => {
                     self.services_rt.pending_reveal_activate = true;
-                    if self.reveal_item_when_loaded(&req.item_key, req.open_attachment, cx) {
-                        self.toast("Revealed item", Some(req.item_key), ToastKind::Info, cx);
-                    }
+                    self.reveal_item_when_loaded(&req.item_key, req.open_attachment, cx);
                     should_notify = true;
                 }
             }
@@ -6821,7 +6785,6 @@ impl AppState {
             MenuAction::CopyBibliography(k) => self.copy_citation(&k, true, cx),
             MenuAction::CopyDoi(doi) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(doi.clone()));
-                self.toast("Copied DOI", Some(doi), ToastKind::Success, cx);
             }
             MenuAction::CopyLinks(keys) => self.copy_zinc_links(&keys, cx),
             MenuAction::CopyViewLink(view) => self.copy_view_link(&view, cx),
@@ -7279,12 +7242,7 @@ impl AppState {
                 ToastKind::Error,
                 cx,
             ),
-            None => self.toast(
-                format!("Added {added} item(s) to collection"),
-                None,
-                ToastKind::Success,
-                cx,
-            ),
+            None => {}
         }
     }
 
@@ -7427,12 +7385,6 @@ impl AppState {
             self.services.acknowledge_db_self_write();
             self.reload_after_write(cx);
         }
-        self.toast(
-            format!("Tagged {count} item(s) with #{trimmed}"),
-            None,
-            ToastKind::Success,
-            cx,
-        );
     }
 
     pub fn compute_citekey(&self, det: &ItemDetail) -> String {
@@ -7758,12 +7710,6 @@ impl AppState {
                 {
                     let _ = dest_path;
                     cx.write_to_clipboard(ClipboardItem::new_string(content));
-                    self.toast(
-                        format!("Copied {} exported item(s) to clipboard", keys.len()),
-                        None,
-                        ToastKind::Success,
-                        cx,
-                    );
                 }
             }
             Err(e) => {
@@ -7900,13 +7846,7 @@ impl AppState {
             }
             self.sync_plugins_ui();
             self.refresh_plugin_sections(cx);
-            let state_label = if next_enabled { "enabled" } else { "disabled" };
-            self.toast(
-                format!("Plugin {state_label}"),
-                Some(name),
-                ToastKind::Info,
-                cx,
-            );
+            cx.notify();
         }
     }
 
@@ -8047,12 +7987,7 @@ impl AppState {
         self.services.acknowledge_db_self_write();
         self.reload_items_sync();
         self.load_selected_detail_sync();
-        self.toast(
-            "Saved PDF annotation",
-            Some(format!("Page {}", page_index + 1)),
-            ToastKind::Success,
-            cx,
-        );
+        cx.notify();
     }
 }
 

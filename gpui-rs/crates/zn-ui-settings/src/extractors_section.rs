@@ -347,14 +347,8 @@ pub(crate) fn render_zotero_translators_row(
                 .on_click(move |_ev, _window, cx| {
                     let _ = std::fs::create_dir_all(&folder_to_open);
                     let res = open_directory_in_file_manager(&folder_to_open);
-                    let dir_display = folder_to_open.display().to_string();
                     st_open.update(cx, |s, cx| match res {
-                        Ok(_) => s.toast(
-                            "Opened translators folder",
-                            Some(dir_display),
-                            ToastKind::Info,
-                            cx,
-                        ),
+                        Ok(_) => {}
                         Err(err) => s.toast(
                             "Could not open translators folder",
                             Some(err),

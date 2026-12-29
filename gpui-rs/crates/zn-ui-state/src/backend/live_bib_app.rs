@@ -332,7 +332,6 @@ impl AppState {
             self.select_first_item_after_swap();
             self.sync_services_selection();
 
-            self.toast("Returned to library", None, ToastKind::Info, cx);
             cx.notify();
             Ok(())
         }

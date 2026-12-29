@@ -16,6 +16,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 
+- **Fewer messages:** Zinc no longer shows a message for something you can already see, such as copying, tagging, marking as read, opening a link or a folder, or changing a setting. Problems, finished background work, moves to the Trash and hints still show one.
 - **AI Chat works with your whole library:** it searches all your papers and notes by default and can use every library tool that other AI assistants get from Zinc. It asks you before each change. You can still limit it to some papers in the chat settings.
 - **AI Chat shows that it is working:** a moving bar, the current step and the time taken, with a clear stop button. It also has a scrollbar, elastic scrolling, and answers you can select and copy.
 - **AI Chat button:** it is hidden while AI Chat is off.
@@ -23,6 +24,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **Page links in notes:** a click on a highlight that you added to a note opened the PDF, but not at its page.
 - **Typing in AI Chat with a PDF open:** keys such as space scrolled the PDF instead of reaching the message box. While the chat has the focus, every key now stays there.
 - **Buttons of plugins (#94, @alberti42):** after a click on a button or a menu entry of a plugin, Zinc no longer shows a message with internal names, such as "Plugin action: refresh", or says "Library updated externally". A message now appears only when something went wrong. Buttons that a plugin turns off are greyed out.
 - **No more crash when a window closes on a Mac (#97, @alberti42):** Zinc could quit unexpectedly when one of its windows closed: at the first start with a new library, when the small window with the progress went away, or when the citation picker closed after **Cite Quote**.
@@ -39,7 +41,6 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Go to a page:** `Ctrl+Alt+G`, or a click on the page number in the reader's toolbar, now lets you type a page. Before, there was no box.
 - **Moving in a PDF:** `Page Down`, `Page Up`, `Space` and the up and down arrows jumped a whole page. They now scroll, and the left and right arrows move sideways across a page that is wider than the window.
 - **Find next and rotate in the reader:** `Ctrl+G` turned the page instead of going to the next match, and `Ctrl+]` and `Ctrl+[` asked to change the file. They now step through the matches and turn the view; with `Shift`, the current page is rotated in the file.
-- **Text boxes:** undo and redo (`Ctrl+Z`, `Ctrl+Y`) now work in every text box, and `Cmd+Left` and `Cmd+Right` go to the start and end of the line on a Mac.
 - **Bold in a note:** `Ctrl+B` showed or hid the sidebar instead. In a note, the note's own keys now come first.
 - **Keys after closing a dialog or tab:** shortcuts could stop working until you clicked somewhere.
 - **Keys that depended on where you last clicked:** copying a citation or bibliography and `Esc` now also work from the sidebar and the details pane, and the zoom keys of a picture tab work wherever you clicked. `Ctrl+1` there goes to the first tab again.

@@ -1299,7 +1299,7 @@ impl AppState {
             };
             let _ = this.update(cx, |state, cx| match chosen {
                 Some(dir) => state.zotero_local_validate(dir.to_string_lossy().into_owned(), cx),
-                None => state.toast("Folder not changed", None, ToastKind::Info, cx),
+                None => {}
             });
         })
         .detach();

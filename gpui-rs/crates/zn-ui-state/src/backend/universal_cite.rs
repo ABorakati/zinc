@@ -397,7 +397,7 @@ impl AppState {
         format: UniversalCiteFormat,
         cx: &mut Context<Self>,
     ) -> Result<UniversalCiteOutput> {
-        self.format_and_write_universal_clipboard(cluster, format, true, cx)
+        self.format_and_write_universal_clipboard(cluster, format, cx)
     }
 
     /// Quietly format and sync the active citation cluster to the clipboard (plain text + rich
@@ -408,7 +408,7 @@ impl AppState {
         format: UniversalCiteFormat,
         cx: &mut Context<Self>,
     ) -> Result<UniversalCiteOutput> {
-        self.format_and_write_universal_clipboard(cluster, format, false, cx)
+        self.format_and_write_universal_clipboard(cluster, format, cx)
     }
 
     /// The citation key of an item, made now if it has none yet. Items saved while Zinc was
@@ -425,7 +425,6 @@ impl AppState {
         &mut self,
         cluster: &[UniversalCiteItem],
         format: UniversalCiteFormat,
-        show_toast: bool,
         cx: &mut Context<Self>,
     ) -> Result<UniversalCiteOutput> {
         let mut cluster = cluster.to_vec();
@@ -467,14 +466,6 @@ impl AppState {
             cx,
         );
 
-        if show_toast {
-            self.toast(
-                format!("Copied {}", format.label()),
-                Some(output.plain.clone()),
-                ToastKind::Success,
-                cx,
-            );
-        }
         cx.notify();
         Ok(output)
     }

@@ -108,7 +108,6 @@ mod native {
                         Ok((key, title, typed)) => {
                             state.services.acknowledge_db_self_write();
                             state.reload_after_write(cx);
-                            state.toast(format!("Attached \"{title}\""), None, ToastKind::Success, cx);
                             let typed = typed.then(|| (key.clone(), title));
                             Some((key, typed, state.services.begin_db_self_write()))
                         }

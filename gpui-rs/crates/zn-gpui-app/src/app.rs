@@ -2353,9 +2353,6 @@ impl ZincApp {
     fn undo_layout(&mut self, cx: &mut Context<Self>) {
         if self.dock_layout.undo() {
             self.sync_section_state(cx);
-            self.state.update(cx, |s, cx| {
-                s.toast("Undid layout change", None, ToastKind::Info, cx);
-            });
             cx.notify();
         }
     }

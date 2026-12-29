@@ -1149,18 +1149,14 @@ struct EndpointRowSpec {
     subtitle: &'static str,
     value: String,
     button_label: &'static str,
-    toast_title: &'static str,
 }
 
 fn render_endpoint_row(
     spec: EndpointRowSpec,
-    state: &Entity<AppState>,
     theme: &ThemeTokens,
     cx: &mut Context<SettingsView>,
 ) -> Div {
     let copy_val = spec.value.clone();
-    let toast_title = spec.toast_title;
-    let st = state.clone();
 
     div()
         .flex()
@@ -1207,14 +1203,6 @@ fn render_endpoint_row(
                     )
                     .on_click(cx.listener(move |_this, _ev, _window, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(copy_val.clone()));
-                        st.update(cx, |s, cx| {
-                            s.toast(
-                                toast_title,
-                                Some(copy_val.clone()),
-                                ToastKind::Success,
-                                cx,
-                            );
-                        });
                     })),
                 ),
         )
@@ -1319,9 +1307,7 @@ pub(crate) fn render_mcp_row(
                 subtitle: "Active while Zinc is open",
                 value: mcp_url.clone(),
                 button_label: "Copy URL",
-                toast_title: "Copied server address",
             },
-            state,
             theme,
             cx,
         ))
@@ -1380,14 +1366,6 @@ pub(crate) fn render_mcp_row(
                                             cx.write_to_clipboard(ClipboardItem::new_string(
                                                 format!("Authorization: Bearer {tok}"),
                                             ));
-                                            st_tok.update(cx, |s, cx| {
-                                                s.toast(
-                                                    "Copied Authorization header",
-                                                    Some("Paste into your HTTP client headers.".to_owned()),
-                                                    ToastKind::Success,
-                                                    cx,
-                                                );
-                                            });
                                         }
                                         Err(err) => {
                                             st_tok.update(cx, |s, cx| {
@@ -1429,9 +1407,7 @@ pub(crate) fn render_mcp_row(
                 subtitle: "Works even while Zinc is closed",
                 value: stdio_cmd,
                 button_label: "Copy command",
-                toast_title: "Copied local command",
             },
-            state,
             theme,
             cx,
         ));
@@ -1553,8 +1529,6 @@ pub(crate) fn render_mcp_row(
 
     if let Some(ref cmd) = spec.command {
         let cmd_copy = cmd.clone();
-        let st = state.clone();
-        let client_name = selected_client.label();
         let copy_cmd_variant = if selected_client.supports_json_install() && !cfg!(target_arch = "wasm32")
         {
             ButtonVariant::Outline
@@ -1598,14 +1572,6 @@ pub(crate) fn render_mcp_row(
                                     cx.write_to_clipboard(ClipboardItem::new_string(
                                         cmd_copy.clone(),
                                     ));
-                                    st.update(cx, |s, cx| {
-                                        s.toast(
-                                            format!("Copied {client_name} command"),
-                                            None,
-                                            ToastKind::Success,
-                                            cx,
-                                        );
-                                    });
                                 },
                             )),
                         ),
@@ -1616,7 +1582,6 @@ pub(crate) fn render_mcp_row(
 
     if let Some(ref alt_cmd) = spec.alt_command {
         let alt_copy = alt_cmd.clone();
-        let st = state.clone();
         let copy_btn_label = if alt_cmd.starts_with("http://") || alt_cmd.starts_with("https://") {
             "Copy URL"
         } else {
@@ -1659,14 +1624,6 @@ pub(crate) fn render_mcp_row(
                                     cx.write_to_clipboard(ClipboardItem::new_string(
                                         alt_copy.clone(),
                                     ));
-                                    st.update(cx, |s, cx| {
-                                        s.toast(
-                                            "Copied to clipboard",
-                                            Some(alt_copy.clone()),
-                                            ToastKind::Success,
-                                            cx,
-                                        );
-                                    });
                                 },
                             )),
                         ),
@@ -1861,8 +1818,6 @@ pub(crate) fn render_mcp_row(
 
     if let Some(ref snippet) = spec.config_snippet {
         let snippet_copy = snippet.clone();
-        let st = state.clone();
-        let client_name = selected_client.label();
         let variant = if spec.command.is_none()
             && (!selected_client.supports_json_install() || cfg!(target_arch = "wasm32"))
         {
@@ -1881,14 +1836,6 @@ pub(crate) fn render_mcp_row(
             )
             .on_click(cx.listener(move |_this, _ev, _window, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(snippet_copy.clone()));
-                st.update(cx, |s, cx| {
-                    s.toast(
-                        format!("Copied {client_name} settings"),
-                        None,
-                        ToastKind::Success,
-                        cx,
-                    );
-                });
             })),
         );
         has_actions = true;

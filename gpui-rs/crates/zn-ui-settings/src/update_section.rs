@@ -103,7 +103,6 @@ pub fn downloaded_row(
     manifest: &UpdateManifest,
     manual_reason: Option<&String>,
     install_error: Option<&String>,
-    state: &Entity<AppState>,
     theme: &ThemeTokens,
     cx: &mut Context<SettingsView>,
 ) -> Div {
@@ -113,7 +112,6 @@ pub fn downloaded_row(
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| path.to_path_buf());
-    let state_for_open = state.clone();
 
     let mut row = div()
         .flex()
@@ -153,11 +151,8 @@ pub fn downloaded_row(
             28.,
             theme,
         )
-        .on_click(cx.listener(move |_this, _ev, _window, cx| {
+        .on_click(cx.listener(move |_this, _ev, _window, _cx| {
             let _ = open_directory_in_file_manager(&folder);
-            state_for_open.update(cx, |s, cx| {
-                s.toast("Opened update folder", None, ToastKind::Info, cx);
-            });
         })),
     );
 

@@ -10,7 +10,7 @@ use {
     crate::types::{PdfOpenWith, ToastKind},
     gpui::{AsyncApp, PathPromptOptions, SharedString, WeakEntity},
     std::path::Path,
-    zn_ui_theme::platform::{app_name, check_app},
+    zn_ui_theme::platform::check_app,
 };
 
 impl AppState {
@@ -117,6 +117,6 @@ impl AppState {
         self.pdf_app = Some(app.to_string_lossy().into_owned());
         self.pdf_open_with = PdfOpenWith::App;
         self.save_prefs_now();
-        self.toast(format!("PDFs now open in {}", app_name(app)), None, ToastKind::Success, cx);
+        cx.notify();
     }
 }

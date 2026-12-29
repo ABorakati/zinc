@@ -6,7 +6,7 @@ use zn_http_fetch::fulltext_sources::{
     FullTextSettings, FullTextSource, InstitutionSearchHit, InstitutionSettings,
     search_institutions,
 };
-use zn_ui_state::{AppState, ToastKind};
+use zn_ui_state::AppState;
 use zn_ui_theme::{
     ButtonVariant, TextInputEvent, ThemeTokens, ZnTextInput, button, divider, icon, spinner,
     toggle_switch, with_alpha,
@@ -147,7 +147,6 @@ fn apply_institution_hit(
     hit: InstitutionSearchHit,
     cx: &mut Context<SettingsView>,
 ) {
-    let name = hit.name.clone();
     let settings = hit.into_settings();
     let openathens = settings.openathens_domain.clone().unwrap_or_default();
     let shibboleth = settings.shibboleth_entity_id.clone().unwrap_or_default();
@@ -155,12 +154,7 @@ fn apply_institution_hit(
 
     view.fulltext.state.update(cx, |s, cx| {
         s.set_fulltext_institution(Some(settings), cx);
-        s.toast(
-            format!("Institution set to {name}"),
-            None,
-            ToastKind::Success,
-            cx,
-        );
+        cx.notify();
     });
     view.fulltext
         .openathens_input

@@ -2428,7 +2428,6 @@ pub fn render_notes_section(
                         let pk = parent_key.clone();
                         let att_key = bl.attachment_key.clone();
                         let p_idx = bl.page_index;
-                        let p_lbl = bl.page_label.clone();
                         let quote_snip = bl.text.clone();
 
                         strip = strip.child(
@@ -2452,7 +2451,6 @@ pub fn render_notes_section(
                                         &pk,
                                         att_key.as_deref(),
                                         p_idx,
-                                        p_lbl.as_deref(),
                                         Some(quote_snip.clone()),
                                         cx,
                                     );
@@ -3790,7 +3788,6 @@ pub fn render_related_section(
                     for (cand_key, cand_ty, cand_title, cand_sub) in candidates {
                         let pk = parent_key.clone();
                         let ck = cand_key.clone();
-                        let ct = cand_title.clone();
                         results = results.child(
                             div()
                                 .id(SharedString::from(format!("ip-rel-pick-{cand_key}")))
@@ -3804,7 +3801,7 @@ pub fn render_related_section(
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(hover_bg))
                                 .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                    this.add_related_item(&pk, &ck, &ct, cx);
+                                    this.add_related_item(&pk, &ck, cx);
                                 }))
                                 .child(icon(item_type_icon(&cand_ty), 13., theme.muted_foreground))
                                 .child(

@@ -1946,7 +1946,7 @@ impl ItemPaneView {
             note_session::NoteSaveOutcome::Nothing | note_session::NoteSaveOutcome::Saved => {
                 self.state.update(cx, |s, cx| {
                     s.editing_note_key = None;
-                    s.toast("Note saved", None, ToastKind::Success, cx);
+                    cx.notify();
                 });
             }
         }
@@ -2110,12 +2110,7 @@ impl ItemPaneView {
                         Ok(_) => {
                             s.reload_items_sync();
                             s.load_selected_detail_sync();
-                            s.toast(
-                                format!("Attached link \"{title}\""),
-                                Some(url),
-                                ToastKind::Success,
-                                cx,
-                            );
+                            cx.notify();
                         }
                         Err(e) => {
                             s.toast(
@@ -2142,19 +2137,13 @@ impl ItemPaneView {
         &mut self,
         parent_key: &str,
         target_key: &str,
-        target_title: &str,
         cx: &mut Context<Self>,
     ) {
         self.state.update(cx, |s, cx| {
             match add_related(s.db(), parent_key, &[target_key.to_owned()]) {
                 Ok(_) => {
                     s.load_selected_detail_sync();
-                    s.toast(
-                        "Linked related item",
-                        Some(target_title.to_owned()),
-                        ToastKind::Success,
-                        cx,
-                    );
+                    cx.notify();
                 }
                 Err(e) => {
                     s.toast(
@@ -2183,7 +2172,7 @@ impl ItemPaneView {
             match remove_related(s.db(), parent_key, &[rel_key.to_owned()]) {
                 Ok(_) => {
                     s.load_selected_detail_sync();
-                    s.toast("Removed related link", None, ToastKind::Info, cx);
+                    cx.notify();
                 }
                 Err(e) => {
                     s.toast(
@@ -2202,7 +2191,6 @@ impl ItemPaneView {
         item_key: &str,
         attachment_key: Option<&str>,
         page_index: usize,
-        page_label: Option<&str>,
         quote_snippet: Option<String>,
         cx: &mut Context<Self>,
     ) {
@@ -2211,11 +2199,6 @@ impl ItemPaneView {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        let page_lbl = page_label
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| (page_index + 1).to_string());
 
         self.state.update(cx, |st, cx| {
             st.pending_reader_jump = Some((target_item.clone(), page_index, quote_snippet));
@@ -2239,20 +2222,8 @@ impl ItemPaneView {
                     .unwrap_or("PDF Reader")
                     .to_owned();
                 st.open_attachment_tab(&ak, &tab_title, &target_item, cx);
-                st.toast(
-                    format!("Opened PDF at page {page_lbl}"),
-                    Some(tab_title),
-                    ToastKind::Info,
-                    cx,
-                );
             } else {
                 st.run_menu_action(MenuAction::OpenItemPrimary(target_item.clone()), cx);
-                st.toast(
-                    format!("Opened PDF at page {page_lbl}"),
-                    None,
-                    ToastKind::Info,
-                    cx,
-                );
             }
         });
     }

@@ -674,16 +674,8 @@ impl OverlayHostView {
                             .py(px(2.))
                             .cursor_pointer()
                             .hover(move |s| s.bg(hover_bg))
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |_, _, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(src_copy.clone()));
-                                this.state.update(cx, |st, cx| {
-                                    st.toast(
-                                        "Copied code to clipboard",
-                                        None,
-                                        ToastKind::Success,
-                                        cx,
-                                    );
-                                });
                             }))
                             .child(icon("copy", 10.5, theme.muted_foreground))
                             .child(

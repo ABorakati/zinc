@@ -1355,16 +1355,8 @@ fn render_step_sync(
                             theme,
                         )
                         .debug_selector(|| "first-run-zotero-keys".to_owned())
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(|_, _, _, cx| {
                             let _ = open_browser_url(ZOTERO_KEYS_URL, cx);
-                            this.state.update(cx, |st, cx| {
-                                st.toast(
-                                    "Opened Zotero API keys page",
-                                    Some(ZOTERO_KEYS_URL.to_owned()),
-                                    ToastKind::Info,
-                                    cx,
-                                );
-                            });
                         })),
                     ),
             )

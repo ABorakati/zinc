@@ -3374,7 +3374,6 @@ fn render_action_strip(
                                     keys,
                                     bibliography: true,
                                     toast_title,
-                                    show_text: true,
                                     start_drag: true,
                                 },
                                 cx,

@@ -1565,10 +1565,9 @@ impl ItemPaneView {
 
     /// Shows the file of an attachment in the Finder, the Explorer or the file manager.
     pub(crate) fn reveal_file(&mut self, path: Option<&str>, cx: &mut Context<Self>) {
-        let fm = file_manager_name();
-        let (title, detail, kind) = match path.map(|p| (p, reveal_in_file_manager(p))) {
-            Some((p, Ok(()))) => (format!("Revealed in {fm}"), Some(p.to_owned()), ToastKind::Info),
-            Some((_, Err(e))) => (format!("Could not open {fm}"), Some(e), ToastKind::Error),
+        let (title, detail, kind) = match path.map(reveal_in_file_manager) {
+            Some(Ok(())) => return,
+            Some(Err(e)) => (format!("Could not open {}", file_manager_name()), Some(e), ToastKind::Error),
             None => ("No local file path on disk".to_owned(), None, ToastKind::Info),
         };
         self.state.update(cx, |s, cx| s.toast(title, detail, kind, cx));
