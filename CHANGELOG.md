@@ -7,6 +7,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ## [Unreleased]
 
 ### Added
+- **Find and apply reference updates from AI assistants (#96):** AI assistants can now check papers for missing details and published versions of preprints (`find_reference_updates`), then apply only the fields you choose (`apply_reference_updates`) while keeping citation keys, tags, collections, notes, attachments, and preprint details in Extra.
 - **Open PDFs in another app:** **Settings > Reader > Open PDFs with** opens them in your computer's default app or an app you choose, instead of Zinc's reader. **Open in Default App** is now in the right-click menu of a paper too.
 - **Hide and minimize with the keyboard (#79, @alberti42):** on Windows and Linux, `Ctrl+H` minimizes all Zinc windows and `Ctrl+M` the one you are in. On a Mac, `Cmd+H` hides Zinc, `Option+Cmd+H` hides the other apps, and `Cmd+M` minimizes the window.
 - **Custom columns (#77, @alberti42):** plugins can add their own columns to the Classic view, for example with a rating or a number of citations. Choose them under **Plugin Columns** in the column menu, drag them where you want them, and click a header to sort.

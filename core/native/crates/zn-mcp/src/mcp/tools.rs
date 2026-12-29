@@ -43,6 +43,10 @@ pub const MAX_TEXT_CHARS: usize = 100_000;
 pub const MAX_ADD_ITEMS: usize = 100;
 /// Total wall-clock time budget for `add_items` online lookups (phase 1).
 pub const ADD_ITEMS_DEADLINE_MS: u64 = 50_000;
+/// Maximum item keys in a single `find_reference_updates` call.
+pub const MAX_REFERENCE_UPDATE_ITEMS: usize = 25;
+/// Total wall-clock time budget for `find_reference_updates` online lookups.
+pub const REFERENCE_UPDATE_DEADLINE_MS: u64 = 50_000;
 /// Total wall-clock time budget for `add_items` PDF downloads (phase 3).
 pub const ADD_PDF_DEADLINE_MS: u64 = 45_000;
 /// Maximum concurrent PDF downloads during `add_items` phase 3.
@@ -540,6 +544,120 @@ pub trait ItemAdder {
     }
 }
 
+/// Validated input for `find_reference_updates`.
+#[derive(Debug, Clone)]
+pub struct FindReferenceUpdatesParsed {
+    pub item_keys: Vec<String>,
+    pub library: Option<Value>,
+}
+
+/// Validated input for `apply_reference_updates`.
+#[derive(Debug, Clone)]
+pub struct ApplyReferenceUpdatesParsed {
+    pub proposal_id: String,
+    pub fields: Vec<String>,
+}
+
+/// Wire representation of one field diff in `find_reference_updates`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReferenceUpdateDiffOut {
+    pub field: String,
+    pub label: String,
+    pub current: String,
+    pub proposed: String,
+    pub change_kind: String,
+    pub selected_by_default: bool,
+}
+
+/// Wire representation of preprint upgrade provenance in `find_reference_updates`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReferenceUpdatePreprintOut {
+    pub preprint_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preprint_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preprint_url: Option<String>,
+    pub published_doi: String,
+    pub resolved_via: String,
+}
+
+/// Per-item result returned by `find_reference_updates`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReferenceUpdateItemOut {
+    pub key: String,
+    pub title: String,
+    pub status: String,
+    pub sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preprint_upgrade: Option<ReferenceUpdatePreprintOut>,
+    pub diffs: Vec<ReferenceUpdateDiffOut>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// JSON payload returned by `find_reference_updates`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FindReferenceUpdatesResponse {
+    pub items: Vec<ReferenceUpdateItemOut>,
+}
+
+/// Snapshot of one item taken before releasing the database lock for network lookups.
+#[derive(Debug, Clone)]
+pub struct ReferenceUpdateSnapshot {
+    pub item_key: String,
+    pub title: String,
+    pub library_id: i64,
+    pub raw_data: String,
+    pub date_modified: String,
+    pub data: Map<String, Value>,
+}
+
+/// Result returned by [`ReferenceUpdater::apply_proposal`].
+#[derive(Debug, Clone)]
+pub struct ReferenceUpdateApplied {
+    pub updated_item: Map<String, Value>,
+    pub applied_fields: Vec<String>,
+}
+
+/// Optional host hook for `find_reference_updates` and `apply_reference_updates`.
+///
+/// Implementations must run network lookups without holding any database connection, lock,
+/// or transaction, and keep proposals bounded in number and age.
+pub trait ReferenceUpdater {
+    /// Resolve one item key (following attachment/note/annotation parents) into a snapshot
+    /// before releasing the database lock.
+    fn resolve_snapshot(
+        &self,
+        db: &dyn SqlBackend,
+        raw_key: &str,
+        expected_library: Option<i64>,
+    ) -> Result<ReferenceUpdateSnapshot, String>;
+
+    /// Look up updates for `snapshots` without holding any database lock, store proposals in
+    /// memory for entries with diffs, and return one output entry per snapshot in order.
+    fn lookup_snapshots(
+        &self,
+        snapshots: Vec<ReferenceUpdateSnapshot>,
+        deadline_ms: u64,
+    ) -> Vec<ReferenceUpdateItemOut>;
+
+    /// Apply only `fields` from the stored proposal identified by `proposal_id`, checking that
+    /// the proposal exists and has not expired, every requested field is in the proposal, the
+    /// library is writable, and the item has not changed since the lookup.
+    fn apply_proposal(
+        &self,
+        db: &dyn SqlBackend,
+        proposal_id: &str,
+        fields: &[String],
+    ) -> CoreResult<ReferenceUpdateApplied>;
+}
+
 /// Options injected when creating / invoking the MCP server tools.
 #[derive(Default)]
 pub struct McpOptions<'a> {
@@ -551,6 +669,8 @@ pub struct McpOptions<'a> {
     pub cite: Option<&'a dyn BibliographyFormatter>,
     /// Optional online lookup / PDF attachment hook for `add_items`.
     pub add: Option<&'a dyn ItemAdder>,
+    /// Optional reference-update lookup and apply hook (`find_reference_updates` / `apply_reference_updates`).
+    pub ref_updates: Option<&'a dyn ReferenceUpdater>,
     /// Optional explicit plugin tool provider. If `None`, `use_global_plugin_tools` controls
     /// whether the process-wide provider from `plugin_tools::get_plugin_tool_provider()` is consulted.
     pub plugin_tools: Option<&'a dyn PluginToolProvider>,
@@ -587,7 +707,7 @@ pub(crate) fn write_hints(destructive: bool, idempotent: bool) -> ToolAnnotation
     }
 }
 
-/// Names of all 26 built-in library tools.
+/// Names of all 28 built-in library tools.
 pub const BUILTIN_TOOL_NAMES: &[&str] = &[
     "list_libraries",
     "search_library",
@@ -603,6 +723,8 @@ pub const BUILTIN_TOOL_NAMES: &[&str] = &[
     "add_tags",
     "remove_tags",
     "update_item",
+    "find_reference_updates",
+    "apply_reference_updates",
     "trash_item",
     "restore_item",
     "get_file_path",
@@ -617,7 +739,7 @@ pub const BUILTIN_TOOL_NAMES: &[&str] = &[
     "pdf_edit",
 ];
 
-/// Return the 26 built-in MCP tool definitions with their exact JSON Schemas and annotations.
+/// Return the 28 built-in MCP tool definitions with their exact JSON Schemas and annotations.
 pub fn builtin_tool_defs() -> Vec<ToolDef> {
     let library_schema = json!({
         "type": "integer",
@@ -960,6 +1082,72 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
             annotations: write_hints(true, true),
         },
         ToolDef {
+            name: "find_reference_updates".into(),
+            title: Some("Find reference updates".into()),
+            description: concat!(
+                "Check one or more items against Crossref, OpenAlex, arXiv, PubMed, Europe PMC, and Open Library for missing or updated metadata ",
+                "and preprint-to-published journal upgrades. Read-only: writes nothing. Returns per item: key, title, status (upToDate, updatesAvailable, ",
+                "preprintUpgraded, notFound, or error), sources consulted, preprintUpgrade details (when found), field diffs (field, label, current, ",
+                "proposed, changeKind, selectedByDefault), and a proposalId when diffs exist. Pass proposalId and chosen fields to apply_reference_updates. ",
+                "Proposals are kept for 30 minutes. At most 25 items per call; one failing item does not fail the others. ",
+                "ZN_OFFLINE=1 makes no network requests and reports an error per item."
+            ).into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "itemKeys": {
+                        "type": "array",
+                        "items": { "type": "string", "minLength": 1 },
+                        "minItems": 1,
+                        "maxItems": MAX_REFERENCE_UPDATE_ITEMS,
+                        "description": format!("Keys of top-level items (or a child attachment/note key, which resolves to its parent); 1-{MAX_REFERENCE_UPDATE_ITEMS} per call")
+                    },
+                    "library": library_schema
+                },
+                "required": ["itemKeys"]
+            }),
+            output_schema: None,
+            annotations: ToolAnnotations {
+                read_only_hint: true,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: true,
+            },
+        },
+        ToolDef {
+            name: "apply_reference_updates".into(),
+            title: Some("Apply reference updates".into()),
+            description: concat!(
+                "Apply only the selected fields from a previous find_reference_updates proposal. Writes the exact values shown in that proposal ",
+                "and never performs a second lookup. Proposals are kept for 30 minutes (bounded in count and size). Returns an error and ",
+                "writes nothing if the proposal is unknown or expired, the item changed since the lookup, fields is empty, any field is not in the ",
+                "proposal, or the library is read-only. Preserves citation keys, tags, collections, child notes, and attachments, logs the change, and ",
+                "re-indexes search like update_item. As in the app's Find Reference Updates dialog, each diff field is toggled individually; on a ",
+                "preprint upgrade, selecting itemType or DOI automatically preserves preprint provenance (arXiv: / Preprint-DOI: / Preprint-URL:) in ",
+                "Extra. For a complete preprint-to-journal upgrade, include itemType alongside its partner upgrade fields (such as DOI, publicationTitle, ",
+                "volume, issue, pages, and date) from the proposal. Returns updatedItem and appliedFields."
+            ).into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "proposalId": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "proposalId returned by find_reference_updates"
+                    },
+                    "fields": {
+                        "type": "array",
+                        "items": { "type": "string", "minLength": 1 },
+                        "minItems": 1,
+                        "description": "Field names from the proposal's diffs to apply (e.g. those with selectedByDefault: true)"
+                    }
+                },
+                "required": ["proposalId", "fields"]
+            }),
+            output_schema: None,
+            annotations: write_hints(true, true),
+        },
+        ToolDef {
             name: "trash_item".into(),
             title: Some("Trash item".into()),
             description: "Move an item to the trash. It disappears from search and listings but is recoverable with restore_item.".into(),
@@ -1267,7 +1455,7 @@ pub fn call_any_tool(
     ToolResult::fail(format!("Tool {name} not found"))
 }
 
-/// Call one of the 26 built-in library tools.
+/// Call one of the 28 built-in library tools.
 pub fn call_builtin_tool(
     db: &dyn SqlBackend,
     name: &str,
@@ -2355,6 +2543,116 @@ pub fn run_add_pdf_phase(
     }
 }
 
+/// Parse and validate `find_reference_updates` arguments before touching the database or network.
+pub fn parse_find_reference_updates_args(
+    obj: &Map<String, Value>,
+) -> CoreResult<FindReferenceUpdatesParsed> {
+    let item_keys = req_str_array(obj, "itemKeys", 1, MAX_REFERENCE_UPDATE_ITEMS)?;
+    let library = match obj.get("library") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let _ = opt_int_range(obj, "library", 1, None)?;
+            Some(v.clone())
+        }
+    };
+    Ok(FindReferenceUpdatesParsed { item_keys, library })
+}
+
+/// Parse and validate `apply_reference_updates` arguments before touching the proposal store or DB.
+pub fn parse_apply_reference_updates_args(
+    obj: &Map<String, Value>,
+) -> CoreResult<ApplyReferenceUpdatesParsed> {
+    let proposal_id = req_nonempty_str(obj, "proposalId")?.to_owned();
+    let Some(Value::Array(arr)) = obj.get("fields") else {
+        return Err(CoreError::InvalidInput("fields must be an array".into()));
+    };
+    if arr.is_empty() {
+        return Err(CoreError::InvalidInput(
+            "fields must not be empty; select at least one field from the proposal".into(),
+        ));
+    }
+    let mut fields = Vec::with_capacity(arr.len());
+    for v in arr {
+        match v {
+            Value::String(s) if !s.trim().is_empty() => fields.push(s.clone()),
+            _ => {
+                return Err(CoreError::InvalidInput(
+                    "fields entries must be non-empty strings".into(),
+                ));
+            }
+        }
+    }
+    Ok(ApplyReferenceUpdatesParsed {
+        proposal_id,
+        fields,
+    })
+}
+
+/// Phase 0 for `find_reference_updates`: resolve the optional `library` filter and snapshot each
+/// requested item before releasing the database lock. One bad item produces an error slot instead
+/// of failing the batch; duplicate resolved keys are checked once.
+pub fn prepare_find_reference_updates(
+    db: &dyn SqlBackend,
+    parsed: &FindReferenceUpdatesParsed,
+    updater: &dyn ReferenceUpdater,
+) -> CoreResult<Vec<Result<ReferenceUpdateSnapshot, ReferenceUpdateItemOut>>> {
+    let expected_lib = match parsed.library.as_ref() {
+        Some(v) => Some(resolve_library(db, Some(v))?),
+        None => None,
+    };
+    let mut seen = HashSet::new();
+    let mut slots = Vec::with_capacity(parsed.item_keys.len());
+    for raw_key in &parsed.item_keys {
+        match updater.resolve_snapshot(db, raw_key, expected_lib) {
+            Ok(snap) => {
+                if seen.insert(snap.item_key.clone()) {
+                    slots.push(Ok(snap));
+                }
+            }
+            Err(msg) => {
+                slots.push(Err(ReferenceUpdateItemOut {
+                    key: raw_key.clone(),
+                    title: String::new(),
+                    status: "error".to_owned(),
+                    sources: Vec::new(),
+                    preprint_upgrade: None,
+                    diffs: Vec::new(),
+                    proposal_id: None,
+                    error: Some(msg),
+                }));
+            }
+        }
+    }
+    Ok(slots)
+}
+
+/// Assemble the final `find_reference_updates` response from phase 0 slots and phase 1 results.
+pub fn finish_find_reference_updates(
+    slots: Vec<Result<ReferenceUpdateSnapshot, ReferenceUpdateItemOut>>,
+    lookups: Vec<ReferenceUpdateItemOut>,
+) -> FindReferenceUpdatesResponse {
+    let mut lookup_iter = lookups.into_iter();
+    let mut items = Vec::with_capacity(slots.len());
+    for slot in slots {
+        match slot {
+            Ok(snap) => {
+                items.push(lookup_iter.next().unwrap_or_else(|| ReferenceUpdateItemOut {
+                    key: snap.item_key,
+                    title: snap.title,
+                    status: "error".to_owned(),
+                    sources: Vec::new(),
+                    preprint_upgrade: None,
+                    diffs: Vec::new(),
+                    proposal_id: None,
+                    error: Some("lookup did not return a result".to_owned()),
+                }));
+            }
+            Err(err_item) => items.push(err_item),
+        }
+    }
+    FindReferenceUpdatesResponse { items }
+}
+
 /// Record the result of phase 3 PDF attachment on an entry without turning the paper into an error.
 pub fn record_pdf_outcome(res: &mut AddItemResult, outcome: Result<String, String>) {
     match outcome {
@@ -2749,6 +3047,39 @@ fn dispatch_builtin(
             let d = patch_item(db, key, fields)?;
             index_item(db, key)?;
             Ok(ToolResult::json_value(&Value::Object(clean_data(&d.data))))
+        }
+        "find_reference_updates" => {
+            let parsed = parse_find_reference_updates_args(obj)?;
+            let Some(updater) = opts.ref_updates else {
+                return Ok(ToolResult::fail(
+                    "reference update checks are not available in this host",
+                ));
+            };
+            let slots = prepare_find_reference_updates(db, &parsed, updater)?;
+            let snaps: Vec<ReferenceUpdateSnapshot> = slots
+                .iter()
+                .filter_map(|s| s.as_ref().ok().cloned())
+                .collect();
+            let lookups = if snaps.is_empty() {
+                Vec::new()
+            } else {
+                updater.lookup_snapshots(snaps, REFERENCE_UPDATE_DEADLINE_MS)
+            };
+            let response = finish_find_reference_updates(slots, lookups);
+            Ok(ToolResult::json_value(&serde_json::to_value(&response)?))
+        }
+        "apply_reference_updates" => {
+            let parsed = parse_apply_reference_updates_args(obj)?;
+            let Some(updater) = opts.ref_updates else {
+                return Ok(ToolResult::fail(
+                    "applying reference updates is not available in this host",
+                ));
+            };
+            let applied = updater.apply_proposal(db, &parsed.proposal_id, &parsed.fields)?;
+            Ok(ToolResult::json_value(&json!({
+                "updatedItem": Value::Object(clean_data(&applied.updated_item)),
+                "appliedFields": applied.applied_fields,
+            })))
         }
         "trash_item" => {
             let key = req_nonempty_str(obj, "key")?;
@@ -3169,9 +3500,9 @@ mod tests {
     }
 
     #[test]
-    fn lists_all_26_tools_with_annotations() {
+    fn lists_all_28_tools_with_annotations() {
         let defs = builtin_tool_defs();
-        assert_eq!(defs.len(), 26);
+        assert_eq!(defs.len(), 28);
         let mut names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
         names.sort();
         let mut expected = BUILTIN_TOOL_NAMES.to_vec();
@@ -3187,6 +3518,16 @@ mod tests {
         assert!(!add.annotations.destructive_hint);
         assert!(add.annotations.idempotent_hint);
         assert!(add.annotations.open_world_hint);
+        let find_upd = by["find_reference_updates"];
+        assert!(find_upd.annotations.read_only_hint);
+        assert!(!find_upd.annotations.destructive_hint);
+        assert!(find_upd.annotations.idempotent_hint);
+        assert!(find_upd.annotations.open_world_hint);
+        let apply_upd = by["apply_reference_updates"];
+        assert!(!apply_upd.annotations.read_only_hint);
+        assert!(apply_upd.annotations.destructive_hint);
+        assert!(apply_upd.annotations.idempotent_hint);
+        assert!(!apply_upd.annotations.open_world_hint);
     }
 
     #[test]
@@ -4623,5 +4964,136 @@ mod tests {
         assert_eq!(out["results"][1]["key"], out["results"][0]["key"]);
         assert_eq!(out["results"][2]["status"], "not_found");
         assert_eq!(out["results"][2]["note"], "no paper found on this page");
+    }
+
+    #[test]
+    fn reference_update_arg_validation_and_dispatch() {
+        struct FakeUpdater;
+        impl ReferenceUpdater for FakeUpdater {
+            fn resolve_snapshot(
+                &self,
+                _db: &dyn SqlBackend,
+                raw_key: &str,
+                _expected_library: Option<i64>,
+            ) -> Result<ReferenceUpdateSnapshot, String> {
+                if raw_key == "MISSING1" {
+                    return Err(format!("item not found: {raw_key}"));
+                }
+                Ok(ReferenceUpdateSnapshot {
+                    item_key: raw_key.to_owned(),
+                    title: "Paper".to_owned(),
+                    library_id: 1,
+                    raw_data: "{}".to_owned(),
+                    date_modified: "2024-01-01T00:00:00Z".to_owned(),
+                    data: Map::new(),
+                })
+            }
+
+            fn lookup_snapshots(
+                &self,
+                snapshots: Vec<ReferenceUpdateSnapshot>,
+                _deadline_ms: u64,
+            ) -> Vec<ReferenceUpdateItemOut> {
+                snapshots
+                    .into_iter()
+                    .map(|s| ReferenceUpdateItemOut {
+                        key: s.item_key,
+                        title: s.title,
+                        status: "updatesAvailable".to_owned(),
+                        sources: vec!["Crossref".to_owned()],
+                        preprint_upgrade: None,
+                        diffs: vec![ReferenceUpdateDiffOut {
+                            field: "volume".to_owned(),
+                            label: "Volume".to_owned(),
+                            current: String::new(),
+                            proposed: "10".to_owned(),
+                            change_kind: "added".to_owned(),
+                            selected_by_default: true,
+                        }],
+                        proposal_id: Some("prop-1".to_owned()),
+                        error: None,
+                    })
+                    .collect()
+            }
+
+            fn apply_proposal(
+                &self,
+                _db: &dyn SqlBackend,
+                proposal_id: &str,
+                fields: &[String],
+            ) -> CoreResult<ReferenceUpdateApplied> {
+                if proposal_id != "prop-1" {
+                    return Err(CoreError::InvalidInput(
+                        "proposal not found or expired; run find_reference_updates again".into(),
+                    ));
+                }
+                let mut updated = Map::new();
+                updated.insert("key".into(), json!("GOOD0001"));
+                updated.insert("volume".into(), json!("10"));
+                Ok(ReferenceUpdateApplied {
+                    updated_item: updated,
+                    applied_fields: fields.to_vec(),
+                })
+            }
+        }
+
+        let fx = build_fixture();
+        let updater = FakeUpdater;
+        let opts = McpOptions {
+            ref_updates: Some(&updater),
+            ..Default::default()
+        };
+
+        // Empty itemKeys and > MAX rejected
+        let r_empty = call_builtin_tool(&fx.db, "find_reference_updates", &json!({ "itemKeys": [] }), &opts);
+        assert_eq!(r_empty.is_error, Some(true));
+        let too_many: Vec<String> = (0..=MAX_REFERENCE_UPDATE_ITEMS)
+            .map(|i| format!("KEY{i:05}"))
+            .collect();
+        let r_many = call_builtin_tool(&fx.db, "find_reference_updates", &json!({ "itemKeys": too_many }), &opts);
+        assert_eq!(r_many.is_error, Some(true));
+
+        // One failing item does not fail the other
+        let r_find = call_builtin_tool(
+            &fx.db,
+            "find_reference_updates",
+            &json!({ "itemKeys": ["MISSING1", "GOOD0001"] }),
+            &opts,
+        );
+        assert!(r_find.is_error.is_none());
+        let found: Value = serde_json::from_str(&r_find.content[0].text).unwrap();
+        assert_eq!(found["items"][0]["status"], "error");
+        assert_eq!(found["items"][1]["status"], "updatesAvailable");
+        assert_eq!(found["items"][1]["proposalId"], "prop-1");
+
+        // Empty fields rejected
+        let r_empty_fields = call_builtin_tool(
+            &fx.db,
+            "apply_reference_updates",
+            &json!({ "proposalId": "prop-1", "fields": [] }),
+            &opts,
+        );
+        assert_eq!(r_empty_fields.is_error, Some(true));
+
+        // Apply succeeds and returns updatedItem + appliedFields
+        let r_apply = call_builtin_tool(
+            &fx.db,
+            "apply_reference_updates",
+            &json!({ "proposalId": "prop-1", "fields": ["volume"] }),
+            &opts,
+        );
+        assert!(r_apply.is_error.is_none());
+        let applied: Value = serde_json::from_str(&r_apply.content[0].text).unwrap();
+        assert_eq!(applied["updatedItem"]["volume"], "10");
+        assert_eq!(applied["appliedFields"], json!(["volume"]));
+
+        // Missing host hook fails clearly
+        let no_hook = call_builtin_tool(
+            &fx.db,
+            "find_reference_updates",
+            &json!({ "itemKeys": ["GOOD0001"] }),
+            &McpOptions::default(),
+        );
+        assert_eq!(no_hook.is_error, Some(true));
     }
 }

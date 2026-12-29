@@ -75,9 +75,11 @@ use zn_mcp::mcp::plugin_tools::{
 use zn_mcp::mcp::tools::{
     ADD_ITEMS_DEADLINE_MS, ADD_PDF_DEADLINE_MS, BibliographyFormatter, BibliographyRequest,
     CiteClusterFormatted, CiteClusterRequest, DocumentBibliographyEntry, DocumentCitation,
-    DocumentFormatted, DocumentRequest, ItemAdder, McpOptions, RefreshRichFormatted,
-    RefreshRichRequest, ScanDocumentRequest, ScanDocumentToolResult, ToolResult,
-    check_add_items_target, parse_add_items_args, run_add_pdf_phase, save_add_items,
+    DocumentFormatted, DocumentRequest, ItemAdder, McpOptions, REFERENCE_UPDATE_DEADLINE_MS,
+    ReferenceUpdateSnapshot, ReferenceUpdater, RefreshRichFormatted, RefreshRichRequest,
+    ScanDocumentRequest, ScanDocumentToolResult, ToolResult, check_add_items_target,
+    finish_find_reference_updates, parse_add_items_args, parse_find_reference_updates_args,
+    prepare_find_reference_updates, run_add_pdf_phase, save_add_items,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use zn_search::searches::eval::{compile_search_now, normalize_search};
@@ -2359,6 +2361,10 @@ struct ServerShared {
     reader_path: Option<String>,
     /// Ensures at most one `add_items` lookup runs at a time per server (no unbounded threads).
     mcp_add_busy: AtomicBool,
+    /// Shared in-memory reference-update proposal store for HTTP `/mcp`.
+    ref_updates: Arc<crate::mcp_ref_updates::ServiceReferenceUpdater>,
+    /// Ensures at most one `find_reference_updates` lookup runs at a time per server.
+    mcp_ref_update_busy: AtomicBool,
 }
 
 /// A request on its way to a worker, checked and with its body.
@@ -2442,6 +2448,15 @@ impl Front {
                 .with_page_resolver(self.shared.ui_selection.page_resolver());
             return serve_mcp_add(&self.shared, &api, mcp_add_call, &adder);
         }
+        // `find_reference_updates` also runs network lookups off the writer lane with no DB lock held.
+        if let Some(ref_upd_call) = parse_mcp_tool_call(&api, "find_reference_updates") {
+            return serve_mcp_find_ref_updates(
+                &self.shared,
+                &api,
+                ref_upd_call,
+                self.shared.ref_updates.as_ref(),
+            );
+        }
         let lane = classify_lane(&api.method, &api.path);
         let queue = match lane {
             Lane::Write => &self.queues.write,
@@ -2471,6 +2486,10 @@ struct McpAddCall {
 }
 
 fn parse_mcp_add_items_call(api: &ApiRequest) -> Option<McpAddCall> {
+    parse_mcp_tool_call(api, "add_items")
+}
+
+fn parse_mcp_tool_call(api: &ApiRequest, tool_name: &str) -> Option<McpAddCall> {
     if !api.method.eq_ignore_ascii_case("POST") || api.path != "/mcp" {
         return None;
     }
@@ -2483,7 +2502,7 @@ fn parse_mcp_add_items_call(api: &ApiRequest) -> Option<McpAddCall> {
     }
     let id = obj.get("id")?.clone();
     let params = obj.get("params")?.as_object()?;
-    if params.get("name").and_then(Value::as_str) != Some("add_items") {
+    if params.get("name").and_then(Value::as_str) != Some(tool_name) {
         return None;
     }
     let args = match params.get("arguments") {
@@ -2617,6 +2636,83 @@ fn serve_mcp_add_api(
     )
 }
 
+fn serve_mcp_find_ref_updates(
+    shared: &ServerShared,
+    api: &ApiRequest,
+    call: McpAddCall,
+    updater: &dyn ReferenceUpdater,
+) -> Response {
+    http_response(api, serve_mcp_find_ref_updates_api(shared, api, call, updater))
+}
+
+fn serve_mcp_find_ref_updates_api(
+    shared: &ServerShared,
+    api: &ApiRequest,
+    call: McpAddCall,
+    updater: &dyn ReferenceUpdater,
+) -> ApiResponse {
+    if let Some(denied) = check_request_origin(api) {
+        return denied;
+    }
+    if shared
+        .mcp_ref_update_busy
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return mcp_add_jsonrpc_response(
+            call.id,
+            ToolResult::fail(
+                "busy, another find_reference_updates lookup is already running; try again",
+            ),
+        );
+    }
+    let _busy_guard = McpAddBusyGuard(&shared.mcp_ref_update_busy);
+    let parsed = match parse_find_reference_updates_args(&call.args) {
+        Ok(p) => p,
+        Err(e) => return mcp_add_jsonrpc_response(call.id, ToolResult::fail(e.to_string())),
+    };
+
+    // Phase 0: snapshot items under a brief read lock (never hold a DB lock during HTTP calls).
+    let slots = {
+        let prepared = match shared.selection_reader.as_ref() {
+            Some(reader) => {
+                let db = lock_ignoring_poison(reader);
+                prepare_find_reference_updates(&*db, &parsed, updater)
+            }
+            None => {
+                let db = lock_ignoring_poison(&shared.writer);
+                prepare_find_reference_updates(&*db, &parsed, updater)
+            }
+        };
+        match prepared {
+            Ok(s) => s,
+            Err(e) => {
+                let msg = match e {
+                    CoreError::Http { message, .. } => message,
+                    other => other.to_string(),
+                };
+                return mcp_add_jsonrpc_response(call.id, ToolResult::fail(msg));
+            }
+        }
+    };
+
+    // Phase 1: run online reference update lookups with zero database lock held.
+    let snaps: Vec<ReferenceUpdateSnapshot> = slots
+        .iter()
+        .filter_map(|s| s.as_ref().ok().cloned())
+        .collect();
+    let lookups = if snaps.is_empty() {
+        Vec::new()
+    } else {
+        updater.lookup_snapshots(snaps, REFERENCE_UPDATE_DEADLINE_MS)
+    };
+    let response = finish_find_reference_updates(slots, lookups);
+    mcp_add_jsonrpc_response(
+        call.id,
+        ToolResult::json_value(&serde_json::to_value(&response).unwrap_or(Value::Null)),
+    )
+}
+
 /// One of the [`MAX_UPLOADS`].
 struct UploadSlot<'a>(&'a AtomicUsize);
 
@@ -2708,6 +2804,7 @@ fn dispatch_on(
         &shared.sessions,
         &shared.events,
         http_backend,
+        shared.ref_updates.as_ref(),
         &job.api,
         job.raw_query.as_deref(),
     );
@@ -2852,6 +2949,9 @@ pub(super) fn run_server_loop(
         .as_deref()
         .and_then(open_reader)
         .map(Mutex::new);
+    let ref_updates = Arc::new(crate::mcp_ref_updates::ServiceReferenceUpdater::public_web(
+        db_path.clone(),
+    ));
     let shared = Arc::new(ServerShared {
         ui_selection,
         sessions,
@@ -2861,6 +2961,8 @@ pub(super) fn run_server_loop(
         selection_reader,
         reader_path,
         mcp_add_busy: AtomicBool::new(false),
+        ref_updates,
+        mcp_ref_update_busy: AtomicBool::new(false),
     });
     // What a request or a web page asks to be fetched must be public. The server's own tests
     // serve their fixtures from this computer.
@@ -2956,6 +3058,7 @@ fn route_request(
     sessions: &Arc<SessionManager>,
     events: &Arc<Mutex<Vec<ConnectorEvent>>>,
     http_backend: &UreqHttpBackend,
+    ref_updates: &dyn ReferenceUpdater,
     req: &ApiRequest,
     raw_query: Option<&str>,
 ) -> ApiResponse {
@@ -3494,6 +3597,7 @@ fn route_request(
         let opts = McpOptions {
             cite: Some(&cite),
             add: Some(&adder),
+            ref_updates: Some(ref_updates),
             plugin_tools: adapter.as_ref().map(|a| a as &dyn PluginToolProvider),
             use_global_plugin_tools: false,
             ..Default::default()
@@ -8862,6 +8966,10 @@ mod worker_pool_tests {
             selection_reader,
             reader_path: Some(db_path.clone()),
             mcp_add_busy: AtomicBool::new(false),
+            ref_updates: Arc::new(crate::mcp_ref_updates::ServiceReferenceUpdater::public_web(
+                Some(db_path.clone()),
+            )),
+            mcp_ref_update_busy: AtomicBool::new(false),
         });
         let rev_before = ui_selection.snapshot().rev;
 
@@ -8960,6 +9068,223 @@ mod worker_pool_tests {
             "expected ItemsSaved for {added_key}, got {evs:?}"
         );
         drop(evs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_find_reference_updates_does_not_hold_writer_lock_and_apply_works_over_http() {
+        struct BlockingUpdater {
+            started: mpsc::SyncSender<()>,
+            release: Mutex<mpsc::Receiver<()>>,
+            inner: crate::mcp_ref_updates::ServiceReferenceUpdater,
+        }
+        impl ReferenceUpdater for BlockingUpdater {
+            fn resolve_snapshot(
+                &self,
+                db: &dyn zn_base::traits::SqlBackend,
+                raw_key: &str,
+                expected_library: Option<i64>,
+            ) -> Result<ReferenceUpdateSnapshot, String> {
+                self.inner.resolve_snapshot(db, raw_key, expected_library)
+            }
+            fn lookup_snapshots(
+                &self,
+                snapshots: Vec<ReferenceUpdateSnapshot>,
+                deadline_ms: u64,
+            ) -> Vec<zn_mcp::mcp::tools::ReferenceUpdateItemOut> {
+                let _ = self.started.send(());
+                let _ = self.release.lock().unwrap().recv();
+                self.inner.lookup_snapshots(snapshots, deadline_ms)
+            }
+            fn apply_proposal(
+                &self,
+                db: &dyn zn_base::traits::SqlBackend,
+                proposal_id: &str,
+                fields: &[String],
+            ) -> CoreResult<zn_mcp::mcp::tools::ReferenceUpdateApplied> {
+                self.inner.apply_proposal(db, proposal_id, fields)
+            }
+        }
+        struct StubHttp;
+        impl zn_base::traits::HttpBackend for StubHttp {
+            fn send(&self, req: zn_base::traits::HttpRequest) -> CoreResult<zn_base::traits::HttpResponse> {
+                let body = if req.url.contains("api.crossref.org/works/10.1000/http-ru") {
+                    Some(json!({
+                        "message": {
+                            "type": "journal-article",
+                            "DOI": "10.1000/http-ru",
+                            "title": ["HTTP Ref Paper"],
+                            "volume": "42"
+                        }
+                    }))
+                } else {
+                    None
+                };
+                Ok(match body {
+                    Some(v) => zn_base::traits::HttpResponse {
+                        status: 200,
+                        headers: BTreeMap::new(),
+                        body: v.to_string().into_bytes(),
+                    },
+                    None => zn_base::traits::HttpResponse {
+                        status: 404,
+                        headers: BTreeMap::new(),
+                        body: Vec::new(),
+                    },
+                })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("zn-mcp-ru-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("library.sqlite").to_string_lossy().into_owned();
+        let writer = RusqliteBackend::open_library(&db_path).unwrap();
+        let created = zn_db::db::items::create_item(
+            &writer,
+            json!({
+                "itemType": "journalArticle",
+                "title": "HTTP Ref Paper",
+                "DOI": "10.1000/http-ru"
+            })
+            .as_object()
+            .unwrap(),
+            None,
+            zn_db::db::items::CreateItemOptions::default(),
+        )
+        .unwrap();
+        let key = created.data["key"].as_str().unwrap().to_owned();
+        let selection_reader = open_reader(&db_path).map(Mutex::new);
+        let ui_selection = Arc::new(UiSelectionState::default());
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (started_tx, started_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let updater = Arc::new(BlockingUpdater {
+            started: started_tx,
+            release: Mutex::new(release_rx),
+            inner: crate::mcp_ref_updates::ServiceReferenceUpdater::with_http(
+                Arc::new(StubHttp),
+                false,
+            ),
+        });
+        let shared = Arc::new(ServerShared {
+            ui_selection: Arc::clone(&ui_selection),
+            sessions: Arc::new(SessionManager::default()),
+            events: Arc::clone(&events),
+            db_path: Some(db_path.clone()),
+            writer: Mutex::new(writer),
+            selection_reader,
+            reader_path: Some(db_path.clone()),
+            mcp_add_busy: AtomicBool::new(false),
+            ref_updates: Arc::new(crate::mcp_ref_updates::ServiceReferenceUpdater::with_http(
+                Arc::new(StubHttp),
+                false,
+            )),
+            mcp_ref_update_busy: AtomicBool::new(false),
+        });
+
+        let api = ApiRequest {
+            method: "POST".to_owned(),
+            path: "/mcp".to_owned(),
+            query: BTreeMap::new(),
+            headers: BTreeMap::from([("host".to_owned(), "127.0.0.1:23120".to_owned())]),
+            body: Some(
+                serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": { "name": "find_reference_updates", "arguments": { "itemKeys": [key] } }
+                }))
+                .unwrap(),
+            ),
+        };
+        let call = parse_mcp_tool_call(&api, "find_reference_updates").unwrap();
+        let shared_bg = Arc::clone(&shared);
+        let updater_bg = Arc::clone(&updater);
+        let bg = std::thread::spawn(move || {
+            serve_mcp_find_ref_updates_api(&shared_bg, &api, call, updater_bg.as_ref())
+        });
+
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Concurrent find_reference_updates must report busy immediately.
+        let busy_api = ApiRequest {
+            method: "POST".to_owned(),
+            path: "/mcp".to_owned(),
+            query: BTreeMap::new(),
+            headers: BTreeMap::from([("host".to_owned(), "127.0.0.1:23120".to_owned())]),
+            body: Some(
+                serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "tools/call",
+                    "params": { "name": "find_reference_updates", "arguments": { "itemKeys": [key] } }
+                }))
+                .unwrap(),
+            ),
+        };
+        let busy_call = parse_mcp_tool_call(&busy_api, "find_reference_updates").unwrap();
+        let busy_resp = serve_mcp_find_ref_updates_api(&shared, &busy_api, busy_call, updater.as_ref());
+        let busy_json: Value = serde_json::from_slice(&busy_resp.body).unwrap();
+        assert_eq!(busy_json["result"]["isError"], true);
+        assert!(busy_json["result"]["content"][0]["text"].as_str().unwrap().contains("busy"));
+
+        // Writer lock must NOT be held during network lookup.
+        {
+            let _guard = shared.writer.try_lock().expect("writer lock must NOT be held during lookup");
+        }
+
+        release_tx.send(()).unwrap();
+        let resp = bg.join().unwrap();
+        assert_eq!(resp.status, 200);
+        let resp_json: Value = serde_json::from_slice(&resp.body).unwrap();
+        let found: Value = serde_json::from_str(
+            resp_json["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .unwrap();
+        let proposal_id = found["items"][0]["proposalId"].as_str().unwrap().to_owned();
+
+        // Apply through route_request -> handle_mcp_with (exact HTTP /mcp write path).
+        let apply_api = ApiRequest {
+            method: "POST".to_owned(),
+            path: "/mcp".to_owned(),
+            query: BTreeMap::new(),
+            headers: BTreeMap::from([("host".to_owned(), "127.0.0.1:23120".to_owned())]),
+            body: Some(
+                serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 12,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "apply_reference_updates",
+                        "arguments": { "proposalId": proposal_id, "fields": ["volume"] }
+                    }
+                }))
+                .unwrap(),
+            ),
+        };
+        let db = lock_ignoring_poison(&shared.writer);
+        let apply_resp = route_request(
+            &db,
+            shared.db_path.as_deref(),
+            &shared.ui_selection,
+            &shared.sessions,
+            &shared.events,
+            &UreqHttpBackend::public_web(),
+            updater.as_ref(),
+            &apply_api,
+            None,
+        );
+        drop(db);
+        assert_eq!(apply_resp.status, 200);
+        let apply_json: Value = serde_json::from_slice(&apply_resp.body).unwrap();
+        assert!(apply_json["result"]["isError"].is_null(), "{apply_json}");
+        let body: Value = serde_json::from_str(
+            apply_json["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["updatedItem"]["volume"], "42");
+        assert_eq!(body["appliedFields"], json!(["volume"]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -32,6 +32,7 @@ impl Env {
             headers: BTreeMap::new(),
             body: body.map(<[u8]>::to_vec),
         };
+        let ref_updates = crate::mcp_ref_updates::ServiceReferenceUpdater::public_web(None);
         route_request(
             &self.db,
             None,
@@ -39,6 +40,7 @@ impl Env {
             &self.sessions,
             &self.events,
             &self.http,
+            &ref_updates,
             &req,
             None,
         )
@@ -234,6 +236,7 @@ fn a_connector_preflight_is_answered_for_the_extension_and_refused_for_web_pages
             headers,
             body: None,
         };
+        let ref_updates = crate::mcp_ref_updates::ServiceReferenceUpdater::public_web(None);
         route_request(
             &env.db,
             None,
@@ -241,6 +244,7 @@ fn a_connector_preflight_is_answered_for_the_extension_and_refused_for_web_pages
             &env.sessions,
             &env.events,
             &env.http,
+            &ref_updates,
             &req,
             None,
         )

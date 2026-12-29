@@ -8,10 +8,11 @@ use gpui::{AsyncApp, Context, WeakEntity};
 use serde_json::{Map, Value};
 use zn_connector::additems::reference_updates::{
     ChangeKind, FieldDiff, PreprintUpgradeInfo, ReferenceUpdateOptions, ReferenceUpdateProposal,
-    UpdateCheckStatus, build_update_patch, find_reference_updates,
+    UpdateCheckStatus, UpdateLookupInput, build_update_patch, default_selected_fields,
+    find_reference_updates, resolve_regular_item_keys as resolve_regular_item_keys_from_db,
 };
 use zn_connector::references::sources::NetOptions;
-use zn_db::db::items::{get_item_detail, patch_item};
+use zn_db::db::items::patch_item;
 
 use crate::types::{ActiveDialog, ToastKind};
 
@@ -99,89 +100,12 @@ impl ReferenceUpdateSession {
     }
 }
 
-struct LookupInput {
-    item_key: String,
-    title: String,
-    data: Map<String, Value>,
-}
-
-fn resolve_regular_item_keys(st: &AppState, keys: &[String]) -> Vec<LookupInput> {
+fn resolve_regular_item_keys(st: &AppState, keys: &[String]) -> Vec<UpdateLookupInput> {
     resolve_regular_item_keys_from_db(&*st.db, keys)
 }
 
-fn resolve_regular_item_keys_from_db(
-    db: &dyn zn_base::traits::SqlBackend,
-    keys: &[String],
-) -> Vec<LookupInput> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for raw_key in keys {
-        let Ok(Some(detail)) = get_item_detail(db, raw_key) else {
-            continue;
-        };
-        let item_type = detail
-            .data
-            .get("itemType")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let resolved_detail = if matches!(item_type, "attachment" | "note" | "annotation") {
-            let parent_key = detail
-                .data
-                .get("parentItem")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty());
-            match parent_key.and_then(|pk| get_item_detail(db, pk).ok().flatten()) {
-                Some(parent) => parent,
-                None => continue,
-            }
-        } else {
-            detail
-        };
-
-        let resolved_type = resolved_detail
-            .data
-            .get("itemType")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if matches!(resolved_type, "attachment" | "note" | "annotation") {
-            continue;
-        }
-        let key = resolved_detail
-            .data
-            .get("key")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        if key.is_empty() || !seen.insert(key.clone()) {
-            continue;
-        }
-        let title = resolved_detail
-            .data
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_owned();
-        out.push(LookupInput {
-            item_key: key,
-            title,
-            data: resolved_detail.data,
-        });
-    }
-    out
-}
-
-fn default_selected_fields(proposal: &ReferenceUpdateProposal) -> HashSet<String> {
-    proposal
-        .diffs
-        .iter()
-        .filter(|d| d.selected_by_default)
-        .map(|d| d.field.clone())
-        .collect()
-}
-
 fn check_one_off_ui(
-    input: &LookupInput,
+    input: &UpdateLookupInput,
     http: Option<&(dyn zn_base::traits::HttpBackend + Send + Sync)>,
     opts: &ReferenceUpdateOptions,
 ) -> Result<ReferenceUpdateProposal, String> {
@@ -692,7 +616,7 @@ mod tests {
     use zn_base::error::CoreResult;
     use zn_base::traits::{HttpBackend, HttpRequest, HttpResponse};
     use zn_db::db::collections::{CreateCollectionOptions, create_collection};
-    use zn_db::db::items::{CreateItemOptions, create_item};
+    use zn_db::db::items::{CreateItemOptions, create_item, get_item_detail};
     use zn_db::db::libraries::USER_LIBRARY;
     use zn_db::db::rusqlite_backend::RusqliteBackend;
 

@@ -3002,10 +3002,15 @@ pub fn run(first_picture_drawn: Option<extern "C" fn()>) {
             let formatter = crate::mcp_cite::CiteBibliographyFormatter::new();
             let adder = zn_services::mcp_add::ServiceItemAdder::public_web(Some(path.clone()))
                 .with_page_resolver(Some(mcp_page_resolver()));
+            let ref_updates = zn_services::mcp_ref_updates::ServiceReferenceUpdater::public_web_stdio(
+                Some(path.clone()),
+                platform::app_data_dir().join(zn_services::mcp_ref_updates::PROPOSALS_FILENAME),
+            );
             let plugin_provider = StdioPluginToolProvider::discover(&path);
             let opts = zn_mcp::mcp::tools::McpOptions {
                 cite: Some(&formatter),
                 add: Some(&adder),
+                ref_updates: Some(&ref_updates),
                 plugin_tools: Some(&plugin_provider),
                 use_global_plugin_tools: false,
                 ..Default::default()

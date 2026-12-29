@@ -9,8 +9,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use zn_base::error::CoreResult;
-use zn_base::traits::HttpBackend;
+use zn_base::traits::{HttpBackend, SqlBackend};
 use zn_base::util::venue::preprint_server;
+use zn_db::db::items::get_item_detail;
 
 use crate::additems::identifiers::{find_arxiv_id, normalize_isbn};
 use crate::additems::sources::{
@@ -1739,6 +1740,94 @@ pub fn merge_extra_lines(existing: &str, incoming: &str, replace_labelled: bool)
     lines.join("\n")
 }
 
+/// Resolved regular (top-level) library item ready for reference-update lookup.
+#[derive(Debug, Clone)]
+pub struct UpdateLookupInput {
+    pub item_key: String,
+    pub title: String,
+    pub data: Map<String, Value>,
+}
+
+/// Resolve one item key (following attachment/note/annotation parents) into its regular item.
+pub fn resolve_regular_item(db: &dyn SqlBackend, raw_key: &str) -> Result<UpdateLookupInput, String> {
+    let detail = get_item_detail(db, raw_key)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("item not found: {raw_key}"))?;
+    let item_type = detail
+        .data
+        .get("itemType")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let resolved_detail = if matches!(item_type, "attachment" | "note" | "annotation") {
+        let parent_key = detail
+            .data
+            .get("parentItem")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("{raw_key} is a {item_type} without a parent item"))?;
+        get_item_detail(db, parent_key)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("parent item not found for {raw_key}: {parent_key}"))?
+    } else {
+        detail
+    };
+
+    let resolved_type = resolved_detail
+        .data
+        .get("itemType")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if matches!(resolved_type, "attachment" | "note" | "annotation") {
+        return Err(format!("{raw_key} is a {resolved_type}, not a reference item"));
+    }
+    let key = resolved_detail
+        .data
+        .get("key")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    if key.is_empty() {
+        return Err(format!("item missing key: {raw_key}"));
+    }
+    let title = resolved_detail
+        .data
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    Ok(UpdateLookupInput {
+        item_key: key,
+        title,
+        data: resolved_detail.data,
+    })
+}
+
+/// Resolve one or more keys into unique regular items, skipping missing or non-reference items.
+pub fn resolve_regular_item_keys(db: &dyn SqlBackend, keys: &[String]) -> Vec<UpdateLookupInput> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw_key in keys {
+        let Ok(input) = resolve_regular_item(db, raw_key) else {
+            continue;
+        };
+        if seen.insert(input.item_key.clone()) {
+            out.push(input);
+        }
+    }
+    out
+}
+
+/// Return the field names marked `selected_by_default` in a reference-update proposal.
+pub fn default_selected_fields(proposal: &ReferenceUpdateProposal) -> HashSet<String> {
+    proposal
+        .diffs
+        .iter()
+        .filter(|d| d.selected_by_default)
+        .map(|d| d.field.clone())
+        .collect()
+}
+
 /// Build a `patch_item`-compatible JSON patch from the user's selected field keys.
 /// Preserves collections, tags, notes, PDF attachments, and citation keys untouched.
 pub fn build_update_patch(
@@ -2369,5 +2458,79 @@ mod tests {
         let c2 = p2.diffs.iter().find(|d| d.field == "creators").expect("creators diff");
         assert_eq!(c2.change_kind, ChangeKind::Added);
         assert!(c2.selected_by_default);
+    }
+
+    #[test]
+    fn shared_resolve_regular_item_and_default_selected_fields() {
+        use zn_db::db::items::{CreateItemOptions, create_item};
+        use zn_db::db::rusqlite_backend::RusqliteBackend;
+
+        let db = RusqliteBackend::open_library(":memory:").expect("db");
+        let created = create_item(
+            &db,
+            json!({
+                "itemType": "journalArticle",
+                "title": "Parent Paper",
+                "DOI": "10.1000/parent"
+            })
+            .as_object()
+            .unwrap(),
+            None,
+            CreateItemOptions::default(),
+        )
+        .expect("parent");
+        let parent_key = created.data.get("key").and_then(Value::as_str).unwrap().to_owned();
+        let note = create_item(
+            &db,
+            json!({
+                "itemType": "note",
+                "parentItem": parent_key,
+                "note": "<p>child</p>"
+            })
+            .as_object()
+            .unwrap(),
+            None,
+            CreateItemOptions::default(),
+        )
+        .expect("note");
+        let note_key = note.data.get("key").and_then(Value::as_str).unwrap().to_owned();
+
+        let resolved = resolve_regular_item(&db, &note_key).expect("resolves parent");
+        assert_eq!(resolved.item_key, parent_key);
+        let deduped = resolve_regular_item_keys(&db, &[parent_key.clone(), note_key]);
+        assert_eq!(deduped.len(), 1);
+        assert!(resolve_regular_item(&db, "NOPE0000").is_err());
+
+        let prop = ReferenceUpdateProposal {
+            item_key: parent_key,
+            item_title: "Parent Paper".to_owned(),
+            sources: vec![],
+            preprint_upgrade: None,
+            diffs: vec![
+                FieldDiff {
+                    field: "volume".to_owned(),
+                    label: "Volume".to_owned(),
+                    current: String::new(),
+                    proposed: "12".to_owned(),
+                    proposed_value: json!("12"),
+                    change_kind: ChangeKind::Added,
+                    selected_by_default: true,
+                },
+                FieldDiff {
+                    field: "title".to_owned(),
+                    label: "Title".to_owned(),
+                    current: "Old".to_owned(),
+                    proposed: "New".to_owned(),
+                    proposed_value: json!("New"),
+                    change_kind: ChangeKind::Updated,
+                    selected_by_default: false,
+                },
+            ],
+            matched_metadata: Map::new(),
+            status: UpdateCheckStatus::UpdatesAvailable,
+        };
+        let defaults = default_selected_fields(&prop);
+        assert!(defaults.contains("volume"));
+        assert!(!defaults.contains("title"));
     }
 }

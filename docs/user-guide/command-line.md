@@ -85,6 +85,15 @@ zinc add-tags --item-key ABCD1234 --tags methods --tags "to read"
 '{"key":"ABCD1234","fields":{"title":"Updated title"}}' | zinc update-item --json -
 ```
 
+### Find and apply reference updates
+
+```powershell
+zinc find-reference-updates ABCD1234
+zinc apply-reference-updates --proposal-id ru-1234abcd-1 --fields itemType --fields DOI --fields publicationTitle
+```
+
+Proposals are kept for 30 minutes, so you can review the diffs first and apply only the fields you choose.
+
 ### Save a PDF page as a picture
 
 ```powershell

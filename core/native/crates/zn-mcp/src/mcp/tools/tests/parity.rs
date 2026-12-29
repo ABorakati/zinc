@@ -20,8 +20,10 @@ fn tool_list_is_exactly_the_documented_names_with_the_right_annotations() {
         "add_items",
         "add_tags",
         "add_to_collection",
+        "apply_reference_updates",
         "cite_cluster",
         "create_collection",
+        "find_reference_updates",
         "format_bibliography",
         "format_document",
         "get_annotations",
@@ -81,6 +83,14 @@ fn tool_list_is_exactly_the_documented_names_with_the_right_annotations() {
     assert!(!by["add_items"].annotations.destructive_hint);
     assert!(by["add_items"].annotations.idempotent_hint);
     assert!(by["add_items"].annotations.open_world_hint);
+    assert!(by["find_reference_updates"].annotations.read_only_hint);
+    assert!(!by["find_reference_updates"].annotations.destructive_hint);
+    assert!(by["find_reference_updates"].annotations.idempotent_hint);
+    assert!(by["find_reference_updates"].annotations.open_world_hint);
+    assert!(!by["apply_reference_updates"].annotations.read_only_hint);
+    assert!(by["apply_reference_updates"].annotations.destructive_hint);
+    assert!(by["apply_reference_updates"].annotations.idempotent_hint);
+    assert!(!by["apply_reference_updates"].annotations.open_world_hint);
 }
 
 #[test]

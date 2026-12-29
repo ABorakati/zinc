@@ -22,6 +22,8 @@ pub mod duplicates_service;
 pub mod live_bib_service;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod mcp_add;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod mcp_ref_updates;
 pub mod oauth_and_mendeley;
 pub mod on_demand;
 pub mod sync_service;
