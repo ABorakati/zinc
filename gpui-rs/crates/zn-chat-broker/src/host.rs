@@ -8,7 +8,7 @@
 //! Wave 1 tests supply in-memory mocks with zero SQLite dependency. Wave 2 will
 //! plug in Zinc's real library store behind these same traits.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -160,7 +160,13 @@ pub struct AttachmentSummaryProjection {
 pub struct NoteSummaryProjection {
     pub library_id: LibraryId,
     pub key: ItemKey,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub text: String,
+    #[serde(default)]
+    pub total_chars: u64,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 /// Positive item metadata projection for `get_item`.
@@ -187,6 +193,10 @@ pub struct ItemProjection {
     pub url: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub fields: BTreeMap<String, String>,
+    #[serde(default)]
+    pub collections: Vec<String>,
     #[serde(default)]
     pub attachments: Vec<AttachmentSummaryProjection>,
     #[serde(default)]
@@ -312,6 +322,12 @@ pub struct SearchHitProjection {
     /// Optional canonical PDF evidence pointer (`cite:ITEMKEY#p=PAGE`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<String>,
+    /// Columns/sources that matched (e.g. `["notes"]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_in: Option<Vec<String>>,
+    /// Key of the matching child or standalone note when `matched_in` includes `"notes"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_key: Option<String>,
 }
 
 /// Positive search result projection from the host.
@@ -488,6 +504,8 @@ pub struct PassageHitProjection {
     pub citation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_key: Option<String>,
 }
 
 /// Positive projection for `search_passages`.
@@ -577,6 +595,18 @@ pub trait HostReadPort: Send + Sync {
         _allowed_attachments: &BTreeSet<AttachmentKey>,
     ) -> Result<HostReadOutput, HostError> {
         self.execute_read(req)
+    }
+
+    /// Variant of [`Self::execute_scoped_search`] that also includes read-only
+    /// `allowed_notes` keys (child and standalone notes inside the session scope).
+    fn execute_scoped_search_with_notes(
+        &self,
+        req: &ScopedReadRequest,
+        allowed_items: &BTreeSet<ItemKey>,
+        allowed_attachments: &BTreeSet<AttachmentKey>,
+        _allowed_notes: &BTreeSet<ItemKey>,
+    ) -> Result<HostReadOutput, HostError> {
+        self.execute_scoped_search(req, allowed_items, allowed_attachments)
     }
 }
 

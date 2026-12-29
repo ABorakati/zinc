@@ -40,7 +40,11 @@ fn normalize_key(key: &str) -> String {
         .collect()
 }
 
-/// Returns `true` for argument field names that carry local paths, URIs, or secrets/tokens.
+/// Returns `true` for argument/metadata field names that carry local paths, URIs, or secrets/tokens.
+pub(crate) fn looks_like_forbidden_key(key: &str) -> bool {
+    is_forbidden_input_key(key)
+}
+
 fn is_forbidden_input_key(key: &str) -> bool {
     let norm = normalize_key(key);
     matches!(
@@ -273,7 +277,7 @@ pub(crate) fn project_read_output(
 ) -> Result<ProjectedToolOutput, BrokerError> {
     match (req, output) {
         (ScopedReadRequest::GetItem { target }, HostReadOutput::Item(item)) => {
-            verify_expected_item(target, &item.library_id, &item.key, scope)?;
+            verify_expected_item(target, &item.library_id, &item.key, &item.item_type, scope)?;
             Ok(ProjectedToolOutput {
                 structured_content: project_item(&item, scope, forbidden_secrets),
                 image: None,
@@ -410,13 +414,32 @@ pub(crate) fn project_read_output(
     }
 }
 
+/// Maximum characters emitted for each note summary inside `get_item`.
+const MAX_NOTE_SUMMARY_CHARS: usize = 4_000;
+/// Maximum number of extra metadata fields emitted inside `get_item.fields`.
+const MAX_EXTRA_METADATA_FIELDS: usize = 100;
+/// Maximum characters emitted for a single extra metadata field value.
+const MAX_EXTRA_METADATA_VALUE_CHARS: usize = 16_384;
+
+fn clip_to_chars(s: &str, max_chars: usize) -> (String, u64, bool) {
+    let total = s.chars().count() as u64;
+    if total <= max_chars as u64 {
+        (s.to_owned(), total, false)
+    } else {
+        (s.chars().take(max_chars).collect(), total, true)
+    }
+}
+
 fn verify_expected_item(
     expected: &ResourceTarget,
     actual_lib: &crate::scope::LibraryId,
     actual_key: &ItemKey,
+    item_type: &str,
     scope: &SessionScope,
 ) -> Result<(), BrokerError> {
-    if *actual_lib != scope.library_id || !scope.allowed_items.contains(actual_key) {
+    let allowed = scope.allowed_items.contains(actual_key)
+        || (item_type == "note" && scope.allowed_notes.contains(actual_key));
+    if *actual_lib != scope.library_id || !allowed {
         return Err(BrokerError::ScopeLeakageDetected);
     }
     match expected {
@@ -456,9 +479,17 @@ fn verify_fulltext_target(
     if ft.library_id != scope.library_id || ft.target.library_id() != scope.library_id {
         return Err(BrokerError::ScopeLeakageDetected);
     }
-    scope
-        .check_target(&ft.target)
-        .map_err(|_| BrokerError::ScopeLeakageDetected)?;
+    match &ft.target {
+        ResourceTarget::Item {
+            library_id,
+            item_key,
+        } => scope
+            .check_item_or_note(*library_id, item_key)
+            .map_err(|_| BrokerError::ScopeLeakageDetected)?,
+        ResourceTarget::Attachment { .. } => scope
+            .check_target(&ft.target)
+            .map_err(|_| BrokerError::ScopeLeakageDetected)?,
+    }
     if &ft.target != expected {
         return Err(BrokerError::ScopeLeakageDetected);
     }
@@ -502,16 +533,47 @@ fn project_item(
         .notes
         .iter()
         .filter(|n: &&NoteSummaryProjection| {
-            n.library_id == scope.library_id && scope.allowed_items.contains(&n.key)
+            n.library_id == scope.library_id
+                && (scope.allowed_notes.contains(&n.key) || scope.allowed_items.contains(&n.key))
         })
         .map(|n| {
+            let (clipped, clipped_total, was_clipped) =
+                clip_to_chars(&n.text, MAX_NOTE_SUMMARY_CHARS);
+            let total_chars = n.total_chars.max(clipped_total);
+            let truncated = n.truncated || was_clipped || total_chars > clipped.chars().count() as u64;
             json!({
                 "libraryId": n.library_id.get(),
                 "key": n.key.as_str(),
-                "text": scrub_text(&n.text, forbidden_secrets),
+                "title": scrub_opt_text(&n.title, forbidden_secrets),
+                "text": scrub_text(&clipped, forbidden_secrets),
+                "totalChars": total_chars,
+                "truncated": truncated,
             })
         })
         .collect();
+
+    let mut fields_map = serde_json::Map::new();
+    for (k, v) in item.fields.iter().take(MAX_EXTRA_METADATA_FIELDS) {
+        if is_forbidden_input_key(k) || v.trim().is_empty() || looks_like_local_path_or_file_uri(v) {
+            continue;
+        }
+        let (bounded, _, _) = clip_to_chars(v, MAX_EXTRA_METADATA_VALUE_CHARS);
+        let scrubbed = scrub_text(&bounded, forbidden_secrets);
+        if !scrubbed.trim().is_empty() {
+            fields_map.insert(k.clone(), Value::String(scrubbed));
+        }
+    }
+    if !item.collections.is_empty() {
+        let cols: Vec<Value> = item
+            .collections
+            .iter()
+            .filter(|c| !c.trim().is_empty() && !looks_like_local_path_or_file_uri(c))
+            .map(|c| Value::String(scrub_text(c, forbidden_secrets)))
+            .collect();
+        if !cols.is_empty() {
+            fields_map.insert("collections".to_owned(), Value::Array(cols));
+        }
+    }
 
     json!({
         "libraryId": item.library_id.get(),
@@ -525,6 +587,7 @@ fn project_item(
         "abstractNote": scrub_opt_text(&item.abstract_note, forbidden_secrets),
         "url": scrub_http_url(&item.url, forbidden_secrets),
         "tags": tags,
+        "fields": Value::Object(fields_map),
         "attachments": attachments,
         "notes": notes,
         "version": item.version,
@@ -834,6 +897,18 @@ fn project_passages_search(
                 && let Some(map) = obj.as_object_mut()
             {
                 map.insert("citation".to_owned(), Value::String(ev));
+            } else if let Some(nk) = h.note_key.as_deref()
+                && scope.allowed_notes.iter().any(|k| k.as_str() == nk)
+                && let Some(map) = obj.as_object_mut()
+            {
+                map.insert("citation".to_owned(), Value::String(format!("cite:{nk}")));
+            }
+            if let Some(nk) = h.note_key.as_deref()
+                && (scope.allowed_notes.iter().any(|k| k.as_str() == nk)
+                    || scope.allowed_items.iter().any(|k| k.as_str() == nk))
+                && let Some(map) = obj.as_object_mut()
+            {
+                map.insert("noteKey".to_owned(), Value::String(nk.to_owned()));
             }
             obj
         })
@@ -906,10 +981,16 @@ fn project_search(
                 return false;
             }
             match hit.kind {
-                SearchHitKind::Item => scope
-                    .allowed_items
-                    .iter()
-                    .any(|k| k.as_str() == hit.key),
+                SearchHitKind::Item => {
+                    scope
+                        .allowed_items
+                        .iter()
+                        .any(|k| k.as_str() == hit.key)
+                        || scope
+                            .allowed_notes
+                            .iter()
+                            .any(|k| k.as_str() == hit.key)
+                }
                 SearchHitKind::Attachment => scope
                     .allowed_attachments
                     .iter()
@@ -929,6 +1010,19 @@ fn project_search(
                 && let Some(map) = obj.as_object_mut()
             {
                 map.insert("evidence".to_owned(), Value::String(ev));
+            }
+            if let Some(ref matched_in) = hit.matched_in
+                && !matched_in.is_empty()
+                && let Some(map) = obj.as_object_mut()
+            {
+                map.insert("matchedIn".to_owned(), json!(matched_in));
+            }
+            if let Some(nk) = hit.note_key.as_deref()
+                && (scope.allowed_notes.iter().any(|k| k.as_str() == nk)
+                    || scope.allowed_items.iter().any(|k| k.as_str() == nk))
+                && let Some(map) = obj.as_object_mut()
+            {
+                map.insert("noteKey".to_owned(), Value::String(nk.to_owned()));
             }
             obj
         })

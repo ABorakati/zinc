@@ -11297,6 +11297,7 @@ dependencies = [
  "zeroize",
  "zn-base",
  "zn-db",
+ "zn-notes",
  "zn-ops",
  "zn-search",
 ]

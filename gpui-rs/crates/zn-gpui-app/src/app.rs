@@ -6729,11 +6729,34 @@ impl ZincApp {
             }
         };
         let open_att = locator.map(|_| "primary".to_owned());
+        // If the citation targets a child note (not in the top-level list), reveal its parent paper.
+        let reveal_key = if locator.is_none() {
+            let st = self.state.read(cx);
+            st.db()
+                .query_rows(
+                    "SELECT item_type, parent_key FROM items WHERE key = ? AND deleted = 0",
+                    &[zn_base::traits::SqlValue::Text(item_key.to_owned())],
+                )
+                .ok()
+                .and_then(|rows| rows.into_iter().next())
+                .and_then(|r| {
+                    let is_note = r.get_str("item_type") == Some("note");
+                    let parent = r.get_str("parent_key").filter(|p| !p.is_empty());
+                    if is_note {
+                        parent.map(str::to_owned)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| item_key.to_owned())
+        } else {
+            item_key.to_owned()
+        };
         let revealed = self.state.update(cx, |s, cx| {
             if locator.is_some() {
                 s.pending_reader_evidence_jump = Some(pending.clone());
             }
-            s.reveal_item_when_loaded(item_key, open_att, cx)
+            s.reveal_item_when_loaded(&reveal_key, open_att, cx)
         });
         if locator.is_some() {
             let reader_view = {

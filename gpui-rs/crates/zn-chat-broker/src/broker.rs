@@ -1063,6 +1063,34 @@ impl ChatBroker {
         Ok(resolved.target)
     }
 
+    /// Like [`Self::resolve_in_scope`], but also permits read-only note keys in `scope.allowed_notes`.
+    fn resolve_readable_in_scope(
+        &self,
+        scope: &SessionScope,
+        key: String,
+    ) -> Result<ResourceTarget, BrokerError> {
+        let resolved = self
+            .read_port
+            .resolve_resource(&ResourceLookup {
+                expected_library_id: scope.library_id,
+                key,
+            })
+            .map_err(|e| e.into_broker_error())?;
+        scope.check_library(resolved.library_id)?;
+        match &resolved.target {
+            ResourceTarget::Item {
+                library_id,
+                item_key,
+            } => scope.check_item_or_note(*library_id, item_key)?,
+            ResourceTarget::Attachment {
+                library_id,
+                attachment_key,
+                parent_item_key,
+            } => scope.check_attachment(*library_id, attachment_key, parent_item_key.as_ref())?,
+        }
+        Ok(resolved.target)
+    }
+
     /// Like [`Self::resolve_in_scope`], but a paper's own key stands for its PDF.
     /// Only attachments the scope binds to that paper are considered.
     fn resolve_pdf_in_scope(
@@ -1109,10 +1137,10 @@ impl ChatBroker {
             } => {
                 match tool {
                     ReadTool::GetItem => ScopedReadRequest::GetItem {
-                        target: self.resolve_in_scope(scope, key)?,
+                        target: self.resolve_readable_in_scope(scope, key)?,
                     },
                     ReadTool::GetFulltext => ScopedReadRequest::GetFulltext {
-                        target: self.resolve_in_scope(scope, key)?,
+                        target: self.resolve_readable_in_scope(scope, key)?,
                         max_chars: max_chars.unwrap_or(20_000),
                         offset: offset.unwrap_or(0),
                     },
@@ -1194,7 +1222,12 @@ impl ChatBroker {
             ScopedReadRequest::SearchLibrary { .. }
             | ScopedReadRequest::SearchPassages { .. } => self
                 .read_port
-                .execute_scoped_search(&req, &scope.allowed_items, &scope.allowed_attachments)
+                .execute_scoped_search_with_notes(
+                    &req,
+                    &scope.allowed_items,
+                    &scope.allowed_attachments,
+                    &scope.allowed_notes,
+                )
                 .map_err(|e| e.into_broker_error())?,
             _ => self
                 .read_port
