@@ -99,7 +99,7 @@ fn merge_fields(
         let old = base.map(|base| get(base, field));
         if field == "dateAdded" {
             // A plugin can set it. Nobody is asked about it: the newer change wins, and without a
-            // change made here the other side is right.
+            // change made here, the merge takes the other side's date.
             let unchanged = |side| old.flatten().is_none() || same(field, old.flatten(), side);
             let keep = !unchanged(ours) && (unchanged(theirs) || prefer == Side::Local);
             put(&mut merged, field, if keep { ours } else { theirs.or(ours) });
@@ -807,7 +807,7 @@ mod tests {
         // Only the milliseconds, which Zotero does not have.
         assert_eq!(merge("2026-01-01T10:00:00.123Z", old, Side::Local), (old.to_owned(), false));
 
-        // Without a version that both had, the other side is right.
+        // Without a version that both had, the merge takes the other side's date.
         let got = reconcile(MergeKind::Item, None, &with(new), &with(old), Side::Local);
         assert!(got.merged["dateAdded"] == old && got.conflicts.is_empty() && !got.local_changed);
         // A side that names no date has not removed it.

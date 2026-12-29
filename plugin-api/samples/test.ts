@@ -155,6 +155,10 @@ const samples: Sample[] = [
 				await seed(p, [
 					paper("AAAA1111"), ...files.map((key) => pdf(key, "AAAA1111")), web,
 					added("ATT00001", "2026-01-05T10:00:00Z"), added("ATT00002", "2026-01-05T10:00:00Z"), added("ATT00003", "2026-03-01T10:00:00Z"), added("WEB00001", "2026-01-01T10:00:00Z"),
+					paper("BBBB2222"), create("SNAP0001", { itemType: "attachment", parentItem: "BBBB2222", linkMode: "imported_url", contentType: "text/html", title: "snapshot" }),
+					create("LINK0001", { itemType: "attachment", parentItem: "BBBB2222", linkMode: "linked_url", contentType: "text/html", url: "https://example.org", title: "link" }),
+					create("SNAP0002", { itemType: "attachment", parentItem: "BBBB2222", linkMode: "imported_url", contentType: "application/xhtml+xml", title: "xhtml" }),
+					added("SNAP0001", "2026-01-01T10:00:00Z"), added("LINK0001", "2026-01-01T10:00:05Z"), added("SNAP0002", "2026-01-01T10:00:09Z"),
 				]);
 				const best = () => host(p, "attachments", "best-attachments", ["AAAA1111"]);
 				const dates = async () => ((await host(p, "library", "get-summaries", [[...files, "WEB00001"], [], {}, false])) as { dateAdded: string }[]).map((s) => s.dateAdded);
@@ -177,6 +181,12 @@ const samples: Sample[] = [
 				check((await press("down:ATT00003")).includes("cannot be first"), "the same when the PDF moves down");
 				check(!(await press("down:ATT00002")).includes("cannot be first"), "the message goes away with the next press");
 				eq(await dates(), before, "none of these changes a date");
+
+				// A web link is never the main file, also when its type is that of the main file. The two types of web pages count as one.
+				await p.call("ui-events", "mount", [1n, viewContext("attachment-order", { itemKey: "BBBB2222" })]);
+				check((await press("up:LINK0001")).includes("cannot be first"), "a web link does not replace a saved web page as the main file");
+				await press("up:SNAP0002");
+				eq(inOrder(await press("up:SNAP0002")), ["SNAP0002", "SNAP0001", "LINK0001"], "a saved web page of the other type does");
 
 				const missing = (await p.call("ui-events", "mount", [2n, viewContext("attachment-order", { itemKey: "NOPE0000" })])) as any;
 				check(String(missing?.content?.val).includes("NOPE0000") && String(missing?.content?.val).includes("callout"), "an item that is gone gives a message", missing?.content);
