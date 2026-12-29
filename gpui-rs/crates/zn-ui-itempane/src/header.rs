@@ -2,13 +2,15 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use gpui::{
     AnyElement, AnyView, App, Bounds, BoxShadow, Context, Corners, CursorStyle, DispatchPhase, Div,
     FontWeight, HighlightStyle, HitboxBehavior, Hsla, ImageSource, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Render, ScrollHandle, SharedString, Stateful,
-    StyledText, Window, canvas, div, fill, img, point, prelude::*, px, size,
+    StyledText, Task, Window, canvas, div, fill, img, point, prelude::*, px, size,
 };
+use web_time::Instant;
 use zn_ui_state::{AttachmentKind, ItemDetail, ItemSection, MenuAction, PopupMenuItem};
 use zn_ui_theme::bidi::{bidi_isolate, field_direction, Dir};
 use zn_ui_theme::{
@@ -2206,11 +2208,53 @@ impl HeaderPreviewThumb {
     }
 }
 
+/// How long a scrollbar stays after the last scrolling, and how long it then takes to fade out.
+const SCROLLBAR_STAY: Duration = Duration::from_millis(1000);
+const SCROLLBAR_FADE: Duration = Duration::from_millis(250);
+
+/// What a scrollbar keeps from one frame to the next.
+struct ScrollbarState {
+    /// Where on the thumb the pointer holds it.
+    grab: Option<f32>,
+    /// The system hides scrollbars that are not in use.
+    auto_hide: bool,
+    offset: f32,
+    /// The last scrolling, or the last time the pointer was on the scrollbar.
+    used: Option<Instant>,
+    /// Draws the pane again when the fading starts.
+    wake: Option<Task<()>>,
+}
+
+impl ScrollbarState {
+    /// Notes whether the scrollbar is in use, and returns how visible it is, from 0 to 1. `system_hides` is asked again
+    /// each time a scrollbar that was hidden comes back, so that a changed system setting applies without a restart.
+    fn opacity(&mut self, offset: f32, held: bool, now: Instant, system_hides: impl FnOnce() -> bool) -> f32 {
+        if held || (offset - self.offset).abs() > 0.5 {
+            if self.idle(now).is_none_or(|idle| idle >= SCROLLBAR_STAY) {
+                self.auto_hide = system_hides();
+            }
+            self.used = Some(now);
+        }
+        self.offset = offset;
+        if !self.auto_hide {
+            return 1.0;
+        }
+        self.idle(now).map_or(0.0, |idle| {
+            1.0 - (idle.saturating_sub(SCROLLBAR_STAY).as_secs_f32() / SCROLLBAR_FADE.as_secs_f32()).min(1.0)
+        })
+    }
+
+    fn idle(&self, now: Instant) -> Option<Duration> {
+        self.used.map(|used| now.saturating_duration_since(used))
+    }
+}
+
 /// Draggable right-edge vertical scrollbar overlay for any `ScrollHandle` container.
 ///
 /// Must be added as a child *after* the scroll container inside a `.relative()` parent so
 /// `handle.bounds()` and `handle.max_offset()` are freshly populated during prepaint.
 /// Hides automatically (and clears `recorded_bounds`) when content fits (`max_offset.y < 1.0`).
+/// Where the system hides scrollbars that are not in use, it shows while the pane scrolls or the pointer is on it.
 pub(crate) fn pane_vertical_scrollbar(
     state_key: &'static str,
     handle: &ScrollHandle,
@@ -2253,13 +2297,31 @@ pub(crate) fn pane_vertical_scrollbar(
                 return;
             };
             let view = window.current_view();
-            let drag = window.use_keyed_state(
-                (state_key, view),
-                cx,
-                |_, _| None::<f32>,
-            );
-            let dragging = drag.read(cx).is_some();
+            let offset = f32::from(handle.offset().y);
+            let drag = window.use_keyed_state((state_key, view), cx, |_, cx| ScrollbarState {
+                grab: None,
+                auto_hide: cx.should_auto_hide_scrollbars(),
+                offset,
+                used: None,
+                wake: None,
+            });
+            let dragging = drag.read(cx).grab.is_some();
             let hovered = hit.is_hovered(window);
+            let now = cx.background_executor().now();
+            let opacity = drag.update(cx, |bar, cx| {
+                let opacity = bar.opacity(offset, hovered || dragging, now, || cx.should_auto_hide_scrollbars());
+                let left = bar.idle(now).and_then(|idle| SCROLLBAR_STAY.checked_sub(idle));
+                bar.wake = left.filter(|_| bar.auto_hide).map(|left| {
+                    cx.spawn(async move |_, cx| {
+                        cx.background_executor().timer(left).await;
+                        cx.update(|cx| cx.notify(view));
+                    })
+                });
+                opacity
+            });
+            if opacity > 0.0 && opacity < 1.0 {
+                window.request_animation_frame();
+            }
             let thumb_w = if hovered || dragging { 7.0 } else { 4.5 };
             let alpha = if dragging {
                 0.78
@@ -2281,7 +2343,7 @@ pub(crate) fn pane_vertical_scrollbar(
                 ),
                 size(px(thumb_w), px(thumb.length)),
             );
-            window.paint_quad(fill(bar, with_alpha(ink, alpha)).corner_radii(px(thumb_w / 2.0)));
+            window.paint_quad(fill(bar, with_alpha(ink, alpha * opacity)).corner_radii(px(thumb_w / 2.0)));
 
             let origin_y = hit.origin.y;
             let scroll = move |pos_y: f32, grab: f32| {
@@ -2300,7 +2362,7 @@ pub(crate) fn pane_vertical_scrollbar(
                     let pos = f32::from(ev.position.y - origin_y);
                     let grab = thumb.grab(pos);
                     down_on_scroll(window, cx);
-                    press.write(cx, Some(grab));
+                    press.update(cx, |bar, _| bar.grab = Some(grab));
                     down_scroll(pos, grab);
                     cx.notify(view);
                     cx.stop_propagation();
@@ -2314,14 +2376,14 @@ pub(crate) fn pane_vertical_scrollbar(
                 if phase != DispatchPhase::Capture {
                     return;
                 }
-                if let Some(grab) = *moving.read(cx) {
+                if let Some(grab) = moving.read(cx).grab {
                     if ev.dragging() {
                         let pos = f32::from(ev.position.y - origin_y);
                         move_on_scroll(window, cx);
                         scroll(pos, grab);
                         cx.stop_propagation();
                     } else {
-                        moving.write(cx, None);
+                        moving.update(cx, |bar, _| bar.grab = None);
                         move_on_end();
                     }
                     cx.notify(view);
@@ -2333,9 +2395,9 @@ pub(crate) fn pane_vertical_scrollbar(
             window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
                 if phase == DispatchPhase::Capture
                     && ev.button == MouseButton::Left
-                    && drag.read(cx).is_some()
+                    && drag.read(cx).grab.is_some()
                 {
-                    drag.write(cx, None);
+                    drag.update(cx, |bar, _| bar.grab = None);
                     on_end();
                     cx.notify(view);
                     cx.stop_propagation();
@@ -2740,5 +2802,26 @@ mod tests {
         let long = HeaderPreviewThumb::new(156., 148., 100_000., -100_000.).unwrap();
         assert_eq!(long.length, HEADER_SCROLLBAR_MIN_THUMB);
         assert!((long.start + long.length - 148.).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_scrollbar_hides_after_use_where_the_system_does_so() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut bar = ScrollbarState { grab: None, auto_hide: true, offset: 0.0, used: None, wake: None };
+        assert_eq!(bar.opacity(0.0, false, at(0), || true), 0.0, "hidden before the first scrolling");
+        assert_eq!(bar.opacity(-20.0, false, at(100), || true), 1.0);
+        assert_eq!(bar.opacity(-20.0, false, at(1000), || true), 1.0);
+        let fading = bar.opacity(-20.0, false, at(1225), || true);
+        assert!(fading > 0.0 && fading < 1.0, "{fading}");
+        assert_eq!(bar.opacity(-20.0, false, at(1400), || true), 0.0);
+        // The pointer on it brings it back, and it stays for as long as the pointer does.
+        assert_eq!(bar.opacity(-20.0, true, at(5000), || true), 1.0);
+        assert_eq!(bar.opacity(-20.0, true, at(9000), || true), 1.0);
+        assert_eq!(bar.opacity(-20.0, false, at(9900), || true), 1.0);
+        assert_eq!(bar.opacity(-20.0, false, at(11000), || true), 0.0);
+        // The person chose "Always" in the system settings.
+        assert_eq!(bar.opacity(-40.0, false, at(12000), || false), 1.0);
+        assert_eq!(bar.opacity(-40.0, false, at(60000), || false), 1.0);
     }
 }

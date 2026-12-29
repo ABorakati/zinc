@@ -12,6 +12,10 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Your own order for the sidebar (#106, @alberti42):** drag a heading, such as **Group Libraries**, to move that part of the left sidebar up or down. **Settings > Appearance > Sidebars** has **Up** and **Down** buttons for it, and **Reset** restores the default order. Tags stays at the bottom.
 - **Links to papers (#95, @alberti42):** a `zinc://` link in your notes or in another program now selects the paper in Zinc, or opens its PDF at a page or at a highlight. The link can also contain the citation key (`@miller2025`). **Copy Link** in the right-click menu gives you the link of a paper, of one of its files, of a collection or of a saved search, and the link button on the card of a highlight gives you the link of that highlight. Links from Zotero work when you write `zinc` in place of `zotero`.
 
+### Changed
+
+- **Scrollbars in the item pane hide when you do not use them (#108, @alberti42):** they appear while you scroll or when the mouse is on them, and then fade out. This follows the system: on a Mac, **System Settings > Appearance > Show scroll bars**, and on Windows, **Settings > Accessibility > Visual effects > Always show scrollbars**. The PDF previews under **Files** now have a scrollbar too.
+
 ### Fixed
 
 - **No more "Double-click to open" over the previews (#107, @alberti42):** the tip covered part of the page and got in the way of the buttons on the preview. A double-click still opens the file.
