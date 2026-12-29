@@ -162,8 +162,8 @@ pub struct ItemPaneView {
     /// How many more draws may adjust the top part to show the whole first page. The room for the page is known
     /// only once the top part was drawn large, and the title can then take another line.
     pub(crate) header_fit_page: u8,
-    /// The page of the PDF that `header_fit_page` is about.
-    pub(crate) header_fit_page_index: usize,
+    /// The row of pages that `header_fit_page` is about.
+    pub(crate) header_fit_row: usize,
     /// The mouse is over the preview, or the last tap was on it: its buttons are drawn.
     pub(crate) pointer_on_preview: Rc<Cell<bool>>,
     pub(crate) rendered_header_h: Rc<Cell<f32>>,
@@ -176,6 +176,8 @@ pub struct ItemPaneView {
     pub(crate) header_splitter_moved: Rc<Cell<bool>>,
     /// The row of pages in view: one page, or two side by side.
     pub(crate) header_preview_row: usize,
+    /// Pages in a row when `header_preview_row` was set.
+    header_preview_row_columns: usize,
     pub(crate) header_preview_expanded: bool,
     pub(crate) header_preview_scroll: ScrollHandle,
     pub(crate) header_preview_inertia: ScrollInertia,
@@ -440,7 +442,7 @@ impl ItemPaneView {
                 chosen: true,
             }),
             header_fit_page: 0,
-            header_fit_page_index: 0,
+            header_fit_row: 0,
             pointer_on_preview: Rc::new(Cell::new(false)),
             rendered_header_h: Rc::new(Cell::new(init_header_h)),
             last_header_mode: init_mode,
@@ -450,6 +452,7 @@ impl ItemPaneView {
             header_splitter_drag: Rc::new(Cell::new(None)),
             header_splitter_moved: Rc::new(Cell::new(false)),
             header_preview_row: 0,
+            header_preview_row_columns: 1,
             header_preview_expanded: init_header_expanded,
             header_preview_scroll: ScrollHandle::new(),
             header_preview_inertia: ScrollInertia::new(),
@@ -2509,13 +2512,13 @@ impl ItemPaneView {
             s.selected_detail.as_ref().is_some_and(|d| self.header_preview_pdf_layout(d, cx).is_some())
         };
         self.header_fit_page = if self.header_preview_expanded && has_page { 4 } else { 0 };
-        self.header_fit_page_index = 0;
+        self.header_fit_row = 0;
         self.save_chosen_header_height(cx);
     }
 
-    /// The height at which a page of the PDF fits, without the limits of the window. `None` while the title is edited
+    /// The height at which a row of pages of the PDF fits, without the limits of the window. `None` while the title is edited
     /// or all authors are shown: the top part then has the height of its content, and says nothing about the page.
-    fn header_height_for_page(&self, page: usize, cx: &gpui::App) -> Option<f32> {
+    fn header_height_for_row(&self, row: usize, cx: &gpui::App) -> Option<f32> {
         let s = self.state.read(cx);
         if !self.header_preview_expanded
             || self.header_authors_expanded
@@ -2524,17 +2527,17 @@ impl ItemPaneView {
             return None;
         }
         let (_, layout) = self.header_preview_pdf_layout(s.selected_detail.as_ref()?, cx)?;
-        let page_h = layout.heights.get(page).copied()?;
+        let page_h = layout.heights.get(row).copied()?;
         let around_page = self.rendered_header_h.get() - self.header_preview_viewport_h();
         let needed = around_page + page_h + 2. * previews::HEADER_PREVIEW_TOP_PAD;
         Some(needed.round().max(previews::HEADER_STAGE_THRESHOLD_H))
     }
 
     /// Whether `fit_height_to_page` would move the line below the preview by more than 6 px.
-    pub(crate) fn page_does_not_fit(&self, page: usize, cx: &gpui::App) -> bool {
+    pub(crate) fn row_does_not_fit(&self, row: usize, cx: &gpui::App) -> bool {
         self.header_preview_expanded
             && self
-                .header_height_for_page(page, cx)
+                .header_height_for_row(row, cx)
                 .is_some_and(|h| (h.min(self.max_header_height()) - self.header_height).abs() > 6.)
     }
 
@@ -2542,7 +2545,7 @@ impl ItemPaneView {
     pub(crate) fn fit_height_to_page(&mut self, cx: &mut Context<Self>) {
         self.step_header_preview_page(0, cx);
         self.header_fit_page = 4;
-        self.header_fit_page_index = self.header_preview_row;
+        self.header_fit_row = self.header_preview_row;
         self.header_expanded_height = self.header_height;
         self.keep_header_size(false, true);
         self.save_chosen_header_height(cx);
@@ -2577,7 +2580,7 @@ impl ItemPaneView {
             return;
         }
         let needed = if self.header_fit_page > 0 {
-            self.header_height_for_page(self.header_fit_page_index, cx)
+            self.header_height_for_row(self.header_fit_row, cx)
         } else {
             None
         };
@@ -2733,8 +2736,9 @@ impl ItemPaneView {
     }
 
     /// Keep `header_preview_row` synced with the scrollable header preview offset unless a recent
-    /// prev/next arrow click is holding the chosen page against bottom-clamping.
-    fn sync_header_preview_page(&mut self, detail: &zn_ui_state::ItemDetail, cx: &gpui::App) {
+    /// prev/next arrow click is holding the chosen page against bottom-clamping. That page stays in view when the
+    /// preview changes its size, and so does the first page in view when a row gets another number of pages.
+    pub(crate) fn sync_header_preview_row(&mut self, detail: &zn_ui_state::ItemDetail, cx: &gpui::App) {
         let Some((_, lay)) = self.header_preview_pdf_layout(detail, cx) else {
             return;
         };
@@ -2743,8 +2747,16 @@ impl ItemPaneView {
             self.header_preview_row = 0;
             return;
         }
+        if self.header_preview_row_columns != lay.columns {
+            self.header_preview_row = self.header_preview_row * self.header_preview_row_columns / lay.columns;
+            self.header_preview_row_columns = lay.columns;
+            self.header_preview_jump_pending.set(true);
+        }
         if self.header_preview_jump_pending.get() {
             self.header_preview_row = self.header_preview_row.min(total - 1);
+            let max = (lay.content_height() - lay.viewport_h).max(0.0);
+            let top = lay.row_top(self.header_preview_row).min(max);
+            self.header_preview_scroll.set_offset(gpui::point(px(0.), px(-top)));
             return;
         }
         let scroll_y = previews::scroll_top(&self.header_preview_scroll);
@@ -2977,7 +2989,7 @@ impl ItemPaneView {
                     .iter()
                     .map(|&s| self.render_one_section(s, &detail, &theme, cx))
                     .collect();
-                self.sync_header_preview_page(&detail, cx);
+                self.sync_header_preview_row(&detail, cx);
                 self.ensure_header_preview(&detail, cx);
                 self.schedule_header_favicon_refresh(&detail, cx);
                 div()
