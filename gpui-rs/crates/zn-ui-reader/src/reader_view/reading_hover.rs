@@ -232,6 +232,7 @@ impl ReaderView {
                                 h: 0.03,
                             }],
                             text: String::new(),
+                            is_placeholder: false,
                         });
                         self.reading_selection = None;
                         self.reading_floating_anchor = Some((x, y));
@@ -391,6 +392,7 @@ impl ReaderView {
             is_note_pin: false,
             rects,
             text,
+            is_placeholder: false,
         });
         self.reading_selection = Some(sel);
         self.reading_floating_anchor = Some((x, y));
