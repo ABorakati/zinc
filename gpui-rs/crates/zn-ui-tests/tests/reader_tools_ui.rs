@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use gpui::{
-    AppContext as _, Bounds, Entity, Modifiers, MouseButton, MouseDownEvent, Pixels,
+    AppContext as _, Bounds, ClipboardItem, Entity, Modifiers, MouseButton, MouseDownEvent, Pixels,
     Point, TestAppContext, VisualTestContext, point, px, size,
 };
 use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture, find_repo_demo_pdf, seed_keys};
@@ -418,4 +418,78 @@ fn a_drawn_area_opens_its_comment_on_click_with_the_tool_on_or_off(cx: &mut Test
         rows.iter().any(|row| row["comment"].as_str().is_some_and(|c| c.contains("at last"))),
         "{rows:?}"
     );
+}
+
+/// Put `text` on the clipboard, press `keys`, and return what the clipboard holds then.
+fn clipboard_after(rig: &mut Rig, text: &str, keys: &str) -> String {
+    rig.cx.write_to_clipboard(ClipboardItem::new_string(text.into()));
+    rig.cx.simulate_keystrokes(keys);
+    rig.draw();
+    rig.cx.read_from_clipboard().and_then(|c| c.text()).expect("clipboard text")
+}
+
+#[gpui::test]
+fn copy_key_copies_the_selected_text_with_every_tool(cx: &mut TestAppContext) {
+    let mut rig = open(cx, "reader-copy-key");
+    // The first two words of the demo article's title.
+    let (a, b) = (rig.on_page(0.145, 0.095), rig.on_page(0.255, 0.095));
+
+    assert_eq!(clipboard_after(&mut rig, "before", "ctrl-c"), "before", "nothing is selected");
+    for keys in ["ctrl-c", "cmd-c"] {
+        rig.drag(a, b);
+        assert_eq!(clipboard_after(&mut rig, "before", keys), "Deep learning", "{keys}");
+    }
+
+    // Selected while a marking tool is on.
+    for tool in ["reader-tool-hl", "reader-tool-ul"] {
+        let button = rig.bounds(tool).center();
+        rig.click(button);
+        rig.drag(a, b);
+        assert_eq!(clipboard_after(&mut rig, "before", "ctrl-c"), "Deep learning", "{tool}");
+        rig.click(button);
+    }
+
+    // The other tools draw or place something with a drag, but keep an earlier selection.
+    for tool in ["reader-tool-note", "reader-tool-area", "reader-tool-ink", "reader-tool-eraser"] {
+        rig.drag(a, b);
+        let button = rig.bounds(tool).center();
+        rig.click(button);
+        assert_eq!(clipboard_after(&mut rig, "before", "ctrl-c"), "Deep learning", "{tool}");
+        rig.click(button);
+    }
+
+    // Copy Bibliography has this shortcut.
+    rig.drag(a, b);
+    assert_eq!(clipboard_after(&mut rig, "before", "ctrl-shift-c"), "before");
+}
+
+#[gpui::test]
+fn copy_key_copies_the_selected_text_of_the_reading_view(cx: &mut TestAppContext) {
+    let mut rig = open(cx, "reader-copy-key-reading-view");
+    rig.reader.update(rig.cx, |view, cx| view.set_reading_view(true, cx));
+    rig.draw();
+    let pane = rig.bounds("reader-reading-pane");
+    // Drag from the first line of text under the middle of the pane.
+    let x = pane.center().x;
+    let selected = (1..40)
+        .find_map(|step| {
+            let y = pane.top() + px(20. * step as f32);
+            rig.drag(point(x, y), point(x + px(120.), y + px(30.)));
+            rig.cx.read(|cx| rig.reader.read(cx).reading_probe_for_test().selected_text)
+        })
+        .expect("a drag selects text");
+    assert_eq!(clipboard_after(&mut rig, "before", "ctrl-c"), selected.trim());
+}
+
+#[gpui::test]
+fn copy_key_leaves_the_clipboard_alone_on_a_page_without_text(cx: &mut TestAppContext) {
+    let blank = super::reader_zoom_and_thumbs_ui::make_multi_page_pdf(1);
+    let mut rig = open_with_pdf(cx, "reader-copy-key-blank", Some(&blank));
+    let (a, b) = (rig.on_page(0.20, 0.30), rig.on_page(0.50, 0.50));
+    rig.drag(a, b);
+    assert_eq!(clipboard_after(&mut rig, "before", "ctrl-c"), "before");
+    let highlight = rig.bounds("reader-tool-hl").center();
+    rig.click(highlight);
+    rig.click(b);
+    assert_eq!(clipboard_after(&mut rig, "before", "ctrl-c"), "before");
 }

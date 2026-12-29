@@ -927,6 +927,8 @@ struct TextSelection {
     is_note_pin: bool,
     rects: Vec<NormalizedRect>,
     text: String,
+    /// `text` only names the place ("Selected region"); the page has no text there.
+    is_placeholder: bool,
 }
 
 /// Invisible full-size overlay element that records a PDF page sheet's painted window bounds.
@@ -4413,7 +4415,13 @@ impl ReaderView {
                     self.rotate_current_page(turns, cx)
                 }
                 controls::ReaderKey::Print => self.print_document(cx),
-                controls::ReaderKey::Copy => return false,
+                controls::ReaderKey::Copy => {
+                    // Ctrl+Shift+C belongs to Copy Bibliography.
+                    if mods.shift || !self.has_text_to_copy() {
+                        return false;
+                    }
+                    self.copy_selection_text(cx);
+                }
             }
             cx.stop_propagation();
             return true;
@@ -5553,6 +5561,7 @@ impl ReaderView {
                 is_note_pin: true,
                 rects: vec![note_rect],
                 text: String::new(),
+                is_placeholder: false,
             });
             self.selection_comment_open = true;
             self.selection_comment_input
@@ -5574,6 +5583,7 @@ impl ReaderView {
             is_note_pin: false,
             rects: Vec::new(),
             text: String::new(),
+            is_placeholder: false,
         });
         cx.notify();
     }
@@ -5787,6 +5797,7 @@ impl ReaderView {
             sel.dragging = false;
             sel.rects = rects;
             sel.text = text;
+            sel.is_placeholder = synthetic_text;
         }
         if !synthetic_text {
             self.publish_plugin_pdf_selection(cx);
@@ -5917,6 +5928,13 @@ impl ReaderView {
         }
         self.sidebar_tab = SidebarTab::Annotations;
         cx.notify();
+    }
+
+    /// Whether a finished selection holds text of the document, whichever tool is on.
+    fn has_text_to_copy(&self) -> bool {
+        self.selection
+            .as_ref()
+            .is_some_and(|s| !s.dragging && !s.is_placeholder && !s.text.trim().is_empty())
     }
 
     fn copy_selection_text(&mut self, cx: &mut Context<Self>) {
@@ -8836,6 +8854,7 @@ impl ReaderView {
                 self.active_tool == Some(AnnotationTool::Underline),
                 theme,
             )
+            .debug_selector(|| "reader-tool-ul".into())
             .tooltip(toolbar_tooltip("Underline text"))
             .on_click(cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Underline, cx)))
             .into_any_element(),
@@ -8874,6 +8893,7 @@ impl ReaderView {
                 self.active_tool == Some(AnnotationTool::Eraser),
                 theme,
             )
+            .debug_selector(|| "reader-tool-eraser".into())
             .tooltip(toolbar_tooltip("Eraser"))
             .on_click(cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Eraser, cx)))
             .into_any_element(),
@@ -11360,6 +11380,7 @@ mod tests {
                 },
             ],
             text: "transplant".into(),
+            is_placeholder: false,
         };
         let bounds = selection_anchor_rect(&sel);
         assert!((bounds.x - 0.2).abs() < 1e-4);
@@ -11375,6 +11396,7 @@ mod tests {
             is_note_pin: true,
             rects: Vec::new(),
             text: String::new(),
+            is_placeholder: false,
         };
         let pin_bounds = selection_anchor_rect(&pin);
         assert!((pin_bounds.x - 0.35).abs() < 1e-4);
