@@ -160,7 +160,7 @@ impl ChatSidebarHost {
                             .flex()
                             .items_center()
                             .gap(px(6.))
-                            .child(icon("messages-square", 14., theme.muted_foreground))
+                            .child(icon("message-square-sparkle", 14., theme.muted_foreground))
                             .child(
                                 div()
                                     .text_size(px(12.5 * theme.scale))

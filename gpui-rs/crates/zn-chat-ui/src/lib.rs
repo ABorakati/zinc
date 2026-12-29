@@ -20,10 +20,11 @@ pub mod sidebar;
 pub mod widget;
 
 pub use contract::{
-    ActiveTurnState, AgentAuthStatus, AgentConnectionState, AgentDescriptor, AgentProviderKind,
-    ChatContextSnapshot, ChatControllerEnvelope, ChatEventPayload, ChatLimits, ChatMessageSpec,
-    ChatPolicyError, ChatQuoteItem, ChatRole, ChatScopeMode, ChatSidebarEvent, ChatSidebarSnapshot,
-    ChatSourceSpec, ChatStreamStatus, ChatUiEvent, ChatViewSpec, CitationKind, CitationPreview,
+    ActiveTurnState, AddonDownloadView, AddonSetupPhase, AddonSetupView, AgentAuthStatus,
+    AgentConnectionState, AgentDescriptor, AgentProviderKind, ChatContextSnapshot,
+    ChatControllerEnvelope, ChatEventPayload, ChatLimits, ChatMessageSpec, ChatPolicyError,
+    ChatQuoteItem, ChatRole, ChatScopeMode, ChatSidebarEvent, ChatSidebarSnapshot, ChatSourceSpec,
+    ChatStreamStatus, ChatUiEvent, ChatViewSpec, CitationKind, CitationPreview,
     DynamicConfigChoiceView, DynamicConfigKindView, DynamicConfigOptionView, ModelOption,
     PendingPermissionRequest, PermissionPosture, ProposalActionView, ProposalReviewItem,
     ProposalReviewStatus, ReaderContextRef, SafeCitationTarget, SelectionItemRef, SidebarLimits,

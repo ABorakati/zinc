@@ -28,6 +28,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::chat_addon::{AddonInstall, Progress as AddonProgress};
 use zn_base::traits::SqlValue;
 use zn_chat_acp::{
     AcpCommandSpec, ClientConfig, ConfigOptionKindSummary, ConfigOptionSummary, McpEnforcement,
@@ -46,7 +47,8 @@ use zn_chat_broker::{
     ZincChatBrokerService, exec_on,
 };
 use zn_chat_discovery::{
-    AgentAvailability, AgentCommand, AgentStatus, CustomAgentConfig, discover_report_with_custom,
+    AddonHttp, AddonRequest, AgentAvailability, AgentCommand, AgentStatus, CustomAgentConfig,
+    KNOWN_AGENTS, NpmHttp, discover_report_with_local_root,
 };
 use zn_chat_ui::{
     ActiveTurnState, AgentAuthStatus, AgentConnectionState, AgentDescriptor, AgentProviderKind,
@@ -567,6 +569,10 @@ pub struct ChatControllerConfig {
     pub custom_agent: Option<CustomAgentSetting>,
     pub acknowledged_agents: Vec<String>,
     pub workspace_dir: PathBuf,
+    /// Where Zinc keeps the assistants' add-ons.
+    pub addons_dir: PathBuf,
+    /// Replaces npm in tests.
+    pub addon_http: Option<Arc<dyn AddonHttp>>,
     pub library_id: u64,
     pub attachments_base_dir: Option<String>,
     pub executor: Arc<dyn LibraryExecutor>,
@@ -1810,6 +1816,9 @@ pub struct ChatController {
     connect_gen: u64,
     enabled: bool,
     workspace_dir: PathBuf,
+    addons_dir: PathBuf,
+    addon_http: Option<Arc<dyn AddonHttp>>,
+    addon_install: Option<AddonInstall>,
     library_id: u64,
     session_ttl_ms: u64,
     connect_timeout: Duration,
@@ -1900,6 +1909,9 @@ impl ChatController {
             connect_gen: 0,
             enabled: config.enabled,
             workspace_dir: config.workspace_dir,
+            addons_dir: config.addons_dir,
+            addon_http: config.addon_http,
+            addon_install: None,
             library_id: config.library_id,
             session_ttl_ms: config.session_ttl_ms.unwrap_or(DEFAULT_SESSION_TTL_MS),
             connect_timeout: config
@@ -2036,6 +2048,7 @@ impl ChatController {
             self.refresh_agents();
         } else {
             self.disconnect_and_shutdown_broker();
+            self.addon_install = None;
             self.agents.clear();
             self.commands.clear();
             self.discovery_rx = None;
@@ -2068,20 +2081,71 @@ impl ChatController {
                 }]
             })
             .unwrap_or_default();
-        let (path, pathext) = match &self.custom_path_env {
-            Some((p, pe)) => (p.clone(), pe.clone()),
-            None => (std::env::var_os("PATH"), std::env::var_os("PATHEXT")),
-        };
+        let (path, pathext) = self.path_env();
+        let addons = self.addons_dir.clone();
         let (tx, rx) = mpsc::channel();
         self.discovery_rx = Some(rx);
         let _ = thread::Builder::new()
             .name("zn-chat-discovery".to_owned())
             .spawn(move || {
-                let statuses =
-                    discover_report_with_custom(path.as_deref(), pathext.as_deref(), &custom_vec)
-                        .statuses;
-                let _ = tx.send(statuses);
+                let report = discover_report_with_local_root(
+                    path.as_deref(),
+                    pathext.as_deref(),
+                    Some(&addons),
+                    &custom_vec,
+                );
+                let _ = tx.send(report.statuses);
             });
+    }
+
+    fn path_env(&self) -> (Option<std::ffi::OsString>, Option<std::ffi::OsString>) {
+        self.custom_path_env
+            .clone()
+            .unwrap_or_else(|| (std::env::var_os("PATH"), std::env::var_os("PATHEXT")))
+    }
+
+    /// Looks up the files of an add-on, to ask the user. A running install goes on.
+    fn prepare_addon(&mut self, agent_id: String) {
+        let known = KNOWN_AGENTS.iter().find(|a| a.registry_id == agent_id);
+        let running = self.addon_install.as_ref().is_some_and(|i| i.is_running());
+        let Some(known) = known.filter(|_| self.enabled && !running) else {
+            return;
+        };
+        let (path, pathext) = self.path_env();
+        let request = AddonRequest {
+            agent: known.id,
+            root: self.addons_dir.clone(),
+            path,
+            pathext,
+        };
+        let http = self
+            .addon_http
+            .get_or_insert_with(|| Arc::new(NpmHttp::new()));
+        self.addon_install = Some(AddonInstall::prepare(agent_id, request, Arc::clone(http)));
+        self.dirty = true;
+    }
+
+    fn poll_addon(&mut self) {
+        let Some(install) = self.addon_install.as_mut() else {
+            return;
+        };
+        match install.poll() {
+            AddonProgress::Unchanged => return,
+            AddonProgress::Changed => {}
+            AddonProgress::Gone => self.addon_install = None,
+            AddonProgress::Installed => {
+                let agent_id = install.agent_id().to_owned();
+                self.addon_install = None;
+                // Ready to connect, but never in place of a running conversation.
+                if matches!(self.connection, AgentConnectionState::Disconnected) {
+                    self.selected_agent_id = Some(agent_id);
+                    self.selected_model_id = None;
+                    self.persist_prefs();
+                }
+                self.refresh_agents();
+            }
+        }
+        self.dirty = true;
     }
 
     fn apply_discovery_results(&mut self, statuses: Vec<AgentStatus>) {
@@ -2259,6 +2323,7 @@ impl ChatController {
         }
         self.broker_rx = None;
         self.discovery_rx = None;
+        self.addon_install = None;
         self.active_scope = None;
         self.preamble_sent_for_session = None;
         self.sources.clear();
@@ -2316,6 +2381,17 @@ impl ChatController {
                     self.refresh_agents();
                 }
                 self.persist_prefs();
+                self.dirty = true;
+            }
+            ChatSidebarEvent::PrepareAddonInstall { agent_id } => self.prepare_addon(agent_id),
+            ChatSidebarEvent::ConfirmAddonInstall { agent_id } => {
+                if let Some(install) = self.addon_install.as_mut() {
+                    install.confirm(&agent_id, self.workspace_dir.clone());
+                    self.dirty = true;
+                }
+            }
+            ChatSidebarEvent::CancelAddonInstall => {
+                self.addon_install = None;
                 self.dirty = true;
             }
             ChatSidebarEvent::RefreshAgents => self.refresh_agents(),
@@ -2870,6 +2946,7 @@ impl ChatController {
 
         self.check_session_expiry();
         self.check_connect_timeout();
+        self.poll_addon();
 
         let mut worker_evs = Vec::new();
         if let Some(ref mut rx) = self.worker_events {
@@ -2957,6 +3034,7 @@ impl ChatController {
             config_options: self.config_options.clone(),
             pending_permissions,
             custom_agent_summary,
+            addon_setup: self.addon_install.as_ref().map(AddonInstall::view),
             permission_posture: self.permission_posture,
             scope_mode: self.scope_mode,
             scope_item_count,
@@ -3598,7 +3676,8 @@ impl Drop for ChatController {
 mod tests {
     use super::*;
     use zn_chat_broker::SingleConnDb;
-    use zn_chat_ui::{ReaderContextRef, SelectionItemRef};
+    use zn_chat_discovery::addon::test_support::FakeNpm;
+    use zn_chat_ui::{AddonSetupPhase, ReaderContextRef, SelectionItemRef};
 
     fn wait_for(
         ctrl: &mut ChatController,
@@ -3781,6 +3860,8 @@ mod tests {
             custom_agent: None,
             acknowledged_agents: Vec::new(),
             workspace_dir: ws.to_path_buf(),
+            addons_dir: ws.join("addons"),
+            addon_http: None,
             library_id: 1,
             attachments_base_dir: None,
             executor: db,
@@ -4397,6 +4478,8 @@ mod tests {
             custom_agent: None,
             acknowledged_agents: Vec::new(),
             workspace_dir: ws.clone(),
+            addons_dir: ws.join("addons"),
+            addon_http: None,
             library_id: 1,
             attachments_base_dir: None,
             executor: db,
@@ -4596,6 +4679,8 @@ mod tests {
             custom_agent: None,
             acknowledged_agents: Vec::new(),
             workspace_dir: ws.clone(),
+            addons_dir: ws.join("addons"),
+            addon_http: None,
             library_id: 1,
             attachments_base_dir: None,
             executor: db,
@@ -4611,6 +4696,149 @@ mod tests {
             c.discovery_rx.is_none()
         });
         assert!(!ctrl.agents.is_empty());
+        ctrl.shutdown();
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    fn addon_ctrl(ws: &Path, bun: &[u8]) -> (ChatController, Arc<FakeNpm>) {
+        const EXE: &str = std::env::consts::EXE_SUFFIX;
+        let bin = ws.join("bin");
+        std::fs::create_dir_all(&bin).expect("bin");
+        let codex = bin.join(format!("codex{EXE}"));
+        std::fs::write(&codex, b"stub").expect("codex");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        }
+        let mut npm = FakeNpm::default();
+        npm.add(
+            "@agentclientprotocol/codex-acp",
+            "2.0.0",
+            serde_json::json!({ "bin": "dist/index.js" }),
+            &[("package/dist/index.js", b"add-on")],
+        );
+        npm.add_bun("1.5.0", bun);
+        let npm = Arc::new(npm);
+        let mut ctrl = ChatController::new(ChatControllerConfig {
+            enabled: true,
+            selected_agent_id: None,
+            custom_agent: None,
+            acknowledged_agents: Vec::new(),
+            workspace_dir: ws.to_path_buf(),
+            addons_dir: ws.join("addons"),
+            addon_http: Some(npm.clone()),
+            library_id: 1,
+            attachments_base_dir: None,
+            executor: seed_db(),
+            discovery_override: None,
+            custom_path_env: Some((Some(bin.into_os_string()), None)),
+            session_ttl_ms: None,
+            connect_timeout_ms: None,
+            query_embedder: None,
+        });
+        wait_for(&mut ctrl, Duration::from_secs(5), |c| !c.agents.is_empty());
+        (ctrl, npm)
+    }
+
+    fn addon_phase(ctrl: &ChatController) -> Option<AddonSetupPhase> {
+        ctrl.addon_install.as_ref().map(|i| i.view().phase)
+    }
+
+    fn codex_is_ready(ctrl: &ChatController) -> bool {
+        ctrl.commands.contains_key("codex-acp")
+    }
+
+    #[test]
+    fn addon_installs_only_after_consent_and_is_then_ready_to_connect() {
+        let ws = temp_workspace("addon-install");
+        let bun = std::fs::read(find_fixture_exe()).expect("fixture");
+        let (mut ctrl, npm) = addon_ctrl(&ws, &bun);
+        let agent_id = || "codex-acp".to_owned();
+        assert!(!codex_is_ready(&ctrl));
+
+        // Confirming without having seen a list does nothing.
+        let confirm = || {
+            make_env(ChatSidebarEvent::ConfirmAddonInstall {
+                agent_id: agent_id(),
+            })
+        };
+        ctrl.handle_event(confirm());
+        assert_eq!(addon_phase(&ctrl), None);
+
+        ctrl.handle_event(make_env(ChatSidebarEvent::PrepareAddonInstall {
+            agent_id: agent_id(),
+        }));
+        ctrl.handle_event(confirm());
+        wait_for(&mut ctrl, Duration::from_secs(10), |c| {
+            matches!(addon_phase(c), Some(AddonSetupPhase::Consent { .. }))
+        });
+        let Some(AddonSetupPhase::Consent {
+            items, total_bytes, ..
+        }) = addon_phase(&ctrl)
+        else {
+            panic!("no list");
+        };
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|i| i.host == "registry.npmjs.org"));
+        assert!(total_bytes.is_some());
+        assert_eq!(npm.downloads(), 0);
+
+        // The list was for Codex, so agreeing to another add-on does nothing.
+        ctrl.handle_event(make_env(ChatSidebarEvent::ConfirmAddonInstall {
+            agent_id: "claude-acp".to_owned(),
+        }));
+        assert!(matches!(
+            addon_phase(&ctrl),
+            Some(AddonSetupPhase::Consent { .. })
+        ));
+
+        ctrl.handle_event(confirm());
+        let checked = ctrl.snapshot().validate(
+            &zn_chat_ui::ChatLimits::default(),
+            &SidebarLimits::default(),
+        );
+        assert!(checked.is_ok(), "{checked:?}");
+        wait_for(&mut ctrl, Duration::from_secs(30), |c| {
+            codex_is_ready(c) || matches!(addon_phase(c), Some(AddonSetupPhase::Failed { .. }))
+        });
+        assert_eq!(addon_phase(&ctrl), None);
+        assert_eq!(ctrl.selected_agent_id.as_deref(), Some("codex-acp"));
+        assert!(matches!(
+            ctrl.connection,
+            AgentConnectionState::Disconnected
+        ));
+        ctrl.shutdown();
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn addon_that_does_not_start_is_removed_and_can_be_dismissed() {
+        let ws = temp_workspace("addon-broken");
+        let (mut ctrl, _npm) = addon_ctrl(&ws, b"not a program");
+        let agent_id = || "codex-acp".to_owned();
+        ctrl.handle_event(make_env(ChatSidebarEvent::PrepareAddonInstall {
+            agent_id: agent_id(),
+        }));
+        wait_for(&mut ctrl, Duration::from_secs(10), |c| {
+            matches!(addon_phase(c), Some(AddonSetupPhase::Consent { .. }))
+        });
+        ctrl.handle_event(make_env(ChatSidebarEvent::ConfirmAddonInstall {
+            agent_id: agent_id(),
+        }));
+        wait_for(&mut ctrl, Duration::from_secs(40), |c| {
+            !c.addon_install.as_ref().is_some_and(|i| i.is_running())
+        });
+        let Some(AddonSetupPhase::Failed { message }) = addon_phase(&ctrl) else {
+            panic!("{:?}", addon_phase(&ctrl));
+        };
+        assert!(message.contains("did not start"), "{message}");
+        assert!(!ws.join("addons/codex-acp/2.0.0").exists());
+        assert!(!ws.join("addons/bun/1.5.0").exists());
+
+        ctrl.handle_event(make_env(ChatSidebarEvent::CancelAddonInstall));
+        assert_eq!(addon_phase(&ctrl), None);
+        assert!(!codex_is_ready(&ctrl));
         ctrl.shutdown();
         let _ = std::fs::remove_dir_all(&ws);
     }
@@ -4669,6 +4897,8 @@ mod tests {
             custom_agent: None,
             acknowledged_agents: vec!["fixture".to_owned()],
             workspace_dir: ws.clone(),
+            addons_dir: ws.join("addons"),
+            addon_http: None,
             library_id: 1,
             attachments_base_dir: None,
             executor: db,
@@ -4752,6 +4982,8 @@ mod tests {
             custom_agent: None,
             acknowledged_agents: vec!["fixture".to_owned()],
             workspace_dir: ws.clone(),
+            addons_dir: ws.join("addons"),
+            addon_http: None,
             library_id: 1,
             attachments_base_dir: None,
             executor: db,

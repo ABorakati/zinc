@@ -72,6 +72,7 @@ embed-resource = "3.0"
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 zn-db.workspace = true
 zn-search = { workspace = true, default-features = false }
+zn-chat-discovery = { path = "../zn-chat-discovery", features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
 zn-wasm-runtime = { path = "../zn-wasm-runtime", features = ["test-support"] }
 zn-ui-itempane = { path = "../zn-ui-itempane", features = ["test-support"] }

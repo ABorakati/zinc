@@ -790,9 +790,52 @@ pub struct AgentDescriptor {
     /// Plain-language instructions shown when the assistant is installed without its adapter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missing_adapter_steps: Option<String>,
-    /// Maintained upstream releases page URL (shown as plain text; Zinc never auto-downloads).
+    /// Maintained upstream releases page URL (shown as plain text).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_url: Option<String>,
+}
+
+/// Installing the add-on of one assistant. Nothing is downloaded before the user confirms
+/// the exact list in [`AddonSetupPhase::Consent`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddonSetupView {
+    pub agent_id: String,
+    pub phase: AddonSetupPhase,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "phase", rename_all = "kebab-case")]
+pub enum AddonSetupPhase {
+    /// Looking up what is needed. No files are downloaded yet.
+    Checking,
+    /// Waiting for the user to agree to exactly these downloads.
+    Consent {
+        items: Vec<AddonDownloadView>,
+        /// `None` when a server did not say how large a file is.
+        total_bytes: Option<u64>,
+        folder: String,
+    },
+    Downloading {
+        received_bytes: u64,
+        total_bytes: Option<u64>,
+    },
+    /// Everything matched its checksum. Checking that the add-on starts.
+    Starting,
+    Failed {
+        message: String,
+    },
+}
+
+/// One file in the consent list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddonDownloadView {
+    pub name: String,
+    pub version: String,
+    /// Host the file comes from, such as `registry.npmjs.org`.
+    pub host: String,
+    pub bytes: Option<u64>,
 }
 
 impl AgentDescriptor {
@@ -1350,6 +1393,8 @@ pub struct ChatSidebarSnapshot {
     pub pending_permissions: Vec<PendingPermissionRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_agent_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub addon_setup: Option<AddonSetupView>,
     #[serde(default)]
     pub permission_posture: PermissionPosture,
     #[serde(default)]
@@ -1398,6 +1443,7 @@ impl Default for ChatSidebarSnapshot {
             config_options: Vec::new(),
             pending_permissions: Vec::new(),
             custom_agent_summary: None,
+            addon_setup: None,
             permission_posture: PermissionPosture::ReadAndProposals,
             scope_mode: ChatScopeMode::SelectedItems,
             scope_item_count: 0,
@@ -1492,6 +1538,47 @@ impl ChatSidebarSnapshot {
                 field: "statusBanner",
             });
         }
+        if let Some(setup) = self.addon_setup.as_ref() {
+            validate_identifier(
+                &setup.agent_id,
+                "addonSetup.agentId",
+                chat_limits.max_id_bytes,
+            )?;
+            match &setup.phase {
+                AddonSetupPhase::Checking | AddonSetupPhase::Starting => {}
+                AddonSetupPhase::Downloading { .. } => {}
+                AddonSetupPhase::Consent { items, folder, .. } => {
+                    const MAX_ADDON_DOWNLOAD_ITEMS: usize = 60;
+                    if items.len() > MAX_ADDON_DOWNLOAD_ITEMS {
+                        return Err(ChatPolicyError::InvalidIdentifier {
+                            field: "addonSetup.items",
+                        });
+                    }
+                    if contains_nul(folder) {
+                        return Err(ChatPolicyError::ContainsNulByte {
+                            field: "addonSetup.folder",
+                        });
+                    }
+                    for item in items {
+                        if contains_nul(&item.name)
+                            || contains_nul(&item.version)
+                            || contains_nul(&item.host)
+                        {
+                            return Err(ChatPolicyError::ContainsNulByte {
+                                field: "addonSetup.items",
+                            });
+                        }
+                    }
+                }
+                AddonSetupPhase::Failed { message } => {
+                    if contains_nul(message) {
+                        return Err(ChatPolicyError::ContainsNulByte {
+                            field: "addonSetup.failed.message",
+                        });
+                    }
+                }
+            }
+        }
         const MAX_CITATION_PREVIEWS: usize = 512;
         if self.citation_previews.len() > MAX_CITATION_PREVIEWS {
             return Err(ChatPolicyError::InvalidIdentifier {
@@ -1537,6 +1624,16 @@ pub enum ChatSidebarEvent {
         env: BTreeMap<String, String>,
     },
     ClearCustomAgent,
+    /// Look up which files the assistant's add-on needs, to ask for consent.
+    PrepareAddonInstall {
+        agent_id: String,
+    },
+    /// The user agreed to the list shown in [`AddonSetupPhase::Consent`].
+    ConfirmAddonInstall {
+        agent_id: String,
+    },
+    /// Close the consent card, stop a running install, or dismiss a failure.
+    CancelAddonInstall,
     RefreshAgents,
     SelectAgent {
         agent_id: String,

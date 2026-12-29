@@ -27,7 +27,8 @@ fn main() {
         let _ = child.wait();
         return;
     }
-    if !args.iter().any(|a| a == "--serve-acp") {
+    // `--no-install` is how Zinc starts an add-on on Bun; the install tests use this program as Bun.
+    if !args.iter().any(|a| a == "--serve-acp" || a == "--no-install") {
         // When invoked directly by the test harness without `--serve-acp`,
         // exit cleanly without blocking on stdin.
         return;

@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -10,13 +11,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use futures::Stream;
-use futures::channel::mpsc;
+use futures::channel::{mpsc, oneshot};
 use futures::executor::block_on;
+use futures::future::{Either, select};
 use futures::io::{AsyncRead, AsyncWrite};
 use futures::sink::SinkExt;
 
+use crate::client::connect_with_byte_streams;
 use crate::error::{AcpError, AcpResult};
-use crate::types::ShutdownReport;
+use crate::types::{ClientConfig, ShutdownReport};
 
 const STDOUT_CHUNK_BYTES: usize = 8192;
 const STDOUT_CHANNEL_CAPACITY: usize = 64;
@@ -276,6 +279,13 @@ impl AcpProcess {
 
         #[cfg(unix)]
         platform::configure_process_group(&mut cmd);
+        // The agents are console programs. Without this, Windows opens a console window for them.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
 
         let mut child = cmd.spawn().map_err(|err| {
             AcpError::SpawnFailed(format!("could not launch {:?}: {err}", spec.executable))
@@ -437,6 +447,59 @@ impl AcpProcess {
         {
             child.kill()
         }
+    }
+}
+
+/// Starts `spec`, waits for its answer to `initialize` and stops it. Opens no session, so it uses no
+/// account. Blocks the calling thread for at most `timeout`, or until `cancel` is set.
+pub fn check_starts(
+    spec: &AcpCommandSpec,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> AcpResult<()> {
+    let (process, stdout, stdin) = AcpProcess::spawn(spec)?;
+    let result = thread::scope(|scope| {
+        let (stop, stopped) = oneshot::channel();
+        scope.spawn(move || {
+            let deadline = Instant::now() + timeout;
+            while !stop.is_canceled() {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = stop.send(AcpError::Cancelled);
+                    return;
+                }
+                if Instant::now() >= deadline {
+                    let _ = stop.send(AcpError::SpawnFailed(format!(
+                        "no answer within {} seconds",
+                        timeout.as_secs()
+                    )));
+                    return;
+                }
+                thread::sleep(SHUTDOWN_POLL_INTERVAL);
+            }
+        });
+        let answer = pin!(connect_with_byte_streams(
+            stdout,
+            stdin,
+            ClientConfig::default(),
+            async |_| Ok(()),
+        ));
+        match block_on(select(answer, stopped)) {
+            Either::Left((answer, _)) => answer,
+            Either::Right((reason, _)) => Err(reason.unwrap_or(AcpError::Cancelled)),
+        }
+    });
+    // Also ends its child processes, so the caller can delete the files.
+    let report = process.shutdown(Duration::from_secs(1));
+    match (result, report.stderr_tail) {
+        (Err(AcpError::Cancelled), _) => Err(AcpError::Cancelled),
+        (Err(error), Some(output)) => {
+            let last = output.lines().rev().find(|line| !line.trim().is_empty());
+            Err(AcpError::SpawnFailed(match last {
+                Some(line) => format!("{error}: {}", line.trim()),
+                None => error.to_string(),
+            }))
+        }
+        (result, _) => result,
     }
 }
 

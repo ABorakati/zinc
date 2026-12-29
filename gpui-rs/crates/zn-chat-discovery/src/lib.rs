@@ -1,29 +1,21 @@
-//! Standalone Wave 2 ACP (Agent Client Protocol) installed-agent discovery.
+//! Finds installed assistants that speak ACP (Agent Client Protocol), and installs the official
+//! add-on of those that need one.
 //!
-//! Design invariants:
-//! - Discovers only already-installed local executables via `PATH` or an
-//!   explicitly validated user custom configuration.
-//! - Uses official unmodified agent loops speaking supported ACP over stdio.
-//!   Never synthesizes `npx`/`uvx` auto-downloads, never executes binaries
-//!   during discovery, never proxies models, and never inspects profiles,
-//!   credentials, tokens, or personal libraries.
-//! - Fails closed when a CLI is installed without its required ACP adapter
-//!   (for example, `claude` without `claude-agent-acp`, or `codex` without
-//!   `codex-acp`), returning actionable status guidance instead.
-//! - Parses official ACP Registry JSON strictly as metadata (no HTTP fetches,
-//!   no archive extraction, no automatic execution).
+//! - Discovery looks at `PATH`, the user's custom command and Zinc's own add-on folder. It never
+//!   starts a program and never reads profiles, credentials or libraries.
+//! - An assistant without its add-on is reported with what is missing and is never launched.
+//! - [`addon`] is the only part that uses the network, and only after the user asked for it.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 #![deny(clippy::await_holding_lock)]
 #![deny(clippy::dbg_macro)]
 
-pub mod acquire;
+pub mod addon;
 pub mod custom;
 pub mod error;
 pub mod known;
 pub mod path_probe;
-pub mod registry;
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -31,11 +23,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-pub use acquire::{
-    AcquireConsent, AdapterInstallPlan, UPSTREAM_ADAPTER_SOURCES, UpstreamAdapterSource,
-    build_opt_in_plan, upstream_source_for, validate_local_adapter_install,
-    validate_relative_cmd, validate_user_local_root, verify_archive_file_sha256,
-    verify_archive_sha256, with_claude_code_executable, with_codex_path,
+pub use addon::{
+    AddonError, AddonFile, AddonHttp, AddonPlan, AddonRequest, NPM_REGISTRY, NpmHttp,
 };
 
 pub use custom::{CustomAgentConfig, validate_custom_agent};
@@ -46,11 +35,6 @@ pub use known::{
 };
 pub use path_probe::{
     find_executable, find_first_executable, is_script_shim, is_valid_executable_file,
-};
-pub use registry::{
-    AGENT_SCHEMA_URL, BinaryTarget, DistributionSummary, OFFICIAL_REGISTRY_URL,
-    PackageDistribution, RegistryAgent, RegistryDistribution, RegistryIndex,
-    current_platform_key, parse_agent_manifest_json, parse_registry_json,
 };
 
 /// Command specification for launching an already-installed ACP-speaking agent.
@@ -100,9 +84,8 @@ pub fn discover_report_with_custom(
     discover_report_with_local_root(path, pathext, None, custom)
 }
 
-/// Return full discovery status for known agents checking `PATH` first and,
-/// only when explicitly provided by the caller, a user-local adapter directory
-/// (never global/system directories, never auto-downloading or executing).
+/// Like [`discover_report_with_custom`], and also finds add-ons that [`addon`] installed in
+/// `local_adapters_root`. `PATH` comes first.
 pub fn discover_report_with_local_root(
     path: Option<&OsStr>,
     pathext: Option<&OsStr>,

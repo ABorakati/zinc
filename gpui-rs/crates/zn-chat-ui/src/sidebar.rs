@@ -40,23 +40,26 @@ use ely_core::{
     feedback::Alert,
     forms::{Enter, Input, InputEvent, Switch, TextInput},
     menus::{Menu, MenuItem, menu_under},
+    motion::{ProgressBar, Spinner},
     primitives::{Icon, IconName, Severity, Tooltip},
     theme::{ActiveTheme, ControlSize, IconSize, Radius, TextSize},
 };
 use ely_documents::MarkdownRenderer;
 use gpui::{
-    AppContext as _, Bounds, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window, canvas, div, prelude::FluentBuilder as _, px,
+    AppContext as _, Bounds, Context, Div, Entity, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, Pixels, Render, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, canvas, div,
+    prelude::FluentBuilder as _, px,
 };
 
 use crate::contract::{
-    ActiveTurnState, AgentAuthStatus, AgentConnectionState, AgentDescriptor,
-    ChatControllerEnvelope, ChatLimits, ChatMessageSpec, ChatPolicyError, ChatQuoteItem, ChatRole,
-    ChatScopeMode, ChatSidebarEvent, ChatSidebarSnapshot, ChatSourceSpec, ChatStreamStatus,
-    CitationPreview, DynamicConfigKindView, DynamicConfigOptionView, PendingPermissionRequest,
-    PermissionPosture, ProposalActionView, ProposalReviewItem, ProposalReviewStatus, SidebarLimits,
-    ToolCallView, TrustWarningState, TrustedCitations, contains_nul,
+    ActiveTurnState, AddonSetupPhase, AddonSetupView, AgentAuthStatus, AgentConnectionState,
+    AgentDescriptor, ChatControllerEnvelope, ChatLimits, ChatMessageSpec, ChatPolicyError,
+    ChatQuoteItem, ChatRole, ChatScopeMode, ChatSidebarEvent, ChatSidebarSnapshot, ChatSourceSpec,
+    ChatStreamStatus, CitationPreview, DynamicConfigKindView, DynamicConfigOptionView,
+    PendingPermissionRequest, PermissionPosture, ProposalActionView, ProposalReviewItem,
+    ProposalReviewStatus, SidebarLimits, ToolCallView, TrustWarningState, TrustedCitations,
+    contains_nul,
 };
 use crate::rich_markdown::{
     RichRenderCtx, ast_has_citations, parse_safe_markdown_ast, render_safe_markdown_ast,
@@ -120,6 +123,63 @@ fn shorten_label(s: &str, max_chars: usize) -> String {
     out
 }
 
+fn format_bytes_human(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= MB {
+        let mb = b / MB;
+        if mb >= 10.0 || (mb.fract() < 0.05) {
+            format!("{mb:.0} MB")
+        } else {
+            format!("{mb:.1} MB")
+        }
+    } else if b >= KB {
+        format!("{:.0} KB", (b / KB).max(1.0))
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_download_progress(received: u64, total: Option<u64>) -> String {
+    match total {
+        Some(t) if t > 0 => {
+            const MB: f64 = 1024.0 * 1024.0;
+            if t >= 1024 * 1024 {
+                let r_mb = received as f64 / MB;
+                let t_mb = t as f64 / MB;
+                if t_mb >= 10.0 {
+                    format!("{r_mb:.0} of {t_mb:.0} MB")
+                } else {
+                    format!("{r_mb:.1} of {t_mb:.1} MB")
+                }
+            } else {
+                format!(
+                    "{} of {}",
+                    format_bytes_human(received),
+                    format_bytes_human(t)
+                )
+            }
+        }
+        _ => format_bytes_human(received),
+    }
+}
+
+pub fn truncate_middle_path(path: &str, max_chars: usize) -> String {
+    let clean = sanitize_display_text(path, 1024, false);
+    let chars: Vec<char> = clean.chars().collect();
+    if chars.len() <= max_chars || max_chars < 6 {
+        return clean;
+    }
+    let head_len = (max_chars - 1) / 2;
+    let tail_len = max_chars - 1 - head_len;
+    let mut out = String::with_capacity(max_chars + 3);
+    out.extend(&chars[..head_len]);
+    out.push('…');
+    out.extend(&chars[chars.len() - tail_len..]);
+    out
+}
+
 /// Optional desktop Ely GPUI sidebar widget for Zinc's ACP chat integration.
 pub struct ChatSidebarView {
     rev: u64,
@@ -135,6 +195,10 @@ pub struct ChatSidebarView {
     config_options: Vec<DynamicConfigOptionView>,
     pending_permissions: Vec<PendingPermissionRequest>,
     custom_agent_summary: Option<String>,
+    addon_setup: Option<AddonSetupView>,
+    addon_list_expanded: bool,
+    /// Scroll area of the choose-an-assistant screen: the heading, then one child per assistant.
+    choose_scroll: ScrollHandle,
     permission_posture: PermissionPosture,
     scope_mode: ChatScopeMode,
     scope_item_count: usize,
@@ -212,6 +276,9 @@ impl ChatSidebarView {
             config_options: Vec::new(),
             pending_permissions: Vec::new(),
             custom_agent_summary: None,
+            addon_setup: None,
+            addon_list_expanded: false,
+            choose_scroll: ScrollHandle::new(),
             permission_posture: PermissionPosture::ReadAndProposals,
             scope_mode: ChatScopeMode::SelectedItems,
             scope_item_count: 0,
@@ -289,6 +356,39 @@ impl ChatSidebarView {
 
     pub fn is_proposals_open(&self) -> bool {
         self.proposals_open
+    }
+
+    pub fn addon_setup(&self) -> Option<&AddonSetupView> {
+        self.addon_setup.as_ref()
+    }
+
+    pub fn is_addon_install_active(&self) -> bool {
+        self.addon_setup.as_ref().is_some_and(|s| {
+            matches!(
+                s.phase,
+                AddonSetupPhase::Checking
+                    | AddonSetupPhase::Downloading { .. }
+                    | AddonSetupPhase::Starting
+            )
+        })
+    }
+
+    /// Returns `true` when "Install add-on" should be disabled for `agent_id`
+    /// (because another install is running, or this agent already has one running/open).
+    pub fn is_addon_install_disabled_for(&self, agent_id: &str) -> bool {
+        let Some(setup) = self.addon_setup.as_ref() else {
+            return false;
+        };
+        if setup.agent_id == agent_id {
+            !matches!(setup.phase, AddonSetupPhase::Failed { .. })
+        } else {
+            matches!(
+                setup.phase,
+                AddonSetupPhase::Checking
+                    | AddonSetupPhase::Downloading { .. }
+                    | AddonSetupPhase::Starting
+            )
+        }
     }
 
     pub fn set_settings_open(&mut self, open: bool, cx: &mut Context<Self>) {
@@ -544,6 +644,22 @@ impl ChatSidebarView {
         self.config_options = snapshot.config_options;
         self.pending_permissions = snapshot.pending_permissions;
         self.custom_agent_summary = snapshot.custom_agent_summary;
+        let prev_setup_agent = self.addon_setup.as_ref().map(|s| s.agent_id.as_str());
+        let next_setup_agent = snapshot.addon_setup.as_ref().map(|s| s.agent_id.as_str());
+        if prev_setup_agent != next_setup_agent {
+            self.addon_list_expanded = false;
+        }
+        let asks = |setup: &Option<AddonSetupView>| {
+            setup
+                .as_ref()
+                .is_some_and(|s| matches!(s.phase, AddonSetupPhase::Consent { .. }))
+        };
+        let asks_now = asks(&snapshot.addon_setup) && !asks(&self.addon_setup);
+        self.addon_setup = snapshot.addon_setup;
+        if asks_now && let Some(ix) = self.addon_row_index() {
+            // The question ends in two buttons that can be below the visible part.
+            self.choose_scroll.scroll_to_item(ix);
+        }
         self.permission_posture = snapshot.permission_posture;
         self.scope_mode = snapshot.scope_mode;
         self.scope_item_count = snapshot.scope_item_count;
@@ -1054,19 +1170,8 @@ impl ChatSidebarView {
         menu.group("Model", items)
     }
 
-    fn render_assistant_rows(
-        &self,
-        cx: &mut Context<Self>,
-        in_settings: bool,
-    ) -> impl IntoElement + use<> {
-        let theme = cx.theme();
-        let colors = theme.colors.clone();
-        let max_text = self.sidebar_limits.max_display_text_bytes;
-        let is_connected = matches!(self.connection, AgentConnectionState::Connected { .. });
-        let is_connecting = matches!(self.connection, AgentConnectionState::Connecting);
-        let selected_id = self.selected_agent_id.clone();
-
-        // Ready first, needs an add-on second, not installed muted last.
+    /// Ready first, needs an add-on second, not installed last.
+    fn agents_in_row_order(&self) -> Vec<&AgentDescriptor> {
         let mut ordered: Vec<&AgentDescriptor> = self.agents.iter().collect();
         ordered.sort_by_key(|a| {
             if a.installed && a.acp_supported {
@@ -1077,19 +1182,44 @@ impl ChatSidebarView {
                 2u8
             }
         });
+        ordered
+    }
 
-        let mut list = div()
-            .id(if in_settings {
-                "settings-assistants-list"
-            } else {
-                "choose-assistants-list"
-            })
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(6.));
+    /// Child of `choose_scroll` with the add-on being installed.
+    fn addon_row_index(&self) -> Option<usize> {
+        let setup = self.addon_setup.as_ref()?;
+        let row = self
+            .agents_in_row_order()
+            .iter()
+            .position(|a| a.id == setup.agent_id)?;
+        Some(row + 1)
+    }
 
-        for agent in ordered {
+    /// Whether the end of the add-on question, with its buttons, is in view. For tests.
+    pub fn addon_buttons_in_view(&self) -> bool {
+        let row = self
+            .addon_row_index()
+            .and_then(|ix| self.choose_scroll.bounds_for_item(ix));
+        row.is_some_and(|row| {
+            row.bottom() + self.choose_scroll.offset().y <= self.choose_scroll.bounds().bottom()
+        })
+    }
+
+    /// Adds one child per assistant to `list`, and then the row for another assistant.
+    fn render_assistant_rows(
+        &self,
+        mut list: Stateful<Div>,
+        cx: &mut Context<Self>,
+        in_settings: bool,
+    ) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
+        let max_text = self.sidebar_limits.max_display_text_bytes;
+        let is_connected = matches!(self.connection, AgentConnectionState::Connected { .. });
+        let is_connecting = matches!(self.connection, AgentConnectionState::Connecting);
+        let selected_id = self.selected_agent_id.clone();
+
+        for agent in self.agents_in_row_order() {
             let agent_id = agent.id.clone();
             let name = sanitize_display_text(&agent.display_name, 48, false);
             let is_this_selected = selected_id.as_deref() == Some(agent.id.as_str());
@@ -1195,87 +1325,615 @@ impl ChatSidebarView {
                     agent.id
                 ));
                 let weak_setup = cx.entity().downgrade();
+                let weak_install = cx.entity().downgrade();
                 let aid = agent_id.clone();
+                let aid_install = agent_id.clone();
+                let install_disabled = self.is_addon_install_disabled_for(&agent.id);
+                let active_setup = self
+                    .addon_setup
+                    .as_ref()
+                    .filter(|s| s.agent_id == agent.id)
+                    .cloned();
                 let steps = agent
                     .missing_adapter_steps
                     .as_deref()
                     .map(|s| sanitize_display_text(s, max_text * 2, true))
                     .unwrap_or_else(|| {
-                        "This assistant needs an ACP add-on before Zinc can connect.".to_owned()
+                        "This assistant needs an add-on before Zinc can connect.".to_owned()
                     });
                 let url = agent
                     .upstream_url
                     .as_deref()
                     .map(|u| sanitize_display_text(u, 256, false));
 
-                let mut card =
-                    div()
-                        .id(row_id.clone())
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .px(px(10.))
-                        .py(px(8.))
-                        .rounded(theme.radius(Radius::Md))
-                        .border_1()
-                        .border_color(colors.border)
-                        .bg(colors.surface)
-                        .child(
-                            div()
+                let mut card = div()
+                    .id(row_id.clone())
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(theme.radius(Radius::Md))
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.surface)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(theme.text_size(TextSize::Sm))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(colors.fg)
+                                    .child(name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .child(Badge::new("Needs an add-on").tone(Tone::Warning)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme.text_size(TextSize::Xs))
+                                    .text_color(colors.fg_muted)
+                                    .child("Zinc needs a small add-on to talk to it."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                Button::new(
+                                    SharedString::from(format!("{row_id}-install")),
+                                    "Install add-on",
+                                )
+                                .variant(ButtonVariant::Primary)
+                                .size(ControlSize::Sm)
+                                .disabled(install_disabled)
+                                .on_click(move |_, _, cx| {
+                                    let _ = weak_install.update(cx, |this, cx| {
+                                        this.emit_event(ChatSidebarEvent::PrepareAddonInstall {
+                                            agent_id: aid_install.clone(),
+                                        });
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                            .child(
+                                Button::new(
+                                    SharedString::from(format!("{row_id}-setup")),
+                                    if expanded {
+                                        "Hide steps"
+                                    } else {
+                                        "Set up by hand"
+                                    },
+                                )
+                                .variant(ButtonVariant::Ghost)
+                                .size(ControlSize::Sm)
+                                .on_click(move |_, _, cx| {
+                                    let _ = weak_setup.update(cx, |this, cx| {
+                                        if this.expanded_setup_agent_id.as_deref()
+                                            == Some(aid.as_str())
+                                        {
+                                            this.expanded_setup_agent_id = None;
+                                        } else {
+                                            this.expanded_setup_agent_id = Some(aid.clone());
+                                        }
+                                        cx.notify();
+                                    });
+                                }),
+                            ),
+                    );
+                if let Some(setup) = active_setup {
+                    let weak_cancel = cx.entity().downgrade();
+                    let weak_confirm = cx.entity().downgrade();
+                    let weak_retry = cx.entity().downgrade();
+                    let weak_expand_files = cx.entity().downgrade();
+                    let aid_confirm = agent.id.clone();
+                    let aid_retry = agent.id.clone();
+                    let width_f32: f32 = self.sidebar_width.into();
+                    let path_chars = if width_f32 < 310. { 26 } else { 36 };
+                    let panel = match setup.phase {
+                        AddonSetupPhase::Checking => div()
+                            .id(SharedString::from(format!("{row_id}-addon-checking")))
+                            .p(px(8.))
+                            .rounded(theme.radius(Radius::Sm))
+                            .bg(colors.sunken)
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        Spinner::new(SharedString::from(format!(
+                                            "{row_id}-check-spin"
+                                        )))
+                                        .size(IconSize::Sm)
+                                        .color(colors.accent),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(theme.text_size(TextSize::Xs))
+                                            .text_color(colors.fg)
+                                            .child("Checking what is needed…"),
+                                    ),
+                            )
+                            .child(
+                                div().flex().flex_row().justify_end().child(
+                                    Button::new(
+                                        SharedString::from(format!("{row_id}-check-cancel")),
+                                        "Cancel",
+                                    )
+                                    .variant(ButtonVariant::Ghost)
+                                    .size(ControlSize::Sm)
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            let _ = weak_cancel.update(cx, |this, cx| {
+                                                this.emit_event(
+                                                    ChatSidebarEvent::CancelAddonInstall,
+                                                );
+                                                cx.notify();
+                                            });
+                                        },
+                                    ),
+                                ),
+                            )
+                            .into_any_element(),
+                        AddonSetupPhase::Consent {
+                            items,
+                            total_bytes,
+                            folder,
+                        } => {
+                            let show_all = self.addon_list_expanded || items.len() <= 6;
+                            let visible = if show_all {
+                                items.len()
+                            } else {
+                                6.min(items.len())
+                            };
+                            let hidden = items.len().saturating_sub(visible);
+                            let shared_host = items
+                                .first()
+                                .map(|it| sanitize_display_text(&it.host, 64, false))
+                                .filter(|h| !h.is_empty())
+                                .filter(|h| {
+                                    items
+                                        .iter()
+                                        .all(|it| sanitize_display_text(&it.host, 64, false) == *h)
+                                });
+                            let mut file_rows = div()
+                                .w_full()
                                 .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.))
-                                .child(
+                                .flex_col()
+                                .gap(px(2.))
+                                .pl(px(6.))
+                                .pr(px(8.))
+                                .py(px(4.))
+                                .rounded(theme.radius(Radius::Sm))
+                                .bg(colors.surface)
+                                .border_1()
+                                .border_color(colors.border);
+                            for (fi, item) in items.iter().take(visible).enumerate() {
+                                let fname = sanitize_display_text(&item.name, 96, false);
+                                let fver = sanitize_display_text(&item.version, 32, false);
+                                let fhost = sanitize_display_text(&item.host, 64, false);
+                                let fsize = item
+                                    .bytes
+                                    .map(format_bytes_human)
+                                    .unwrap_or_else(|| "size unknown".to_owned());
+                                let is_bun = fname == "Bun";
+                                file_rows = file_rows.child(
                                     div()
-                                        .flex_1()
+                                        .w_full()
                                         .min_w_0()
                                         .flex()
                                         .flex_col()
-                                        .gap(px(2.))
+                                        .when(fi > 0, |el| {
+                                            el.pt(px(2.)).border_t_1().border_color(colors.border)
+                                        })
                                         .child(
                                             div()
-                                                .truncate()
-                                                .text_size(theme.text_size(TextSize::Sm))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(colors.fg)
-                                                .child(name),
+                                                .flex()
+                                                .flex_row()
+                                                .items_baseline()
+                                                .gap(px(6.))
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_size(theme.text_size(TextSize::Xs))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(colors.fg)
+                                                        .child(fname),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_none()
+                                                        .text_size(theme.text_size(TextSize::Xs))
+                                                        .text_color(colors.fg_subtle)
+                                                        .child(fver),
+                                                )
+                                                .child(div().flex_1())
+                                                .child(
+                                                    div()
+                                                        .flex_none()
+                                                        .text_size(theme.text_size(TextSize::Xs))
+                                                        .text_color(colors.fg_muted)
+                                                        .child(fsize),
+                                                ),
                                         )
-                                        .child(div().flex().flex_row().child(
-                                            Badge::new("Needs an add-on").tone(Tone::Warning),
-                                        )),
-                                )
-                                .child(
-                                    div().flex_none().child(
+                                        .when(shared_host.is_none(), |el| {
+                                            el.child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(theme.text_size(TextSize::Xs))
+                                                    .text_color(colors.fg_subtle)
+                                                    .child(fhost),
+                                            )
+                                        })
+                                        .when(is_bun, |el| {
+                                            el.child(
+                                                div()
+                                                    .text_size(theme.text_size(TextSize::Xs))
+                                                    .text_color(colors.fg_muted)
+                                                    .child("runs the add-on; used only by Zinc"),
+                                            )
+                                        }),
+                                );
+                            }
+                            let more_button = if hidden > 0
+                                || (self.addon_list_expanded && items.len() > 6)
+                            {
+                                let label = if hidden > 0 {
+                                    format!("and {hidden} more")
+                                } else {
+                                    "Show fewer".to_owned()
+                                };
+                                Some(
+                                    div().flex().flex_row().child(
                                         Button::new(
-                                            SharedString::from(format!("{row_id}-setup")),
-                                            if expanded {
-                                                "Hide steps"
-                                            } else {
-                                                "How to set up"
-                                            },
+                                            SharedString::from(format!("{row_id}-more-files")),
+                                            label,
                                         )
-                                        .variant(ButtonVariant::Secondary)
+                                        .variant(ButtonVariant::Link)
                                         .size(ControlSize::Sm)
                                         .on_click(
                                             move |_, _, cx| {
-                                                let _ = weak_setup.update(cx, |this, cx| {
-                                                    if this.expanded_setup_agent_id.as_deref()
-                                                        == Some(aid.as_str())
-                                                    {
-                                                        this.expanded_setup_agent_id = None;
-                                                    } else {
-                                                        this.expanded_setup_agent_id =
-                                                            Some(aid.clone());
-                                                    }
+                                                let _ = weak_expand_files.update(cx, |this, cx| {
+                                                    this.addon_list_expanded =
+                                                        !this.addon_list_expanded;
                                                     cx.notify();
                                                 });
                                             },
                                         ),
                                     ),
+                                )
+                            } else {
+                                None
+                            };
+                            let total_str = total_bytes
+                                .map(format_bytes_human)
+                                .unwrap_or_else(|| "size unknown".to_owned());
+                            let full_folder = sanitize_display_text(&folder, 512, false);
+                            let short_folder = truncate_middle_path(&full_folder, path_chars);
+                            div()
+                                .id(SharedString::from(format!("{row_id}-addon-consent")))
+                                .p(px(8.))
+                                .rounded(theme.radius(Radius::Sm))
+                                .bg(colors.sunken)
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.))
+                                .child(
+                                    div()
+                                        .text_size(theme.text_size(TextSize::Xs))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(colors.fg)
+                                        .child(format!("Install the {name} add-on?")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(theme.text_size(TextSize::Xs))
+                                        .text_color(colors.fg_muted)
+                                        .child(
+                                            "Zinc will download these files and keep them in its \
+                                             own folder. Each file is checked against the checksum \
+                                             its publisher lists. If one does not match, nothing \
+                                             is installed.",
+                                        ),
+                                )
+                                .when_some(shared_host, |el, host| {
+                                    el.child(
+                                        div()
+                                            .truncate()
+                                            .text_size(theme.text_size(TextSize::Xs))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(colors.fg_muted)
+                                            .child(format!("From {host}:")),
+                                    )
+                                })
+                                .child(file_rows)
+                                .when_some(more_button, |el, btn| el.child(btn))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .text_size(theme.text_size(TextSize::Xs))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(colors.fg)
+                                                .child(format!("Total: {total_str}")),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "{row_id}-addon-folder"
+                                                )))
+                                                .w_full()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(theme.text_size(TextSize::Xs))
+                                                .text_color(colors.fg_subtle)
+                                                .tooltip(Tooltip::text(full_folder))
+                                                .child(short_folder),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(theme.text_size(TextSize::Xs))
+                                        .text_color(colors.fg_muted)
+                                        .child(
+                                            "The add-on is separate software with its own licence. \
+                                             It runs on this computer with your permissions.",
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .justify_end()
+                                        .gap(px(6.))
+                                        .child(
+                                            Button::new(
+                                                SharedString::from(format!(
+                                                    "{row_id}-consent-cancel"
+                                                )),
+                                                "Cancel",
+                                            )
+                                            .variant(ButtonVariant::Ghost)
+                                            .size(ControlSize::Sm)
+                                            .on_click(
+                                                move |_, _, cx| {
+                                                    let _ = weak_cancel.update(cx, |this, cx| {
+                                                        this.emit_event(
+                                                            ChatSidebarEvent::CancelAddonInstall,
+                                                        );
+                                                        cx.notify();
+                                                    });
+                                                },
+                                            ),
+                                        )
+                                        .child(
+                                            // Never take initial keyboard focus here; sole emitter of ConfirmAddonInstall.
+                                            Button::new(
+                                                SharedString::from(format!(
+                                                    "{row_id}-consent-confirm"
+                                                )),
+                                                "Download and install",
+                                            )
+                                            .variant(ButtonVariant::Primary)
+                                            .size(ControlSize::Sm)
+                                            .on_click(
+                                                move |_, _, cx| {
+                                                    let _ = weak_confirm.update(cx, |this, cx| {
+                                                        this.emit_event(
+                                                            ChatSidebarEvent::ConfirmAddonInstall {
+                                                                agent_id: aid_confirm.clone(),
+                                                            },
+                                                        );
+                                                        cx.notify();
+                                                    });
+                                                },
+                                            ),
+                                        ),
+                                )
+                                .into_any_element()
+                        }
+                        AddonSetupPhase::Downloading {
+                            received_bytes,
+                            total_bytes,
+                        } => {
+                            let progress_text =
+                                format_download_progress(received_bytes, total_bytes);
+                            let bar = match total_bytes {
+                                Some(t) if t > 0 => {
+                                    let ratio = (received_bytes as f64 / t as f64).clamp(0.0, 1.0);
+                                    ProgressBar::new(
+                                        SharedString::from(format!("{row_id}-dl-bar")),
+                                        ratio as f32,
+                                    )
+                                }
+                                _ => ProgressBar::indeterminate(SharedString::from(format!(
+                                    "{row_id}-dl-bar"
+                                ))),
+                            };
+                            div()
+                                .id(SharedString::from(format!("{row_id}-addon-downloading")))
+                                .p(px(8.))
+                                .rounded(theme.radius(Radius::Sm))
+                                .bg(colors.sunken)
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .child(bar)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .text_size(theme.text_size(TextSize::Xs))
+                                                .text_color(colors.fg_muted)
+                                                .child(progress_text),
+                                        )
+                                        .child(
+                                            Button::new(
+                                                SharedString::from(format!("{row_id}-dl-cancel")),
+                                                "Cancel",
+                                            )
+                                            .variant(ButtonVariant::Ghost)
+                                            .size(ControlSize::Sm)
+                                            .on_click(
+                                                move |_, _, cx| {
+                                                    let _ = weak_cancel.update(cx, |this, cx| {
+                                                        this.emit_event(
+                                                            ChatSidebarEvent::CancelAddonInstall,
+                                                        );
+                                                        cx.notify();
+                                                    });
+                                                },
+                                            ),
+                                        ),
+                                )
+                                .into_any_element()
+                        }
+                        AddonSetupPhase::Starting => div()
+                            .id(SharedString::from(format!("{row_id}-addon-starting")))
+                            .p(px(8.))
+                            .rounded(theme.radius(Radius::Sm))
+                            .bg(colors.sunken)
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        Spinner::new(SharedString::from(format!(
+                                            "{row_id}-start-spin"
+                                        )))
+                                        .size(IconSize::Sm)
+                                        .color(colors.accent),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(theme.text_size(TextSize::Xs))
+                                            .text_color(colors.fg)
+                                            .child("Files checked. Making sure it starts…"),
+                                    ),
+                            )
+                            .child(
+                                div().flex().flex_row().justify_end().child(
+                                    Button::new(
+                                        SharedString::from(format!("{row_id}-start-cancel")),
+                                        "Cancel",
+                                    )
+                                    .variant(ButtonVariant::Ghost)
+                                    .size(ControlSize::Sm)
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            let _ = weak_cancel.update(cx, |this, cx| {
+                                                this.emit_event(
+                                                    ChatSidebarEvent::CancelAddonInstall,
+                                                );
+                                                cx.notify();
+                                            });
+                                        },
+                                    ),
                                 ),
-                        );
+                            )
+                            .into_any_element(),
+                        AddonSetupPhase::Failed { message } => {
+                            let clean_msg = sanitize_display_text(&message, max_text, true);
+                            div()
+                                .id(SharedString::from(format!("{row_id}-addon-failed")))
+                                .p(px(8.))
+                                .rounded(theme.radius(Radius::Sm))
+                                .bg(colors.sunken)
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .text_size(theme.text_size(TextSize::Xs))
+                                        .text_color(colors.danger)
+                                        .child(clean_msg),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .justify_end()
+                                        .gap(px(6.))
+                                        .child(
+                                            Button::new(
+                                                SharedString::from(format!("{row_id}-fail-close")),
+                                                "Close",
+                                            )
+                                            .variant(ButtonVariant::Ghost)
+                                            .size(ControlSize::Sm)
+                                            .on_click(
+                                                move |_, _, cx| {
+                                                    let _ = weak_cancel.update(cx, |this, cx| {
+                                                        this.emit_event(
+                                                            ChatSidebarEvent::CancelAddonInstall,
+                                                        );
+                                                        cx.notify();
+                                                    });
+                                                },
+                                            ),
+                                        )
+                                        .child(
+                                            Button::new(
+                                                SharedString::from(format!("{row_id}-fail-retry")),
+                                                "Try again",
+                                            )
+                                            .variant(ButtonVariant::Primary)
+                                            .size(ControlSize::Sm)
+                                            .on_click(
+                                                move |_, _, cx| {
+                                                    let _ = weak_retry.update(cx, |this, cx| {
+                                                        this.emit_event(
+                                                            ChatSidebarEvent::PrepareAddonInstall {
+                                                                agent_id: aid_retry.clone(),
+                                                            },
+                                                        );
+                                                        cx.notify();
+                                                    });
+                                                },
+                                            ),
+                                        ),
+                                )
+                                .into_any_element()
+                        }
+                    };
+                    card = card.child(panel);
+                }
                 if expanded {
                     card = card.child(
                         div()
@@ -2063,7 +2721,16 @@ impl ChatSidebarView {
     }
 
     fn render_settings_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let assistants_rows = self.render_assistant_rows(cx, true);
+        let assistants_rows = self.render_assistant_rows(
+            div()
+                .id("settings-assistants-list")
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(6.)),
+            cx,
+            true,
+        );
         let theme = cx.theme();
         let colors = theme.colors.clone();
         let max_text = self.sidebar_limits.max_display_text_bytes;
@@ -2960,29 +3627,40 @@ impl ChatSidebarView {
             } else {
                 "Choose an assistant"
             };
-            return div()
+            let list = div()
                 .id("sidebar-empty-choose-assistant")
                 .flex_1()
                 .min_h(px(0.))
+                .track_scroll(&self.choose_scroll)
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
                 .p(px(14.))
-                .gap(px(10.))
+                .gap(px(6.))
                 .child(
                     div()
-                        .text_size(theme.text_size(TextSize::Md))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(colors.fg)
-                        .child(heading),
-                )
-                .child(
-                    div()
-                        .text_size(theme.text_size(TextSize::Xs))
-                        .text_color(colors.fg_muted)
-                        .child("Pick an installed assistant to connect and load its models."),
-                )
-                .child(self.render_assistant_rows(cx, false))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .pb(px(4.))
+                        .child(
+                            div()
+                                .text_size(theme.text_size(TextSize::Md))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(colors.fg)
+                                .child(heading),
+                        )
+                        .child(
+                            div()
+                                .text_size(theme.text_size(TextSize::Xs))
+                                .text_color(colors.fg_muted)
+                                .child(
+                                    "Pick an installed assistant to connect and load its models.",
+                                ),
+                        ),
+                );
+            return self
+                .render_assistant_rows(list, cx, false)
                 .into_any_element();
         }
 

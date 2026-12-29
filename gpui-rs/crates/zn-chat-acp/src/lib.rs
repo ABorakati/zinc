@@ -30,7 +30,9 @@ pub use policy::{
     PermissionPolicy, RedactedSecret, assess_mcp_compatibility, build_auth_guidance,
     summarize_auth_methods,
 };
-pub use runner::{AcpCommandSpec, AcpProcess, ProcessStdin, ProcessStdout, StderrTail};
+pub use runner::{
+    AcpCommandSpec, AcpProcess, ProcessStdin, ProcessStdout, StderrTail, check_starts,
+};
 pub use types::{
     AgentCapabilitiesSummary, AuthMethodSummary, ClientConfig, ConfigChoiceSummary,
     ConfigOptionKindSummary, ConfigOptionSummary, McpCapabilitiesSummary, McpEnforcement,

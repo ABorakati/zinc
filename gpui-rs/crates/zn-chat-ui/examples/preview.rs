@@ -8,12 +8,13 @@ use std::collections::BTreeMap;
 use ely_core::theme::{Mode, Palette, Theme};
 use gpui::{App, AppContext as _, Bounds, Pixels, WindowBounds, WindowOptions, px, rgb, size};
 use zn_chat_ui::{
-    ActiveTurnState, AgentAuthStatus, AgentConnectionState, AgentDescriptor, AgentProviderKind,
-    ChatContextSnapshot, ChatMessageSpec, ChatQuoteItem, ChatRole, ChatScopeMode,
-    ChatSidebarConfig, ChatSidebarSnapshot, ChatSidebarView, ChatSourceSpec, ChatStreamStatus,
-    CitationKind, CitationPreview, ModelOption, PendingPermissionRequest, PermissionPosture,
-    ProposalActionView, ProposalReviewItem, ProposalReviewStatus, SelectionItemRef, ToolCallView,
-    TrustWarningState, TrustedCitations, TurnPhase,
+    ActiveTurnState, AddonDownloadView, AddonSetupPhase, AddonSetupView, AgentAuthStatus,
+    AgentConnectionState, AgentDescriptor, AgentProviderKind, ChatContextSnapshot, ChatMessageSpec,
+    ChatQuoteItem, ChatRole, ChatScopeMode, ChatSidebarConfig, ChatSidebarSnapshot,
+    ChatSidebarView, ChatSourceSpec, ChatStreamStatus, CitationKind, CitationPreview, ModelOption,
+    PendingPermissionRequest, PermissionPosture, ProposalActionView, ProposalReviewItem,
+    ProposalReviewStatus, SelectionItemRef, ToolCallView, TrustWarningState, TrustedCitations,
+    TurnPhase,
 };
 
 fn apply_zinc_palette(dark: bool, cx: &mut App) {
@@ -238,6 +239,146 @@ fn sample_snapshot(state: &str) -> (ChatSidebarSnapshot, bool, bool) {
                 ai_chat_enabled: false,
                 agents: vec![],
                 selected_agent_id: None,
+                ..base
+            },
+            false,
+            false,
+        ),
+        "addon-checking" => (
+            ChatSidebarSnapshot {
+                connection: AgentConnectionState::Disconnected,
+                addon_setup: Some(AddonSetupView {
+                    agent_id: "codex-acp".into(),
+                    phase: AddonSetupPhase::Checking,
+                }),
+                ..base
+            },
+            false,
+            false,
+        ),
+        "addon-consent" => (
+            ChatSidebarSnapshot {
+                agents: vec![
+                    AgentDescriptor {
+                        id: "claude-acp".into(),
+                        display_name: "Claude Code".into(),
+                        kind: AgentProviderKind::ClaudeCode,
+                        installed: true,
+                        acp_supported: false,
+                        auth_status: AgentAuthStatus::Unavailable {
+                            reason: "Needs an add-on".into(),
+                        },
+                        version: None,
+                        models: vec![],
+                        missing_adapter_steps: Some(
+                            "Install @agentclientprotocol/claude-agent-acp with npm.".into(),
+                        ),
+                        upstream_url: Some(
+                            "https://github.com/agentclientprotocol/claude-agent-acp".into(),
+                        ),
+                    },
+                    AgentDescriptor {
+                        id: "codex-acp".into(),
+                        display_name: "Codex".into(),
+                        kind: AgentProviderKind::Codex,
+                        installed: true,
+                        acp_supported: false,
+                        auth_status: AgentAuthStatus::Unavailable {
+                            reason: "Needs an add-on".into(),
+                        },
+                        version: None,
+                        models: vec![],
+                        missing_adapter_steps: Some(
+                            "Install @agentclientprotocol/codex-acp with npm.".into(),
+                        ),
+                        upstream_url: Some(
+                            "https://github.com/agentclientprotocol/codex-acp".into(),
+                        ),
+                    },
+                ],
+                connection: AgentConnectionState::Disconnected,
+                addon_setup: Some(AddonSetupView {
+                    agent_id: "claude-acp".into(),
+                    phase: AddonSetupPhase::Consent {
+                        items: vec![
+                            AddonDownloadView {
+                                name: "@agentclientprotocol/claude-agent-acp".into(),
+                                version: "0.120.1".into(),
+                                host: "registry.npmjs.org".into(),
+                                bytes: Some(18 * 1024 * 1024),
+                            },
+                            AddonDownloadView {
+                                name: "Bun".into(),
+                                version: "1.5.0".into(),
+                                host: "registry.npmjs.org".into(),
+                                bytes: Some(79 * 1024 * 1024),
+                            },
+                            AddonDownloadView {
+                                name: "@agentclientprotocol/sdk".into(),
+                                version: "0.4.0".into(),
+                                host: "registry.npmjs.org".into(),
+                                bytes: Some(1_200 * 1024),
+                            },
+                            AddonDownloadView {
+                                name: "@anthropic-ai/sdk".into(),
+                                version: "0.52.0".into(),
+                                host: "registry.npmjs.org".into(),
+                                bytes: Some(2_400 * 1024),
+                            },
+                            AddonDownloadView {
+                                name: "zod".into(),
+                                version: "3.25.0".into(),
+                                host: "registry.npmjs.org".into(),
+                                bytes: Some(640 * 1024),
+                            },
+                            AddonDownloadView {
+                                name: "undici".into(),
+                                version: "7.8.0".into(),
+                                host: "registry.npmjs.org".into(),
+                                bytes: Some(920 * 1024),
+                            },
+                            AddonDownloadView {
+                                name: "semver".into(),
+                                version: "7.7.1".into(),
+                                host: "registry.npmjs.org".into(),
+                                bytes: None,
+                            },
+                        ],
+                        total_bytes: Some((18 * 1024 + 79 * 1024 + 1_200 + 2_400 + 640 + 920) * 1024),
+                        folder: r"C:\Users\example\AppData\Roaming\Zinc\ai-chat\addons\claude-acp"
+                            .into(),
+                    },
+                }),
+                ..base
+            },
+            false,
+            false,
+        ),
+        "addon-download" => (
+            ChatSidebarSnapshot {
+                connection: AgentConnectionState::Disconnected,
+                addon_setup: Some(AddonSetupView {
+                    agent_id: "codex-acp".into(),
+                    phase: AddonSetupPhase::Downloading {
+                        received_bytes: 12 * 1024 * 1024,
+                        total_bytes: Some(21 * 1024 * 1024),
+                    },
+                }),
+                ..base
+            },
+            false,
+            false,
+        ),
+        "addon-failed" => (
+            ChatSidebarSnapshot {
+                connection: AgentConnectionState::Disconnected,
+                addon_setup: Some(AddonSetupView {
+                    agent_id: "codex-acp".into(),
+                    phase: AddonSetupPhase::Failed {
+                        message: "Checksum did not match for one file. Nothing was installed."
+                            .into(),
+                    },
+                }),
                 ..base
             },
             false,

@@ -1,5 +1,7 @@
 pub mod app;
 #[cfg(not(target_arch = "wasm32"))]
+mod chat_addon;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod chat_controller;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod desktop;

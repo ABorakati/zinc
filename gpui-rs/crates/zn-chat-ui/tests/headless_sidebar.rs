@@ -20,15 +20,16 @@ use gpui::{
     px, size,
 };
 use zn_chat_ui::{
-    ActiveTurnState, AgentAuthStatus, AgentConnectionState, AgentDescriptor, AgentProviderKind,
-    ChatContextSnapshot, ChatMessageSpec, ChatPolicyError, ChatQuoteItem, ChatRole, ChatScopeMode,
-    ChatSidebarConfig, ChatSidebarEvent, ChatSidebarSnapshot, ChatSidebarView, ChatSourceSpec,
-    ChatStreamStatus, CitationKind, CitationPreview, InlineMessageSegment, ModelOption,
-    PermissionPosture, ProposalActionView, ProposalReviewItem, ProposalReviewStatus,
-    ReaderContextRef, SafeCitationTarget, SelectionItemRef, SidebarLimits, ToolCallView,
-    TrustWarningState, TrustedCitations, TurnPhase, format_quotes_for_prompt,
-    is_valid_citation_locator, is_valid_page_locator, is_valid_sha256_hex, parse_safe_citation_uri,
-    parse_trusted_citation_uri, sanitize_display_text, split_inline_citations,
+    ActiveTurnState, AddonDownloadView, AddonSetupPhase, AddonSetupView, AgentAuthStatus,
+    AgentConnectionState, AgentDescriptor, AgentProviderKind, ChatContextSnapshot, ChatMessageSpec,
+    ChatPolicyError, ChatQuoteItem, ChatRole, ChatScopeMode, ChatSidebarConfig, ChatSidebarEvent,
+    ChatSidebarSnapshot, ChatSidebarView, ChatSourceSpec, ChatStreamStatus, CitationKind,
+    CitationPreview, InlineMessageSegment, ModelOption, PermissionPosture, ProposalActionView,
+    ProposalReviewItem, ProposalReviewStatus, ReaderContextRef, SafeCitationTarget,
+    SelectionItemRef, SidebarLimits, ToolCallView, TrustWarningState, TrustedCitations, TurnPhase,
+    format_quotes_for_prompt, is_valid_citation_locator, is_valid_page_locator,
+    is_valid_sha256_hex, parse_safe_citation_uri, parse_trusted_citation_uri,
+    sanitize_display_text, split_inline_citations,
 };
 
 const DIGEST_A: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -970,4 +971,187 @@ fn rich_markdown_preserves_lists_bold_tables_and_streaming_safety() {
         }
         let _ = parse_safe_markdown_ast(prefix, &trusted, &log);
     }
+}
+
+#[gpui::test]
+fn addon_setup_validation_gating_and_narrow_layout(cx: &mut TestAppContext) {
+    cx.update(ely_core::init_for_tests);
+    let chat_limits = zn_chat_ui::ChatLimits::default();
+    let sidebar_limits = SidebarLimits::default();
+
+    // Validation: 60 items ok, 61 rejected, NUL bytes rejected everywhere.
+    let make_item = |name: &str, host: &str| AddonDownloadView {
+        name: name.to_owned(),
+        version: "1.0.0".to_owned(),
+        host: host.to_owned(),
+        bytes: Some(1024),
+    };
+    let mut snap60 = connected_snapshot(Some("claude-code"));
+    snap60.addon_setup = Some(AddonSetupView {
+        agent_id: "codex-acp".into(),
+        phase: AddonSetupPhase::Consent {
+            items: (0..60)
+                .map(|i| make_item(&format!("pkg-{i}"), "registry.npmjs.org"))
+                .collect(),
+            total_bytes: Some(60 * 1024),
+            folder: r"C:\Users\example\AppData\Roaming\Zinc\addons\codex".into(),
+        },
+    });
+    assert!(snap60.validate(&chat_limits, &sidebar_limits).is_ok());
+
+    let mut snap61 = snap60.clone();
+    if let Some(AddonSetupPhase::Consent { items, .. }) =
+        snap61.addon_setup.as_mut().map(|s| &mut s.phase)
+    {
+        items.push(make_item("pkg-60", "registry.npmjs.org"));
+    }
+    assert!(snap61.validate(&chat_limits, &sidebar_limits).is_err());
+
+    let mut bad_nul_folder = snap60.clone();
+    if let Some(AddonSetupPhase::Consent { folder, .. }) =
+        bad_nul_folder.addon_setup.as_mut().map(|s| &mut s.phase)
+    {
+        folder.push('\0');
+    }
+    assert!(
+        bad_nul_folder
+            .validate(&chat_limits, &sidebar_limits)
+            .is_err()
+    );
+
+    let mut bad_nul_item = snap60.clone();
+    if let Some(AddonSetupPhase::Consent { items, .. }) =
+        bad_nul_item.addon_setup.as_mut().map(|s| &mut s.phase)
+    {
+        items[0].name = "bad\0name".into();
+    }
+    assert!(
+        bad_nul_item
+            .validate(&chat_limits, &sidebar_limits)
+            .is_err()
+    );
+
+    let mut bad_nul_fail = connected_snapshot(None);
+    bad_nul_fail.addon_setup = Some(AddonSetupView {
+        agent_id: "codex-acp".into(),
+        phase: AddonSetupPhase::Failed {
+            message: "oops\0bad".into(),
+        },
+    });
+    assert!(
+        bad_nul_fail
+            .validate(&chat_limits, &sidebar_limits)
+            .is_err()
+    );
+
+    // Middle truncation preserves start and end of long paths.
+    let long_path = r"C:\Users\someone-with-a-very-long-username\AppData\Roaming\Zinc\ai-chat\addons\claude-acp";
+    let truncated = zn_chat_ui::sidebar::truncate_middle_path(long_path, 30);
+    assert!(truncated.chars().count() <= 30);
+    assert!(truncated.contains('…'));
+    assert!(truncated.starts_with(r"C:\Users"));
+    assert!(truncated.ends_with("claude-acp"));
+
+    // Only one install at a time: while codex-acp is Checking/Downloading/Starting,
+    // claude-acp's Install add-on is disabled.
+    let mut base = connected_snapshot(None);
+    base.connection = AgentConnectionState::Disconnected;
+    // With messages, the sidebar shows the conversation and not the assistants.
+    base.messages.clear();
+    base.agents = vec![
+        AgentDescriptor {
+            id: "claude-acp".into(),
+            display_name: "Claude Code".into(),
+            kind: AgentProviderKind::ClaudeCode,
+            installed: true,
+            acp_supported: false,
+            auth_status: AgentAuthStatus::Unknown,
+            version: None,
+            models: vec![],
+            missing_adapter_steps: Some("Manual steps".into()),
+            upstream_url: Some("https://example.invalid/claude".into()),
+        },
+        AgentDescriptor {
+            id: "codex-acp".into(),
+            display_name: "Codex".into(),
+            kind: AgentProviderKind::Codex,
+            installed: true,
+            acp_supported: false,
+            auth_status: AgentAuthStatus::Unknown,
+            version: None,
+            models: vec![],
+            missing_adapter_steps: Some("Manual steps".into()),
+            upstream_url: Some("https://example.invalid/codex".into()),
+        },
+    ];
+
+    let (handle, view) = open_sidebar(
+        cx,
+        // Room for the question, but not below the other row: it has to scroll to the buttons.
+        size(px(280.), px(1020.)),
+        ChatSidebarConfig {
+            initial_snapshot: base.clone(),
+            ..Default::default()
+        },
+    );
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        for phase in [
+            AddonSetupPhase::Checking,
+            AddonSetupPhase::Downloading {
+                received_bytes: 12 * 1024 * 1024,
+                total_bytes: Some(21 * 1024 * 1024),
+            },
+            AddonSetupPhase::Starting,
+        ] {
+            let mut s = base.clone();
+            s.addon_setup = Some(AddonSetupView {
+                agent_id: "codex-acp".into(),
+                phase,
+            });
+            view.update(cx, |v, cx| v.apply_snapshot(s, window, cx).unwrap());
+            let _ = window.draw(cx);
+            assert!(view.read(cx).is_addon_install_active());
+            assert!(view.read(cx).is_addon_install_disabled_for("claude-acp"));
+            assert!(view.read(cx).is_addon_install_disabled_for("codex-acp"));
+            assert!(
+                view.read(cx).drain_events().is_empty(),
+                "never auto-confirm"
+            );
+        }
+
+        // Consent state with long package name and long path renders cleanly at 280px
+        // and never emits ConfirmAddonInstall automatically.
+        let mut consent = base.clone();
+        consent.addon_setup = Some(AddonSetupView {
+            agent_id: "codex-acp".into(),
+            phase: AddonSetupPhase::Consent {
+                items: vec![make_item(
+                    "@agentclientprotocol/very-long-addon-package-name-for-codex-integration",
+                    "registry.npmjs.org",
+                )],
+                total_bytes: None,
+                folder: long_path.to_owned(),
+            },
+        });
+        view.update(cx, |v, cx| v.apply_snapshot(consent, window, cx).unwrap());
+        let _ = window.draw(cx);
+        assert!(!view.read(cx).is_addon_install_active());
+        assert!(view.read(cx).drain_events().is_empty());
+        assert!(view.read(cx).addon_buttons_in_view());
+
+        // Failed state re-enables Try again (not disabled for self or other row).
+        let mut failed = base.clone();
+        failed.addon_setup = Some(AddonSetupView {
+            agent_id: "codex-acp".into(),
+            phase: AddonSetupPhase::Failed {
+                message: "Checksum mismatch. Nothing was installed.".into(),
+            },
+        });
+        view.update(cx, |v, cx| v.apply_snapshot(failed, window, cx).unwrap());
+        let _ = window.draw(cx);
+        assert!(!view.read(cx).is_addon_install_disabled_for("claude-acp"));
+        assert!(!view.read(cx).is_addon_install_disabled_for("codex-acp"));
+    })
+    .unwrap();
 }

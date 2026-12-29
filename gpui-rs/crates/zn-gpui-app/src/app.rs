@@ -3853,7 +3853,7 @@ impl ZincApp {
                     this.toggle_chat_sidebar(cx);
                 }))
                 .child(icon(
-                    "messages-square",
+                    "message-square-sparkle",
                     11.,
                     if chat_open {
                         theme.primary_deep
@@ -6225,6 +6225,7 @@ impl ZincApp {
 
         // Dedicated empty working directory inside Zinc's app data dir (never the library folder).
         let workspace_dir = zn_ui_theme::platform::app_data_dir().join("ai-chat-workspace");
+        let addons_dir = zn_ui_theme::platform::app_data_dir().join("ai-chat-addons");
 
         // Single live DB executor forwarding closures to the foreground GPUI task.
         // The foreground polling task itself is only spawned once AI Chat is enabled.
@@ -6293,6 +6294,8 @@ impl ZincApp {
                 custom_agent,
                 acknowledged_agents,
                 workspace_dir,
+                addons_dir,
+                addon_http: None,
                 library_id: 1,
                 attachments_base_dir,
                 executor,

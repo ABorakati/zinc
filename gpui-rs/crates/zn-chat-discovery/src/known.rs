@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::AgentCommand;
-use crate::acquire::probe_local_adapter_root;
+use crate::addon::installed_addon;
 use crate::path_probe::{find_first_executable, is_script_shim};
 
 /// Known upstream ACP-capable or adapter-backed agents, in discovery priority
@@ -39,6 +39,8 @@ pub struct AgentDescriptor {
     pub cli_path_env_var: Option<&'static str>,
     /// Official npm package name for the ACP adapter, when one is required.
     pub official_adapter_package: Option<&'static str>,
+    /// The adapter package contains its dependencies, although it lists them.
+    pub adapter_is_bundled: bool,
     /// Maintained upstream releases/documentation URL for user browsing.
     pub browse_url: Option<&'static str>,
     /// Supported upstream interactive sign-in workflow.
@@ -58,6 +60,7 @@ pub const KNOWN_AGENTS: &[AgentDescriptor] = &[
         native_acp_args: &[],
         cli_path_env_var: Some("CLAUDE_CODE_EXECUTABLE"),
         official_adapter_package: Some("@agentclientprotocol/claude-agent-acp"),
+        adapter_is_bundled: false,
         browse_url: Some("https://github.com/agentclientprotocol/claude-agent-acp/releases"),
         login_workflow: "Sign in via the official `claude` CLI (interactive login / existing installation) or API key env var through the official ACP adapter.",
         tos_note: "Consumer claude.ai subscriptions are for ordinary individual use only; third-party products or shared services require Anthropic API keys via the Console.",
@@ -71,6 +74,7 @@ pub const KNOWN_AGENTS: &[AgentDescriptor] = &[
         native_acp_args: &[],
         cli_path_env_var: Some("CODEX_PATH"),
         official_adapter_package: Some("@agentclientprotocol/codex-acp"),
+        adapter_is_bundled: true,
         browse_url: Some("https://github.com/agentclientprotocol/codex-acp/releases"),
         login_workflow: "Run `codex login` (browser ChatGPT OAuth or `--device-auth`), or authenticate with `CODEX_API_KEY` / `OPENAI_API_KEY`.",
         tos_note: "Use an unmodified Codex runtime; do not share, proxy, or resell ChatGPT subscription access, and use API keys for automated or multi-tenant workloads.",
@@ -84,6 +88,7 @@ pub const KNOWN_AGENTS: &[AgentDescriptor] = &[
         native_acp_args: &["acp"],
         cli_path_env_var: None,
         official_adapter_package: None,
+        adapter_is_bundled: false,
         browse_url: Some("https://antigravity.google"),
         login_workflow: "Run `agy acp --login` interactively for Google OAuth (ACP terminal auth).",
         tos_note: "Run unmodified `agy acp` directly for interactive single-user development; do not extract OAuth tokens, spoof headers, proxy inference, or wrap consumer OAuth in a custom agent loop.",
@@ -238,12 +243,11 @@ pub(crate) fn probe_known_agent(
     let cli_path = find_first_executable(descriptor.cli_executables, path, pathext);
 
     let availability = if !descriptor.adapter_executables.is_empty() {
-        let adapter =
-            find_first_executable(descriptor.adapter_executables, path, pathext).or_else(|| {
-                local_adapters_root.and_then(|root| probe_local_adapter_root(descriptor, root))
-            });
+        let adapter = find_first_executable(descriptor.adapter_executables, path, pathext)
+            .map(|adapter| (adapter, Vec::new()))
+            .or_else(|| installed_addon(descriptor, local_adapters_root?));
         match adapter {
-            Some(adapter_path) => {
+            Some((adapter_path, args)) => {
                 let mut env = BTreeMap::new();
                 let mut env_override_used = None;
                 if let (Some(var), Some(cli)) = (descriptor.cli_path_env_var, cli_path.as_ref()) {
@@ -255,7 +259,7 @@ pub(crate) fn probe_known_agent(
                     command: AgentCommand {
                         name: descriptor.display_name.to_owned(),
                         executable: adapter_path,
-                        args: Vec::new(),
+                        args,
                         env,
                     },
                     underlying_cli: cli_path,
@@ -273,22 +277,9 @@ pub(crate) fn probe_known_agent(
                     let pkg = descriptor.official_adapter_package.map(str::to_owned);
                     let env_var = descriptor.cli_path_env_var.map(str::to_owned);
                     let browse_url = descriptor.browse_url.map(str::to_owned);
-                    let pkg_hint = pkg
-                        .as_deref()
-                        .map(|p| format!(" (official package: {p})"))
-                        .unwrap_or_default();
-                    let env_hint = env_var
-                        .as_deref()
-                        .map(|v| format!("; set {v} to reuse this CLI"))
-                        .unwrap_or_default();
-                    let browse_hint = browse_url
-                        .as_deref()
-                        .map(|u| format!(" Upstream releases: {u}"))
-                        .unwrap_or_default();
                     let action = format!(
-                        "{} CLI was found at {}, but no ACP adapter ({}) is installed on PATH{pkg_hint}. Opt in to a user-local copy or browse upstream manually{env_hint}.{browse_hint}",
-                        descriptor.display_name,
-                        found_cli.display(),
+                        "Install the package {} with npm or Bun, so that {} is on your PATH. Then open AI Chat again.",
+                        pkg.as_deref().unwrap_or(descriptor.display_name),
                         expected_adapters.join(" or "),
                     );
                     AgentAvailability::MissingAdapter {

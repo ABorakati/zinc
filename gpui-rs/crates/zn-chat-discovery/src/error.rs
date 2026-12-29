@@ -41,43 +41,4 @@ pub enum DiscoveryError {
 
     #[error("environment variable `{key}` rejected: {reason}")]
     InvalidEnv { key: String, reason: String },
-
-    #[error("failed to parse ACP registry JSON: {0}")]
-    RegistryParse(#[from] serde_json::Error),
-
-    #[error("unsupported ACP registry schema version: {0}")]
-    UnsupportedRegistryVersion(String),
-
-    #[error("invalid ACP registry agent id `{0}`")]
-    InvalidAgentId(String),
-
-    #[error("invalid ACP registry sha256 checksum `{0}`")]
-    InvalidSha256(String),
-
-    #[error("ACP registry schema validation failed: {0}")]
-    RegistrySchema(String),
-
-    #[error("explicit user opt-in required before planning adapter acquisition for `{agent}`")]
-    ConsentRequired { agent: String },
-
-    #[error("adapter acquisition target must be a user-local directory, not a global/system path: {0}")]
-    GlobalInstallDirRejected(PathBuf),
-
-    #[error("path `{candidate}` escapes user-local adapter directory `{base}`")]
-    PathEscape { base: PathBuf, candidate: PathBuf },
-
-    #[error("invalid relative command path in registry manifest: {0}")]
-    InvalidRelativeCommand(String),
-
-    #[error("registry binary for `{agent}` ({platform}) is missing a required sha256 checksum")]
-    MissingSha256 { agent: String, platform: String },
-
-    #[error("archive sha256 mismatch (expected {expected}, got {actual})")]
-    ChecksumMismatch { expected: String, actual: String },
-
-    #[error("no binary distribution published for `{agent}` on platform `{platform}`")]
-    UnsupportedPlatform { agent: String, platform: String },
-
-    #[error("filesystem error at `{path}`: {message}")]
-    Io { path: PathBuf, message: String },
 }
