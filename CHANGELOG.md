@@ -7,7 +7,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ## [Unreleased]
 
 ### Added
-- **Plugins can set "Date Added":** a plugin that you allow to change your library can set when an item was added, and the date syncs to zotero.org and Zotero. Zinc shows the main file of a paper first and its other attachments by this date, so a plugin can now sort them. The sample plugin **Attachment Order** shows how.
+- **Plugins can set "Date Added" (#92, @alberti42):** a plugin that you allow to change your library can set when an item was added, and the date syncs to zotero.org and Zotero. Zinc shows the main file of a paper first and its other attachments by this date, so a plugin can now sort them. The sample plugin **Attachment Order** shows how.
 
 ### Fixed
 - **Linked files in your own base folder:** with a folder chosen under **Settings > Files & Storage > Linked attachment base directory**, or one set in Zotero, Zinc looked for linked files in another place and could not open them. Opening, previews, **Show File**, plugins and AI Chat now use that folder, and a change works at once.
