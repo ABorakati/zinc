@@ -12,3 +12,5 @@ pub use fulltext_finder::{
     find_open_access_pdf_with, run_fulltext_batch_with,
 };
 pub use http_client::UreqHttpBackend;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod live_updates;

@@ -1,5 +1,5 @@
 //! "Sync automatically": when Zinc starts, when the person comes back to it, shortly after a change
-//! made here, and every few minutes.
+//! made here, when zotero.org reports a change, and every few minutes.
 //!
 //! The main window calls [`AppState::poll_automatic_sync`] from the poll it runs anyway, so waiting
 //! for the next sync never wakes the processor by itself. Automatic syncs report no toasts: a
@@ -9,6 +9,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use gpui::Context;
 use zn_base::traits::{SqlBackend, SqlValue};
+use zn_db::db::libraries::{USER_LIBRARY, library_by_group_id};
+use zn_http_fetch::live_updates::{LiveNews, LiveUpdates, ZOTERO_STREAM};
+use zn_sync::websync::library::web_versions;
 use zn_sync::websync::state::{SyncModeName, get_state, sync_mode};
 
 use super::super::AppState;
@@ -115,6 +118,11 @@ impl Schedule {
         }
     }
 
+    /// zotero.org reported a change that this library does not have.
+    fn reported(&mut self, now: Instant) {
+        self.next_at = Some(now);
+    }
+
     /// The person pressed Sync Now, connected an account or turned automatic sync on.
     pub(super) fn reset(&mut self) {
         self.failures = 0;
@@ -179,6 +187,30 @@ fn unsent_changes(db: &dyn SqlBackend, since: Option<&str>) -> (i64, bool) {
     })
 }
 
+/// The live connection to zotero.org, and the account it follows.
+#[derive(Debug)]
+pub(super) struct Live {
+    user_id: i64,
+    updates: LiveUpdates,
+}
+
+/// Whether zotero.org reports a version of a library that this one does not have yet. The version
+/// after Zinc's own changes is known, so they start no sync.
+fn is_news(db: &dyn SqlBackend, user_id: i64, topic: &str, version: i64) -> bool {
+    let number = |prefix| topic.strip_prefix(prefix).and_then(|id: &str| id.parse::<i64>().ok());
+    let library = if number("/users/") == Some(user_id) {
+        Some(USER_LIBRARY)
+    } else {
+        number("/groups/")
+            .and_then(|id| library_by_group_id(db, id).ok().flatten())
+            .filter(|group| !group.removed)
+            .map(|group| group.id)
+    };
+    library
+        .and_then(|id| web_versions(db, id).ok())
+        .is_some_and(|known| version > known.pull.max(known.write))
+}
+
 /// The time in the form the queue of unsent changes uses.
 fn library_clock(db: &dyn SqlBackend) -> Option<String> {
     let rows = db
@@ -192,13 +224,15 @@ impl AppState {
     /// library is open; it does nothing unless "Sync automatically" is on.
     pub fn poll_automatic_sync(&mut self, cx: &mut Context<Self>) {
         let now = cx.background_executor().now();
-        if self.web_sync.running
-            || !self.web_sync.schedule.check_due(now)
-            || !self.syncs_automatically()
-        {
+        if self.web_sync.running || !self.web_sync.schedule.check_due(now) {
+            return;
+        }
+        if !self.syncs_automatically() {
+            self.web_sync.live = None;
             return;
         }
         let account = self.zotero_sync_account();
+        self.read_live_news(account.user_id, now);
         if account.settings.push && account.can_write {
             let (newest, _) = unsent_changes(&*self.db, None);
             self.web_sync.schedule.note_changes(newest, now);
@@ -214,6 +248,7 @@ impl AppState {
                 Some("Unlock the keychain, or enter the key again in Settings, under Sync."),
             )),
             Some(key) => {
+                self.follow_live(account.user_id, &key);
                 let config = self.web_sync_config(key);
                 match precheck(&config, &self.db_path, self.is_demo) {
                     Err(error) => Some(error),
@@ -228,6 +263,40 @@ impl AppState {
         }
         self.plan_next_sync(Ending::Failed, cx);
         cx.notify();
+    }
+
+    /// Listen for changes on zotero.org, unless Zinc does so already.
+    fn follow_live(&mut self, user_id: i64, key: &str) {
+        // Tests replace the network.
+        if self.web_sync.live.is_some() || self.web_sync.http_hook.is_some() {
+            return;
+        }
+        // Without it, the regular syncs go on.
+        self.web_sync.live = LiveUpdates::start(ZOTERO_STREAM, key.to_owned(), self.window_news())
+            .ok()
+            .map(|updates| Live { user_id, updates });
+    }
+
+    fn read_live_news(&mut self, user_id: i64, now: Instant) {
+        let Some(live) = &self.web_sync.live else {
+            return;
+        };
+        // The next sync connects again, with the key of that time.
+        if live.user_id != user_id || live.updates.has_ended() {
+            self.web_sync.live = None;
+            return;
+        }
+        for news in live.updates.take() {
+            match news {
+                LiveNews::Listening => self.web_sync.schedule.returned(now, SystemTime::now()),
+                LiveNews::LibrariesChanged => self.web_sync.schedule.reported(now),
+                LiveNews::Changed { topic, version } => {
+                    if is_news(&*self.db, user_id, &topic, version) {
+                        self.web_sync.schedule.reported(now);
+                    }
+                }
+            }
+        }
     }
 
     /// Sync soon, because the person came back to Zinc from another program.
@@ -403,6 +472,39 @@ mod tests {
             schedule.returned(now, ended + RETURN_INTERVAL);
             assert!(!schedule.sync_due(now), "{ending:?}");
         }
+    }
+
+    #[test]
+    fn only_a_version_that_is_not_here_yet_is_news() {
+        let db = zn_db::db::rusqlite_backend::RusqliteBackend::open_library(":memory:").unwrap();
+        db.execute_batch(
+            "INSERT INTO libraries(id, type, group_id, name, editable, removed, web_version, web_write_version)
+             VALUES(2, 'group', 10, 'Lab', 1, 0, 5, 7), (3, 'group', 11, 'Left', 1, 1, 0, 0);",
+        )
+        .unwrap();
+        zn_sync::websync::library::set_web_versions(&db, 1, Some(20), Some(22)).unwrap();
+        for (topic, version, news) in [
+            ("/users/42", 23, true),
+            ("/users/42", 22, false),
+            ("/users/43", 99, false),
+            ("/groups/10", 8, true),
+            ("/groups/10", 7, false),
+            ("/groups/11", 9, false),
+            ("/groups/12", 9, false),
+            ("/groups/", 9, false),
+            ("styles", 9, false),
+        ] {
+            assert_eq!(is_news(&db, 42, topic, version), news, "{topic} {version}");
+        }
+    }
+
+    #[test]
+    fn a_reported_change_starts_a_sync_but_not_during_a_pause() {
+        let (mut schedule, now) = synced();
+        schedule.reported(now);
+        assert!(schedule.sync_due(now));
+        schedule.wait_for_server(PERIOD, now);
+        assert!(!schedule.sync_due(now));
     }
 
     #[test]

@@ -11772,10 +11772,13 @@ dependencies = [
  "anyhow",
  "log",
  "quick_cache",
+ "rustls",
  "serde",
  "serde_json",
  "tiny_http",
+ "tungstenite",
  "ureq",
+ "webpki-roots",
  "zn-base",
  "zn-connector",
 ]

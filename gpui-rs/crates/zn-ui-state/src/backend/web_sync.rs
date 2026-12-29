@@ -226,6 +226,8 @@ pub struct WebSyncTracker {
     automatic: bool,
     #[cfg(not(target_arch = "wasm32"))]
     schedule: automatic::Schedule,
+    #[cfg(not(target_arch = "wasm32"))]
+    live: Option<automatic::Live>,
     /// Replaces the network (tests only).
     #[doc(hidden)]
     pub http_hook: Option<WebSyncHttpHook>,

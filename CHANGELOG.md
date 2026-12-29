@@ -7,6 +7,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ## [Unreleased]
 
 ### Added
+- **Changes from zotero.org arrive within seconds (#104, @alberti42):** with **Sync automatically** on, zotero.org now tells Zinc when something changed on another computer or tablet, and Zinc syncs right away. Before, this could take up to 5 minutes.
 
 - **Pictures in What's New:** the notes about a new version can now show what changed.
 
