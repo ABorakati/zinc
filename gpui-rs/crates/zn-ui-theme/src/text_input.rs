@@ -322,8 +322,13 @@ impl ZnTextInput {
     /// Change the whole text for the person who edits it, who can undo it.
     pub fn replace_text(&mut self, value: impl Into<String>, cx: &mut Context<Self>) {
         let v = value.into();
-        self.finish_composing();
-        self.remember_edit(&(0..self.content.len()), &v);
+        self.marked_range = None;
+        // While composing, the step goes back to the text before the composition.
+        match self.before_composing.take() {
+            Some(before) if before.content != v => self.add_undo_step(before),
+            Some(_) => {}
+            None => self.remember_edit(&(0..self.content.len()), &v),
+        }
         self.last_edit = None;
         self.put_text(v, cx);
     }
@@ -377,7 +382,8 @@ impl ZnTextInput {
     /// Remember the text before `new_text` replaces `range`. Typing a word is one step, and so is deleting letter by
     /// letter.
     fn remember_edit(&mut self, range: &Range<usize>, new_text: &str) {
-        if self.content[range.clone()] == *new_text {
+        // A password is kept nowhere but in the field.
+        if self.password || self.content[range.clone()] == *new_text {
             return;
         }
         let mut letters = new_text.chars();
@@ -411,6 +417,9 @@ impl ZnTextInput {
     }
 
     fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
+        if self.password {
+            return;
+        }
         self.finish_composing();
         if let Some(step) = self.undo_steps.pop() {
             self.redo_steps.push(self.snapshot());
@@ -419,6 +428,9 @@ impl ZnTextInput {
     }
 
     fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
+        if self.password {
+            return;
+        }
         self.finish_composing();
         if let Some(step) = self.redo_steps.pop() {
             self.undo_steps.push(self.snapshot());
@@ -855,7 +867,7 @@ impl EntityInputHandler for ZnTextInput {
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
 
-        if self.marked_range.is_none() {
+        if self.marked_range.is_none() && !self.password {
             self.before_composing = Some(self.snapshot());
         }
         self.content = format!(
@@ -1621,6 +1633,22 @@ mod tests {
                 ("ctrl-p", "|one\n"),
                 ("ctrl-k", "|\n"),
             ]);
+        }
+
+        #[gpui::test]
+        fn a_password_keeps_no_undo_history(cx: &mut TestAppContext) {
+            let (input, cx) = field(cx, "", true);
+            input.update(cx, |i, _| i.password = true);
+            press(&input, cx, &[("a space b", "a b|"), ("cmd-z", "a b|"), ("cmd-shift-z", "a b|")]);
+            cx.update(|window, cx| {
+                input.update(cx, |i, cx| {
+                    i.replace_and_mark_text_in_range(None, "é", None, window, cx);
+                    assert!(i.before_composing.is_none());
+                    i.replace_text_in_range(None, "é", window, cx);
+                    i.replace_text("secret", cx);
+                    assert!(i.undo_steps.is_empty() && i.redo_steps.is_empty());
+                });
+            });
         }
 
         #[gpui::test]

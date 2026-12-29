@@ -12,6 +12,8 @@
 
 use gpui::{ClipboardItem, Context};
 use zn_base::traits::{SqlBackend, SqlValue};
+#[cfg(not(target_arch = "wasm32"))]
+use zn_db::db::rusqlite_backend::RusqliteBackend;
 use zn_db::db::annotations::annotation_owner;
 use zn_db::db::libraries::USER_LIBRARY;
 use zn_doc_cite::universal_cite::{percent_decode_component, percent_encode_component};
@@ -206,6 +208,11 @@ pub fn copy_view_link_entry(view: LibraryView) -> Option<PopupMenuItem> {
 impl AppState {
     /// Follow a `zinc://` link and bring the window to the front.
     pub fn open_zinc_link(&mut self, link: &str, cx: &mut Context<Self>) {
+        self.follow_zinc_link(link, None, cx);
+    }
+
+    /// `looked_up` is the item of the link's citation key, when it was looked up off the UI thread.
+    fn follow_zinc_link(&mut self, link: &str, looked_up: Option<Option<String>>, cx: &mut Context<Self>) {
         self.services_rt.pending_reveal_activate = true;
         cx.notify();
         let Some(wanted) = parse_zinc_link(link) else {
@@ -243,10 +250,18 @@ impl AppState {
         let key = match item {
             LinkItem::Key(key) => Some(key.clone()),
             LinkItem::CitationKey(key) => {
-                let found = item_with_citation_key(self.db(), key, wanted.group);
-                // The lookup first stores citation keys that are not made yet.
-                self.services.acknowledge_db_self_write();
-                found
+                // The lookup first stores citation keys that are not made yet, which takes long
+                // in a large library.
+                #[cfg(not(target_arch = "wasm32"))]
+                if looked_up.is_none() && self.async_ui_ops_ok() {
+                    self.look_up_link_item(link.to_owned(), key.clone(), wanted.group, cx);
+                    return;
+                }
+                looked_up.unwrap_or_else(|| {
+                    let found = item_with_citation_key(self.db(), key, wanted.group);
+                    self.services.acknowledge_db_self_write();
+                    found
+                })
             }
         };
         let Some((key, target)) = key.and_then(|key| Some((key.clone(), link_target(self.db(), &key)?)))
@@ -314,6 +329,30 @@ impl AppState {
             }
             self.show_linked_child(&target.root);
         }
+    }
+
+    /// Find the item of a citation key in the background, then follow the link.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn look_up_link_item(&mut self, link: String, key: String, group: Option<i64>, cx: &mut Context<Self>) {
+        let db_path = self.db_path.clone();
+        cx.spawn(async move |this, cx| {
+            let lookup_path = db_path.clone();
+            let found = cx
+                .background_executor()
+                .spawn(async move {
+                    let db = RusqliteBackend::open_existing(&lookup_path).ok()?;
+                    item_with_citation_key(&db, &key, group)
+                })
+                .await;
+            // Without an app there is nothing left to show.
+            _ = this.update(cx, |st, cx| {
+                if st.db_path == db_path {
+                    st.services.acknowledge_db_self_write();
+                    st.follow_zinc_link(&link, Some(found), cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// After a link selected this paper: show the file or the note that the link names in the item pane.
