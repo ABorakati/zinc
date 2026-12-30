@@ -37,6 +37,18 @@ pub fn set_pdf_gpu_enabled(enabled: bool) {
     PDF_GPU_ENABLED.store(enabled, Ordering::Release);
 }
 
+/// Whether this process may open the graphics card at all.
+static GPU_ALLOWED: AtomicBool = AtomicBool::new(false);
+
+/// Let this process open the graphics card for PDF pages. Only the app and the benchmarks do.
+///
+/// It is opened on a thread of its own that nothing waits for. A short process, such as a test
+/// that draws one page, can end in the middle of that, and Windows then sometimes ends it with a
+/// graphics error instead of its own exit code.
+pub fn allow_pdf_gpu() {
+    GPU_ALLOWED.store(true, Ordering::Release);
+}
+
 /// Display-list sink that encodes PDF drawing commands into a GPU [`GpuPageScene`].
 ///
 /// Decoupled from `hayro_render` so this module can be compiled and tested independently.
@@ -1262,11 +1274,14 @@ mod native {
     /// compute pipelines (with persistent disk `PipelineCache`) off the UI and page-render paths.
     ///
     /// Safe to call multiple times from any thread; does nothing if GPU rendering is disabled,
-    /// under unit tests (where a detached `wgpu`/Mesa thread can race with `exit()` teardown),
+    /// before [`allow_pdf_gpu`](super::allow_pdf_gpu),
     /// on headless Linux without `DISPLAY`/`WAYLAND_DISPLAY`, or if initialization has already
     /// started.
     pub fn prewarm_pdf_gpu_renderer() {
-        if cfg!(test) || !is_pdf_gpu_enabled() || GPU_ENGINE.get().is_some() {
+        if !super::GPU_ALLOWED.load(Ordering::Acquire)
+            || !is_pdf_gpu_enabled()
+            || GPU_ENGINE.get().is_some()
+        {
             return;
         }
         #[cfg(target_os = "linux")]
