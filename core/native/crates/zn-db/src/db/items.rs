@@ -9,6 +9,7 @@ use crate::db::attachments::{
     PrimaryAttachment, content_rank, insert_attachment_row, resolve_stored_path_with_base,
     update_attachment_fields,
 };
+use crate::db::attachments::{FILE_NAME_COLUMN, is_agent_file, row_file_name};
 use crate::db::collections::collection_exists;
 use crate::db::item_ident::{
     KIND_ARXIV, KIND_DOI, KIND_PMID, KIND_URL, candidate_item_keys, sync_item_ident,
@@ -81,6 +82,9 @@ pub struct ChildSummary {
     pub link_mode: Option<String>,
     pub has_file: bool,
     pub annotation_count: i64,
+    /// Whether it is a file in which assistants keep their notes, by its file name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_file: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1309,11 +1313,13 @@ pub fn get_item_detail_with(
     let data: Map<String, Value> = serde_json::from_str(raw)?;
 
     let kid_rows = db.query_rows(
-        "SELECT i.key, i.item_type, i.title, a.content_type, a.link_mode, a.path,
-            (SELECT count(*) FROM annotations an WHERE an.attachment_key = i.key) AS ann_count
-         FROM items i LEFT JOIN attachments a ON a.item_key = i.key
-         WHERE i.parent_key = ? AND i.item_type IN ('attachment', 'note') AND i.deleted = 0
-         ORDER BY i.date_added, i.key",
+        &format!(
+            "SELECT i.key, i.item_type, i.title, a.content_type, a.link_mode, a.path, {FILE_NAME_COLUMN},
+                (SELECT count(*) FROM annotations an WHERE an.attachment_key = i.key) AS ann_count
+             FROM items i LEFT JOIN attachments a ON a.item_key = i.key
+             WHERE i.parent_key = ? AND i.item_type IN ('attachment', 'note') AND i.deleted = 0
+             ORDER BY i.date_added, i.key"
+        ),
         &[SqlValue::Text(key.to_owned())],
     )?;
     let children: Vec<ChildSummary> = kid_rows
@@ -1323,6 +1329,7 @@ pub fn get_item_detail_with(
             let resolved = resolve_stored_path_with_base(k.get_str("path"), base_dir);
             let has_file = item_type == "attachment"
                 && resolved.as_deref().is_some_and(file_exists_fn);
+            let agent_file = is_agent_file(row_file_name(&k));
             ChildSummary {
                 key: k.get_str("key").unwrap_or("").to_owned(),
                 item_type,
@@ -1331,6 +1338,7 @@ pub fn get_item_detail_with(
                 link_mode: k.get_str("link_mode").map(str::to_owned),
                 has_file,
                 annotation_count: k.get_i64("ann_count").unwrap_or(0),
+                agent_file,
             }
         })
         .collect();
@@ -2914,6 +2922,20 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_paper_says_which_of_its_files_are_agent_files() {
+        let db = open_mem();
+        create_with_key(&db, json!({"itemType": "journalArticle", "title": "A paper"}), "PAPERAA2");
+        let file = |name: &str| json!({"itemType": "attachment", "title": "Notes", "filename": name, "parentItem": "PAPERAA2"});
+        create_with_key(&db, file("AGENTS.md"), "FILEAAA2");
+        create_with_key(&db, file("paper.pdf"), "FILEAAA3");
+        create_with_key(&db, json!({"itemType": "note", "note": "AGENTS.md", "parentItem": "PAPERAA2"}), "NOTEAAA2");
+        let mut children = get_item_detail(&db, "PAPERAA2").unwrap().unwrap().children;
+        children.sort_by(|a, b| a.key.cmp(&b.key));
+        let agent_files: Vec<_> = children.iter().map(|c| (c.key.as_str(), c.agent_file)).collect();
+        assert_eq!(agent_files, [("FILEAAA2", true), ("FILEAAA3", false), ("NOTEAAA2", false)]);
     }
 
     /// The quick search tables have only whole items, so a search in the Trash must not use them.

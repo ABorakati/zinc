@@ -1467,6 +1467,14 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         ],
     },
     SettingMeta {
+        id: "integrations.agent_files_section",
+        section: SectionId::Ai,
+        group: Some("AI notes"),
+        label: "Show agent files in their own section",
+        description: Some("The item pane shows the files in which assistants keep their notes under \"Agent files\". When this is off, files such as AGENTS.md and AGENTS-<name>.md are shown together with the other attachments."),
+        keywords: &["ai", "agent", "agents", "files", "notes", "assistant", "attachments", "section", "item pane"],
+    },
+    SettingMeta {
         id: "ai.search_by_meaning",
         section: SectionId::Ai,
         group: Some("Search by meaning (semantic search)"),
@@ -2737,6 +2745,7 @@ mod tests {
                 "integrations.ai_chat",
                 "integrations.mcp",
                 "integrations.ai_skill",
+                "integrations.agent_files_section",
                 "ai.search_by_meaning",
             ]
         );

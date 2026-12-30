@@ -731,6 +731,7 @@ pub(crate) struct SettingsSnapshot {
     cards: CardViewConfig,
     itempane_header_mode: ItemPaneHeaderMode,
     prepare_previews: PreparePreviews,
+    agent_files_section: bool,
     group_by: GroupBy,
 
     settings_section: SectionId,
@@ -892,6 +893,7 @@ impl SettingsSnapshot {
             cards: s.card_view_config(),
             itempane_header_mode: s.itempane_header_mode,
             prepare_previews: s.prepare_previews,
+            agent_files_section: s.agent_files_section,
             group_by: s.group_by,
             settings_section: SectionId::from_str_or_default(&s.settings_section),
             settings_query: s.settings_query.clone(),

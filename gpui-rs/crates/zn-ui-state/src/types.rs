@@ -1552,6 +1552,9 @@ pub struct PersistedPrefs {
     /// When the previews of the papers around the selected one are made ahead.
     #[serde(default)]
     pub prepare_previews: PreparePreviews,
+    /// Whether the item pane shows agent files in a section of their own.
+    #[serde(default = "default_true")]
+    pub agent_files_section: bool,
     /// Window and sidebar choices that used to reset on every start. Older preference files have
     /// none of these fields, so each one falls back to what the app did before.
     #[serde(default)]
@@ -1777,6 +1780,7 @@ impl Default for PersistedPrefs {
             two_page_preview: false,
             two_page_files_preview: false,
             prepare_previews: PreparePreviews::default(),
+            agent_files_section: true,
             show_menubar: false,
             custom_titlebar: true,
             library_section_open: true,

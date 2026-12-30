@@ -21,7 +21,7 @@ use zn_ui_theme::{
 
 use crate::pdf_pages::{PdfPages, render_pages};
 use crate::previews::{
-    HEADER_MIN_H, HEADER_MINIMAL_THRESHOLD_H, HEADER_STAGE_THRESHOLD_H, LayoutNote, PreviewState, TAB_LABELS_MIN_WIDTH,
+    AGENT_FILES_TAB_WIDTH, HEADER_MIN_H, HEADER_MINIMAL_THRESHOLD_H, HEADER_STAGE_THRESHOLD_H, LayoutNote, PreviewState, TAB_LABELS_MIN_WIDTH,
     header_preview_attachment, scroll_top,
 };
 use crate::sections::pane_pad_x;
@@ -30,6 +30,7 @@ use crate::util::{
     reader_button_icon, venue_rest_parts, MAX_HEADER_AUTHORS,
 };
 use crate::ItemPaneView;
+use crate::sections::files_of;
 
 /// "Duplicate Item" and "Create Parent Item…" for the More (...) menu, with the same rules as the item list's
 /// right-click menu: nothing for an item in the Trash, a child item or an annotation; Create Parent Item only for a
@@ -141,6 +142,7 @@ pub const SECTIONS: &[(&str, &str, &str)] = &[
     ("abstract", "Abstract", "align-left"),
     ("notes", "Notes", "sticky-note"),
     ("attachments", "Files", "paperclip"),
+    ("agent-files", "Agent files", "sparkles"),
     ("collections", "Collections", "library"),
     ("tags", "Tags", "tag"),
     ("related", "Related", "link-2"),
@@ -2555,17 +2557,15 @@ pub fn render_section_tabs(
     cx: &mut Context<ItemPaneView>,
 ) -> impl IntoElement {
     let active_section = view.state.read(cx).active_itempane_section.clone();
-    let show_labels = view.pane_size.get().0 >= TAB_LABELS_MIN_WIDTH * theme.scale;
+    let agent_files_tab = if order.contains(&ItemSection::AgentFiles) { AGENT_FILES_TAB_WIDTH } else { 0. };
+    let show_labels = view.pane_size.get().0 >= (TAB_LABELS_MIN_WIDTH + agent_files_tab) * theme.scale;
     let notes_count = detail
         .children
         .iter()
         .filter(|c| c.item_type == "note")
         .count();
-    let files_count = detail
-        .children
-        .iter()
-        .filter(|c| c.item_type == "attachment")
-        .count();
+    let files_count = files_of(view, detail, ItemSection::Attachments, cx).len();
+    let agent_files_count = files_of(view, detail, ItemSection::AgentFiles, cx).len();
     let collections_count = detail.collections.len();
     let tags_count = detail.tags.len();
     let related_count = detail.related.as_ref().map(Vec::len).unwrap_or(0);
@@ -2574,6 +2574,7 @@ pub fn render_section_tabs(
         match id {
             "notes" => notes_count,
             "attachments" => files_count,
+            "agent-files" => agent_files_count,
             "collections" => collections_count,
             "tags" => tags_count,
             "related" => related_count,

@@ -10,11 +10,12 @@ use std::time::Duration;
 use gpui::{
     AppContext as _, Entity, IntoElement, Modifiers, TestAppContext, VisualTestContext, point, px, size,
 };
+use zn_db::db::items::{CreateItemOptions, create_item};
 use zn_ui_itempane::ItemPaneView;
 use zn_ui_state::{AppState, ItemSection, MenuAction, SectionDestination, SectionMove};
 use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture, seed_keys};
 
-use ItemSection::{Abstract, Attachments, Collections, Info, Notes, Related, Tags};
+use ItemSection::{Abstract, AgentFiles, Attachments, Collections, Info, Notes, Related, Tags};
 
 struct Rig<'a> {
     cx: &'a mut VisualTestContext,
@@ -89,10 +90,20 @@ impl Rig<'_> {
     }
 }
 
+/// The sections of an item without agent files.
+fn default_sections() -> Vec<ItemSection> {
+    without_agent_files(ItemSection::DEFAULT_ORDER.to_vec())
+}
+
+fn without_agent_files(mut sections: Vec<ItemSection>) -> Vec<ItemSection> {
+    sections.retain(|s| *s != AgentFiles);
+    sections
+}
+
 #[gpui::test]
 fn sections_start_in_the_default_order(cx: &mut TestAppContext) {
     let r = rig(cx);
-    assert_eq!(r.drawn(), ItemSection::DEFAULT_ORDER.to_vec());
+    assert_eq!(r.drawn(), default_sections());
     assert_eq!(r.drawn(), vec![Info, Abstract, Notes, Attachments, Collections, Tags, Related]);
 }
 
@@ -105,7 +116,7 @@ fn dropping_a_section_reorders_the_pane_and_the_order_survives_a_restart(cx: &mu
         cx.notify();
     });
     r.settle();
-    assert_eq!(r.drawn(), ItemSection::DEFAULT_ORDER.to_vec(), "turning the mode on keeps the order");
+    assert_eq!(r.drawn(), default_sections(), "turning the mode on keeps the order");
 
     // Tags dropped above Details.
     r.drop_on(Tags, Some(Info));
@@ -120,7 +131,7 @@ fn dropping_a_section_reorders_the_pane_and_the_order_survives_a_restart(cx: &mu
     assert_eq!(r.drawn(), vec![Tags, Abstract, Notes, Attachments, Collections, Related, Info]);
 
     // The order is saved: the next start reads it back.
-    assert_eq!(r.order_after_restart(), r.drawn());
+    assert_eq!(without_agent_files(r.order_after_restart()), r.drawn());
 
     // Leaving the mode keeps the new order.
     r.state.update(r.cx, |s, cx| {
@@ -143,7 +154,7 @@ fn move_up_and_move_down_choices_reorder_without_dragging(cx: &mut TestAppContex
     assert_eq!(*r.drawn().last().unwrap(), Related);
     r.menu_move(Related, SectionMove::Up);
     assert_eq!(r.drawn(), vec![Abstract, Info, Notes, Attachments, Collections, Related, Tags]);
-    assert_eq!(r.order_after_restart(), r.drawn());
+    assert_eq!(without_agent_files(r.order_after_restart()), r.drawn());
 }
 
 #[gpui::test]
@@ -151,12 +162,12 @@ fn resetting_puts_the_sections_back_in_the_default_order(cx: &mut TestAppContext
     let mut r = rig(cx);
     r.drop_on(Related, Some(Info));
     r.drop_on(Notes, None);
-    assert_ne!(r.drawn(), ItemSection::DEFAULT_ORDER.to_vec());
+    assert_ne!(r.drawn(), default_sections());
     assert_ne!(r.order_after_restart(), ItemSection::DEFAULT_ORDER.to_vec());
 
     r.state.update(r.cx, |s, cx| s.reset_item_section_order(cx));
     r.settle();
-    assert_eq!(r.drawn(), ItemSection::DEFAULT_ORDER.to_vec());
+    assert_eq!(r.drawn(), default_sections());
     assert_eq!(r.order_after_restart(), ItemSection::DEFAULT_ORDER.to_vec());
 }
 
@@ -223,4 +234,84 @@ fn sections_shown_elsewhere_are_not_drawn_and_are_skipped_when_stepping(cx: &mut
     assert_eq!(saved.len(), ItemSection::DEFAULT_ORDER.len());
     let pos = |s: ItemSection| saved.iter().position(|x| *x == s).unwrap();
     assert!(pos(Abstract) + 1 == pos(Tags), "Abstract sits right before Tags");
+}
+
+#[gpui::test]
+fn agent_files_have_a_section_of_their_own_until_the_user_switches_it_off(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let add = |r: &mut Rig, name: &str, title: &str| {
+        let data = serde_json::json!({
+            "itemType": "attachment", "parentItem": seed_keys::ITEM_LANCET, "linkMode": "linked_file",
+            "title": title, "filename": name, "contentType": "text/markdown",
+        });
+        r.state.update(r.cx, |s, _| {
+            let made = create_item(s.db(), data.as_object().unwrap(), Some(s.library_id), CreateItemOptions::default());
+            made.unwrap().data["key"].as_str().unwrap().to_owned()
+        })
+    };
+    let notes = add(&mut r, "AGENTS-methods.md", "Open questions");
+    let other = add(&mut r, "readme.md", "AGENTS.md");
+    r.state.update(r.cx, |s, cx| s.select_item(seed_keys::ITEM_NEJM.to_owned(), 1, false, false, cx));
+    r.settle();
+    r.select_first_item();
+    let shows = |r: &mut Rig, key: &str| {
+        let card: &'static str = format!("ip-att-more-{key}").leak();
+        r.cx.debug_bounds(card).is_some()
+    };
+
+    let files = |r: &Rig, section: ItemSection| {
+        r.cx.read(|cx| r.view.read(cx).test_files_of(section, cx))
+    };
+    let mut with_agent_files = default_sections();
+    with_agent_files.insert(4, AgentFiles);
+    assert_eq!(r.drawn(), with_agent_files);
+    assert_eq!(files(&r, AgentFiles), [notes.clone()], "the file name counts, not the title");
+    assert!(files(&r, Attachments).contains(&other) && !files(&r, Attachments).contains(&notes));
+
+    // Going to the file opens the section that shows it.
+    r.state.update(r.cx, |s, cx| {
+        s.set_itempane_section_collapsed("agent-files", true);
+        s.pending_section_jump = Some((seed_keys::ITEM_LANCET.to_owned(), "attachments".to_owned()));
+        s.pending_attachment_jump = Some(notes.clone());
+        cx.notify();
+    });
+    r.settle();
+    r.settle();
+    let active = r.cx.read(|cx| r.state.read(cx).active_itempane_section.clone());
+    assert_eq!(active, "agent-files");
+    assert!(shows(&mut r, &notes));
+
+    // Its heading stays in view, because it is the first file there.
+    assert_eq!(r.cx.read(|cx| r.view.read(cx).test_held_attachment()), None);
+
+    // The tabs show their names only where all of them fit, which takes more room with one tab more.
+    r.cx.simulate_resize(gpui::size(gpui::px(540.), gpui::px(900.)));
+    r.settle();
+    let names_shown = |r: &Rig| {
+        let tabs = r.cx.read(|cx| r.view.read(cx).test_rendered_tab_labels());
+        tabs.iter().all(|(_, name)| name.is_some())
+    };
+    assert!(!names_shown(&r));
+
+    // An item without agent files has no such section.
+    r.state.update(r.cx, |s, cx| s.select_item(seed_keys::ITEM_NEJM.to_owned(), 1, false, false, cx));
+    r.settle();
+    assert_eq!(r.drawn(), default_sections());
+    assert!(names_shown(&r));
+
+    // Moving the attachments there takes the agent files along.
+    r.menu_move(Attachments, SectionMove::Down);
+    r.select_first_item();
+    assert_eq!(r.drawn(), vec![Info, Abstract, Notes, Collections, Attachments, AgentFiles, Tags, Related]);
+    r.state.update(r.cx, |s, cx| s.reset_item_section_order(cx));
+
+    r.state.update(r.cx, |s, cx| {
+        s.agent_files_section = false;
+        s.save_prefs_now();
+        cx.notify();
+    });
+    r.settle();
+    assert_eq!(r.drawn(), default_sections(), "at once");
+    assert!(files(&r, Attachments).contains(&notes) && files(&r, AgentFiles).is_empty());
+    assert!(!open_state(&r.fixture).agent_files_section, "saved");
 }

@@ -2709,13 +2709,7 @@ pub fn render_attachments_section(
     let parent_key = data_str(detail, "key").to_owned();
     let parent_title = data_str(detail, "title").to_owned();
     let is_standalone_att = data_str(detail, "itemType") == "attachment";
-    let mut atts: Vec<ChildSummary> = detail
-        .children
-        .iter()
-        .filter(|c| c.item_type == "attachment")
-        .cloned()
-        .collect();
-    zn_ui_state::attachment_kind::put_main_file_first(&mut atts);
+    let atts = files_of(view, detail, ItemSection::Attachments, cx);
     let count = atts.len() as i64;
     let attach_form = view.attach_form;
     let is_demo = view.state.read(cx).is_demo;
@@ -3026,23 +3020,66 @@ pub fn render_attachments_section(
                 return body;
             }
 
-            // One card for each attachment. The first few files are shown with a preview.
-            let mut files = 0;
-            for att in &atts {
-                let is_file = att.link_mode.as_deref() != Some("linked_url");
-                files += usize::from(is_file);
-                body = body.child(crate::previews::render_attachment_card(
-                    view,
-                    att,
-                    is_file && files <= crate::previews::MAX_PREVIEWS,
-                    (&parent_key, &parent_title),
-                    theme,
-                    cx,
-                ));
-            }
-            body
+            body.children(render_attachment_cards(view, &atts, (&parent_key, &parent_title), theme, cx))
         },
     )
+}
+
+/// The files of the item that this section shows, the main file first.
+pub(crate) fn files_of(
+    view: &ItemPaneView,
+    detail: &ItemDetail,
+    section: ItemSection,
+    cx: &gpui::App,
+) -> Vec<ChildSummary> {
+    let state = view.state.read(cx);
+    let mut files: Vec<ChildSummary> = detail
+        .children
+        .iter()
+        .filter(|c| c.item_type == "attachment")
+        .filter(|c| state.is_shown_as_agent_file(c) == (section == ItemSection::AgentFiles))
+        .cloned()
+        .collect();
+    zn_ui_state::attachment_kind::put_main_file_first(&mut files);
+    files
+}
+
+/// One card for each attachment. The first few files are shown with a preview.
+fn render_attachment_cards(
+    view: &ItemPaneView,
+    atts: &[ChildSummary],
+    parent: (&str, &str),
+    theme: &ThemeTokens,
+    cx: &mut Context<ItemPaneView>,
+) -> Vec<gpui::AnyElement> {
+    let mut files = 0;
+    let mut cards = Vec::with_capacity(atts.len());
+    for att in atts {
+        let is_file = att.link_mode.as_deref() != Some("linked_url");
+        files += usize::from(is_file);
+        let preview = is_file && files <= crate::previews::MAX_PREVIEWS;
+        cards.push(crate::previews::render_attachment_card(view, att, preview, parent, theme, cx).into_any_element());
+    }
+    cards
+}
+
+/// The files in which assistants keep their notes. The user makes no new ones here.
+pub fn render_agent_files_section(
+    view: &ItemPaneView,
+    detail: &ItemDetail,
+    theme: &ThemeTokens,
+    cx: &mut Context<ItemPaneView>,
+) -> Div {
+    let (key, title) = (data_str(detail, "key"), data_str(detail, "title"));
+    let files = files_of(view, detail, ItemSection::AgentFiles, cx);
+    let (section, count) = (ItemSection::AgentFiles, Some(files.len() as i64));
+    render_section_frame(view, section.id(), section.label(), section.icon(), count, false, None, theme, cx, |cx| {
+        let body = div().flex().flex_col().w_full().gap(px(8.));
+        if files.is_empty() {
+            return body.child(render_empty_hint("No agent files", theme));
+        }
+        body.children(render_attachment_cards(view, &files, (key, title), theme, cx))
+    })
 }
 
 // ---------------------------------------------------------------------------

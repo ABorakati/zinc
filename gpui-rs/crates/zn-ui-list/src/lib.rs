@@ -2710,7 +2710,6 @@ pub(crate) fn select_child_in_state(
     } else {
         st.editing_note_key = None;
         if st.right_open {
-            st.set_itempane_section_collapsed("attachments", false);
             st.pending_section_jump = Some((parent_key.to_owned(), "attachments".into()));
             st.pending_attachment_jump = Some(child_key.to_owned());
         }

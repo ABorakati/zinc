@@ -59,7 +59,7 @@ use crate::header::{
     pane_vertical_scrollbar, render_header, render_header_splitter, render_section_tabs,
 };
 use crate::sections::{
-    render_abstract_section, render_attachments_section, render_collections_section,
+    render_abstract_section, render_agent_files_section, render_attachments_section, render_collections_section,
     render_info_section, render_notes_section, render_plugin_sections, render_related_section,
     render_tags_section,
 };
@@ -1669,13 +1669,11 @@ impl ItemPaneView {
     /// Hold the card of an attachment at the top, after its section was brought there. For the first attachment the
     /// section stays at the top, with its heading and buttons.
     fn hold_attachment(&mut self, key: String, cx: &gpui::App) {
-        let mut atts: Vec<_> = {
-            let s = self.state.read(cx);
-            let children = s.selected_detail.iter().flat_map(|d| &d.children);
-            children.filter(|c| c.item_type == "attachment").cloned().collect()
-        };
-        zn_ui_state::attachment_kind::put_main_file_first(&mut atts);
-        let later = atts.iter().skip(1).any(|a| a.key == key);
+        let detail = self.state.read(cx).selected_detail.as_ref();
+        let later = [ItemSection::Attachments, ItemSection::AgentFiles].iter().any(|section| {
+            let files = detail.map(|d| sections::files_of(self, d, *section, cx)).unwrap_or_default();
+            files.iter().skip(1).any(|a| a.key == key)
+        });
         if later {
             self.body_tail_space.set(self.pane_size.get().1);
         }
@@ -1755,9 +1753,14 @@ impl ItemPaneView {
     fn open_pending_section_jump(&mut self, cx: &mut Context<Self>) {
         let (key, section_id, shown, selected) = {
             let s = self.state.read(cx);
-            let Some((key, section_id)) = s.pending_section_jump.clone() else {
+            let Some((key, mut section_id)) = s.pending_section_jump.clone() else {
                 return;
             };
+            let file = s.selected_detail.as_ref().zip(s.pending_attachment_jump.as_ref());
+            let file = file.and_then(|(d, file)| d.children.iter().find(|c| c.key == *file));
+            if section_id == ItemSection::Attachments.id() && file.is_some_and(|file| s.is_shown_as_agent_file(file)) {
+                section_id = ItemSection::AgentFiles.id().to_owned();
+            }
             let target_section = ItemSection::parse(&section_id);
             let here = match (self.only_section, target_section) {
                 (Some(only), Some(target)) => only == target,
@@ -1785,7 +1788,9 @@ impl ItemPaneView {
         }
         let attachment = self.state.update(cx, |s, _| {
             s.pending_section_jump = None;
-            s.pending_attachment_jump.take().filter(|_| section_id == ItemSection::Attachments.id())
+            s.pending_attachment_jump.take().filter(|_| {
+                [ItemSection::Attachments, ItemSection::AgentFiles].iter().any(|s| s.id() == section_id)
+            })
         });
         if self.only_section.is_none() {
             self.jump_to_section(&section_id, cx);
@@ -2912,11 +2917,15 @@ impl ItemPaneView {
                 render_abstract_section(self, detail, theme, cx).into_any_element()
             }
             ItemSection::Notes => render_notes_section(self, detail, theme, cx).into_any_element(),
-            ItemSection::Attachments => {
+            ItemSection::Attachments | ItemSection::AgentFiles => {
                 if !self.state.read(cx).collapsed_itempane_sections.contains(section.id()) {
-                    self.ensure_attachment_previews(detail, cx);
+                    self.ensure_attachment_previews(detail, section, cx);
                 }
-                render_attachments_section(self, detail, theme, cx).into_any_element()
+                if section == ItemSection::AgentFiles {
+                    render_agent_files_section(self, detail, theme, cx).into_any_element()
+                } else {
+                    render_attachments_section(self, detail, theme, cx).into_any_element()
+                }
             }
             ItemSection::Collections => {
                 render_collections_section(self, detail, theme, cx).into_any_element()
@@ -3538,6 +3547,7 @@ struct ItemPaneObserveSnapshot {
     dragging_section: Option<ItemSection>,
     detached_sections: Vec<ItemSection>,
     item_section_order: Vec<ItemSection>,
+    agent_files_section: bool,
     itempane_header_mode: ItemPaneHeaderMode,
     active_itempane_section: String,
     collapsed_sections_len: usize,
@@ -3705,6 +3715,7 @@ impl ItemPaneObserveSnapshot {
             dragging_section: st.dragging_section,
             detached_sections: st.detached_sections.clone(),
             item_section_order: st.item_section_order.clone(),
+            agent_files_section: st.agent_files_section,
             itempane_header_mode: st.itempane_header_mode,
             active_itempane_section: st.active_itempane_section.clone(),
             collapsed_sections_len: st.collapsed_itempane_sections.len(),
@@ -3811,6 +3822,7 @@ fn hash_item_detail(det: &zn_ui_state::ItemDetail) -> u64 {
         c.link_mode.hash(&mut h);
         c.has_file.hash(&mut h);
         c.annotation_count.hash(&mut h);
+        c.agent_file.hash(&mut h);
     }
     det.collections.hash(&mut h);
     det.tags.len().hash(&mut h);

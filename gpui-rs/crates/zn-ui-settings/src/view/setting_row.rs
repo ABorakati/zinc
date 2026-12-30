@@ -4,7 +4,8 @@
 use zn_ui_state::BaseDirMode;
 use zn_engine_ctl::ai_skill::AiSkill;
 use zn_engine_ctl::terminal_command::TerminalCommand;
-use zn_ui_state::{CardDensity, CardTileMode, PdfOpenWith, SidebarSection, SyncConflictChoice};
+use zn_ui_state::{CardDensity, CardTileMode, ItemSection, PdfOpenWith, SidebarSection, SyncConflictChoice};
+use zn_ui_state::item_sections::SectionDestination;
 
 use crate::controls::{choice_dropdown, choice_dropdown_list, choice_dropdown_str, setting_row_block};
 
@@ -3257,6 +3258,21 @@ impl SettingsView {
                 theme,
                 cx,
             ),
+            "integrations.agent_files_section" => {
+                let ctrl = toggle_switch("settings-agent-files-section", snap.agent_files_section, theme)
+                    .on_click(move |_ev, _window, cx| {
+                        state.update(cx, |s, cx| {
+                            s.agent_files_section = !s.agent_files_section;
+                            if !s.agent_files_section && s.detached_sections.contains(&ItemSection::AgentFiles) {
+                                s.request_section_move(ItemSection::AgentFiles, SectionDestination::ItemPane, cx);
+                            }
+                            s.save_prefs_now();
+                            cx.notify();
+                        });
+                    })
+                    .into_any_element();
+                setting_row(meta.label, meta.description, last, ctrl, theme)
+            }
             "integrations.terminal_command" => {
                 let ctrl = terminal_command_control(
                     snap.terminal_command,

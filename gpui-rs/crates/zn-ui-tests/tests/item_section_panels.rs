@@ -101,6 +101,11 @@ impl Rig<'_> {
     }
 }
 
+/// The sections of an item without agent files.
+fn default_sections() -> Vec<ItemSection> {
+    ItemSection::DEFAULT_ORDER.into_iter().filter(|s| *s != ItemSection::AgentFiles).collect()
+}
+
 fn default_layout() -> Vec<Vec<Vec<PaneSlot>>> {
     vec![
         vec![vec![PaneSlot::Sidebar]],
@@ -114,7 +119,7 @@ fn a_section_dropped_below_the_item_list_becomes_a_panel_of_its_own(cx: &mut Tes
     let mut r = rig(cx);
     r.app_update(|a, cx| a.test_set_layout_edit(true, cx));
     assert_eq!(r.layout(), default_layout());
-    assert_eq!(r.in_item_pane(), ItemSection::DEFAULT_ORDER.to_vec());
+    assert_eq!(r.in_item_pane(), default_sections());
     assert!(r.panel(Abstract).is_none());
 
     r.drop_below_item_list(Abstract);
@@ -257,7 +262,7 @@ fn resetting_the_layout_puts_every_section_back_in_the_default_order(cx: &mut Te
     r.app_update(|a, cx| a.test_reset_layout(cx));
     assert_eq!(r.layout(), default_layout());
     assert!(r.panel(Abstract).is_none() && r.panel(Notes).is_none());
-    assert_eq!(r.in_item_pane(), ItemSection::DEFAULT_ORDER.to_vec());
+    assert_eq!(r.in_item_pane(), default_sections());
 
     // The reset is saved too.
     let state2 = cx_state(&mut r);

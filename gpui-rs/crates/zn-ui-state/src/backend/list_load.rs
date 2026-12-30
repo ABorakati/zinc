@@ -7,6 +7,7 @@
 //! counter.
 
 use zn_base::traits::SqlValue;
+use zn_db::db::attachments::{FILE_NAME_COLUMN, is_agent_file, row_file_name};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_db::db::attachments::resolve_stored_path_with_base;
 #[cfg(not(target_arch = "wasm32"))]
@@ -534,19 +535,19 @@ pub fn load_children_for_parents(
         }
     }
 
-    const SQL: &str = "SELECT i.parent_key, i.key, i.item_type, i.title, a.content_type, a.link_mode, a.path,
+    let sql = format!("SELECT i.parent_key, i.key, i.item_type, i.title, a.content_type, a.link_mode, a.path, {FILE_NAME_COLUMN},
             (SELECT count(*) FROM annotations an WHERE an.attachment_key = i.key) AS ann_count
          FROM json_each(?) j
          CROSS JOIN items i ON i.parent_key = j.value
          LEFT JOIN attachments a ON a.item_key = i.key
          WHERE i.item_type IN ('attachment', 'note') AND i.deleted = 0
-         ORDER BY i.parent_key, i.date_added, i.key";
+         ORDER BY i.parent_key, i.date_added, i.key");
 
     for chunk in unique.chunks(CHILDREN_BULK_CHUNK_SIZE) {
         let Ok(keys_json) = serde_json::to_string(chunk) else {
             continue;
         };
-        let Ok(rows) = db.query_rows(SQL, &[SqlValue::Text(keys_json)]) else {
+        let Ok(rows) = db.query_rows(&sql, &[SqlValue::Text(keys_json)]) else {
             continue;
         };
         for row in rows {
@@ -575,6 +576,7 @@ pub fn load_children_for_parents(
                 link_mode: row.get_str("link_mode").map(str::to_owned),
                 has_file,
                 annotation_count: row.get_i64("ann_count").unwrap_or(0),
+                agent_file: is_agent_file(row_file_name(&row)),
             };
             out.entry(parent_key.to_owned()).or_default().push(child);
         }

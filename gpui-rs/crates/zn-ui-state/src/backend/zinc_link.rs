@@ -375,7 +375,6 @@ impl AppState {
         }
         self.right_open = true;
         let section = if item_type == "note" { "notes" } else { "attachments" };
-        self.set_itempane_section_collapsed(section, false);
         self.pending_section_jump = Some((root, section.into()));
         if item_type == "note" {
             self.editing_note_key = Some(child);

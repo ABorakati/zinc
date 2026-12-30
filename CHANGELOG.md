@@ -17,6 +17,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **OpenCode and Oh My Pi in AI Chat:** they are now listed like Claude Code and Codex when Zinc finds them on your computer. Zinc starts them so that they ask before they change files or run commands. If you added OpenCode before, from the list or by its command, it stays as it was.
 - **Ready-made prompts from plugins in AI Chat:** plugins can bring prompts, which you find in a menu at the message box. Picking one adds its text to your message, and you send it yourself. For plugin authors, the new guide *Prompts for AI Chat* shows how.
 - **Assistants can keep notes in a file (#121, @alberti42):** an assistant that uses Zinc's tools can now create a file, `AGENTS.md`, in a collection or on a paper. It writes down there what it learned, and finds it again in the next conversation. Zinc shows the file as **AI notes**. In a group library, AI Chat asks you, because everyone in the group gets the file. See [AI notes](https://aborakati.github.io/zinc/user-guide/mcp/#ai-notes).
+- **A section for agent files (#122, @alberti42):** the item pane shows the files in which assistants keep their notes in a section of their own, **Agent files**, below the attachments. To see them among the other attachments, turn off **Settings > AI > Show agent files in their own section**.
 
 ### Changed
 
