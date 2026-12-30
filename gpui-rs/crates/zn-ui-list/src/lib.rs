@@ -1,3 +1,4 @@
+mod a11y;
 mod card_thumbs;
 mod cards;
 mod drag;

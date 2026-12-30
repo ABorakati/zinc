@@ -4047,7 +4047,8 @@ impl ZincApp {
                     .truncate()
                     .text_size(px(11. * theme.scale))
                     .text_color(theme.muted_foreground)
-                    .child(count_text),
+                    // With an id, screen readers get this text too.
+                    .child(gpui::Text::new("status-item-count".into(), count_text.into())),
             )
             // Right: Integrations status, active Sync state, Notifications, Customize Layout, Shortcut Help (?)
             .child(

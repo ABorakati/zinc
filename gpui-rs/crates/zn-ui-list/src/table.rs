@@ -23,6 +23,7 @@ use zn_ui_theme::{
     list_checkbox, mix_hsla, parse_hex_color, stretch_layer, with_alpha,
 };
 
+use crate::a11y::{RowClick, row_name};
 use crate::ItemsPaneView;
 use crate::drag::{DragGhostView, MultiDragArm, build_row_drag_payload};
 use crate::groups::{
@@ -1354,8 +1355,8 @@ pub(crate) fn render_table_view(
         let list = uniform_list(
             "items-table-list",
             row_count,
-            cx.processor(|this, range: Range<usize>, _window, cx| {
-                render_table_range(this, range, cx)
+            cx.processor(|this, range: Range<usize>, window, cx| {
+                render_table_range(this, range, window.is_a11y_active(), cx)
             }),
         )
         .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
@@ -1472,6 +1473,7 @@ fn request_plugin_cells(
 fn render_table_range(
     this: &mut ItemsPaneView,
     range: Range<usize>,
+    a11y: bool,
     cx: &mut Context<ItemsPaneView>,
 ) -> Vec<gpui::AnyElement> {
     request_plugin_cells(this, &range, cx);
@@ -1522,6 +1524,7 @@ fn render_table_range(
                         total_width,
                         &this.focus_handle,
                         &this.selected_child,
+                        a11y,
                         &theme,
                     )
                     .into_any_element()
@@ -1547,6 +1550,7 @@ fn render_table_range(
                 st.show_list_checkboxes,
                 &this.focus_handle,
                 &this.selected_child,
+                a11y,
                 &theme,
             )
             .into_any_element(),
@@ -2039,6 +2043,7 @@ fn render_table_row(
     total_width: f32,
     focus_handle: &FocusHandle,
     selected_child: &Rc<RefCell<Option<(String, String)>>>,
+    a11y: bool,
     theme: &ThemeTokens,
 ) -> impl IntoElement + use<> {
     let key = item.key.clone();
@@ -2078,7 +2083,7 @@ fn render_table_row(
     let mut row = div()
         .id(("table-row", row_idx))
         .role(Role::Row)
-        .aria_label(title_str.clone())
+        .when(a11y, |d| d.aria_label(row_name(item, &title_str)))
         .debug_selector(move || format!("table-row-{item_index}"))
         .aria_selected(selected)
         .when(has_children, |d| d.aria_expanded(expanded))
@@ -2147,7 +2152,7 @@ fn render_table_row(
         } else {
             ClickTiming::Press
         })
-        .on_click(move |ev: &ClickEvent, window: &mut Window, cx: &mut App| {
+        .on_row_click(a11y, move |ev: &ClickEvent, window: &mut Window, cx: &mut App| {
             drag_arm_click.clear_pressed();
             *sel_child_click.borrow_mut() = None;
             focus_click.focus(window, cx);
@@ -2573,6 +2578,7 @@ fn render_table_child_row(
     show_checkboxes: bool,
     focus_handle: &FocusHandle,
     selected_child: &Rc<RefCell<Option<(String, String)>>>,
+    a11y: bool,
     theme: &ThemeTokens,
 ) -> impl IntoElement + use<> {
     let (ic_name, ic_color) = child_look(child, theme);
@@ -2599,10 +2605,12 @@ fn render_table_child_row(
         .id(("table-child-row", row_idx))
         .debug_selector(|| "table-child-row".into())
         .role(Role::Row)
-        .aria_label(format!(
-            "{label}, {}",
-            if is_attachment { "Attachment" } else { "Note" }
-        ))
+        .when(a11y, |d| {
+            d.aria_label(format!(
+                "{label}, {}",
+                if is_attachment { "Attachment" } else { "Note" }
+            ))
+        })
         .aria_selected(child_selected)
         .when(child_selected, |d| d.aria_active_descendant())
         .relative()
@@ -2630,7 +2638,7 @@ fn render_table_child_row(
             )
         })
         .when(!child_selected, |d| d.hover(move |s| s.bg(hover_bg)))
-        .on_click(move |ev: &ClickEvent, window: &mut Window, cx: &mut App| {
+        .on_row_click(a11y, move |ev: &ClickEvent, window: &mut Window, cx: &mut App| {
             focus_c.focus(window, cx);
             *sel_child_c.borrow_mut() = Some((p_key.clone(), child_key.clone()));
             state_c.update(cx, |st, cx| {

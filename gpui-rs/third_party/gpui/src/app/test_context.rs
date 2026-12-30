@@ -1064,6 +1064,19 @@ impl VisualTestContext {
         self.update(|window, _| window.rendered_frame.debug_bounds.get(selector).copied())
     }
 
+    /// Simulates a screen reader asking for `action` on the node with this AccessKit id, the
+    /// `accesskit_id` of [`Window::debug_a11y_tree_json`].
+    pub fn simulate_accessibility_action(&mut self, node_id: u64, action: crate::AccessibleAction) {
+        self.test_window(self.window)
+            .simulate_accessibility_action(accesskit::ActionRequest {
+                action,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: accesskit::NodeId(node_id),
+                data: None,
+            });
+        self.background_executor.run_until_parked();
+    }
+
     /// Simulates a screen reader connecting to this window.
     pub fn simulate_accessibility_activation(&mut self) {
         self.test_window(self.window)

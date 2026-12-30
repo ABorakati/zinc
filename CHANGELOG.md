@@ -29,6 +29,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Double-click in text fields (#116, @MDrueke):** a double-click on a word in the search box, or in any other text field, now selects the word, and a triple-click selects the whole line. Before, both only moved the cursor.
 - **No more thin line through the text of a PDF:** at some zoom levels, a line one pixel high or wide could cut through the letters where two parts of an enlarged page meet.
 - **Screen readers on Linux know where Zinc is:** under X11, Zinc did not tell accessibility tools where its window was, so they could not click its buttons or point at them.
+- **Screen readers say more about your papers:** a paper in the item list is now read with its title, authors and year, not only its title, and the count at the bottom of the window is read too. Clicking a paper from a screen reader or another accessibility tool now works when the paper is only partly in view.
 
 ## [0.9.6] - 2026-12-30
 

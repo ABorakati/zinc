@@ -21,6 +21,7 @@ use zn_ui_theme::{
     pressable, stretch_layer, with_alpha, ScrollEdges, ThemeTokens, WhenExt,
 };
 
+use crate::a11y::{row_name, RowClick};
 use crate::card_thumbs::{render_card_tile, resolve_card_tile, CardTile};
 use crate::drag::{build_row_drag_payload, DragGhostView, MultiDragArm};
 use crate::groups::{
@@ -2138,10 +2139,11 @@ pub(crate) fn render_cards_view(
     let wheel = elastic_listener(&this.elastic, move || card_list_edges(&edge_state));
     let entity = cx.entity().clone();
     let row_theme = std::rc::Rc::new(theme.clone());
-    let vlist = list(list_state, move |row_idx, _window, cx| {
+    let vlist = list(list_state, move |row_idx, window, cx| {
         let row_theme = row_theme.clone();
+        let a11y = window.is_a11y_active();
         entity.update(cx, |this, cx| {
-            let row = render_card_list_row(this, row_idx, all_selected, &row_theme, cx);
+            let row = render_card_list_row(this, row_idx, all_selected, a11y, &row_theme, cx);
             #[cfg(not(target_arch = "wasm32"))]
             let row = {
                 let paper_key = match this.card_rows.get(row_idx) {
@@ -2210,6 +2212,7 @@ fn render_card_list_row(
     this: &mut ItemsPaneView,
     row_idx: usize,
     all_selected: bool,
+    a11y: bool,
     theme: &ThemeTokens,
     cx: &mut Context<ItemsPaneView>,
 ) -> AnyElement {
@@ -2222,7 +2225,7 @@ fn render_card_list_row(
         None => return div().into_any_element(),
     };
     if let Some((item_index, expanded)) = item_row {
-        return render_card_item_row(this, row_idx, item_index, expanded, all_selected, theme, cx);
+        return render_card_item_row(this, row_idx, item_index, expanded, all_selected, a11y, theme, cx);
     }
 
     let compact = this.state.read(cx).card_view_config().density == CardDensity::Compact;
@@ -2239,6 +2242,7 @@ fn render_card_list_row(
             *count,
             group_key,
             *collapsed,
+            a11y,
             theme,
         )
         .into_any_element(),
@@ -2260,6 +2264,7 @@ fn render_card_list_row(
             crate::scrollbar::card_child_height(compact, theme.scale),
             &this.focus_handle,
             &this.selected_child,
+            a11y,
             theme,
         )
         .into_any_element(),
@@ -2269,12 +2274,14 @@ fn render_card_list_row(
 
 /// One card row. The tile's thumbnail or favicon is requested first (that needs the view
 /// mutably), then the card is drawn from the state.
+#[expect(clippy::too_many_arguments, reason = "the row's place in the list and what the pane decided for the frame")]
 fn render_card_item_row(
     this: &mut ItemsPaneView,
     row_idx: usize,
     item_index: usize,
     expanded: bool,
     all_selected: bool,
+    a11y: bool,
     theme: &ThemeTokens,
     cx: &mut Context<ItemsPaneView>,
 ) -> AnyElement {
@@ -2362,12 +2369,14 @@ fn render_card_item_row(
         theme,
         card_width: this.card_pane_width.get(),
         all_selected,
+        a11y,
         drag_arm: &this.scrollbar.drag_arm,
         selected_child: &this.selected_child,
     };
     render_card_row(&ctx, item, item_index, row_idx, expanded, webpage, tile_el)
 }
 
+#[expect(clippy::too_many_arguments, reason = "plain values of one heading")]
 fn render_group_header(
     state: &Entity<AppState>,
     row_idx: usize,
@@ -2375,6 +2384,7 @@ fn render_group_header(
     count: i64,
     group_key: &str,
     collapsed: bool,
+    a11y: bool,
     theme: &ThemeTokens,
 ) -> impl IntoElement + use<> {
     let state_c = state.clone();
@@ -2397,7 +2407,7 @@ fn render_group_header(
                 .id(("card-group-hdr", row_idx))
                 .role(Role::Heading)
                 .aria_level(3)
-                .aria_label(format!("{label} ({count})"))
+                .when(a11y, |d| d.aria_label(format!("{label} ({count})")))
                 .aria_expanded(!collapsed)
                 .relative()
                 .flex()
@@ -2481,6 +2491,8 @@ struct CardRowCtx<'a> {
     /// Measured width of the list rows (0 until the first layout).
     card_width: f32,
     all_selected: bool,
+    /// Something reads the accessibility tree, so rows need their names.
+    a11y: bool,
     drag_arm: &'a MultiDragArm,
     selected_child: &'a Rc<RefCell<Option<(String, String)>>>,
 }
@@ -2516,6 +2528,7 @@ fn render_card_row(
         theme,
         card_width,
         all_selected,
+        a11y,
         drag_arm,
         selected_child: _,
     } = *ctx;
@@ -2844,7 +2857,6 @@ fn render_card_row(
     // Card surface + click / double-click / right-click / drag handlers
     let state_click = state.clone();
     let key_click = key.clone();
-    let title_a11y = title_str.clone();
     let title_dbl = title_str;
     let focus_click = focus_handle.clone();
     let drag_arm_click = drag_arm.clone();
@@ -2867,7 +2879,7 @@ fn render_card_row(
         .id(("card-item", row_idx))
         .debug_selector(move || format!("card-surface-{row_idx}"))
         .role(Role::ListItem)
-        .aria_label(title_a11y)
+        .when(a11y, |d| d.aria_label(row_name(item, &title_dbl)))
         .aria_selected(selected)
         .when(has_children, |d| d.aria_expanded(expanded))
         .when(is_primary_active, |d| d.aria_active_descendant())
@@ -2937,7 +2949,7 @@ fn render_card_row(
         } else {
             ClickTiming::Press
         })
-        .on_click(move |ev: &ClickEvent, window: &mut Window, cx: &mut App| {
+        .on_row_click(a11y, move |ev: &ClickEvent, window: &mut Window, cx: &mut App| {
             drag_arm_click.clear_pressed();
             *sel_child_click.borrow_mut() = None;
             focus_click.focus(window, cx);
@@ -3741,6 +3753,7 @@ fn render_card_child_row(
     row_h: f32,
     focus_handle: &FocusHandle,
     selected_child: &Rc<RefCell<Option<(String, String)>>>,
+    a11y: bool,
     theme: &ThemeTokens,
 ) -> impl IntoElement + use<> {
     let (ic_name, ic_color) = child_look(child, theme);
@@ -3780,7 +3793,7 @@ fn render_card_child_row(
         .id(row_id)
         .debug_selector(|| "card-child-row".into())
         .role(Role::ListItem)
-        .aria_label(format!("{label}, {kind_subtitle}"))
+        .when(a11y, |d| d.aria_label(format!("{label}, {kind_subtitle}")))
         .aria_selected(child_selected)
         .when(child_selected, |d| d.aria_active_descendant())
         .flex()
@@ -3806,7 +3819,7 @@ fn render_card_child_row(
         .py(px(if compact { 4. } else { 7. }))
         .cursor_pointer()
         .when(!child_selected, |d| d.hover(move |s| s.bg(hover_bg)))
-        .on_click(move |ev: &ClickEvent, window: &mut Window, cx: &mut App| {
+        .on_row_click(a11y, move |ev: &ClickEvent, window: &mut Window, cx: &mut App| {
             focus_c.focus(window, cx);
             *sel_child_c.borrow_mut() = Some((p_key.clone(), child_key.clone()));
             state_c.update(cx, |st, cx| {
