@@ -6,20 +6,23 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
-### Added
-- **Previews that are there at once (#109, @alberti42):** when you stop at a paper, Zinc draws the first pages of the papers above and below it in the background, so their preview at the top of the item pane appears without a wait. On battery it does not, unless you choose **Always** under **Settings > Layout > Prepare nearby previews**.
+## [0.9.7] - 2026-12-30
 
-- **Answer an assistant's questions in AI Chat:** pick an option, tick several, type your own answer, or dismiss the question. Requests to use a tool now show every choice the assistant offers.
-- **Pictures in What's New:** the notes about a new version can now show what changed.
-- **Plugins can set "Date Added" (#92, @alberti42):** a plugin that you allow to change your library can set when an item was added, and the date syncs to zotero.org and Zotero. Zinc shows the main file of a paper first and its other attachments by this date, so a plugin can now sort them. The sample plugin **Attachment Order** shows how.
+### Added
+
 - **Group libraries sync with zotero.org (#102, @alberti42):** **Sync now** and the automatic sync now also bring your Zotero groups into Zinc, with their collections and files, and send your changes to the groups you may edit. They appear in the sidebar under **Group Libraries**. Before, only My Library was synced.
 - **Changes from zotero.org arrive within seconds (#104, @alberti42):** with **Sync automatically** on, zotero.org now tells Zinc when something changed on another computer or tablet, and Zinc syncs right away. Before, this could take up to 5 minutes.
+- **Answer an assistant's questions in AI Chat:** pick an option, tick several, type your own answer, or dismiss the question. Requests to use a tool now show every choice the assistant offers.
+- **Previews that are there at once (#109, @alberti42):** when you stop at a paper, Zinc draws the first pages of the papers above and below it in the background, so their preview at the top of the item pane appears without a wait. On battery it does not, unless you choose **Always** under **Settings > Layout > Prepare nearby previews**.
+- **Pictures in What's New:** the notes about a new version can now show what changed.
+- **Plugins can set "Date Added" (#92, @alberti42):** a plugin that you allow to change your library can set when an item was added, and the date syncs to zotero.org and Zotero. Zinc shows the main file of a paper first and its other attachments by this date, so a plugin can now sort them. The sample plugin **Attachment Order** shows how.
 
 ### Changed
-- **A wider item pane (#113, @alberti42):** in a large window, you can now drag the item pane to up to 60% of the window. Before, it stopped at 620 px. The list always keeps some room, and in a smaller window the item pane gets narrower by itself.
 
-- **Quicker start on a busy computer:** Zinc shows the window with your first items before it loads the rest of the library.
 - **Sync when you come back to Zinc (#103, @alberti42):** with **Sync automatically** on, Zinc now also syncs when you come back to it from another program, unless it synced less than a minute ago. So changes from another computer or your tablet arrive before you go on working. Before, this could take up to 5 minutes.
+- **Faster previews (#109, @alberti42):** when you select a single paper, Zinc draws its preview right away, and the item pane changes in one step together with it. Zinc still waits while you hold an arrow key.
+- **A wider item pane (#113, @alberti42):** in a large window, you can now drag the item pane to up to 60% of the window. Before, it stopped at 620 px. The list always keeps some room, and in a smaller window the item pane gets narrower by itself.
+- **Quicker start on a busy computer:** Zinc shows the window with your first items before it loads the rest of the library.
 
 ### Fixed
 
@@ -32,12 +35,14 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **New rights of your zotero.org key always reach your groups:** when a sync stopped at the wrong moment, a group could stay read-only, or stay open for changes, although the key had new rights.
 - **No column under the AI Chat:** with a section of the item pane in a column of its own, the chat could cover the columns at the right. Now they get narrower, and in a small window the item pane is hidden, as it is without such a column.
 - **Double-click in text fields (#116, @MDrueke):** a double-click on a word in the search box, or in any other text field, now selects the word, and a triple-click selects the whole line. Before, both only moved the cursor.
-- **No more thin line through the text of a PDF:** at some zoom levels, a line one pixel high or wide could cut through the letters where two parts of an enlarged page meet.
+- **No more thin line through the text of a PDF (#119, @MDrueke):** at some zoom levels, a line one pixel high or wide could cut through the letters where two parts of an enlarged page meet.
 - **Screen readers on Linux know where Zinc is:** under X11, Zinc did not tell accessibility tools where its window was, so they could not click its buttons or point at them.
 - **Screen readers say more about your papers:** a paper in the item list is now read with its title, authors and year, not only its title, and the count at the bottom of the window is read too. Clicking a paper from a screen reader or another accessibility tool now works when the paper is only partly in view.
 
-### Changed
-- **Faster previews (#109, @alberti42):** when you select a single paper, Zinc draws its preview right away, and the item pane changes in one step together with it. Zinc still waits while you hold an arrow key.
+### Contributors
+
+- **Andrea Alberti (@alberti42):** group libraries (#102), changes from zotero.org within seconds (#104), sync when you come back to Zinc (#103), previews that are there at once (#109), a wider item pane (#113), "Date Added" for plugins (#92), and reported that AI Chat did not find assistants on a Mac (#117).
+- **Moritz Drüke (@MDrueke):** double-click in text fields (#116), and no thin line through the text of a PDF (#119).
 
 ## [0.9.6] - 2026-12-30
 
@@ -1271,7 +1276,8 @@ The first start upgrades the library database to schema v3 (it adds the search i
 - Institution sign-in window (OpenAthens, Shibboleth, library proxy) for Find Full Text; a sign-in from the earlier Electrobun build is carried over.
 - Browser connector (native messaging) included in the installer.
 
-[unreleased]: https://github.com/ABorakati/zinc/compare/v0.9.6...HEAD
+[unreleased]: https://github.com/ABorakati/zinc/compare/v0.9.7...HEAD
+[0.9.7]: https://github.com/ABorakati/zinc/compare/v0.9.6...v0.9.7
 [0.9.6]: https://github.com/ABorakati/zinc/compare/v0.9.5...v0.9.6
 [0.9.5]: https://github.com/ABorakati/zinc/compare/v0.9.4...v0.9.5
 [0.9.4]: https://github.com/ABorakati/zinc/compare/v0.9.3...v0.9.4
