@@ -848,6 +848,7 @@ pub fn run_full_zotero_sync_with_progress(
     if files_access && cfg.files != FilesMode::Off && webdav_error.is_none() {
         let (too_large, server_lost) =
             run.sync_files(&my_library, webdav_files.as_ref(), can_upload, &mut attachments);
+        add_conflicts(USER_LIBRARY);
         files_too_large = too_large;
         if server_lost {
             if webdav_files.is_some() {
@@ -870,6 +871,7 @@ pub fn run_full_zotero_sync_with_progress(
             let upload = cfg.push && cfg.files == FilesMode::Sync && group.files_editable;
             let mut files = AttachmentSync::default();
             let (too_large, server_lost) = run.sync_files(library, None, upload, &mut files);
+            add_conflicts(group.id);
             files_too_large += too_large;
             attachments.add(files, &group.name);
             if server_lost {
@@ -997,9 +999,11 @@ fn load_sync_conflicts_since(db: &dyn SqlBackend, after_id: i64, library: i64) -
             .get_str("remote")
             .and_then(|s| serde_json::from_str(s).ok());
 
+        let item_library = library_of_item(db, &key).ok().flatten().unwrap_or(library);
+
         if let (Some(Value::Object(lmap)), Some(Value::Object(rmap))) = (&local_val, &remote_val) {
             if let Some(conflict) = detect_sync_conflict(&key, lmap, rmap) {
-                out.push(SyncConflict { library_id: Some(library), ..conflict });
+                out.push(SyncConflict { library_id: Some(item_library), ..conflict });
                 continue;
             }
         }
@@ -1036,7 +1040,7 @@ fn load_sync_conflicts_since(db: &dyn SqlBackend, after_id: i64, library: i64) -
         out.push(SyncConflict {
             id: format!("conflict:{key}"),
             item_key: key,
-            library_id: Some(library),
+            library_id: Some(item_library),
             title,
             local_modified,
             remote_modified,

@@ -1482,6 +1482,11 @@ impl WebSyncService {
             ));
         }
 
+        let prev_user = self.num(db, "web_user_id")?;
+        let prev_files = get_state(db, "web_files_access")?;
+        let prev_groups: Option<Value> = get_state(db, "web_groups_access")?
+            .and_then(|s| serde_json::from_str(&s).ok());
+
         self.key_store.set(key)?;
         set_state(db, "web_bound_user_id", Some(&uid.to_string()))?;
         set_state(db, "web_user_id", Some(&uid.to_string()))?;
@@ -1489,20 +1494,23 @@ impl WebSyncService {
         let user_access = info.access.as_ref().and_then(|a| a.user.as_ref());
         let can_write = user_access.and_then(|u| u.write).unwrap_or(false);
         let files_access = user_access.and_then(|u| u.files).unwrap_or(false);
+        let files_flag = if files_access { "1" } else { "0" };
         set_state(db, "web_can_write", Some(if can_write { "1" } else { "0" }))?;
-        set_state(
-            db,
-            "web_files_access",
-            Some(if files_access { "1" } else { "0" }),
-        )?;
-        let groups_json = info
+        set_state(db, "web_files_access", Some(files_flag))?;
+        let next_groups = info
             .access
             .as_ref()
             .and_then(|a| a.groups.as_ref())
-            .map(|g| serde_json::to_string(g).unwrap_or_else(|_| "{}".to_owned()))
-            .unwrap_or_else(|| "{}".to_owned());
+            .cloned()
+            .unwrap_or_else(|| Value::Object(Map::new()));
+        let groups_json = serde_json::to_string(&next_groups).unwrap_or_else(|_| "{}".to_owned());
         set_state(db, "web_groups_access", Some(&groups_json))?;
-        db.execute("UPDATE libraries SET group_version = 0 WHERE type = 'group'", &[])?;
+        if prev_user != Some(uid)
+            || prev_files.as_deref() != Some(files_flag)
+            || prev_groups.as_ref() != Some(&next_groups)
+        {
+            db.execute("UPDATE libraries SET group_version = 0 WHERE type = 'group'", &[])?;
+        }
         set_state(db, "web_error", None)?;
         self.status(db)
     }
@@ -2245,6 +2253,65 @@ mod tests {
         svc.run_download_job(&db, &NativeFs, &TooLarge);
         let job = svc.job.lock().unwrap().clone().unwrap();
         assert_eq!((job.total, job.failed, job.too_large), (3, 3, 3));
+    }
+
+    #[test]
+    fn set_key_resets_group_version_only_when_access_changes() {
+        use std::sync::atomic::AtomicBool;
+        struct KeyHttp {
+            write: AtomicBool,
+            full_fetches: AtomicUsize,
+        }
+        impl HttpBackend for KeyHttp {
+            fn send(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
+                if req.url.ends_with("/keys/current") {
+                    let w = self.write.load(Ordering::Relaxed);
+                    return Ok(HttpResponse {
+                        status: 200,
+                        headers: BTreeMap::new(),
+                        body: serde_json::to_vec(&json!({
+                            "userID": 42,
+                            "username": "tester",
+                            "access": {"user": {"library": true, "write": w, "files": true}, "groups": {"all": {"library": true, "write": w}}}
+                        }))
+                        .unwrap(),
+                    });
+                }
+                if req.url.contains("/groups?format=versions") {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        headers: BTreeMap::new(),
+                        body: serde_json::to_vec(&json!({"100": 5})).unwrap(),
+                    });
+                }
+                if req.url.contains("/groups?") {
+                    self.full_fetches.fetch_add(1, Ordering::Relaxed);
+                    return Ok(HttpResponse {
+                        status: 200,
+                        headers: BTreeMap::new(),
+                        body: serde_json::to_vec(&json!([{"id": 100, "version": 5, "data": {"id": 100, "version": 5, "name": "Lab", "owner": 42, "libraryEditing": "members", "fileEditing": "members"}}])).unwrap(),
+                    });
+                }
+                panic!("unexpected request: {}", req.url);
+            }
+        }
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let ks = Arc::new(MemoryKeyStore::new(None));
+        let svc = WebSyncService::new(&db, WebSyncOptions { key_store: Some(ks), ..Default::default() });
+        let http = KeyHttp { write: AtomicBool::new(true), full_fetches: AtomicUsize::new(0) };
+
+        svc.set_key(&db, &http, "k1").unwrap();
+        svc.discover_groups(&db, &http).unwrap();
+        assert_eq!(http.full_fetches.load(Ordering::Relaxed), 1);
+
+        svc.set_key(&db, &http, "k1").unwrap();
+        svc.discover_groups(&db, &http).unwrap();
+        assert_eq!(http.full_fetches.load(Ordering::Relaxed), 1);
+
+        http.write.store(false, Ordering::Relaxed);
+        svc.set_key(&db, &http, "k1").unwrap();
+        svc.discover_groups(&db, &http).unwrap();
+        assert_eq!(http.full_fetches.load(Ordering::Relaxed), 2);
     }
 
     #[test]

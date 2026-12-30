@@ -2372,6 +2372,55 @@ fn a_group_that_fails_does_not_stop_the_others() {
     assert!(item_library(&env.db, "ROPAPER1").is_some());
 }
 
+#[test]
+fn a_group_file_conflict_stays_in_the_group_and_is_reported_once() {
+    let env = with_groups("app-groups-file-conflict");
+    env.sync();
+    let lab = library_of_group(&env, LAB);
+    let file = attachment_path(&env.db, "LABFILE1").expect("group file downloaded");
+    fs::write(&file, b"local protocol edit").unwrap();
+    env.fake.with(|st| {
+        let g = &mut st.groups.get_mut(&LAB).unwrap().lib;
+        let remote = b"remote protocol edit";
+        g.put_file("LABFILE1", remote);
+        g.put_item(
+            "LABFILE1",
+            json!({
+                "itemType": "attachment", "parentItem": "LABPAPER", "linkMode": "imported_file",
+                "contentType": "text/plain", "filename": "protocol.txt", "title": "protocol.txt",
+                "md5": md5_bytes(remote)
+            }),
+        );
+    });
+    let summary = env.sync();
+    let [conflict] = &summary.conflicts[..] else {
+        panic!("expected exactly one conflict: {:?}", summary.conflicts);
+    };
+    assert_eq!((conflict.item_key.as_str(), conflict.library_id), ("LABFILE1", Some(lab)));
+    let outcome = resolve_conflict(&env.db, conflict, ConflictResolution::KeepBoth, None).unwrap();
+    assert_eq!(item_library(&env.db, &outcome.created_copy_key.unwrap()), Some(lab));
+}
+
+#[test]
+fn group_list_is_not_refetched_when_key_access_is_unchanged() {
+    let env = with_groups("app-groups-no-refetch");
+    let full_group_fetches = || {
+        env.fake
+            .log_since(0)
+            .into_iter()
+            .filter(|l| l.req.path == format!("/users/{USER_ID}/groups") && !l.req.query.contains_key("format"))
+            .count()
+    };
+    env.sync();
+    assert_eq!(full_group_fetches(), 1);
+    env.sync();
+    assert_eq!(full_group_fetches(), 1, "same key access should not refetch full group list");
+
+    env.fake.with(|st| st.can_write = false);
+    env.sync();
+    assert_eq!(full_group_fetches(), 2, "changed group access should refetch group list");
+}
+
 // =================================================================================================
 // Group libraries (through the engine below ServicesManager)
 // =================================================================================================
