@@ -1390,3 +1390,56 @@ fn pdf_thumbnails_sweep_and_rapid_page_jumps_coalesce_without_dropping_scroll(
         "jumping back to page 0 should return thumbnail sidebar near the top"
     );
 }
+
+/// `(left, top, right, bottom)` in device pixels of every full-size (512 px) page tile that the
+/// last frame painted. The pages of the test PDF are blank, so their tiles are plain rectangles.
+fn painted_page_tiles(r: &mut ReaderRig<'_>) -> Vec<[f32; 4]> {
+    r.cx.update(|window, _| {
+        window
+            .painted_quads()
+            .iter()
+            .map(|q| {
+                let b = q.bounds;
+                [b.left(), b.top(), b.right(), b.bottom()].map(|edge| edge.as_f32())
+            })
+            .filter(|[x0, y0, x1, y1]| {
+                (x1 - x0 - 512.0).abs() <= 2.0 && (y1 - y0 - 512.0).abs() <= 2.0
+            })
+            .collect()
+    })
+}
+
+/// A gap between two tiles shows the coarser page bitmap below them as a thin line through the text.
+#[gpui::test]
+fn pdf_page_tiles_meet_without_gaps_while_the_window_is_resized(cx: &mut TestAppContext) {
+    let mut r = open_multi_page_reader_at(cx, "tile-gaps", 1, 1340.0, 1000.0, 1.2);
+
+    for step in 0..24 {
+        let width = 1340.0 + step as f32;
+        r.cx.simulate_resize(size(px(width), px(1000.0)));
+
+        // The tiles are drawn on worker threads, so wait for them in real time.
+        let mut tiles = Vec::new();
+        for _ in 0..400 {
+            r.force_draw_frame();
+            tiles = painted_page_tiles(&mut r);
+            if tiles.len() >= 6 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            r.cx.executor().advance_clock(Duration::from_millis(16));
+        }
+        assert!(tiles.len() >= 6, "width {width}: only {} tiles painted", tiles.len());
+
+        for a in &tiles {
+            for b in &tiles {
+                if a[0] == b[0] && (b[1] - a[3]).abs() < 100.0 {
+                    assert_eq!(a[3], b[1], "width {width}: gap or overlap between tile rows");
+                }
+                if a[1] == b[1] && (b[0] - a[2]).abs() < 100.0 {
+                    assert_eq!(a[2], b[0], "width {width}: gap or overlap between tile columns");
+                }
+            }
+        }
+    }
+}
