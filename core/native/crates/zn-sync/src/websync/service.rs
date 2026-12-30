@@ -1486,17 +1486,10 @@ impl WebSyncService {
         let prev_files = get_state(db, "web_files_access")?;
         let prev_groups: Option<Value> = get_state(db, "web_groups_access")?
             .and_then(|s| serde_json::from_str(&s).ok());
-
-        self.key_store.set(key)?;
-        set_state(db, "web_bound_user_id", Some(&uid.to_string()))?;
-        set_state(db, "web_user_id", Some(&uid.to_string()))?;
-        set_state(db, "web_username", info.username.as_deref())?;
         let user_access = info.access.as_ref().and_then(|a| a.user.as_ref());
         let can_write = user_access.and_then(|u| u.write).unwrap_or(false);
         let files_access = user_access.and_then(|u| u.files).unwrap_or(false);
         let files_flag = if files_access { "1" } else { "0" };
-        set_state(db, "web_can_write", Some(if can_write { "1" } else { "0" }))?;
-        set_state(db, "web_files_access", Some(files_flag))?;
         let next_groups = info
             .access
             .as_ref()
@@ -1504,13 +1497,21 @@ impl WebSyncService {
             .cloned()
             .unwrap_or_else(|| Value::Object(Map::new()));
         let groups_json = serde_json::to_string(&next_groups).unwrap_or_else(|_| "{}".to_owned());
-        set_state(db, "web_groups_access", Some(&groups_json))?;
+
+        self.key_store.set(key)?;
+        // Before the new access is saved: a stop in between then resets the groups again next time.
         if prev_user != Some(uid)
             || prev_files.as_deref() != Some(files_flag)
             || prev_groups.as_ref() != Some(&next_groups)
         {
             db.execute("UPDATE libraries SET group_version = 0 WHERE type = 'group'", &[])?;
         }
+        set_state(db, "web_bound_user_id", Some(&uid.to_string()))?;
+        set_state(db, "web_user_id", Some(&uid.to_string()))?;
+        set_state(db, "web_username", info.username.as_deref())?;
+        set_state(db, "web_can_write", Some(if can_write { "1" } else { "0" }))?;
+        set_state(db, "web_files_access", Some(files_flag))?;
+        set_state(db, "web_groups_access", Some(&groups_json))?;
         set_state(db, "web_error", None)?;
         self.status(db)
     }

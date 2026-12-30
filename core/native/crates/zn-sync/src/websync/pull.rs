@@ -2428,8 +2428,10 @@ pub fn pull_once(ctx: &PullContext<'_>) -> CoreResult<PullResult> {
             PullAttempt::VersionChanged => continue,
         }
     }
-    Err(CoreError::Io(
-        "the library on zotero.org kept changing during the pull; will retry".to_owned(),
+    // Not `Io`: the connection is fine, so the other libraries can still sync.
+    Err(CoreError::http(
+        409,
+        "the library on zotero.org kept changing during the pull; will retry",
     ))
 }
 

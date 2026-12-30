@@ -28,6 +28,8 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Zinc stayed in front of other windows:** on Windows, the window could remain on top after a start, even when you clicked another window.
 - **Smoother maximize and restore on Windows:** the window now shows its new layout from the first moment of the animation. Before, it was empty for a moment.
 - **Files that nobody uploaded no longer count as failed (#102, @alberti42):** when an entry on zotero.org names a file that was never uploaded there, Zinc does not ask for it any more. Before, the message after each sync said that it could not be synced.
+- **A busy group no longer holds up your other groups:** when others kept changing a group while Zinc read it, the groups after it were not synced. Now they are.
+- **New rights of your zotero.org key always reach your groups:** when a sync stopped at the wrong moment, a group could stay read-only, or stay open for changes, although the key had new rights.
 - **Double-click in text fields (#116, @MDrueke):** a double-click on a word in the search box, or in any other text field, now selects the word, and a triple-click selects the whole line. Before, both only moved the cursor.
 - **No more thin line through the text of a PDF:** at some zoom levels, a line one pixel high or wide could cut through the letters where two parts of an enlarged page meet.
 - **Screen readers on Linux know where Zinc is:** under X11, Zinc did not tell accessibility tools where its window was, so they could not click its buttons or point at them.

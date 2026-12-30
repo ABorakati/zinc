@@ -2352,6 +2352,72 @@ fn leaving_a_group_counts_as_a_change() {
     assert!(library_by_group_id(&env.db, READ_ONLY).unwrap().unwrap().removed);
 }
 
+/// Somebody keeps saving into a group while Zinc reads it, for example a large import.
+struct Busy<'a>(&'a Env, i64);
+
+impl HttpBackend for Busy<'_> {
+    fn send(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
+        if req.method == "GET" && req.url.contains(&format!("/groups/{}/", self.1)) {
+            self.0.fake.with(|st| st.groups.get_mut(&self.1).unwrap().lib.version += 1);
+        }
+        self.0.http.send(req)
+    }
+}
+
+/// "Journal Club" comes before "Lab" by name.
+#[test]
+fn a_busy_group_does_not_stop_the_others() {
+    let env = with_groups("app-groups-busy");
+    let http = Busy(&env, READ_ONLY);
+    let summary = env.manager.sync_zotero_with_http(&env.db, Some(&env.db_path), &sync_config(), &http).unwrap();
+    assert!(summary.group_errors[0].starts_with("Journal Club: "), "{summary:?}");
+    assert!(item_library(&env.db, "LABPAPER").is_some(), "the other group is synced: {}", summary.message);
+}
+
+/// Fails the first statement that contains the text, as a library that is locked for too long does.
+struct LockedOnce<'a>(&'a RusqliteBackend, &'static str, AtomicBool);
+
+impl LockedOnce<'_> {
+    fn check(&self, sql: &str) -> CoreResult<()> {
+        if sql.contains(self.1) && !self.2.swap(true, Ordering::SeqCst) {
+            return Err(CoreError::Sql("database is locked".to_owned()));
+        }
+        Ok(())
+    }
+}
+
+impl SqlBackend for LockedOnce<'_> {
+    fn query_rows(&self, sql: &str, params: &[SqlValue]) -> CoreResult<Vec<zn_base::traits::SqlRow>> {
+        self.check(sql).and_then(|()| self.0.query_rows(sql, params))
+    }
+    fn execute(&self, sql: &str, params: &[SqlValue]) -> CoreResult<usize> {
+        self.check(sql).and_then(|()| self.0.execute(sql, params))
+    }
+    fn execute_batch(&self, sql: &str) -> CoreResult<()> {
+        self.check(sql).and_then(|()| self.0.execute_batch(sql))
+    }
+    fn last_insert_rowid(&self) -> CoreResult<i64> {
+        self.0.last_insert_rowid()
+    }
+}
+
+/// The library is locked while the rights of the key are saved.
+#[test]
+fn new_rights_of_the_key_arrive_also_after_a_failed_sync() {
+    let env = with_groups("app-groups-key-rights");
+    env.fake.with(|st| st.can_write = false);
+    env.sync();
+    let editable = || library_by_group_id(&env.db, LAB).unwrap().unwrap().editable;
+    assert!(!editable());
+    env.fake.with(|st| st.can_write = true);
+    let db = LockedOnce(&env.db, "SET group_version = 0", AtomicBool::new(false));
+    env.manager.sync_zotero_with_http(&db, Some(&env.db_path), &sync_config(), &env.http).unwrap_err();
+    for _ in 0..3 {
+        env.sync();
+    }
+    assert!(editable(), "the key may write to the group now");
+}
+
 /// Proven for a model in `docs/spikes/verus-zn-sync/groups.rs` (C2 to C5).
 #[test]
 fn a_change_waits_until_the_person_may_edit_the_group_again() {

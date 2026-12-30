@@ -781,89 +781,34 @@ proof fn in_front(g0: int, s: Seq<int>)
 }
 
 /// `pull_once`: four attempts (`MAX_RESTARTS`). An attempt is void when the library
-/// changes while it is read, and after the fourth the error is `CoreError::Io`.
+/// changes while it is read, and after the fourth the error is `CoreError::Http`.
 pub open spec fn pull_ends(changed_during: spec_fn(int) -> bool) -> Outcome {
     if changed_during(0) && changed_during(1) && changed_during(2) && changed_during(3) {
-        Outcome::Lost
+        Outcome::Refused
     } else {
         Outcome::Synced
     }
 }
 
-/// LIMIT of B1: the connection is fine, but others keep saving into one group. All
-/// groups after it are left out, and only the busy one is named.
-pub proof fn limit_a_busy_group_stops_the_ones_after_it(
-    before: Seq<int>,
+/// B2. Others keep saving into one group while Zinc reads it: all other groups still have
+/// their turn, and the busy one is named.
+pub proof fn a_busy_group_stops_no_other(
+    groups: Seq<int>,
     busy: int,
-    after: Seq<int>,
     ends: spec_fn(int) -> Outcome,
     changed_during: spec_fn(int) -> bool,
 )
     requires
+        groups.contains(busy),
         ends(busy) == pull_ends(changed_during),
         forall|i: int| #[trigger] changed_during(i),
-        forall|i: int| 0 <= i < before.len() ==> !(ends(#[trigger] before[i]) is Lost),
+        forall|i: int| 0 <= i < groups.len() && groups[i] != busy ==> !(ends(#[trigger] groups[i]) is Lost),
     ensures
-        over_groups(before + seq![busy] + after, ends).tried == before + seq![busy],
-        over_groups(before + seq![busy] + after, ends).named.last() == busy,
-    decreases before.len(),
+        over_groups(groups, ends).tried == groups,
+        over_groups(groups, ends).named.contains(busy),
 {
-    let all = before + seq![busy] + after;
-    if before.len() == 0 {
-        assert(all[0] == busy);
-        assert(before + seq![busy] =~= seq![busy]);
-    } else {
-        let rest = before.drop_first();
-        assert forall|i: int| 0 <= i < rest.len() implies !(ends(#[trigger] rest[i]) is Lost) by {
-            assert(rest[i] == before[i + 1]);
-        }
-        limit_a_busy_group_stops_the_ones_after_it(rest, busy, after, ends, changed_during);
-        assert(all.drop_first() =~= rest + seq![busy] + after);
-        assert(all[0] == before[0]);
-        assert(!(ends(before[0]) is Lost));
-        assert(seq![before[0]] + (rest + seq![busy]) =~= before + seq![busy]);
-        some_group_is_named(rest, busy, after, ends);
-    }
-}
-
-proof fn some_group_is_named(before: Seq<int>, busy: int, after: Seq<int>, ends: spec_fn(int) -> Outcome)
-    requires
-        ends(busy) is Lost,
-    ensures
-        over_groups(before + seq![busy] + after, ends).named.len() > 0,
-    decreases before.len(),
-{
-    let all = before + seq![busy] + after;
-    if before.len() == 0 {
-        assert(all[0] == busy);
-    } else {
-        assert(all.drop_first() =~= before.drop_first() + seq![busy] + after);
-        some_group_is_named(before.drop_first(), busy, after, ends);
-    }
-}
-
-/// The same in every later run, for as long as the group stays busy: the order is
-/// always by name, so the groups after it never have a turn.
-pub proof fn limit_the_same_groups_wait_every_time(
-    busy: int,
-    after: Seq<int>,
-    ends: spec_fn(nat, int) -> Outcome,
-    n: nat,
-    j: int,
-)
-    requires
-        forall|n: nat| #[trigger] ends(n, busy) is Lost,
-        0 <= j < after.len(),
-        after[j] != busy,
-    ensures
-        ({
-            let r = over_groups(seq![busy] + after, |g: int| ends(n, g));
-            !r.tried.contains(after[j]) && !r.named.contains(after[j])
-        }),
-{
-    let all = seq![busy] + after;
-    assert(all[0] == busy);
-    assert(ends(n, busy) is Lost);
+    assert(changed_during(0) && changed_during(1) && changed_during(2) && changed_during(3));
+    a_refused_group_stops_no_other(groups, ends);
 }
 
 /// LIMIT: when My Library fails, for whatever reason, no group is tried.
@@ -966,8 +911,8 @@ pub enum Event {
     KeyChange(int),
     Leaves,
     Joins,
-    /// `set_key`, at the start of every sync. It saves the access of the key, and then sets
-    /// `group_version` to 0 if that changed, in a second statement.
+    /// `set_key`, at the start of every sync. If the access of the key changed, it sets
+    /// `group_version` to 0, and then saves the access in a second statement.
     SetKey { stops_between: bool },
     /// `discover_groups`.
     Discover,
@@ -980,8 +925,8 @@ pub open spec fn known_after(s: Known, e: Event) -> Known {
         Event::Leaves => Known { member: false, version: s.version + 1, ..s },
         Event::Joins => Known { member: true, version: s.version + 1, ..s },
         Event::SetKey { stops_between } => Known {
-            here_access: s.access,
-            here_version: if s.here_access != s.access && !stops_between { 0 } else { s.here_version },
+            here_access: if stops_between { s.here_access } else { s.access },
+            here_version: if s.here_access != s.access { 0 } else { s.here_version },
             ..s
         },
         Event::Discover => if !s.member {
@@ -1010,27 +955,20 @@ pub open spec fn vouched(s: Known) -> bool {
 pub proof fn vouched_after(s: Known, events: Seq<Event>)
     requires
         vouched(s),
-        forall|i: int| 0 <= i < events.len() ==> #[trigger] events[i] != (Event::SetKey { stops_between: true }),
     ensures
         vouched(known_run(s, events)),
     decreases events.len(),
 {
     if events.len() > 0 {
-        let rest = events.drop_last();
-        assert forall|i: int| 0 <= i < rest.len() implies #[trigger] rest[i] != (Event::SetKey { stops_between: true }) by {
-            assert(rest[i] == events[i]);
-        }
-        vouched_after(s, rest);
-        assert(events[events.len() - 1] != (Event::SetKey { stops_between: true }));
+        vouched_after(s, events.drop_last());
     }
 }
 
-/// C2. After any changes of the group, the key and the membership, a sync that gets
-/// as far as the groups goes by the rights of that moment.
+/// C2. After any changes of the group, the key and the membership, and any syncs that
+/// stopped half-way, a sync that gets as far as the groups goes by the rights of that moment.
 pub proof fn every_sync_goes_by_the_current_rights(s: Known, events: Seq<Event>)
     requires
         vouched(s),
-        forall|i: int| 0 <= i < events.len() ==> #[trigger] events[i] != (Event::SetKey { stops_between: true }),
     ensures
         ({
             let t = known_run(s, events);
@@ -1039,57 +977,6 @@ pub proof fn every_sync_goes_by_the_current_rights(s: Known, events: Seq<Event>)
         }),
 {
     vouched_after(s, events);
-}
-
-/// `n` syncs without a change on zotero.org.
-pub open spec fn more_syncs(s: Known, n: nat) -> Known
-    decreases n,
-{
-    if n == 0 { s } else {
-        known_after(known_after(more_syncs(s, (n - 1) as nat), Event::SetKey { stops_between: false }), Event::Discover)
-    }
-}
-
-/// LIMIT of C2: Zinc stops, or the library is locked, between the two statements of
-/// `set_key` after the key got other rights. The old rights stay, however often Zinc
-/// syncs, until the group or the key changes again.
-pub proof fn limit_a_stop_keeps_the_old_rights(settings: int, old: int, new: int, n: nat)
-    requires
-        old != new,
-    ensures
-        ({
-            let s = Known {
-                settings, version: 1, access: new, member: true, here_version: 1, removed: false,
-                here_access: old, from: (settings, old),
-            };
-            let t = more_syncs(known_after(s, Event::SetKey { stops_between: true }), n);
-            vouched(s) && t.member && !t.removed && t.from == (settings, old)
-        }),
-    decreases n,
-{
-    if n > 0 {
-        limit_a_stop_keeps_the_old_rights(settings, old, new, (n - 1) as nat);
-        let s = Known {
-            settings, version: 1, access: new, member: true, here_version: 1, removed: false,
-            here_access: old, from: (settings, old),
-        };
-        still_the_old_rights(known_after(s, Event::SetKey { stops_between: true }), (n - 1) as nat);
-        still_the_old_rights(known_after(s, Event::SetKey { stops_between: true }), n);
-    }
-}
-
-proof fn still_the_old_rights(s: Known, n: nat)
-    requires
-        s.member && !s.removed,
-        s.here_version == s.version,
-        s.here_access == s.access,
-    ensures
-        more_syncs(s, n) == s,
-    decreases n,
-{
-    if n > 0 {
-        still_the_old_rights(s, (n - 1) as nat);
-    }
 }
 
 // ---- What the rights do to the queue ----------------------------------------

@@ -338,13 +338,15 @@ B. The order of a run (`run_full_zotero_sync_with_progress`):
 
 - B1: while no group ends with `CoreError::Io`, every group has its turn, and
   exactly the ones that failed are named.
+- B2: a group that others keep changing during all four attempts to read it does not
+  stop the others, and it is named.
 
 C. Rights and membership:
 
 - C1: Zinc concludes from the record of a group what zotero.org allows. Files go
   nowhere that papers may not go.
 - C2: a sync goes by the rights of the moment, after any changes of the group, the
-  key and the membership.
+  key and the membership, and after syncs that stopped half-way.
 - C3: a change starts a sync exactly when that sync may send it.
 - C4: a group that the person may not edit is never written to.
 - C5: a group that is left and joined again is as it was, with what waited to be
@@ -352,16 +354,6 @@ C. Rights and membership:
 
 Limits found (each is a proof in the file, line numbers as of this change):
 
-- `limit_a_busy_group_stops_the_ones_after_it`: when others change a group during each
-  of four attempts to read it, `pull_once` gives up with `CoreError::Io`
-  (`websync/pull.rs:2431`). The run takes that for a lost connection and leaves out
-  all groups after it by name (`sync_service.rs:801-803`). The message names only
-  the busy one. `limit_the_same_groups_wait_every_time`: so it is in every run while
-  the group stays busy.
-- `limit_a_stop_keeps_the_old_rights`: `set_key` saves the access of the key and
-  resets `group_version` in two statements (`websync/service.rs:1507-1512`). If Zinc
-  stops or the library is locked in between, groups keep their old rights until the
-  group or the key changes again.
 - `limit_a_waiting_change_stays_unseen`: a change that waits when the person loses the
   right to edit is neither sent nor dropped, and nothing says so.
 - `limit_my_library_comes_first`: when My Library fails, no group is tried.
