@@ -2105,6 +2105,7 @@ fn tell_first_picture(
             window.on_next_frame(move |_, _| {
                 #[cfg(windows)]
                 win_native::end_start_priority();
+                zn_ui_state::first_picture::shown();
                 trace_since_click("first_picture");
                 if let Some(drawn) = drawn {
                     drawn();
@@ -3300,6 +3301,7 @@ pub fn run(first_picture_drawn: Option<extern "C" fn()>) {
                 initial_bib_path,
                 already_open,
             };
+            zn_ui_state::first_picture::expect();
             if !needs_upgrade_window {
                 open_library_and_finish(startup_ctx, library, true, cx);
                 return;

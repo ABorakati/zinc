@@ -2,6 +2,8 @@ pub mod attachment_kind;
 pub mod backend;
 pub mod collection_style;
 pub mod demo;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod first_picture;
 pub mod item_menu;
 pub mod item_sections;
 pub mod sidebar_sections;

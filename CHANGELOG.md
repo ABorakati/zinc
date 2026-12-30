@@ -16,6 +16,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 
+- **Quicker start on a busy computer:** Zinc shows the window with your first items before it loads the rest of the library.
 - **Sync when you come back to Zinc (#103, @alberti42):** with **Sync automatically** on, Zinc now also syncs when you come back to it from another program, unless it synced less than a minute ago. So changes from another computer or your tablet arrive before you go on working. Before, this could take up to 5 minutes.
 
 ### Fixed

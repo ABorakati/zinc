@@ -1237,6 +1237,7 @@ impl AppState {
         let spawned = std::thread::Builder::new()
             .name("zn-bg-hydrate".into())
             .spawn(move || {
+                crate::first_picture::wait();
                 let cancelled = || cancel_for_thread.load(Ordering::Relaxed);
                 if cancelled() {
                     return;

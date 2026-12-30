@@ -2861,6 +2861,7 @@ impl AppState {
         let spawned = std::thread::Builder::new()
             .name("zn-bg-services".into())
             .spawn(move || {
+                crate::first_picture::wait();
                 let _span = TraceSpan::start("bg_services", "");
                 cite_runtime.ensure_disk_styles_loaded();
                 let mut ph = PluginHostRuntime::discover();
