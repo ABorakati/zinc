@@ -5,7 +5,7 @@ use std::fs;
 use std::time::Duration;
 
 use gpui::{
-    AppContext as _, Entity, Focusable as _, Modifiers, TestAppContext, VisualTestContext, point,
+    AppContext as _, Entity, Focusable as _, Modifiers, MouseButton, TestAppContext, VisualTestContext, point,
     px, size,
 };
 use zn_base::traits::{SqlBackend as _, SqlValue};
@@ -411,6 +411,21 @@ fn a_wide_item_pane_and_the_list_fit_beside_the_chat(cx: &mut TestAppContext) {
         assert!(item_pane >= 260.0 && item_pane <= window_w * 0.6 + 0.5, "{item_pane}");
         assert_eq!(state.read_with(vcx, |st, _| st.itempane_width), 1800.0);
     }
+    // The divider stops where the chat leaves no more room, so closing the chat changes nothing.
+    state.update(vcx, |st, _| st.itempane_width = 390.0);
+    vcx.simulate_resize(size(px(2000.0), px(800.0)));
+    draw(vcx);
+    let pane = vcx.debug_bounds("ip-scroll-body").expect("the item pane");
+    let divider = point(pane.left() - px(7.0), pane.center().y);
+    let far = point(px(10.0), divider.y);
+    vcx.simulate_mouse_down(divider, MouseButton::Left, Modifiers::default());
+    vcx.simulate_mouse_move(far, MouseButton::Left, Modifiers::default());
+    vcx.simulate_mouse_up(far, MouseButton::Left, Modifiers::default());
+    draw(vcx);
+    let (chosen, drawn) = state.read_with(vcx, |st, _| {
+        (st.itempane_width, st.drawn_side_widths.expect("the panes were drawn").1)
+    });
+    assert!(drawn > 900.0 && (chosen - drawn).abs() < 0.5, "chosen {chosen}, drawn {drawn}");
     // Here, there is no room for all of them.
     vcx.simulate_resize(size(px(1100.0), px(800.0)));
     draw(vcx);

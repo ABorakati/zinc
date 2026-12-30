@@ -400,11 +400,17 @@ fn the_item_pane_can_take_more_of_a_larger_window(cx: &mut TestAppContext) {
     let expected = r.cx.read(|cx| r.state.read(cx).drawn_side_widths).expect("the panes were drawn").1;
     assert!((f32::from(small) - expected).abs() < 5., "the list expects {expected}, not {small}");
     // A click on the divider, with a hand that is not quite still, is no new choice.
-    let pane = r.cx.debug_bounds("ip-scroll-body").expect("the item pane");
-    let divider = gpui::point(pane.left() - px(7.), pane.center().y);
-    let beside = gpui::point(divider.x - px(1.), divider.y);
-    r.cx.simulate_mouse_down(divider, MouseButton::Left, Modifiers::default());
-    r.cx.simulate_mouse_move(beside, MouseButton::Left, Modifiers::default());
-    r.cx.simulate_mouse_up(beside, MouseButton::Left, Modifiers::default());
-    assert_eq!(width(&mut r, 3000.), wide, "the chosen width comes back");
+    for moves in [vec![-1.], vec![1.], vec![1., 0.], vec![40., 0.]] {
+        width(&mut r, 1280.);
+        let pane = r.cx.debug_bounds("ip-scroll-body").expect("the item pane");
+        let divider = gpui::point(pane.left() - px(7.), pane.center().y);
+        r.cx.simulate_mouse_down(divider, MouseButton::Left, Modifiers::default());
+        let mut end = divider;
+        for dx in &moves {
+            end = gpui::point(divider.x + px(*dx), divider.y);
+            r.cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+        }
+        r.cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+        assert_eq!(width(&mut r, 3000.), wide, "the chosen width comes back after {moves:?}");
+    }
 }
