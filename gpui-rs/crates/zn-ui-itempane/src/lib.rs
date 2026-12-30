@@ -806,9 +806,13 @@ impl ItemPaneView {
         cx.notify();
     }
 
-    /// A part of the preview arrived: draw the pane, unless it waits for the rest.
+    /// A part of the preview arrived: draw the pane, unless it waits for the rest. While the selection moves on
+    /// quickly, it can be the preview of an earlier item: the pane is drawn when the selection stops.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn preview_arrived(&mut self, cx: &mut Context<Self>) {
+        if self.behind_selection && self.preview_wait.is_none() {
+            return;
+        }
         if self.preview_wait.is_none() || self.start_header_preview(cx) {
             cx.notify();
         }
