@@ -83,16 +83,23 @@ impl AppState {
             .map(|_| self.plugin_reader_host.clone())
     }
 
+    /// Clears the readable PDF selection before a pointer drag, without notifying subscribers
+    /// until the user releases the pointer or cancels the gesture.
+    pub fn begin_plugin_pdf_selection(&self, reader_id: &str) {
+        self.plugin_reader_host.begin_pdf_selection(reader_id);
+    }
+
     /// Publishes a completed PDF selection, or explicitly clears one, for the exact reader tab.
     pub fn set_plugin_pdf_selection(&self, reader_id: &str, selection: Option<Value>) {
         if selection.is_some() {
             self.sync_plugin_reader_state();
         }
-        self.plugin_reader_host.update_reader(reader_id, |reader| {
-            if selection.is_none() || reader.kind == "pdf" {
-                reader.selection = selection;
-            }
-        });
+        if self
+            .plugin_reader_host
+            .set_pdf_selection(reader_id, selection.clone())
+        {
+            self.notify_plugin_pdf_selection(reader_id, selection);
+        }
     }
 
     /// Pushes the current open reader tabs into [`PluginReaderHost`] so `reader.list-readers`,
@@ -130,7 +137,9 @@ impl AppState {
                 snap
             })
             .collect();
-        reader_host.sync_readers(snapshots);
+        for reader_id in reader_host.sync_readers(snapshots) {
+            self.notify_plugin_pdf_selection(&reader_id, None);
+        }
     }
 
     /// Applies app-level plugin reader actions (`Open`, `Close`, `Focus`) and returns view-level
