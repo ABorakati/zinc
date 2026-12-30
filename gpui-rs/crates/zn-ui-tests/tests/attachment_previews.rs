@@ -115,6 +115,7 @@ fn rig_with<'a>(cx: &'a mut TestAppContext, collapsed: Option<&str>, other_main:
 
     let mut app_state =
         AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false).expect("open");
+    app_state.on_battery = || false;
     app_state.collapsed_itempane_sections.extend(collapsed.map(str::to_owned));
     cx.update(|cx| cx.set_global(app_state.build_theme_tokens()));
     let state = cx.update(|cx| cx.new(|_| app_state));
@@ -982,7 +983,6 @@ fn pages_of_paper(r: &Rig<'_>, n: usize) -> Vec<usize> {
 #[gpui::test]
 fn the_previews_of_the_papers_around_the_selected_one_are_made_ahead(cx: &mut TestAppContext) {
     let mut r = rig(cx);
-    r.state.update(r.cx, |s, _| s.prepare_previews = PreparePreviews::Always);
     let places = add_papers(&mut r);
     select_paper(&mut r, 1, places[0]);
     r.settle_n(3);
@@ -991,12 +991,15 @@ fn the_previews_of_the_papers_around_the_selected_one_are_made_ahead(cx: &mut Te
     r.settle_n(8);
     let ahead = made(&r);
     assert!(ahead.contains(&"PAPERPD2".to_owned()) && ahead.contains(&"PAPERPD3".to_owned()), "{ahead:?}");
+    assert!(!ahead.contains(&"PAPERPD1".to_owned()), "the selected paper is not drawn twice");
     assert!(pages_of_paper(&r, 2).is_empty(), "they take the memory of drawn pages only when they are shown");
 
     // The first draw after the selection has the page, before any work in the background.
     select_paper(&mut r, 2, places[1]);
     r.redraw();
     assert!(pages_of_paper(&r, 2).contains(&0));
+    r.cx.run_until_parked();
+    assert!(made(&r).contains(&"PAPERPD2".to_owned()), "the Files section keeps the prepared pages");
 
     // The file of the third paper is another one now.
     write_file(&r._fixture, "paper3.pdf", &make_pdf(5));
@@ -1007,6 +1010,21 @@ fn the_previews_of_the_papers_around_the_selected_one_are_made_ahead(cx: &mut Te
     r.settle_n(8);
     let pages = r.cx.read(|cx| r.view.read(cx).test_header_preview_row_top(4, cx));
     assert!(pages.is_some_and(|top| top > 0.0), "the new file has five pages");
+}
+
+#[gpui::test]
+fn on_battery_previews_are_made_ahead_only_if_the_reader_wants_it(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let places = add_papers(&mut r);
+    r.state.update(r.cx, |s, _| s.on_battery = || true);
+    let made = |r: &Rig<'_>| r.cx.read(|cx| r.view.read(cx).test_prepared_previews());
+    select_paper(&mut r, 1, places[0]);
+    r.settle_n(10);
+    let before = made(&r);
+    assert!(!before.contains(&"PAPERPD2".to_owned()) && !before.contains(&"PAPERPD3".to_owned()), "{before:?}");
+    r.state.update(r.cx, |s, _| s.prepare_previews = PreparePreviews::Always);
+    r.settle_n(10);
+    assert!(made(&r).contains(&"PAPERPD2".to_owned()));
 }
 
 #[gpui::test]

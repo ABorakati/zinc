@@ -1165,13 +1165,19 @@ impl AttachmentPreviews {
         {
             self.page_queue.reset_item();
             self.looked_in_prepared = false;
+            // Prepared pages come without the drawing that otherwise trims the cache.
+            self.trim_pages();
         }
     }
 
     /// Shows the pages that were made ahead for the attachment, if there are any. Its file is still looked at again,
     /// as for an item seen earlier.
     #[cfg(not(target_arch = "wasm32"))]
-    fn show_prepared(&mut self, att_key: &str) {
+    pub(crate) fn show_prepared(&mut self, detail: &ItemDetail) {
+        let Some(HeaderPreviewAttachment { key, .. }) = header_preview_attachment(detail) else {
+            return;
+        };
+        let att_key = key.as_str();
         if std::mem::replace(&mut self.looked_in_prepared, true) {
             return;
         }
@@ -1299,8 +1305,6 @@ impl ItemPaneView {
         if !matches!(att.kind, AttachmentKind::Pdf | AttachmentKind::Image) {
             return;
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        self.attachment_previews.show_prepared(&att.key);
         #[cfg(not(target_arch = "wasm32"))]
         let wait = !self.selection_settled && self.attachment_previews.needs_load(&att.key);
         #[cfg(target_arch = "wasm32")]
@@ -2974,6 +2978,22 @@ mod tests {
                 previews.trim_pages();
             }
             assert_eq!(previews.cached_pages(&item), [0, 1, 2, 3], "{item}");
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn selecting_another_item_keeps_the_number_of_drawn_pages_small() {
+        let mut previews = AttachmentPreviews::default();
+        for item in (0..MAX_CACHED).map(|i| format!("ITEM{i:02}")) {
+            previews.on_item_switch();
+            assert!(previews.pages.len() <= MAX_CACHED_PAGES, "{item}");
+            let state = PreviewState::Image { path: PathBuf::new(), size: 0, modified: None };
+            previews.entries.insert(item.clone(), state);
+            for page in 0..4 {
+                let image = Arc::new(RenderImage::new(Vec::new()));
+                previews.pages.insert((item.clone(), page, HEADER_PREVIEW_W_PX), image);
+            }
         }
     }
 

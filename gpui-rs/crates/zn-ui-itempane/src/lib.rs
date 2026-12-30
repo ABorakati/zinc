@@ -2979,6 +2979,9 @@ impl ItemPaneView {
                 let drawn_top = Rc::clone(&self.held_attachment_top);
                 let weak_view = cx.entity().downgrade();
 
+                // Before the Files section, which would read the file again and drop the prepared pages.
+                #[cfg(not(target_arch = "wasm32"))]
+                self.attachment_previews.show_prepared(&detail);
                 let sections: Vec<gpui::AnyElement> = order
                     .iter()
                     .map(|&s| self.render_one_section(s, &detail, &theme, cx))

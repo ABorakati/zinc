@@ -102,8 +102,23 @@ fn attachment_of(item: &ItemSummary) -> Option<(&str, &str)> {
     }
 }
 
+/// Whether the contents of a file are still in the cloud: reading it would download it.
+fn is_online_only(path: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt as _;
+        const SF_DATALESS: u32 = 0x4000_0000;
+        std::fs::metadata(path).is_ok_and(|meta| meta.st_flags() & SF_DATALESS != 0)
+    }
+    #[cfg(not(target_os = "macos"))]
+    zn_db::files::storage::is_online_only(path)
+}
+
 /// Reads one PDF and draws the pages that are in view before any scrolling. Runs in the background.
 fn prepare(path: String, columns: usize, stage_w: f32, viewport_h: f32) -> Option<PreparedPdf> {
+    if is_online_only(&path) {
+        return None;
+    }
     let PreviewState::Pdf { doc, size, modified } = load_preview(Some(path), AttachmentKind::Pdf) else {
         return None;
     };
@@ -146,16 +161,13 @@ impl ItemPaneView {
             while let Ok(Some((key, path, columns, stage_w, viewport_h))) =
                 this.update(cx, |view, cx| view.next_to_prepare(cx))
             {
-                let pdf = match path {
-                    Some(path) => {
-                        cx.background_executor()
-                            .spawn_with_priority(gpui::Priority::Low, async move {
-                                prepare(path, columns, stage_w, viewport_h)
-                            })
-                            .await
-                    }
-                    None => None,
-                };
+                // Also without a PDF, so that the window can draw between two papers.
+                let pdf = cx
+                    .background_executor()
+                    .spawn_with_priority(gpui::Priority::Low, async move {
+                        prepare(path?, columns, stage_w, viewport_h)
+                    })
+                    .await;
                 let kept = this.update(cx, |view, _| {
                     view.attachment_previews.prepared.by_attachment.insert(key, Prepared { columns, pdf });
                 });
@@ -172,7 +184,7 @@ impl ItemPaneView {
     fn next_to_prepare(&mut self, cx: &mut Context<Self>) -> Option<(String, Option<String>, usize, f32, f32)> {
         let columns = self.header_preview_columns(cx);
         let state = self.state.read(cx);
-        if state.prepare_previews == PreparePreviews::PluggedIn && zn_ui_state::power::on_battery() {
+        if state.prepare_previews == PreparePreviews::PluggedIn && (state.on_battery)() {
             return None;
         }
         let selected = self.last_item_key.as_deref()?;
@@ -182,13 +194,13 @@ impl ItemPaneView {
             .filter_map(|i| state.items.get(i))
             .filter_map(|item| attachment_of(item).map(|(key, kind)| (key, kind, item.title.as_str())))
             .collect();
+        let shown = attachment_of(&state.items[place]).map(|(key, _)| key);
         let near: HashSet<&str> = around.iter().map(|(key, _, _)| *key).collect();
         let prepared = &mut self.attachment_previews.prepared.by_attachment;
         prepared.retain(|key, _| near.contains(key.as_str()));
         let (key, content_type, title) = around
             .into_iter()
-            .skip_while(|(key, _, _)| state.items[place].key == *key)
-            .find(|(key, _, _)| prepared.get(*key).is_none_or(|p| p.columns < columns))?;
+            .find(|(key, _, _)| Some(*key) != shown && prepared.get(*key).is_none_or(|p| p.columns < columns))?;
         let path = state.resolve_attachment_path_and_url(key).0;
         let hint = path.as_deref().unwrap_or(title);
         let path = path.clone().filter(|_| classify_attachment(content_type, Some(hint)) == AttachmentKind::Pdf);
