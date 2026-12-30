@@ -1,13 +1,16 @@
 //! Quiet Paper "What's New" modal dialog showing recent release highlights from `CHANGELOG.md`.
 
+use std::sync::{Arc, OnceLock};
+
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Context, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, px,
+    AnyElement, Context, FontWeight, Hsla, Image, ImageFormat, InteractiveElement, IntoElement,
+    ParentElement, Role, SharedString, StatefulInteractiveElement, Styled, StyledImage as _, div,
+    img, px,
 };
 use zn_ui_state::{
-    ReleaseNoteGroup, ReleaseNoteItem, ReleaseNotesEntry, current_installed_release_version,
-    normalize_release_version, recent_release_notes,
+    RELEASE_PICTURES, ReleaseNoteGroup, ReleaseNoteItem, ReleaseNotePicture, ReleaseNotesEntry,
+    current_installed_release_version, normalize_release_version, recent_release_notes,
 };
 use zn_ui_theme::{
     ButtonVariant, ThemeTokens, button, divider, icon, icon_button, mix_hsla, with_alpha,
@@ -80,6 +83,45 @@ fn group_badge_colors(heading: &str, theme: &ThemeTokens) -> (Hsla, Hsla, Hsla, 
     }
 }
 
+/// The picture, at most as wide as the text. Nothing when Zinc no longer has it built in.
+fn render_note_picture(picture: &ReleaseNotePicture, theme: &ThemeTokens) -> Option<AnyElement> {
+    // Made once: GPUI keeps the decoded picture by the hash of its bytes.
+    static IMAGES: OnceLock<Vec<Arc<Image>>> = OnceLock::new();
+    let at = RELEASE_PICTURES.iter().position(|p| p.name == picture.file)?;
+    let images = IMAGES.get_or_init(|| {
+        RELEASE_PICTURES
+            .iter()
+            .map(|p| Arc::new(Image::from_bytes(ImageFormat::Webp, p.webp.to_vec())))
+            .collect()
+    });
+    let file = &RELEASE_PICTURES[at];
+    let (width, height) = (f32::from(file.width), f32::from(file.height));
+    let selector = format!("whats-new-picture-{}", file.name);
+    Some(
+        div()
+            .id(file.name)
+            .debug_selector(move || selector)
+            .role(Role::Image)
+            .aria_label(SharedString::from(picture.alt.clone()))
+            .flex_none()
+            .w_full()
+            .max_w(px(width / 2.))
+            .aspect_ratio(width / height)
+            .mt(px(6.))
+            .rounded(px(theme.radius_md))
+            .border_1()
+            .border_color(theme.border)
+            .overflow_hidden()
+            .child(
+                img(Arc::clone(&images[at]))
+                    .size_full()
+                    .object_fit(gpui::ObjectFit::Contain)
+                    .rounded(px(theme.radius_md)),
+            )
+            .into_any_element(),
+    )
+}
+
 fn render_note_item(item: &ReleaseNoteItem, dot_color: Hsla, theme: &ThemeTokens) -> AnyElement {
     let mut text_col = div().flex().flex_col().gap(px(2.)).flex_1().min_w_0();
 
@@ -105,6 +147,11 @@ fn render_note_item(item: &ReleaseNoteItem, dot_color: Hsla, theme: &ThemeTokens
                 .child(SharedString::from(item.body.clone())),
         );
     }
+    text_col = text_col.children(
+        item.pictures
+            .iter()
+            .filter_map(|picture| render_note_picture(picture, theme)),
+    );
 
     div()
         .flex()

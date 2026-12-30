@@ -17,12 +17,50 @@ const CHANGELOG_MD: &str = include_str!("../../../../../CHANGELOG.md");
 /// Maximum number of recent releases surfaced in the What's New modal.
 pub const MAX_RECENT_RELEASES: usize = 6;
 
+/// A picture under a bullet: `![alt](address)` on an indented line of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseNotePicture {
+    pub alt: String,
+    /// The last part of the address, which names a file of [`RELEASE_PICTURES`].
+    pub file: String,
+}
+
 /// One user-facing bullet inside a release notes category.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseNoteItem {
     pub title: String,
     pub body: String,
+    pub pictures: Vec<ReleaseNotePicture>,
 }
+
+/// A picture built into Zinc, so that What's New needs no network. Its size is in pixels, and it is
+/// taken at 200%, so it shows at half that size.
+pub struct ReleasePictureFile {
+    pub name: &'static str,
+    pub width: u16,
+    pub height: u16,
+    pub webp: &'static [u8],
+}
+
+macro_rules! release_picture {
+    ($name:literal, $width:literal, $height:literal) => {
+        ReleasePictureFile {
+            name: $name,
+            width: $width,
+            height: $height,
+            webp: include_bytes!(concat!("../../../../assets/whats-new/", $name)),
+        }
+    };
+}
+
+/// The pictures of the releases in What's New. Remove those of a release that is no longer shown, but
+/// keep the files: the GitHub release page shows them from the repository.
+pub const RELEASE_PICTURES: &[ReleasePictureFile] = &[
+    release_picture!("0.9.6-ai-chat.webp", 1068, 376),
+    release_picture!("0.9.6-ai-chat-chart.webp", 1068, 612),
+    release_picture!("0.9.6-ai-chat-approve.webp", 1080, 334),
+    release_picture!("0.9.6-two-pages.webp", 728, 500),
+];
 
 /// A categorized group of changes inside a release (e.g. "Added", "Changed", "Fixed").
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,12 +144,26 @@ fn parse_bullet_item(raw: &str) -> ReleaseNoteItem {
             .trim_start_matches([':', '—', '–', '-'])
             .trim();
         let body = clean_inline_markdown(raw_body);
-        return ReleaseNoteItem { title, body };
+        return ReleaseNoteItem {
+            title,
+            body,
+            pictures: Vec::new(),
+        };
     }
     ReleaseNoteItem {
         title: String::new(),
         body: clean_inline_markdown(text),
+        pictures: Vec::new(),
     }
+}
+
+fn parse_picture(line: &str) -> Option<ReleaseNotePicture> {
+    let (alt, address) = line.strip_prefix("![")?.strip_suffix(')')?.split_once("](")?;
+    let file = address.rsplit('/').next()?;
+    (!file.is_empty()).then(|| ReleaseNotePicture {
+        alt: alt.trim().to_owned(),
+        file: file.to_owned(),
+    })
 }
 
 /// Parse Keep-a-Changelog markdown into up to `max_releases` non-empty release entries.
@@ -195,6 +247,14 @@ pub fn parse_changelog_releases(md: &str, max_releases: usize) -> Vec<ReleaseNot
             if !item.title.is_empty() || !item.body.is_empty() {
                 group.items.push(item);
             }
+            continue;
+        }
+
+        if is_indented
+            && let Some(picture) = parse_picture(trimmed)
+            && let Some(item) = current_group.as_mut().and_then(|g| g.items.last_mut())
+        {
+            item.pictures.push(picture);
             continue;
         }
 
@@ -467,6 +527,25 @@ mod tests {
         );
     }
 
+    /// A picture that is missing here shows on GitHub but not in Zinc, and an unused one is dead weight.
+    #[test]
+    fn the_pictures_of_the_recent_releases_are_built_in() {
+        let mut wanted: Vec<_> = recent_release_notes()
+            .iter()
+            .flat_map(|r| &r.groups)
+            .flat_map(|g| &g.items)
+            .flat_map(|i| &i.pictures)
+            .map(|p| {
+                assert!(!p.alt.is_empty(), "{} needs a description", p.file);
+                p.file.as_str()
+            })
+            .collect();
+        let mut built_in: Vec<_> = RELEASE_PICTURES.iter().map(|p| p.name).collect();
+        wanted.sort_unstable();
+        built_in.sort_unstable();
+        assert_eq!(wanted, built_in);
+    }
+
     #[test]
     fn parses_synthetic_changelog_skips_empty_unreleased_and_caps_releases() {
         let md = "\
@@ -480,6 +559,9 @@ mod tests {
 
 ### Added
 - **Citation Manager:** always-on right-edge sidebar with `Ctrl+Alt+K`.
+
+  ![The sidebar](https://example.org/main/0.5.0-sidebar.webp)
+
 - Plain bullet without bold title.
 - **Parent Group:**
   - **Child A** details with [link](https://example.org).
@@ -510,6 +592,14 @@ mod tests {
             releases[0].groups[0].items[0].body,
             "always-on right-edge sidebar with Ctrl+Alt+K."
         );
+        assert_eq!(
+            releases[0].groups[0].items[0].pictures,
+            [ReleaseNotePicture {
+                alt: "The sidebar".to_owned(),
+                file: "0.5.0-sidebar.webp".to_owned(),
+            }]
+        );
+        assert!(releases[0].groups[0].items[1].pictures.is_empty());
         assert_eq!(releases[0].groups[0].items[1].title, "");
         assert_eq!(
             releases[0].groups[0].items[1].body,

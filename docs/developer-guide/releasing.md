@@ -61,7 +61,20 @@ Release notes are sourced from the matching version section in root `CHANGELOG.m
 1. Check every merged pull request since the previous tag and credit external contributors in `CHANGELOG.md` using plain `@handle` mentions (without backticks so GitHub Release pages link and tag them) alongside PR numbers, both inline on each bullet and in a `### Contributors` subsection at the end of the release entry.
 2. Move `## [Unreleased]` to `## [<version>] - <YYYY-MM-DD>` and open a fresh `## [Unreleased]` section above it.
 3. Update the comparison links at the bottom of `CHANGELOG.md` (`[unreleased]` to `compare/v<version>...HEAD`, plus `[<version>]` to `compare/v<previous>...v<version>`).
-4. Paste that section (including `### Contributors`) into the GitHub release description.
+4. Add pictures for the two to four changes that people notice most (see below).
+5. Paste that section (including `### Contributors`) into the GitHub release description.
+
+A picture goes on its own line under its entry, indented by two spaces, with an empty line around it. The same line shows it on GitHub and in **What's New**:
+
+```
+- **Two pages side by side:** a new button on the preview shows two pages.
+
+  ![The preview with two pages](https://raw.githubusercontent.com/ABorakati/zinc/main/gpui-rs/assets/whats-new/0.9.6-two-pages.webp)
+```
+
+- Take it from a made-up library at 200% scaling, crop it to the part that changed (at most 1080 pixels wide), and save it as WebP of at most 60 KB in `gpui-rs/assets/whats-new/<version>-<name>.webp`. For example: `ffmpeg -i shot.png -vf crop=1080:376:1708:240 -c:v libwebp -quality 90 out.webp`.
+- List it with its size in `RELEASE_PICTURES` (`gpui-rs/crates/zn-ui-state/src/backend/whats_new.rs`): the pictures are built into Zinc, so What's New needs no network. A test fails when one is missing or no longer used.
+- Push the picture to `main` before you publish the release, because GitHub loads it from there. Never delete the file: old release pages still use it.
 
 ## How installed copies update
 

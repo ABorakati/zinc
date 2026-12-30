@@ -6,14 +6,26 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Added
+
+- **Pictures in What's New:** the notes about a new version can now show what changed.
+
 ## [0.9.6] - 2026-12-30
 
 ### Added
 
 - **Diagrams, formulas and charts in AI Chat:** answers can contain drawn diagrams (Mermaid), formulas (LaTeX), tables that you can sort, charts, cards of your papers and choices to pick from. You can open a diagram larger, and copy a formula or the data of a table or chart.
+
+  ![An AI Chat answer with a formula and a flowchart](https://raw.githubusercontent.com/ABorakati/zinc/main/gpui-rs/assets/whats-new/0.9.6-ai-chat.webp)
+
+  ![An AI Chat answer with a bar chart](https://raw.githubusercontent.com/ABorakati/zinc/main/gpui-rs/assets/whats-new/0.9.6-ai-chat-chart.webp)
+
 - **Add assistants to AI Chat from a list:** search assistants that work with Zinc, install one with a click, and sign in from the chat. You no longer have to type a command.
 - **Attach things to a question:** selected papers, the open PDF and highlighted text show in the message box and can be removed. Drag papers onto the chat, right-click them and choose **Add to AI Chat**, or attach files and images.
 - **Two pages side by side in the PDF previews (#107, @alberti42):** a new button on the preview at the top of the item pane, and on the previews under **Files**, shows two pages next to each other, in about half the height. So you can recognise a paper by the figures on its first pages, also on a small screen. The arrows then turn two pages. Zinc keeps this choice after a restart, separately for the top and for **Files**.
+
+  ![The preview in the item pane, showing two pages next to each other](https://raw.githubusercontent.com/ABorakati/zinc/main/gpui-rs/assets/whats-new/0.9.6-two-pages.webp)
+
 - **Your own order for the sidebar (#106, @alberti42):** drag a heading, such as **Group Libraries**, to move that part of the left sidebar up or down. **Settings > Appearance > Sidebars** has **Up** and **Down** buttons for it, and **Reset** restores the default order. Tags stays at the bottom.
 - **PDF selections for plugins (#98, @letrangerj):** a plugin that may read the reader can now react when you select text in a PDF, and when the selection goes away.
 - **Links to papers (#95, @alberti42):** a `zinc://` link in your notes or in another program now selects the paper in Zinc, or opens its PDF at a page or at a highlight. The link can also contain the citation key (`@miller2025`). **Copy Link** in the right-click menu gives you the link of a paper, of one of its files, of a collection or of a saved search, and the link button on the card of a highlight gives you the link of that highlight. Links from Zotero work when you write `zinc` in place of `zotero`.
@@ -24,6 +36,9 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **AI Chat connects by itself:** it uses the assistant you used last. The list of assistants only shows the first time, or when none can be used.
 - **Fewer messages:** Zinc no longer shows a message for something you can already see, such as copying, tagging, marking as read, opening a link or a folder, or changing a setting. Problems, finished background work, moves to the Trash and hints still show one.
 - **AI Chat works with your whole library:** it searches all your papers and notes by default and can use every library tool that other AI assistants get from Zinc. It asks you before each change. You can still limit it to some papers in the chat settings.
+
+  ![AI Chat asks before it adds a tag, with Don't allow and Allow buttons](https://raw.githubusercontent.com/ABorakati/zinc/main/gpui-rs/assets/whats-new/0.9.6-ai-chat-approve.webp)
+
 - **AI Chat shows that it is working:** a moving bar, the current step and the time taken, with a clear stop button. It also has a scrollbar, elastic scrolling, and answers you can select and copy.
 - **AI Chat button:** it is hidden while AI Chat is off.
 - **Scrollbars in the item pane hide when you do not use them (#108, @alberti42):** they appear while you scroll or when the mouse is on them, and then fade out. This follows the system: on a Mac, **System Settings > Appearance > Show scroll bars**, and on Windows, **Settings > Accessibility > Visual effects > Always show scrollbars**. The web version always hides them. The PDF previews under **Files** now have a scrollbar too.

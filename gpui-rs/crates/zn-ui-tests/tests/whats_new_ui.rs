@@ -107,6 +107,51 @@ fn menu_action_opens_whats_new_modal_and_got_it_closes_it(cx: &mut TestAppContex
     );
 }
 
+/// The sizes written beside the pictures are the real ones, and the picture keeps its shape in the
+/// window. It has its place before it is decoded, so the text below does not jump.
+#[gpui::test]
+fn release_pictures_keep_their_shape(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("whats-new-pictures").expect("fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let app_state =
+        AppState::open_fast(Some(fixture.db_path_str().unwrap().to_owned()), false).expect("open");
+    cx.update(|cx| {
+        bind_text_input_keys(cx);
+        cx.set_global(app_state.build_theme_tokens());
+        for p in zn_ui_state::RELEASE_PICTURES {
+            let decoded = gpui::Image::from_bytes(gpui::ImageFormat::Webp, p.webp.to_vec())
+                .to_image_data(cx.svg_renderer())
+                .unwrap_or_else(|e| panic!("{}: {e}", p.name));
+            let size = decoded.size(0);
+            assert_eq!(
+                (size.width.0, size.height.0),
+                (i32::from(p.width), i32::from(p.height)),
+                "{}",
+                p.name
+            );
+        }
+    });
+    let state = cx.update(|cx| cx.new(|_| app_state));
+    let (overlay, vcx) = cx.add_window_view(|_, cx| OverlayHostView::new(state.clone(), cx));
+    state.update(vcx, |st, cx| {
+        st.run_menu_action(MenuAction::OpenWhatsNew, cx);
+    });
+    let picture = &zn_ui_state::RELEASE_PICTURES[0];
+    let release = zn_ui_state::recent_release_notes()
+        .iter()
+        .position(|r| picture.name.starts_with(&format!("{}-", r.version)))
+        .expect("the release of the picture");
+    let pill: &'static str = Box::leak(format!("whats-new-ver-{release}").into_boxed_str());
+    click_selector(vcx, &overlay, pill, 1200., 860.);
+    let selector: &'static str =
+        Box::leak(format!("whats-new-picture-{}", picture.name).into_boxed_str());
+    let shown = vcx.debug_bounds(selector).expect("the picture is drawn").size;
+    let (width, height) = (f32::from(shown.width), f32::from(shown.height));
+    let shape = f32::from(picture.width) / f32::from(picture.height);
+    assert!(width > 300. && width <= f32::from(picture.width) / 2. + 0.5, "{width}");
+    assert!((width / height - shape).abs() < 0.03, "{width} x {height}");
+}
+
 #[gpui::test]
 fn startup_whats_new_skips_fresh_install_shows_once_on_upgrade_and_persists(
     cx: &mut TestAppContext,
