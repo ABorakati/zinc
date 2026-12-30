@@ -9,3 +9,4 @@
 - [Dev build folder](dev-build-folder.md) - `C:/dev/zinc-dev` holds the newest working build of main; use it, never clean it
 - [Small UI changes fast](small-ui-changes-fast.md) - edit directly with the preview program (seconds); no parallel agent builds
 - [Use Forge locally](use-forge-locally.md) - `forge check/build/nextest` instead of cargo; shared store, not for timings
+- [Test in parallel on GitHub](test-in-parallel-on-github.md) - agents use `bun scripts/quick-test.ts -p <crate>`; no local builds, no build lock
