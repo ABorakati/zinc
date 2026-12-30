@@ -87,6 +87,7 @@ harness = false
 zn-starter = { path = "../zn-starter" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+rusty_alloc.workspace = true
 # `gpui_platform` turns on only "wayland" in `gpui` itself. Without "x11" here,
 # `gpui::guess_compositor` finds no display in an X11 session, and the engine opens no citation
 # window. Tests cannot see this: `test-support` turns both on.

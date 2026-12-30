@@ -13,6 +13,9 @@
 static GLOBAL: rusty_alloc_api::RustyAlloc = rusty_alloc_api::RustyAlloc;
 
 fn main() {
+    // Drawing PDF pages leaves tens of megabytes in the allocator's cache of each worker thread.
+    #[cfg(target_os = "linux")]
+    gpui::on_worker_idle(|| rusty_alloc::alloc::collect(true));
     #[cfg(not(target_arch = "wasm32"))]
     zn_gpui_app::desktop::run(None);
 }

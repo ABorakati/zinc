@@ -27,6 +27,9 @@ pub(crate) struct LinuxDispatcher {
 
 const MIN_THREADS: usize = 2;
 
+/// Zinc: a worker thread that had nothing to do for this long gives its unused memory back.
+const WORKER_IDLE: Duration = Duration::from_secs(1);
+
 impl LinuxDispatcher {
     pub fn new(main_sender: PriorityQueueCalloopSender<RunnableVariant>) -> Self {
         let (background_sender, background_receiver) = PriorityQueueReceiver::new();
@@ -35,11 +38,30 @@ impl LinuxDispatcher {
 
         let mut background_threads = (0..thread_count)
             .map(|i| {
-                let receiver: PriorityQueueReceiver<RunnableVariant> = background_receiver.clone();
+                let mut receiver: PriorityQueueReceiver<RunnableVariant> =
+                    background_receiver.clone();
                 std::thread::Builder::new()
                     .name(format!("Worker-{i}"))
                     .spawn(move || {
-                        for runnable in receiver.iter() {
+                        let mut worked = false;
+                        loop {
+                            let runnable = if worked {
+                                match receiver.pop_timeout(WORKER_IDLE) {
+                                    Ok(Some(runnable)) => runnable,
+                                    Ok(None) => {
+                                        gpui::worker_is_idle();
+                                        worked = false;
+                                        continue;
+                                    }
+                                    Err(_) => break,
+                                }
+                            } else {
+                                match receiver.pop() {
+                                    Ok(runnable) => runnable,
+                                    Err(_) => break,
+                                }
+                            };
+                            worked = true;
                             let location = runnable.metadata().location;
                             let spawned = runnable.metadata().spawned;
                             profiler::update_running_task(spawned, location);

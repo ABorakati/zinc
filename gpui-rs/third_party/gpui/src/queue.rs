@@ -305,6 +305,28 @@ impl<T> PriorityQueueReceiver<T> {
         self.pop_inner(false)
     }
 
+    /// Zinc: like [`Self::try_pop`], but waits up to `timeout` for an element first.
+    ///
+    /// # Errors
+    ///
+    /// If the sender was dropped
+    pub fn pop_timeout(&mut self, timeout: std::time::Duration) -> Result<Option<T>, RecvError> {
+        let queues = self
+            .state
+            .queues
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let senders = &self.state.sender_count;
+        let waited = self
+            .state
+            .condvar
+            .wait_timeout_while(queues, timeout, |queues| {
+                queues.is_empty() && senders.load(std::sync::atomic::Ordering::Acquire) != 0
+            });
+        drop(waited);
+        self.try_pop()
+    }
+
     /// Pops an item if available, spinning until the queue lock is acquired.
     ///
     /// Returns `Ok(None)` if the queue is empty and the sender still exists.

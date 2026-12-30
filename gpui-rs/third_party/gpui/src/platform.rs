@@ -1618,6 +1618,23 @@ pub enum TasksIncluded {
     CompletedAndRunning,
 }
 
+static ON_WORKER_IDLE: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Zinc: sets what a thread of the background executor does when it runs out of work, such as giving the memory that
+/// the allocator keeps for it back to the system. Only the first call counts. Linux only: the threads of the other
+/// systems end by themselves.
+pub fn on_worker_idle(callback: fn()) {
+    let _ = ON_WORKER_IDLE.set(callback);
+}
+
+/// Zinc: for the platform's dispatcher to call on a worker thread without work.
+#[doc(hidden)]
+pub fn worker_is_idle() {
+    if let Some(callback) = ON_WORKER_IDLE.get() {
+        callback();
+    }
+}
+
 /// This type is public so that our test macro can generate and use it, but it should not
 /// be considered part of our public API.
 #[doc(hidden)]
