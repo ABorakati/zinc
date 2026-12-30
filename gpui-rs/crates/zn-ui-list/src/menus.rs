@@ -748,7 +748,7 @@ fn item_menu_entry_items(
                         None,
                         false,
                         false,
-                        false,
+                        st.is_active_library_readonly(),
                         MenuAction::EditAttachmentTitle(item.key.clone()),
                     ));
                 }

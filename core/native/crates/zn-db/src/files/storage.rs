@@ -3314,7 +3314,9 @@ fn commit_move(
     } else {
         data.remove("path");
     }
-    if let Some(title) = &item.title {
+    // A new title is always the name of the file, which can have got another free name than planned.
+    let title = item.title.as_ref().map(|_| path_basename(to).to_owned());
+    if let Some(title) = &title {
         data.insert("title".to_owned(), Value::String(title.clone()));
     }
     data.insert("dateModified".to_owned(), Value::String(now.clone()));
@@ -3366,7 +3368,7 @@ fn commit_move(
             ],
         )?;
         let data_json = Value::Object(data.clone()).to_string();
-        if let Some(title) = &item.title {
+        if let Some(title) = &title {
             db.execute(
                 "UPDATE items SET data = ?, title = ?, date_modified = ? WHERE key = ?",
                 &[

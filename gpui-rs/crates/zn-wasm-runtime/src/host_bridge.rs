@@ -1733,6 +1733,10 @@ fn rename_file(
     };
     let report = run_move(db, Some(db_path), None, &plan, hooks).map_err(core_err_to_import_err)?;
     if report.moved == 1 {
+        // The title can have changed too.
+        if let Err(err) = index_item(db, key) {
+            log::warn!("plugin {plugin_id}: could not index {key} after a rename: {err}");
+        }
         return Ok(json!(wanted));
     }
     if taken_meanwhile.get()

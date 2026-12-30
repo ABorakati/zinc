@@ -43,7 +43,7 @@ A plugin can only perform actions its granted permissions allow. Registering men
 | `library.write` | Medium | Change items, add tags and notes. |
 | `library.trash`, `library.erase` | Medium, High | Move items to the trash; delete them permanently. |
 | `library.files.read` | Medium | Read attachment files. |
-| `library.files.write` | High | Rename attachment files (files Zinc leaves alone, such as those in Zotero's own folder, keep their names). |
+| `library.files.write` | High | Rename attachment files, and change a title that is only the name of the file (files Zinc leaves alone, such as those in Zotero's own folder, keep their names). |
 | `reader.ui` | Low | Add buttons and menu entries to the PDF reader. |
 | `mcp.expose` | Medium | Offer tools to AI agents (see below). |
 | web addresses | Shown by name | Connect to the listed hosts, and only those. |

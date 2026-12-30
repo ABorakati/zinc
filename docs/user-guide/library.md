@@ -84,7 +84,7 @@ On a child row:
 
   When the file of an attachment is not on this computer, the entries that need it are grey. **Open** still works for a saved web page: it opens its web address. In a read-only library, the entries that rename, change the title, move or delete are grey.
 
-  In the Trash, the last entry is **Delete Permanently…**, and the entries that rename or move a file are not there. The browser version cannot rename or move files, or open them in another app, so it does not have these entries.
+  In the Trash, the last entry is **Delete Permanently…**, and the entries that change the title, or rename or move a file, are not there. The browser version cannot rename or move files, or open them in another app, so it does not have these entries.
 
 With the list focused, these keys work on the tree:
 

@@ -5,6 +5,7 @@ use std::path::Path;
 
 use gpui::Context;
 use serde_json::Value;
+use zn_db::db::attachments::get_attachment_with_base;
 use zn_db::db::items::{ChildSummary, ItemSummary, get_item_detail};
 use zn_ui_theme::is_web_snapshot_content_type;
 
@@ -180,9 +181,19 @@ impl AppState {
     pub fn save_attachment_title(&mut self, key: &str, title: &str, cx: &mut Context<Self>) {
         let mut title = title.trim().to_owned();
         if title.is_empty() {
+            let detail = get_item_detail(&*self.db, key).ok().flatten();
+            let stored = detail.as_ref().and_then(|d| d.data.get("filename")).and_then(Value::as_str);
             let (path, url) = self.resolve_attachment_path_and_url(key);
-            let name = path.and_then(|path| Some(Path::new(&path).file_name()?.to_string_lossy().into_owned()));
-            title = name.or(url).unwrap_or_default();
+            // Without the folder for linked files, Zinc has no path. The name is the same in any folder.
+            let path = path.or_else(|| get_attachment_with_base(&*self.db, key, Some("/")).ok()??.path);
+            // The path of a file that is not on this computer can still have a prefix.
+            let from_path = path.as_deref().and_then(|path| {
+                Path::new(path.strip_prefix("storage:").unwrap_or(path)).file_name()?.to_str()
+            });
+            let Some(name) = stored.filter(|name| !name.is_empty()).or(from_path).or(url.as_deref()) else {
+                return;
+            };
+            title = name.to_owned();
         }
         self.patch_item_field(key, "title", Value::String(title), cx);
     }

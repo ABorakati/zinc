@@ -296,6 +296,24 @@ fn without_a_title_an_attachment_gets_its_file_name_or_address(cx: &mut TestAppC
         let children = r.cx.read(|cx| r.state.read(cx).item_children[ITEM].clone());
         assert_eq!(children.iter().find(|c| c.key == key).expect(key).title, name);
     }
+
+    // A file from Zotero that is not on this computer.
+    let title = |r: &mut Rig, name: Option<&str>, path: &str| {
+        let data = serde_json::json!({ "itemType": "attachment", "parentItem": ITEM, "title": "Old", "filename": name });
+        change_library(r, &format!("UPDATE items SET title = 'Old', data = '{data}' WHERE key = 'ATTGONE1'"));
+        change_library(
+            r,
+            &format!("UPDATE attachments SET link_mode = 'imported_file', path = {path} WHERE item_key = 'ATTGONE1'"),
+        );
+        r.state.update(r.cx, |s, cx| s.save_attachment_title("ATTGONE1", "", cx));
+        let db = r._fixture.open_db().expect("db");
+        let rows = db.query_rows("SELECT title FROM items WHERE key = 'ATTGONE1'", &[]).expect("read the title");
+        rows[0].get_str("title").map(str::to_owned)
+    };
+    assert_eq!(title(&mut r, None, "'storage:lost.pdf'"), Some("lost.pdf".to_owned()));
+    assert_eq!(title(&mut r, None, "'attachments:lost.pdf'"), Some("lost.pdf".to_owned()));
+    assert_eq!(title(&mut r, Some("lost.pdf"), "NULL"), Some("lost.pdf".to_owned()));
+    assert_eq!(title(&mut r, None, "NULL"), Some("Old".to_owned()), "Zinc knows no name");
 }
 
 #[gpui::test]

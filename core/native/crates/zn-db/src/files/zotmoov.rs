@@ -2145,7 +2145,6 @@ mod tests {
         assert_eq!(sanitize_file_name("  CON  ", false), "_CON");
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_title_follows_a_rename_only_when_it_was_the_file_name() {
         let after = |title| title_after_rename(title, "old.pdf", "new.pdf");
@@ -2157,6 +2156,7 @@ mod tests {
         assert_eq!(title_after_rename("README", "README", "NOTES").as_deref(), Some("NOTES"));
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn rename_plan_uses_pattern_typed_name_and_skips_missing_files() {
         use crate::files::storage::{StoragePatch, own_storage_dir, read_config, set_storage};
