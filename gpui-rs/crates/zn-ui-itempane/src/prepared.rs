@@ -19,6 +19,9 @@ use crate::previews::{
 const PAPERS_EACH_WAY: usize = 32;
 /// The most pages of one paper.
 const MAX_PAGES: usize = 4;
+/// The most memory for all of them. Only scanned papers with several pages in view need that much: a page of text takes
+/// about 170 KB, a scanned one up to 1 MB.
+const MAX_BYTES: usize = 64 * 1024 * 1024;
 /// The selected paper comes first: the work on the others starts this much later.
 const START_AFTER: Duration = Duration::from_millis(300);
 
@@ -27,7 +30,7 @@ pub(crate) struct PreparedPdf {
     pub(crate) doc: Arc<PdfDoc>,
     pub(crate) size: u64,
     pub(crate) modified: Option<SystemTime>,
-    /// The pages as PNG: about a fifth of the memory of the drawn pages.
+    /// The pages as PNG: about an eighth of the memory of the drawn pages, or two thirds if they are scanned.
     pages: Vec<Vec<u8>>,
 }
 
@@ -36,6 +39,12 @@ struct Prepared {
     columns: usize,
     /// `None`: there is no PDF to show.
     pdf: Option<PreparedPdf>,
+}
+
+impl Prepared {
+    fn bytes(&self) -> usize {
+        self.pdf.iter().flat_map(|pdf| &pdf.pages).map(Vec::len).sum()
+    }
 }
 
 /// A paper whose preview is still to be made.
@@ -49,6 +58,8 @@ struct Paper {
 /// What the work in the background needs to know.
 struct Plan {
     papers: Vec<Paper>,
+    /// The attachments of all papers around the selected one, the nearest first.
+    around: Vec<String>,
     db_path: String,
     base_dir: Option<String>,
     columns: usize,
@@ -90,6 +101,22 @@ impl PreparedPreviews {
     /// The file of an attachment is another one now.
     pub(crate) fn forget(&mut self, att_key: &str) {
         self.by_attachment.remove(att_key);
+    }
+
+    /// Keeps the preview of a paper. Beyond `max_bytes` it drops the papers last in `around`, so the furthest away.
+    /// Returns whether there is room for papers further away.
+    fn insert(&mut self, att_key: String, made: Prepared, around: &[String], max_bytes: usize) -> bool {
+        self.by_attachment.insert(att_key.clone(), made);
+        let mut bytes: usize = self.by_attachment.values().map(Prepared::bytes).sum();
+        for key in around.iter().rev() {
+            if bytes <= max_bytes {
+                break;
+            }
+            if let Some(dropped) = self.by_attachment.remove(key) {
+                bytes -= dropped.bytes();
+            }
+        }
+        self.by_attachment.contains_key(&att_key)
     }
 
     #[cfg(feature = "test-support")]
@@ -225,9 +252,10 @@ impl ItemPaneView {
                     .await;
                 let columns = plan.columns;
                 let kept = this.update(cx, |view, _| {
-                    view.attachment_previews.prepared.by_attachment.insert(att_key, Prepared { columns, pdf });
+                    let prepared = &mut view.attachment_previews.prepared;
+                    prepared.insert(att_key, Prepared { columns, pdf }, &plan.around, MAX_BYTES)
                 });
-                if kept.is_err() {
+                if !matches!(kept, Ok(true)) {
                     return;
                 }
             }
@@ -248,7 +276,8 @@ impl ItemPaneView {
         let prepared = &mut self.attachment_previews.prepared.by_attachment;
         prepared.retain(|key, _| near.contains(key.as_str()));
         let papers = around
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|(key, ..)| Some(*key) != shown && prepared.get(*key).is_none_or(|p| p.columns < columns))
             .map(|(key, content_type, stored_path)| Paper {
                 att_key: key.to_owned(),
@@ -258,6 +287,7 @@ impl ItemPaneView {
             .collect();
         Some(Plan {
             papers,
+            around: around.into_iter().map(|(key, ..)| key.to_owned()).collect(),
             db_path: state.db_path.clone(),
             base_dir: state.attachments_base_dir.clone(),
             columns,
@@ -270,7 +300,27 @@ impl ItemPaneView {
 
 #[cfg(test)]
 mod tests {
-    use super::places_around;
+    use super::{Prepared, PreparedPdf, PreparedPreviews, places_around};
+    use crate::previews::PdfDoc;
+    use std::sync::Arc;
+
+    fn page_of(bytes: usize) -> Prepared {
+        let doc = Arc::new(PdfDoc { path: Default::default(), sizes: Vec::new() });
+        Prepared { columns: 1, pdf: Some(PreparedPdf { doc, size: 0, modified: None, pages: vec![vec![0; bytes]] }) }
+    }
+
+    #[test]
+    fn beyond_the_limit_the_papers_furthest_away_go_first() {
+        let around = ["a", "b", "c", "d"].map(str::to_owned);
+        let mut previews = PreparedPreviews::default();
+        // Made for an earlier selection, when `d` was near.
+        assert!(previews.insert("d".into(), page_of(4), &around, 10));
+        assert!(previews.insert("a".into(), page_of(4), &around, 10));
+        assert!(previews.insert("b".into(), page_of(4), &around, 10));
+        assert!(previews.get("d").is_none(), "the nearer papers need its room");
+        assert!(!previews.insert("c".into(), page_of(4), &around, 10), "no room for papers further away");
+        assert!(["a", "b"].iter().all(|key| previews.get(key).is_some()));
+    }
 
     #[test]
     fn the_nearest_papers_come_first() {

@@ -2604,9 +2604,12 @@ pub fn page_to_png(page: &RenderImage) -> Option<Vec<u8>> {
     let size = page.size(0);
     let (w, h) = (u32::try_from(size.width.0).ok()?, u32::try_from(size.height.0).ok()?);
     let mut png = Vec::new();
-    PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::Adaptive)
+    // For pages of text this is a fifth of what `CompressionType::Fast` makes, and quicker to read. It takes some
+    // milliseconds longer to write.
+    PngEncoder::new_with_quality(&mut png, CompressionType::Level(1), FilterType::NoFilter)
         .write_image(page.as_bytes(0)?, w, h, image::ColorType::Rgba8.into())
         .ok()?;
+    png.shrink_to_fit();
     Some(png)
 }
 
