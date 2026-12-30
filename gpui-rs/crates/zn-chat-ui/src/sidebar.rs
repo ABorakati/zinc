@@ -491,6 +491,9 @@ pub struct ChatSidebarView {
     confirm_remove_agent_id: Option<String>,
     sign_in: Option<SignInView>,
     custom_agent_summary: Option<String>,
+    search_folders: Vec<String>,
+    search_folder_problem: Option<String>,
+    search_folder_input: Entity<TextInput>,
     addon_setup: Option<AddonSetupView>,
     addon_list_expanded: bool,
     /// Scroll area of the choose-an-assistant screen: the heading, then one child per assistant.
@@ -580,6 +583,15 @@ impl ChatSidebarView {
         let catalog_search_input =
             cx.new(|cx| TextInput::new(window, cx).placeholder("Search assistants…"));
 
+        let search_folder_input =
+            cx.new(|cx| TextInput::new(window, cx).placeholder("Folder, such as ~/.local/bin"));
+        cx.subscribe(&search_folder_input, |this, _, ev: &InputEvent, cx| {
+            if *ev == InputEvent::Submit {
+                this.add_search_folder(cx);
+            }
+        })
+        .detach();
+
         let sub_composer =
             cx.subscribe_in(&composer, window, |this, _, ev: &InputEvent, window, cx| {
                 if *ev == InputEvent::Submit {
@@ -633,6 +645,9 @@ impl ChatSidebarView {
             confirm_remove_agent_id: None,
             sign_in: None,
             custom_agent_summary: None,
+            search_folders: Vec::new(),
+            search_folder_problem: None,
+            search_folder_input,
             addon_setup: None,
             addon_list_expanded: false,
             choose_scroll: ScrollHandle::new(),
@@ -1141,6 +1156,7 @@ impl ChatSidebarView {
             &self.custom_name_input,
             &self.custom_exe_input,
             &self.custom_args_input,
+            &self.search_folder_input,
         ]
         .iter()
         .any(|input| input.read(cx).focus().is_focused(window))
@@ -1670,6 +1686,12 @@ impl ChatSidebarView {
         self.catalog = snapshot.catalog;
         self.sign_in = snapshot.sign_in;
         self.custom_agent_summary = snapshot.custom_agent_summary;
+        if snapshot.search_folders.len() > self.search_folders.len() {
+            self.search_folder_input
+                .update(cx, |input, cx| input.set_text("", cx));
+        }
+        self.search_folders = snapshot.search_folders;
+        self.search_folder_problem = snapshot.search_folder_problem;
         let prev_setup_agent = self.addon_setup.as_ref().map(|s| s.agent_id.as_str());
         let next_setup_agent = snapshot.addon_setup.as_ref().map(|s| s.agent_id.as_str());
         if prev_setup_agent != next_setup_agent {
@@ -2833,6 +2855,22 @@ impl ChatSidebarView {
             let confirming_remove =
                 removable && self.confirm_remove_agent_id.as_deref() == Some(agent.id.as_str());
 
+            let programs = (in_settings && !agent.programs.is_empty()).then(|| {
+                div()
+                    .debug_selector({
+                        let id = agent.id.clone();
+                        move || format!("assistant-programs-{id}")
+                    })
+                    .text_size(text_xs)
+                    .text_color(colors.fg_muted)
+                    .children(
+                        agent
+                            .programs
+                            .iter()
+                            .map(|p| div().child(sanitize_display_text(p, 512, false))),
+                    )
+            });
+
             let remove_controls = if removable {
                 let weak_rm = cx.entity().downgrade();
                 let weak_cancel_rm = cx.entity().downgrade();
@@ -2987,7 +3025,8 @@ impl ChatSidebarView {
                                         .tone(Tone::Success)
                                         .dot(),
                                     ),
-                                ),
+                                )
+                                .children(programs),
                         )
                         .child(
                             div()
@@ -3076,7 +3115,8 @@ impl ChatSidebarView {
                                         .text_color(colors.fg_muted)
                                         .child("Zinc needs a small add-on to talk to it."),
                                 )
-                            }),
+                            })
+                            .children(programs),
                     )
                     .child(
                         div()
@@ -3376,6 +3416,102 @@ impl ChatSidebarView {
             })
     }
 
+    /// The field for a folder to look for assistants in.
+    pub fn search_folder_input(&self) -> &Entity<TextInput> {
+        &self.search_folder_input
+    }
+
+    fn add_search_folder(&mut self, cx: &mut Context<Self>) {
+        let folder = self.search_folder_input.read(cx).text().trim().to_owned();
+        if !folder.is_empty() {
+            self.emit_event(ChatSidebarEvent::AddSearchFolder { folder });
+            cx.notify();
+        }
+    }
+
+    /// The user's own folders to look for assistants in.
+    fn render_search_folders(&self, cx: &Context<Self>) -> Div {
+        let theme = cx.theme();
+        let colors = &theme.colors;
+        let text_xs = theme.text_size(TextSize::Xs);
+        let weak = cx.entity().downgrade();
+        let rows = self.search_folders.iter().enumerate().map(|(ix, folder)| {
+            let (weak, folder) = (weak.clone(), folder.clone());
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .pl(px(8.))
+                .rounded(theme.radius(Radius::Sm))
+                .bg(colors.sunken)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(text_xs)
+                        .text_color(colors.fg)
+                        .child(sanitize_display_text(&folder, 512, false)),
+                )
+                .child(
+                    Button::new(
+                        SharedString::from(format!("search-folder-rm-{ix}")),
+                        "Remove",
+                    )
+                    .variant(ButtonVariant::Ghost)
+                    .size(ControlSize::Sm)
+                    .on_click(move |_, _, cx| {
+                        let folder = folder.clone();
+                        let _ = weak.update(cx, |this, cx| {
+                            this.emit_event(ChatSidebarEvent::RemoveSearchFolder { folder });
+                            cx.notify();
+                        });
+                    }),
+                )
+        });
+        let rows: Vec<Div> = rows.collect();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .text_size(text_xs)
+                    .text_color(colors.fg_muted)
+                    .child("Is an assistant missing, or is it the wrong one? Add the folder its program is in. Zinc looks there first, also for programs it needs, such as Node.js."),
+            )
+            .children(rows)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.search_folder_input).size(ControlSize::Sm)),
+                    )
+                    .child(
+                        Button::new("search-folder-add", "Add folder")
+                            .variant(ButtonVariant::Secondary)
+                            .size(ControlSize::Sm)
+                            .disabled(!self.controller_attached)
+                            .on_click(move |_, _, cx| {
+                                let _ = weak.update(cx, |this, cx| this.add_search_folder(cx));
+                            }),
+                    ),
+            )
+            .when_some(self.search_folder_problem.clone(), |el, problem| {
+                el.child(
+                    div()
+                        .debug_selector(|| "search-folder-problem".to_owned())
+                        .text_size(text_xs)
+                        .text_color(colors.danger)
+                        .child(problem),
+                )
+            })
+    }
+
     fn render_privacy_notice(&self, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.ai_chat_enabled {
             return div().into_any_element();
@@ -3386,15 +3522,20 @@ impl ChatSidebarView {
         }
         let max_text = self.sidebar_limits.max_display_text_bytes;
         let notice = sanitize_display_text(&self.trust_warning.notice, max_text * 2, true);
-        let can_ack = self.selected_agent_id.is_some();
         let weak_ack = cx.entity().downgrade();
         let weak_dismiss = cx.entity().downgrade();
 
-        let action = if blocking {
-            Button::new("sidebar-trust-ack", "Continue")
+        let action = if blocking && self.selected_agent_id.is_none() {
+            div()
+                .debug_selector(|| "trust-select-first".to_owned())
+                .text_size(cx.theme().text_size(TextSize::Sm))
+                .text_color(cx.theme().colors.fg_muted)
+                .child("Select an assistant first")
+                .into_any_element()
+        } else if blocking {
+            Button::new("sidebar-trust-ack", "Accept")
                 .variant(ButtonVariant::Primary)
                 .size(ControlSize::Sm)
-                .disabled(!can_ack)
                 .on_click(move |_, _, cx| {
                     let _ = weak_ack.update(cx, |this, cx| {
                         if let Some(agent_id) = this.selected_agent_id.clone() {
@@ -3404,6 +3545,7 @@ impl ChatSidebarView {
                         }
                     });
                 })
+                .into_any_element()
         } else {
             Button::new("sidebar-trust-dismiss", "Close")
                 .variant(ButtonVariant::Secondary)
@@ -3414,6 +3556,7 @@ impl ChatSidebarView {
                         cx.notify();
                     });
                 })
+                .into_any_element()
         };
 
         div()
@@ -5233,6 +5376,8 @@ impl ChatSidebarView {
                     )
                 }),
         );
+
+        body = body.child(self.render_search_folders(cx));
 
         let sb = render_chat_scrollbar(
             "sidebar-settings-sb",

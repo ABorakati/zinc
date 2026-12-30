@@ -75,6 +75,7 @@ fn sample_agents() -> Vec<AgentDescriptor> {
                     note: None,
                 },
             ],
+            programs: Vec::new(),
             missing_adapter_steps: None,
             upstream_url: None,
         },
@@ -89,6 +90,7 @@ fn sample_agents() -> Vec<AgentDescriptor> {
             },
             version: None,
             models: vec![],
+            programs: Vec::new(),
             missing_adapter_steps: None,
             upstream_url: None,
         },
@@ -1080,6 +1082,7 @@ fn layout_bounds_75_percent_transcript_settings_overlay_stable_and_280px_no_over
                     label: "Gemini Neon Experimental Ultra High Reasoning".into(),
                     note: None,
                 }],
+                programs: Vec::new(),
                 missing_adapter_steps: None,
                 upstream_url: None,
             }];
@@ -1474,6 +1477,7 @@ fn choose_assistant_and_citations_render_cleanly(cx: &mut TestAppContext) {
         },
         version: None,
         models: vec![],
+        programs: Vec::new(),
         missing_adapter_steps: Some("Install the add-on first.".into()),
         upstream_url: Some("https://example.invalid/addon".into()),
     });
@@ -1488,6 +1492,7 @@ fn choose_assistant_and_citations_render_cleanly(cx: &mut TestAppContext) {
         },
         version: None,
         models: vec![],
+        programs: Vec::new(),
         missing_adapter_steps: None,
         upstream_url: None,
     });
@@ -1832,6 +1837,7 @@ fn addon_setup_validation_gating_and_narrow_layout(cx: &mut TestAppContext) {
             auth_status: AgentAuthStatus::Unknown,
             version: None,
             models: vec![],
+            programs: Vec::new(),
             missing_adapter_steps: Some("Manual steps".into()),
             upstream_url: Some("https://example.invalid/claude".into()),
         },
@@ -1844,6 +1850,7 @@ fn addon_setup_validation_gating_and_narrow_layout(cx: &mut TestAppContext) {
             auth_status: AgentAuthStatus::Unknown,
             version: None,
             models: vec![],
+            programs: Vec::new(),
             missing_adapter_steps: Some("Manual steps".into()),
             upstream_url: Some("https://example.invalid/codex".into()),
         },
@@ -3405,4 +3412,73 @@ fn a_permission_card_offers_every_choice_by_its_name(cx: &mut TestAppContext) {
         })
         .collect();
     assert_eq!(chosen, [Some("ask".to_owned())]);
+}
+
+#[gpui::test]
+fn the_notice_asks_for_an_assistant_before_it_can_be_accepted(cx: &mut TestAppContext) {
+    let mut snap = connected_snapshot(None);
+    snap.connection = AgentConnectionState::Disconnected;
+    snap.selected_agent_id = None;
+    let (cx, view, _) = open_hosted(cx, snap.clone());
+    assert!(cx.debug_bounds("trust-select-first").is_some());
+
+    snap.rev += 1;
+    snap.selected_agent_id = Some("codex".into());
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| v.apply_snapshot(snap, window, cx).unwrap());
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("trust-select-first").is_none());
+}
+
+#[gpui::test]
+fn settings_show_the_found_program_and_take_a_folder(cx: &mut TestAppContext) {
+    let mut snap = connected_snapshot(Some("claude-code"));
+    snap.agents[0].programs = vec!["~/.local/bin/claude".into()];
+    let (cx, view, _) = open_hosted(cx, snap.clone());
+    view.update(cx, |v, cx| v.set_settings_open(true, cx));
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("assistant-programs-claude-code").is_some(),
+        "the path of Claude Code"
+    );
+    assert!(cx.debug_bounds("assistant-programs-codex").is_none());
+
+    // Typed into the field of the settings page, not into the message box.
+    cx.update(|window, cx| {
+        let field = view.read(cx).search_folder_input().read(cx).focus().clone();
+        window.focus(&field, cx);
+    });
+    view.update(cx, |v, _| v.drain_events());
+    cx.simulate_input("~/bin");
+    keys(cx, "enter");
+    let events = view.update(cx, |v, _| v.drain_events());
+    let folder = "~/bin".to_owned();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.event == ChatSidebarEvent::AddSearchFolder { folder: folder.clone() }),
+        "{events:?}"
+    );
+    assert_eq!(composer_text(cx, &view), "");
+
+    let field = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |v, cx| v.search_folder_input().read(cx).text().to_string())
+    };
+    let show = |cx: &mut VisualTestContext, snap: &ChatSidebarSnapshot| {
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| v.apply_snapshot(snap.clone(), window, cx).unwrap());
+        });
+        cx.run_until_parked();
+    };
+    // Refused: the text stays, to be corrected. Added: the field is empty again.
+    snap.rev += 1;
+    snap.search_folder_problem = Some("There is no such folder.".into());
+    show(cx, &snap);
+    assert_eq!(field(cx), folder);
+    snap.rev += 1;
+    snap.search_folder_problem = None;
+    snap.search_folders = vec![folder];
+    show(cx, &snap);
+    assert_eq!(field(cx), "");
 }

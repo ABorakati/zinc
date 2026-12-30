@@ -100,6 +100,7 @@ fn sample_agents() -> Vec<AgentDescriptor> {
                     note: None,
                 },
             ],
+            programs: Vec::new(),
             missing_adapter_steps: None,
             upstream_url: None,
         },
@@ -116,6 +117,7 @@ fn sample_agents() -> Vec<AgentDescriptor> {
                 label: "Gemini Neon Experimental High".into(),
                 note: None,
             }],
+            programs: Vec::new(),
             missing_adapter_steps: None,
             upstream_url: None,
         },
@@ -130,6 +132,7 @@ fn sample_agents() -> Vec<AgentDescriptor> {
             },
             version: None,
             models: vec![],
+            programs: Vec::new(),
             missing_adapter_steps: Some(
                 "Install the Codex ACP add-on with npm, then click Refresh assistants.".into(),
             ),
@@ -386,6 +389,7 @@ fn sample_snapshot(state: &str) -> (ChatSidebarSnapshot, bool, bool) {
                         },
                         version: None,
                         models: vec![],
+                        programs: Vec::new(),
                         missing_adapter_steps: Some(
                             "Install @agentclientprotocol/claude-agent-acp with npm.".into(),
                         ),
@@ -404,6 +408,7 @@ fn sample_snapshot(state: &str) -> (ChatSidebarSnapshot, bool, bool) {
                         },
                         version: None,
                         models: vec![],
+                        programs: Vec::new(),
                         missing_adapter_steps: Some(
                             "Install @agentclientprotocol/codex-acp with npm.".into(),
                         ),
@@ -513,6 +518,7 @@ fn sample_snapshot(state: &str) -> (ChatSidebarSnapshot, bool, bool) {
                 },
                 version: None,
                 models: vec![],
+                programs: Vec::new(),
                 missing_adapter_steps: None,
                 upstream_url: None,
             });
@@ -1256,6 +1262,38 @@ fn sample_snapshot(state: &str) -> (ChatSidebarSnapshot, bool, bool) {
                 ..base
             },
             false,
+            false,
+        ),
+        "choose-notice" => (
+            ChatSidebarSnapshot {
+                selected_agent_id: None,
+                connection: AgentConnectionState::Disconnected,
+                trust_warning: TrustWarningState::default(),
+                ..base
+            },
+            false,
+            false,
+        ),
+        "folders" => (
+            ChatSidebarSnapshot {
+                connection: AgentConnectionState::Disconnected,
+                agents: base
+                    .agents
+                    .iter()
+                    .cloned()
+                    .map(|mut a| {
+                        a.programs = vec![
+                            format!("~/.local/bin/{}", a.id),
+                            "/opt/homebrew/Cellar/node/24.1.0/bin/node".into(),
+                        ];
+                        a
+                    })
+                    .collect(),
+                search_folders: vec!["/Users/ada/Library/Tools/assistants/bin".into()],
+                search_folder_problem: Some("There is no such folder.".into()),
+                ..base
+            },
+            true,
             false,
         ),
         "settings" => (

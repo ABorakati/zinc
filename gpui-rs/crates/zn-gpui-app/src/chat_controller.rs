@@ -60,7 +60,7 @@ use zn_chat_broker::{
 };
 use zn_chat_discovery::{
     AddonHttp, AddonRequest, AgentAvailability, AgentCommand, AgentStatus, CustomAgentConfig,
-    KNOWN_AGENTS, NpmHttp, discover_report_with_local_root,
+    KNOWN_AGENTS, NpmHttp, add_path, discover_report_with_local_root, search_path,
 };
 use zn_chat_ui::{
     ActiveTurnState, AgentAuthStatus, AgentConnectionState, AgentDescriptor, AgentProviderKind,
@@ -609,6 +609,7 @@ pub enum HostAction {
         selected_agent_id: Option<String>,
         custom_agent: Option<CustomAgentSetting>,
         acknowledged_agents: Vec<String>,
+        search_folders: Vec<String>,
     },
 }
 
@@ -618,6 +619,8 @@ pub struct ChatControllerConfig {
     pub selected_agent_id: Option<String>,
     pub custom_agent: Option<CustomAgentSetting>,
     pub acknowledged_agents: Vec<String>,
+    /// The user's own folders to look for programs in, before all others.
+    pub search_folders: Vec<String>,
     pub workspace_dir: PathBuf,
     /// Where Zinc keeps the assistants' add-ons.
     pub addons_dir: PathBuf,
@@ -1276,6 +1279,21 @@ fn statuses_to_descriptors(
                     None,
                 ),
             };
+        let found = match &st.availability {
+            AgentAvailability::Ready {
+                command,
+                underlying_cli,
+                ..
+            } => [underlying_cli.as_ref(), Some(&command.executable)],
+            AgentAvailability::MissingAdapter { cli_path, .. } => [Some(cli_path), None],
+            _ => [None, None],
+        };
+        let mut programs: Vec<String> = found
+            .into_iter()
+            .flatten()
+            .map(|p| zn_ui_state::abbreviate_folder_path(&p.to_string_lossy()))
+            .collect();
+        programs.dedup();
         out.push((
             id.clone(),
             AgentDescriptor {
@@ -1286,6 +1304,7 @@ fn statuses_to_descriptors(
                 acp_supported,
                 auth_status,
                 version: None,
+                programs,
                 models: Vec::new(),
                 missing_adapter_steps: missing_steps,
                 upstream_url,
@@ -2203,6 +2222,9 @@ pub struct ChatController {
     custom_path_env: Option<(Option<std::ffi::OsString>, Option<std::ffi::OsString>)>,
     custom_agent: Option<CustomAgentSetting>,
     acknowledged_agents: BTreeSet<String>,
+    search_folders: Vec<String>,
+    /// Why the folder typed last was not added.
+    search_folder_problem: Option<String>,
     active_collection_key: Option<String>,
     active_collection_name: Option<String>,
     selected_item_count: usize,
@@ -2328,6 +2350,8 @@ impl ChatController {
             custom_path_env: config.custom_path_env,
             custom_agent: config.custom_agent,
             acknowledged_agents: acknowledged_set,
+            search_folders: config.search_folders,
+            search_folder_problem: None,
             active_collection_key: None,
             active_collection_name: None,
             selected_item_count: 0,
@@ -2560,7 +2584,41 @@ impl ChatController {
             selected_agent_id: self.selected_agent_id.clone(),
             custom_agent: self.custom_agent.clone(),
             acknowledged_agents: self.acknowledged_agents.iter().cloned().collect(),
+            search_folders: self.search_folders.clone(),
         });
+    }
+
+    fn add_search_folder(&mut self, typed: &str) {
+        let typed = typed.trim();
+        let in_home = typed
+            .strip_prefix('~')
+            .filter(|rest| rest.is_empty() || rest.starts_with(std::path::is_separator));
+        let folder = match (in_home, std::env::home_dir()) {
+            (Some(rest), Some(home)) => home.join(rest.trim_start_matches(std::path::is_separator)),
+            _ => PathBuf::from(typed),
+        };
+        let problem = if !folder.is_absolute() {
+            Some("Type the full path of a folder, such as ~/.local/bin.")
+        } else if !folder.is_dir() {
+            Some("There is no such folder.")
+        } else if std::env::join_paths([&folder]).is_err() {
+            Some("Zinc cannot use this folder, because of a character in its name.")
+        } else {
+            None
+        };
+        self.search_folder_problem = problem.map(str::to_owned);
+        self.dirty = true;
+        let folder = folder.to_string_lossy().into_owned();
+        if problem.is_none() && !self.search_folders.contains(&folder) {
+            self.search_folders.push(folder);
+            self.search_folders_changed();
+        }
+    }
+
+    fn search_folders_changed(&mut self) {
+        self.persist_prefs();
+        self.refresh_agents();
+        self.dirty = true;
     }
 
     fn sync_trust_for_selected_agent(&mut self) {
@@ -2640,9 +2698,17 @@ impl ChatController {
     }
 
     fn path_env(&self) -> (Option<std::ffi::OsString>, Option<std::ffi::OsString>) {
-        self.custom_path_env
-            .clone()
-            .unwrap_or_else(|| (std::env::var_os("PATH"), std::env::var_os("PATHEXT")))
+        let extra: Vec<PathBuf> = self.search_folders.iter().map(PathBuf::from).collect();
+        match &self.custom_path_env {
+            Some((path, pathext)) => (
+                search_path::joined(&extra, path.as_deref(), Vec::new()),
+                pathext.clone(),
+            ),
+            None => (
+                search_path::search_path(&extra, std::env::var_os("PATH").as_deref()),
+                std::env::var_os("PATHEXT"),
+            ),
+        }
     }
 
     /// Looks up the files of an add-on, to ask the user. A running install goes on.
@@ -2927,6 +2993,12 @@ impl ChatController {
                 self.dirty = true;
             }
             ChatSidebarEvent::RefreshAgents => self.refresh_agents(),
+            ChatSidebarEvent::AddSearchFolder { folder } => self.add_search_folder(&folder),
+            ChatSidebarEvent::RemoveSearchFolder { folder } => {
+                self.search_folders.retain(|f| *f != folder);
+                self.search_folder_problem = None;
+                self.search_folders_changed();
+            }
             ChatSidebarEvent::SelectAgent { agent_id } => {
                 if self.selected_agent_id.as_deref() != Some(agent_id.as_str()) {
                     self.disconnect_agent_only("assistant switched");
@@ -3899,6 +3971,8 @@ impl ChatController {
             catalog: self.catalog_view(),
             sign_in: self.sign_in.clone(),
             custom_agent_summary,
+            search_folders: self.search_folders.clone(),
+            search_folder_problem: self.search_folder_problem.clone(),
             addon_setup: self.addon_install.as_ref().map(AddonInstall::view),
             permission_posture: self.permission_posture,
             scope_mode: self.scope_mode,
@@ -4014,11 +4088,13 @@ impl ChatController {
                         RedactedSecret::new(format!("Bearer {}", active.token.expose_secret())),
                     )],
                 };
+                let mut env = command.env;
+                add_path(&mut env, self.path_env().0.as_deref());
                 let launch = SessionLaunchConfig {
                     command: AcpCommandSpec {
                         executable: command.executable,
                         argv: command.args,
-                        env_overrides: command.env,
+                        env_overrides: env,
                         cwd: workspace_dir,
                     },
                     client: ClientConfig {
@@ -4839,6 +4915,7 @@ mod tests {
             selected_agent_id: Some("fixture".to_owned()),
             custom_agent: None,
             acknowledged_agents: Vec::new(),
+            search_folders: Vec::new(),
             workspace_dir: ws.to_path_buf(),
             addons_dir: ws.join("addons"),
             addon_http: None,
@@ -5856,6 +5933,7 @@ mod tests {
             selected_agent_id: Some("fixture".to_owned()),
             custom_agent: None,
             acknowledged_agents: Vec::new(),
+            search_folders: Vec::new(),
             workspace_dir: ws.clone(),
             addons_dir: ws.join("addons"),
             addon_http: None,
@@ -6189,6 +6267,7 @@ mod tests {
             selected_agent_id: None,
             custom_agent: None,
             acknowledged_agents: Vec::new(),
+            search_folders: Vec::new(),
             workspace_dir: ws.clone(),
             addons_dir: ws.join("addons"),
             addon_http: None,
@@ -6237,6 +6316,7 @@ mod tests {
             selected_agent_id: None,
             custom_agent: None,
             acknowledged_agents: Vec::new(),
+            search_folders: Vec::new(),
             workspace_dir: ws.to_path_buf(),
             addons_dir: ws.join("addons"),
             addon_http: Some(npm.clone()),
@@ -6260,6 +6340,69 @@ mod tests {
 
     fn codex_is_ready(ctrl: &ChatController) -> bool {
         ctrl.commands.contains_key("codex-acp")
+    }
+
+    #[test]
+    fn a_folder_the_user_adds_is_searched_and_saved() {
+        let ws = temp_workspace("search-folder");
+        let (mut ctrl, _npm) = addon_ctrl(&ws, b"");
+        let codex = |c: &mut ChatController| {
+            c.snapshot()
+                .agents
+                .into_iter()
+                .find(|a| a.id == "codex-acp")
+                .expect("codex")
+        };
+        let bin = ws.join("bin");
+        let mine = ws.join("mine");
+        std::fs::create_dir_all(&mine).expect("mine");
+        for file in std::fs::read_dir(&bin).expect("bin").flatten() {
+            std::fs::copy(file.path(), mine.join(file.file_name())).expect("copy");
+        }
+        let file_in = |dir: &Path| {
+            let file = dir.join(format!("codex{}", std::env::consts::EXE_SUFFIX));
+            vec![zn_ui_state::abbreviate_folder_path(&file.to_string_lossy())]
+        };
+        assert_eq!(codex(&mut ctrl).programs, file_in(&bin));
+        ctrl.drain_host_actions();
+
+        let gone = ws.join("gone").to_string_lossy().into_owned();
+        for wrong in ["mine", "", gone.as_str()] {
+            ctrl.handle_event(make_env(ChatSidebarEvent::AddSearchFolder {
+                folder: wrong.to_owned(),
+            }));
+            let snapshot = ctrl.snapshot();
+            assert!(snapshot.search_folder_problem.is_some(), "{wrong}");
+            assert!(snapshot.search_folders.is_empty(), "{wrong}");
+        }
+        assert!(ctrl.drain_host_actions().is_empty());
+
+        let folder = mine.to_string_lossy().into_owned();
+        for typed in [folder.clone(), format!(" {folder} ")] {
+            ctrl.handle_event(make_env(ChatSidebarEvent::AddSearchFolder {
+                folder: typed,
+            }));
+        }
+        wait_for(&mut ctrl, Duration::from_secs(5), |c| {
+            c.discovery_rx.is_none()
+        });
+        assert_eq!(codex(&mut ctrl).programs, file_in(&mine));
+        assert_eq!(ctrl.snapshot().search_folders, [folder.clone()]);
+        assert_eq!(ctrl.snapshot().search_folder_problem, None);
+        assert!(ctrl.drain_host_actions().iter().any(|a| matches!(
+            a,
+            HostAction::PersistPrefs { search_folders, .. } if *search_folders == [folder.clone()]
+        )));
+        let first = std::env::split_paths(&ctrl.path_env().0.expect("path")).next();
+        assert_eq!(first, Some(mine));
+
+        ctrl.handle_event(make_env(ChatSidebarEvent::RemoveSearchFolder { folder }));
+        wait_for(&mut ctrl, Duration::from_secs(5), |c| {
+            c.discovery_rx.is_none()
+        });
+        assert_eq!(codex(&mut ctrl).programs, file_in(&bin));
+        ctrl.shutdown();
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     #[test]
@@ -6409,6 +6552,7 @@ mod tests {
             selected_agent_id: Some("fixture".to_owned()),
             custom_agent: None,
             acknowledged_agents: vec!["fixture".to_owned()],
+            search_folders: Vec::new(),
             workspace_dir: ws.clone(),
             addons_dir: ws.join("addons"),
             addon_http: None,
@@ -6506,6 +6650,7 @@ mod tests {
             selected_agent_id: Some("fixture".to_owned()),
             custom_agent: None,
             acknowledged_agents: vec!["fixture".to_owned()],
+            search_folders: Vec::new(),
             workspace_dir: ws.clone(),
             addons_dir: ws.join("addons"),
             addon_http: None,

@@ -338,7 +338,7 @@ pub fn prepare(
         AgentId::Antigravity => None,
     };
     if let Some(needed) = minimum.and_then(parse_version)
-        && let Some(installed) = version_of(&cli)
+        && let Some(installed) = version_of(&cli, path)
         && installed < needed
     {
         return failed(format!(
@@ -1022,7 +1022,7 @@ fn find_runtime_named(
     let real = fs::canonicalize(&found).ok().map(plain_windows_path);
     real.into_iter()
         .chain([found])
-        .find(|p| version_of(p).is_some_and(|v| v >= minimum))
+        .find(|p| version_of(p, path).is_some_and(|v| v >= minimum))
 }
 
 /// Bun from an earlier install of another add-on.
@@ -1176,8 +1176,12 @@ fn version_text((major, minor, patch): Version) -> String {
 }
 
 /// Runs `program --version`. `None` when it fails, says nothing useful, or takes too long.
-fn version_of(program: &Path) -> Option<Version> {
+/// `path` is for programs that are scripts and look for their own interpreter.
+fn version_of(program: &Path, path: Option<&OsStr>) -> Option<Version> {
     let mut command = Command::new(program);
+    if let Some(path) = path {
+        command.env("PATH", path);
+    }
     command
         .arg("--version")
         .stdin(Stdio::null())

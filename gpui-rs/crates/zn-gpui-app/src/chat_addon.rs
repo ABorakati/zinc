@@ -3,7 +3,7 @@
 //! The user sees the exact list of files first. [`AddonInstall::confirm`] installs that list and
 //! does nothing in any other state.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -13,7 +13,7 @@ use std::time::Duration;
 use zn_chat_acp::{AcpCommandSpec, AcpError, check_starts};
 use zn_chat_discovery::addon::{install, prepare};
 use zn_chat_discovery::catalog::{fetch as fetch_catalog, prepare_entry, refresh_states};
-use zn_chat_discovery::{AddonError, AddonHttp, AddonPlan, AddonRequest, CatalogEntry};
+use zn_chat_discovery::{AddonError, AddonHttp, AddonPlan, AddonRequest, CatalogEntry, add_path};
 use zn_chat_ui::{AddonDownloadView, AddonSetupPhase, AddonSetupView};
 
 const START_TIMEOUT: Duration = Duration::from_secs(30);
@@ -37,6 +37,8 @@ pub(crate) struct AddonInstall {
     http: Arc<dyn AddonHttp>,
     cancel: Arc<AtomicBool>,
     events: mpsc::Receiver<Event>,
+    /// The `PATH` the add-on is started with.
+    path: Option<OsString>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +58,7 @@ impl AddonInstall {
         request: AddonRequest,
         http: Arc<dyn AddonHttp>,
     ) -> Self {
+        let path = request.path.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let events = in_background({
             let (http, cancel) = (Arc::clone(&http), Arc::clone(&cancel));
@@ -72,6 +75,7 @@ impl AddonInstall {
             http,
             cancel,
             events,
+            path,
         }
     }
 
@@ -87,6 +91,7 @@ impl AddonInstall {
         let cancel = Arc::new(AtomicBool::new(false));
         let events = in_background({
             let (http, cancel) = (Arc::clone(&http), Arc::clone(&cancel));
+            let path = path.clone();
             move |_| {
                 let plan = prepare_entry(
                     &entry,
@@ -106,6 +111,7 @@ impl AddonInstall {
             http,
             cancel,
             events,
+            path,
         }
     }
 
@@ -122,13 +128,15 @@ impl AddonInstall {
             total_bytes: plan.total_bytes(),
         };
         let (http, cancel) = (Arc::clone(&self.http), Arc::clone(&self.cancel));
+        let path = self.path.clone();
         self.events = in_background(move |events| {
             let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
             install(&plan, &*http, &cancel, &mut |received| {
                 let _ = events.send(Event::Received(received));
             })?;
             let _ = events.send(Event::Unpacked);
-            let result = start_once(&plan, workspace, &cancel).and_then(|()| plan.finish());
+            let result =
+                start_once(&plan, workspace, path.as_deref(), &cancel).and_then(|()| plan.finish());
             if result.is_err() {
                 plan.discard();
             }
@@ -226,14 +234,20 @@ fn consent(plan: &AddonPlan) -> AddonSetupPhase {
 }
 
 /// Starts the add-on, waits for its first answer and stops it. Sends no question to the assistant.
-fn start_once(plan: &AddonPlan, workspace: PathBuf, cancel: &AtomicBool) -> Result<(), AddonError> {
+fn start_once(
+    plan: &AddonPlan,
+    workspace: PathBuf,
+    path: Option<&OsStr>,
+    cancel: &AtomicBool,
+) -> Result<(), AddonError> {
     let did_not_start = |reason: String| {
         AddonError::Failed(format!(
             "The add-on did not start, so Zinc removed it again. ({reason})"
         ))
     };
     std::fs::create_dir_all(&workspace).map_err(|e| did_not_start(e.to_string()))?;
-    let command = plan.command().clone();
+    let mut command = plan.command().clone();
+    add_path(&mut command.env, path);
     let spec = AcpCommandSpec {
         executable: command.executable,
         argv: command.args,

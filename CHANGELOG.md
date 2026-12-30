@@ -21,6 +21,8 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **AI Chat finds your assistants on a Mac (#117, reported by @alberti42):** when Zinc was started from the Finder or the Dock, it did not see Claude Code or Codex in folders such as `~/.local/bin`. Now it looks in the usual folders, also for Node.js. **Chat settings** shows which program it found, and you can add folders of your own.
+- **The privacy notice of AI Chat says what to do:** it asks you to select an assistant first, instead of showing a grey button. The button is now called **Accept**.
 - **Zinc stayed in front of other windows:** on Windows, the window could remain on top after a start, even when you clicked another window.
 - **Smoother maximize and restore on Windows:** the window now shows its new layout from the first moment of the animation. Before, it was empty for a moment.
 - **Files that nobody uploaded no longer count as failed (#102, @alberti42):** when an entry on zotero.org names a file that was never uploaded there, Zinc does not ask for it any more. Before, the message after each sync said that it could not be synced.

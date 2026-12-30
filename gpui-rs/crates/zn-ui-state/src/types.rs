@@ -1318,6 +1318,8 @@ pub struct AiChatPrefs {
     /// Assistant ids for which the user has acknowledged the one-time privacy notice.
     #[serde(default)]
     pub acknowledged_agents: Vec<String>,
+    /// Folders to look for assistants and their programs in, before all others.
+    pub search_folders: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sidebar_width: Option<f32>,
 }

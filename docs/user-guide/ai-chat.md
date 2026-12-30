@@ -137,11 +137,12 @@ A request to use a tool shows every choice the assistant offers.
 
 - **Your text goes to the assistant's provider.** The text of the papers, figures, tables and notes you let the assistant read is sent to that assistant's provider under your own account with them.
 - **No sandbox around the assistant.** The assistant is a separate program installed on your computer. It runs with your own user permissions, not in a Zinc sandbox.
-- **The first time you use an assistant**, Zinc shows a **Privacy and permissions** notice explaining this. Click **Continue** to proceed. You can reopen it at any time from **Chat settings > Privacy notice**, or clear your acknowledgement with **Reset notice**.
+- **The first time you use an assistant**, Zinc shows a **Privacy and permissions** notice explaining this. Select an assistant, then click **Accept**. You can reopen it at any time from **Chat settings > Privacy notice**, or clear your acknowledgement with **Reset notice**.
 - **Answers can be wrong.** Check the linked passages, figures and tables before citing a claim.
 
 ## Common problems
 
-- **An assistant is missing.** Install it, then click **Refresh assistants** in **Chat settings**, or look for it under **Add assistant…**.
+- **An assistant is missing.** Install it, then click **Refresh assistants** in **Chat settings**, or look for it under **Add assistant…**. If it is installed, type the folder of its program in **Chat settings** and click **Add folder**.
+- **Zinc uses the wrong program.** **Chat settings** shows which program Zinc found for each assistant. If you have several, add the folder of the right one: Zinc looks in your folders first, also for Node.js.
 - **Needs setup.** Claude Code and Codex need their official add-on before Zinc can connect. Click **Set up**. To install it yourself, open **Chat settings** and click **Set up by hand**.
 - **You've hit your usage limit.** The message comes from the assistant's provider under your account. Wait until the limit resets, switch to another assistant or model, or check your plan with the provider.

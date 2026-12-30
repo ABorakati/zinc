@@ -6473,7 +6473,14 @@ impl ZincApp {
         if self.chat_controller.is_some() {
             return;
         }
-        let (enabled, selected_agent_id, custom_agent, acknowledged_agents, attachments_base_dir) = {
+        let (
+            enabled,
+            selected_agent_id,
+            custom_agent,
+            acknowledged_agents,
+            search_folders,
+            attachments_base_dir,
+        ) = {
             let st = self.state.read(cx);
             let custom = st.ai_chat.custom_executable.as_ref().map(|exe| {
                 crate::chat_controller::CustomAgentSetting {
@@ -6495,6 +6502,7 @@ impl ZincApp {
                     .filter(|id| !matches!(id.as_str(), "gemini" | "gemini-cli")),
                 custom,
                 st.ai_chat.acknowledged_agents.clone(),
+                st.ai_chat.search_folders.clone(),
                 st.attachments_base_dir.clone(),
             )
         };
@@ -6569,6 +6577,7 @@ impl ZincApp {
                 selected_agent_id,
                 custom_agent,
                 acknowledged_agents,
+                search_folders,
                 workspace_dir,
                 addons_dir,
                 addon_http: None,
@@ -6702,11 +6711,13 @@ impl ZincApp {
                     selected_agent_id,
                     custom_agent,
                     acknowledged_agents,
+                    search_folders,
                 } => {
                     self.state.update(cx, |st, cx| {
                         st.ai_chat.enabled = enabled;
                         st.ai_chat.selected_agent_id = selected_agent_id;
                         st.ai_chat.acknowledged_agents = acknowledged_agents;
+                        st.ai_chat.search_folders = search_folders;
                         match custom_agent {
                             Some(c) => {
                                 st.ai_chat.custom_name = Some(c.name);

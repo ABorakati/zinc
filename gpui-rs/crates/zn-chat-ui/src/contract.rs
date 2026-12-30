@@ -802,6 +802,9 @@ pub struct AgentDescriptor {
     pub auth_status: AgentAuthStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// Paths of the programs Zinc found for it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub programs: Vec<String>,
     #[serde(default)]
     pub models: Vec<ModelOption>,
     /// Plain-language instructions shown when the assistant is installed without its adapter.
@@ -1629,6 +1632,12 @@ pub struct ChatSidebarSnapshot {
     pub sign_in: Option<SignInView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_agent_summary: Option<String>,
+    /// The user's own folders to look for assistants in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub search_folders: Vec<String>,
+    /// Why the last [`ChatSidebarEvent::AddSearchFolder`] was refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_folder_problem: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub addon_setup: Option<AddonSetupView>,
     #[serde(default)]
@@ -1684,6 +1693,8 @@ impl Default for ChatSidebarSnapshot {
             catalog: None,
             sign_in: None,
             custom_agent_summary: None,
+            search_folders: Vec::new(),
+            search_folder_problem: None,
             addon_setup: None,
             permission_posture: PermissionPosture::ReadAndProposals,
             scope_mode: ChatScopeMode::default(),
@@ -1876,6 +1887,13 @@ pub enum ChatSidebarEvent {
     /// Close the consent card, stop a running install, or dismiss a failure.
     CancelAddonInstall,
     RefreshAgents,
+    /// Look for assistants, and the programs they need, in this folder first.
+    AddSearchFolder {
+        folder: String,
+    },
+    RemoveSearchFolder {
+        folder: String,
+    },
     SelectAgent {
         agent_id: String,
     },
