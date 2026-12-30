@@ -1210,7 +1210,7 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         section: SectionId::Sync,
         group: Some("Zotero Account"),
         label: "Sync automatically",
-        description: Some("Sync when Zinc starts, shortly after you change something, and every few minutes. You start the first sync of a library yourself, with Sync now."),
+        description: Some("Sync when Zinc starts, when you come back to it, shortly after you change something, and every few minutes. You start the first sync of a library yourself, with Sync now."),
         keywords: &["automatic", "background", "interval", "start", "sync", "zotero"],
     },
     SettingMeta {
