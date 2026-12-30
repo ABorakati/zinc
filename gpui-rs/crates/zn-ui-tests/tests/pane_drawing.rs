@@ -2,6 +2,8 @@
 //! so a change in one does not draw the others again. These tests mount a whole `ZincApp` and
 //! check that a pane is still drawn again for everything it shows.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
@@ -22,11 +24,16 @@ struct Rig<'a> {
 }
 
 fn rig<'a>(cx: &'a mut TestAppContext, label: &str) -> Rig<'a> {
+    rig_with(cx, label, |_| {})
+}
+
+fn rig_with<'a>(cx: &'a mut TestAppContext, label: &str, change: impl FnOnce(&mut AppState)) -> Rig<'a> {
     let fixture = TempLibraryFixture::seeded(label).expect("fixture");
     let env = EnvIsolationGuard::enter(Some(&fixture));
     let mut app_state =
         AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false).expect("open");
     app_state.suppress_startup_connector_prompt();
+    change(&mut app_state);
     cx.update(|cx| cx.set_global(app_state.build_theme_tokens()));
     let state = cx.update(|cx| cx.new(|_| app_state));
     let st = state.clone();
@@ -74,6 +81,15 @@ impl Rig<'_> {
         })
     }
 
+    /// The papers with a PDF have no abstract, the other items do.
+    fn shows_the_paper(&mut self) -> bool {
+        self.selected_and_drawn_abstract().1.as_deref() == Some("")
+    }
+
+    fn paper_has_its_page(&self) -> bool {
+        self.cx.read(|cx| self.app.read(cx).item_pane().read(cx).test_header_preview_pages("PAPERPD1").contains(&0))
+    }
+
     fn banner_is_drawn(&mut self) -> bool {
         self.cx.debug_bounds("storage-quota-banner").is_some()
     }
@@ -115,6 +131,115 @@ fn the_item_pane_waits_while_the_selection_moves(cx: &mut TestAppContext) {
     r.cx.run_until_parked();
     let (_, drawn) = r.selected_and_drawn_abstract();
     assert_eq!(drawn, last);
+}
+
+/// Adds papers with a PDF to the list, and shows an item that has none.
+fn add_papers(r: &mut Rig<'_>) {
+    crate::attachment_previews::seed_papers(&r._fixture);
+    r.state.update(r.cx, |st, _| {
+        // Nothing is made ahead.
+        st.on_battery = || true;
+        st.reload_items_sync();
+    });
+    select_key(r, seed_keys::ITEM_LANCET);
+    r.cx.executor().advance_clock(Duration::from_millis(500));
+    r.cx.run_until_parked();
+    assert!(!r.shows_the_paper());
+}
+
+fn select_key(r: &mut Rig<'_>, key: &str) {
+    r.state.update(r.cx, |st, cx| {
+        let index = st.items.iter().position(|item| item.key == key).expect("the item is in the list");
+        st.select_item(key.to_owned(), index, false, false, cx);
+    });
+}
+
+fn was_read(r: &Rig<'_>, file: &str) -> bool {
+    r.cx.read(|cx| r.app.read(cx).item_pane().read(cx).test_preview_kind(file)) == Some("pdf")
+}
+
+/// Selects a paper with a PDF, and runs the work in the background step by step until the PDF has been read.
+fn read_a_paper(r: &mut Rig<'_>) {
+    add_papers(r);
+    select_key(r, "PAPERIT1");
+    while !was_read(r, "PAPERPD1") {
+        assert!(!r.shows_the_paper(), "the pane changed before the file was read");
+        assert!(r.cx.executor().tick());
+    }
+}
+
+#[gpui::test]
+fn the_item_pane_changes_in_one_step_together_with_the_preview(cx: &mut TestAppContext) {
+    let mut r = rig(cx, "pane-one-step");
+    read_a_paper(&mut r);
+    // No time passes.
+    while !r.shows_the_paper() {
+        assert!(r.cx.executor().tick());
+    }
+    assert!(r.paper_has_its_page(), "the pane changed before its preview was there");
+}
+
+#[gpui::test]
+fn the_item_pane_does_not_wait_long_for_the_preview(cx: &mut TestAppContext) {
+    let mut r = rig(cx, "pane-no-preview");
+    read_a_paper(&mut r);
+    std::fs::remove_file(r._fixture.dir.join("linked-files").join("paper1.pdf")).expect("remove the file");
+    r.cx.run_until_parked();
+    assert!(!r.shows_the_paper(), "the pane waits for the page");
+    r.cx.executor().advance_clock(Duration::from_millis(50));
+    r.cx.run_until_parked();
+    assert!(r.shows_the_paper() && !r.paper_has_its_page());
+}
+
+/// Otherwise it would stay on an earlier paper for as long as the selection moves.
+#[gpui::test]
+fn the_item_pane_does_not_wait_twice_while_the_selection_moves(cx: &mut TestAppContext) {
+    let mut r = rig(cx, "pane-waits-once");
+    read_a_paper(&mut r);
+    // Its page never comes, and the selection moves on while the pane waits for it.
+    std::fs::remove_file(r._fixture.dir.join("linked-files").join("paper1.pdf")).expect("remove the file");
+    r.cx.run_until_parked();
+    assert!(!r.shows_the_paper());
+    let had_its_page = Rc::new(Cell::new(None));
+    let first = had_its_page.clone();
+    let pane = r.cx.read(|cx| r.app.read(cx).item_pane().clone());
+    r.cx.update(|_, cx| {
+        cx.observe(&pane, move |pane, cx| {
+            let page_is_there = pane.read(cx).test_header_preview_pages("PAPERPD2").contains(&0);
+            first.set(first.get().or(Some(page_is_there)));
+        })
+        .detach();
+    });
+    select_key(&mut r, "PAPERIT2");
+    r.cx.executor().advance_clock(Duration::from_millis(120));
+    r.cx.run_until_parked();
+    assert_eq!(had_its_page.get(), Some(false), "the pane waited again");
+}
+
+#[gpui::test]
+fn the_item_pane_does_not_wait_for_a_preview_it_does_not_show(cx: &mut TestAppContext) {
+    let mut r = rig_with(cx, "pane-only-title", |st| st.itempane_header_height = Some(120.));
+    add_papers(&mut r);
+    select_key(&mut r, "PAPERIT1");
+    assert!(r.shows_the_paper() && !was_read(&r, "PAPERPD1"));
+}
+
+#[gpui::test]
+fn a_closed_item_pane_reads_no_files(cx: &mut TestAppContext) {
+    let mut r = rig(cx, "pane-closed");
+    add_papers(&mut r);
+    r.click("topbar-right-toggle");
+    assert!(!r.cx.read(|cx| r.state.read(cx).right_open));
+    for paper in ["PAPERIT1", "PAPERIT2", "PAPERIT3"] {
+        select_key(&mut r, paper);
+        r.cx.executor().advance_clock(Duration::from_millis(500));
+        r.cx.run_until_parked();
+    }
+    // The pane cannot know that it was closed until it was not drawn for the first of them.
+    assert!(!was_read(&r, "PAPERPD2") && !was_read(&r, "PAPERPD3"));
+
+    r.click("topbar-right-toggle");
+    assert!(was_read(&r, "PAPERPD3"));
 }
 
 /// Otherwise a click on a field would put the text of an earlier item into the selected one.

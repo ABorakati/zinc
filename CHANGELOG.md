@@ -7,6 +7,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ## [Unreleased]
 
 ### Added
+- **Previews that are there at once (#109, @alberti42):** when you stop at a paper, Zinc draws the first pages of the papers above and below it in the background, so their preview at the top of the item pane appears without a wait. On battery it does not, unless you choose **Always** under **Settings > Layout > Prepare nearby previews**.
 
 - **Answer an assistant's questions in AI Chat:** pick an option, tick several, type your own answer, or dismiss the question. Requests to use a tool now show every choice the assistant offers.
 - **Pictures in What's New:** the notes about a new version can now show what changed.
@@ -28,6 +29,9 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Files that nobody uploaded no longer count as failed (#102, @alberti42):** when an entry on zotero.org names a file that was never uploaded there, Zinc does not ask for it any more. Before, the message after each sync said that it could not be synced.
 - **Double-click in text fields (#116, @MDrueke):** a double-click on a word in the search box, or in any other text field, now selects the word, and a triple-click selects the whole line. Before, both only moved the cursor.
 - **No more thin line through the text of a PDF:** at some zoom levels, a line one pixel high or wide could cut through the letters where two parts of an enlarged page meet.
+
+### Changed
+- **Faster previews (#109, @alberti42):** when you select a single paper, Zinc draws its preview right away, and the item pane changes in one step together with it. Zinc still waits while you hold an arrow key.
 
 ## [0.9.6] - 2026-12-30
 
