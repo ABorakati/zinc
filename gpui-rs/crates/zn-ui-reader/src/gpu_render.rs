@@ -770,6 +770,8 @@ mod native {
                 label: Some("zinc-pdf-gpu"),
                 required_features,
                 required_limits,
+                // The default reserves blocks of 128 MB on the card and 64 MB in main memory. A page needs a few MB.
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
                 ..Default::default()
             }))
             .ok()?;
