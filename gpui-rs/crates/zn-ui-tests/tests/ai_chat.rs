@@ -378,3 +378,42 @@ fn keys_in_the_chat_reach_nothing_behind_it(cx: &mut TestAppContext) {
         press(vcx, "secondary-b");
     }
 }
+
+#[gpui::test]
+fn a_wide_item_pane_and_the_list_fit_beside_the_chat(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("chat-wide-pane").expect("temp library");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    seed_item(&fixture, "CHATA001", "Alpha");
+    let (app, state, vcx) = open_app(cx, &fixture, true);
+    state.update(vcx, |st, cx| {
+        st.reload_all_sync();
+        st.selected_keys = vec!["CHATA001".to_owned()];
+        st.itempane_width = 1800.0;
+        cx.notify();
+    });
+    app.update(vcx, |app, cx| app.set_chat_sidebar_open(true, cx));
+    for window_w in [1280.0, 1400.0, 2000.0, 3000.0] {
+        vcx.simulate_resize(size(px(window_w), px(800.0)));
+        draw(vcx);
+        let chat = vcx.debug_bounds("zinc-chat-drop").expect("the chat");
+        let pane = vcx.debug_bounds("ip-scroll-body").expect("the item pane");
+        let (sidebar, item_pane) = state
+            .read_with(vcx, |st, _| st.drawn_side_widths)
+            .expect("the panes were drawn");
+        assert!(
+            pane.right() <= chat.left() + px(0.5),
+            "window {window_w}: the chat covers the item pane"
+        );
+        assert!(chat.right() <= px(window_w + 0.5), "window {window_w}: the chat is cut off");
+        // Without the gaps between the columns.
+        let list = f32::from(pane.left()) - sidebar - 24.0;
+        assert!(list >= 280.0, "window {window_w}: {list} for the list");
+        assert!(item_pane >= 260.0 && item_pane <= window_w * 0.6 + 0.5, "{item_pane}");
+        assert_eq!(state.read_with(vcx, |st, _| st.itempane_width), 1800.0);
+    }
+    // Here, there is no room for all of them.
+    vcx.simulate_resize(size(px(1100.0), px(800.0)));
+    draw(vcx);
+    assert!(vcx.debug_bounds("ip-scroll-body").is_none());
+    assert!(vcx.debug_bounds("zinc-chat-drop").is_some());
+}
