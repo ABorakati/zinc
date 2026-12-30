@@ -898,7 +898,7 @@ impl ServicesManager {
             .is_some_and(DbChangeWatcher::take_changed)
     }
 
-    /// Whether another program had a part in the change that [`Self::external_db_changed`] reported, and not only plugins.
+    /// Whether another program had a part in the change that [`Self::external_db_changed`] reported, and not only plugins and assistants.
     pub fn db_changed_outside(&self) -> bool {
         self.db_watcher.as_ref().is_some_and(DbChangeWatcher::changed_outside)
     }

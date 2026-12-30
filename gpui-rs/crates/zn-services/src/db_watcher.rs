@@ -76,7 +76,7 @@ pub(crate) struct DbWatcherShared {
     changed: AtomicBool,
     /// Another program had a part in the last change that was noticed.
     outside: AtomicBool,
-    /// A plugin changed the library. Kept apart from `changed`, which Zinc's own writes clear.
+    /// A plugin or an assistant changed the library. Kept apart from `changed`, which Zinc's own writes clear.
     plugin_changed: AtomicBool,
     leases: Arc<AtomicUsize>,
     epoch: Arc<AtomicU64>,
@@ -129,8 +129,8 @@ impl DbSelfWriteState {
     }
 
     /// A plugin writes through its own connection, but it is part of Zinc: the list is loaded again after its
-    /// change, and the change does not count as one of another program. The low 32 bits hold how many plugins
-    /// write now, the high 32 bits how many changes they finished.
+    /// change, and the change does not count as one of another program. The same holds for an assistant that uses
+    /// Zinc's MCP server. [`zn_db::db::library_write::LibraryWrite`] counts them.
     pub fn plugin_writes(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.plugin_writes)
     }
@@ -390,7 +390,7 @@ impl DbChangeWatcher {
         }
     }
 
-    /// Returns `true` if an external process or a plugin modified the database since the last call,
+    /// Returns `true` if an external process, a plugin or an assistant modified the database since the last call,
     /// resetting the dirty flag.
     pub fn take_changed(&self) -> bool {
         let by_plugin = self.shared.plugin_changed.swap(false, Ordering::AcqRel);
@@ -402,7 +402,7 @@ impl DbChangeWatcher {
         by_plugin || changed
     }
 
-    /// Whether another program had a part in the change that [`Self::take_changed`] reported, and not only plugins.
+    /// Whether another program had a part in the change that [`Self::take_changed`] reported, and not only plugins and assistants.
     pub fn changed_outside(&self) -> bool {
         self.shared.outside.load(Ordering::Acquire)
     }

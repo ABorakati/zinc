@@ -43,6 +43,7 @@ use zn_db::db::libraries::{
     LibraryType, USER_LIBRARY, assert_item_writable, get_library, library_of_collection,
     library_of_item, list_libraries,
 };
+use zn_db::db::library_write::LibraryWrite;
 use zn_db::db::rusqlite_backend::RusqliteBackend;
 use zn_db::files::storage::{
     MoveHooks, MoveItem, NativeFs, RELATIVE_PREFIX, fit_name, is_online_only, is_same_dir_entry,
@@ -203,40 +204,6 @@ pub struct PluginHostContext {
     /// How many plugins have the library open to change it (low 32 bits) and how many changes they finished
     /// (high 32 bits), so that the app can tell these changes from those of another program.
     pub library_writes: Arc<AtomicU64>,
-}
-
-/// Counts the start and the end of a change (`PluginHostContext::library_writes`).
-struct LibraryWrite<'a> {
-    count: &'a AtomicU64,
-    changed: bool,
-}
-
-impl<'a> LibraryWrite<'a> {
-    fn begin(count: &'a AtomicU64) -> Self {
-        count.fetch_add(1, Ordering::AcqRel);
-        Self { count, changed: false }
-    }
-
-    /// Runs `f` and notes whether it changed any row.
-    fn watch<T>(write: Option<&mut Self>, db: &RusqliteBackend, f: impl FnOnce(&RusqliteBackend) -> T) -> T {
-        let Some(write) = write else { return f(db) };
-        let rows = || {
-            let rows = db.query_rows("SELECT total_changes() AS n", &[]).ok()?;
-            rows.first()?.get_i64("n")
-        };
-        let before = rows();
-        let result = f(db);
-        write.changed = before.is_none() || rows() != before;
-        result
-    }
-}
-
-impl Drop for LibraryWrite<'_> {
-    fn drop(&mut self) {
-        // One writer fewer and, after a change, one change more.
-        let change = if self.changed { 1 << 32 } else { 0_u64 };
-        self.count.fetch_add(change.wrapping_sub(1), Ordering::AcqRel);
-    }
 }
 
 impl std::fmt::Debug for PluginHostContext {

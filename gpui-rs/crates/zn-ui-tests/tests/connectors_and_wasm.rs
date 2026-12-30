@@ -97,6 +97,49 @@ fn a_pdf_added_by_the_browser_is_not_an_outside_change(cx: &mut TestAppContext) 
     assert_eq!(toasts(cx).last().map(String::as_str), Some("Library updated externally"));
 }
 
+/// An assistant that uses Zinc's MCP server works through Zinc, so its change is not one of another program.
+#[gpui::test]
+fn a_change_by_an_assistant_is_not_an_outside_change(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::seeded("assistant-change").expect("seed fixture");
+    let _guard = EnvIsolationGuard::enter(Some(&fixture));
+    cx.executor().allow_parking();
+    cx.set_global(zn_ui_theme::ThemeTokens::default());
+    let h = cx.update(|cx| ZnTestHarness::from_fixture(&fixture, cx).expect("mount ZnTestHarness"));
+    let poll = |cx: &mut TestAppContext| {
+        let started = std::time::Instant::now();
+        while started.elapsed() < zn_services::DEFAULT_POLL_INTERVAL + Duration::from_millis(700) {
+            h.state.update(cx, |st, cx| st.poll_service_events(cx));
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        h.state.read_with(cx, |st, _| st.toasts.iter().map(|t| t.title.to_string()).collect::<Vec<_>>())
+    };
+    poll(cx);
+    let (url, token) = h.state.read_with(cx, |st, _| st.local_server_access()).expect("local server");
+    let update = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": "update_item", "arguments": {
+            "key": seed_keys::ITEM_LANCET, "fields": { "title": "Changed by an assistant" }
+        } },
+    });
+    let answer = http_agent()
+        .post(&format!("{url}/mcp"))
+        .header("Content-Type", "application/json")
+        .header("Authorization", &format!("Bearer {token}"))
+        .send(update.to_string())
+        .expect("update_item")
+        .body_mut()
+        .read_to_string()
+        .expect("answer");
+    assert_eq!(poll(cx), Vec::<String>::new());
+    let changed = h.state.read_with(cx, |st, _| st.items.iter().any(|it| it.title == "Changed by an assistant"));
+    assert!(changed, "the list shows the change: {answer}");
+
+    let other = fixture.open_db().expect("second connection");
+    other.execute("UPDATE items SET year = year", &[]).expect("outside change");
+    assert_eq!(poll(cx), ["Library updated externally"]);
+}
+
 /// The background check of the citation keys starts right after another program changed the library.
 /// It must not pass that change off as Zinc's own.
 #[gpui::test]
