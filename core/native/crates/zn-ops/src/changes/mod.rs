@@ -640,25 +640,41 @@ fn create_item_in_tx(
 }
 
 /// Set when an item was added, to the second, as Zotero stores it.
-fn set_date_added_in_tx(db: &dyn SqlBackend, key: &str, added: &Value) -> CoreResult<()> {
+fn set_date_added_in_tx(db: &dyn SqlBackend, key: &str, added: &Value, now: &str) -> CoreResult<()> {
     let bad = || CoreError::http(400, format!("dateAdded must be a date and time like 2026-01-31T12:00:00Z, not {added}"));
+    let raw = added.as_str().ok_or_else(bad)?;
     // A plugin may send a whole item back: its own date stays as it is.
     let same = db.query_rows("SELECT 1 FROM items WHERE key = ?1 AND date_added = ?2", &[
         SqlValue::Text(key.to_owned()),
-        SqlValue::Text(added.as_str().unwrap_or_default().to_owned()),
+        SqlValue::Text(raw.to_owned()),
     ])?;
     if !same.is_empty() {
         return Ok(());
     }
     // SQLite takes a time without a time zone for UTC, 30 February for 2 March, and 24:30 for a time: none is accepted here.
     let has_zone = |s: &str| s.ends_with('Z') || matches!(s.as_bytes()[s.len() - 6], b'+' | b'-');
-    let text = added.as_str().filter(|s| s.is_ascii() && s.len() >= 20 && has_zone(s)).ok_or_else(bad)?;
+    let text = Some(raw).filter(|s| s.is_ascii() && s.len() >= 20 && has_zone(s)).ok_or_else(bad)?;
     let local = &text[..19];
     let rows = db.query_rows(
-        "SELECT strftime('%Y-%m-%dT%H:%M:%SZ', ?1) AS at WHERE strftime('%Y-%m-%dT%H:%M:%S', ?2) = ?2",
-        &[SqlValue::Text(text.to_owned()), SqlValue::Text(local.to_owned())],
+        "SELECT strftime('%Y-%m-%dT%H:%M:%SZ', ?1) AS at,
+                strftime('%Y-%m-%dT%H:%M:%SZ', ?3, '+1 day') AS latest
+         WHERE strftime('%Y-%m-%dT%H:%M:%S', ?2) = ?2",
+        &[
+            SqlValue::Text(text.to_owned()),
+            SqlValue::Text(local.to_owned()),
+            SqlValue::Text(now.to_owned()),
+        ],
     )?;
-    let at = rows.first().and_then(|r| r.get_str("at")).ok_or_else(bad)?;
+    let row = rows.first().ok_or_else(bad)?;
+    let at = row.get_str("at").ok_or_else(bad)?;
+    if let Some(latest) = row.get_str("latest")
+        && at > latest
+    {
+        return Err(CoreError::http(
+            400,
+            format!("dateAdded cannot be in the future: {at}"),
+        ));
+    }
     db.execute(
         "UPDATE items SET date_added = ?1, data = json_set(data, '$.dateAdded', ?1) WHERE key = ?2",
         &[SqlValue::Text(at.to_owned()), SqlValue::Text(key.to_owned())],
@@ -1364,7 +1380,7 @@ pub fn run_batch_with_fs(
                         }
                         patch_item_in_tx(db, key, patch, &now)?;
                         if let Some(added) = patch.get("dateAdded") {
-                            set_date_added_in_tx(db, key, added)?;
+                            set_date_added_in_tx(db, key, added, &now)?;
                         }
                         mark_touched(key.to_owned());
                         changed += 1;
@@ -1851,6 +1867,26 @@ mod tests {
             let err = update(bad.clone()).unwrap_err();
             assert!(err.to_string().contains("dateAdded"), "{bad}: {err}");
             assert_eq!(stored(), before);
+        }
+        // Past, now, and up to one day ahead are accepted; further in the future is refused.
+        let opts = BatchOptions { now_iso: Some("2026-06-01T12:00:00Z".into()), ..Default::default() };
+        let update_at = |added: Value| {
+            run_batch(&db, &[change("update-item", json!({ "key": "ITEM0001", "patch": { "title": "C", "dateAdded": added } }))], &opts)
+        };
+        for ok in ["2026-06-01T12:00:00Z", "2026-06-02T12:00:00Z"] {
+            update_at(json!(ok)).unwrap();
+            assert_eq!(stored(), ["C", ok, ok]);
+        }
+        let before_future = stored();
+        for future in ["2026-06-02T12:00:01Z", "2099-01-01T00:00:00Z"] {
+            let err = update_at(json!(future)).unwrap_err();
+            assert!(err.to_string().contains("future"), "{future}: {err}");
+            assert_eq!(stored(), before_future);
+        }
+        // A non-string is still refused when the stored date is empty.
+        db.execute("UPDATE items SET date_added = ''", &[]).unwrap();
+        for bad in [json!(7), Value::Null] {
+            assert!(update_at(bad.clone()).is_err(), "{bad}");
         }
     }
 

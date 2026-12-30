@@ -818,6 +818,10 @@ mod tests {
         assert_eq!(patch(&base, &with(new))["dateAdded"], new);
         assert!(!patch(&base, &with("2026-01-01T10:00:00.123Z")).contains_key("dateAdded"));
         assert!(!patch(&base, &bare).contains_key("dateAdded"));
+
+        // A future date arriving by sync is kept untouched.
+        let future = "2099-01-01T00:00:00Z";
+        assert_eq!(merge(old, future, Side::Local), (future.to_owned(), false));
     }
 
     #[test]
