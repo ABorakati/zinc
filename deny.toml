@@ -15,13 +15,6 @@ ignore = [
   # would remove it. Remove this entry when releases of both without it are out: fontdb 0.24
   # already dropped it, and cosmic-text's main branch uses that.
   { id = "RUSTSEC-2026-0192", reason = "unmaintained only; removed with the next cosmic-text and gpui_renderer_wgpu releases" },
-  # `zbus` 5.19.0 drops its D-Bus connection on unknown header fields/flags (fixed only in zbus
-  # >= 6.9.0; no 5.x patch exists). Six upstream crates in our Linux dependency graph
-  # (accesskit_unix 0.22.1, ashpd 0.13.13, atspi-common/proxies 0.13.0, notify-rust 4.18.0,
-  # oo7 0.6.0) all require `zbus ^5`, precluding an upgrade to 6.x. Zinc only connects as a
-  # Linux desktop user-session client, not a privileged system-bus service. Remove once upstream
-  # crates adopt zbus 6.9+ (or a patched 5.x release is published).
-  { id = "RUSTSEC-2026-0724", reason = "fixed only in zbus >= 6.9.0; blocked by 6 Linux upstream crates requiring zbus ^5; Zinc is a user-session client" },
 ]
 
 [licenses]
