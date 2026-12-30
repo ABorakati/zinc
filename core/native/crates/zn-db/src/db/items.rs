@@ -776,7 +776,8 @@ fn parse_creators_json(raw: Option<&str>) -> Vec<String> {
     let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(raw) else {
         return Vec::new();
     };
-    arr.into_iter()
+    let mut names: Vec<String> = arr
+        .into_iter()
         .map(|v| {
             format_creator_initials(
                 v.get("firstName").and_then(Value::as_str),
@@ -785,7 +786,10 @@ fn parse_creators_json(raw: Option<&str>) -> Vec<String> {
             )
         })
         .filter(|s| !s.is_empty())
-        .collect()
+        .collect();
+    // `collect` reuses the memory of the much larger JSON values.
+    names.shrink_to_fit();
+    names
 }
 
 fn sql_value_to_field_json(v: Option<&SqlValue>) -> Value {
@@ -985,7 +989,7 @@ fn attach_fields(
         .collect();
     for it in items {
         let r = by_key.get(it.key.as_str()).copied();
-        let mut out = Map::new();
+        let mut out = Map::with_capacity(fields.len());
         for (i, &f) in fields.iter().enumerate() {
             let alias = format!("f{i}");
             let v = r.and_then(|row| row.get(&alias));
