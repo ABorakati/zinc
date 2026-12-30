@@ -88,11 +88,13 @@ fn open_app<'a>(
         .expect("open temp library");
     app_state.ai_chat.enabled = chat_on;
     // An assistant of the user's own whose notice is read, so that the message box takes text
-    // whatever is installed on this computer. It is never started.
+    // whatever is installed on this computer. Opening the chat starts it: with these arguments this
+    // test program runs no test and ends. Without them it would run every test, this one included.
     app_state.ai_chat.custom_name = Some("Test assistant".to_owned());
     app_state.ai_chat.custom_executable = std::env::current_exe()
         .ok()
         .map(|p| p.to_string_lossy().into_owned());
+    app_state.ai_chat.custom_args = vec!["--exact".to_owned(), "no-such-test".to_owned()];
     app_state.ai_chat.selected_agent_id = Some("custom-3".to_owned());
     app_state.ai_chat.acknowledged_agents = vec!["custom-3".to_owned()];
     cx.update(|cx| {
