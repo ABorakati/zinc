@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -12,19 +12,22 @@ use agent_client_protocol::util::MatchDispatch;
 use agent_client_protocol::v1::SessionMessage;
 use agent_client_protocol::v1::schema::{
     AuthenticateRequest, CloseSessionRequest, RequestPermissionRequest, RequestPermissionResponse,
-    SessionNotification, SetSessionConfigOptionRequest, SetSessionModeRequest,
+    SessionNotification, SetSessionConfigOptionRequest, SetSessionModeRequest, StopReason,
 };
-use agent_client_protocol::{ByteStreams, Client, Responder};
+use agent_client_protocol::{
+    ByteStreams, Client, Dispatch, Handled, Responder, UntypedMessage, on_receive_dispatch,
+};
 use futures::Stream;
-use futures::channel::mpsc;
+use futures::channel::{mpsc, oneshot};
 use futures::executor::block_on;
-use futures::future::FutureExt as _;
+use futures::future::{BoxFuture, FutureExt as _};
 use futures::io::{AsyncRead, AsyncWrite};
-use futures::stream::StreamExt as _;
+use futures::stream::{FuturesUnordered, StreamExt as _};
 
 use crate::client::{AcpClient, map_session_update, resolve_permission_decision, tool_identity};
 use crate::error::{AcpError, AcpResult};
 use crate::policy::{AuthKind, PermissionPolicy, build_auth_guidance, filter_auth_methods};
+use crate::question::{QuestionAnswer, parse_question};
 use crate::runner::{AcpCommandSpec, AcpProcess};
 use crate::types::{
     AuthMethodSummary, ClientConfig, ConfigOptionSummary, McpServerSpec, PermissionDecision,
@@ -68,6 +71,11 @@ pub enum SessionCommand {
     RespondPermission {
         request_id: u64,
         decision: PermissionDecision,
+    },
+    /// Reply to a pending `SessionEvent::QuestionAsked`.
+    AnswerQuestion {
+        request_id: u64,
+        answer: QuestionAnswer,
     },
     /// Gracefully cancel, close session if supported, and terminate the worker.
     Shutdown,
@@ -169,6 +177,11 @@ impl SessionWorkerHandle {
             request_id,
             decision,
         })
+    }
+
+    /// Answer a pending question without blocking.
+    pub fn answer_question(&self, request_id: u64, answer: QuestionAnswer) -> AcpResult<()> {
+        self.send(SessionCommand::AnswerQuestion { request_id, answer })
     }
 
     /// Request graceful shutdown of the session and agent subprocess without
@@ -328,6 +341,42 @@ struct PendingPermission {
     cancelled: Arc<AtomicBool>,
 }
 
+const ELICITATION_CREATE: &str = "elicitation/create";
+
+struct PendingQuestion {
+    responder: Responder<serde_json::Value>,
+    /// Dropped with the entry, which ends the watch for the assistant's cancellation.
+    _answered: oneshot::Sender<()>,
+}
+
+/// Resolves to the id of a question the assistant cancelled (`$/cancel_request`), or to
+/// `None` once the question has its answer.
+type Withdrawals = FuturesUnordered<BoxFuture<'static, Option<u64>>>;
+
+/// Send the one answer of a question and tell the host.
+fn close_question(
+    pending: &mut BTreeMap<u64, PendingQuestion>,
+    request_id: u64,
+    answer: QuestionAnswer,
+    event_tx: &mpsc::UnboundedSender<SessionEvent>,
+) {
+    let Some(question) = pending.remove(&request_id) else {
+        return;
+    };
+    // Fails only when the connection is gone, and then nobody waits for the answer.
+    let _ = question.responder.respond(answer.to_response());
+    let _ = event_tx.unbounded_send(SessionEvent::QuestionClosed { request_id, answer });
+}
+
+fn cancel_all_questions(
+    pending: &mut BTreeMap<u64, PendingQuestion>,
+    event_tx: &mpsc::UnboundedSender<SessionEvent>,
+) {
+    while let Some(&request_id) = pending.keys().next() {
+        close_question(pending, request_id, QuestionAnswer::Cancel, event_tx);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn drive_worker<R, W>(
     reader: R,
@@ -345,14 +394,51 @@ where
 {
     let permission_policy = config.permission_policy;
     let permission_timeout = config.permission_timeout;
+    let asks_questions = config.questions;
     let allow_auth_terminal = command_spec.is_some();
     let transport = ByteStreams::new(writer, reader);
     let client_name = config.name.clone();
     let mut inner_err: Option<AcpError> = None;
 
+    // The session whose questions are shown, once there is one.
+    let current_session = Arc::new(Mutex::new(None::<String>));
+    let guarded_session = current_session.clone();
+
     let res = Client
         .v1()
         .name(client_name)
+        // A question outside this session, or one Zinc never offered to show, is refused
+        // here: nothing else would answer it with the protocol's `invalid params`.
+        .on_receive_dispatch(
+            async move |dispatch: Dispatch<UntypedMessage, UntypedMessage, _>, _cx| {
+                let Dispatch::Request(message, responder) = dispatch else {
+                    return Ok(Handled::No {
+                        message: dispatch,
+                        retry: false,
+                    });
+                };
+                let elicits = message.method() == ELICITATION_CREATE;
+                let foreign = elicits && {
+                    let session = message.params().get("sessionId").and_then(|v| v.as_str());
+                    let current = guarded_session.lock().unwrap_or_else(|e| e.into_inner());
+                    !asks_questions
+                        || session.is_none()
+                        || current.as_deref().is_some_and(|id| session != Some(id))
+                };
+                if foreign {
+                    responder.respond_with_error(
+                        agent_client_protocol::Error::invalid_params()
+                            .data("this client cannot answer that request"),
+                    )?;
+                    return Ok(Handled::Yes);
+                }
+                Ok(Handled::No {
+                    message: Dispatch::Request(message, responder),
+                    retry: false,
+                })
+            },
+            on_receive_dispatch!(),
+        )
         .connect_with(transport, async |cx| {
             let client = match AcpClient::init_on_with_auth_terminal(
                 cx,
@@ -484,6 +570,10 @@ where
                 }
             };
 
+            let set_current = |id: &str| {
+                *current_session.lock().unwrap_or_else(|e| e.into_inner()) = Some(id.to_owned());
+            };
+            set_current(&session.session_id().0);
             let _ = event_tx.unbounded_send(SessionEvent::SessionReady {
                 session_id: session.session_id().0.to_string(),
                 modes: session.modes().cloned(),
@@ -491,6 +581,9 @@ where
                 model_options: session.model_options().to_vec(),
             });
 
+            let mut pending_questions: BTreeMap<u64, PendingQuestion> = BTreeMap::new();
+            let mut next_question_id: u64 = 1;
+            let mut withdrawals = Withdrawals::new();
             let mut pending_permissions: BTreeMap<u64, PendingPermission> = BTreeMap::new();
             let mut next_permission_id: u64 = 1;
             let mut prompt_in_flight = false;
@@ -506,15 +599,70 @@ where
                         msg = read_fut => LoopEvent::Session(msg),
                         cmd = cmd_fut => LoopEvent::Command(cmd),
                         internal = int_fut => LoopEvent::Internal(internal),
+                        id = withdrawals.select_next_some() => LoopEvent::Withdrawn(id),
                     }
                 };
 
                 match outcome {
                     LoopEvent::Session(Ok(SessionMessage::Message(dispatch))) => {
+                        // Taken by hand: a typed handler would end the session on a
+                        // malformed request instead of answering it.
+                        let dispatch = match dispatch.into_raw() {
+                            Dispatch::Request(message, responder)
+                                if message.method() == ELICITATION_CREATE =>
+                            {
+                                match parse_question(message.params()) {
+                                    Ok(question) => {
+                                        let request_id = next_question_id;
+                                        next_question_id = next_question_id.saturating_add(1);
+                                        let (answered, on_answer) = oneshot::channel::<()>();
+                                        let cancellation = responder.cancellation();
+                                        withdrawals.push(
+                                            async move {
+                                                let cancelled =
+                                                    std::pin::pin!(cancellation.cancelled());
+                                                match futures::future::select(cancelled, on_answer)
+                                                    .await
+                                                {
+                                                    futures::future::Either::Left(_) => {
+                                                        Some(request_id)
+                                                    }
+                                                    futures::future::Either::Right(_) => None,
+                                                }
+                                            }
+                                            .boxed(),
+                                        );
+                                        pending_questions.insert(
+                                            request_id,
+                                            PendingQuestion {
+                                                responder,
+                                                _answered: answered,
+                                            },
+                                        );
+                                        let _ =
+                                            event_tx.unbounded_send(SessionEvent::QuestionAsked {
+                                                request_id,
+                                                question,
+                                            });
+                                    }
+                                    Err(refusal) => {
+                                        // Fails only when the connection is gone.
+                                        let _ = responder.respond_with_error(
+                                            agent_client_protocol::Error::invalid_params()
+                                                .data(refusal.reason()),
+                                        );
+                                        let _ = event_tx
+                                            .unbounded_send(SessionEvent::QuestionRefused(refusal));
+                                    }
+                                }
+                                continue;
+                            }
+                            other => other,
+                        };
                         let mut emitted: Option<SessionEvent> = None;
                         let mut pending_insert: Option<(u64, PendingPermission)> = None;
 
-                        let dispatch_res = MatchDispatch::new(dispatch.into_raw())
+                        let dispatch_res = MatchDispatch::new(dispatch)
                             .if_notification(async |notif: SessionNotification| {
                                 emitted = Some(map_session_update(notif.update));
                                 Ok(())
@@ -585,6 +733,7 @@ where
 
                         if let Err(err) = dispatch_res {
                             cancel_all_pending(&mut pending_permissions, &event_tx);
+                            cancel_all_questions(&mut pending_questions, &event_tx);
                             inner_err = Some(AcpError::from(err));
                             return Err(agent_client_protocol::Error::internal_error());
                         }
@@ -600,11 +749,17 @@ where
                         prompt_in_flight = false;
                         match res {
                             Ok(resp) => {
+                                // A turn that ended normally may leave a question the
+                                // assistant asked without waiting; a stopped one may not.
+                                if resp.stop_reason == StopReason::Cancelled {
+                                    cancel_all_questions(&mut pending_questions, &event_tx);
+                                }
                                 let _ = event_tx.unbounded_send(SessionEvent::PromptComplete {
                                     stop_reason: resp.stop_reason,
                                 });
                             }
                             Err(err) => {
+                                cancel_all_questions(&mut pending_questions, &event_tx);
                                 let code = i32::from(err.code);
                                 if code == -32000 {
                                     emit_auth_required(
@@ -625,6 +780,7 @@ where
                     }
                     LoopEvent::Session(Err(err)) => {
                         cancel_all_pending(&mut pending_permissions, &event_tx);
+                        cancel_all_questions(&mut pending_questions, &event_tx);
                         if closing {
                             return Ok(());
                         }
@@ -688,6 +844,7 @@ where
                         }
                         SessionCommand::Cancel => {
                             cancel_all_pending(&mut pending_permissions, &event_tx);
+                            cancel_all_questions(&mut pending_questions, &event_tx);
                             if active_auth.is_some() {
                                 cancel_active_auth(&mut active_auth);
                                 let _ = event_tx.unbounded_send(SessionEvent::ControlError {
@@ -776,9 +933,13 @@ where
                                 });
                             }
                         }
+                        SessionCommand::AnswerQuestion { request_id, answer } => {
+                            close_question(&mut pending_questions, request_id, answer, &event_tx);
+                        }
                         SessionCommand::Shutdown => {
                             cancel_active_auth(&mut active_auth);
                             cancel_all_pending(&mut pending_permissions, &event_tx);
+                            cancel_all_questions(&mut pending_questions, &event_tx);
                             if prompt_in_flight {
                                 let _ = session.cancel();
                             }
@@ -810,6 +971,7 @@ where
                     LoopEvent::Command(None) => {
                         cancel_active_auth(&mut active_auth);
                         cancel_all_pending(&mut pending_permissions, &event_tx);
+                        cancel_all_questions(&mut pending_questions, &event_tx);
                         if prompt_in_flight {
                             let _ = session.cancel();
                         }
@@ -822,7 +984,9 @@ where
                                 Ok(()) => match client.start_session(&cwd, &mcp_servers).await {
                                     Ok(new_session) => {
                                         prompt_in_flight = false;
+                                        cancel_all_questions(&mut pending_questions, &event_tx);
                                         session = new_session;
+                                        set_current(&session.session_id().0);
                                         let _ = event_tx.unbounded_send(
                                             SessionEvent::SessionReady {
                                                 session_id: session.session_id().0.to_string(),
@@ -923,6 +1087,15 @@ where
                         return Ok(());
                     }
                     LoopEvent::Internal(None) => {}
+                    LoopEvent::Withdrawn(Some(request_id)) => {
+                        close_question(
+                            &mut pending_questions,
+                            request_id,
+                            QuestionAnswer::Cancel,
+                            &event_tx,
+                        );
+                    }
+                    LoopEvent::Withdrawn(None) => {}
                 }
             }
         })
@@ -943,6 +1116,7 @@ enum LoopEvent {
     Session(Result<SessionMessage, agent_client_protocol::Error>),
     Command(Option<SessionCommand>),
     Internal(Option<InternalEvent>),
+    Withdrawn(Option<u64>),
 }
 
 fn emit_auth_required(

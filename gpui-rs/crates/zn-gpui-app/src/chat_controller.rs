@@ -37,13 +37,15 @@ mod assistants;
 
 use crate::chat_addon::{AddonInstall, Progress as AddonProgress};
 use crate::chat_context::{Carried, Chips, Limit, outside_limit_line, prompt_parts};
+use crate::chat_questions;
 use crate::chat_tools::{KnownTools, ServerTools};
 use zn_base::traits::SqlValue;
 use zn_chat_acp::{
     AcpCommandSpec, ClientConfig, ConfigOptionKindSummary, ConfigOptionSummary, McpEnforcement,
     McpServerSpec, PermissionDecision, PermissionOptionKindSummary, PermissionOptionSummary,
-    PermissionPolicy, PromptPart, RedactedSecret, SessionConfigValue, SessionEvent,
-    SessionEventReceiver, SessionLaunchConfig, SessionWorkerHandle, spawn_session_worker,
+    PermissionPolicy, PromptPart, QuestionAnswer, QuestionRefusal, RedactedSecret,
+    SessionConfigValue, SessionEvent, SessionEventReceiver, SessionLaunchConfig,
+    SessionWorkerHandle, spawn_session_worker,
 };
 use zn_chat_broker::{
     ActiveChatSession, AttachmentKey, BROKER_SERVER_NAME, BrokerConfig, BrokerError, ChangeQueue,
@@ -66,10 +68,11 @@ use zn_chat_ui::{
     ChatScopeMode, ChatSidebarEvent, ChatSidebarSnapshot, ChatSourceSpec, ChatStreamStatus,
     CitationKind, CitationPreview, DynamicConfigChoiceView, DynamicConfigKindView,
     DynamicConfigOptionView, ModelOption, PendingChangeView, PendingPermissionRequest,
-    PermissionPosture, ProposalActionView, ProposalReviewItem, ProposalReviewStatus,
+    PendingQuestionView, PermissionChoiceKind, PermissionChoiceView, PermissionPosture,
+    ProposalActionView, ProposalReviewItem, ProposalReviewStatus, QuestionReply,
     SafeCitationTarget, SelectionItemRef, SidebarLimits, SignInView, ToolCallView,
     TrustWarningState, TrustedCitations, TurnPhase, default_external_cli_trust_notice,
-    format_quotes_for_prompt, parse_safe_citation_uri,
+    format_quotes_for_prompt, parse_safe_citation_uri, sanitize_display_text,
 };
 use zn_mcp::mcp::pdf_tools::{inspect_pdf_file_for_chat, render_pdf_file_page_for_chat};
 use zn_ui_reader::PdfDocumentData;
@@ -997,6 +1000,27 @@ impl ResearchWorkflowBridge for ChatResearchBridge {
             digest: Some(snap.digest.as_str().to_owned()),
             status: ResearchProposalStatus::PendingApproval,
         })
+    }
+}
+
+fn permission_choice(option: &PermissionOptionSummary) -> PermissionChoiceView {
+    let name = sanitize_display_text(&option.name, 120, false);
+    PermissionChoiceView {
+        id: option.option_id.clone(),
+        kind: match option.kind {
+            PermissionOptionKindSummary::AllowOnce | PermissionOptionKindSummary::AllowAlways => {
+                PermissionChoiceKind::Allow
+            }
+            PermissionOptionKindSummary::RejectOnce | PermissionOptionKindSummary::RejectAlways => {
+                PermissionChoiceKind::Reject
+            }
+            PermissionOptionKindSummary::Unknown => PermissionChoiceKind::Other,
+        },
+        name: if name.trim().is_empty() {
+            option.option_id.chars().take(40).collect()
+        } else {
+            name
+        },
     }
 }
 
@@ -2224,6 +2248,11 @@ pub struct ChatController {
     proposals: Vec<ProposalReviewItem>,
     messages: Vec<ChatMessageSpec>,
     pending_permissions: Vec<PendingPermissionInternal>,
+    /// The assistant's waiting questions, oldest first, each with the worker's id of it.
+    pending_questions: Vec<(u64, PendingQuestionView)>,
+    next_question_seq: u64,
+    /// Words of the user's own for declined questions, sent when the turn ends.
+    follow_ups: Vec<String>,
     status_banner: Option<String>,
     next_turn_seq: u64,
     next_msg_seq: u64,
@@ -2343,6 +2372,9 @@ impl ChatController {
             proposals: Vec::new(),
             messages: Vec::new(),
             pending_permissions: Vec::new(),
+            pending_questions: Vec::new(),
+            next_question_seq: 1,
+            follow_ups: Vec::new(),
             status_banner: None,
             next_turn_seq: 1,
             next_msg_seq: 1,
@@ -2748,10 +2780,13 @@ impl ChatController {
         self.bump_gen();
         self.fail_active_bridge_turn(ResearchBridgeError::Cancelled);
         self.refuse_changes();
+        // The worker answers its waiting questions `cancel` as it shuts down.
         if let Some(w) = self.worker.take() {
             let _ = w.shutdown();
         }
         self.worker_events = None;
+        self.drop_questions();
+        self.drop_follow_ups();
         self.complete_active_turn();
         self.sign_in = None;
         self.agent_takes_images = false;
@@ -2927,33 +2962,26 @@ impl ChatController {
             }
             ChatSidebarEvent::RespondPermission {
                 request_id,
-                allow_once,
+                option_id,
             } => {
                 if let Some(pos) = self
                     .pending_permissions
                     .iter()
                     .position(|p| p.request_id == request_id)
                 {
-                    let req = self.pending_permissions.remove(pos);
-                    let decision = if allow_once {
-                        req.options
-                            .iter()
-                            .find(|o| o.kind == PermissionOptionKindSummary::AllowOnce)
-                            .map(|o| PermissionDecision::SelectOption(o.option_id.clone()))
-                            .unwrap_or(PermissionDecision::Cancelled)
-                    } else {
-                        req.options
-                            .iter()
-                            .find(|o| o.kind == PermissionOptionKindSummary::RejectOnce)
-                            .map(|o| PermissionDecision::SelectOption(o.option_id.clone()))
-                            .unwrap_or(PermissionDecision::Cancelled)
-                    };
+                    self.pending_permissions.remove(pos);
+                    // The worker only lets through an option the assistant offered.
+                    let decision = option_id.map_or(
+                        PermissionDecision::Cancelled,
+                        PermissionDecision::SelectOption,
+                    );
                     if let Some(worker) = self.worker.as_ref() {
                         let _ = worker.respond_permission(request_id, decision);
                     }
                     self.dirty = true;
                 }
             }
+            ChatSidebarEvent::AnswerQuestion { id, reply } => self.answer_question(id, reply),
             ChatSidebarEvent::SetPermissionPosture { posture } => {
                 if self.permission_posture != posture {
                     self.permission_posture = posture;
@@ -3069,6 +3097,7 @@ impl ChatController {
             ChatSidebarEvent::AnswerChange { id, allow } => self.answer_change(&id, allow),
             ChatSidebarEvent::SubmitPrompt { text, quotes, .. } => self.submit(&text, quotes),
             ChatSidebarEvent::CancelTurn { .. } => {
+                self.drop_follow_ups();
                 self.refuse_changes();
                 if self.pending.is_some() {
                     // Not sent yet. Signing in, if that is what it waits for, stops too.
@@ -3409,12 +3438,132 @@ impl ChatController {
         self.sent = None;
         if let Some(turn) = self.active_turn.take()
             && let Some(msg_id) = turn.streaming_message_id
-            && let Some(msg) = self.messages.iter_mut().find(|m| m.id == msg_id)
         {
-            msg.status = ChatStreamStatus::Complete;
-            for tool in &mut msg.tool_calls {
-                tool.done = true;
+            // Also the earlier parts of the answer, from before an answered question.
+            for msg in self
+                .messages
+                .iter_mut()
+                .rev()
+                .take_while(|m| m.role != ChatRole::User)
+            {
+                if msg.id == msg_id {
+                    msg.status = ChatStreamStatus::Complete;
+                }
+                for tool in &mut msg.tool_calls {
+                    tool.done = true;
+                }
             }
+            // Nothing followed the last note.
+            if let [.., before, last] = self.messages.as_slice()
+                && before.role == ChatRole::Note
+                && last.id == msg_id
+                && last.markdown.is_empty()
+                && last.tool_calls.is_empty()
+            {
+                self.messages.pop();
+            }
+        }
+    }
+
+    /// Send the one answer of question `id` and keep it in the conversation.
+    fn answer_question(&mut self, id: u64, reply: QuestionReply) {
+        let Some(pos) = self
+            .pending_questions
+            .iter()
+            .position(|(_, view)| view.id == id)
+        else {
+            return;
+        };
+        let (request_id, question) = self.pending_questions.remove(pos);
+        let (answer, outcome) = match reply {
+            QuestionReply::Accept { content } => {
+                let outcome = chat_questions::answered(&question, &content);
+                (QuestionAnswer::Accept(content), outcome)
+            }
+            QuestionReply::Decline => (QuestionAnswer::Decline, "You declined.".to_owned()),
+            QuestionReply::Dismiss => (QuestionAnswer::Cancel, "You dismissed it.".to_owned()),
+            // Words the form has no field for must not be sent as a value it forbids:
+            // the question is declined and they go as the next message.
+            QuestionReply::OwnAnswer { text } => {
+                self.follow_ups.push(text);
+                (
+                    QuestionAnswer::Decline,
+                    "You answer in your own words.".to_owned(),
+                )
+            }
+        };
+        if let Some(worker) = self.worker.as_ref() {
+            let _ = worker.answer_question(request_id, answer);
+        }
+        self.add_note(chat_questions::question_line(&question, &outcome));
+        // A question asked outside a turn: nothing to wait for.
+        if self.active_turn.is_none() {
+            self.send_follow_ups();
+        }
+    }
+
+    /// Put a line of Zinc's own at this point of the conversation. A running answer goes
+    /// on in a new part below it.
+    fn add_note(&mut self, text: String) {
+        let id = self.alloc_msg_id("n");
+        let note = ChatMessageSpec::new(id, ChatRole::Note, "Zinc", text);
+        self.needs_paragraph_break = false;
+        self.dirty = true;
+        let streaming = self
+            .active_turn
+            .as_ref()
+            .and_then(|t| t.streaming_message_id.as_deref())
+            .and_then(|id| self.messages.iter().position(|m| m.id == id));
+        let Some(pos) = streaming else {
+            self.messages.push(note);
+            return;
+        };
+        let current = &self.messages[pos];
+        if current.markdown.is_empty() && current.tool_calls.is_empty() {
+            self.messages.insert(pos, note);
+            return;
+        }
+        let sender = current.sender.clone();
+        let next_id = self.alloc_msg_id("a");
+        self.messages[pos].status = ChatStreamStatus::Complete;
+        self.messages.insert(pos + 1, note);
+        self.messages.insert(
+            pos + 2,
+            ChatMessageSpec::new(next_id.clone(), ChatRole::Assistant, sender, "")
+                .with_status(ChatStreamStatus::Streaming),
+        );
+        if let Some(turn) = self.active_turn.as_mut() {
+            turn.streaming_message_id = Some(next_id);
+        }
+    }
+
+    /// The questions of a session that ended: it answered them itself.
+    fn drop_questions(&mut self) {
+        for (_, question) in std::mem::take(&mut self.pending_questions) {
+            self.add_note(chat_questions::question_line(&question, "Not answered."));
+        }
+    }
+
+    /// Send the words kept for declined questions as the next message. The composer's
+    /// attachments stay with the composer.
+    fn send_follow_ups(&mut self) {
+        if self.follow_ups.is_empty() || self.worker.is_none() {
+            return;
+        }
+        let text = std::mem::take(&mut self.follow_ups).join("\n\n");
+        self.begin_turn(&text, &[], &[]);
+        self.pending = Some(Outgoing {
+            text,
+            quotes: Vec::new(),
+            carried: Carried::default(),
+        });
+        self.send_pending();
+    }
+
+    /// The turn was stopped or failed: keep the user's words where they can be seen.
+    fn drop_follow_ups(&mut self) {
+        for text in std::mem::take(&mut self.follow_ups) {
+            self.add_note(format!("Not sent: {text}"));
         }
     }
 
@@ -3661,10 +3810,8 @@ impl ChatController {
                 request_id: p.request_id,
                 tool_call_id: p.tool_call_id.clone(),
                 title: p.title.clone(),
-                allow_once_available: p
-                    .options
-                    .iter()
-                    .any(|o| o.kind == PermissionOptionKindSummary::AllowOnce),
+                // More buttons than this no card can hold.
+                options: p.options.iter().take(12).map(permission_choice).collect(),
             })
             .collect();
         let custom_agent_summary = self
@@ -3724,7 +3871,10 @@ impl ChatController {
         if let Some(turn) = active_turn.as_mut()
             && !matches!(turn.phase, TurnPhase::Cancelling)
         {
-            if !self.waiting.is_empty() || !self.pending_permissions.is_empty() {
+            if !self.waiting.is_empty()
+                || !self.pending_permissions.is_empty()
+                || !self.pending_questions.is_empty()
+            {
                 turn.phase = TurnPhase::WaitingTool {
                     label: "Waiting for your answer".to_owned(),
                 };
@@ -3741,6 +3891,11 @@ impl ChatController {
             config_options: self.config_options.clone(),
             pending_permissions,
             pending_changes: self.waiting.clone(),
+            pending_questions: self
+                .pending_questions
+                .iter()
+                .map(|(_, view)| view.clone())
+                .collect(),
             context_chips,
             catalog: self.catalog_view(),
             sign_in: self.sign_in.clone(),
@@ -3871,6 +4026,7 @@ impl ChatController {
                         name: "zinc".to_owned(),
                         permission_policy,
                         mcp_enforcement: McpEnforcement::Strict,
+                        questions: true,
                         ..ClientConfig::default()
                     },
                     mcp_servers: vec![mcp_spec],
@@ -4117,11 +4273,15 @@ impl ChatController {
                 title,
                 status,
             } => {
-                if let Some(msg_id) = self
-                    .active_turn
-                    .as_ref()
-                    .and_then(|t| t.streaming_message_id.clone())
-                    && let Some(msg) = self.messages.iter_mut().find(|m| m.id == msg_id)
+                // An answered question splits the answer in two, so the call may be in an
+                // earlier part of this turn.
+                if self.active_turn.is_some()
+                    && let Some(msg) = self
+                        .messages
+                        .iter_mut()
+                        .rev()
+                        .take_while(|m| m.role != ChatRole::User)
+                        .find(|m| m.tool_calls.iter().any(|t| t.id == tool_call_id))
                     && let Some(tc) = msg.tool_calls.iter_mut().find(|t| t.id == tool_call_id)
                 {
                     if let Some(t) = title {
@@ -4191,6 +4351,43 @@ impl ChatController {
             SessionEvent::PermissionResolved { request_id, .. } => {
                 self.pending_permissions
                     .retain(|p| p.request_id != request_id);
+                self.dirty = true;
+            }
+            SessionEvent::QuestionAsked {
+                request_id,
+                question,
+            } => {
+                let id = self.next_question_seq;
+                self.next_question_seq += 1;
+                self.pending_questions
+                    .push((request_id, chat_questions::question_view(id, question)));
+                self.dirty = true;
+            }
+            // Still waiting here means the user did not answer it: the turn was stopped
+            // or the assistant withdrew it.
+            SessionEvent::QuestionClosed { request_id, .. } => {
+                if let Some(pos) = self
+                    .pending_questions
+                    .iter()
+                    .position(|(worker_id, _)| *worker_id == request_id)
+                {
+                    let (_, question) = self.pending_questions.remove(pos);
+                    self.add_note(chat_questions::question_line(&question, "Not answered."));
+                }
+            }
+            SessionEvent::QuestionRefused(refusal) => {
+                self.status_banner = Some(
+                    match refusal {
+                        QuestionRefusal::Secret => {
+                            "The assistant asked for a password or a key. Zinc does not send \
+                             those in a question."
+                        }
+                        QuestionRefusal::Unsupported(_) => {
+                            "The assistant asked a question Zinc cannot show."
+                        }
+                    }
+                    .to_owned(),
+                );
                 self.dirty = true;
             }
             SessionEvent::PromptComplete { .. } => {
@@ -4271,15 +4468,7 @@ impl ChatController {
                     self.sync_bridge_flags();
                     return;
                 }
-                if let Some(turn) = self.active_turn.take()
-                    && let Some(msg_id) = turn.streaming_message_id
-                    && let Some(msg) = self.messages.iter_mut().find(|m| m.id == msg_id)
-                {
-                    msg.status = ChatStreamStatus::Complete;
-                    for tc in &mut msg.tool_calls {
-                        tc.done = true;
-                    }
-                }
+                self.complete_active_turn();
                 self.needs_paragraph_break = false;
                 if let (Some(tx), Some(scope)) =
                     (self.broker_tx.as_ref(), self.active_scope.as_ref())
@@ -4289,6 +4478,7 @@ impl ChatController {
                     });
                 }
                 self.schedule_citation_resolution();
+                self.send_follow_ups();
                 self.sync_bridge_flags();
                 self.dirty = true;
             }
@@ -4305,6 +4495,7 @@ impl ChatController {
                 self.dirty = true;
             }
             SessionEvent::PromptError { message, .. } => {
+                self.drop_follow_ups();
                 let transport_died = message.to_ascii_lowercase().contains("transport closed");
                 let message = self.agent_error(&message);
                 if self.active_bridge_turn.is_some() {
@@ -4353,6 +4544,8 @@ impl ChatController {
                 self.worker = None;
                 self.worker_events = None;
                 self.pending_permissions.clear();
+                self.drop_questions();
+                self.drop_follow_ups();
                 let crash_msg = report.error.map(|e| self.agent_error(&e)).or_else(|| {
                     report
                         .exit_code
@@ -5708,9 +5901,11 @@ mod tests {
             !c.pending_permissions.is_empty()
         });
         let rid = ctrl.pending_permissions[0].request_id;
+        let offered = ctrl.snapshot().pending_permissions[0].options.clone();
+        assert!(offered.iter().any(|o| o.id == "reject_once"));
         ctrl.handle_event(make_env(ChatSidebarEvent::RespondPermission {
             request_id: rid,
-            allow_once: false,
+            option_id: Some("reject_once".to_owned()),
         }));
         wait_for(&mut ctrl, Duration::from_secs(5), |c| {
             c.active_turn.is_none()
@@ -5736,7 +5931,7 @@ mod tests {
         let rid2 = ctrl.pending_permissions[0].request_id;
         ctrl.handle_event(make_env(ChatSidebarEvent::RespondPermission {
             request_id: rid2,
-            allow_once: true,
+            option_id: Some("allow_once".to_owned()),
         }));
         wait_for(&mut ctrl, Duration::from_secs(5), |c| {
             c.active_turn.is_none()
@@ -5748,6 +5943,133 @@ mod tests {
                 .markdown
                 .contains("perm:allow_once")
         );
+
+        ctrl.shutdown();
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// The fixture asks one question for a colour, with fixed options only.
+    fn ask_colour(ctrl: &mut ChatController) -> u64 {
+        let script = serde_json::json!([{
+            "jsonrpc": "2.0",
+            "id": 500,
+            "method": "elicitation/create",
+            "params": {
+                "sessionId": "sess-stdio-1",
+                "mode": "form",
+                "message": "Which\u{202E} colour?",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": { "c": { "type": "string", "oneOf": [
+                        { "const": "r", "title": "Red" },
+                        { "const": "b", "title": "Blue" }
+                    ] } }
+                }
+            }
+        }]);
+        submit(ctrl, &format!("ask-json:{script}"));
+        wait_for(ctrl, Duration::from_secs(5), |c| {
+            !c.pending_questions.is_empty()
+        });
+        let snapshot = ctrl.snapshot();
+        assert_eq!(snapshot.pending_questions[0].message, "Which colour?");
+        assert_eq!(
+            snapshot.active_turn.map(|t| t.phase),
+            Some(TurnPhase::WaitingTool {
+                label: "Waiting for your answer".to_owned()
+            })
+        );
+        snapshot.pending_questions[0].id
+    }
+
+    fn transcript(ctrl: &ChatController) -> String {
+        ctrl.messages
+            .iter()
+            .map(|m| format!("{:?}: {}\n", m.role, m.markdown))
+            .collect()
+    }
+
+    fn idle(c: &ChatController) -> bool {
+        c.active_turn.is_none()
+    }
+
+    #[test]
+    fn questions_are_answered_once_and_stay_in_the_conversation() {
+        let db = seed_db();
+        let ws = temp_workspace("questions");
+        let mut ctrl = make_ctrl(true, db, &ws);
+        connect_and_ack(&mut ctrl);
+
+        let id = ask_colour(&mut ctrl);
+        let content = serde_json::json!({ "c": "b" }).as_object().unwrap().clone();
+        for reply in [QuestionReply::Accept { content }, QuestionReply::Decline] {
+            ctrl.handle_event(make_env(ChatSidebarEvent::AnswerQuestion { id, reply }));
+        }
+        assert!(ctrl.snapshot().pending_questions.is_empty());
+        wait_for(&mut ctrl, Duration::from_secs(5), idle);
+        let text = transcript(&ctrl);
+        assert!(
+            text.contains("Note: Asked: Which colour?\nYou answered: Blue"),
+            "{text}"
+        );
+        assert!(
+            text.contains(r#"answer 500: {"action":"accept","content":{"c":"b"}}"#),
+            "{text}"
+        );
+
+        // Words of the user's own: declined, then sent as the next message.
+        let id = ask_colour(&mut ctrl);
+        ctrl.handle_event(make_env(ChatSidebarEvent::AnswerQuestion {
+            id,
+            reply: QuestionReply::OwnAnswer {
+                text: "echo-prompt Green".to_owned(),
+            },
+        }));
+        wait_for(&mut ctrl, Duration::from_secs(5), |c| {
+            idle(c)
+                && c.messages
+                    .iter()
+                    .any(|m| m.role == ChatRole::Assistant && m.markdown.contains("Green"))
+        });
+        let text = transcript(&ctrl);
+        assert!(
+            text.contains(r#"answer 500: {"action":"decline"}"#),
+            "{text}"
+        );
+        assert!(text.contains("User: echo-prompt Green"), "{text}");
+
+        let id = ask_colour(&mut ctrl);
+        ctrl.handle_event(make_env(ChatSidebarEvent::AnswerQuestion {
+            id,
+            reply: QuestionReply::Dismiss,
+        }));
+        wait_for(&mut ctrl, Duration::from_secs(5), idle);
+        let text = transcript(&ctrl);
+        assert!(
+            text.contains(r#"answer 500: {"action":"cancel"}"#),
+            "{text}"
+        );
+        assert!(text.contains("You dismissed it."), "{text}");
+
+        // Stop, disconnect and a new chat leave nothing waiting.
+        ask_colour(&mut ctrl);
+        let turn_id = ctrl.active_turn.as_ref().unwrap().turn_id.clone();
+        ctrl.handle_event(make_env(ChatSidebarEvent::CancelTurn { turn_id }));
+        wait_for(&mut ctrl, Duration::from_secs(5), |c| {
+            idle(c) && c.pending_questions.is_empty()
+        });
+        assert!(transcript(&ctrl).contains("Not answered."));
+
+        ask_colour(&mut ctrl);
+        ctrl.handle_event(make_env(ChatSidebarEvent::DisconnectAgent));
+        assert!(ctrl.snapshot().pending_questions.is_empty());
+
+        connect_and_ack(&mut ctrl);
+        ask_colour(&mut ctrl);
+        ctrl.handle_event(make_env(ChatSidebarEvent::NewChat));
+        let snapshot = ctrl.snapshot();
+        assert!(snapshot.pending_questions.is_empty());
+        assert!(snapshot.messages.is_empty());
 
         ctrl.shutdown();
         let _ = std::fs::remove_dir_all(&ws);

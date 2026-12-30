@@ -4,8 +4,9 @@ use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
-    AuthCapabilities, ClientCapabilities, FileSystemCapabilities, HttpHeader, InitializeResponse,
-    McpServer, McpServerHttp, McpServerSse, McpServerStdio, PermissionOption, PermissionOptionKind,
+    AuthCapabilities, ClientCapabilities, ElicitationCapabilities, ElicitationFormCapabilities,
+    FileSystemCapabilities, HttpHeader, InitializeResponse, McpServer, McpServerHttp, McpServerSse,
+    McpServerStdio, PermissionOption, PermissionOptionKind,
     SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
     SessionConfigSelectOptions, SessionModeState, StopReason,
 };
@@ -14,6 +15,7 @@ use crate::policy::{
     AuthGuidance, AuthKind, ClientCapabilityGrants, PermissionPolicy, RedactedSecret,
     summarize_auth_methods,
 };
+use crate::question::{Question, QuestionAnswer, QuestionRefusal};
 
 /// Configuration for initializing an ACP v1 client connection.
 #[derive(Debug, Clone)]
@@ -25,6 +27,9 @@ pub struct ClientConfig {
     pub mcp_enforcement: McpEnforcement,
     pub permission_timeout: Duration,
     pub shutdown_timeout: Duration,
+    /// The host shows the assistant's questions: advertise form elicitation and emit
+    /// [`SessionEvent::QuestionAsked`]. Only the background session worker asks them.
+    pub questions: bool,
 }
 
 impl Default for ClientConfig {
@@ -37,6 +42,7 @@ impl Default for ClientConfig {
             mcp_enforcement: McpEnforcement::Strict,
             permission_timeout: Duration::from_secs(60),
             shutdown_timeout: Duration::from_secs(2),
+            questions: false,
         }
     }
 }
@@ -60,6 +66,11 @@ impl ClientConfig {
         caps.fs = fs;
         caps.terminal = self.capabilities.allow_terminal;
         caps.auth = AuthCapabilities::new().terminal(allow_auth_terminal);
+        // Form mode only: no URL mode, so no assistant may ask to open a page.
+        if self.questions {
+            caps.elicitation =
+                Some(ElicitationCapabilities::new().form(ElicitationFormCapabilities::new()));
+        }
         caps
     }
 }
@@ -604,6 +615,19 @@ pub enum SessionEvent {
         tool_call_id: String,
         decision: PermissionDecision,
     },
+    /// The assistant asks; reply with `SessionCommand::AnswerQuestion`.
+    QuestionAsked {
+        request_id: u64,
+        question: Question,
+    },
+    /// The question got its one answer: the host's, or `Cancel` from a stop, the end of
+    /// the session, or the assistant withdrawing it.
+    QuestionClosed {
+        request_id: u64,
+        answer: QuestionAnswer,
+    },
+    /// A request that cannot be shown was answered with `invalid params`.
+    QuestionRefused(QuestionRefusal),
     PromptComplete {
         stop_reason: StopReason,
     },

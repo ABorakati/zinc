@@ -67,10 +67,11 @@ use crate::contract::{
     ChatLimits, ChatMessageSpec, ChatPolicyError, ChatQuoteItem, ChatRole, ChatScopeMode,
     ChatSidebarEvent, ChatSidebarSnapshot, ChatSourceSpec, ChatStreamStatus, CitationPreview,
     ContextChipKind, ContextChipView, DynamicConfigKindView, DynamicConfigOptionView,
-    PendingChangeView, PendingPermissionRequest, PermissionPosture, ProposalActionView,
-    ProposalReviewItem, ProposalReviewStatus, SidebarLimits, SignInView, ToolCallView,
-    TrustWarningState, TrustedCitations, TurnPhase, contains_nul,
+    PendingChangeView, PendingPermissionRequest, PendingQuestionView, PermissionChoiceKind,
+    PermissionPosture, ProposalActionView, ProposalReviewItem, ProposalReviewStatus, SidebarLimits,
+    SignInView, ToolCallView, TrustWarningState, TrustedCitations, TurnPhase, contains_nul,
 };
+use crate::question::QuestionCard;
 use crate::rich_markdown::{
     MdBlock, RichRenderCtx, extract_citation_uris, parse_safe_markdown_ast, plain_text,
     render_safe_markdown_ast,
@@ -472,6 +473,8 @@ pub struct ChatSidebarView {
     config_options: Vec<DynamicConfigOptionView>,
     pending_permissions: Vec<PendingPermissionRequest>,
     pending_changes: Vec<PendingChangeView>,
+    /// The card of the oldest waiting question, which keeps what the user filled in.
+    question: Option<(Entity<QuestionCard>, Subscription)>,
     pending_change_answers: BTreeMap<String, bool>,
     expanded_change_details: BTreeSet<(String, usize)>,
     change_details_scroll: ScrollHandle,
@@ -613,6 +616,7 @@ impl ChatSidebarView {
             config_options: Vec::new(),
             pending_permissions: Vec::new(),
             pending_changes: Vec::new(),
+            question: None,
             pending_change_answers: BTreeMap::new(),
             expanded_change_details: BTreeSet::new(),
             change_details_scroll: ScrollHandle::new(),
@@ -850,6 +854,8 @@ impl ChatSidebarView {
     fn waiting_for_user(&self) -> Option<&'static str> {
         if self.is_waiting_for_approval() {
             Some("Waiting for your approval")
+        } else if self.active_turn.is_some() && self.question.is_some() {
+            Some("Waiting for your answer")
         } else if self.sign_in.is_some() && self.should_show_working_row() {
             Some("Sign in below to get your answer")
         } else {
@@ -950,6 +956,78 @@ impl ChatSidebarView {
 
     pub fn pending_changes(&self) -> &[PendingChangeView] {
         &self.pending_changes
+    }
+
+    /// The id of the question whose card is shown.
+    pub fn shown_question(&self, cx: &gpui::App) -> Option<u64> {
+        self.question.as_ref().map(|(card, _)| card.read(cx).id())
+    }
+
+    /// Keep the card of the oldest question, or make the card of the next one.
+    fn sync_question(
+        &mut self,
+        questions: Vec<PendingQuestionView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let waiting = questions.len().saturating_sub(1);
+        let asker = match &self.connection {
+            AgentConnectionState::Connected { agent_name, .. } => Some(agent_name.as_str()),
+            _ => self.selected_agent().map(|a| a.display_name.as_str()),
+        };
+        let asker: Option<SharedString> =
+            asker.map(|name| sanitize_display_text(name, 48, false).into());
+        let next = questions.into_iter().next();
+        let next_id = next.as_ref().map(|q| q.id);
+        let had_focus = self
+            .question
+            .as_ref()
+            .is_some_and(|(card, _)| card.read(cx).has_focus(window, cx));
+        if self.shown_question(cx) != next_id {
+            self.question = next.map(|view| {
+                let id = view.id;
+                let card = cx.new(|cx| QuestionCard::new(view, window, cx));
+                let subscription = cx.subscribe(&card, move |this, _, reply, cx| {
+                    this.emit_event(ChatSidebarEvent::AnswerQuestion {
+                        id,
+                        reply: reply.clone(),
+                    });
+                    cx.notify();
+                });
+                (card, subscription)
+            });
+            // The keys stay in the chat when the focused card goes.
+            if had_focus {
+                let focus = match &self.question {
+                    Some((card, _)) => card.read(cx).focus_handle(),
+                    None => self.pane_focus.clone(),
+                };
+                window.focus(&focus, cx);
+            }
+        }
+        if let Some((card, _)) = &self.question {
+            card.update(cx, |card, cx| {
+                if let Some(asker) = asker {
+                    card.asker = asker;
+                }
+                card.waiting = waiting;
+                cx.notify();
+            });
+        }
+    }
+
+    fn render_question(&self) -> gpui::AnyElement {
+        let Some((card, _)) = &self.question else {
+            return div().into_any_element();
+        };
+        div()
+            .id("sidebar-question-section")
+            .flex_shrink(1.)
+            .min_h(px(0.))
+            .px(px(8.))
+            .pb(px(6.))
+            .child(card.clone())
+            .into_any_element()
     }
 
     pub fn answered_change(&self, id: &str) -> Option<bool> {
@@ -1066,6 +1144,10 @@ impl ChatSidebarView {
         ]
         .iter()
         .any(|input| input.read(cx).focus().is_focused(window))
+            || self
+                .question
+                .as_ref()
+                .is_some_and(|(card, _)| card.read(cx).text_focused(window, cx))
     }
 
     /// Whether the list of assistants shows: the first time, when there is none to use, and after
@@ -1583,6 +1665,7 @@ impl ChatSidebarView {
         self.config_options = snapshot.config_options;
         self.pending_permissions = snapshot.pending_permissions;
         self.pending_changes = snapshot.pending_changes;
+        let pending_questions = snapshot.pending_questions;
         self.context_chips = snapshot.context_chips;
         self.catalog = snapshot.catalog;
         self.sign_in = snapshot.sign_in;
@@ -1637,6 +1720,7 @@ impl ChatSidebarView {
         self.status_banner = snapshot.status_banner;
         self.messages = new_messages;
         self.message_index = new_index;
+        self.sync_question(pending_questions, window, cx);
 
         // Close settings automatically once connected.
         if !was_connected && now_connected {
@@ -4201,10 +4285,63 @@ impl ChatSidebarView {
                 .unwrap_or(&raw_title)
                 .trim();
             let req_id = req.request_id;
-            let allow_ok = req.allow_once_available;
-            let weak_deny = cx.entity().downgrade();
-            let weak_allow = cx.entity().downgrade();
-            // Never offer "Always allow": only "Deny" and "Allow once".
+            // Every choice the assistant offers, by its own name. The first "allow" one
+            // stands out; where none refuses, Zinc adds its own way to.
+            let primary = req
+                .options
+                .iter()
+                .position(|o| o.kind == PermissionChoiceKind::Allow);
+            let refuses = req
+                .options
+                .iter()
+                .any(|o| o.kind == PermissionChoiceKind::Reject);
+            let answer = |button: Button, option_id: Option<String>| {
+                let weak = cx.entity().downgrade();
+                button.size(ControlSize::Sm).on_click(move |_, _, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.emit_event(ChatSidebarEvent::RespondPermission {
+                            request_id: req_id,
+                            option_id: option_id.clone(),
+                        });
+                        cx.notify();
+                    });
+                })
+            };
+            let mut choices = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .justify_end()
+                .gap(px(6.));
+            if !refuses {
+                choices = choices.child(answer(
+                    Button::new(
+                        SharedString::from(format!("perm-deny-{req_id}")),
+                        "Don't allow",
+                    )
+                    .variant(ButtonVariant::Ghost),
+                    None,
+                ));
+            }
+            for (ix, option) in req.options.iter().enumerate() {
+                let button = Button::new(
+                    SharedString::from(format!("perm-{req_id}-{ix}")),
+                    sanitize_display_text(&option.name, 120, false),
+                )
+                .variant(if primary == Some(ix) {
+                    ButtonVariant::Primary
+                } else if option.kind == PermissionChoiceKind::Reject {
+                    ButtonVariant::Ghost
+                } else {
+                    ButtonVariant::Secondary
+                });
+                choices = choices.child(
+                    div()
+                        .debug_selector(move || format!("permission-option-{ix}"))
+                        .max_w_full()
+                        .child(answer(button, Some(option.id.clone()))),
+                );
+            }
             box_el = box_el.child(
                 div()
                     .id(SharedString::from(format!("permission-card-{req_id}")))
@@ -4239,48 +4376,7 @@ impl ChatSidebarView {
                                     )),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .justify_end()
-                            .gap(px(6.))
-                            .child(
-                                Button::new(
-                                    SharedString::from(format!("perm-deny-{req_id}")),
-                                    "Deny",
-                                )
-                                .variant(ButtonVariant::Ghost)
-                                .size(ControlSize::Sm)
-                                .on_click(move |_, _, cx| {
-                                    let _ = weak_deny.update(cx, |this, cx| {
-                                        this.emit_event(ChatSidebarEvent::RespondPermission {
-                                            request_id: req_id,
-                                            allow_once: false,
-                                        });
-                                        cx.notify();
-                                    });
-                                }),
-                            )
-                            .child(
-                                Button::new(
-                                    SharedString::from(format!("perm-allow-{req_id}")),
-                                    "Allow once",
-                                )
-                                .variant(ButtonVariant::Primary)
-                                .size(ControlSize::Sm)
-                                .disabled(!allow_ok)
-                                .on_click(move |_, _, cx| {
-                                    let _ = weak_allow.update(cx, |this, cx| {
-                                        this.emit_event(ChatSidebarEvent::RespondPermission {
-                                            request_id: req_id,
-                                            allow_once: true,
-                                        });
-                                        cx.notify();
-                                    });
-                                }),
-                            ),
-                    ),
+                    .child(choices),
             );
         }
         box_el.into_any_element()
@@ -5174,6 +5270,27 @@ impl ChatSidebarView {
             )
     }
 
+    /// A line of Zinc's own, such as a question and its answer.
+    fn render_note(row: &SidebarMessageRow, cx: &gpui::App) -> gpui::AnyElement {
+        let theme = cx.theme();
+        // Long enough for the user's own words, which "Not sent" keeps here.
+        let text = sanitize_display_text(&row.markdown, 16 * 1024 + 16, true);
+        div()
+            .id(SharedString::from(format!("note-{}", row.id)))
+            .role(gpui::Role::Note)
+            .aria_label(text.clone())
+            .debug_selector(|| "chat-note".to_owned())
+            .w_full()
+            .min_w_0()
+            .pl(px(8.))
+            .border_l_2()
+            .border_color(theme.colors.border_strong)
+            .text_size(theme.text_size(TextSize::Xs))
+            .text_color(theme.colors.fg_muted)
+            .child(text)
+            .into_any_element()
+    }
+
     fn render_tool_calls(row: &SidebarMessageRow, cx: &gpui::App) -> Option<impl IntoElement> {
         if row.tool_calls.is_empty() {
             return None;
@@ -5268,6 +5385,7 @@ impl ChatSidebarView {
         let id = row.id.clone();
         let group = SharedString::from(format!("row-{id}"));
         let finished = !matches!(row.status, ChatStreamStatus::Streaming)
+            && !matches!(row.role, ChatRole::Note)
             && (!row.markdown.is_empty() || !row.quotes.is_empty());
         let copied = self.copied.as_ref().is_some_and(|(done, _)| *done == id);
         let mut el = div()
@@ -5582,6 +5700,9 @@ impl ChatSidebarView {
         cx: &gpui::App,
     ) -> (gpui::AnyElement, Vec<Piece>) {
         let mut pieces = Vec::new();
+        if matches!(row.role, ChatRole::Note) {
+            return (Self::render_note(row, cx), pieces);
+        }
         let is_assistant = matches!(row.role, ChatRole::Assistant);
         let is_streaming = matches!(row.status, ChatStreamStatus::Streaming);
 
@@ -5668,6 +5789,8 @@ impl ChatSidebarView {
         let tool_el = Self::render_tool_calls(row, cx);
 
         let content = match row.role {
+            // Returned above.
+            ChatRole::Note => div().into_any_element(),
             ChatRole::User => {
                 if row.quotes.is_empty() {
                     MessageBubble::new(Role::User)
@@ -6787,6 +6910,7 @@ impl Render for ChatSidebarView {
             .child(self.render_transcript_area(window, cx))
             .child(self.render_pending_permissions(cx))
             .child(self.render_pending_changes(window, cx))
+            .child(self.render_question())
             .child(self.render_pending_edits_chip(cx))
             .child(self.render_privacy_notice(cx))
             .child(self.render_above_composer_bar(cx))

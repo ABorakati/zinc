@@ -253,6 +253,59 @@ fn main() {
                         .pointer("/params/prompt/0/text")
                         .and_then(Value::as_str)
                         .unwrap_or("");
+                    // `ask-json:[...]` sends those messages as they are, waits for the
+                    // answer of each request among them, and says what it got.
+                    if let Some((_, script)) = raw_prompt_text.split_once("ask-json:") {
+                        let messages: Vec<Value> =
+                            serde_json::from_str(script.trim()).expect("ask-json script");
+                        let mut waiting = 0;
+                        for message in &messages {
+                            write_json(&mut out, message);
+                            waiting += usize::from(message.get("id").is_some());
+                        }
+                        let mut stopped = false;
+                        while waiting > 0 {
+                            let Some(Ok(line)) = lines.next() else {
+                                return;
+                            };
+                            let Ok(reply) = serde_json::from_str::<Value>(line.trim()) else {
+                                continue;
+                            };
+                            if reply.get("method").is_some() {
+                                stopped |= reply["method"] == "session/cancel";
+                                continue;
+                            }
+                            waiting -= 1;
+                            let got = reply.get("result").or_else(|| reply.get("error"));
+                            write_json(
+                                &mut out,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "sess-stdio-1",
+                                        "update": {
+                                            "sessionUpdate": "agent_message_chunk",
+                                            "content": {
+                                                "type": "text",
+                                                "text": format!(
+                                                    "answer {}: {}\n",
+                                                    reply["id"],
+                                                    got.unwrap_or(&Value::Null)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }),
+                            );
+                        }
+                        let stop = if stopped { "cancelled" } else { "end_turn" };
+                        write_json(
+                            &mut out,
+                            &json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": stop } }),
+                        );
+                        continue;
+                    }
                     if raw_prompt_text == "inspect-blocks" {
                         let blocks = msg
                             .pointer("/params/prompt")

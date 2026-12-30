@@ -1,7 +1,7 @@
 //! Fast standalone preview window for `ChatSidebarView` (`zn-chat-ui`).
 //!
 //! Usage:
-//!   preview [off|choose|connecting|connected|streaming|permission|edits|settings|rich|rich-streaming] [--dark] [--width 360]
+//!   preview [off|choose|connecting|connected|streaming|permission|ask|ask-form|edits|settings|rich|rich-streaming] [--dark] [--width 360]
 
 use std::collections::BTreeMap;
 
@@ -13,9 +13,11 @@ use zn_chat_ui::{
     CatalogView, ChatContextSnapshot, ChatMessageSpec, ChatQuoteItem, ChatRole, ChatScopeMode,
     ChatSidebarConfig, ChatSidebarSnapshot, ChatSidebarView, ChatSourceSpec, ChatStreamStatus,
     CitationKind, CitationPreview, ContextChipKind, ContextChipView, ModelOption,
-    PendingChangeView, PendingPermissionRequest, PermissionPosture, ProposalActionView,
-    ProposalReviewItem, ProposalReviewStatus, SelectionItemRef, SignInMethodView, SignInView,
-    ToolCallView, TrustWarningState, TrustedCitations, TurnPhase,
+    PendingChangeView, PendingPermissionRequest, PendingQuestionView, PermissionChoiceKind,
+    PermissionChoiceView, PermissionPosture, ProposalActionView, ProposalReviewItem,
+    ProposalReviewStatus, QuestionFieldKindView, QuestionFieldView, QuestionOptionView,
+    SelectionItemRef, SignInMethodView, SignInView, ToolCallView, TrustWarningState,
+    TrustedCitations, TurnPhase,
 };
 
 fn apply_zinc_palette(dark: bool, cx: &mut App) {
@@ -140,14 +142,18 @@ fn sample_catalog_entries() -> Vec<CatalogEntryView> {
     vec![
         CatalogEntryView {
             id: "codex-acp".into(),
-            name: "Codex".into(),
+            name: "Codex
+               ".into(),
+                    
             publisher: "OpenAI".into(),
             description: "Coding and research assistant that reads your papers and suggests library edits.".into(),
             state: CatalogEntryState::Available,
         },
         CatalogEntryView {
             id: "claude-acp".into(),
-            name: "Claude Code".into(),
+            name: "Claud
+               e Code".into(),
+                    
             publisher: "Anthropic".into(),
             description: "Deep reading, synthesis, and careful citation checking across your whole library.".into(),
             state: CatalogEntryState::Found,
@@ -1037,14 +1043,127 @@ fn sample_snapshot(state: &str) -> (ChatSidebarSnapshot, bool, bool) {
                 pending_permissions: vec![PendingPermissionRequest {
                     request_id: 7,
                     tool_call_id: "tc-7".into(),
-                    title: "MCP Tool get_item".into(),
-                    allow_once_available: true,
+                    title: "Ready to code?".into(),
+                    options: [
+                        ("auto", "Yes, and auto-accept edits", PermissionChoiceKind::Allow),
+                        ("ask", "Yes, and ask before each edit", PermissionChoiceKind::Allow),
+                        ("no", "No, keep planning", PermissionChoiceKind::Reject),
+                    ]
+                    .map(|(id, name, kind)| PermissionChoiceView {
+                        id: id.into(),
+                        name: name.into(),
+                        kind,
+                    })
+                    .to_vec(),
                 }],
                 ..base
             },
             false,
             false,
         ),
+        "ask" | "ask-form" => {
+            let option = |value: &str, title: &str, detail: &str| QuestionOptionView {
+                value: value.into(),
+                title: title.into(),
+                description: (!detail.is_empty()).then(|| detail.into()),
+            };
+            let field = |key: &str, title: &str, required, kind| QuestionFieldView {
+                key: key.into(),
+                title: Some(title.into()),
+                description: None,
+                required,
+                kind,
+            };
+            let text = |format| QuestionFieldKindView::Text {
+                default: None,
+                min_length: None,
+                max_length: Some(200),
+                format,
+                pattern: None,
+            };
+            let kinds = QuestionFieldKindView::Choice {
+                options: vec![
+                    option("methods", "Methods only", "What each study did."),
+                    option("findings", "Findings", "What each study found."),
+                ],
+                default: None,
+            };
+            let question = if state == "ask" {
+                PendingQuestionView {
+                    id: 1,
+                    message: "Which parts should the comparison table cover?".into(),
+                    fields: vec![
+                        field("q", "Coverage", false, kinds),
+                        field("q_other", "Other", false, text(None)),
+                    ],
+                }
+            } else {
+                PendingQuestionView {
+                    id: 2,
+                    message: "A few choices before I write the table.".into(),
+                    fields: vec![
+                        field("q", "Coverage", true, kinds),
+                        field(
+                            "columns",
+                            "Columns",
+                            true,
+                            QuestionFieldKindView::Choices {
+                                options: vec![
+                                    option("n", "Sample size", ""),
+                                    option("design", "Study design", ""),
+                                    option("year", "Year", ""),
+                                ],
+                                default: vec!["n".into()],
+                                min: Some(1),
+                                max: Some(2),
+                            },
+                        ),
+                        field(
+                            "rows",
+                            "Most rows",
+                            false,
+                            QuestionFieldKindView::Number {
+                                whole: true,
+                                min: Some(1.into()),
+                                max: Some(50.into()),
+                                default: Some(10.into()),
+                            },
+                        ),
+                        field(
+                            "note",
+                            "Note the sources",
+                            false,
+                            QuestionFieldKindView::YesNo {
+                                default: Some(true),
+                            },
+                        ),
+                        field("mail", "Send a copy to", false, text(None)),
+                    ],
+                }
+            };
+            (
+                ChatSidebarSnapshot {
+                    selected_model_id: Some("sonnet-5-6".into()),
+                    connection: AgentConnectionState::Connected {
+                        agent_name: "Claude Code".into(),
+                        protocol_version: Some("1".into()),
+                    },
+                    messages: sample_answer,
+                    pending_questions: vec![question],
+                    active_turn: Some(ActiveTurnState {
+                        turn_id: "turn-1".into(),
+                        streaming_message_id: None,
+                        phase: TurnPhase::WaitingTool {
+                            label: "Waiting for your answer".into(),
+                        },
+                        cancellable: true,
+                    }),
+                    ..base
+                },
+                false,
+                false,
+            )
+        }
         "edits" => (
             ChatSidebarSnapshot {
                 selected_model_id: Some("sonnet-5-6".into()),

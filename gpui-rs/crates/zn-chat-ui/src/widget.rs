@@ -548,6 +548,12 @@ impl PluginChatView {
                 .gap(px(4.))
                 .child(body)
                 .into_any_element(),
+            ChatRole::Note => div()
+                .w_full()
+                .min_w_0()
+                .opacity(0.7)
+                .child(body)
+                .into_any_element(),
         };
 
         match &item.status {

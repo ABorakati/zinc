@@ -114,10 +114,23 @@ Nothing changes in your library until you allow it. To stop the assistant from a
 
 In a chat limited to some papers, changes are suggested as edits that you **Approve** or **Reject**. If a paper changed in the meantime, Zinc offers **Review again** instead of overwriting your edit.
 
+## Questions from the assistant
+
+Some assistants stop to ask you something, such as which of two ways to go on. The question appears above the message box, with the assistant's name.
+
+- When there is one question with one choice, a click on an option answers at once. Otherwise fill in the fields and click **Send**. Fields marked * are required.
+- You can always answer in your own words. Where the question has only fixed options, click **Write your own answer**. Zinc then declines the question and sends your words as your next message.
+- **Decline** tells the assistant that you will not answer. **Dismiss** closes the question without a choice.
+
+Questions that wait for you are answered one after another. **Stop**, **New chat** and closing the connection dismiss them all. The question and your answer stay in the conversation. Zinc does not pass on questions that ask for a password or a key.
+
+A request to use a tool shows every choice the assistant offers.
+
 ## Keyboard and copying
 
 - While the chat has the focus, keys act on the chat and not on the list or the PDF.
 - **Escape** closes an open page or menu.
+- In a question, **Tab** and the arrow keys move, **Space** chooses, **Enter** sends and **Escape** dismisses.
 - Select text in an answer and press **Ctrl+C** (**Cmd+C** on a Mac), or use the copy button under a message.
 
 ## Privacy and safety

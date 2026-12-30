@@ -8,6 +8,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 
+- **Answer an assistant's questions in AI Chat:** pick an option, tick several, type your own answer, or dismiss the question. Requests to use a tool now show every choice the assistant offers.
 - **Pictures in What's New:** the notes about a new version can now show what changed.
 - **Plugins can set "Date Added" (#92, @alberti42):** a plugin that you allow to change your library can set when an item was added, and the date syncs to zotero.org and Zotero. Zinc shows the main file of a paper first and its other attachments by this date, so a plugin can now sort them. The sample plugin **Attachment Order** shows how.
 - **Group libraries sync with zotero.org (#102, @alberti42):** **Sync now** and the automatic sync now also bring your Zotero groups into Zinc, with their collections and files, and send your changes to the groups you may edit. They appear in the sidebar under **Group Libraries**. Before, only My Library was synced.

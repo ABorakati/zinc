@@ -32,8 +32,10 @@ use zn_chat_ui::{
     CatalogView, ChatContextSnapshot, ChatMessageSpec, ChatPolicyError, ChatQuoteItem, ChatRole,
     ChatScopeMode, ChatSidebarConfig, ChatSidebarEvent, ChatSidebarSnapshot, ChatSidebarView,
     ChatSourceSpec, ChatStreamStatus, CitationKind, CitationPreview, ContextChipKind,
-    ContextChipView, InlineMessageSegment, ModelOption, PendingChangeView, PermissionPosture,
-    ProposalActionView, ProposalReviewItem, ProposalReviewStatus, ReaderContextRef,
+    ContextChipView, InlineMessageSegment, ModelOption, PendingChangeView,
+    PendingPermissionRequest, PendingQuestionView, PermissionChoiceKind, PermissionChoiceView,
+    PermissionPosture, ProposalActionView, ProposalReviewItem, ProposalReviewStatus,
+    QuestionFieldKindView, QuestionFieldView, QuestionOptionView, QuestionReply, ReaderContextRef,
     SafeCitationTarget, SelectionItemRef, SidebarLimits, SignInMethodView, SignInView,
     ToolCallView, TrustWarningState, TrustedCitations, TurnPhase, format_quotes_for_prompt,
     is_valid_citation_locator, is_valid_page_locator, is_valid_sha256_hex, parse_safe_citation_uri,
@@ -3081,4 +3083,331 @@ fn cached_parsing_avoids_reparsing_2000_word_answer_when_unchanged(cx: &mut Test
         after_elapsed.as_secs_f64() * 1000.0,
         after_elapsed.as_secs_f64() * 1000.0 / iterations as f64,
     );
+}
+
+// ---------------------------------------------------------------------------
+// Question cards and permission choices
+// ---------------------------------------------------------------------------
+
+fn colour_options() -> Vec<QuestionOptionView> {
+    ["Red", "Blue", "Green"]
+        .map(|title| QuestionOptionView {
+            value: title.to_lowercase(),
+            title: title.into(),
+            description: None,
+        })
+        .to_vec()
+}
+
+fn question_field(key: &str, required: bool, kind: QuestionFieldKindView) -> QuestionFieldView {
+    QuestionFieldView {
+        key: key.into(),
+        title: Some(key.into()),
+        description: None,
+        required,
+        kind,
+    }
+}
+
+fn note_kind() -> QuestionFieldKindView {
+    QuestionFieldKindView::Text {
+        default: None,
+        min_length: None,
+        max_length: Some(10),
+        format: None,
+        pattern: None,
+    }
+}
+
+fn colour(required: bool) -> QuestionFieldView {
+    question_field(
+        "colour",
+        required,
+        QuestionFieldKindView::Choice {
+            options: colour_options(),
+            default: None,
+        },
+    )
+}
+
+fn asking(questions: Vec<(u64, Vec<QuestionFieldView>)>) -> ChatSidebarSnapshot {
+    ChatSidebarSnapshot {
+        pending_questions: questions
+            .into_iter()
+            .map(|(id, fields)| PendingQuestionView {
+                id,
+                message: "Which colour?".into(),
+                fields,
+            })
+            .collect(),
+        active_turn: Some(ActiveTurnState {
+            turn_id: "t".into(),
+            streaming_message_id: None,
+            phase: TurnPhase::Thinking,
+            cancellable: true,
+        }),
+        ..connected_snapshot(Some("claude-code"))
+    }
+}
+
+/// The replies the sidebar sent since the last call.
+fn replies(
+    cx: &mut VisualTestContext,
+    view: &Entity<ChatSidebarView>,
+) -> Vec<(u64, QuestionReply)> {
+    view.read_with(cx, |v, _| v.drain_events())
+        .into_iter()
+        .filter_map(|envelope| match envelope.event {
+            ChatSidebarEvent::AnswerQuestion { id, reply } => Some((id, reply)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn press(cx: &mut VisualTestContext, selector: &'static str) {
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} is not drawn"));
+    cx.simulate_click(bounds.center(), Modifiers::default());
+    cx.run_until_parked();
+}
+
+/// A key as a press and a release, which is what presses a control.
+fn tap(cx: &mut VisualTestContext, key: &'static str) {
+    let keystroke = gpui::Keystroke::parse(key).unwrap();
+    cx.simulate_event(gpui::KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    cx.simulate_event(gpui::KeyUpEvent { keystroke });
+    cx.run_until_parked();
+}
+
+fn accepted(value: serde_json::Value) -> QuestionReply {
+    QuestionReply::Accept {
+        content: value.as_object().unwrap().clone(),
+    }
+}
+
+#[gpui::test]
+fn one_single_choice_is_answered_by_a_click_and_only_once(cx: &mut TestAppContext) {
+    // As Claude Code and Antigravity ask: the choice, and an optional field of one's own.
+    let fields = vec![colour(false), question_field("other", false, note_kind())];
+    let (cx, view, _) = open_hosted(cx, asking(vec![(1, fields), (2, vec![colour(true)])]));
+    assert_eq!(
+        cx.update(|_, cx| view.read(cx).working_status_text(cx)),
+        Some("Waiting for your answer".to_owned())
+    );
+    press(cx, "question-option-0-1");
+    press(cx, "question-option-0-2");
+    assert_eq!(
+        replies(cx, &view),
+        [(1, accepted(serde_json::json!({ "colour": "blue" })))]
+    );
+    // The next waiting question takes its place; with one field it has no Send.
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.apply_snapshot(asking(vec![(2, vec![colour(true)])]), window, cx)
+                .unwrap();
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("question-send").is_none());
+    press(cx, "question-option-0-0");
+    assert_eq!(
+        replies(cx, &view),
+        [(2, accepted(serde_json::json!({ "colour": "red" })))]
+    );
+}
+
+#[gpui::test]
+fn a_form_is_checked_and_sent_with_the_keyboard(cx: &mut TestAppContext) {
+    let count = QuestionFieldKindView::Number {
+        whole: true,
+        min: Some(1.into()),
+        max: Some(9.into()),
+        default: None,
+    };
+    let fields = vec![colour(true), question_field("count", true, count)];
+    cx.update(ely_core::init_for_tests);
+    let heard = Rc::new(RefCell::new(Vec::new()));
+    let mut view = None;
+    // Tall, so that the whole form is in sight.
+    let handle = cx.open_window(size(px(320.), px(900.)), |window, cx| {
+        let config = ChatSidebarConfig {
+            initial_snapshot: asking(vec![(1, fields)]),
+            ..Default::default()
+        };
+        let sidebar = cx.new(|cx| ChatSidebarView::new(window, cx, config));
+        view = Some(sidebar.clone());
+        Host {
+            view: sidebar,
+            heard: heard.clone(),
+        }
+    });
+    let view = view.unwrap();
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+
+    // Nothing chosen and no number: both are marked and nothing goes out.
+    press(cx, "question-send");
+    assert!(cx.debug_bounds("question-error").is_some());
+    assert_eq!(replies(cx, &view), []);
+
+    // A click on an option chooses without sending, as there is a second field.
+    press(cx, "question-option-0-0");
+    assert_eq!(replies(cx, &view), []);
+    press(cx, "question-input-1");
+    cx.simulate_input("12");
+    keys(cx, "enter");
+    assert_eq!(replies(cx, &view), []);
+    keys(cx, "backspace");
+
+    // Shift-Tab back to the options: an arrow moves, Space chooses, Enter sends.
+    keys(cx, "shift-tab");
+    tap(cx, "up");
+    tap(cx, "space");
+    heard.borrow_mut().clear();
+    tap(cx, "enter");
+    let sent = replies(cx, &view);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let QuestionReply::Accept { content } = &sent[0].1 else {
+        panic!("{sent:?}");
+    };
+    assert_eq!(content["count"], 1);
+    assert!(content["colour"].is_string());
+    // No key pressed in the card reaches the app around the sidebar.
+    for key in ["j", "up", "down", "delete", "escape"] {
+        tap(cx, key);
+    }
+    assert!(heard.borrow().is_empty(), "{:?}", heard.borrow());
+}
+
+#[gpui::test]
+fn escape_dismisses_only_from_the_card_and_typing_stays_in_its_field(cx: &mut TestAppContext) {
+    let fields = vec![question_field("name", true, note_kind())];
+    let (cx, view, heard) = open_hosted(cx, asking(vec![(1, fields)]));
+    view.update_in(cx, |v, window, cx| v.focus_composer(window, cx));
+    tap(cx, "escape");
+    assert_eq!(replies(cx, &view), []);
+
+    press(cx, "question-input-0");
+    heard.borrow_mut().clear();
+    cx.simulate_input("ab c");
+    cx.run_until_parked();
+    assert_eq!(composer_text(cx, &view), "");
+    tap(cx, "escape");
+    assert_eq!(replies(cx, &view), [(1, QuestionReply::Dismiss)]);
+    assert!(!heard.borrow().iter().any(|k| k == "escape"));
+}
+
+#[gpui::test]
+fn fixed_options_offer_ones_own_words_and_decline(cx: &mut TestAppContext) {
+    let (cx, view, _) = open_hosted(cx, asking(vec![(1, vec![colour(true)])]));
+    press(cx, "question-own");
+    cx.simulate_input("Purple");
+    keys(cx, "enter");
+    assert_eq!(
+        replies(cx, &view),
+        [(
+            1,
+            QuestionReply::OwnAnswer {
+                text: "Purple".into()
+            }
+        )]
+    );
+
+    for (id, button, reply) in [
+        (2, "question-decline", QuestionReply::Decline),
+        (3, "question-dismiss", QuestionReply::Dismiss),
+    ] {
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.apply_snapshot(asking(vec![(id, vec![colour(true)])]), window, cx)
+                    .unwrap();
+            });
+        });
+        cx.run_until_parked();
+        press(cx, button);
+        assert_eq!(replies(cx, &view), [(id, reply)]);
+    }
+}
+
+#[gpui::test]
+fn a_long_form_scrolls_inside_the_card_in_a_narrow_low_window(cx: &mut TestAppContext) {
+    let fields = (0..8)
+        .map(|i| question_field(&format!("field{i}"), false, note_kind()))
+        .collect();
+    cx.update(ely_core::init_for_tests);
+    let (handle, view) = open_sidebar(
+        cx,
+        size(px(280.), px(420.)),
+        ChatSidebarConfig {
+            initial_snapshot: asking(vec![(1, fields)]),
+            ..Default::default()
+        },
+    );
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    cx.run_until_parked();
+    let card = cx.debug_bounds("question-card").unwrap();
+    let send = cx.debug_bounds("question-send").unwrap();
+    assert!(
+        card.bottom() <= px(420.) && card.right() <= px(280.),
+        "{card:?}"
+    );
+    assert!(send.bottom() <= card.bottom() && send.right() <= card.right());
+    assert!(card.size.height < px(300.), "{card:?}");
+    // Tab reaches a field below the fold, which scrolls into the card.
+    press(cx, "question-input-0");
+    for _ in 0..7 {
+        keys(cx, "tab");
+    }
+    let last = cx.debug_bounds("question-input-7").unwrap();
+    assert!(
+        last.top() >= card.top() && last.bottom() <= send.top(),
+        "{last:?} {card:?}"
+    );
+    cx.simulate_input("end");
+    press(cx, "question-send");
+    assert_eq!(
+        replies(cx, &view),
+        [(1, accepted(serde_json::json!({ "field7": "end" })))]
+    );
+}
+
+#[gpui::test]
+fn a_permission_card_offers_every_choice_by_its_name(cx: &mut TestAppContext) {
+    let choice = |id: &str, kind| PermissionChoiceView {
+        id: id.into(),
+        name: format!("Choice {id}"),
+        kind,
+    };
+    let snapshot = ChatSidebarSnapshot {
+        pending_permissions: vec![PendingPermissionRequest {
+            request_id: 4,
+            tool_call_id: "tc".into(),
+            title: "Ready to code?".into(),
+            options: vec![
+                choice("auto", PermissionChoiceKind::Allow),
+                choice("ask", PermissionChoiceKind::Allow),
+                choice("stay", PermissionChoiceKind::Reject),
+            ],
+        }],
+        ..connected_snapshot(Some("claude-code"))
+    };
+    let (cx, view, _) = open_hosted(cx, snapshot);
+    for selector in ["permission-option-0", "permission-option-2"] {
+        assert!(cx.debug_bounds(selector).is_some(), "{selector}");
+    }
+    press(cx, "permission-option-1");
+    let chosen: Vec<_> = view
+        .read_with(cx, |v, _| v.drain_events())
+        .into_iter()
+        .filter_map(|e| match e.event {
+            ChatSidebarEvent::RespondPermission { option_id, .. } => Some(option_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(chosen, [Some("ask".to_owned())]);
 }

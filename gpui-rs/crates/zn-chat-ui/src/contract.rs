@@ -185,6 +185,9 @@ impl std::error::Error for ChatPolicyError {}
 pub enum ChatRole {
     User,
     Assistant,
+    /// A short line of Zinc's own about something that happened, such as a question and
+    /// its answer. Plain text.
+    Note,
 }
 
 /// Lifecycle state of one transcript message.
@@ -995,15 +998,118 @@ pub struct DynamicConfigOptionView {
 }
 
 /// Pending permission request for a tool outside Zinc's scoped library access.
-/// Never auto-allowed; the user must explicitly choose Allow once or Deny.
+/// Never auto-allowed; the user must explicitly choose one of its options.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingPermissionRequest {
     pub request_id: u64,
     pub tool_call_id: String,
     pub title: String,
-    #[serde(default)]
-    pub allow_once_available: bool,
+    /// The assistant's own choices, in its order.
+    pub options: Vec<PermissionChoiceView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionChoiceView {
+    pub id: String,
+    pub name: String,
+    pub kind: PermissionChoiceKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PermissionChoiceKind {
+    Allow,
+    Reject,
+    Other,
+}
+
+/// A question an assistant asked, as its card shows it. Texts are already cleaned.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingQuestionView {
+    /// The controller's own id, never used twice.
+    pub id: u64,
+    pub message: String,
+    pub fields: Vec<QuestionFieldView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuestionFieldView {
+    /// Name of the answer; sent back as it came.
+    pub key: String,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub required: bool,
+    pub kind: QuestionFieldKindView,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum QuestionFieldKindView {
+    Text {
+        default: Option<String>,
+        min_length: Option<u32>,
+        max_length: Option<u32>,
+        format: Option<QuestionTextFormat>,
+        pattern: Option<String>,
+    },
+    Choice {
+        options: Vec<QuestionOptionView>,
+        default: Option<String>,
+    },
+    Choices {
+        options: Vec<QuestionOptionView>,
+        default: Vec<String>,
+        min: Option<u64>,
+        max: Option<u64>,
+    },
+    YesNo {
+        default: Option<bool>,
+    },
+    Number {
+        whole: bool,
+        min: Option<serde_json::Number>,
+        max: Option<serde_json::Number>,
+        default: Option<serde_json::Number>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuestionOptionView {
+    /// Sent back as it came.
+    pub value: String,
+    pub title: String,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum QuestionTextFormat {
+    Email,
+    Uri,
+    Date,
+    DateTime,
+}
+
+/// What the user did with a question card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "kebab-case")]
+pub enum QuestionReply {
+    /// The filled-in form, by field key.
+    Accept {
+        content: serde_json::Map<String, serde_json::Value>,
+    },
+    /// The user will not answer.
+    Decline,
+    /// Closed without choosing.
+    Dismiss,
+    /// Words of the user's own where the form only has fixed options: the question is
+    /// declined and the words are sent as the user's next message.
+    OwnAnswer { text: String },
 }
 
 /// A change to the library that an assistant asked for and that waits for the user's answer.
@@ -1513,6 +1619,9 @@ pub struct ChatSidebarSnapshot {
     pub pending_permissions: Vec<PendingPermissionRequest>,
     #[serde(default)]
     pub pending_changes: Vec<PendingChangeView>,
+    /// Oldest first.
+    #[serde(default)]
+    pub pending_questions: Vec<PendingQuestionView>,
     #[serde(default)]
     pub context_chips: Vec<ContextChipView>,
     /// `Some` while the "Add assistant" page is open.
@@ -1572,6 +1681,7 @@ impl Default for ChatSidebarSnapshot {
             config_options: Vec::new(),
             pending_permissions: Vec::new(),
             pending_changes: Vec::new(),
+            pending_questions: Vec::new(),
             context_chips: Vec::new(),
             catalog: None,
             sign_in: None,
@@ -1785,7 +1895,13 @@ pub enum ChatSidebarEvent {
     },
     RespondPermission {
         request_id: u64,
-        allow_once: bool,
+        /// The chosen [`PermissionChoiceView::id`]; `None` refuses without choosing one.
+        option_id: Option<String>,
+    },
+    /// The user's answer to a [`PendingQuestionView`].
+    AnswerQuestion {
+        id: u64,
+        reply: QuestionReply,
     },
     /// Leave out what a [`ContextChipView`] stands for.
     DismissChip {

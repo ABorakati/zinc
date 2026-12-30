@@ -17,6 +17,7 @@
 pub mod client;
 pub mod error;
 pub mod policy;
+pub mod question;
 pub mod runner;
 pub mod types;
 pub mod worker;
@@ -29,6 +30,10 @@ pub use policy::{
     AuthGuidance, AuthKind, ClientCapabilityGrants, McpCompatibility, McpUnsupportedEntry,
     PermissionPolicy, RedactedSecret, assess_mcp_compatibility, build_auth_guidance,
     filter_auth_methods, summarize_auth_methods,
+};
+pub use question::{
+    Question, QuestionAnswer, QuestionField, QuestionFieldKind, QuestionOption, QuestionRefusal,
+    TextFormat, parse_question,
 };
 pub use runner::{
     AcpCommandSpec, AcpProcess, ProcessStdin, ProcessStdout, StderrTail, check_starts,

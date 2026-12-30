@@ -11334,6 +11334,7 @@ dependencies = [
  "ratex-parser",
  "ratex-svg",
  "ratex-types",
+ "regex",
  "resvg",
  "serde",
  "serde_json",

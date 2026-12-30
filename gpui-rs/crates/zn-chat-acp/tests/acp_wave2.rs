@@ -15,9 +15,10 @@ use serde_json::{Value, json};
 use zn_chat_acp::{
     AcpCommandSpec, AcpError, AuthKind, ClientCapabilityGrants, ClientConfig,
     ConfigOptionKindSummary, McpEnforcement, McpServerSpec, PermissionDecision, PermissionPolicy,
-    PromptPart, RedactedSecret, SessionConfigValue, SessionEvent, SessionEventReceiver,
-    SessionLaunchConfig, build_auth_guidance, connect_with_byte_streams, path_to_file_uri,
-    spawn_session_worker, spawn_session_worker_with_streams,
+    PromptPart, Question, QuestionAnswer, QuestionFieldKind, RedactedSecret, SessionConfigValue,
+    SessionEvent, SessionEventReceiver, SessionLaunchConfig, SessionWorkerHandle,
+    build_auth_guidance, connect_with_byte_streams, path_to_file_uri, spawn_session_worker,
+    spawn_session_worker_with_streams,
 };
 
 // ---------------------------------------------------------------------------
@@ -1381,4 +1382,291 @@ fn process_is_alive(pid: u32) -> bool {
             .args(["-0", &pid.to_string()])
             .status()
             .is_ok_and(|s| s.success())
+}
+
+// ---------------------------------------------------------------------------
+// Questions (`elicitation/create`)
+// ---------------------------------------------------------------------------
+
+fn form(id: u64, message: &str, schema: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "elicitation/create",
+        "params": {
+            "sessionId": "sess-stdio-1",
+            "mode": "form",
+            "message": message,
+            "requestedSchema": schema
+        }
+    })
+}
+
+/// A worker on the fixture assistant that was asked to send `script`.
+fn asking(label: &str, questions: bool, script: Value) -> (SessionWorkerHandle, SessionEventReceiver) {
+    let mut spec = AcpCommandSpec::new(fixture_exe_path(), temp_dir(label));
+    spec.argv = vec!["--serve-acp".to_string()];
+    let mut handle = spawn_session_worker(SessionLaunchConfig {
+        command: spec,
+        client: ClientConfig {
+            questions,
+            ..ClientConfig::default()
+        },
+        mcp_servers: vec![],
+    })
+    .unwrap();
+    let mut events = handle.take_events().unwrap();
+    recv_until(&mut events, Duration::from_secs(5), |e| {
+        matches!(e, SessionEvent::SessionReady { .. })
+    });
+    handle.prompt(format!("ask-json:{script}")).unwrap();
+    (handle, events)
+}
+
+fn next_question(events: &mut SessionEventReceiver) -> (u64, Question) {
+    match recv_until(events, Duration::from_secs(5), |e| {
+        matches!(e, SessionEvent::QuestionAsked { .. })
+    }) {
+        SessionEvent::QuestionAsked {
+            request_id,
+            question,
+        } => (request_id, question),
+        _ => unreachable!(),
+    }
+}
+
+/// Everything the fixture said it got back, and the events up to the end of the turn.
+fn turn_end(events: &mut SessionEventReceiver) -> (String, Vec<SessionEvent>) {
+    let mut said = String::new();
+    let mut seen = Vec::new();
+    recv_until(events, Duration::from_secs(5), |e| {
+        if let SessionEvent::MessageChunk(chunk) = e {
+            said.push_str(chunk);
+        }
+        seen.push(e.clone());
+        matches!(e, SessionEvent::PromptComplete { .. })
+    });
+    (said, seen)
+}
+
+fn got(said: &str, id: u64) -> Value {
+    let prefix = format!("answer {id}: ");
+    let line = said
+        .lines()
+        .find_map(|l| l.strip_prefix(&prefix))
+        .unwrap_or_else(|| panic!("no answer for {id} in {said:?}"));
+    serde_json::from_str(line).unwrap()
+}
+
+fn closed(events: &[SessionEvent]) -> Vec<(u64, QuestionAnswer)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            SessionEvent::QuestionClosed { request_id, answer } => {
+                Some((*request_id, answer.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn form_elicitation_is_advertised_only_when_the_host_shows_questions() {
+    let advertised = |questions| {
+        let config = ClientConfig {
+            questions,
+            ..ClientConfig::default()
+        };
+        serde_json::to_value(config.to_client_capabilities()).unwrap()
+    };
+    assert_eq!(advertised(true)["elicitation"], json!({ "form": {} }));
+    assert_eq!(advertised(false).get("elicitation"), None);
+}
+
+#[test]
+fn several_questions_wait_and_each_gets_its_one_answer() {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "zeta": {
+                "type": "string",
+                "title": "Colour",
+                "oneOf": [
+                    { "const": "r", "title": "Red", "description": "warm" },
+                    { "const": "b", "title": "Blue" }
+                ],
+                "default": "b"
+            },
+            "alpha": { "type": "array", "items": { "type": "string", "enum": ["x", "y"] }, "maxItems": 2 },
+            "count": { "type": "integer", "minimum": 1, "maximum": 9 },
+            "ratio": { "type": "number" },
+            "sure": { "type": "boolean" },
+            "note": { "type": "string", "maxLength": 20 }
+        },
+        "required": ["zeta"]
+    });
+    let (handle, mut events) = asking(
+        "ask-three",
+        true,
+        json!([
+            form(500, "Which?", schema.clone()),
+            form(501, "Second", schema.clone()),
+            form(502, "Third", schema)
+        ]),
+    );
+    let (first, question) = next_question(&mut events);
+    assert_eq!(question.message, "Which?");
+    let keys: Vec<&str> = question.fields.iter().map(|f| f.key.as_str()).collect();
+    assert_eq!(keys, ["zeta", "alpha", "count", "ratio", "sure", "note"]);
+    assert!(question.fields[0].required && !question.fields[1].required);
+    match &question.fields[0].kind {
+        QuestionFieldKind::Choice { options, default } => {
+            assert_eq!(options[0].title, "Red");
+            assert_eq!(options[0].description.as_deref(), Some("warm"));
+            assert_eq!(default.as_deref(), Some("b"));
+        }
+        other => panic!("expected a choice, got {other:?}"),
+    }
+    let second = next_question(&mut events).0;
+    let third = next_question(&mut events).0;
+
+    let content = json!({ "zeta": "r", "alpha": ["x"], "count": 3, "sure": false });
+    let accept = QuestionAnswer::Accept(content.as_object().unwrap().clone());
+    handle.answer_question(third, QuestionAnswer::Cancel).unwrap();
+    handle.answer_question(first, accept.clone()).unwrap();
+    // A second answer and an unknown question are ignored.
+    handle.answer_question(first, QuestionAnswer::Decline).unwrap();
+    handle.answer_question(999, QuestionAnswer::Decline).unwrap();
+    handle.answer_question(second, QuestionAnswer::Decline).unwrap();
+
+    let (said, seen) = turn_end(&mut events);
+    assert_eq!(got(&said, 500), json!({ "action": "accept", "content": content }));
+    assert_eq!(got(&said, 501), json!({ "action": "decline" }));
+    assert_eq!(got(&said, 502), json!({ "action": "cancel" }));
+    assert_eq!(
+        closed(&seen),
+        [
+            (third, QuestionAnswer::Cancel),
+            (first, accept),
+            (second, QuestionAnswer::Decline)
+        ]
+    );
+    handle.join().unwrap();
+}
+
+fn yes_no() -> Value {
+    json!({ "type": "object", "properties": { "ok": { "type": "boolean" } } })
+}
+
+#[test]
+fn stopping_answers_every_waiting_question_with_cancel() {
+    let (handle, mut events) = asking(
+        "ask-stop",
+        true,
+        json!([form(500, "One", yes_no()), form(501, "Two", yes_no())]),
+    );
+    let first = next_question(&mut events).0;
+    let second = next_question(&mut events).0;
+    handle.cancel().unwrap();
+    let (said, seen) = turn_end(&mut events);
+    assert_eq!(got(&said, 500), json!({ "action": "cancel" }));
+    assert_eq!(got(&said, 501), json!({ "action": "cancel" }));
+    assert_eq!(
+        closed(&seen),
+        [(first, QuestionAnswer::Cancel), (second, QuestionAnswer::Cancel)]
+    );
+    handle.join().unwrap();
+}
+
+#[test]
+fn disconnecting_answers_the_waiting_question() {
+    let (handle, mut events) = asking("ask-leave", true, json!([form(500, "One", yes_no())]));
+    let id = next_question(&mut events).0;
+    handle.shutdown().unwrap();
+    let mut seen = Vec::new();
+    recv_until(&mut events, Duration::from_secs(5), |e| {
+        seen.push(e.clone());
+        matches!(e, SessionEvent::Closed(_))
+    });
+    assert_eq!(closed(&seen), [(id, QuestionAnswer::Cancel)]);
+}
+
+#[test]
+fn a_question_the_assistant_cancels_is_withdrawn() {
+    let (handle, mut events) = asking(
+        "ask-withdraw",
+        true,
+        json!([
+            form(500, "One", yes_no()),
+            { "jsonrpc": "2.0", "method": "$/cancel_request", "params": { "requestId": 500 } }
+        ]),
+    );
+    let id = next_question(&mut events).0;
+    let (said, seen) = turn_end(&mut events);
+    assert_eq!(got(&said, 500), json!({ "action": "cancel" }));
+    assert_eq!(closed(&seen), [(id, QuestionAnswer::Cancel)]);
+    handle.join().unwrap();
+}
+
+#[test]
+fn requests_zinc_cannot_show_are_refused_without_ending_the_session() {
+    let object = |properties: Value, required: Value| json!({ "type": "object", "properties": properties, "required": required });
+    let many_fields: serde_json::Map<String, Value> = (0..17)
+        .map(|i| (format!("f{i}"), json!({ "type": "boolean" })))
+        .collect();
+    let many_options: Vec<String> = (0..41).map(|i| i.to_string()).collect();
+    let text = json!({ "type": "string" });
+    let refused = [
+        form(1, "unknown required type", object(json!({ "a": { "type": "color" } }), json!(["a"]))),
+        form(2, "nested items", object(json!({ "a": { "type": "array", "items": { "type": "object" } } }), json!(["a"]))),
+        form(3, "too many fields", object(Value::Object(many_fields), json!([]))),
+        form(4, "too many options", object(json!({ "a": { "type": "string", "enum": many_options } }), json!([]))),
+        form(5, "long value", object(json!({ "a": { "type": "string", "enum": ["v".repeat(501)] } }), json!([]))),
+        form(6, "long name", object(json!({ "k".repeat(129): text }), json!([]))),
+        form(7, "required without schema", object(json!({}), json!(["ghost"]))),
+        form(8, "garbage", json!({ "type": "object", "properties": 5 })),
+        form(9, "Sign in", object(json!({ "password": text }), json!([]))),
+        form(10, "Paste your API key", object(json!({ "value": text }), json!([]))),
+        form(11, "marked", object(json!({ "v": { "type": "string", "_meta": { "vendor": { "isSecret": true } } } }), json!([]))),
+        json!({ "jsonrpc": "2.0", "id": 12, "method": "elicitation/create", "params": {
+            "sessionId": "sess-stdio-1", "mode": "url", "message": "Open", "elicitationId": "e", "url": "https://example.com" } }),
+        json!({ "jsonrpc": "2.0", "id": 13, "method": "elicitation/create", "params": {
+            "sessionId": "sess-stdio-1", "mode": "wizard", "message": "?" } }),
+        json!({ "jsonrpc": "2.0", "id": 14, "method": "elicitation/create", "params": {
+            "sessionId": "someone-else", "mode": "form", "message": "?", "requestedSchema": yes_no() } }),
+        json!({ "jsonrpc": "2.0", "id": 15, "method": "elicitation/create", "params": {
+            "requestId": 1, "mode": "form", "message": "?", "requestedSchema": yes_no() } }),
+    ];
+    // What can be shown of an oversized or partly unknown request still is.
+    let shown = form(
+        100,
+        &"é".repeat(5000),
+        object(
+            json!({ "keep": { "type": "boolean" }, "odd": { "type": "color" } }),
+            json!([]),
+        ),
+    );
+    let mut script = refused.to_vec();
+    script.push(shown);
+    let (handle, mut events) = asking("ask-refused", true, Value::Array(script));
+    let (id, question) = next_question(&mut events);
+    assert!(question.message.len() <= zn_chat_acp::question::MAX_MESSAGE_BYTES + '…'.len_utf8());
+    assert_eq!(question.fields.len(), 1);
+    assert_eq!(question.fields[0].key, "keep");
+    handle.answer_question(id, QuestionAnswer::Decline).unwrap();
+    let (said, _) = turn_end(&mut events);
+    for request in 1..=15 {
+        assert_eq!(got(&said, request)["code"], -32602, "request {request}");
+    }
+    assert_eq!(got(&said, 100), json!({ "action": "decline" }));
+    handle.join().unwrap();
+}
+
+#[test]
+fn a_host_that_shows_no_questions_refuses_them() {
+    let (handle, mut events) = asking("ask-off", false, json!([form(500, "One", yes_no())]));
+    let (said, seen) = turn_end(&mut events);
+    assert_eq!(got(&said, 500)["code"], -32602);
+    assert!(!seen.iter().any(|e| matches!(e, SessionEvent::QuestionAsked { .. })));
+    handle.join().unwrap();
 }
