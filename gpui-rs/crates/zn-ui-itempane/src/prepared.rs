@@ -26,7 +26,7 @@ pub(crate) struct PreparedPdf {
     pub(crate) doc: Arc<PdfDoc>,
     pub(crate) size: u64,
     pub(crate) modified: Option<SystemTime>,
-    /// The pages as PNG: about a tenth of the memory of the drawn pages.
+    /// The pages as PNG: about a fifth of the memory of the drawn pages.
     pages: Vec<Vec<u8>>,
 }
 

@@ -1351,7 +1351,7 @@ impl SettingsView {
                 let ctrl = segmented(
                     "settings-prepare-previews",
                     snap.prepare_previews,
-                    &[(PreparePreviews::PluggedIn, "Only when plugged in"), (PreparePreviews::Always, "Always")],
+                    &[(PreparePreviews::PluggedIn, "Off when on battery"), (PreparePreviews::Always, "Always")],
                     theme,
                     move |when, _window, cx| {
                         state.update(cx, |s, cx| {
