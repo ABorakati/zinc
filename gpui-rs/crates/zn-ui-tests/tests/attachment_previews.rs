@@ -1017,6 +1017,25 @@ fn the_previews_of_the_papers_around_the_selected_one_are_made_ahead(cx: &mut Te
     assert!(pages.is_some_and(|top| top > 0.0), "the new file has five pages");
 }
 
+/// The pages of a paper that was left are kept once, not both drawn and prepared.
+#[gpui::test]
+fn the_drawn_pages_of_a_prepared_paper_are_freed_when_another_is_selected(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let places = add_papers(&mut r);
+    select_paper(&mut r, 1, places[0]);
+    r.settle_n(11);
+    select_paper(&mut r, 2, places[1]);
+    r.settle_n(11);
+    assert!(pages_of_paper(&r, 2).contains(&0));
+    assert!(pages_of_paper(&r, 1).contains(&0), "paper 1 was not prepared, so its pages stay for a return");
+    select_paper(&mut r, 3, places[2]);
+    r.redraw();
+    assert!(pages_of_paper(&r, 2).is_empty(), "{:?}", pages_of_paper(&r, 2));
+    select_paper(&mut r, 2, places[1]);
+    r.redraw();
+    assert!(pages_of_paper(&r, 2).contains(&0), "the first draw has the page again");
+}
+
 #[gpui::test]
 fn on_battery_previews_are_made_ahead_only_if_the_reader_wants_it(cx: &mut TestAppContext) {
     let mut r = rig(cx);
