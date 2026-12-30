@@ -60,7 +60,8 @@ A change needs benchmarks when it touches code that runs in one of these places.
 |---|---|
 | Opening Zinc, scrolling, selecting papers, typing in the search box | Windows: `bun scripts/ui-bench.ts --db big.sqlite old\zinc-gpui.exe new\zinc-gpui.exe --runs 5` ([more](docs/developer-guide/testing.md)). Linux: `gpui-rs/scripts/ui_perf_bench.py --compare` |
 | Loading the library, search, duplicates, opening and searching a PDF, Reading View | `zinc-bench --synthetic 12000` |
-| Start-up time and memory | `zinc-bench --exe <zinc-gpui> --runs 5` |
+| Start-up time, and memory right after the start | `zinc-bench --exe <zinc-gpui> --runs 5` |
+| Memory while you work | See [Memory](#memory) |
 | Citations and bibliographies, also in Word | `zinc-cite-bench` |
 | Upgrading a library | `zinc-upgrade-bench` |
 | Work while Zinc is idle | Wake-ups and processor time per second, with the window open and untouched |
@@ -70,6 +71,30 @@ A change needs benchmarks when it touches code that runs in one of these places.
 - **Use a large library.** Much of what is instant with 50 items is slow with 12,000: `zinc-bench --synthetic 12000` makes one up. See [Running benchmarks](docs/developer-guide/building.md#running-benchmarks-zn-bench).
 - Look for what got worse, not only for what got better. A change that makes something slower or bigger can still be right. Say so and give the numbers.
 - A change that is only about speed needs a difference that a user could notice, or a clearly smaller load on the processor or the disk. Otherwise the simpler code stays.
+
+#### Memory
+
+Measure memory when a change keeps something for later (a cache, previews, images, open documents), starts a thread, a process or a connection, uses the graphics card, adds a dependency, or loads more of the library. The start alone does not show it: most memory is taken later, by PDFs.
+
+Take the numbers of the old and the new version at these points, always in this order:
+
+1. 10 seconds after the start, with a library in which many papers have a PDF.
+2. After you move through 100 papers with the arrow keys, with the item pane open, and wait 10 seconds.
+3. With a PDF open, after you scroll through it.
+4. After you open and close 10 PDFs and wait 10 seconds. Then do steps 2 to 4 again: the numbers must not keep growing.
+
+| System | What to read | Where |
+|---|---|---|
+| Linux | `Pss` and `Anonymous` | `cat /proc/<pid>/smaps_rollup` |
+| Windows | Private memory | `(Get-Process zinc-gpui).PrivateMemorySize64 / 1MB` |
+| macOS | Physical footprint | `footprint <pid>` |
+
+- **Add up all processes** that your change starts, not only `zinc-gpui`.
+- **Try scanned PDFs too** if you touch pages or previews. Their pages take several times the memory of pages of text.
+- **Name the graphics card.** Its driver is part of the number and differs a lot between computers. A virtual machine or a remote screen often draws without the card, so its numbers cannot be compared with others.
+- **Look at the window while you measure.** A dialog such as **What's New** takes the key presses, and then nothing was tested.
+- **Every cache needs a limit in bytes,** not only in the number of entries. Say what the limit is, and test that it holds.
+- Memory that makes something faster can be worth it. Say what a user gains and what it costs, for example "previews appear at once, for 60 MB more".
 
 ### Screenshots and recordings
 

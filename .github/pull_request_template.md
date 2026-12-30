@@ -16,7 +16,8 @@
 - [ ] **Tests:** the new ones fail without this change, and the whole test suite passes. A changed screen has a UI test.
 - [ ] **Fuzzing:** anything that reads outside input has a fuzz target, run with 5,000 cases, or there is none.
 - [ ] **Proofs:** `unsafe`, SIMD and sync or citation rules have a proof, Miri or a property test, and the existing proofs still pass, or there are none.
-- [ ] **Benchmarks:** before and after with a large library, for everything this could affect (start-up, scrolling, search, opening a PDF, citations, sync, idle work, memory), or this cannot affect speed, memory or size because …
+- [ ] **Benchmarks:** before and after with a large library, for everything this could affect (start-up, scrolling, search, opening a PDF, citations, sync, idle work), or this cannot affect speed or size because …
+- [ ] **Memory:** before and after, at the start, after moving through 100 papers and after closing PDFs, or this keeps nothing in memory and starts nothing. A new cache has a limit in bytes.
 - [ ] **Pictures:** before and after, light and dark, a GIF for movement, or nothing visible changes.
 - [ ] **Changelog:** one bullet under `[Unreleased]`, in plain words.
 
