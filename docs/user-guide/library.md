@@ -74,8 +74,8 @@ On a child row:
   - **Open in Default App** opens the file in the app that your computer uses for it. The menu of the paper has it too, for its main file. If you [open PDFs in another app](reader.md#open-pdfs-in-another-app), there is also **Open in Zinc**.
   - **Show in Finder** shows the file in its folder. On Windows the entry is **Show in Explorer**, on Linux **Show in Files**.
   - **Copy Link** copies a [link](#links-to-papers) that opens this file. The link of a web link or a note shows it in the item pane.
-  - **Rename File…** shows the name of the file, so that you can change it. If the title was only the name of the file, it changes too.
   - **Edit Title…** changes the title that Zinc shows for the attachment. The file keeps its name. If you clear the title, the attachment gets the name of its file.
+  - **Rename File…** shows the name of the file, so that you can change it. If the title was only the name of the file, it changes too.
   - **Rename from Metadata** names the file after its item.
   - **Move into Zinc** is there for a linked file, and moves it into Zinc's own storage.
   - **Move to Trash** removes only this attachment or note. The item stays.

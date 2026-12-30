@@ -139,17 +139,15 @@ impl AppState {
             return;
         }
         menu.push(PopupMenuItem::Separator);
-        let disabled = !on_disk || !self.can_change_file(&child.key);
+        self.push_edit_title(menu, &child.key);
         if desktop {
+            let disabled = !on_disk || !self.can_change_file(&child.key);
             menu.push(entry(
                 "Rename File…",
                 "edit",
                 disabled,
                 MenuAction::RenameAttachmentFile(keys.clone()),
             ));
-        }
-        self.push_edit_title(menu, &child.key);
-        if desktop {
             menu.push(entry(
                 "Rename from Metadata",
                 "file-pen",
