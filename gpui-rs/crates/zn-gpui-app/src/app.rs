@@ -511,6 +511,8 @@ pub struct ZincApp {
     last_observed_right_open: bool,
     last_viewport_narrow: bool,
     narrow_open_pane: Option<PaneSlot>,
+    /// The widest the item pane can be in the window as it was last drawn.
+    widest_item_pane: f32,
     /// `AppState::shortcuts_revision` the key bindings were last built for.
     applied_shortcuts_revision: u64,
     /// Cached key skipping `sync_reader_views` when unrelated state (e.g. sidebar toggles) changes.
@@ -1676,6 +1678,7 @@ impl ZincApp {
             last_observed_right_open: initial_right_open,
             last_viewport_narrow: false,
             narrow_open_pane: None,
+            widest_item_pane: ITEM_PANE_MIN_W,
             applied_shortcuts_revision: shortcuts_revision,
             last_reader_sync_key: None,
             last_synced_theme_key: None,
@@ -2581,7 +2584,7 @@ impl ZincApp {
             let st = self.state.read(cx);
             match target {
                 DragTarget::Sidebar => st.sidebar_width,
-                DragTarget::Inspector => st.itempane_width,
+                DragTarget::Inspector => st.itempane_width.min(self.widest_item_pane),
                 #[cfg(not(target_arch = "wasm32"))]
                 DragTarget::ChatSidebar => self.chat_sidebar.width,
             }
@@ -2634,7 +2637,7 @@ impl ZincApp {
                 let dx = (f32::from(ev.position.x) - start_x) * sign;
                 match target {
                     DragTarget::Sidebar => {
-                        let next = (start_w + dx).clamp(170.0, 440.0);
+                        let next = (start_w + dx).clamp(SIDEBAR_MIN_W, 440.0);
                         self.state.update(cx, |s, cx| {
                             if (s.sidebar_width - next).abs() > 0.1 {
                                 s.sidebar_width = next;
@@ -2643,7 +2646,7 @@ impl ZincApp {
                         });
                     }
                     DragTarget::Inspector => {
-                        let next = (start_w + dx).clamp(260.0, 620.0);
+                        let next = (start_w + dx).clamp(ITEM_PANE_MIN_W, self.widest_item_pane);
                         self.state.update(cx, |s, cx| {
                             if (s.itempane_width - next).abs() > 0.1 {
                                 s.itempane_width = next;
@@ -5157,6 +5160,22 @@ impl ZincApp {
                 }
             }
 
+            let count = |kind| visible_cols.iter().filter(|c| c.width_kind == kind).count();
+            #[cfg(not(target_arch = "wasm32"))]
+            let chat_w = if self.chat_sidebar.open { self.chat_sidebar.width } else { 0.0 };
+            #[cfg(target_arch = "wasm32")]
+            let chat_w = 0.0;
+            let shape = ColumnsShape {
+                window_w: library_viewport_w - chat_w,
+                columns: visible_cols.len(),
+                sidebars: count(ColumnWidthKind::Sidebar),
+                item_panes: count(ColumnWidthKind::Inspector),
+            };
+            // The widths the reader chose are kept for a larger window.
+            let eff_sidebar_w = eff_sidebar_w.min(shape.widest_sidebar());
+            self.widest_item_pane = shape.widest_item_pane(eff_sidebar_w);
+            let eff_itempane_w = eff_itempane_w.min(self.widest_item_pane);
+
             let first_is_flush_sidebar =
                 !edit_mode && visible_cols.first().is_some_and(|c| c.is_pure_sidebar);
             let last_is_flush_sidebar =
@@ -7279,6 +7298,41 @@ impl ZincApp {
 
 const DESKTOP_FULL_W: f32 = 1050.0;
 const NARROW_COLLAPSE_W: f32 = 760.0;
+/// The least width of the item list in a window of at least `DESKTOP_FULL_W`.
+const LIST_MIN_W: f32 = 320.0;
+const ITEM_PANE_MIN_W: f32 = 260.0;
+const SIDEBAR_MIN_W: f32 = 170.0;
+/// The most that the item pane takes of the window.
+const ITEM_PANE_MAX_PART: f32 = 0.6;
+
+/// The columns that share the window, apart from the AI Chat.
+#[derive(Debug, Clone, Copy)]
+struct ColumnsShape {
+    window_w: f32,
+    columns: usize,
+    sidebars: usize,
+    /// The columns as wide as the item pane: more than one when a section has a column of its own.
+    item_panes: usize,
+}
+
+impl ColumnsShape {
+    /// What the columns beside the list can take, so that the list keeps `LIST_MIN_W`.
+    fn beside_the_list(&self) -> f32 {
+        self.window_w - 24.0 - 12.0 * self.columns.saturating_sub(1) as f32 - LIST_MIN_W
+    }
+
+    /// The widest a sidebar can be: the item pane keeps its least width.
+    fn widest_sidebar(&self) -> f32 {
+        let room = self.beside_the_list() - ITEM_PANE_MIN_W * self.item_panes as f32;
+        (room / self.sidebars.max(1) as f32).max(SIDEBAR_MIN_W)
+    }
+
+    /// The widest the item pane can be: `ITEM_PANE_MAX_PART` of the window, or what the sidebars leave.
+    fn widest_item_pane(&self, sidebar_w: f32) -> f32 {
+        let room = self.beside_the_list() - sidebar_w * self.sidebars as f32;
+        ((self.window_w * ITEM_PANE_MAX_PART).min(room) / self.item_panes.max(1) as f32).max(ITEM_PANE_MIN_W)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct ResponsiveLibraryPanes {
@@ -7412,7 +7466,7 @@ fn compute_responsive_library_panes_with_override(
             right_open,
             sidebar_w,
             inspector_w,
-            center_min_w: 320.0,
+            center_min_w: LIST_MIN_W,
         };
     }
 
@@ -7619,6 +7673,32 @@ mod tests {
         );
         assert!(tiny_sidebar.left_open && !tiny_sidebar.right_open);
         assert!((tiny_sidebar.sidebar_w - (440.0 * 0.36)).abs() < 0.01);
+    }
+
+    #[test]
+    fn the_columns_always_fit_in_the_window() {
+        let shape = |window_w: usize, item_panes| ColumnsShape {
+            window_w: window_w as f32,
+            columns: 2 + item_panes,
+            sidebars: 1,
+            item_panes,
+        };
+        for item_panes in 1..=2 {
+            // From the smallest window in which every column can have its least width.
+            let smallest = shape(0, item_panes);
+            let least = SIDEBAR_MIN_W + ITEM_PANE_MIN_W * item_panes as f32 - smallest.beside_the_list();
+            for window_w in (least.max(DESKTOP_FULL_W) as usize..=3500).step_by(10) {
+                for chosen in (170..=440).step_by(10) {
+                    let shape = shape(window_w, item_panes);
+                    let sidebar = (chosen as f32).min(shape.widest_sidebar());
+                    let item_pane = shape.widest_item_pane(sidebar);
+                    let list = shape.beside_the_list() + LIST_MIN_W - sidebar - item_pane * item_panes as f32;
+                    assert!(list >= LIST_MIN_W - 0.01, "{shape:?}, sidebar {sidebar}, item pane {item_pane}: {list}");
+                    assert!(item_pane * item_panes as f32 <= (window_w as f32 * 0.6).max(520.0));
+                }
+            }
+        }
+        assert!((shape(3000, 1).widest_item_pane(245.0) - 1800.0).abs() < 0.01);
     }
 
     /// The main view with the citation picker asked for, and no window open yet.

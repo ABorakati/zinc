@@ -377,3 +377,25 @@ fn screen_readers_keep_every_pane(cx: &mut TestAppContext) {
         assert!(tree.contains("Item list"), "frame {frame}: the item list is missing");
     }
 }
+
+#[gpui::test]
+fn the_item_pane_can_take_more_of_a_larger_window(cx: &mut TestAppContext) {
+    let mut r = rig(cx, "item-pane-width");
+    let width = |r: &mut Rig<'_>, window_w: f32| {
+        r.cx.simulate_resize(size(px(window_w), px(900.)));
+        r.draw_the_app_again();
+        r.cx.debug_bounds("ip-scroll-body").expect("the item pane").size.width
+    };
+    width(&mut r, 3000.);
+    let pane = r.cx.debug_bounds("ip-scroll-body").expect("the item pane");
+    // The divider is in the gap to the left of the pane.
+    let divider = gpui::point(pane.left() - px(7.), pane.center().y);
+    r.cx.simulate_mouse_down(divider, MouseButton::Left, Modifiers::default());
+    r.cx.simulate_mouse_move(gpui::point(px(10.), divider.y), MouseButton::Left, Modifiers::default());
+    r.cx.simulate_mouse_up(gpui::point(px(10.), divider.y), MouseButton::Left, Modifiers::default());
+    let wide = width(&mut r, 3000.);
+    assert!((px(1780.)..=px(1800.)).contains(&wide), "60% of the window: {wide}");
+    let small = width(&mut r, 1280.);
+    assert!(small < px(700.), "the list keeps its room: {small}");
+    assert_eq!(width(&mut r, 3000.), wide, "the chosen width comes back");
+}

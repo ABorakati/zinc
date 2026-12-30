@@ -55,7 +55,7 @@ Click a pane's **⋯** button, or right-click its header or tab, for the same ch
 
 Panes stacked as tabs show a tab strip, also when you are not editing the layout. Click a tab to switch.
 
-Drag the dividers between columns and between panes to resize them, in or out of edit mode. Tools > **Reset pane sizes** puts the sizes back.
+Drag the dividers between columns and between panes to resize them, in or out of edit mode. Tools > **Reset pane sizes** puts the sizes back. The item pane can take up to 60% of the window, as long as the list keeps some room. In a smaller window it gets narrower, and in a larger one it has the width you chose again.
 
 ### Finish
 
