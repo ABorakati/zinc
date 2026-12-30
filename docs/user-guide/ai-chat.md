@@ -120,7 +120,7 @@ Some assistants stop to ask you something, such as which of two ways to go on. T
 
 - When there is one question with one choice, a click on an option answers at once. Otherwise fill in the fields and click **Send**. Fields marked * are required.
 - You can always answer in your own words. Where the question has only fixed options, click **Write your own answer**. Zinc then declines the question and sends your words as your next message.
-- **Decline** tells the assistant that you will not answer. **Dismiss** closes the question without a choice.
+- **Dismiss** closes the question without an answer.
 
 Questions that wait for you are answered one after another. **Stop**, **New chat** and closing the connection dismiss them all. The question and your answer stay in the conversation. Zinc does not pass on questions that ask for a password or a key.
 

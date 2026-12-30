@@ -3480,7 +3480,6 @@ impl ChatController {
                 let outcome = chat_questions::answered(&question, &content);
                 (QuestionAnswer::Accept(content), outcome)
             }
-            QuestionReply::Decline => (QuestionAnswer::Decline, "You declined.".to_owned()),
             QuestionReply::Dismiss => (QuestionAnswer::Cancel, "You dismissed it.".to_owned()),
             // Words the form has no field for must not be sent as a value it forbids:
             // the question is declined and they go as the next message.
@@ -6002,7 +6001,7 @@ mod tests {
 
         let id = ask_colour(&mut ctrl);
         let content = serde_json::json!({ "c": "b" }).as_object().unwrap().clone();
-        for reply in [QuestionReply::Accept { content }, QuestionReply::Decline] {
+        for reply in [QuestionReply::Accept { content }, QuestionReply::Dismiss] {
             ctrl.handle_event(make_env(ChatSidebarEvent::AnswerQuestion { id, reply }));
         }
         assert!(ctrl.snapshot().pending_questions.is_empty());

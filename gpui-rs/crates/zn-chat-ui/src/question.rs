@@ -23,7 +23,7 @@ use crate::scrollbar::{ScrollTarget, render_chat_scrollbar};
 use crate::security::sanitize_display_text;
 
 /// The fields scroll inside the card above this height, sooner in a low window.
-const MAX_FIELDS_HEIGHT: f32 = 400.0;
+const MAX_FIELDS_HEIGHT: f32 = 560.0;
 
 struct Field {
     spec: QuestionFieldView,
@@ -538,7 +538,11 @@ impl Render for QuestionCard {
         }
         let card = cx.entity().downgrade();
         let id = self.id;
-        let max_height = (f32::from(window.viewport_size().height) * 0.4).min(MAX_FIELDS_HEIGHT);
+        // All of it if there is room beside the message box and some of the conversation.
+        let window_height = f32::from(window.viewport_size().height);
+        let max_height = (window_height - 360.)
+            .max(window_height * 0.4)
+            .min(MAX_FIELDS_HEIGHT);
         let scrollbar = render_chat_scrollbar(
             SharedString::from(format!("question-{id}-sb")),
             ScrollTarget::from(&self.scroll),
@@ -581,7 +585,6 @@ impl Render for QuestionCard {
                 .disabled(self.answered)
         };
         let dismiss = card.clone();
-        let decline = card.clone();
         let mut buttons = div()
             .flex()
             .flex_row()
@@ -597,19 +600,6 @@ impl Render for QuestionCard {
                             .on_click(move |_, _, cx| {
                                 let _ = dismiss.update(cx, |this, cx| {
                                     this.reply(QuestionReply::Dismiss, cx);
-                                });
-                            }),
-                    ),
-            )
-            .child(
-                div()
-                    .debug_selector(|| "question-decline".to_owned())
-                    .child(
-                        button("decline", "Decline")
-                            .variant(ButtonVariant::Ghost)
-                            .on_click(move |_, _, cx| {
-                                let _ = decline.update(cx, |this, cx| {
-                                    this.reply(QuestionReply::Decline, cx);
                                 });
                             }),
                     ),

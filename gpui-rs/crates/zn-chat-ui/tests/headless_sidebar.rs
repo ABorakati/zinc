@@ -3303,7 +3303,7 @@ fn escape_dismisses_only_from_the_card_and_typing_stays_in_its_field(cx: &mut Te
 }
 
 #[gpui::test]
-fn fixed_options_offer_ones_own_words_and_decline(cx: &mut TestAppContext) {
+fn fixed_options_offer_ones_own_words_and_dismiss(cx: &mut TestAppContext) {
     let (cx, view, _) = open_hosted(cx, asking(vec![(1, vec![colour(true)])]));
     press(cx, "question-own");
     cx.simulate_input("Purple");
@@ -3318,20 +3318,15 @@ fn fixed_options_offer_ones_own_words_and_decline(cx: &mut TestAppContext) {
         )]
     );
 
-    for (id, button, reply) in [
-        (2, "question-decline", QuestionReply::Decline),
-        (3, "question-dismiss", QuestionReply::Dismiss),
-    ] {
-        cx.update(|window, cx| {
-            view.update(cx, |v, cx| {
-                v.apply_snapshot(asking(vec![(id, vec![colour(true)])]), window, cx)
-                    .unwrap();
-            });
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.apply_snapshot(asking(vec![(2, vec![colour(true)])]), window, cx)
+                .unwrap();
         });
-        cx.run_until_parked();
-        press(cx, button);
-        assert_eq!(replies(cx, &view), [(id, reply)]);
-    }
+    });
+    cx.run_until_parked();
+    press(cx, "question-dismiss");
+    assert_eq!(replies(cx, &view), [(2, QuestionReply::Dismiss)]);
 }
 
 #[gpui::test]

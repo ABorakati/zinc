@@ -1103,8 +1103,6 @@ pub enum QuestionReply {
     Accept {
         content: serde_json::Map<String, serde_json::Value>,
     },
-    /// The user will not answer.
-    Decline,
     /// Closed without choosing.
     Dismiss,
     /// Words of the user's own where the form only has fixed options: the question is
