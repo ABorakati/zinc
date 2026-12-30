@@ -1,7 +1,7 @@
 name: Rust Verification (Miri, Verus & Mutants)
 
 # Undefined-behavior checking (Miri + Tree Borrows) on pure-Rust core/native crates and AVX2+FMA SIMD kernels,
-# unbounded Z3 SMT proofs (Verus) for zn-sync (state machine and three-way sync rules) and ZincDocSession, plus diff-scoped PR mutation testing
+# unbounded Z3 SMT proofs (Verus) for zn-sync (state machine, three-way sync rules, groups and triggers) and ZincDocSession, plus diff-scoped PR mutation testing
 # and nightly mutation testing on critical logic crates (`cargo-mutants`).
 on:
   pull_request:
@@ -181,6 +181,11 @@ jobs:
           /tmp/verus-ci/verus-x86-linux/verus --time docs/spikes/verus-zn-sync/restore.rs
           /tmp/verus-ci/verus-x86-linux/verus --time docs/spikes/verus-zn-sync/attachments.rs
           /tmp/verus-ci/verus-x86-linux/verus --time docs/spikes/verus-zn-sync/isolation.rs
+
+      - name: Verify group libraries and what starts a sync with Verus
+        run: |
+          /tmp/verus-ci/verus-x86-linux/verus --time docs/spikes/verus-zn-sync/groups.rs
+          /tmp/verus-ci/verus-x86-linux/verus --time docs/spikes/verus-zn-sync/triggers.rs
 
       - name: Verify plugin permission gates with Verus
         run: /tmp/verus-ci/verus-x86-linux/verus --time docs/spikes/verus-zn-wasm-runtime/permissions.rs

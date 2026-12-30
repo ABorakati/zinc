@@ -5,6 +5,9 @@ Standalone proofs. None builds Zinc.
 - `sync_state_machine.rs`: attachment conflicts, retries, push completion, summaries.
 - `three_way.rs`: the rules that keep Zinc and zotero.org in step.
 - `folders.rs`: folder deletion, membership and return across the three libraries.
+- `convergence.rs`, `restore.rs`, `attachments.rs`, `isolation.rs`: see their sections.
+- `groups.rs`: My Library and any number of groups, the order of a run, rights.
+- `triggers.rs`: what starts a sync, reports by zotero.org, the live connection.
 
 ## `three_way.rs`: proven
 
@@ -60,9 +63,9 @@ C. Creating and deleting one object that only Zinc touches:
 ## Assumed, not proven
 
 SQLite's atomic commit and durability, the disk, Windows, the published behaviour
-of zotero.org and Zotero, one zotero.org sync at a time, and that the Rust code does
-what the model does. `core/native/crates/zn-sync/tests/three_way` tests that last
-link.
+of zotero.org and Zotero, one zotero.org sync at a time (the window keeps to that:
+`triggers.rs`, B1), and that the Rust code does what the model does.
+`core/native/crates/zn-sync/tests/three_way` tests that last link.
 
 ## Outside `three_way.rs`
 
@@ -70,7 +73,8 @@ link.
 - Deletions by another person, and the pull's handling of erased objects.
 - `preview` in `sync/link.rs` withdrawing a change that Zotero gave up.
 - In C, a write request that arrives after Zinc gave up on it.
-- Batches of several objects, groups, files.
+- Batches of several objects, files. The proofs are about one library. `groups.rs`
+  carries them over to My Library and each group of a run.
 - In B, new and erased objects. In C, other people.
 - Changes queued before `pristine` existed, and items that `upsert_item` skips.
 
@@ -313,11 +317,130 @@ distinct model results (`zn-sync/src/websync/pull.rs`):
   prepares personal A for resend before checking the owner of F
   (1696,1705,802-820). The folder survives but the member queue changes.
 
-The desktop web path targets `user_ref` (`zn-services/src/sync_service.rs:585`).
-These cross-library cases require group data or pending group rows. They do
-not arise in an exclusively personal database. The core group path exists
-(`websync/service.rs:1720`). A personal pull can also encounter preexisting
-group state. No claim about importing such state through the desktop UI.
+Since the app syncs groups, it can reach these cases. They need one key in two
+libraries. Keys are random (33^8), so for two libraries with 12,000 objects each
+the chance of a single shared key is about 1 in 10,000. Without one, none of
+this happens: `groups.rs`, A1.
+
+## `groups.rs`: groups
+
+A. Libraries side by side, for any number of libraries and any interleaving of their
+committed steps, with stops and failures between any two:
+
+- A1 `each_library_ends_as_if_it_synced_alone`: papers, queue, versions, retry list
+  and zotero.org's side of a library are the same as if only its own steps had run.
+  So a failure in one library neither changes nor loses anything of another, and
+  the proofs of `three_way.rs` hold for each library of a run.
+- A2: a library without steps, such as a group that was left, keeps everything.
+- What is sent to a library is an object of that library.
+
+B. The order of a run (`run_full_zotero_sync_with_progress`):
+
+- B1: while no group ends with `CoreError::Io`, every group has its turn, and
+  exactly the ones that failed are named.
+
+C. Rights and membership:
+
+- C1: Zinc concludes from the record of a group what zotero.org allows. Files go
+  nowhere that papers may not go.
+- C2: a sync goes by the rights of the moment, after any changes of the group, the
+  key and the membership.
+- C3: a change starts a sync exactly when that sync may send it.
+- C4: a group that the person may not edit is never written to.
+- C5: a group that is left and joined again is as it was, with what waited to be
+  sent. The next pull lists all that others changed or deleted meanwhile.
+
+Limits found (each is a proof in the file, line numbers as of this change):
+
+- `limit_a_busy_group_stops_the_ones_after_it`: when others change a group during each
+  of four attempts to read it, `pull_once` gives up with `CoreError::Io`
+  (`websync/pull.rs:2431`). The run takes that for a lost connection and leaves out
+  all groups after it by name (`sync_service.rs:801-803`). The message names only
+  the busy one. `limit_the_same_groups_wait_every_time`: so it is in every run while
+  the group stays busy.
+- `limit_a_stop_keeps_the_old_rights`: `set_key` saves the access of the key and
+  resets `group_version` in two statements (`websync/service.rs:1507-1512`). If Zinc
+  stops or the library is locked in between, groups keep their old rights until the
+  group or the key changes again.
+- `limit_a_waiting_change_stays_unseen`: a change that waits when the person loses the
+  right to edit is neither sent nor dropped, and nothing says so.
+- `limit_my_library_comes_first`: when My Library fails, no group is tried.
+
+Assumed: no key in two libraries; the queue triggers find the library of a row,
+which holds because `erase_items_in_tx` removes tags, folders and files before the
+paper (a bare `DELETE FROM items` in a group would queue them for My Library);
+zotero.org raises the version of a group with every change of settings and members.
+
+Outside: files, Zotero on this computer, a change of account, storage notices,
+the list of groups when it cannot be read (then no group is tried, and it is named),
+and `web_link_path`, which `pull_once` notes for all libraries at once.
+
+`three_libraries_at_once` and `a_waiting_change_can_be_reached` show with concrete traces
+that the preconditions can be met.
+
+Tests of the link to the code: `tests/three_way/groups.rs` runs random histories of
+three libraries with faults, together and alone, and compares (A1).
+`a_change_waits_until_the_person_may_edit_the_group_again` in
+`zn-services/tests/extension_sync_e2e/web_sync.rs` covers C2 to C5.
+
+## `triggers.rs`: what starts a sync
+
+A and B. The timer, a change here, coming back, reports, "Sync now", pauses asked for by
+zotero.org, and endings of any kind, in any order:
+
+- B1 `one_sync_at_a_time`: the window never runs two.
+- B2 `the_next_sync_always_comes`: no trigger puts the plan off. The next sync comes at
+  most 5 minutes after one that worked, 30 minutes after any other, or when a
+  pause ends (at most a day).
+- B3: the rule about the last minute changes nothing in that plan.
+- B4: a report during a sync is kept and starts the next one if it is still news.
+- B5, B6: without news nothing starts before the 5 minutes are over. A sync that
+  leaves a change behind each time slows down to the pace of the timer.
+
+C. Reports and versions:
+
+- C1: a report is compared with the library it names. A sync covers all libraries.
+- C2, C3: Zinc's own changes are no news, and an uploaded file brings one more sync.
+  With `n` libraries at most `n` syncs change anything on zotero.org, so reports
+  and syncs cannot go round, also when some groups fail every time.
+- C4: a change by someone else is never taken for Zinc's own.
+
+D. The live connection:
+
+- D1, D2: waits between 10 seconds and half an hour, doubling until a connection lasts.
+- D3: a dead connection is given up after two minutes.
+- D4: of reports nobody has read yet, the last one of each library stays.
+- D5: a new connection is followed by a sync within a minute if the last one worked.
+
+Limits found (each is a proof in the file). In all of them the next regular sync
+brings the change, 5 minutes after the last one:
+
+- `limit_coming_back_during_a_sync_is_forgotten`.
+- `limit_an_older_report_hides_a_newer_one`: reports of one library that arrive out of
+  order (`live_updates.rs:111`).
+- `limit_an_answer_older_than_the_report`, `limit_an_unknown_group_is_not_heard`.
+
+`limit_a_long_sync_holds_everything_up` has no such bound: files are part of a sync,
+so during hours of downloads no change goes out or comes in.
+
+Assumed: the window goes on polling; a sync ends; `Instant` never goes back (the clock
+of the computer may); zotero.org answers with what it has reported, in order; a pull
+leaves nothing to send. The proofs say nothing about how soon the timers of the
+system fire.
+
+Outside: `POST /api/websync/now` of the local HTTP interface, which starts a sync next
+to the one of the window (B1 is about the window), changes of settings and account, a
+refused key (no live connection until there is another key; the timer goes on), and
+the turns with Zotero on this computer. That turn ends when files begin
+(`web_sync.rs:866`), but with WebDAV My Library is sent once more after the files
+(`sync_service.rs:889-896`). Whether that can do harm is not known.
+
+`one_evening` and `the_assumptions_can_be_met` show that the preconditions can be met.
+
+Tests of the link: `no_sync_starts_next_to_a_running_one` and
+`no_mix_of_triggers_puts_the_next_sync_off` in `automatic.rs`, beside the tests that were
+there, and `after_an_upload_one_more_sync_knows_every_version` in `web_sync.rs` of
+`zn-services`. The waits of the live connection are not tested.
 
 ## Run
 
@@ -331,4 +454,6 @@ verus docs/spikes/verus-zn-sync/convergence.rs
 verus docs/spikes/verus-zn-sync/restore.rs
 verus docs/spikes/verus-zn-sync/attachments.rs
 verus docs/spikes/verus-zn-sync/isolation.rs
+verus docs/spikes/verus-zn-sync/groups.rs
+verus docs/spikes/verus-zn-sync/triggers.rs
 ```
