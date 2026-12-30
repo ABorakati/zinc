@@ -2076,6 +2076,16 @@ struct StartupLaunchContext {
     links: std::sync::Arc<LinkInbox>,
 }
 
+/// Logs how long ago the user started Zinc. Unlike the other marks, this counts loading the program.
+fn trace_since_click(step: &str) {
+    #[cfg(windows)]
+    if let Some((wall, work)) = win_native::since_click() {
+        telemetry::trace_mark("since_click", &format!("{step} {wall}ms work={work}ms"));
+    }
+    #[cfg(not(windows))]
+    let _ = step;
+}
+
 /// Ends the start when `window` asks for its second frame: the first one is on screen then.
 fn tell_first_picture(
     window: gpui::AnyWindowHandle,
@@ -2088,6 +2098,7 @@ fn tell_first_picture(
             window.on_next_frame(move |_, _| {
                 #[cfg(windows)]
                 win_native::end_start_priority();
+                trace_since_click("first_picture");
                 if let Some(drawn) = drawn {
                     drawn();
                 }
@@ -2216,6 +2227,7 @@ fn finish_startup_with_state(
         zn_ui_theme::ensure_font_family_loaded(cx, title_family.as_ref());
     }
     telemetry::trace_mark("fonts_ready", "");
+    trace_since_click("fonts_ready");
 
     // Ask the system for light or dark now: a window opened first would draw its first picture in
     // the light theme.
@@ -3142,6 +3154,7 @@ pub fn run(first_picture_drawn: Option<extern "C" fn()>) {
     let prev_crash = telemetry::init_logging();
     let _exit_guard = telemetry::CleanExitGuard;
     telemetry::trace_mark("app_start", "");
+    trace_since_click("app_start");
     if let Some(err) = instance_error {
         log::warn!("zinc-gpui: could not check for another running Zinc: {err}");
     }
@@ -3206,6 +3219,7 @@ pub fn run(first_picture_drawn: Option<extern "C" fn()>) {
     app.on_open_urls(move |urls| inbox.put(urls));
     app.run(move |cx: &mut App| {
             telemetry::trace_mark("gpui_ready", "");
+            trace_since_click("gpui_ready");
             // The main window ends it with its first picture. This is for the other windows and for
             // a start that shows none.
             #[cfg(windows)]

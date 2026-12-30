@@ -148,6 +148,14 @@ mod imp {
         fn GetCurrentProcess() -> *mut c_void;
         fn GetPriorityClass(process: *mut c_void) -> u32;
         fn SetPriorityClass(process: *mut c_void, class: u32) -> i32;
+        fn GetProcessTimes(
+            process: *mut c_void,
+            created: *mut u64,
+            exited: *mut u64,
+            kernel: *mut u64,
+            user: *mut u64,
+        ) -> i32;
+        fn GetSystemTimeAsFileTime(now: *mut u64);
         fn GetModuleHandleW(module_name: *const u16) -> *mut c_void;
         fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
         fn GlobalLock(mem: *mut c_void) -> *mut c_void;
@@ -382,6 +390,34 @@ mod imp {
             // SAFETY: Takes the pseudo handle of this process and touches no memory of ours.
             unsafe { SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS) };
         }
+    }
+
+    /// Milliseconds since Windows created this process, and the processor time all its threads used.
+    ///
+    /// Zinc's own clock starts only when its code runs. Loading the program and the virus check of
+    /// it come before that. Little processor time in a long wait means that Zinc waited for
+    /// something else, such as the disk.
+    pub fn since_click() -> Option<(u64, u64)> {
+        // A `FILETIME` is a count of 100 ns steps in two 4-byte halves, low half first.
+        let (mut created, mut exited, mut kernel, mut user, mut now) = (0, 0, 0, 0, 0);
+        // SAFETY: Takes the pseudo handle of this process. Each out pointer is a live 8-byte
+        // integer, which has the size of a `FILETIME` and at least its alignment.
+        let known = unsafe {
+            GetSystemTimeAsFileTime(&mut now);
+            GetProcessTimes(
+                GetCurrentProcess(),
+                &mut created,
+                &mut exited,
+                &mut kernel,
+                &mut user,
+            ) != 0
+        };
+        known.then(|| {
+            (
+                now.saturating_sub(created) / 10_000,
+                (kernel + user) / 10_000,
+            )
+        })
     }
 
     /// The visible frame of the main window (x, y, width, height in physical pixels) and whether
@@ -1128,7 +1164,7 @@ pub fn apply_dwm_frame_theme(dark: bool, caption_rgb: u32, text_rgb: u32, border
 }
 
 #[cfg(target_os = "windows")]
-pub use imp::{begin_start_priority, end_start_priority, main_window_frame};
+pub use imp::{begin_start_priority, end_start_priority, main_window_frame, since_click};
 
 /// Apply the DPI-appropriate Zinc window icon (`icon.ico` or embedded PE resource #1) to all
 /// Zinc windows on the calling GUI thread (titlebar, taskbar, Alt-Tab).
@@ -1179,6 +1215,20 @@ pub fn set_window_topmost_by_title(title_prefix: &str, topmost: bool) {
 #[cfg(test)]
 mod tests {
     use super::rgb_to_colorref;
+
+    #[cfg(windows)]
+    #[test]
+    fn since_click_counts_waiting_but_not_as_work() {
+        let (wall, work) = super::since_click().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let (later, more_work) = super::since_click().unwrap();
+        assert!((180..60_000).contains(&(later - wall)), "{wall} {later}");
+        assert!(more_work >= work && more_work - work < later - wall);
+        assert!(
+            later < 24 * 3_600_000,
+            "the process is not that old: {later}"
+        );
+    }
 
     #[test]
     fn rgb_to_colorref_swaps_red_and_blue() {
