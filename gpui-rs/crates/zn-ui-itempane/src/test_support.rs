@@ -329,7 +329,7 @@ impl ItemPaneView {
     /// The drawn pages of an attachment for the preview at the top.
     #[cfg(all(feature = "test-support", not(target_arch = "wasm32")))]
     pub fn test_header_preview_pages(&self, att_key: &str) -> Vec<usize> {
-        self.attachment_previews.header_pages(att_key)
+        self.attachment_previews.cached_pages(att_key)
     }
 
     /// The attachments whose preview was made ahead.

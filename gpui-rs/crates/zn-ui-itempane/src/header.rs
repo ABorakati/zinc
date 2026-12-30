@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use gpui::{
     AnyElement, AnyView, App, Bounds, BoxShadow, Context, Corners, CursorStyle, DispatchPhase, Div,
-    FontWeight, HighlightStyle, HitboxBehavior, Hsla, ImageSource, MouseButton, MouseDownEvent,
+    FontWeight, HighlightStyle, HitboxBehavior, Hsla, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Render, ScrollHandle, SharedString, Stateful,
     StyledText, Task, Window, canvas, div, fill, img, point, prelude::*, px, size,
 };
@@ -18,11 +18,12 @@ use zn_ui_theme::{
     item_type_label, mix_hsla, with_alpha,
 };
 
+use crate::pdf_pages::{PdfPages, render_pages};
 use crate::previews::{
-    HEADER_MIN_H, HEADER_MINIMAL_THRESHOLD_H, HEADER_PREVIEW_PAGE_GAP, HEADER_PREVIEW_TOP_PAD,
-    HEADER_STAGE_THRESHOLD_H, HeaderPdfLayout, LayoutNote, PreviewState, TAB_LABELS_MIN_WIDTH,
+    HEADER_MIN_H, HEADER_MINIMAL_THRESHOLD_H, HEADER_STAGE_THRESHOLD_H, LayoutNote, PreviewState, TAB_LABELS_MIN_WIDTH,
     header_preview_attachment, scroll_top,
 };
+use crate::sections::pane_pad_x;
 use crate::util::{
     container_venue, data_str, has_pdf_attachment, header_authors, primary_attachment,
     reader_button_icon, reader_button_label, venue_rest_parts, MAX_HEADER_AUTHORS,
@@ -224,7 +225,7 @@ pub fn render_header(
         1
     };
 
-    let pad_x = if very_narrow { 13.0 } else { 16.0 };
+    let pad_x = pane_pad_x(pane_w);
     let (pad_top, pad_bot, actions_mt) = if is_minimal {
         (10.0, 10.0, 6.0)
     } else if h < 190.0 {
@@ -1289,14 +1290,14 @@ fn render_header_preview_stage(
                         let total_pages = doc.sizes.len().max(1);
                         let stage_w = view.attachment_previews.header_stage_w();
                         let viewport_h = view.header_preview_viewport_h();
-                        let lay = HeaderPdfLayout::new(&doc.sizes, view.header_preview_columns(cx), stage_w, viewport_h);
+                        let lay = PdfPages::new(&doc.sizes, view.header_preview_columns(cx), stage_w, viewport_h);
                         let top = scroll_top(&view.header_preview_scroll);
-                        let (first, last) = lay.visible_for_mode(top, expanded);
-                        let pages = lay.pages_of((first, last));
+                        let rows = if expanded { lay.nearly_visible(top) } else { lay.visible(top) };
+                        let pages = lay.pages_of(rows);
                         view.attachment_previews.set_header_layout(
                             &att.key,
                             LayoutNote {
-                                page_w: lay.sheet_w,
+                                page_w: lay.page_w,
                                 first: pages.start,
                                 last: pages.end,
                                 pages: doc.sizes.len(),
@@ -1304,117 +1305,11 @@ fn render_header_preview_stage(
                         );
                         let row_idx = view.header_preview_row.min(lay.row_count().saturating_sub(1));
 
-                        let mut pages_column = div()
-                            .flex()
-                            .flex_col()
-                            .w_full()
-                            .flex_none()
-                            .pl(px(lay.pad_left))
-                            .pr(px(lay.pad_right))
-                            .pt(px(HEADER_PREVIEW_TOP_PAD))
-                            .pb(px(lay.bottom_pad))
-                            .child(div().w_full().h(px(lay.offsets[first])).flex_none());
-
-                        let new_row = || div().flex().flex_none().items_start().w_full().gap(px(HEADER_PREVIEW_PAGE_GAP));
-                        let mut row = new_row();
-                        for i in pages {
-                            let page_h = lay.page_heights[i];
-                            let page_img = view.attachment_previews.header_page_image(&att.key, i);
-
-                            let sheet_inner: AnyElement = if let Some(rendered) = page_img {
-                                img(ImageSource::Render(rendered))
-                                    .w(px((lay.sheet_w - 2.0).max(1.0)))
-                                    .h(px((page_h - 2.0).max(1.0)))
-                                    .object_fit(ObjectFit::Fill)
-                                    .into_any_element()
-                            } else {
-                                // Calm Quiet Paper skeleton while the page rasterizes off-thread.
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .size_full()
-                                    .p(px(if is_compact { 8. } else { 14. }))
-                                    .gap(px(if is_compact { 5. } else { 8. }))
-                                    .child(
-                                        div()
-                                            .h(px(if is_compact { 7. } else { 10. }))
-                                            .w(px(if is_compact { 64. } else { 120. }))
-                                            .rounded(px(theme.radius_sm))
-                                            .bg(theme.border_soft),
-                                    )
-                                    .child(
-                                        div()
-                                            .h(px(if is_compact { 10. } else { 14. }))
-                                            .w_full()
-                                            .rounded(px(theme.radius_sm))
-                                            .bg(theme.muted),
-                                    )
-                                    .child(
-                                        div()
-                                            .h(px(6.))
-                                            .w_full()
-                                            .rounded(px(theme.radius_sm))
-                                            .bg(theme.border_soft),
-                                    )
-                                    .child(
-                                        div()
-                                            .h(px(6.))
-                                            .w(px(if is_compact { 72. } else { 180. }))
-                                            .rounded(px(theme.radius_sm))
-                                            .bg(theme.border_soft),
-                                    )
-                                    .into_any_element()
-                            };
-
-                            let open_key = att_key.clone();
-                            let open_title = tab_title.clone();
-                            let open_parent = parent_key.clone();
-                            let page_sheet = div()
-                                .id(SharedString::from(format!("ip-header-preview-page-{i}")))
-                                .debug_selector(move || format!("ip-header-preview-page-{i}"))
-                                .flex()
-                                .flex_col()
-                                .flex_none()
-                                .w(px(lay.sheet_w))
-                                .h(px(page_h))
-                                .overflow_hidden()
-                                .rounded(px(if is_compact { theme.radius_sm } else { theme.radius_md }))
-                                .border_1()
-                                .border_color(with_alpha(theme.border, 0.85))
-                                .bg(gpui::rgb(0xFFFFFF))
-                                .shadow(theme.sm_shadow())
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
-                                    cx.stop_propagation();
-                                    if !is_double_click(ev) {
-                                        return;
-                                    }
-                                    this.state.update(cx, |s, cx| {
-                                        s.open_attachment(
-                                            &open_key,
-                                            &open_title,
-                                            &open_parent,
-                                            cx,
-                                        );
-                                    });
-                                }))
-                                .child(sheet_inner);
-
-                            row = row.child(page_sheet);
-                            let has_next_gap = i + 1 < doc.sizes.len();
-                            if (i + 1) % lay.columns == 0 || !has_next_gap {
-                                let full = std::mem::replace(&mut row, new_row());
-                                pages_column = pages_column
-                                    .child(full.when(has_next_gap, |d| d.pb(px(HEADER_PREVIEW_PAGE_GAP))));
-                            }
-                        }
-
-                        pages_column = pages_column.child(
-                            div()
-                                .w_full()
-                                .flex_none()
-                                .h(px(lay.trailing_spacer(last))),
-                        );
+                        let open = move |this: &mut ItemPaneView, cx: &mut Context<ItemPaneView>| {
+                            this.state.update(cx, |s, cx| s.open_attachment(&att_key, &tab_title, &parent_key, cx));
+                        };
+                        let pages_column =
+                            render_pages(view, &att.key, &lay, rows, "ip-header-preview-page", is_compact, open, theme, cx);
 
                         // Measure the actual inner width & height of the preview stage so page
                         // aspect ratios and current-page math stay exact across resizes.

@@ -1,8 +1,8 @@
 //! Previews of an item's attachments in the attachments section.
 //!
 //! * a PDF shows its pages in a strip that scrolls (as the earlier app's attachment preview did):
-//!   only the pages in view or near it are drawn, in the background, and kept; "Fit to width"
-//!   makes the pages as wide as the pane (on by default, remembered while the app runs);
+//!   only the pages in view or near it are drawn, in the background, and kept; see
+//!   `pdf_pages`;
 //! * an image shows the picture itself, scaled to fit;
 //! * anything else (saved web pages, Word files, ...) shows a file card with its name, type and
 //!   size and an "Open" button;
@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use gpui::{AsyncApp, WeakEntity};
 use gpui::{
-    ClickEvent, Context, DispatchPhase, Div, FontWeight, HitboxBehavior, ImageSource, MouseButton, ObjectFit, RenderImage,
+    ClickEvent, Context, DispatchPhase, Div, FontWeight, HitboxBehavior, MouseButton, ObjectFit, RenderImage,
     ScrollEvent, ScrollHandle, SharedString, TouchPhase, canvas, div, img, prelude::*, px,
 };
 use web_time::Instant;
@@ -36,6 +36,9 @@ use zn_ui_theme::{ThemeTokens, icon, icon_button, with_alpha};
 
 use crate::ItemPaneView;
 use crate::header::{is_double_click, page_arrows, page_label, pane_vertical_scrollbar, preview_pointer_probe, text_tooltip, two_pages_button};
+use crate::pdf_pages::{PdfPages, render_pages};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::pdf_pages::page_px;
 use crate::sections::resolve_attachment_path_and_url;
 use crate::util::{file_manager_name, reveal_in_file_manager};
 
@@ -46,20 +49,6 @@ const MAX_CACHED: usize = 24;
 /// PDFs larger than this are not read just for a preview; they get a file card.
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_PDF_BYTES: u64 = 256 * 1024 * 1024;
-/// Pages are drawn this many times wider than they are shown, so they stay sharp on dense screens.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) const RENDER_OVERSAMPLE: f32 = 1.5;
-const MIN_PAGE_W: f32 = 96.0;
-/// Widest a page gets when fitted to the pane (a US Letter page at 100%).
-const MAX_FIT_W: f32 = 816.0;
-/// Tallest the scrolling strip gets.
-const MAX_STRIP_H: f32 = 720.0;
-const MIN_STRIP_H: f32 = 80.0;
-/// Space either side of a page.
-const GUTTER: f32 = 10.0;
-const ROW_GAP: f32 = 10.0;
-/// Pages drawn beyond the visible part of the strip, as a fraction of its height on each side.
-const OVERSCAN: f32 = 0.75;
 /// Pages kept after scrolling away from them.
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_CACHED_PAGES: usize = 40;
@@ -78,8 +67,6 @@ const PREVIEW_NOTIFY_COALESCE_MS: u64 = 40;
 const STRIP_PRELOAD_DISTANCE: f32 = 300.0;
 /// Width of the preview area before it has been measured.
 const DEFAULT_AVAIL_W: f32 = 360.0;
-/// Pixel width used when rasterizing a PDF page for the top header preview stage.
-pub(crate) const HEADER_PREVIEW_W_PX: u32 = 344;
 /// Vertically resizable Item Pane top header height limits and layout thresholds.
 pub const HEADER_MIN_H: f32 = 110.0;
 pub const HEADER_MINIMAL_THRESHOLD_H: f32 = 158.0;
@@ -90,26 +77,8 @@ pub const HEADER_DEFAULT_EXPANDED_H: f32 = 356.0;
 pub const TAB_LABELS_MIN_WIDTH: f32 = 480.0;
 /// Default collapsed (compact portrait thumbnail) and expanded heights of the header preview stage.
 pub(crate) const HEADER_PREVIEW_COLLAPSED_H: f32 = 154.0;
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const HEADER_PREVIEW_EXPANDED_H: f32 = 300.0;
 /// Default measured width of the header preview stage before layout runs.
 pub(crate) const HEADER_PREVIEW_DEFAULT_STAGE_W: f32 = 350.0;
-/// Width cutoff below which the header preview stage uses compact horizontal padding.
-pub(crate) const HEADER_PREVIEW_COMPACT_STAGE_W_CUTOFF: f32 = 180.0;
-/// Compact horizontal padding around the page sheet in the docked portrait thumbnail.
-pub(crate) const HEADER_PREVIEW_COMPACT_PAD_LEFT: f32 = 8.0;
-pub(crate) const HEADER_PREVIEW_COMPACT_PAD_RIGHT: f32 = 12.0;
-/// Horizontal padding around the page sheet inside the scrollable header preview stage
-/// (extra space on the right keeps the sheet clear of the vertical scrollbar track).
-pub(crate) const HEADER_PREVIEW_PAD_LEFT: f32 = 12.0;
-pub(crate) const HEADER_PREVIEW_PAD_RIGHT: f32 = 16.0;
-/// Top inset and vertical gap between consecutive pages in the header PDF preview.
-pub(crate) const HEADER_PREVIEW_TOP_PAD: f32 = 10.0;
-pub(crate) const HEADER_PREVIEW_PAGE_GAP: f32 = 10.0;
-/// Bottom padding below the last page (extra clearance when the floating pager pill is shown).
-pub(crate) const HEADER_PREVIEW_BOTTOM_PAD_SINGLE: f32 = 10.0;
-pub(crate) const HEADER_PREVIEW_BOTTOM_PAD_MULTI: f32 = 38.0;
-
 /// Height of the picture of an image attachment.
 const IMAGE_H: f32 = 180.0;
 
@@ -151,8 +120,24 @@ pub(crate) struct PdfDoc {
     pub(crate) sizes: Vec<(f32, f32)>,
 }
 
-/// Attachment key, page number and width in pixels the page is shown at.
-type PageKey = (String, usize, u32);
+/// While the size of the previews changes, the drawn pages are stretched. They are drawn again once it stays the same
+/// for this long.
+#[cfg(not(target_arch = "wasm32"))]
+const SIZE_SETTLED: Duration = Duration::from_millis(100);
+/// The drawn pages together take at most about this many bytes, unless those in view and near it need more.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_CACHED_BYTES: usize = 100 << 20;
+
+/// A drawn page, and the width in pixels it was drawn for.
+#[derive(Clone)]
+struct DrawnPage {
+    image: Arc<RenderImage>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    px: u32,
+}
+
+/// Attachment key and page number.
+type PageKey = (String, usize);
 
 /// Insert a rendered page into `pages`, routing any replaced image into `pending_drops` so its
 /// GPU sprite atlas entry is never leaked.
@@ -170,7 +155,7 @@ fn insert_cached_page<K, T>(
     }
 }
 
-/// Evict off-window / outdated-width pages when `pages` exceeds `max_cached`, and if still over
+/// Evict off-window pages when `pages` exceeds `max_cached`, and if still over
 /// capacity evict the farthest entries down to `max_cached`. Every removed image is pushed into
 /// `pending_drops` for explicit GPU atlas reclamation.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -404,6 +389,24 @@ pub(crate) struct LayoutNote {
     pub(crate) pages: usize,
 }
 
+/// What decides how wide the pages at the top are.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct HeaderPreviewSize {
+    pub(crate) width: f32,
+    pub(crate) columns: usize,
+    pub(crate) scale_factor: f32,
+}
+
+/// What decides how wide the pages are in both kinds of preview.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, PartialEq)]
+struct PreviewSize {
+    header: HeaderPreviewSize,
+    files_width: f32,
+    files_columns: usize,
+}
+
 /// Previews already made (or being made), by attachment key.
 pub(crate) struct AttachmentPreviews {
     entries: HashMap<String, PreviewState>,
@@ -418,9 +421,9 @@ pub(crate) struct AttachmentPreviews {
     /// Counts the selected items, so that an answer for an earlier one is ignored.
     later_epoch: u64,
     /// Drawn PDF pages.
-    pages: HashMap<PageKey, Arc<RenderImage>>,
+    pages: HashMap<PageKey, DrawnPage>,
     /// Evicted, replaced, or cleared page textures waiting to be dropped from the GPU atlas.
-    pending_gpu_drops: Vec<Arc<RenderImage>>,
+    pending_gpu_drops: Vec<DrawnPage>,
     /// Bounded visible-first LIFO queue for background PDF page rasterization.
     #[cfg(not(target_arch = "wasm32"))]
     page_queue: PreviewPageQueue,
@@ -442,6 +445,15 @@ pub(crate) struct AttachmentPreviews {
     pub(crate) header_avail_h_bits: Arc<AtomicU32>,
     /// Last drawn header PDF preview layout window (used by cache trimming and headless tests).
     header_layout: RefCell<Option<(String, LayoutNote)>>,
+    /// Pixels per point of the screen.
+    #[cfg(not(target_arch = "wasm32"))]
+    scale_factor: f32,
+    /// What decides how wide the pages are, at the last draw.
+    #[cfg(not(target_arch = "wasm32"))]
+    size: Option<PreviewSize>,
+    /// Runs while the size changes.
+    #[cfg(not(target_arch = "wasm32"))]
+    size_changes: Option<gpui::Task<()>>,
     /// Previews of the papers around the selected one, made ahead.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) prepared: crate::prepared::PreparedPreviews,
@@ -474,358 +486,16 @@ impl Default for AttachmentPreviews {
             header_avail_h_bits: Arc::new(AtomicU32::new(HEADER_PREVIEW_COLLAPSED_H.to_bits())),
             header_layout: RefCell::new(None),
             #[cfg(not(target_arch = "wasm32"))]
+            scale_factor: 1.0,
+            #[cfg(not(target_arch = "wasm32"))]
+            size: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            size_changes: None,
+            #[cfg(not(target_arch = "wasm32"))]
             prepared: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             looked_in_prepared: false,
         }
-    }
-}
-
-/// Geometry of a PDF's strip: rows of one or two pages, each as wide as `page_w`.
-pub(crate) struct PdfLayout {
-    pub(crate) page_w: f32,
-    columns: usize,
-    page_heights: Vec<f32>,
-    /// The height of each row, which is that of its highest page.
-    heights: Vec<f32>,
-    offsets: Vec<f32>,
-    pub(crate) strip_h: f32,
-}
-
-/// The strip of a PDF with pages of these sizes. It is as high as its first row.
-pub(crate) fn pdf_layout(sizes: &[(f32, f32)], columns: usize, avail: f32) -> PdfLayout {
-    // A PDF with one page has nothing to put beside it.
-    let columns = columns.min(sizes.len()).max(1);
-    let gaps = ROW_GAP * (columns - 1) as f32;
-    // Steps of 8 pixels so resizing the pane redraws the pages only now and then.
-    let stepped = ((avail - 2.0 * GUTTER - gaps) / columns as f32 / 8.0).floor() * 8.0;
-    let mut page_w = stepped.clamp(MIN_PAGE_W, MAX_FIT_W);
-    if let Some((w, h)) = sizes.first() {
-        let room = MAX_STRIP_H - 2.0 * ROW_GAP;
-        page_w = page_w.min((room * w / h.max(1.0)).floor()).max(1.0);
-    }
-    let page_heights: Vec<f32> = sizes
-        .iter()
-        .map(|(w, h)| (page_w * h / w.max(1.0)).round().max(1.0))
-        .collect();
-    let heights = row_heights(&page_heights, columns);
-    let mut offsets = Vec::with_capacity(heights.len() + 1);
-    offsets.push(0.0);
-    for h in &heights {
-        let last = *offsets.last().unwrap_or(&0.0);
-        offsets.push(last + h + ROW_GAP);
-    }
-    let first_h = heights.first().copied().unwrap_or(page_w * 1.294);
-    let strip_h = (first_h + 2.0 * ROW_GAP).clamp(MIN_STRIP_H, MAX_STRIP_H);
-    PdfLayout { page_w, columns, page_heights, heights, offsets, strip_h: strip_h.round() }
-}
-
-/// The height of each row of `columns` pages, which is that of its highest page.
-fn row_heights(page_heights: &[f32], columns: usize) -> Vec<f32> {
-    page_heights.chunks(columns).map(|row| row.iter().copied().fold(1.0, f32::max)).collect()
-}
-
-/// The pages of the rows `first..last`, of `pages` in all.
-fn row_pages((first, last): (usize, usize), columns: usize, pages: usize) -> std::ops::Range<usize> {
-    (first * columns).min(pages)..(last * columns).min(pages)
-}
-
-impl PdfLayout {
-    fn pages_of(&self, rows: (usize, usize)) -> std::ops::Range<usize> {
-        row_pages(rows, self.columns, self.page_heights.len())
-    }
-
-    fn total(&self) -> f32 {
-        *self.offsets.last().unwrap_or(&0.0)
-    }
-
-    /// The row at height `y` of the strip's content.
-    fn row_at(&self, y: f32) -> usize {
-        let n = self.heights.len();
-        if n == 0 {
-            return 0;
-        }
-        let (mut lo, mut hi) = (0usize, n - 1);
-        while lo < hi {
-            let mid = (lo + hi + 1) / 2;
-            if self.offsets[mid] <= y {
-                lo = mid;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        lo
-    }
-
-    fn max_top(&self) -> f32 {
-        (self.total() + ROW_GAP - self.strip_h).max(0.0)
-    }
-
-    /// The row at the top of the strip, or the next one once that row takes less than half of its height, or of the
-    /// strip if the row is higher. At the end, the last one.
-    fn current_row(&self, top: f32) -> usize {
-        let last = self.heights.len().saturating_sub(1);
-        if top > 0.5 && top >= self.max_top() - 0.5 {
-            return last;
-        }
-        let row = self.row_at(top + 0.5);
-        let left = self.offsets[row] + self.heights.get(row).copied().unwrap_or(0.0) - top;
-        let height = self.heights.get(row).copied().unwrap_or(0.0);
-        if left < height.min(self.strip_h) / 2.0 { (row + 1).min(last) } else { row }
-    }
-
-    /// Where the page arrows move the strip, and where it stays while scrolling is locked: the top of each row, and
-    /// further down a row that is higher than the strip. Several short rows at the end can share one position.
-    fn stops(&self) -> Vec<f32> {
-        let mut stops = Vec::with_capacity(self.heights.len());
-        for row in 0..self.heights.len() {
-            let mut stop = self.row_top(row);
-            stops.push(stop);
-            // The gap below the row may stay out of view.
-            let end = (self.offsets[row + 1] + ROW_GAP - self.strip_h).min(self.max_top());
-            while end - stop > ROW_GAP {
-                stop = (stop + self.strip_h - 2.0 * ROW_GAP).min(end);
-                stops.push(stop);
-            }
-        }
-        stops
-    }
-
-    /// The stops before and after `top`.
-    fn arrow_tops(&self, top: f32) -> [f32; 2] {
-        let stops = self.stops();
-        [
-            stops.iter().copied().filter(|t| *t < top - 0.5).next_back().unwrap_or(0.0),
-            stops.iter().copied().find(|t| *t > top + 0.5).unwrap_or(self.max_top()),
-        ]
-    }
-
-    /// The stop that is closest to `top`.
-    fn nearest_stop(&self, top: f32) -> f32 {
-        self.stops().into_iter().min_by(|a, b| (a - top).abs().total_cmp(&(b - top).abs())).unwrap_or(0.0)
-    }
-
-    /// Where the strip is when row `i` is in it.
-    fn row_top(&self, i: usize) -> f32 {
-        self.offsets.get(i).copied().unwrap_or(0.0).min(self.max_top())
-    }
-
-    /// Rows `first..last` are in or near the visible part of the strip.
-    pub(crate) fn visible(&self, top: f32) -> (usize, usize) {
-        let n = self.heights.len();
-        if n == 0 {
-            return (0, 0);
-        }
-        let first = self.row_at(top - OVERSCAN * self.strip_h);
-        let last = (self.row_at(top + (1.0 + OVERSCAN) * self.strip_h) + 1).min(n);
-        (first, last)
-    }
-
-    /// Rows strictly intersecting the visible strip viewport (without overscan).
-    #[cfg(not(target_arch = "wasm32"))]
-    fn strict_visible(&self, top: f32) -> (usize, usize) {
-        let n = self.heights.len();
-        if n == 0 {
-            return (0, 0);
-        }
-        let first = self.row_at(top);
-        let last = (self.row_at(top + self.strip_h) + 1).min(n);
-        (first, last)
-    }
-}
-
-/// Geometry of the continuously scrollable PDF preview in the Item Pane top header.
-///
-/// Each page fills `sheet_w` at its true aspect ratio (`heights[i]`), with `HEADER_PREVIEW_TOP_PAD`
-/// above page 0 and `HEADER_PREVIEW_PAGE_GAP` between consecutive pages. Scrolling to `offsets[i]`
-/// aligns the top of page `i` with the top inset (`HEADER_PREVIEW_TOP_PAD`) of the stage.
-#[derive(Clone, Debug)]
-pub(crate) struct HeaderPdfLayout {
-    pub(crate) sheet_w: f32,
-    pub(crate) pad_left: f32,
-    pub(crate) pad_right: f32,
-    pub(crate) viewport_h: f32,
-    /// Pages in one row: 1, or 2 side by side.
-    pub(crate) columns: usize,
-    pub(crate) page_heights: Vec<f32>,
-    /// The height of each row, which is that of its highest page.
-    pub(crate) heights: Vec<f32>,
-    pub(crate) offsets: Vec<f32>,
-    pub(crate) bottom_pad: f32,
-}
-
-pub(crate) fn header_preview_horizontal_pads(stage_w: f32) -> (f32, f32) {
-    if stage_w < HEADER_PREVIEW_COMPACT_STAGE_W_CUTOFF {
-        (HEADER_PREVIEW_COMPACT_PAD_LEFT, HEADER_PREVIEW_COMPACT_PAD_RIGHT)
-    } else {
-        (HEADER_PREVIEW_PAD_LEFT, HEADER_PREVIEW_PAD_RIGHT)
-    }
-}
-
-impl HeaderPdfLayout {
-    pub(crate) fn new(sizes: &[(f32, f32)], columns: usize, stage_w: f32, viewport_h: f32) -> Self {
-        let (pad_left, pad_right) = header_preview_horizontal_pads(stage_w);
-        Self::new_with_pads(sizes, columns, stage_w, viewport_h, pad_left, pad_right)
-    }
-
-    pub(crate) fn new_with_pads(
-        sizes: &[(f32, f32)],
-        columns: usize,
-        stage_w: f32,
-        viewport_h: f32,
-        pad_left: f32,
-        pad_right: f32,
-    ) -> Self {
-        // A PDF with one page has nothing to put beside it.
-        let columns = columns.min(sizes.len()).max(1);
-        let gaps = HEADER_PREVIEW_PAGE_GAP * (columns - 1) as f32;
-        let sheet_w = ((stage_w - pad_left - pad_right - gaps) / columns as f32).floor().max(80.0);
-        let page_heights: Vec<f32> = sizes
-            .iter()
-            .map(|(w, h)| (sheet_w * h / w.max(1.0)).round().max(1.0))
-            .collect();
-        let heights = row_heights(&page_heights, columns);
-        let mut offsets = Vec::with_capacity(heights.len() + 1);
-        offsets.push(0.0);
-        for &h in &heights {
-            let last = *offsets.last().unwrap_or(&0.0);
-            offsets.push(last + h + HEADER_PREVIEW_PAGE_GAP);
-        }
-        let bottom_pad = if heights.len() > 1 {
-            HEADER_PREVIEW_BOTTOM_PAD_MULTI
-        } else {
-            HEADER_PREVIEW_BOTTOM_PAD_SINGLE
-        };
-        Self {
-            sheet_w,
-            pad_left,
-            pad_right,
-            viewport_h: viewport_h.max(1.0),
-            columns,
-            page_heights,
-            heights,
-            offsets,
-            bottom_pad,
-        }
-    }
-
-    pub(crate) fn row_count(&self) -> usize {
-        self.heights.len()
-    }
-
-    /// The pages of the rows `first..last`.
-    pub(crate) fn pages_of(&self, rows: (usize, usize)) -> std::ops::Range<usize> {
-        row_pages(rows, self.columns, self.page_heights.len())
-    }
-
-    /// Total height of all pages and inter-page gaps (excluding top/bottom stage padding).
-    pub(crate) fn pages_span(&self) -> f32 {
-        if self.heights.is_empty() {
-            0.0
-        } else {
-            (*self.offsets.last().unwrap_or(&0.0) - HEADER_PREVIEW_PAGE_GAP).max(0.0)
-        }
-    }
-
-    /// Total scrollable content height including top and bottom padding.
-    #[allow(dead_code)]
-    pub(crate) fn content_height(&self) -> f32 {
-        HEADER_PREVIEW_TOP_PAD + self.pages_span() + self.bottom_pad
-    }
-
-    /// Scroll offset `y >= 0` that aligns the top of `row` with the top of the preview stage.
-    pub(crate) fn row_top(&self, row: usize) -> f32 {
-        if self.heights.is_empty() {
-            return 0.0;
-        }
-        let idx = row.min(self.heights.len() - 1);
-        self.offsets[idx]
-    }
-
-    /// Index of the row whose vertical band `[offsets[i], offsets[i+1])` contains `y`.
-    pub(crate) fn row_at(&self, y: f32) -> usize {
-        let n = self.heights.len();
-        if n == 0 {
-            return 0;
-        }
-        let y = y.max(0.0);
-        let (mut lo, mut hi) = (0usize, n - 1);
-        while lo < hi {
-            let mid = (lo + hi + 1) / 2;
-            if self.offsets[mid] <= y {
-                lo = mid;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        lo
-    }
-
-    /// 0-based index of the row in view for scroll position `scroll_y`.
-    ///
-    /// Guarantees `current_row(0.0, _) == 0` and `current_row(row_top(p), max) == p` whenever
-    /// `row_top(p)` is reachable, while transitioning cleanly to `p + 1` once less than a third
-    /// of the viewport (and less than half of row `p`) remains visible.
-    pub(crate) fn current_row(&self, scroll_y: f32) -> usize {
-        let n = self.heights.len();
-        if n <= 1 || scroll_y <= 0.5 {
-            return 0;
-        }
-        let p = self.row_at(scroll_y + 0.5);
-        if p + 1 < n {
-            let remaining = (self.offsets[p] + self.heights[p]) - scroll_y;
-            let threshold = (self.viewport_h * 0.35).min(self.heights[p] * 0.5);
-            if remaining < threshold {
-                return p + 1;
-            }
-        }
-        p
-    }
-
-    /// Rows `first..last` in or near the visible header preview viewport (with overscan).
-    #[allow(dead_code)]
-    pub(crate) fn visible(&self, top: f32) -> (usize, usize) {
-        self.visible_for_mode(top, true)
-    }
-
-    /// Rows `first..last` in or near the visible header preview viewport.
-    /// In compact thumbnail mode (`expanded == false`), overscan is disabled so offscreen pages
-    /// are not eagerly mounted or rasterized.
-    pub(crate) fn visible_for_mode(&self, top: f32, expanded: bool) -> (usize, usize) {
-        let n = self.heights.len();
-        if n == 0 {
-            return (0, 0);
-        }
-        let overscan = if expanded {
-            self.viewport_h.max(160.0)
-        } else {
-            0.0
-        };
-        let first = self.row_at(top - overscan);
-        let last = (self.row_at(top + self.viewport_h + overscan) + 1).min(n);
-        (first, last)
-    }
-
-    /// Rows strictly intersecting the visible header preview viewport (without overscan).
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn strict_visible(&self, top: f32) -> (usize, usize) {
-        let n = self.heights.len();
-        if n == 0 {
-            return (0, 0);
-        }
-        let first = self.row_at(top);
-        let last = (self.row_at(top + self.viewport_h) + 1).min(n);
-        (first, last)
-    }
-
-    /// Height of the virtualized bottom spacer after `first..last` (excluding the final row's
-    /// inter-page gap, since `pb(bottom_pad)` sits below the column).
-    pub(crate) fn trailing_spacer(&self, last: usize) -> f32 {
-        let n = self.heights.len();
-        if n == 0 || last >= n {
-            return 0.0;
-        }
-        (self.pages_span() - self.offsets[last]).max(0.0)
     }
 }
 
@@ -911,20 +581,11 @@ pub(crate) fn header_preview_attachment(detail: &ItemDetail) -> Option<HeaderPre
 
 #[allow(dead_code)]
 impl AttachmentPreviews {
-    /// Cached bitmap for the header preview stage at `(att_key, page)`: prefers `HEADER_PREVIEW_W_PX`
-    /// and falls back to any already-cached width for the same page so there is no blank flash.
-    pub(crate) fn header_page_image(&self, att_key: &str, page: usize) -> Option<Arc<RenderImage>> {
-        if let Some(img) = self
-            .pages
-            .get(&(att_key.to_owned(), page, HEADER_PREVIEW_W_PX))
-        {
-            return Some(Arc::clone(img));
-        }
-        self.pages
-            .iter()
-            .find(|((k, p, _), _)| k == att_key && *p == page)
-            .map(|(_, img)| Arc::clone(img))
+    /// The drawn page, for the preview at the top and for those under Files.
+    pub(crate) fn page_image(&self, att_key: &str, page: usize) -> Option<Arc<RenderImage>> {
+        self.pages.get(&(att_key.to_owned(), page)).map(|drawn| Arc::clone(&drawn.image))
     }
+
     /// Measured width of the top header preview stage (falls back to default before first draw).
     pub(crate) fn header_stage_w(&self) -> f32 {
         let w = f32::from_bits(self.header_avail_bits.load(Ordering::Relaxed));
@@ -980,84 +641,64 @@ impl AttachmentPreviews {
 
     pub(crate) fn cached_pages(&self, att_key: &str) -> Vec<usize> {
         let mut v: Vec<usize> =
-            self.pages.keys().filter(|(k, _, _)| k == att_key).map(|(_, i, _)| *i).collect();
+            self.pages.keys().filter(|(k, _)| k == att_key).map(|(_, i)| *i).collect();
         v.sort_unstable();
         v
     }
 
-    #[cfg(all(feature = "test-support", not(target_arch = "wasm32")))]
-    pub(crate) fn header_pages(&self, att_key: &str) -> Vec<usize> {
-        let mut pages: Vec<usize> =
-            self.pages.keys().filter(|(k, _, w)| k == att_key && *w == HEADER_PREVIEW_W_PX).map(|(_, i, _)| *i).collect();
-        pages.sort_unstable();
-        pages
-    }
-
     pub(crate) fn cached_page_width(&self, att_key: &str, page: usize) -> Option<i32> {
-        // The page as drawn for the width the strip uses now.
-        let w = self.layout_note(att_key)?.page_w as u32;
-        self.pages
-            .get(&(att_key.to_owned(), page, w))
-            .map(|img| img.size(0).width.0)
+        self.page_image(att_key, page).map(|img| img.size(0).width.0)
     }
 
     pub(crate) fn scroll_handle(&self, att_key: &str) -> Option<ScrollHandle> {
         self.scrolls.get(att_key).cloned()
     }
 
+    /// How many pixels wide the pages of a file are drawn: for the preview that shows them widest.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn wanted_px(&self, att_key: &str) -> u32 {
+        let header = self.header_layout.borrow().as_ref().filter(|(k, _)| k == att_key).map(|(_, note)| note.page_w);
+        let files = self.layout_note(att_key).map(|note| note.page_w);
+        page_px(header.into_iter().chain(files).fold(0.0, f32::max), self.scale_factor)
+    }
+
+    /// Whether a page is not drawn yet, or for another width. While the size changes, a stretched page is enough.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn needs_drawing(&self, key: &PageKey) -> bool {
+        self.pages.get(key).is_none_or(|drawn| self.size_changes.is_none() && drawn.px != self.wanted_px(&key.0))
+    }
+
     /// Insert a newly rasterized page bitmap, routing any replaced image to `pending_gpu_drops`.
     #[cfg(not(target_arch = "wasm32"))]
-    fn insert_rendered_page(&mut self, key: PageKey, img: Arc<RenderImage>) {
+    fn insert_rendered_page(&mut self, key: PageKey, img: DrawnPage) {
         insert_cached_page(&mut self.pages, &mut self.pending_gpu_drops, key, img);
     }
 
-    /// Drop drawn pages the strip has scrolled well away from (or that are at an old width),
-    /// routing every evicted `Arc<RenderImage>` into `pending_gpu_drops` for GPU atlas cleanup.
+    /// Drop drawn pages that every preview has scrolled well away from, routing every evicted `Arc<RenderImage>` into
+    /// `pending_gpu_drops` for GPU atlas cleanup.
     #[cfg(not(target_arch = "wasm32"))]
     fn trim_pages(&mut self) {
         let layouts = self.layouts.borrow();
         let header_layout = self.header_layout.borrow();
+        // How far a page is from the pages of the nearest preview that shows its file.
+        let distance = |(key, page): &PageKey| {
+            let header = header_layout.as_ref().filter(|(k, _)| k == key).map(|(_, note)| note);
+            let notes = header.into_iter().chain(layouts.get(key));
+            notes.map(|n| n.first.saturating_sub(*page).max((*page + 1).saturating_sub(n.last))).min()
+        };
+        let bytes: usize = self.pages.values().map(|d| d.image.as_bytes(0).map_or(0, <[u8]>::len)).sum();
+        let most = if bytes > MAX_CACHED_BYTES {
+            let near = self.pages.keys().filter(|key| distance(key) == Some(0)).count();
+            (self.pages.len() * MAX_CACHED_BYTES / bytes).max(near).min(MAX_CACHED_PAGES)
+        } else {
+            MAX_CACHED_PAGES
+        };
         trim_cached_pages(
             &mut self.pages,
             &mut self.pending_gpu_drops,
-            MAX_CACHED_PAGES,
-            |(k, i, w)| {
-                if *w == HEADER_PREVIEW_W_PX {
-                    header_layout.as_ref().is_some_and(|(hk, n)| {
-                        hk == k
-                            && i.saturating_add(6) >= n.first
-                            && *i <= n.last.saturating_add(6)
-                    })
-                } else {
-                    layouts.get(k).is_some_and(|n| {
-                        n.page_w as u32 == *w
-                            && i.saturating_add(8) >= n.first
-                            && *i <= n.last.saturating_add(8)
-                    })
-                }
-            },
-            |(k, i, w)| {
-                let note = if *w == HEADER_PREVIEW_W_PX {
-                    header_layout
-                        .as_ref()
-                        .and_then(|(hk, n)| (hk == k).then_some(n))
-                } else {
-                    layouts.get(k).filter(|n| n.page_w as u32 == *w)
-                };
-                match note {
-                    Some(n) => {
-                        let last_incl = n.last.saturating_sub(1).max(n.first);
-                        if *i < n.first {
-                            n.first - *i
-                        } else if *i > last_incl {
-                            *i - last_incl
-                        } else {
-                            0
-                        }
-                    }
-                    None => usize::MAX,
-                }
-            },
+            most,
+            |key| distance(key).is_some_and(|d| d <= 8),
+            |key| distance(key).unwrap_or(usize::MAX),
         );
     }
 
@@ -1072,7 +713,7 @@ impl AttachmentPreviews {
         let stale_keys: Vec<PageKey> = self
             .pages
             .keys()
-            .filter(|(att_key, _, _)| !self.entries.contains_key(att_key))
+            .filter(|(att_key, _)| !self.entries.contains_key(att_key))
             .cloned()
             .collect();
         for key in stale_keys {
@@ -1091,8 +732,8 @@ impl AttachmentPreviews {
         drain_pending_drops_batch(
             &mut self.pending_gpu_drops,
             MAX_PREVIEW_GPU_DROPS_PER_FRAME,
-            |img| {
-                let _ = window.drop_image(img);
+            |page| {
+                let _ = window.drop_image(page.image);
             },
         );
         if !self.pending_gpu_drops.is_empty() {
@@ -1169,8 +810,8 @@ impl AttachmentPreviews {
             let prepared = &self.prepared;
             self.pending_gpu_drops.extend(
                 self.pages
-                    .extract_if(|(key, _, w), _| *w == HEADER_PREVIEW_W_PX && prepared.get(key).is_some())
-                    .map(|(_, image)| image),
+                    .extract_if(|(key, page), drawn| prepared.get(key).is_some_and(|pdf| pdf.has(*page, drawn.px)))
+                    .map(|(_, drawn)| drawn),
             );
             // Prepared pages come without the drawing that otherwise trims the cache.
             self.trim_pages();
@@ -1202,9 +843,10 @@ impl AttachmentPreviews {
             }
         }
         for (page, image) in pdf.drawn_pages() {
-            let key = (att_key.to_owned(), page, HEADER_PREVIEW_W_PX);
-            if !self.pages.contains_key(&key) {
-                insert_cached_page(&mut self.pages, &mut self.pending_gpu_drops, key, image);
+            let key = (att_key.to_owned(), page);
+            if self.pages.get(&key).is_none_or(|drawn| drawn.px != pdf.px) {
+                let page = DrawnPage { image, px: pdf.px };
+                insert_cached_page(&mut self.pages, &mut self.pending_gpu_drops, key, page);
             }
         }
     }
@@ -1350,19 +992,20 @@ impl ItemPaneView {
             && !doc.sizes.is_empty()
         {
             let doc = Arc::clone(doc);
-            let lay = HeaderPdfLayout::new(
+            let lay = PdfPages::new(
                 &doc.sizes,
                 self.header_preview_columns(cx),
                 self.attachment_previews.header_stage_w(),
                 self.header_preview_viewport_h(),
             );
             let top = scroll_top(&self.header_preview_scroll);
-            let pages = lay.pages_of(lay.visible_for_mode(top, self.header_preview_expanded));
-            let visible = lay.pages_of(lay.strict_visible(top));
+            let visible = lay.pages_of(lay.visible(top));
+            // The small preview shows one page after the other: only the one in view is drawn.
+            let pages = if self.header_preview_expanded { lay.pages_of(lay.nearly_visible(top)) } else { visible.clone() };
             self.attachment_previews.set_header_layout(
                 &att.key,
                 LayoutNote {
-                    page_w: lay.sheet_w,
+                    page_w: lay.page_w,
                     first: pages.start,
                     last: pages.end,
                     pages: doc.sizes.len(),
@@ -1373,13 +1016,13 @@ impl ItemPaneView {
             let mut overscan_to_enqueue: Vec<PageKey> = Vec::new();
             let mut visible_to_enqueue: Vec<PageKey> = Vec::new();
             for i in pages {
-                let pk: PageKey = (att.key.clone(), i, HEADER_PREVIEW_W_PX);
+                let pk: PageKey = (att.key.clone(), i);
                 if visible.contains(&i) {
                     visible_keys.insert(pk.clone());
-                    if !self.attachment_previews.pages.contains_key(&pk) {
+                    if self.attachment_previews.needs_drawing(&pk) {
                         visible_to_enqueue.push(pk);
                     }
-                } else if !self.attachment_previews.pages.contains_key(&pk) {
+                } else if self.attachment_previews.needs_drawing(&pk) {
                     overscan_to_enqueue.push(pk);
                 }
             }
@@ -1414,9 +1057,9 @@ impl ItemPaneView {
             Some(PreviewState::Pdf { doc, .. }) if !doc.sizes.is_empty() => {
                 let columns = self.header_preview_columns(cx);
                 let (stage_w, viewport_h) = (previews.header_stage_w(), self.header_preview_viewport_h());
-                let lay = HeaderPdfLayout::new(&doc.sizes, columns, stage_w, viewport_h);
+                let lay = PdfPages::new(&doc.sizes, columns, stage_w, viewport_h);
                 let top = scroll_top(&self.header_preview_scroll);
-                lay.pages_of(lay.strict_visible(top)).all(|page| previews.header_page_image(&att.key, page).is_some())
+                lay.pages_of(lay.visible(top)).all(|page| previews.page_image(&att.key, page).is_some())
             }
             Some(_) => true,
             None => false,
@@ -1504,12 +1147,45 @@ impl ItemPaneView {
         let _ = keys;
     }
 
+    /// What decides how wide the pages at the top are.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn header_preview_size(&self, cx: &gpui::App) -> HeaderPreviewSize {
+        let previews = &self.attachment_previews;
+        let (width, scale_factor) = (previews.header_stage_w(), previews.scale_factor);
+        HeaderPreviewSize { width, scale_factor, columns: self.header_preview_columns(cx) }
+    }
+
+    /// Before each draw: notices that the previews have another size now, or are on another screen.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn note_preview_size(&mut self, window: &gpui::Window, cx: &mut Context<Self>) {
+        self.attachment_previews.scale_factor = window.scale_factor();
+        let size = PreviewSize {
+            header: self.header_preview_size(cx),
+            files_width: self.attachment_previews.avail(),
+            files_columns: self.files_preview_columns(cx),
+        };
+        if self.attachment_previews.size.replace(size).is_none_or(|before| before == size) {
+            return;
+        }
+        self.attachment_previews.size_changes = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SIZE_SETTLED).await;
+            let _ = this.update(cx, |view, cx| {
+                view.attachment_previews.size_changes = None;
+                cx.notify();
+            });
+        }));
+    }
+
     /// Queue the PDF pages that are in or near the visible part of each preview's strip, unless the
     /// strip itself is out of view, and pump at most `MAX_PREVIEW_IN_FLIGHT` low-priority background
     /// workers. Called on every draw, so scrolling brings new pages in without spawning an unbounded
     /// background task storm.
     #[cfg(not(target_arch = "wasm32"))]
     fn ensure_pdf_pages(&mut self, keys: &[String], cx: &mut Context<Self>) {
+        if !self.selection_settled {
+            self.header_preview_deferred = true;
+            return;
+        }
         let avail = self.attachment_previews.avail();
         let columns = self.files_preview_columns(cx);
         let mut visible_keys: HashSet<PageKey> = HashSet::new();
@@ -1531,19 +1207,21 @@ impl ItemPaneView {
             if !self.attachment_previews.strips_in_view.borrow().contains(key) {
                 continue;
             }
-            let lay = pdf_layout(&doc.sizes, columns, avail);
+            let lay = PdfPages::strip(&doc.sizes, columns, avail);
             let top = scroll_top(&handle);
-            let visible = lay.pages_of(lay.strict_visible(top));
-            let w_px = lay.page_w as u32;
+            let visible = lay.pages_of(lay.visible(top));
+            let near = lay.pages_of(lay.nearly_visible(top));
+            let note = LayoutNote { page_w: lay.page_w, first: near.start, last: near.end, pages: doc.sizes.len() };
+            self.attachment_previews.layouts.borrow_mut().insert(key.clone(), note);
 
-            for i in lay.pages_of(lay.visible(top)) {
-                let pk: PageKey = (key.clone(), i, w_px);
+            for i in near {
+                let pk: PageKey = (key.clone(), i);
                 if visible.contains(&i) {
                     visible_keys.insert(pk.clone());
-                    if !self.attachment_previews.pages.contains_key(&pk) {
+                    if self.attachment_previews.needs_drawing(&pk) {
                         visible_to_enqueue.push(pk);
                     }
-                } else if !self.attachment_previews.pages.contains_key(&pk) {
+                } else if self.attachment_previews.needs_drawing(&pk) {
                     overscan_to_enqueue.push(pk);
                 }
             }
@@ -1570,7 +1248,7 @@ impl ItemPaneView {
         while let Some((job_epoch, pk)) =
             self.attachment_previews.page_queue.pop_next_to_in_flight()
         {
-            if self.attachment_previews.pages.contains_key(&pk) {
+            if !self.attachment_previews.needs_drawing(&pk) {
                 self.attachment_previews.page_queue.complete_ok(job_epoch, &pk);
                 continue;
             }
@@ -1582,7 +1260,8 @@ impl ItemPaneView {
             let path = doc.path.clone();
             let page_idx = pk.1;
             let pt_w = doc.sizes.get(page_idx).map_or(612.0, |s| s.0).max(1.0);
-            let scale = (pk.2 as f32) * RENDER_OVERSAMPLE / pt_w;
+            let page_px = self.attachment_previews.wanted_px(&pk.0);
+            let scale = page_px as f32 / pt_w;
 
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                 let image = cx
@@ -1610,7 +1289,7 @@ impl ItemPaneView {
                                 .complete_ok(job_epoch, &pk);
                             if accepted {
                                 let in_view = view.attachment_previews.page_queue.visible.contains(&pk);
-                                view.attachment_previews.insert_rendered_page(pk, img);
+                                view.attachment_previews.insert_rendered_page(pk, DrawnPage { image: img, px: page_px });
                                 view.attachment_previews.trim_pages();
                                 if in_view {
                                     view.preview_arrived(cx);
@@ -1706,12 +1385,12 @@ impl ItemPaneView {
             let Some(PreviewState::Pdf { doc, .. }) = previews.entries.get(key) else {
                 continue;
             };
-            let old = pdf_layout(&doc.sizes, before, previews.avail());
-            let new = pdf_layout(&doc.sizes, after, previews.avail());
+            let old = PdfPages::strip(&doc.sizes, before, previews.avail());
+            let new = PdfPages::strip(&doc.sizes, after, previews.avail());
             let row = old.current_row(scroll_top(handle)) * old.columns / new.columns;
             handle.set_offset(gpui::point(px(0.), px(-new.row_top(row))));
             if in_pane(key) && pressed.is_some_and(|top| handle.bounds().top() < top) {
-                moved += new.strip_h - old.strip_h;
+                moved += new.view_h - old.view_h;
             }
         }
         if moved != 0.0 {
@@ -2102,7 +1781,7 @@ fn render_pdf_card(
     let tab_title = if parent.1.is_empty() { attachment_title(att) } else { parent.1.to_owned() };
     let previews = &view.attachment_previews;
     let locked = view.state.read(cx).lock_preview_scrolling;
-    let lay = pdf_layout(&doc.sizes, view.files_preview_columns(cx), previews.avail());
+    let lay = PdfPages::strip(&doc.sizes, view.files_preview_columns(cx), previews.avail());
     let handle = previews.scroll_handle(&att.key).unwrap_or_else(ScrollHandle::new);
     let mut top = scroll_top(&handle);
     if locked {
@@ -2113,15 +1792,13 @@ fn render_pdf_card(
         }
     }
     let current_row = lay.current_row(top);
-    let (first, last) = lay.visible(top);
-    let shown = lay.pages_of((first, last));
+    let rows = lay.nearly_visible(top);
+    let shown = lay.pages_of(rows);
     let pages = doc.sizes.len();
     previews.layouts.borrow_mut().insert(
         att.key.clone(),
         LayoutNote { page_w: lay.page_w, first: shown.start, last: shown.end, pages },
     );
-    let w_px = lay.page_w as u32;
-
     let open = |att_key: String, tab_title: String, parent_key: String| {
         move |this: &mut ItemPaneView,
               ev: &ClickEvent,
@@ -2138,73 +1815,20 @@ fn render_pdf_card(
         }
     };
 
-    // The pages: spacers above and below stand in for the pages that are not drawn.
-    let mut column = div()
-        .flex()
-        .flex_col()
-        .w_full()
-        .flex_none()
-        .pt(px(ROW_GAP))
-        .child(div().w_full().h(px(lay.offsets[first])).flex_none());
-    let new_row = || {
-        // As wide as a full row, so that a last page alone is on the left.
-        let w = lay.page_w * lay.columns as f32 + ROW_GAP * (lay.columns - 1) as f32;
-        div().flex().flex_none().items_start().w(px(w)).gap(px(ROW_GAP))
+    let column = {
+        let (key, title, parent) = (att.key.clone(), tab_title.clone(), parent_key.clone());
+        let open = move |this: &mut ItemPaneView, cx: &mut Context<ItemPaneView>| {
+            this.state.update(cx, |s, cx| s.open_attachment(&key, &title, &parent, cx));
+        };
+        let id = format!("ip-att-preview-page-{}", att.key);
+        render_pages(view, &att.key, &lay, rows, &id, false, open, theme, cx)
     };
-    let mut row = new_row();
-    for i in shown {
-        let page_h = lay.page_heights[i];
-        let image = previews.pages.get(&(att.key.clone(), i, w_px)).cloned();
-        let page = div()
-            .id(SharedString::from(format!("ip-att-preview-page-{}-{i}", att.key)))
-            .debug_selector(|| format!("ip-att-preview-page-{}-{i}", att.key))
-            .relative()
-            .flex_none()
-            .w(px(lay.page_w))
-            .h(px(page_h))
-            .bg(gpui::white())
-            .border_1()
-            .border_color(theme.border)
-            .overflow_hidden()
-            .cursor_pointer()
-            .on_click(cx.listener(open(att.key.clone(), tab_title.clone(), parent_key.clone())))
-            .when_some(image, |d, image| {
-                d.child(
-                    img(ImageSource::Render(image))
-                        .w(px(lay.page_w - 2.))
-                        .h(px(page_h - 2.))
-                        .object_fit(ObjectFit::Fill),
-                )
-            });
-        row = row.child(page);
-        if (i + 1) % lay.columns == 0 || i + 1 == pages {
-            let full = std::mem::replace(&mut row, new_row());
-            column = column.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .flex_none()
-                    .w_full()
-                    .pb(px(ROW_GAP))
-                    .child(full),
-            );
-        }
-    }
-    column = column.child(
-        div()
-            .w_full()
-            .flex_none()
-            .h(px((lay.total() - lay.offsets[last]).max(0.))),
-    );
 
     let strip = div()
         .id(SharedString::from(format!("ip-att-preview-strip-{}", att.key)))
         .debug_selector(|| format!("ip-att-preview-strip-{}", att.key))
         .w_full()
-        .h(px(lay.strip_h))
-        .rounded(px(theme.radius_md))
-        .bg(theme.muted)
+        .h(px(lay.view_h))
         .overflow_y_scroll()
         .track_scroll(&handle)
         .child(column);
@@ -2340,23 +1964,24 @@ fn render_pdf_card(
         .flex()
         .flex_col()
         .w_full()
-        .gap(px(8.))
         .rounded(px(theme.radius_md))
         .border_1()
         .border_color(theme.border)
         .bg(theme.card)
-        .p(px(10.))
+        .overflow_hidden()
         .child(
             div()
                 .id(SharedString::from(format!("ip-att-main-{}", att.key)))
                 .debug_selector(|| format!("ip-att-main-{}", att.key))
                 .w_full()
+                .px(px(12.))
+                .pt(px(10.))
                 .cursor_pointer()
                 .tooltip(name_tooltip(att))
                 .on_click(cx.listener(open(att.key.clone(), tab_title, parent_key)))
                 .child(attachment_heading(view, att, false, meta, parent, theme, cx)),
         )
-        .child(div().relative().w_full().h(px(lay.strip_h)).child(measure).child(scroll_owner).child(strip).children(scrollbar).child(probe).children(buttons).children(arrows));
+        .child(div().relative().w_full().h(px(lay.view_h)).child(measure).child(scroll_owner).child(strip).children(scrollbar).child(probe).children(buttons).children(arrows));
     held_card_frame(view, &att.key).child(card)
 }
 
@@ -2870,123 +2495,6 @@ mod tests {
         assert!(all_vis.queued_set.contains(&2));
     }
 
-    #[test]
-    fn the_arrows_reach_every_page_of_a_pdf_with_short_pages() {
-        // A page in portrait format, then slides.
-        let mut sizes = vec![(612.0, 792.0)];
-        sizes.resize(9, (960.0, 540.0));
-        let lay = pdf_layout(&sizes, 1, 420.0);
-        for page in 0..sizes.len() {
-            let top = lay.row_top(page);
-            if top < lay.max_top() - 0.5 {
-                assert_eq!(lay.current_row(top), page);
-            }
-        }
-        let mut top = 0.0;
-        let mut stops = vec![top];
-        while top < lay.max_top() - 0.5 {
-            top = lay.arrow_tops(top)[1];
-            assert!(top > stops[stops.len() - 1], "{stops:?}");
-            stops.push(top);
-        }
-        assert_eq!(lay.current_row(top), sizes.len() - 1);
-        while let Some(stop) = stops.pop() {
-            assert_eq!(top, stop);
-            top = lay.arrow_tops(top)[0];
-        }
-    }
-
-    #[test]
-    fn the_arrows_show_all_of_a_page_that_is_higher_than_the_strip() {
-        // A slide, then pages in portrait format.
-        let mut sizes = vec![(960.0, 540.0)];
-        sizes.resize(4, (612.0, 792.0));
-        let lay = pdf_layout(&sizes, 1, 360.0);
-        assert!(lay.heights[1] > lay.strip_h);
-        let stops = lay.stops();
-        let mut seen = 0.0;
-        let mut last = 0;
-        for stop in &stops {
-            // Nothing between two stops is left out, and the page number is the page in view.
-            assert!(*stop <= seen, "{stops:?}");
-            seen = stop + lay.strip_h;
-            let page = lay.current_row(*stop);
-            assert!(page == last || page == last + 1, "page {page} after {last}");
-            assert!(lay.offsets[page] < seen && lay.offsets[page] + lay.heights[page] > *stop);
-            assert_eq!(lay.nearest_stop(stop + 3.0), *stop);
-            last = page;
-        }
-        assert_eq!(stops.last(), Some(&lay.max_top()));
-        assert_eq!(last, 3);
-        // Pages that differ by a few pixels get one stop each.
-        let lay = pdf_layout(&[(595.0, 842.0), (595.0, 850.0), (612.0, 792.0)], 1, 360.0);
-        assert_eq!(lay.stops().len(), 3);
-    }
-
-    #[test]
-    fn header_pdf_layout_positions_pages_and_tracks_current_row() {
-        let sizes = vec![(612.0, 792.0); 5];
-        let lay = HeaderPdfLayout::new(&sizes, 1, 350.0, HEADER_PREVIEW_COLLAPSED_H);
-        assert_eq!(lay.row_count(), 5);
-        assert_eq!(lay.sheet_w, 322.0);
-        assert_eq!(lay.row_top(0), 0.0);
-
-        // Every page_top aligns cleanly and maps back to its exact page index.
-        let max_offset = (lay.content_height() - lay.viewport_h).max(0.0);
-        assert!(max_offset > lay.row_top(4));
-        for p in 0..5 {
-            let y = lay.row_top(p);
-            if p > 0 {
-                assert_eq!(y, lay.row_top(p - 1) + lay.heights[p - 1] + HEADER_PREVIEW_PAGE_GAP);
-            }
-            assert_eq!(lay.current_row(y), p);
-        }
-
-        // Staying in the upper/middle portion of page 0 reports page 0; scrolling near the
-        // transition into page 1 switches cleanly to page 1.
-        assert_eq!(lay.current_row(0.0), 0);
-        assert_eq!(lay.current_row(120.0), 0);
-        assert_eq!(lay.current_row(lay.heights[0] - 20.0), 1);
-
-        // Virtualized height is invariant across every (first, last) window.
-        for first in 0..5 {
-            for last in (first + 1)..=5 {
-                let mut rendered = 0.0_f32;
-                for i in first..last {
-                    rendered += lay.heights[i];
-                    if i + 1 < 5 {
-                        rendered += HEADER_PREVIEW_PAGE_GAP;
-                    }
-                }
-                let total = lay.offsets[first] + rendered + lay.trailing_spacer(last);
-                assert!(
-                    (total - lay.pages_span()).abs() < 0.01,
-                    "window {first}..{last}: {total} != {}",
-                    lay.pages_span()
-                );
-            }
-        }
-
-        // Compact docked portrait thumbnail uses compact horizontal pads (8px / 12px).
-        let compact_lay = HeaderPdfLayout::new(&sizes, 1, 136.0, 154.0);
-        assert_eq!(compact_lay.pad_left, HEADER_PREVIEW_COMPACT_PAD_LEFT);
-        assert_eq!(compact_lay.pad_right, HEADER_PREVIEW_COMPACT_PAD_RIGHT);
-        assert_eq!(compact_lay.sheet_w, 116.0);
-        assert_eq!(compact_lay.heights[0], 150.0);
-        assert_eq!(compact_lay.current_row(compact_lay.row_top(1) + 90.0), 1);
-        assert_eq!(compact_lay.visible_for_mode(0.0, false), (0, 1));
-        assert!(compact_lay.visible_for_mode(0.0, true).1 > 1);
-
-        // Short landscape slides in an expanded viewport report each slide at its exact page_top
-        // and transition cleanly to the final slide near the bottom.
-        let slides = vec![(800.0, 500.0); 3];
-        let slide_lay = HeaderPdfLayout::new(&slides, 1, 350.0, HEADER_PREVIEW_EXPANDED_H);
-        let slide_max = (slide_lay.content_height() - slide_lay.viewport_h).max(0.0);
-        assert_eq!(slide_lay.current_row(0.0), 0);
-        assert_eq!(slide_lay.current_row(slide_lay.row_top(1)), 1);
-        assert_eq!(slide_lay.current_row(slide_max), 2);
-    }
-
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn pages_of_earlier_items_do_not_push_out_those_of_the_item_on_screen() {
@@ -3001,7 +2509,7 @@ mod tests {
                 // Any state that is kept when another item is selected.
                 let state = PreviewState::Image { path: PathBuf::new(), size: 0, modified: None };
                 previews.entries.insert(item.clone(), state);
-                previews.pages.insert((item.clone(), page, 168), image);
+                previews.pages.insert((item.clone(), page), DrawnPage { image, px: 1 });
                 previews.trim_pages();
             }
             assert_eq!(previews.cached_pages(&item), [0, 1, 2, 3], "{item}");
@@ -3019,34 +2527,9 @@ mod tests {
             previews.entries.insert(item.clone(), state);
             for page in 0..4 {
                 let image = Arc::new(RenderImage::new(Vec::new()));
-                previews.pages.insert((item.clone(), page, HEADER_PREVIEW_W_PX), image);
+                previews.pages.insert((item.clone(), page), DrawnPage { image, px: 1 });
             }
         }
     }
 
-    #[test]
-    fn a_strip_with_two_pages_in_a_row_is_lower() {
-        let sizes = [(600.0, 800.0); 5];
-        let (one, two) = (pdf_layout(&sizes, 1, 370.0), pdf_layout(&sizes, 2, 370.0));
-        assert_eq!((one.page_w, two.page_w), (344.0, 168.0));
-        assert_eq!((one.strip_h, two.strip_h), (479.0, 244.0));
-        assert_eq!(two.stops().len(), 3);
-        assert_eq!(two.pages_of((1, 3)), 2..5);
-        // The first page decides the height of one page, and the higher page that of a row.
-        assert_eq!(pdf_layout(&[(600.0, 600.0), (600.0, 800.0)], 2, 370.0).strip_h, 244.0);
-    }
-
-    #[test]
-    fn two_pages_share_a_row_with_the_height_of_the_higher_one() {
-        let sizes = [(600.0, 800.0), (600.0, 600.0), (600.0, 800.0), (600.0, 800.0), (600.0, 800.0)];
-        let lay = HeaderPdfLayout::new(&sizes, 2, 350.0, 300.0);
-        assert_eq!((lay.sheet_w, lay.row_count()), (156.0, 3));
-        assert_eq!(lay.page_heights, [208.0, 156.0, 208.0, 208.0, 208.0]);
-        assert_eq!(lay.heights, [208.0; 3]);
-        assert_eq!(lay.row_top(1), 208.0 + HEADER_PREVIEW_PAGE_GAP);
-        assert_eq!(lay.pages_of((0, 1)), 0..2);
-        assert_eq!(lay.pages_of((1, 3)), 2..5, "the last row has one page");
-        // One page alone keeps the whole width.
-        assert_eq!(HeaderPdfLayout::new(&sizes[..1], 2, 350.0, 300.0).sheet_w, 322.0);
-    }
 }

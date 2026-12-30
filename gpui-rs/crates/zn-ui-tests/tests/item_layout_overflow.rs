@@ -108,7 +108,7 @@ fn a_long_citekey_leaves_the_copy_and_pin_buttons_inside_a_narrow_pane() {
     let row = citekey_row_widths(narrow);
     let value = meta_value_width(narrow);
 
-    assert!(close(value, 164.0), "value cell at {narrow}: {value}");
+    assert!(close(value, 178.0), "value cell at {narrow}: {value}");
     assert!(row.key > 0.0, "the key keeps {0} px", row.key);
     assert!(row.copy > 0.0 && row.pin > 0.0, "{row:?}");
     assert!(row.labels, "a 320 px pane keeps the buttons' labels");
