@@ -367,6 +367,13 @@ fn plugin_selection_events_follow_completed_native_pdf_gestures(cx: &mut TestApp
     rig.draw();
     assert!(observed().is_empty(), "duplicate clear is not a change");
 
+    // The upstream keyboard-copy action must also clear the plugin selection once.
+    rig.drag(a, b);
+    assert_eq!(observed(), vec![event(selected.clone())]);
+    assert_eq!(clipboard_after(&mut rig, "before", "ctrl-c"), "Deep learning");
+    assert_eq!(selection(), Value::Null);
+    assert_eq!(observed(), vec![event(Value::Null)]);
+
     // Highlight also dispatches completed native text, without saving an annotation.
     let highlight = rig.bounds("reader-tool-hl").center();
     rig.click(highlight);
