@@ -288,6 +288,9 @@ pub struct ItemPaneView {
     /// Runs while the pane waits for the preview at the top, see [`Self::draw_with_preview`].
     #[cfg(not(target_arch = "wasm32"))]
     preview_wait: Option<gpui::Task<()>>,
+    /// The pane was drawn since it last waited for a preview. A closed pane never is.
+    #[cfg(not(target_arch = "wasm32"))]
+    drawn_since_wait: bool,
     /// The left mouse button went down on the pane and is not released yet.
     pressed: bool,
     last_observe_snapshot: ItemPaneObserveSnapshot,
@@ -526,6 +529,8 @@ impl ItemPaneView {
             behind_selection: false,
             #[cfg(not(target_arch = "wasm32"))]
             preview_wait: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            drawn_since_wait: false,
             pressed: false,
             last_observe_snapshot: initial_observe_snapshot,
             _subscriptions: vec![
@@ -763,9 +768,11 @@ impl ItemPaneView {
             cx.background_executor().timer(SELECTION_STOPPED).await;
             let _ = this.update(cx, |view, cx| {
                 view.selection_settled = true;
-                if view.behind_selection || view.header_preview_deferred {
-                    view.header_preview_deferred = false;
+                let deferred = std::mem::take(&mut view.header_preview_deferred);
+                if view.behind_selection {
                     view.draw_with_preview(cx);
+                } else if deferred {
+                    cx.notify();
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 if view.attachment_previews.prepared.wanted {
@@ -777,10 +784,14 @@ impl ItemPaneView {
         }));
     }
 
-    /// Draw the pane once the preview at the top is there, or after `WAIT_FOR_PREVIEW`.
+    /// Draw the pane once the preview at the top is there, or after `WAIT_FOR_PREVIEW`. When the next selection cut
+    /// the last wait short, draw at once: the pane would stay on an earlier item for as long as the selection moves.
     fn draw_with_preview(&mut self, cx: &mut Context<Self>) {
         #[cfg(not(target_arch = "wasm32"))]
-        if self.only_section.is_none() && !self.start_header_preview(cx) {
+        if self.only_section.is_none()
+            && std::mem::take(&mut self.drawn_since_wait)
+            && !self.start_header_preview(cx)
+        {
             self.behind_selection = true;
             self.preview_wait = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(WAIT_FOR_PREVIEW).await;
@@ -806,7 +817,12 @@ impl ItemPaneView {
     /// Starts what is missing of the preview at the top. Returns whether everything in view is there.
     #[cfg(not(target_arch = "wasm32"))]
     fn start_header_preview(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(detail) = self.state.read(cx).selected_detail.clone() else {
+        let state = self.state.read(cx);
+        if state.selected_keys.len() > 1 || self.header_height < HEADER_MINIMAL_THRESHOLD_H {
+            // The pane shows no preview.
+            return true;
+        }
+        let Some(detail) = state.selected_detail.clone() else {
             return true;
         };
         self.attachment_previews.show_prepared(&detail);
@@ -2868,6 +2884,7 @@ impl ItemPaneView {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.preview_wait = None;
+            self.drawn_since_wait = true;
         }
         self.update_chosen_height(cx);
         self.ensure_native_editor(window, cx);
