@@ -7,6 +7,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ## [Unreleased]
 
 ### Added
+- **Previews that are there at once (#109, @alberti42):** when you stop at a paper, Zinc draws the first pages of the papers above and below it in the background, so their preview at the top of the item pane appears without a wait. On battery it does not, unless you choose **Always** under **Settings > Layout > Prepare nearby previews**.
 
 - **Answer an assistant's questions in AI Chat:** pick an option, tick several, type your own answer, or dismiss the question. Requests to use a tool now show every choice the assistant offers.
 - **Pictures in What's New:** the notes about a new version can now show what changed.
@@ -31,6 +32,9 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **No more thin line through the text of a PDF:** at some zoom levels, a line one pixel high or wide could cut through the letters where two parts of an enlarged page meet.
 - **Screen readers on Linux know where Zinc is:** under X11, Zinc did not tell accessibility tools where its window was, so they could not click its buttons or point at them.
 - **Screen readers say more about your papers:** a paper in the item list is now read with its title, authors and year, not only its title, and the count at the bottom of the window is read too. Clicking a paper from a screen reader or another accessibility tool now works when the paper is only partly in view.
+
+### Changed
+- **Faster previews (#109, @alberti42):** when you select a single paper, Zinc draws its preview right away, and the item pane changes in one step together with it. Zinc still waits while you hold an arrow key.
 
 ## [0.9.6] - 2026-12-30
 

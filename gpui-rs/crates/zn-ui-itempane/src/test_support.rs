@@ -326,6 +326,18 @@ impl ItemPaneView {
         f32::from(self.header_preview_scroll.max_offset().y).max(0.0)
     }
 
+    /// The drawn pages of an attachment for the preview at the top.
+    #[cfg(all(feature = "test-support", not(target_arch = "wasm32")))]
+    pub fn test_header_preview_pages(&self, att_key: &str) -> Vec<usize> {
+        self.attachment_previews.header_pages(att_key)
+    }
+
+    /// The attachments whose preview was made ahead.
+    #[cfg(all(feature = "test-support", not(target_arch = "wasm32")))]
+    pub fn test_prepared_previews(&self) -> Vec<String> {
+        self.attachment_previews.prepared.keys()
+    }
+
     /// The 0-based row of pages in view in the top header PDF preview.
     pub fn test_header_preview_row(&self) -> usize {
         self.header_preview_row

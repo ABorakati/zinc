@@ -15,7 +15,7 @@ use gpui::{
 use zn_base::traits::{SqlBackend, SqlValue};
 use zn_db::db::libraries::USER_LIBRARY;
 use zn_ui_itempane::ItemPaneView;
-use zn_ui_state::{ActiveDialog, AppState, MenuAction, PopupMenuItem};
+use zn_ui_state::{ActiveDialog, AppState, MenuAction, PopupMenuItem, PreparePreviews};
 use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture, find_repo_demo_pdf, seed_keys};
 
 const PARENT: &str = seed_keys::ITEM_LANCET;
@@ -115,6 +115,7 @@ fn rig_with<'a>(cx: &'a mut TestAppContext, collapsed: Option<&str>, other_main:
 
     let mut app_state =
         AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false).expect("open");
+    app_state.on_battery = || false;
     app_state.collapsed_itempane_sections.extend(collapsed.map(str::to_owned));
     cx.update(|cx| cx.set_global(app_state.build_theme_tokens()));
     let state = cx.update(|cx| cx.new(|_| app_state));
@@ -942,6 +943,114 @@ fn the_previews_under_files_have_their_own_choice_of_two_pages(cx: &mut TestAppC
     assert_eq!(one.size, strip.size);
     let fifth = page(&mut r, "ip-att-preview-page-ATTLONG1-4");
     assert!((f32::from(fifth.top() - one.top()) - 10.0).abs() < 1.0, "{fifth:?}, {one:?}");
+}
+
+/// Adds three papers with a PDF each to the library.
+pub(crate) fn seed_papers(fixture: &TempLibraryFixture) {
+    let db = fixture.open_db().expect("open temp library");
+    for n in 1..=3 {
+        let path = write_file(fixture, &format!("paper{n}.pdf"), &make_pdf(3));
+        seed_attachment(fixture, &format!("PAPERPD{n}"), "application/pdf", &format!("paper{n}.pdf"), &path);
+        let now = "2026-01-01T00:00:00Z";
+        db.execute(
+            "INSERT INTO items(key, item_type, parent_key, title, creators_summary, year, publication, data, date_added, date_modified, deleted, library_id)
+             VALUES(?, 'journalArticle', NULL, ?, '', NULL, NULL, '{}', ?, ?, 0, ?)",
+            &[text(&format!("PAPERIT{n}")), text(&format!("Paper {n}")), text(now), text(now), SqlValue::Integer(USER_LIBRARY)],
+        )
+        .expect("insert item");
+        db.execute(
+            "UPDATE items SET parent_key = ? WHERE key = ?",
+            &[text(&format!("PAPERIT{n}")), text(&format!("PAPERPD{n}"))],
+        )
+        .expect("move the attachment");
+    }
+}
+
+/// Adds the papers and returns their places in the item list.
+fn add_papers(r: &mut Rig<'_>) -> [usize; 3] {
+    seed_papers(&r._fixture);
+    r.state.update(r.cx, |s, _| s.reload_items_sync());
+    let place = |n: usize| {
+        let key = format!("PAPERIT{n}");
+        r.cx.read(|cx| r.state.read(cx).items.iter().position(|it| it.key == key)).expect("the paper is in the list")
+    };
+    [place(1), place(2), place(3)]
+}
+
+fn select_paper(r: &mut Rig<'_>, n: usize, place: usize) {
+    r.state.update(r.cx, |s, cx| s.select_item(format!("PAPERIT{n}"), place, false, false, cx));
+}
+
+fn pages_of_paper(r: &Rig<'_>, n: usize) -> Vec<usize> {
+    r.cx.read(|cx| r.view.read(cx).test_header_preview_pages(&format!("PAPERPD{n}")))
+}
+
+#[gpui::test]
+fn the_previews_of_the_papers_around_the_selected_one_are_made_ahead(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let places = add_papers(&mut r);
+    select_paper(&mut r, 1, places[0]);
+    r.settle_n(3);
+    let made = |r: &Rig<'_>| r.cx.read(|cx| r.view.read(cx).test_prepared_previews());
+    assert!(!made(&r).contains(&"PAPERPD2".to_owned()), "the selected paper comes first");
+    r.settle_n(8);
+    let ahead = made(&r);
+    assert!(ahead.contains(&"PAPERPD2".to_owned()) && ahead.contains(&"PAPERPD3".to_owned()), "{ahead:?}");
+    assert!(!ahead.contains(&"PAPERPD1".to_owned()), "the selected paper is not drawn twice");
+    assert!(pages_of_paper(&r, 2).is_empty(), "they take the memory of drawn pages only when they are shown");
+
+    // The first draw after the selection has the page, before any work in the background.
+    select_paper(&mut r, 2, places[1]);
+    r.redraw();
+    assert!(pages_of_paper(&r, 2).contains(&0));
+    r.cx.run_until_parked();
+    assert!(made(&r).contains(&"PAPERPD2".to_owned()), "the Files section keeps the prepared pages");
+
+    // The file of the third paper is another one now.
+    write_file(&r._fixture, "paper3.pdf", &make_pdf(5));
+    r.settle_n(8);
+    select_paper(&mut r, 3, places[2]);
+    r.redraw();
+    assert!(pages_of_paper(&r, 3).contains(&0));
+    r.settle_n(8);
+    let pages = r.cx.read(|cx| r.view.read(cx).test_header_preview_row_top(4, cx));
+    assert!(pages.is_some_and(|top| top > 0.0), "the new file has five pages");
+}
+
+#[gpui::test]
+fn on_battery_previews_are_made_ahead_only_if_the_reader_wants_it(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let places = add_papers(&mut r);
+    r.state.update(r.cx, |s, _| s.on_battery = || true);
+    let made = |r: &Rig<'_>| r.cx.read(|cx| r.view.read(cx).test_prepared_previews());
+    select_paper(&mut r, 1, places[0]);
+    r.settle_n(10);
+    let before = made(&r);
+    assert!(!before.contains(&"PAPERPD2".to_owned()) && !before.contains(&"PAPERPD3".to_owned()), "{before:?}");
+    r.state.update(r.cx, |s, _| s.prepare_previews = PreparePreviews::Always);
+    r.settle_n(10);
+    assert!(made(&r).contains(&"PAPERPD2".to_owned()));
+}
+
+#[gpui::test]
+fn the_preview_waits_only_while_the_selection_moves_quickly(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let places = add_papers(&mut r);
+    // Lets the work finish, but no time pass: no preview is made ahead.
+    let work = |r: &mut Rig<'_>| {
+        for _ in 0..4 {
+            r.redraw();
+            r.cx.run_until_parked();
+        }
+    };
+    select_paper(&mut r, 1, places[0]);
+    work(&mut r);
+    assert!(pages_of_paper(&r, 1).contains(&0), "a single step");
+    select_paper(&mut r, 2, places[1]);
+    work(&mut r);
+    assert!(pages_of_paper(&r, 2).is_empty(), "a second step right after it");
+    r.settle_n(8);
+    assert!(pages_of_paper(&r, 2).contains(&0));
 }
 
 #[gpui::test]

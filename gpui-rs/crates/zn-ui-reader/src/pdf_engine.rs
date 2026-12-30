@@ -2595,6 +2595,28 @@ pub fn rasterize_page_from_path(
     Some(Arc::new(RenderImage::new(smallvec![Frame::new(rgba_img)])))
 }
 
+/// A drawn page as PNG, to keep it in less memory. The colours stay in GPUI's order (BGRA), so other programs would
+/// show them wrongly. [`page_from_png`] reads it.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn page_to_png(page: &RenderImage) -> Option<Vec<u8>> {
+    use image::ImageEncoder as _;
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    let size = page.size(0);
+    let (w, h) = (u32::try_from(size.width.0).ok()?, u32::try_from(size.height.0).ok()?);
+    let mut png = Vec::new();
+    PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::Adaptive)
+        .write_image(page.as_bytes(0)?, w, h, image::ColorType::Rgba8.into())
+        .ok()?;
+    Some(png)
+}
+
+/// The page that [`page_to_png`] packed.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn page_from_png(png: &[u8]) -> Option<Arc<RenderImage>> {
+    let page = image::load_from_memory_with_format(png, image::ImageFormat::Png).ok()?.into_rgba8();
+    Some(Arc::new(RenderImage::new(smallvec![Frame::new(page)])))
+}
+
 /// Width and height (in points) of every page, read without extracting text or notes, so a
 /// preview can lay out all of a long PDF cheaply. `None` when the file cannot be read.
 pub fn pdf_page_sizes(bytes: &Arc<Vec<u8>>) -> Option<Vec<(f32, f32)>> {

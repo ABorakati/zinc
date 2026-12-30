@@ -23,7 +23,7 @@ use zn_cite_runtime::{
 use zn_http_fetch::proxies::{ProxyConfig, ProxyRule};
 use zn_ui_state::{
     ActiveDialog, ActiveTab, AppState, CardViewConfig, Chord,
-    CiteEngine, CommandDef, GraphicsMode, GroupBy, InstalledPluginInfo, ItemPaneHeaderMode, MenuAction,
+    CiteEngine, CommandDef, GraphicsMode, GroupBy, InstalledPluginInfo, ItemPaneHeaderMode, MenuAction, PreparePreviews,
     PendingUpdateNotificationAction, QuickSearchMode, ServiceStatus,
     SyncState, ToastKind, UpdateNotificationPhase, ViewMode,
 };
@@ -698,6 +698,7 @@ pub(crate) struct SettingsSnapshot {
     view_mode: ViewMode,
     cards: CardViewConfig,
     itempane_header_mode: ItemPaneHeaderMode,
+    prepare_previews: PreparePreviews,
     group_by: GroupBy,
 
     settings_section: SectionId,
@@ -854,6 +855,7 @@ impl SettingsSnapshot {
             view_mode: s.view_mode,
             cards: s.card_view_config(),
             itempane_header_mode: s.itempane_header_mode,
+            prepare_previews: s.prepare_previews,
             group_by: s.group_by,
             settings_section: SectionId::from_str_or_default(&s.settings_section),
             settings_query: s.settings_query.clone(),

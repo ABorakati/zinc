@@ -483,6 +483,10 @@ pub struct AppState {
     pub two_page_preview: bool,
     /// Whether the PDF previews in the item pane's Files section show two pages side by side.
     pub two_page_files_preview: bool,
+    /// When the previews of the papers around the selected one are made ahead.
+    pub prepare_previews: PreparePreviews,
+    /// Asks the system whether the computer runs on its battery. Tests give their own answer.
+    pub on_battery: fn() -> bool,
     /// Order of the item pane's movable sections, top to bottom (all sections, saved with prefs).
     pub item_section_order: Vec<ItemSection>,
     /// Order of the left sidebar's movable sections, top to bottom (all sections, saved with prefs).
@@ -1732,6 +1736,8 @@ impl AppState {
             lock_preview_scrolling: prefs.lock_preview_scrolling,
             two_page_preview: prefs.two_page_preview,
             two_page_files_preview: prefs.two_page_files_preview,
+            prepare_previews: prefs.prepare_previews,
+            on_battery: crate::power::on_battery,
             item_section_order: merge_section_order(&prefs.item_section_order),
             sidebar_section_order: crate::sidebar_sections::merge_sidebar_order(
                 &prefs.sidebar_section_order,

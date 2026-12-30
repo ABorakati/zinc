@@ -817,6 +817,15 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         description: Some("Show the preview full width below the title by default, or docked beside the title in compact view."),
         keywords: &["item pane", "top pane", "header", "expanded", "compact", "preview", "default", "pdf"],
     },
+    #[cfg(not(target_arch = "wasm32"))]
+    SettingMeta {
+        id: "layout.prepare_previews",
+        section: SectionId::Layout,
+        group: Some("Item pane"),
+        label: "Prepare nearby previews",
+        description: Some("Draw the previews of the papers above and below the selected one in advance, so that they appear at once. Uses a little more battery."),
+        keywords: &["preview", "pdf", "fast", "speed", "cache", "battery", "power", "plugged in", "item pane"],
+    },
     SettingMeta {
         id: "layout.reset",
         section: SectionId::Layout,
