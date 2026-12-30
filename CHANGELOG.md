@@ -20,6 +20,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 
+- **AI Chat connects by itself:** it uses the assistant you used last. The list of assistants only shows the first time, or when none can be used.
 - **Fewer messages:** Zinc no longer shows a message for something you can already see, such as copying, tagging, marking as read, opening a link or a folder, or changing a setting. Problems, finished background work, moves to the Trash and hints still show one.
 - **AI Chat works with your whole library:** it searches all your papers and notes by default and can use every library tool that other AI assistants get from Zinc. It asks you before each change. You can still limit it to some papers in the chat settings.
 - **AI Chat shows that it is working:** a moving bar, the current step and the time taken, with a clear stop button. It also has a scrollbar, elastic scrolling, and answers you can select and copy.
@@ -28,6 +29,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **A wide AI Chat cut off the item pane:** the item pane and the sidebar now get narrower to make room.
 - **Links in notes:** a web address or a `zinc://` link that you paste into a note is now a link, and a click opens it. A link to an item selects the item in the same window. Before, only a typed web address became a link, and you had to hold `Ctrl` to open it.
 - **Page links in notes:** a click on a highlight that you added to a note opened the PDF, but not at its page.
 - **Typing in AI Chat with a PDF open:** keys such as space scrolled the PDF instead of reaching the message box. While the chat has the focus, every key now stays there.

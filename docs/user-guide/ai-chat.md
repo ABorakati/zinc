@@ -34,6 +34,8 @@ Open the **AI Chat** sidebar, then pick an assistant under **Choose an assistant
 - **Ready**: click **Connect**.
 - **Needs setup**: Claude Code and Codex need a small official add-on. Click **Set up**.
 
+You do this once. The next time you open the chat, Zinc connects to the assistant you used last. To use another one, pick it from the menu in the message box.
+
 Before anything is downloaded, Zinc lists:
 
 - the exact files and versions, and the site they come from,

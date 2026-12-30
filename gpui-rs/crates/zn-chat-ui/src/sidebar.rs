@@ -1068,12 +1068,30 @@ impl ChatSidebarView {
         .any(|input| input.read(cx).focus().is_focused(window))
     }
 
+    /// Whether the list of assistants shows: the first time, when there is none to use, and after
+    /// a failed connection. Otherwise a question goes to the chosen assistant, connected or not.
+    fn choosing_assistant(&self) -> bool {
+        if !self.messages.is_empty() {
+            return false;
+        }
+        let selected = self.selected_agent_id.as_deref();
+        // The search for assistants may still run.
+        let usable = selected.is_some()
+            && self.trust_warning.can_send_to_agent(selected)
+            && (self.agents.is_empty()
+                || self.selected_agent().is_some_and(AgentDescriptor::is_selectable));
+        match self.connection {
+            AgentConnectionState::Connected { .. } => false,
+            AgentConnectionState::Error { .. } => true,
+            _ => !usable || self.addon_setup.is_some(),
+        }
+    }
+
     /// The page open over the conversation, or in its place.
     fn open_page(&self) -> Option<&ScrollHandle> {
         let choosing = self.controller_attached
             && self.ai_chat_enabled
-            && !matches!(self.connection, AgentConnectionState::Connected { .. })
-            && self.messages.is_empty()
+            && self.choosing_assistant()
             && !self.should_show_working_row();
         if self.catalog.is_some() {
             Some(&self.catalog_scroll)
@@ -5821,8 +5839,7 @@ impl ChatSidebarView {
                 .into_any_element();
         }
 
-        let is_connected = matches!(self.connection, AgentConnectionState::Connected { .. });
-        if !is_connected && self.messages.is_empty() {
+        if self.choosing_assistant() {
             let heading = if matches!(self.connection, AgentConnectionState::Connecting) {
                 "Connecting…"
             } else {

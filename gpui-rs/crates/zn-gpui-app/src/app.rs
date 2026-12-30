@@ -2096,6 +2096,7 @@ impl ZincApp {
             itempane_w,
             self.narrow_open_pane,
         );
+        let (responsive, _) = self.make_room_for_chat(responsive, library_viewport_w, viewport_w);
         let visible = self.visible_pane_slots(responsive.left_open, responsive.right_open);
         if visible.is_empty() {
             return;
@@ -4944,16 +4945,6 @@ impl ZincApp {
         };
         let library_visible = visible_tabs.iter().any(|t| *t == ActiveTab::Library);
 
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            // With its resize handle and the border of the drop zone.
-            let beside = if self.chat_sidebar.open {
-                self.chat_sidebar_width() + CHAT_HANDLE_W + 2.
-            } else {
-                0.
-            };
-            self.items_pane.update(cx, |pane, _| pane.set_width_beside(beside));
-        }
         let viewport_w: f32 = window.viewport_size().width.into();
         let library_viewport_w = match &tab_split {
             Some(split) if split.orientation == SplitTabOrientation::Vertical => {
@@ -5006,6 +4997,11 @@ impl ZincApp {
             itempane_w,
             self.narrow_open_pane,
         );
+        let (responsive, given) =
+            self.make_room_for_chat(responsive, library_viewport_w, viewport_w);
+        let beside = self.width_beside_library() - given;
+        self.items_pane
+            .update(cx, |pane, _| pane.set_width_beside(beside));
         let eff_left_open = responsive.left_open;
         let eff_right_open = responsive.right_open;
         let eff_sidebar_w = responsive.sidebar_w;
@@ -6339,6 +6335,13 @@ impl ZincApp {
         chat_sidebar::clamp_chat_sidebar_width(self.chat_sidebar.width)
     }
 
+    /// Connects the assistant that was used last. Only on opening, so that nothing starts before.
+    fn resume_chat(&mut self) {
+        if let Some(ctrl) = self.chat_controller.as_mut() {
+            ctrl.resume_last_assistant();
+        }
+    }
+
     /// Toggles visibility of the optional desktop AI Chat sidebar across Library and Reader.
     pub fn toggle_chat_sidebar(&mut self, cx: &mut Context<Self>) {
         self.set_chat_sidebar_open(!self.chat_sidebar.open, cx);
@@ -6355,6 +6358,7 @@ impl ZincApp {
             if open {
                 self.ensure_chat_sidebar_mounted(cx);
                 self.sync_chat_context(cx);
+                self.resume_chat();
             }
             cx.notify();
         }
@@ -7274,6 +7278,83 @@ struct ResponsiveLibraryPanes {
     center_min_w: f32,
 }
 
+impl ZincApp {
+    /// The width of AI Chat, with its resize handle and the border of its drop zone.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn width_beside_library(&self) -> f32 {
+        if self.chat_sidebar.open {
+            self.chat_sidebar_width() + CHAT_HANDLE_W + 2.
+        } else {
+            0.
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn width_beside_library(&self) -> f32 {
+        0.
+    }
+
+    /// [`make_room_beside`] for AI Chat. A narrow window has its own rules.
+    fn make_room_for_chat(
+        &self,
+        panes: ResponsiveLibraryPanes,
+        library_w: f32,
+        window_w: f32,
+    ) -> (ResponsiveLibraryPanes, f32) {
+        let beside = self.width_beside_library();
+        if beside <= 0. || !library_w.is_finite() || library_w < NARROW_COLLAPSE_W {
+            return (panes, 0.);
+        }
+        // In a split view, both halves give up their part.
+        make_room_beside(panes, library_w * (1. - beside / window_w))
+    }
+}
+
+/// Fits the panes of the library into `available_w`, so that nothing is cut off: the item pane
+/// gets narrower, then the sidebar. The item pane is hidden before it is too narrow to read.
+/// Also returns the width that the panes gave up.
+fn make_room_beside(
+    mut panes: ResponsiveLibraryPanes,
+    available_w: f32,
+) -> (ResponsiveLibraryPanes, f32) {
+    const MIN_CENTER_W: f32 = 280.;
+    const MIN_SIDEBAR_W: f32 = 170.;
+    const COMFORTABLE_INSPECTOR_W: f32 = 320.;
+    const MIN_INSPECTOR_W: f32 = 280.;
+    const GAP: f32 = 12.;
+    let sides = |p: &ResponsiveLibraryPanes| {
+        let left = if p.left_open { p.sidebar_w + GAP } else { 0. };
+        let right = if p.right_open {
+            p.inspector_w + GAP
+        } else {
+            0.
+        };
+        GAP + left + right
+    };
+    let missing = |p: &ResponsiveLibraryPanes| (sides(p) + MIN_CENTER_W - available_w).max(0.);
+    let shrink = |width: f32, min: f32, by: f32| width - by.min((width - min).max(0.));
+
+    let before = sides(&panes);
+    panes.center_min_w = panes.center_min_w.min(MIN_CENTER_W);
+    if panes.right_open {
+        let sidebar_w = panes.sidebar_w;
+        panes.inspector_w = shrink(panes.inspector_w, COMFORTABLE_INSPECTOR_W, missing(&panes));
+        if panes.left_open {
+            panes.sidebar_w = shrink(sidebar_w, MIN_SIDEBAR_W, missing(&panes));
+        }
+        panes.inspector_w = shrink(panes.inspector_w, MIN_INSPECTOR_W, missing(&panes));
+        if missing(&panes) > 0.5 {
+            panes.right_open = false;
+            panes.sidebar_w = sidebar_w;
+        }
+    }
+    if panes.left_open {
+        panes.sidebar_w = shrink(panes.sidebar_w, MIN_SIDEBAR_W, missing(&panes));
+    }
+    let given = before - sides(&panes);
+    (panes, given)
+}
+
 /// Clamp effective sidebar/inspector visibility and widths at narrower viewport widths (`< 1050px`)
 /// so the center item list never clips its toolbar or card action buttons, while leaving full
 /// desktop layouts (`>= 1050px`) completely untouched.
@@ -7425,6 +7506,44 @@ fn next_pane_slot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panes_make_room_for_the_chat_without_cutting_anything_off() {
+        let full = || compute_responsive_library_panes(1400.0, true, true, 240.0, 390.0);
+        // The usual chat width: nothing changes.
+        let (usual, given) = make_room_beside(full(), 1400.0 - 368.0);
+        assert_eq!(
+            (usual.sidebar_w, usual.inspector_w, given),
+            (240.0, 390.0, 0.0)
+        );
+        for chat in [368.0_f32, 450.0, 520.0, 598.0, 648.0] {
+            for window in [1100.0_f32, 1280.0, 1400.0, 1900.0] {
+                let available = window - chat;
+                let (p, given) = make_room_beside(full(), available);
+                let right = if p.right_open {
+                    p.inspector_w + 12.0
+                } else {
+                    0.0
+                };
+                let center = available - 12.0 - (p.sidebar_w + 12.0) - right;
+                // In a tiny window, the list takes what the narrowest sidebar leaves.
+                let tiny = !p.right_open && p.sidebar_w == 170.0;
+                assert!(
+                    center >= 279.5 || (tiny && center > 250.0),
+                    "window {window}, chat {chat}: {center}"
+                );
+                assert!(p.left_open && p.sidebar_w >= 170.0 && p.sidebar_w <= 240.0);
+                assert!(p.inspector_w >= 280.0 && given >= 0.0);
+            }
+        }
+        // As in a 1400 px window with a wide chat: narrower, and still there.
+        let (wide, given) = make_room_beside(full(), 1400.0 - 598.0);
+        assert!(wide.right_open && wide.sidebar_w == 170.0);
+        assert!((wide.inspector_w - 316.0).abs() < 0.01 && (given - 144.0).abs() < 0.01);
+        // Too little room for three: the item pane goes, and the sidebar keeps its width.
+        let (tight, _) = make_room_beside(full(), 1100.0 - 560.0);
+        assert!(!tight.right_open && tight.sidebar_w == 236.0);
+    }
 
     #[test]
     fn responsive_library_panes_preserves_desktop_and_protects_narrow_center_list() {

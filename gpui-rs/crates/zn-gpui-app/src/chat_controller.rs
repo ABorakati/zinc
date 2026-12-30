@@ -164,7 +164,10 @@ fn friendly_tool_label(raw: &str, tools: &KnownTools) -> String {
             words
         }),
         // An assistant's own tools may be named by a file path, which says nothing to the user.
-        _ if [":/", ":\\", "/home/", "/Users/"].iter().any(|p| raw.contains(p)) => {
+        _ if [":/", ":\\", "/home/", "/Users/"]
+            .iter()
+            .any(|p| raw.contains(p)) =>
+        {
             "Used its own files".to_owned()
         }
         _ => raw.to_owned(),
@@ -1714,7 +1717,12 @@ fn resolve_citations_on_bg(
         let paper_title = item_titles
             .get(&target.item_key)
             .cloned()
-            .or_else(|| papers.get(&target.item_key).map(|p| p.0.clone()).filter(|title| !title.is_empty()))
+            .or_else(|| {
+                papers
+                    .get(&target.item_key)
+                    .map(|p| p.0.clone())
+                    .filter(|title| !title.is_empty())
+            })
             .unwrap_or_else(|| target.item_key.clone());
         out.insert(
             uri,
@@ -2161,6 +2169,8 @@ pub struct ChatController {
     library_id: u64,
     session_ttl_ms: u64,
     connect_timeout: Duration,
+    /// Connect the assistant that was used last as soon as it is found.
+    resume: bool,
     connect_started_at: Option<std::time::Instant>,
     executor: Arc<dyn LibraryExecutor>,
     adapter_config: ZincAdapterConfig,
@@ -2280,6 +2290,7 @@ impl ChatController {
                 .connect_timeout_ms
                 .map(Duration::from_millis)
                 .unwrap_or(DEFAULT_CONNECT_TIMEOUT),
+            resume: false,
             connect_started_at: None,
             executor: config.executor,
             adapter_config,
@@ -2679,6 +2690,7 @@ impl ChatController {
             st.agent_labels = labels;
         }
         self.dirty = true;
+        self.try_resume();
     }
 
     fn sync_bridge_flags(&self) {
@@ -2838,6 +2850,7 @@ impl ChatController {
                 self.needs_paragraph_break = false;
                 self.status_banner = None;
                 self.dirty = true;
+                self.try_resume();
             }
             ChatSidebarEvent::SetEnabled { enabled } => self.set_enabled(enabled),
             ChatSidebarEvent::SetCustomAgent {
@@ -2887,6 +2900,7 @@ impl ChatController {
                     self.sync_trust_for_selected_agent();
                     self.persist_prefs();
                     self.dirty = true;
+                    self.try_resume();
                 }
             }
             ChatSidebarEvent::SelectModel { agent_id, model_id } => {
@@ -2986,9 +3000,11 @@ impl ChatController {
                 self.dirty = true;
             }
             ChatSidebarEvent::ConnectAgent { agent_id } => {
+                self.resume = true;
                 self.start_connect(agent_id);
             }
             ChatSidebarEvent::DisconnectAgent => {
+                self.resume = false;
                 self.disconnect_agent_only("disconnected by user");
             }
             ChatSidebarEvent::SetIncludeSelectionContext { include } => {
@@ -3120,6 +3136,31 @@ impl ChatController {
             ChatSidebarEvent::CloseSidebar => {
                 self.pending_actions.push(HostAction::CloseSidebar);
             }
+        }
+    }
+
+    /// The chat opened: connects the assistant that was used last, so that nobody has to pick it
+    /// again. Waits for the search for assistants, if that still runs.
+    pub fn resume_last_assistant(&mut self) {
+        self.resume = true;
+        self.try_resume();
+    }
+
+    fn try_resume(&mut self) {
+        // A chat about chosen papers starts with its first question: the choice can still change.
+        if !self.resume
+            || !self.enabled
+            || self.worker.is_some()
+            || self.scope_mode != ChatScopeMode::WholeLibrary
+            || !matches!(self.connection, AgentConnectionState::Disconnected)
+        {
+            return;
+        }
+        if let Some(id) = self.selected_agent_id.clone()
+            && self.acknowledged_agents.contains(&id)
+            && self.commands.contains_key(&id)
+        {
+            self.start_connect(id);
         }
     }
 
@@ -3387,7 +3428,9 @@ impl ChatController {
             if msg.role != ChatRole::Assistant {
                 continue;
             }
-            for canon in zn_chat_ui::rich_markdown::collect_markdown_citation_uris(&msg.markdown, &trusted) {
+            for canon in
+                zn_chat_ui::rich_markdown::collect_markdown_citation_uris(&msg.markdown, &trusted)
+            {
                 if !self.citation_previews.contains_key(&canon) && !uris.contains(&canon) {
                     uris.push(canon);
                 }
@@ -3984,6 +4027,8 @@ impl ChatController {
                     };
                 }
                 self.sync_bridge_flags();
+                // The one to connect the next time.
+                self.persist_prefs();
                 self.send_pending();
                 self.dirty = true;
             }
@@ -4673,6 +4718,35 @@ mod tests {
     }
 
     #[test]
+    fn the_last_assistant_connects_by_itself_once_it_was_accepted() {
+        let db = seed_db();
+        let ws = temp_workspace("resume");
+        let mut ctrl = make_ctrl(true, db, &ws);
+        let connecting = |c: &ChatController| {
+            matches!(
+                c.connection,
+                AgentConnectionState::Connecting | AgentConnectionState::Connected { .. }
+            )
+        };
+        ack(&mut ctrl);
+        ctrl.refresh_agents();
+        assert!(!connecting(&ctrl), "nothing starts before the chat opens");
+        ctrl.handle_event(make_env(ChatSidebarEvent::RevokeTrustWarning));
+        ctrl.resume_last_assistant();
+        assert!(!connecting(&ctrl), "the notice was not accepted");
+        ack(&mut ctrl);
+        ctrl.resume_last_assistant();
+        assert!(connecting(&ctrl), "opening the chat connects");
+        ctrl.handle_event(make_env(ChatSidebarEvent::NewChat));
+        assert!(connecting(&ctrl), "a new chat connects again");
+        ctrl.handle_event(make_env(ChatSidebarEvent::DisconnectAgent));
+        ctrl.refresh_agents();
+        assert!(!connecting(&ctrl), "the user disconnected it");
+        ctrl.shutdown();
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
     fn chat_uses_the_whole_library_and_shows_work_from_the_moment_of_sending() {
         let db = seed_db();
         let ws = temp_workspace("whole-library");
@@ -5060,7 +5134,11 @@ mod tests {
     fn tool_labels_hide_file_paths() {
         let tools = KnownTools::new(Arc::new(ServerTools::new()));
         let label = |raw: &str| friendly_tool_label(raw, &tools);
-        for raw in ["File /C:/Users/me/.cache/a.txt", r"Read C:\Users\me\a.txt", "File /home/me/a.txt"] {
+        for raw in [
+            "File /C:/Users/me/.cache/a.txt",
+            r"Read C:\Users\me\a.txt",
+            "File /home/me/a.txt",
+        ] {
             assert_eq!(label(raw), "Used its own files");
         }
         for raw in [
