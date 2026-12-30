@@ -202,6 +202,7 @@ fn each_kind_of_child_has_its_own_entries(cx: &mut TestAppContext) {
             (show.as_str(), on_disk),
             ("Copy Link", true),
             ("Rename File…", on_disk),
+            ("Edit Title…", true),
             ("Rename from Metadata", on_disk),
             ("Move into Zinc", on_disk),
             ("Move to Trash", true),
@@ -209,7 +210,8 @@ fn each_kind_of_child_has_its_own_entries(cx: &mut TestAppContext) {
     };
     assert_eq!(usable(&r.menu_of("ATTPDF01")), file(true));
     assert_eq!(usable(&r.menu_of("ATTGONE1")), file(false));
-    assert_eq!(usable(&r.menu_of("ATTLINK1")), [("Open", true), ("Copy Link", true), ("Move to Trash", true)]);
+    let link = [("Open", true), ("Copy Link", true), ("Edit Title…", true), ("Move to Trash", true)];
+    assert_eq!(usable(&r.menu_of("ATTLINK1")), link);
     assert_eq!(usable(&r.menu_of("NOTE0001")), [("Copy Link", true), ("Move to Trash", true)]);
 }
 
@@ -281,6 +283,18 @@ fn rename_file_asks_with_the_current_name(cx: &mut TestAppContext) {
             assert_eq!(Some(current_name.as_str()), std::path::Path::new(&path).file_name().and_then(|n| n.to_str()));
         }
         other => panic!("{other:?}"),
+    }
+}
+
+#[gpui::test]
+fn without_a_title_an_attachment_gets_its_file_name_or_address(cx: &mut TestAppContext) {
+    let mut r = rig(cx, ViewMode::Table);
+    for (key, name) in [("ATTPDF01", "paper.pdf"), ("ATTGONE1", "gone.pdf"), ("ATTLINK1", "https://example.org/page")] {
+        let data = serde_json::json!({ "itemType": "attachment", "parentItem": ITEM });
+        change_library(&r, &format!("UPDATE items SET data = '{data}' WHERE key = '{key}'"));
+        r.state.update(r.cx, |s, cx| s.save_attachment_title(key, "  ", cx));
+        let children = r.cx.read(|cx| r.state.read(cx).item_children[ITEM].clone());
+        assert_eq!(children.iter().find(|c| c.key == key).expect(key).title, name);
     }
 }
 
@@ -503,7 +517,8 @@ fn a_file_that_zinc_leaves_alone_can_be_opened_but_not_renamed(cx: &mut TestAppC
 fn an_attachment_without_an_address_or_a_file_says_so(cx: &mut TestAppContext) {
     let mut r = rig(cx, ViewMode::Table);
     change_library(&r, "UPDATE attachments SET url = '  ' WHERE item_key = 'ATTLINK1'");
-    assert_eq!(usable(&r.menu_of("ATTLINK1")), [("Open", false), ("Copy Link", true), ("Move to Trash", true)]);
+    let link = [("Open", false), ("Copy Link", true), ("Edit Title…", true), ("Move to Trash", true)];
+    assert_eq!(usable(&r.menu_of("ATTLINK1")), link);
 
     // The file went away while the menu was open.
     r.state.update(r.cx, |s, cx| {

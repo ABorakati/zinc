@@ -889,6 +889,8 @@ pub enum MenuAction {
     RenameAttachmentFromMetadata(Vec<String>),
     /// "Rename File…": ask for a name, then rename the files in place.
     RenameAttachmentFile(Vec<String>),
+    /// "Edit Title…": ask for the title of an attachment. Its file keeps its name.
+    EditAttachmentTitle(String),
     /// "Show File": open the folder holding the attachment's file.
     ShowAttachmentFile(Vec<String>),
     /// Move (or copy) attachment files into a folder, as linked files.
@@ -1200,6 +1202,11 @@ pub enum ActiveDialog {
     IntegrationDialog(zn_engine_ctl::PendingIntegrationDialog),
     ReferenceUpdates,
     DocumentScanner,
+    /// "Edit Title…" of an attachment.
+    EditAttachmentTitle {
+        key: String,
+        current_title: String,
+    },
     /// Cross-platform in-app modal to rename one attachment file in place.
     RenameAttachmentFile {
         keys: Vec<String>,

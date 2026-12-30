@@ -6,6 +6,10 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Added
+
+- **Give a file a title (@alberti42):** right-click a file and choose **Edit Title…**. Many files are only called "PDF", and now you can tell the article from its supplement. The file keeps its name.
+
 ### Changed
 
 - **Less memory:** Zinc keeps the previews it prepared in much less memory, and reserves less for drawing PDFs. On Linux it also returns memory that it no longer needs. Previews appear as quickly as before.

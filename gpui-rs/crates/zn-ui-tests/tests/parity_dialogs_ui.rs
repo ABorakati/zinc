@@ -193,6 +193,39 @@ fn zotmoov_rename_attachment_modal_renames_file_cross_platform(cx: &mut TestAppC
 }
 
 #[gpui::test]
+fn edit_title_changes_the_title_and_not_the_file(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("edit-title").expect("fixture");
+    let path = seed_parent_and_attachment(&fixture, "original.pdf");
+    let (state, _env) = open_state_with_fixture(cx, &fixture);
+    let st = state.clone();
+    let (overlay, vcx) = cx.add_window_view(move |_, cx| OverlayHostView::new(st, cx));
+    let title = |vcx: &mut VisualTestContext| {
+        state.read_with(vcx, |s, _| {
+            let detail = zn_db::db::items::get_item_detail(s.db(), ATT).expect("read").expect("the attachment");
+            detail.data["title"].as_str().expect("a title").to_owned()
+        })
+    };
+
+    state.update(vcx, |s, cx| s.run_menu_action(MenuAction::EditAttachmentTitle(ATT.to_owned()), cx));
+    draw_view(vcx, &overlay, 1024., 760.);
+    assert!(vcx.debug_bounds("dialog-edit-attachment-title").is_some());
+    // The dialog starts with the title of now, and the new text goes behind it.
+    vcx.simulate_keystrokes("end");
+    vcx.simulate_input(" (supplement)");
+    draw_view(vcx, &overlay, 1024., 760.);
+    click_selector(vcx, &overlay, "dialog-confirm-btn", 1024., 760.);
+    vcx.run_until_parked();
+
+    assert!(vcx.read(|cx| state.read(cx).open_dialog.is_none()));
+    assert_eq!(title(vcx), "original.pdf (supplement)");
+    assert!(path.exists(), "the file keeps its name");
+    assert_eq!(attachment_row(&fixture, ATT).1, path.to_string_lossy());
+
+    state.update(vcx, |s, cx| s.undo(cx));
+    assert_eq!(title(vcx), "original.pdf");
+}
+
+#[gpui::test]
 fn zotmoov_move_and_convert_confirmation_modals_work_via_overlay_host(cx: &mut TestAppContext) {
     let fixture = TempLibraryFixture::empty("parity-move-convert-modal").expect("fixture");
     let orig_path = seed_parent_and_attachment(&fixture, "paper.pdf");

@@ -4,13 +4,14 @@
 use std::path::Path;
 
 use gpui::Context;
-use zn_db::db::items::{ChildSummary, ItemSummary};
+use serde_json::Value;
+use zn_db::db::items::{ChildSummary, ItemSummary, get_item_detail};
 use zn_ui_theme::is_web_snapshot_content_type;
 
 use super::AppState;
 use super::menus_extra::ExtraAction;
 use crate::attachment_kind::{AttachmentKind, classify_attachment};
-use crate::types::{LibraryView, MenuAction, PdfOpenWith, PopupMenuItem, ToastKind};
+use crate::types::{ActiveDialog, LibraryView, MenuAction, PdfOpenWith, PopupMenuItem, ToastKind};
 
 pub const CHILD_MENU_W: f32 = 236.;
 
@@ -50,6 +51,10 @@ impl AppState {
                 let open = url.filter(|url| !url.trim().is_empty()).map_or(MenuAction::Noop, |url| MenuAction::Extra(ExtraAction::OpenUrl(url)));
                 menu.push(entry("Open", "external-link", matches!(open, MenuAction::Noop), open));
                 self.push_copy_link(&mut menu, &child.key, in_trash);
+                if !in_trash {
+                    menu.push(PopupMenuItem::Separator);
+                    self.push_edit_title(&mut menu, &child.key);
+                }
             } else {
                 self.push_file_entries(&mut menu, parent_key, tab_title, child, path.as_deref(), in_trash);
             }
@@ -130,15 +135,21 @@ impl AppState {
             ));
         }
         self.push_copy_link(menu, &child.key, in_trash);
-        if desktop && !in_trash {
-            let disabled = !on_disk || !self.can_change_file(&child.key);
-            menu.push(PopupMenuItem::Separator);
+        if in_trash {
+            return;
+        }
+        menu.push(PopupMenuItem::Separator);
+        let disabled = !on_disk || !self.can_change_file(&child.key);
+        if desktop {
             menu.push(entry(
                 "Rename File…",
                 "edit",
                 disabled,
                 MenuAction::RenameAttachmentFile(keys.clone()),
             ));
+        }
+        self.push_edit_title(menu, &child.key);
+        if desktop {
             menu.push(entry(
                 "Rename from Metadata",
                 "file-pen",
@@ -149,6 +160,33 @@ impl AppState {
                 menu.push(entry("Move into Zinc", "file-input", disabled, MenuAction::ConvertAttachmentToStored(keys)));
             }
         }
+    }
+
+    fn push_edit_title(&self, menu: &mut Vec<PopupMenuItem>, key: &str) {
+        let read_only = self.is_active_library_readonly();
+        menu.push(entry("Edit Title…", "type", read_only, MenuAction::EditAttachmentTitle(key.to_owned())));
+    }
+
+    pub(super) fn open_attachment_title_dialog(&mut self, key: String, cx: &mut Context<Self>) {
+        if !self.guard_writable(cx) {
+            return;
+        }
+        let detail = get_item_detail(&*self.db, &key).ok().flatten();
+        let title = detail.as_ref().and_then(|detail| detail.data.get("title")).and_then(Value::as_str);
+        let current_title = title.unwrap_or_default().to_owned();
+        self.open_dialog = Some(ActiveDialog::EditAttachmentTitle { key, current_title });
+        cx.notify();
+    }
+
+    /// Saves the title of an attachment. Without one, it gets the name of its file or its address, like a new one.
+    pub fn save_attachment_title(&mut self, key: &str, title: &str, cx: &mut Context<Self>) {
+        let mut title = title.trim().to_owned();
+        if title.is_empty() {
+            let (path, url) = self.resolve_attachment_path_and_url(key);
+            let name = path.and_then(|path| Some(Path::new(&path).file_name()?.to_string_lossy().into_owned()));
+            title = name.or(url).unwrap_or_default();
+        }
+        self.patch_item_field(key, "title", Value::String(title), cx);
     }
 
     /// Whether Zinc can rename or move the file of an attachment. It leaves the files of groups alone, and those that it

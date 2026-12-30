@@ -75,13 +75,14 @@ On a child row:
   - **Show in Finder** shows the file in its folder. On Windows the entry is **Show in Explorer**, on Linux **Show in Files**.
   - **Copy Link** copies a [link](#links-to-papers) that opens this file. The link of a web link or a note shows it in the item pane.
   - **Rename File…** shows the name of the file, so that you can change it.
+  - **Edit Title…** changes the title that Zinc shows for the attachment. The file keeps its name. If you clear the title, the attachment gets the name of its file.
   - **Rename from Metadata** names the file after its item.
   - **Move into Zinc** is there for a linked file, and moves it into Zinc's own storage.
   - **Move to Trash** removes only this attachment or note. The item stays.
 
-  A web link has only **Open**, **Copy Link** and **Move to Trash**, and a note only **Copy Link** and **Move to Trash**.
+  A web link has only **Open**, **Copy Link**, **Edit Title…** and **Move to Trash**, and a note only **Copy Link** and **Move to Trash**.
 
-  When the file of an attachment is not on this computer, the entries that need it are grey. **Open** still works for a saved web page: it opens its web address. In a read-only library, the entries that rename, move or delete are grey.
+  When the file of an attachment is not on this computer, the entries that need it are grey. **Open** still works for a saved web page: it opens its web address. In a read-only library, the entries that rename, change the title, move or delete are grey.
 
   In the Trash, the last entry is **Delete Permanently…**, and the entries that rename or move a file are not there. The browser version cannot rename or move files, or open them in another app, so it does not have these entries.
 
@@ -142,7 +143,7 @@ Right-click an item (or a selection) for the menu — nested entries such as **A
 - **Mark as Read** and **Mark as Unread**;
 - **Show in collection…**, **Add to collection** (prepends up to 5 **Recently Used** collections with full folder paths), **Relate Items** / **Unrelate Items** (with two or more items selected), **Copy DOI**, **Copy Link** (see [Links to papers](#links-to-papers));
 - **Show in My Publications** or **Remove from My Publications**;
-- entries for adding notes and attachments, **Duplicate Item**, **Merge Items…** (with two or more items selected), **Copy Bibliography**, **Copy Citation**, **Retrieve Metadata for PDF**, **Create Parent Item…** and **Rename File from Parent Metadata** where they apply;
+- entries for adding notes and attachments, **Duplicate Item**, **Merge Items…** (with two or more items selected), **Copy Bibliography**, **Copy Citation**, **Retrieve Metadata for PDF**, **Create Parent Item…**, **Rename File from Parent Metadata** and **Edit Title…** (for a file that lies directly in a collection) where they apply;
 - **Move to Trash**.
 
 ### Links to papers
