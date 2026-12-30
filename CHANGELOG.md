@@ -28,6 +28,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Files that nobody uploaded no longer count as failed (#102, @alberti42):** when an entry on zotero.org names a file that was never uploaded there, Zinc does not ask for it any more. Before, the message after each sync said that it could not be synced.
 - **Double-click in text fields (#116, @MDrueke):** a double-click on a word in the search box, or in any other text field, now selects the word, and a triple-click selects the whole line. Before, both only moved the cursor.
 - **No more thin line through the text of a PDF:** at some zoom levels, a line one pixel high or wide could cut through the letters where two parts of an enlarged page meet.
+- **Screen readers on Linux know where Zinc is:** under X11, Zinc did not tell accessibility tools where its window was, so they could not click its buttons or point at them.
 
 ## [0.9.6] - 2026-12-30
 

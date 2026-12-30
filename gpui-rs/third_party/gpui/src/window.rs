@@ -2128,6 +2128,8 @@ impl Window {
                     })
                 },
             });
+            // Zinc: nothing else tells the adapter where the window is until it moves or resizes.
+            platform_window.a11y_update_window_bounds();
 
             // A11y can be activated at any time, and so we cannot compute a
             // correct `TreeUpdate` on-demand. When this happens, we return a
@@ -3481,6 +3483,7 @@ impl Window {
                 layout_engine.clear_layout_cache();
             }
         }
+        self.platform_window.a11y_update_window_bounds();
         self.viewport_size = self.platform_window.content_size();
         cx.sync_window_update_display(self);
         self.mouse_position = self.platform_window.mouse_position();
