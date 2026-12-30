@@ -71,8 +71,9 @@ The Word add-in and the Word MCP server are Windows only.
 
 AI Chat is in the desktop app only and stays off until you turn it on.
 
-- **Not installed.** Install Claude Code, Codex or Antigravity and sign in with it first, then click **Refresh assistants** in **Chat settings**.
-- **Needs an add-on.** Click **Install add-on** next to Claude Code or Codex to see the exact files, sizes and folder before downloading, or click **Set up by hand**.
+- **No assistant, or one is missing.** Click **Add assistant…** to install one from the list, or click **Refresh assistants** in **Chat settings** after you install one yourself.
+- **Not signed in.** Pick one of the sign-in choices that the chat shows in place of the message box.
+- **Needs an add-on.** Click **Set up** next to Claude Code or Codex to see the exact files, sizes and folder before downloading, or click **Set up by hand**.
 - **Usage limit reached.** The limit comes from the assistant's provider under your account. Wait until it resets or switch assistants. See [AI Chat](ai-chat.md).
 
 ## Updates are not offered

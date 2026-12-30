@@ -1,6 +1,6 @@
 # AI Chat
 
-AI Chat is an optional sidebar in Zinc's desktop app. It answers questions about your library, with links straight to the passages, figures, tables and notes it cites, and can make changes that you approve. It is off until you turn it on.
+AI Chat is an optional sidebar in Zinc's desktop app. It answers questions about your library, with links straight to the passages, figures, tables and notes it cites, and can do what outside assistants do over [MCP](mcp.md), with your approval for every change. It is off until you turn it on.
 
 AI Chat is only in the desktop app (Windows, Linux and macOS), not in the browser edition. If you want an external assistant to connect to your library when Zinc is closed, use [MCP for AI agents](mcp.md) or the [command line](command-line.md) instead.
 
@@ -75,16 +75,22 @@ The message box shows what goes along with your question. Click the **x** on an 
 
 Answers include inline citation links to exact lines, figures, tables, pages and notes in your library.
 
-Answers can also contain:
+- **Hover** a citation link to preview the quoted text or caption directly from Zinc's copy of the paper.
+- **Click** a citation link to jump to that line, figure or table in the PDF reader or Reading view.
+
+## Formulas, diagrams and interactive answers
+
+Besides text, an answer can contain:
 
 - **Diagrams** such as flowcharts and timelines. Move the mouse over one to open it larger or to copy its source.
 - **Formulas**, drawn in the text or on their own line. Copying one gives you its LaTeX.
-- **Tables, charts, cards of your papers and choices.** Click a column heading to sort a table. Picking a choice only puts text in the message box; you send it yourself.
+- **Tables, charts, cards of your papers and choices.** Click a column heading to sort a table. Use the copy button to copy the data of a table or chart. Picking a choice only puts text in the message box; you send it yourself.
 
 Ask for one, for example "draw the study design as a flowchart".
 
-- **Hover** a citation link to preview the quoted text or caption directly from Zinc's copy of the paper.
-- **Click** a citation link to jump to that line, figure or table in the PDF reader or Reading view.
+![An AI Chat answer with a formula, a flowchart and a chart](../screenshots/ai-chat-rich-light.png)
+
+![An AI Chat answer with a sortable table of papers and choices to pick from](../screenshots/ai-chat-cards-light.png)
 
 ## Ask AI in the reader
 
@@ -103,6 +109,8 @@ You can ask for changes, such as "add the tag *reviewed* to these papers" or "sa
 - **Allow all** appears when several changes wait and none of them removes or replaces something.
 
 Nothing changes in your library until you allow it. To stop the assistant from asking for changes at all, turn off **Allow suggested edits** in **Chat settings**, or click the pencil in the message box.
+
+![A change suggested in AI Chat, waiting for Allow or Don't allow](../screenshots/ai-chat-approve-light.png)
 
 In a chat limited to some papers, changes are suggested as edits that you **Approve** or **Reject**. If a paper changed in the meantime, Zinc offers **Review again** instead of overwriting your edit.
 

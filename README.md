@@ -29,7 +29,7 @@
 
 ![The library window in cards view, with collections on the left and the item pane on the right](docs/screenshots/library-cards-light.png)
 
-Everything in the screenshots on this page comes from a demo library of well-known public papers, made only for these pictures.
+Everything in the screenshots on this page comes from a demo library of well-known public papers, made only for these pictures. The article in the AI Chat pictures is made up.
 
 ## Why Zinc
 
@@ -126,6 +126,7 @@ Zinc keeps a Zotero-format library (items, collections, tags, notes, annotations
 - **Organise collections your way**: give each collection a **colour** and an **icon** (book, star, flask, microscope and more), **pin** favourites to the top, and **group collections into your own named sections**, or group them by colour.
 - **Semantic & Hybrid search (Zotero `#6012` compatible)**: search by meaning even with zero overlapping keywords, find similar papers locally in the Item Pane (**Similar**), import existing Zotero `embeddings.sqlite` vectors without re-indexing, and run optional local AI embeddings asynchronously off the UI thread on the graphics card across Windows, macOS, and Linux (falling back to the processor automatically). Toggleable on/off (on by default) at the top of **Settings > General**.
 - **Quick search, structured syntax & nested Advanced Search**: quick search across title/creator/year, all fields, full text (jumping straight to the exact matching PDF and page), or Semantic & Hybrid — with structured shorthands (`by:`, `after:`, `before:`, `tag:`, boolean operators), accent- and typographic-insensitive matching, and redesigned Advanced Search with nested `ALL`/`ANY` groups and result levels (Top-Level Items, Attachments, Annotations, Notes).
+- **Links and previews**: a `zinc://` link in your notes or another program selects an item or opens its PDF at a page or highlight. Preview two pages side by side, drop a file on an item to attach it, and drag sidebar headings into your own order.
 - **Batch editing, auto-suggest & discovery**: inline frequency-ranked auto-suggest for authors, journals, publishers, and places; multi-item batch metadata editing; **Cited By** and **Related** discovery alongside local **Similar** papers in the Item Pane; **View on PubMed** / **View on PMC** quick links; Recently Used collections; multi-item Relate/Unrelate; coloured tags, duplicate detection and merging, trash, and **My Publications**.
 
 ### PDF reader
@@ -147,15 +148,16 @@ Zinc keeps a Zotero-format library (items, collections, tags, notes, annotations
 
 Optional and off by default. Turn it on during first setup or in **Settings > Integrations** (desktop app only).
 
-- **Your whole library**: ask about all your papers, notes and tags, or limit a chat to some of them.
-- **Your own assistant**: use Claude Code, Codex, Antigravity or one you install from a searchable list, with your own account.
+- **Your whole library**: it searches all your papers and notes by default and can use the same library tools as outside assistants. You can limit a chat to some papers.
+- **Your own assistant**: use Claude Code, Codex, Antigravity or another assistant. Install one from a searchable list and sign in from the chat.
+- **Formulas, diagrams and interactive answers**: LaTeX formulas, Mermaid diagrams, sortable tables, charts, paper cards and choices to pick from.
 - **Linked answers**: citations open the exact line, figure or table in the reader.
 - **Add what matters**: selected papers, the open PDF and highlighted text go along with your question. Drag in papers, or attach files and images.
 - **Changes with your approval**: ask it to tag, edit, sort or write notes. Nothing changes until you click **Allow**. See [AI Chat](docs/user-guide/ai-chat.md).
 
 ### Notes and web
 
-- A rich note editor (child notes and standalone notes), a dedicated **full-screen note editor & reader tab** (with Edit, Read, and Source modes), and "add note from annotations".
+- A rich note editor (child notes and standalone notes), a dedicated **full-screen note editor & reader tab** (with Edit, Read, and Source modes), and "add note from annotations". Type or paste a web address or `zinc://` link into a note, and one click opens it.
 - A **simplified Card-view `+` New Tab page (`Ctrl+T`)** with full library search options, scope filters (`All`, `PDFs & Docs`, `Notes`), grouping and sorting; **2-pane vertical or horizontal Split Tab View** (drag any tab to the edge or use the tab menu); **movable Library tab**, tab pinning, multiple Library tabs, **Multi-Window (`Ctrl+N`)**, reopen closed tabs (`Ctrl+Shift+T`), searchable **Tabs Switcher (`Ctrl+;`)**, and **Global Undo/Redo (`Ctrl+Z` / `Ctrl+Y`)**.
 - Saved web pages and EPUB books open in tabs.
 
@@ -195,7 +197,8 @@ Built in, no plugin to install:
 ### Around the app
 
 - **Existing Zotero plugins & tools**: listens on Zotero's own ports (`23119` for the official Zotero Connector, Better BibTeX and Zotero's Local Web API v3 with read/write and synced `/settings` support; `23116` for the official LibreOffice Zotero plugin and WordCraft), with automatic port takeover when Zotero closes and an optional **Background daemon** / **System tray** + start-at-login mode across Windows, Linux and macOS ([Existing Zotero plugins & tools](docs/user-guide/zotero-plugins.md)).
-- **Plugins in a sandbox**: install a plugin from a file in Settings > Plugins, switch it on or off, or remove it. Each plugin runs in its own sandbox and can only do what you allowed when you installed it. Plugins can also add **Plugin Columns** to the Classic table and, when permitted, rename attachment files (leaving Zotero's own folder untouched).
+- **Plugins in a sandbox**: install a plugin from a file in Settings > Plugins, switch it on or off, or remove it. Each plugin runs in its own sandbox and can only do what you allowed when you installed it. Plugins can also add **Plugin Columns** to the Classic table and, when permitted, rename attachment files (leaving Zotero's own folder untouched). A plugin that may read the reader can react to text you select in a PDF.
+- **Undo in text boxes**: `Ctrl+Z` (`Cmd+Z` on a Mac) takes back your last change while you type.
 - **Hide and minimise shortcuts**: on Windows and Linux, `Ctrl+H` minimises all Zinc windows and `Ctrl+M` the current window; on macOS, `Cmd+H` hides Zinc, `Option+Cmd+H` hides other apps and `Cmd+M` minimises the window.
 - **Word add-in** with a sidebar and its own MCP server.
 - **Browser connector & Zinc Web extension**: the official Zotero Connector works on port 23119, and the unified **Zinc Web** extension (Chrome, Edge, Brave, Vivaldi and Firefox on Windows, Linux and macOS) saves with the app closed via the bundled, auto-updating `zinc-host` native-messaging host, offers **Open in Zinc** and **Open in Web**, and runs a standalone offline WASM library in a browser tab.
@@ -209,6 +212,10 @@ Built in, no plugin to install:
 | --- | --- |
 | ![Library, dark theme](docs/screenshots/library-cards-dark.png) | ![Classic table view](docs/screenshots/classic-table-dark.png) |
 | Cards view, dark theme | Classic table, grouped by year |
+| ![An AI Chat answer with a formula, a flowchart and a chart](docs/screenshots/ai-chat-rich-light.png) | ![The same answer in the dark theme](docs/screenshots/ai-chat-rich-dark.png) |
+| AI Chat: a formula, a flowchart and a chart, with links to the paper | The same, dark theme |
+| ![An AI Chat answer with a sortable table and choices](docs/screenshots/ai-chat-cards-light.png) | ![A change waiting for approval in AI Chat](docs/screenshots/ai-chat-approve-light.png) |
+| AI Chat: a table to sort, and choices for the next question | Nothing changes in the library until you click **Allow** |
 | ![PDF reader with annotations, light](docs/screenshots/pdf-reader-annotations-light.png) | ![PDF reader with annotations, dark](docs/screenshots/pdf-reader-annotations-dark.png) |
 | PDF reader with the annotations panel | The same, dark page tint |
 | ![Reading view showing a table](docs/screenshots/reading-view-table.png) | ![Reader settings](docs/screenshots/settings-reader-dark.png) |
@@ -362,7 +369,7 @@ Full benchmarks, API examples, and parity documentation live in **[ABorakati/cit
 | macOS and Linux | ✅ | ⚠️ | Linux x86-64 (AppImage and tarball) and macOS (Apple Silicon `.pkg`/`.zip`). Auto-update, `zinc-host` native messaging, LibreOffice/WordCraft, Zotero Connector, Local Web API v3 and background daemon / system tray work on all three platforms; the Microsoft Word COM add-in and built-in Find Full Text sign-in window are Windows only. |
 | Mobile apps | ✅ | ❌ | Unverified for Zotero 10 (a desktop install cannot show it). Sync through zotero.org and use Zotero's own mobile apps. |
 | Local API for other programs | ✅ | ✅ | Zotero 10: read-only Local Web API v3 on port 23119 (off by default). Zinc: serves the same Zotero 10 Local Web API v3 (`/api/users/0/...`, `/api/groups/...`) on port 23119 (on by default, toggle in Settings > Integrations) plus Zinc's own HTTP API on port 23120. |
-| AI Chat & MCP server | ⚠️ | ✅ | Zotero 10 has no built-in AI chat or MCP server, though third-party AI plugins are available. Zinc adds an optional **AI Chat** sidebar (desktop app only, off by default, using your installed Claude Code, Codex or Antigravity) plus **33 built-in MCP tools** (including `add_items`, `find_reference_updates`, `apply_reference_updates`, `manage_notes`, `manage_collections`, `manage_tags`, `export_items`, `import_items`, `pdf_inspect`, `pdf_render_page`, `pdf_annotate`, and `pdf_edit`) and a server in the Word add-in. |
+| AI Chat & MCP server | ⚠️ | ✅ | Zotero 10 has no built-in AI chat or MCP server, though third-party AI plugins are available. Zinc adds an optional **AI Chat** sidebar (desktop app only, off by default) that searches the whole library, asks before each change, and works with Claude Code, Codex, Antigravity or an assistant installed from a list, plus **33 built-in MCP tools** (including `add_items`, `find_reference_updates`, `apply_reference_updates`, `manage_notes`, `manage_collections`, `manage_tags`, `export_items`, `import_items`, `pdf_inspect`, `pdf_render_page`, `pdf_annotate`, and `pdf_edit`) and a server in the Word add-in. |
 | Command line | ❌ | ✅ | `zinc` (optional) runs the same tools from a terminal, with Zinc open or closed. |
 
 ## Install

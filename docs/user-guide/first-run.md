@@ -15,7 +15,7 @@ After that, the setup walks through four optional steps (five in total):
 1. **Library**: import from Zotero or another manager, open an existing Zinc library, or start empty (above).
 2. **Citations**: choose the built-in citation engine (`citeproc-rs`), optional `citeproc-js`, or `Hayagriva` quick preview.
 3. **Connectors**: set up the browser connector, the Microsoft Word add-in (Windows), LibreOffice / WordCraft, and the Citation Manager.
-4. **AI**: turn [AI Chat](ai-chat.md) on or off (off unless you choose it), and optionally add the `zinc` [command](command-line.md) or the AI assistant skill.
+4. **AI**: turn [AI Chat](ai-chat.md) on or off (off unless you choose it), and optionally add the `zinc` [command](command-line.md) or the AI assistant skill. You add an assistant and sign in later, from the chat.
 5. **Sync**: connect a zotero.org account or stay local.
 
 You can skip straight into the library from steps 2 to 4 at any time, and change any of these later in **Settings**.
