@@ -511,7 +511,8 @@ pub struct ZincApp {
     last_observed_right_open: bool,
     last_viewport_narrow: bool,
     narrow_open_pane: Option<PaneSlot>,
-    /// The widest the item pane can be in the window as it was last drawn.
+    /// The widest the sidebar and the item pane can be in the window as it was last drawn.
+    widest_sidebar: f32,
     widest_item_pane: f32,
     /// `AppState::shortcuts_revision` the key bindings were last built for.
     applied_shortcuts_revision: u64,
@@ -1678,6 +1679,7 @@ impl ZincApp {
             last_observed_right_open: initial_right_open,
             last_viewport_narrow: false,
             narrow_open_pane: None,
+            widest_sidebar: SIDEBAR_MIN_W,
             widest_item_pane: ITEM_PANE_MIN_W,
             applied_shortcuts_revision: shortcuts_revision,
             last_reader_sync_key: None,
@@ -2583,7 +2585,7 @@ impl ZincApp {
         let start_w = {
             let st = self.state.read(cx);
             match target {
-                DragTarget::Sidebar => st.sidebar_width,
+                DragTarget::Sidebar => st.sidebar_width.min(self.widest_sidebar),
                 DragTarget::Inspector => st.itempane_width.min(self.widest_item_pane),
                 #[cfg(not(target_arch = "wasm32"))]
                 DragTarget::ChatSidebar => self.chat_sidebar.width,
@@ -2637,8 +2639,9 @@ impl ZincApp {
                 let dx = (f32::from(ev.position.x) - start_x) * sign;
                 match target {
                     DragTarget::Sidebar => {
-                        let next = (start_w + dx).clamp(SIDEBAR_MIN_W, 440.0);
+                        let next = (start_w + dx).clamp(SIDEBAR_MIN_W, self.widest_sidebar);
                         self.state.update(cx, |s, cx| {
+                            let next = chosen_width(s.sidebar_width, next, self.widest_sidebar);
                             if (s.sidebar_width - next).abs() > 0.1 {
                                 s.sidebar_width = next;
                                 cx.notify();
@@ -2648,6 +2651,7 @@ impl ZincApp {
                     DragTarget::Inspector => {
                         let next = (start_w + dx).clamp(ITEM_PANE_MIN_W, self.widest_item_pane);
                         self.state.update(cx, |s, cx| {
+                            let next = chosen_width(s.itempane_width, next, self.widest_item_pane);
                             if (s.itempane_width - next).abs() > 0.1 {
                                 s.itempane_width = next;
                                 cx.notify();
@@ -5000,9 +5004,14 @@ impl ZincApp {
             itempane_w,
             self.narrow_open_pane,
         );
+        let before_chat = responsive;
         let (responsive, given) =
             self.make_room_for_chat(responsive, library_viewport_w, viewport_w);
-        let beside = self.width_beside_library() - given;
+        // The list knows how wide the panes are drawn, but not that the chat hides one.
+        let narrower = before_chat.sidebar_w - responsive.sidebar_w + before_chat.inspector_w
+            - responsive.inspector_w;
+        let hidden = given - narrower;
+        let beside = self.width_beside_library() - hidden;
         self.items_pane
             .update(cx, |pane, _| pane.set_width_beside(beside));
         let eff_left_open = responsive.left_open;
@@ -5161,20 +5170,22 @@ impl ZincApp {
             }
 
             let count = |kind| visible_cols.iter().filter(|c| c.width_kind == kind).count();
-            #[cfg(not(target_arch = "wasm32"))]
-            let chat_w = if self.chat_sidebar.open { self.chat_sidebar.width } else { 0.0 };
-            #[cfg(target_arch = "wasm32")]
-            let chat_w = 0.0;
             let shape = ColumnsShape {
-                window_w: library_viewport_w - chat_w,
+                window_w: library_viewport_w,
                 columns: visible_cols.len(),
                 sidebars: count(ColumnWidthKind::Sidebar),
                 item_panes: count(ColumnWidthKind::Inspector),
             };
-            // The widths the reader chose are kept for a larger window.
-            let eff_sidebar_w = eff_sidebar_w.min(shape.widest_sidebar());
-            self.widest_item_pane = shape.widest_item_pane(eff_sidebar_w);
+            // The widths the reader chose are kept for a larger window. A pane that the chat made narrower cannot be
+            // dragged wider.
+            let widest = |limit: f32, before: f32, now: f32| if now < before { limit.min(now) } else { limit };
+            self.widest_sidebar = widest(shape.widest_sidebar(), before_chat.sidebar_w, eff_sidebar_w);
+            let eff_sidebar_w = eff_sidebar_w.min(self.widest_sidebar);
+            self.widest_item_pane =
+                widest(shape.widest_item_pane(eff_sidebar_w), before_chat.inspector_w, eff_itempane_w);
             let eff_itempane_w = eff_itempane_w.min(self.widest_item_pane);
+            // The list is drawn after this and expects these widths.
+            self.state.update(cx, |st, _| st.drawn_side_widths = Some((eff_sidebar_w, eff_itempane_w)));
 
             let first_is_flush_sidebar =
                 !edit_mode && visible_cols.first().is_some_and(|c| c.is_pure_sidebar);
@@ -7302,8 +7313,15 @@ const NARROW_COLLAPSE_W: f32 = 760.0;
 const LIST_MIN_W: f32 = 320.0;
 const ITEM_PANE_MIN_W: f32 = 260.0;
 const SIDEBAR_MIN_W: f32 = 170.0;
+const SIDEBAR_MAX_W: f32 = 440.0;
 /// The most that the item pane takes of the window.
 const ITEM_PANE_MAX_PART: f32 = 0.6;
+
+/// The width to keep after a divider was dragged to `next`. At the limit of a small window, a larger width chosen
+/// before stays for a larger window.
+fn chosen_width(before: f32, next: f32, widest: f32) -> f32 {
+    if next >= widest { before.max(next) } else { next }
+}
 
 /// The columns that share the window, apart from the AI Chat.
 #[derive(Debug, Clone, Copy)]
@@ -7324,7 +7342,7 @@ impl ColumnsShape {
     /// The widest a sidebar can be: the item pane keeps its least width.
     fn widest_sidebar(&self) -> f32 {
         let room = self.beside_the_list() - ITEM_PANE_MIN_W * self.item_panes as f32;
-        (room / self.sidebars.max(1) as f32).max(SIDEBAR_MIN_W)
+        (room / self.sidebars.max(1) as f32).clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W)
     }
 
     /// The widest the item pane can be: `ITEM_PANE_MAX_PART` of the window, or what the sidebars leave.
@@ -7506,7 +7524,8 @@ fn compute_responsive_library_panes_with_override(
     let mut eff_left = left_open;
     let mut eff_right = right_open;
     let mut eff_sw = sidebar_w;
-    let mut eff_iw = inspector_w;
+    // A width chosen in a larger window should not push the sidebar to its least width.
+    let mut eff_iw = inspector_w.min(viewport_w * ITEM_PANE_MAX_PART);
 
     if eff_left && eff_right {
         let avail_for_sides = (viewport_w - CHROME_OVERHEAD_3COL - MIN_CENTER_W).max(0.0);
@@ -7699,6 +7718,24 @@ mod tests {
             }
         }
         assert!((shape(3000, 1).widest_item_pane(245.0) - 1800.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_wide_item_pane_makes_room_for_the_chat() {
+        let panes = compute_responsive_library_panes(3000.0, true, true, 240.0, 1800.0);
+        let (beside_chat, given) = make_room_beside(panes, 3000.0 - 900.0);
+        assert!(beside_chat.right_open && beside_chat.sidebar_w == 240.0);
+        assert_eq!(beside_chat.inspector_w, 1544.0);
+        assert_eq!(given, 1800.0 - 1544.0, "nothing is hidden");
+    }
+
+    #[test]
+    fn a_width_chosen_in_a_larger_window_is_kept() {
+        assert_eq!(chosen_width(1800.0, 668.0, 668.0), 1800.0, "a click on the divider");
+        assert_eq!(chosen_width(1800.0, 600.0, 668.0), 600.0);
+        assert_eq!(chosen_width(500.0, 668.0, 668.0), 668.0);
+        let chosen = |item_pane| compute_responsive_library_panes(1049.0, true, true, 440.0, item_pane).sidebar_w;
+        assert_eq!(chosen(1800.0), chosen(1049.0 * ITEM_PANE_MAX_PART), "the sidebar keeps its part");
     }
 
     /// The main view with the citation picker asked for, and no window open yet.

@@ -15,7 +15,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Changes from zotero.org arrive within seconds (#104, @alberti42):** with **Sync automatically** on, zotero.org now tells Zinc when something changed on another computer or tablet, and Zinc syncs right away. Before, this could take up to 5 minutes.
 
 ### Changed
-- **A wider item pane (@alberti42):** in a large window, you can now drag the item pane to up to 60% of the window. Before, it stopped at 620 points. The list always keeps some room, and in a smaller window the item pane gets narrower by itself.
+- **A wider item pane (@alberti42):** in a large window, you can now drag the item pane to up to 60% of the window. Before, it stopped at 620 px. The list always keeps some room, and in a smaller window the item pane gets narrower by itself.
 
 - **Quicker start on a busy computer:** Zinc shows the window with your first items before it loads the rest of the library.
 - **Sync when you come back to Zinc (#103, @alberti42):** with **Sync automatically** on, Zinc now also syncs when you come back to it from another program, unless it synced less than a minute ago. So changes from another computer or your tablet arrive before you go on working. Before, this could take up to 5 minutes.
