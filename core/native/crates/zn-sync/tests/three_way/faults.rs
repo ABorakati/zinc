@@ -71,6 +71,15 @@ pub struct Trouble(Rc<Plan>);
 unsafe impl Sync for Trouble {}
 
 impl Trouble {
+    /// Request number `n` from now on meets `what`.
+    pub fn will(&self, n: usize, what: Wire) {
+        self.0.wire.set(Some((n, what)));
+    }
+
+    pub fn will_not(&self) {
+        self.0.wire.set(None);
+    }
+
     pub fn at_request(&self) -> Option<Wire> {
         let (left, what) = self.0.wire.get()?;
         self.0.wire.set((left > 0).then(|| (left - 1, what)));
@@ -110,6 +119,15 @@ impl Library {
             Self { db: RefCell::new(None), folder: Some(folder), plan: Cell::new(None), stopped: Cell::new(false), log: Cell::new(false) };
         library.open();
         library
+    }
+
+    /// Statement number `n` from now on meets `what`.
+    pub fn will(&self, n: usize, what: Sql) {
+        self.plan.set(Some((n, what)));
+    }
+
+    pub fn will_not(&self) {
+        self.plan.set(None);
     }
 
     pub fn is_file(&self) -> bool {

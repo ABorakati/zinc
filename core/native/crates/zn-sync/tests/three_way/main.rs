@@ -6,6 +6,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 mod faults;
+mod groups;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};

@@ -582,6 +582,120 @@ mod tests {
         assert!(schedule.sync_due(now));
     }
 
+    /// Proven for a model in `docs/spikes/verus-zn-sync/triggers.rs` (B1).
+    #[gpui::test]
+    fn no_sync_starts_next_to_a_running_one(cx: &mut gpui::TestAppContext) {
+        use std::sync::{Arc, Mutex, mpsc};
+
+        use gpui::AppContext as _;
+        use zn_base::error::{CoreError, CoreResult};
+        use zn_base::traits::{HttpBackend, HttpRequest, HttpResponse};
+        use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
+
+        use crate::backend::sync_account::{MemoryZoteroKeyStore, sync_account_path};
+
+        /// The first request waits, and then there is no network.
+        struct Held(Mutex<mpsc::Receiver<()>>);
+        impl HttpBackend for Held {
+            fn send(&self, _: HttpRequest) -> CoreResult<HttpResponse> {
+                let _ = self.0.lock().unwrap().recv();
+                Err(CoreError::Io("no network".to_owned()))
+            }
+        }
+
+        let fixture = TempLibraryFixture::empty("one-sync-at-a-time").unwrap();
+        let _env = EnvIsolationGuard::enter(Some(&fixture));
+        let account = sync_account_path(false).unwrap();
+        std::fs::create_dir_all(account.parent().unwrap()).unwrap();
+        std::fs::write(account, r#"{ "userId": 42, "canWrite": true }"#).unwrap();
+        let db = fixture.open_db().unwrap();
+        db.execute_batch(
+            "INSERT OR REPLACE INTO sync_state(name, value) VALUES
+             ('mode', 'zotero-org'), ('web_user_id', '42'), ('web_library_version', '1'), ('first_sync_accepted:zotero_org', '1')",
+        )
+        .unwrap();
+        let path = fixture.db_path_str().unwrap().to_owned();
+        let state = cx.update(|cx| cx.new(|_| AppState::open_with_backend(Box::new(db), path, false, false).unwrap()));
+        let (release, held) = mpsc::channel();
+        state.update(cx, |st, cx| {
+            st.set_zotero_key_store(Arc::new(MemoryZoteroKeyStore::new(Some("key".to_owned()))));
+            st.web_sync.http_hook = Some(Arc::new(Held(Mutex::new(held))));
+            st.poll_automatic_sync(cx);
+            assert!(!st.web_sync.running, "not before the window is there");
+        });
+        cx.executor().advance_clock(START_DELAY);
+        state.update(cx, |st, cx| {
+            st.poll_automatic_sync(cx);
+            assert_eq!((st.web_sync.running, st.web_sync.generation), (true, 1));
+            for _ in 0..3 {
+                st.web_sync.schedule.checked_at = None;
+                st.web_sync.schedule.next_at = Some(cx.background_executor().now());
+                st.poll_automatic_sync(cx);
+                assert!(!st.start_web_sync(st.web_sync_config("key"), cx), "Sync now");
+            }
+            assert_eq!((st.web_sync.running, st.web_sync.generation), (true, 1), "still the first sync");
+        });
+        drop(release);
+        let end = Instant::now() + Duration::from_secs(20);
+        while cx.read(|cx| state.read(cx).web_sync.running) {
+            assert!(Instant::now() < end, "the sync ends");
+            std::thread::sleep(Duration::from_millis(5));
+            cx.executor().advance_clock(Duration::from_millis(200));
+            cx.run_until_parked();
+        }
+    }
+
+    /// Proven for a model in `docs/spikes/verus-zn-sync/triggers.rs` (B2, B3).
+    #[test]
+    fn no_mix_of_triggers_puts_the_next_sync_off() {
+        let mut random = 7919_u64;
+        let mut pick = |n: u64| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            (random >> 33) % n
+        };
+        let mut counts = [0; 2];
+        for _ in 0..200 {
+            let (mut now, mut clock) = (Instant::now(), SystemTime::now());
+            let mut schedule = Schedule::default();
+            schedule.check_due(now);
+            // When the sync has to come at the latest, but for a pause that zotero.org asked for.
+            let mut latest = now + LONGEST_RETRY;
+            for _ in 0..200 {
+                let time = Duration::from_secs(pick(90));
+                now += time;
+                clock = if pick(20) == 0 { clock - 2 * PERIOD } else { clock + time };
+                match pick(8) {
+                    0 | 1 => {
+                        schedule.returned(now, clock);
+                        let paused = schedule.server_wait_until.is_some_and(|until| until > now);
+                        // Also when the clock of the computer was set back meanwhile.
+                        let long_ago = schedule.synced_at.is_some_and(|at| clock < at || clock >= at + RETURN_INTERVAL);
+                        assert!(paused || !long_ago || schedule.sync_due(now), "coming back starts a sync");
+                    }
+                    2 => schedule.reported(now),
+                    3 => schedule.listening(now, clock),
+                    4 => schedule.note_changes(i64::try_from(pick(9)).unwrap(), now),
+                    5 if pick(9) == 0 => schedule.wait_for_server(Duration::from_secs(pick(900)), now),
+                    _ => {}
+                }
+                let paused = schedule.server_wait_until.is_some_and(|until| until > now);
+                assert!(paused || now < latest || schedule.sync_due(now));
+                if !schedule.check_due(now) || !schedule.sync_due(now) {
+                    continue;
+                }
+                counts[usize::from(now >= latest)] += 1;
+                schedule.started(None);
+                let ending = [Ending::Synced, Ending::Synced, Ending::Stopped, Ending::Failed][usize::try_from(pick(4)).unwrap()];
+                schedule.finished(ending, 0, pick(3) == 0, now);
+                schedule.synced_at = (ending == Ending::Synced).then_some(clock);
+                latest = now + if ending == Ending::Failed { LONGEST_RETRY } else { PERIOD };
+            }
+        }
+        assert!(counts.iter().all(|n| *n > 100), "early and late syncs: {counts:?}");
+    }
+
     #[test]
     fn stopping_a_sync_waits_for_the_next_regular_one() {
         let (mut schedule, now) = synced();

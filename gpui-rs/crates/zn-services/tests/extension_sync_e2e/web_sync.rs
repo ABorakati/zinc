@@ -2352,6 +2352,82 @@ fn leaving_a_group_counts_as_a_change() {
     assert!(library_by_group_id(&env.db, READ_ONLY).unwrap().unwrap().removed);
 }
 
+/// Proven for a model in `docs/spikes/verus-zn-sync/groups.rs` (C2 to C5).
+#[test]
+fn a_change_waits_until_the_person_may_edit_the_group_again() {
+    type Change = fn(&mut State);
+    let lose_the_right: Change = |st| {
+        let lab = st.groups.get_mut(&LAB).unwrap();
+        (lab.owner, lab.library_editing, lab.record_version) = (999, "admins".to_owned(), 2);
+    };
+    let get_it_back: Change = |st| {
+        let lab = st.groups.get_mut(&LAB).unwrap();
+        (lab.owner, lab.record_version) = (USER_ID, 3);
+    };
+    // While the person is out of the group, the server does not list it.
+    let leave: Change = |st| {
+        let lab = st.groups.remove(&LAB).unwrap();
+        st.groups.insert(-LAB, lab);
+    };
+    let join_again: Change = |st| {
+        let lab = st.groups.remove(&-LAB).unwrap();
+        st.groups.insert(LAB, lab);
+    };
+    for (name, away, back) in [("rights", lose_the_right, get_it_back), ("member", leave, join_again)] {
+        let env = with_groups(&format!("app-groups-{name}"));
+        env.sync();
+        patch_title_at(&env.db, "LABPAPER", "Changed in Zinc", "2026-06-01T09:00:00Z");
+        env.fake.with(away);
+        for _ in 0..2 {
+            assert_eq!(env.sync().pushed_items, 0, "{name}");
+        }
+        assert_eq!(writes_to_groups(&env), Vec::<String>::new(), "{name}");
+
+        // Others go on meanwhile, and the group comes back with both.
+        env.fake.with(|st| {
+            let id = if st.groups.contains_key(&LAB) { LAB } else { -LAB };
+            let lab = &mut st.groups.get_mut(&id).unwrap().lib;
+            lab.put_item("LABNEW01", json!({"title": "Added by others"}));
+            lab.remove_item("LABFILE1");
+        });
+        env.fake.with(back);
+        let summary = env.sync();
+        assert_eq!((summary.pushed_items, &summary.group_errors), (1, &vec![]), "{name}: {summary:?}");
+        let sent = env.fake.with(|st| st.groups[&LAB].lib.title("LABPAPER"));
+        assert_eq!(sent.as_deref(), Some("Changed in Zinc"), "{name}");
+        assert_eq!(title_of(&env.db, "LABNEW01").as_deref(), Some("Added by others"), "{name}");
+        assert_eq!(item_library(&env.db, "LABFILE1"), None, "{name}");
+    }
+}
+
+/// zotero.org reports every new version, also of Zinc's own changes. Only one that Zinc does not know
+/// starts a sync, so these must come to an end (C2 in `docs/spikes/verus-zn-sync/triggers.rs`).
+#[test]
+fn after_an_upload_one_more_sync_knows_every_version() {
+    let env = with_groups("app-groups-own-versions");
+    env.sync();
+    let lab = library_of_group(&env, LAB);
+    let versions = || {
+        let known = zn_sync::websync::library::web_versions(&env.db, lab).unwrap();
+        (known.pull.max(known.write), env.fake.with(|st| st.groups[&LAB].lib.version))
+    };
+    patch_title_at(&env.db, "LABPAPER", "Changed in Zinc", "2026-06-01T09:00:00Z");
+    let before = versions();
+    env.sync();
+    let sent = versions();
+    assert!(sent.0 == sent.1 && sent.1 > before.1, "its own change is no news: {sent:?}");
+
+    let folder = env.fixture.dir.join("storage").join("LABNEWF1");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("new.txt"), b"new file").unwrap();
+    create_local_attachment(&env.db, "LABNEWF1", "LABPAPER", lab, "new.txt", &folder.join("new.txt"));
+    assert_eq!(env.sync().files_uploaded, 1);
+    let uploaded = versions();
+    assert!(uploaded.0 < uploaded.1, "somebody else's change could be in it: {uploaded:?}");
+    env.sync();
+    assert_eq!(versions(), (uploaded.1, uploaded.1), "the next sync reads it and changes nothing");
+}
+
 #[test]
 fn a_group_that_fails_does_not_stop_the_others() {
     let env = with_groups("app-groups-error");
