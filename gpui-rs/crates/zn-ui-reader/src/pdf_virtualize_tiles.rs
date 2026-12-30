@@ -203,15 +203,19 @@ pub fn compute_visible_page_tiles(
     let ph_f = page_height_px as f64;
     let dw_f = display_w_pt as f64;
     let dh_f = display_h_pt as f64;
+    // GPUI rounds a tile's position and its size to device pixels separately, so a fractional edge
+    // can leave a one-pixel gap to the next tile. Edges that already lie on device pixels cannot.
+    let win_scale = window_scale_factor as f64;
+    let snap_edge = |pt: f64| ((pt * win_scale).round() / win_scale) as f32;
 
     for row in hr0..=hr1 {
         let y0_px = row as u32 * TILE_SIZE;
         let y1_px = (y0_px + TILE_SIZE).min(page_height_px);
-        let y0_pt = (y0_px as f64 / ph_f * dh_f) as f32;
+        let y0_pt = snap_edge(y0_px as f64 / ph_f * dh_f);
         let y1_pt = if y1_px == page_height_px {
             display_h_pt
         } else {
-            (y1_px as f64 / ph_f * dh_f) as f32
+            snap_edge(y1_px as f64 / ph_f * dh_f)
         };
         let h_pt = y1_pt - y0_pt;
         let tile_cy = (y0_px + y1_px) as f64 * 0.5;
@@ -219,11 +223,11 @@ pub fn compute_visible_page_tiles(
         for col in hc0..=hc1 {
             let x0_px = col as u32 * TILE_SIZE;
             let x1_px = (x0_px + TILE_SIZE).min(page_width_px);
-            let x0_pt = (x0_px as f64 / pw_f * dw_f) as f32;
+            let x0_pt = snap_edge(x0_px as f64 / pw_f * dw_f);
             let x1_pt = if x1_px == page_width_px {
                 display_w_pt
             } else {
-                (x1_px as f64 / pw_f * dw_f) as f32
+                snap_edge(x1_px as f64 / pw_f * dw_f)
             };
             let w_pt = x1_pt - x0_pt;
             let tile_cx = (x0_px + x1_px) as f64 * 0.5;
@@ -374,6 +378,38 @@ mod tests {
         }
         let last_row = col0.last().unwrap();
         assert_eq!(last_row.y_pt + last_row.h_pt, display_h_pt);
+    }
+
+    /// Every tile must end on the device pixel where the next one starts, after GPUI has rounded
+    /// position and size separately. A gap shows the coarser page bitmap as a line through the text.
+    #[test]
+    fn neighbouring_tiles_meet_on_device_pixels_at_every_zoom() {
+        // As GPUI's `round_to_device_pixel`: midpoints go towards zero.
+        let device_px = |pt: f32, scale: f32| (pt * scale - 0.5).ceil() as i64;
+        let (page_w_pt, page_h_pt) = (612.0_f32, 792.0_f32);
+
+        for scale in [1.0_f32, 1.2, 1.25, 1.5, 5.0 / 3.0, 2.0] {
+            for step in 0..200 {
+                let zoom = 1.4 + step as f32 * 0.02;
+                let whole_page = [0.0, 0.0, page_w_pt * zoom, page_h_pt * zoom];
+                let (grid, tiles) =
+                    compute_visible_page_tiles(page_w_pt, page_h_pt, zoom, scale, whole_page, 0);
+                assert_eq!(tiles.len(), grid.total_tiles());
+
+                for tile in &tiles {
+                    let right = device_px(tile.x_pt, scale) + device_px(tile.w_pt, scale);
+                    let bottom = device_px(tile.y_pt, scale) + device_px(tile.h_pt, scale);
+                    for next in &tiles {
+                        if next.row == tile.row && next.col == tile.col + 1 {
+                            assert_eq!(right, device_px(next.x_pt, scale), "columns, zoom {zoom}, scale {scale}");
+                        }
+                        if next.col == tile.col && next.row == tile.row + 1 {
+                            assert_eq!(bottom, device_px(next.y_pt, scale), "rows, zoom {zoom}, scale {scale}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
