@@ -7,8 +7,8 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ## [Unreleased]
 
 ### Added
+- **Give a file a title (@alberti42):** right-click a file and choose **Edit Title…**. Many files are only called "PDF", and now you can tell the article from its supplement. The file keeps its name. When you rename a file, a title that was only its old name now changes with it, as in Zotero.
 
-- **Give a file a title (@alberti42):** right-click a file and choose **Edit Title…**. Many files are only called "PDF", and now you can tell the article from its supplement. The file keeps its name.
 
 ### Changed
 

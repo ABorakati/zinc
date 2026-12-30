@@ -223,6 +223,19 @@ fn edit_title_changes_the_title_and_not_the_file(cx: &mut TestAppContext) {
 
     state.update(vcx, |s, cx| s.undo(cx));
     assert_eq!(title(vcx), "original.pdf");
+
+    // A title that is only the file name follows a rename, and one that somebody wrote stays.
+    for (own, name, expected) in [(None, "first.pdf", "first.pdf"), (Some("Supplement"), "second.pdf", "Supplement")] {
+        state.update(vcx, |s, cx| {
+            if let Some(own) = own {
+                s.save_attachment_title(ATT, own, cx);
+            }
+            s.execute_rename_attachment_file(vec![ATT.to_owned()], name.to_owned(), cx);
+        });
+        vcx.run_until_parked();
+        assert!(path.with_file_name(name).exists(), "{name}");
+        assert_eq!(title(vcx), expected);
+    }
 }
 
 #[gpui::test]
