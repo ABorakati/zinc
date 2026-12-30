@@ -110,7 +110,7 @@ Zinc finds the groups you belong to and syncs each one next to your personal lib
 - **What your key allows.** The API key needs access to the groups, which you choose when you create it on zotero.org (all groups, or specific ones). Groups that the key cannot read are left out.
 - **Read-only groups never upload.** If you are only a member without editing rights (or the group's library editing is limited to admins), changes are pulled but nothing is pushed, and editing is turned off in the interface. Files follow the group's own file setting: a group that does not allow file editing for you does not receive uploads.
 - **Leaving or losing a group.** If you leave a group, or it is deleted, Zinc no longer shows or syncs it.
-- **Errors are per group.** One failing group (for example, no access) does not stop the others or your personal library. The message after the sync names the group and the reason.
+- **Errors are per group.** One failing group (for example, no access, or one that others keep changing while Zinc reads it) does not stop the others or your personal library. The message after the sync names the group and the reason.
 - **Local Zotero route.** Sync through a local Zotero data folder still covers My Library only.
 
 Keys are unique across the whole Zinc library. In the rare case that an item or collection in a group has the same key as one in another library here, Zinc skips that object instead of overwriting anything.

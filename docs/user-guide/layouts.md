@@ -57,6 +57,8 @@ Panes stacked as tabs show a tab strip, also when you are not editing the layout
 
 Drag the dividers between columns and between panes to resize them, in or out of edit mode. Tools > **Reset pane sizes** puts the sizes back. The item pane can take up to 60% of the window, as long as the list keeps some room. In a smaller window it gets narrower, and in a larger one it has the width you chose again.
 
+When you open [AI Chat](ai-chat.md), the columns get narrower to make room. If there is still too little, the item pane is hidden until you close the chat or make the window wider. A section in a column of its own stays.
+
 ### Finish
 
 Press **Done** on the bar, or **Escape**, or choose Tools > **Finish editing layout**. **Reset** on the bar puts every pane back where the default layout has it.

@@ -126,7 +126,7 @@ Zinc keeps a Zotero-format library (items, collections, tags, notes, annotations
 - **Organise collections your way**: give each collection a **colour** and an **icon** (book, star, flask, microscope and more), **pin** favourites to the top, and **group collections into your own named sections**, or group them by colour.
 - **Semantic & Hybrid search (Zotero `#6012` compatible)**: search by meaning even with zero overlapping keywords, find similar papers locally in the Item Pane (**Similar**), import existing Zotero `embeddings.sqlite` vectors without re-indexing, and run optional local AI embeddings asynchronously off the UI thread on the graphics card across Windows, macOS, and Linux (falling back to the processor automatically). Toggleable on/off (on by default) at the top of **Settings > General**.
 - **Quick search, structured syntax & nested Advanced Search**: quick search across title/creator/year, all fields, full text (jumping straight to the exact matching PDF and page), or Semantic & Hybrid — with structured shorthands (`by:`, `after:`, `before:`, `tag:`, boolean operators), accent- and typographic-insensitive matching, and redesigned Advanced Search with nested `ALL`/`ANY` groups and result levels (Top-Level Items, Attachments, Annotations, Notes).
-- **Links and previews**: a `zinc://` link in your notes or another program selects an item or opens its PDF at a page or highlight. Preview two pages side by side, drop a file on an item to attach it, and drag sidebar headings into your own order.
+- **Links and previews**: a `zinc://` link in your notes or another program selects an item or opens its PDF at a page or highlight. Preview two pages side by side. The previews of nearby papers are drawn in advance, so they appear at once. Drop a file on an item to attach it, and drag sidebar headings into your own order.
 - **Batch editing, auto-suggest & discovery**: inline frequency-ranked auto-suggest for authors, journals, publishers, and places; multi-item batch metadata editing; **Cited By** and **Related** discovery alongside local **Similar** papers in the Item Pane; **View on PubMed** / **View on PMC** quick links; Recently Used collections; multi-item Relate/Unrelate; coloured tags, duplicate detection and merging, trash, and **My Publications**.
 
 ### PDF reader
@@ -150,7 +150,7 @@ Optional and off by default. Turn it on during first setup or in **Settings > In
 
 - **Your whole library**: it searches all your papers and notes by default and can use the same library tools as outside assistants. You can limit a chat to some papers.
 - **Your own assistant**: use Claude Code, Codex, Antigravity or another assistant. Install one from a searchable list and sign in from the chat.
-- **Formulas, diagrams and interactive answers**: LaTeX formulas, Mermaid diagrams, sortable tables, charts, paper cards and choices to pick from.
+- **Formulas, diagrams and interactive answers**: LaTeX formulas, Mermaid diagrams, sortable tables, charts, paper cards and choices to pick from. When an assistant has a question, pick an option or type your own answer.
 - **Linked answers**: citations open the exact line, figure or table in the reader.
 - **Add what matters**: selected papers, the open PDF and highlighted text go along with your question. Drag in papers, or attach files and images.
 - **Changes with your approval**: ask it to tag, edit, sort or write notes. Nothing changes until you click **Allow**. See [AI Chat](docs/user-guide/ai-chat.md).
@@ -163,7 +163,8 @@ Optional and off by default. Turn it on during first setup or in **Settings > In
 
 ### Sync and storage
 
-- **Two sync routes**, one active at a time: your **local Zotero** data folder, or **zotero.org** through the Web API (API key kept in the system's credential store: Windows Credential Manager, the macOS Keychain or the Secret Service on Linux; never in the database). zotero.org sync includes **group libraries**: groups appear under *Group Libraries* in the sidebar, with their collections, and read-only groups are never edited or uploaded to.
+- **Two sync routes**, one active at a time: your **local Zotero** data folder, or **zotero.org** through the Web API (API key kept in Windows Credential Manager or the macOS Keychain, and on Linux in a file that only your account can read; never in the database). zotero.org sync includes **group libraries**: groups appear under *Group Libraries* in the sidebar, with their collections, and read-only groups are never edited or uploaded to.
+- **In step with your other computers**: with **Sync automatically** on, a change on zotero.org arrives within seconds. Zinc also syncs after your own changes and when you come back to it from another program.
 - Linked and stored files, with your own attachment folder (see [ZotMoov file storage](#zotmoov-file-storage)).
 - **Find Full Text** and **Locate** engines, and "Cite" from any row.
 
@@ -197,7 +198,7 @@ Built in, no plugin to install:
 ### Around the app
 
 - **Existing Zotero plugins & tools**: listens on Zotero's own ports (`23119` for the official Zotero Connector, Better BibTeX and Zotero's Local Web API v3 with read/write and synced `/settings` support; `23116` for the official LibreOffice Zotero plugin and WordCraft), with automatic port takeover when Zotero closes and an optional **Background daemon** / **System tray** + start-at-login mode across Windows, Linux and macOS ([Existing Zotero plugins & tools](docs/user-guide/zotero-plugins.md)).
-- **Plugins in a sandbox**: install a plugin from a file in Settings > Plugins, switch it on or off, or remove it. Each plugin runs in its own sandbox and can only do what you allowed when you installed it. Plugins can also add **Plugin Columns** to the Classic table and, when permitted, rename attachment files (leaving Zotero's own folder untouched). A plugin that may read the reader can react to text you select in a PDF.
+- **Plugins in a sandbox**: install a plugin from a file in Settings > Plugins, switch it on or off, or remove it. Each plugin runs in its own sandbox and can only do what you allowed when you installed it. Plugins can also add **Plugin Columns** to the Classic table and, when permitted, rename attachment files (leaving Zotero's own folder untouched) or set when an item was added. A plugin that may read the reader can react to text you select in a PDF.
 - **Undo in text boxes**: `Ctrl+Z` (`Cmd+Z` on a Mac) takes back your last change while you type.
 - **Hide and minimise shortcuts**: on Windows and Linux, `Ctrl+H` minimises all Zinc windows and `Ctrl+M` the current window; on macOS, `Cmd+H` hides Zinc, `Option+Cmd+H` hides other apps and `Cmd+M` minimises the window.
 - **Word add-in** with a sidebar and its own MCP server.
@@ -364,7 +365,7 @@ Full benchmarks, API examples, and parity documentation live in **[ABorakati/cit
 | Locate engines | ✅ | ✅ | Zotero calls them Lookup Engines. |
 | Duplicate detection and merge | ✅ | ✅ | |
 | My Publications | ✅ | ✅ | |
-| Group libraries | ✅ | ⚠️ | Synced through zotero.org: sidebar section, collections, items, tags and adding items. Not yet for group Trash, saved searches or a local-Zotero route. |
+| Group libraries | ✅ | ⚠️ | Synced through zotero.org: sidebar section, collections, items, tags, files and adding items. Not yet for group Trash, saved searches or a local-Zotero route. |
 | Plugins and extensions | ✅ | ⚠️ | External Zotero plugins & tools (Zotero Connector, LibreOffice plugin, WordCraft, Obsidian/pyzotero/Raycast via Local API, BBT clients) work unchanged on ports 23119 & 23116. In-app Zinc plugins use sandboxed WebAssembly; in-app Zotero XPI plugins must be ported. |
 | macOS and Linux | ✅ | ⚠️ | Linux x86-64 (AppImage and tarball) and macOS (Apple Silicon `.pkg`/`.zip`). Auto-update, `zinc-host` native messaging, LibreOffice/WordCraft, Zotero Connector, Local Web API v3 and background daemon / system tray work on all three platforms; the Microsoft Word COM add-in and built-in Find Full Text sign-in window are Windows only. |
 | Mobile apps | ✅ | ❌ | Unverified for Zotero 10 (a desktop install cannot show it). Sync through zotero.org and use Zotero's own mobile apps. |
