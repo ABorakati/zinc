@@ -196,6 +196,8 @@ pub struct ZnTextInput {
     multiline: bool,
     last_bounds: Option<Bounds<Pixels>>,
     last_x_offset: Pixels,
+    /// Horizontal offset at click 1, so click 2 still targets the clicked word if click 1 scrolled.
+    last_click_x_offset: Option<(Point<Pixels>, Pixels)>,
     is_selecting: bool,
     pub font_size: f32,
     pub transparent_bg: bool,
@@ -228,6 +230,7 @@ impl ZnTextInput {
             multiline: false,
             last_bounds: None,
             last_x_offset: px(0.),
+            last_click_x_offset: None,
             is_selecting: false,
             font_size: 13.0,
             transparent_bg: false,
@@ -492,8 +495,12 @@ impl ZnTextInput {
     }
 
     fn select_range(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        let full = !self.content.is_empty() && range == (0..self.content.len());
         self.move_to(range.start, cx);
         self.select_to(range.end, cx);
+        if full {
+            self.selected_all = true;
+        }
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -578,15 +585,30 @@ impl ZnTextInput {
         self.clamp_char_boundary(idx).min(self.line_end(*start))
     }
 
-    /// The word under the mouse. Right of a line's text it is the last word of the line.
-    fn word_at_mouse_position(&self, position: Point<Pixels>) -> Range<usize> {
+    fn x_offset_for_click(&self, position: Point<Pixels>) -> Pixels {
+        self.last_click_x_offset
+            .filter(|(p, _)| (p.x - position.x).abs() <= px(4.) && (p.y - position.y).abs() <= px(4.))
+            .map_or(self.last_x_offset, |(_, offset)| offset)
+    }
+
+    /// The word under the mouse. Outside a line's text it picks the word at that edge.
+    fn word_at_mouse_position(&self, position: Point<Pixels>, x_offset: Pixels) -> Range<usize> {
         // A password does not show where its words are.
         if self.password {
             return 0..self.content.len();
         }
-        let nearest = self.index_for_mouse_position(position);
-        let line = self.line_start(nearest)..self.line_end(nearest);
-        let x = self.last_bounds.map(|b| position.x - b.left() - self.last_x_offset);
+        let line = if self.multiline {
+            let nearest = self.index_for_mouse_position(position);
+            self.line_start(nearest)..self.line_end(nearest)
+        } else {
+            0..self.content.len()
+        };
+        if line.is_empty() {
+            return line;
+        }
+        let is_rtl = !self.multiline && crate::bidi::is_rtl(&self.content[line.clone()]);
+        let end_word = || self.previous_boundary(line.end).max(line.start);
+        let x = self.last_bounds.map(|b| position.x - b.left() - x_offset);
         // The letter under the mouse, not the nearest gap between two letters: at the right half
         // of a word's last letter that gap already belongs to what follows.
         let under = self
@@ -594,8 +616,19 @@ impl ZnTextInput {
             .iter()
             .find(|(start, _)| *start == line.start)
             .zip(x)
-            .and_then(|((start, shaped), x)| Some(start + shaped.index_for_x(x.max(px(0.)))?))
-            .unwrap_or_else(|| self.previous_boundary(line.end).max(line.start));
+            .map(|((start, shaped), x)| {
+                if x <= px(0.) {
+                    if is_rtl { end_word() } else { line.start }
+                } else if x >= shaped.width {
+                    if is_rtl { line.start } else { end_word() }
+                } else {
+                    shaped
+                        .index_for_x(x)
+                        .map(|i| start + i)
+                        .unwrap_or_else(|| if is_rtl { line.start } else { end_word() })
+                }
+            })
+            .unwrap_or_else(end_word);
         let word = word_at(&self.content[line.clone()], under.saturating_sub(line.start));
         line.start + word.start..line.start + word.end
     }
@@ -824,16 +857,25 @@ impl ZnTextInput {
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
+        self.finish_composing();
         // Moving the mouse a little during a double or triple click keeps what it selected.
         self.is_selecting = event.click_count < 2 || event.modifiers.shift;
         if event.modifiers.shift {
+            self.last_click_x_offset = None;
             self.select_to(self.index_for_mouse_position(event.position), cx);
         } else if event.click_count == 2 {
-            self.select_range(self.word_at_mouse_position(event.position), cx);
+            let x_offset = self.x_offset_for_click(event.position);
+            self.select_range(self.word_at_mouse_position(event.position, x_offset), cx);
         } else if event.click_count > 2 {
             let at = self.index_for_mouse_position(event.position);
-            self.select_range(self.line_start(at)..self.line_end(at), cx);
+            let range = if self.multiline {
+                self.line_start(at)..self.line_end(at)
+            } else {
+                0..self.content.len()
+            };
+            self.select_range(range, cx);
         } else {
+            self.last_click_x_offset = Some((event.position, self.last_x_offset));
             self.move_to(self.index_for_mouse_position(event.position), cx);
         }
     }
@@ -1846,6 +1888,72 @@ mod tests {
             let (button, modifiers) = (MouseButton::Left, Modifiers::default());
             cx.simulate_event(MouseDownEvent { button, position, modifiers, click_count: 2, first_mouse: false });
             assert!(input.read_with(cx, |i, _| i.selected_range.is_empty()));
+        }
+
+        #[gpui::test]
+        fn rtl_margin_double_clicks_select_the_nearest_edge_word(cx: &mut TestAppContext) {
+            let (input, cx) = field(cx, "مقدمة في البحث", |i| i);
+            let (left_margin, right_margin) = input.read_with(cx, |i, _| {
+                let bounds = i.last_bounds.unwrap();
+                let y = bounds.top() + i.last_line_h * 0.5;
+                (point(bounds.left() + px(2.), y), point(bounds.right() - px(1.), y))
+            });
+            let dbl = |position, cx: &mut VisualTestContext| {
+                let (button, modifiers) = (MouseButton::Left, Modifiers::default());
+                for click_count in 1..=2 {
+                    cx.simulate_event(MouseDownEvent { button, position, modifiers, click_count, first_mouse: false });
+                    cx.simulate_event(MouseUpEvent { button, position, modifiers, click_count });
+                }
+                input.read_with(cx, |i, _| i.content[i.selected_range.clone()].to_owned())
+            };
+            assert_eq!(dbl(right_margin, cx), "مقدمة");
+            assert_eq!(dbl(left_margin, cx), "البحث");
+        }
+
+        #[gpui::test]
+        fn triple_click_and_edge_double_click_keep_scroll_stable_in_a_long_field(cx: &mut TestAppContext) {
+            let text = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda";
+            let (input, cx) = cx.add_window_view(|window, cx| {
+                cx.set_global(ThemeTokens::default());
+                let input = ZnTextInput::new("", cx).with_value(text);
+                window.focus(&input.focus_handle, cx);
+                input
+            });
+            // Narrow window so the single-line field scrolls horizontally.
+            cx.update(|window, _| window.resize(size(px(140.), px(60.))));
+            cx.run_until_parked();
+            // Scroll to the start, then triple-click: viewport must not jump to the right end.
+            cx.simulate_keystrokes("home");
+            cx.run_until_parked();
+            assert_eq!(input.read_with(cx, |i, _| f32::from(i.last_x_offset)), 0.);
+            let pos = input.read_with(cx, |i, _| i.last_bounds.unwrap().origin + point(px(12.), px(6.)));
+            let (button, modifiers) = (MouseButton::Left, Modifiers::default());
+            for click_count in 1..=3 {
+                cx.simulate_event(MouseDownEvent { button, position: pos, modifiers, click_count, first_mouse: false });
+                cx.simulate_event(MouseUpEvent { button, position: pos, modifiers, click_count });
+                cx.run_until_parked();
+            }
+            assert_eq!(input.read_with(cx, |i, _| i.content[i.selected_range.clone()].to_owned()), text);
+            assert_eq!(input.read_with(cx, |i, _| f32::from(i.last_x_offset)), 0.);
+
+            // Double-click near the right edge of the viewport where click 1 shifts last_x_offset.
+            cx.simulate_keystrokes("home");
+            cx.run_until_parked();
+            let edge = input.read_with(cx, |i, _| {
+                let b = i.last_bounds.unwrap();
+                point(b.right() - px(4.), b.top() + i.last_line_h * 0.5)
+            });
+            let expected = input.read_with(cx, |i, _| {
+                let r = i.word_at_mouse_position(edge, i.last_x_offset);
+                i.content[r].to_owned()
+            });
+            cx.simulate_event(MouseDownEvent { button, position: edge, modifiers, click_count: 1, first_mouse: false });
+            cx.simulate_event(MouseUpEvent { button, position: edge, modifiers, click_count: 1 });
+            cx.run_until_parked();
+            cx.simulate_event(MouseDownEvent { button, position: edge, modifiers, click_count: 2, first_mouse: false });
+            cx.simulate_event(MouseUpEvent { button, position: edge, modifiers, click_count: 2 });
+            cx.run_until_parked();
+            assert_eq!(input.read_with(cx, |i, _| i.content[i.selected_range.clone()].to_owned()), expected);
         }
     }
 }
