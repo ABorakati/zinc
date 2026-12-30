@@ -1165,6 +1165,13 @@ impl AttachmentPreviews {
         {
             self.page_queue.reset_item();
             self.looked_in_prepared = false;
+            // The prepared pages are much smaller and there at once, so do not keep the drawn ones as well.
+            let prepared = &self.prepared;
+            self.pending_gpu_drops.extend(
+                self.pages
+                    .extract_if(|(key, _, w), _| *w == HEADER_PREVIEW_W_PX && prepared.get(key).is_some())
+                    .map(|(_, image)| image),
+            );
             // Prepared pages come without the drawing that otherwise trims the cache.
             self.trim_pages();
         }
