@@ -73,6 +73,14 @@ The message box shows what goes along with your question. Click the **x** on an 
 
 Answers include inline citation links to exact lines, figures, tables, pages and notes in your library.
 
+Answers can also contain:
+
+- **Diagrams** such as flowcharts and timelines. Move the mouse over one to open it larger or to copy its source.
+- **Formulas**, drawn in the text or on their own line. Copying one gives you its LaTeX.
+- **Tables, charts, cards of your papers and choices.** Click a column heading to sort a table. Picking a choice only puts text in the message box; you send it yourself.
+
+Ask for one, for example "draw the study design as a flowchart".
+
 - **Hover** a citation link to preview the quoted text or caption directly from Zinc's copy of the paper.
 - **Click** a citation link to jump to that line, figure or table in the PDF reader or Reading view.
 

@@ -6,12 +6,16 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+## [0.9.6] - 2026-12-30
+
 ### Added
 
+- **Diagrams, formulas and charts in AI Chat:** answers can contain drawn diagrams (Mermaid), formulas (LaTeX), tables that you can sort, charts, cards of your papers and choices to pick from. You can open a diagram larger, and copy a formula or the data of a table or chart.
 - **Add assistants to AI Chat from a list:** search assistants that work with Zinc, install one with a click, and sign in from the chat. You no longer have to type a command.
 - **Attach things to a question:** selected papers, the open PDF and highlighted text show in the message box and can be removed. Drag papers onto the chat, right-click them and choose **Add to AI Chat**, or attach files and images.
 - **Two pages side by side in the PDF previews (#107, @alberti42):** a new button on the preview at the top of the item pane, and on the previews under **Files**, shows two pages next to each other, in about half the height. So you can recognise a paper by the figures on its first pages, also on a small screen. The arrows then turn two pages. Zinc keeps this choice after a restart, separately for the top and for **Files**.
 - **Your own order for the sidebar (#106, @alberti42):** drag a heading, such as **Group Libraries**, to move that part of the left sidebar up or down. **Settings > Appearance > Sidebars** has **Up** and **Down** buttons for it, and **Reset** restores the default order. Tags stays at the bottom.
+- **PDF selections for plugins (#98, @letrangerj):** a plugin that may read the reader can now react when you select text in a PDF, and when the selection goes away.
 - **Links to papers (#95, @alberti42):** a `zinc://` link in your notes or in another program now selects the paper in Zinc, or opens its PDF at a page or at a highlight. The link can also contain the citation key (`@miller2025`). **Copy Link** in the right-click menu gives you the link of a paper, of one of its files, of a collection or of a saved search, and the link button on the card of a highlight gives you the link of that highlight. Links from Zotero work when you write `zinc` in place of `zotero`.
 
 ### Changed
@@ -27,17 +31,17 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Links in notes:** a web address or a `zinc://` link that you paste into a note is now a link, and a click opens it. A link to an item selects the item in the same window. Before, only a typed web address became a link, and you had to hold `Ctrl` to open it.
 - **Page links in notes:** a click on a highlight that you added to a note opened the PDF, but not at its page.
 - **Typing in AI Chat with a PDF open:** keys such as space scrolled the PDF instead of reaching the message box. While the chat has the focus, every key now stays there.
-- **Buttons of plugins (#94, @alberti42):** after a click on a button or a menu entry of a plugin, Zinc no longer shows a message with internal names, such as "Plugin action: refresh", or says "Library updated externally". A message now appears only when something went wrong. Buttons that a plugin turns off are greyed out.
+- **Buttons of plugins (#94, @alberti42):** after a click on a button or a menu entry of a plugin, Zinc no longer shows a message with internal names, such as "Plugin action: refresh", or says "Library updated externally". A message now appears only when something went wrong. Buttons that a plugin turns off are greyed out. A change that a plugin makes to an item now shows in the list and the item pane by itself.
 - **No more crash when a window closes on a Mac (#97, @alberti42):** Zinc could quit unexpectedly when one of its windows closed: at the first start with a new library, when the small window with the progress went away, or when the citation picker closed after **Cite Quote**.
 - **Undo while you type (#90, @alberti42):** `Cmd+Z` (`Ctrl+Z` on Windows and Linux) now takes back your last change in a text field, and `Cmd+Shift+Z` (`Ctrl+Y`) brings it back. Before, these keys did nothing there.
 - **Editing keys in text fields (#90, @alberti42):** on a Mac, `Cmd` or `Option` with the arrow keys, `Ctrl+A`, `Ctrl+E`, `Ctrl+D` and the other usual keys now work, also with `Shift` to select. `Ctrl+A` selected everything before and now goes to the start of the line; `Cmd+A` selects everything. On Windows and Linux, `Ctrl` with the arrow keys moves by word, and `Shift+Home` and `Shift+End` select.
 - **Long text in a field (#90, @alberti42):** when you edit a long title or web address, the text now moves with the cursor. Before, the cursor left the field and you typed without seeing it.
 - **No more "Double-click to open" over the previews (#107, @alberti42):** the tip covered part of the page and got in the way of the buttons on the preview. A double-click still opens the file.
 - **The arrow back on the preview at the top of the item pane (#100, @alberti42):** when you scroll down on the first page, **‹** is now active and brings you back to the top. Before, it stayed grey. Partway down any other page, it goes to the top of that page first.
-- **Files dropped on a paper (#93, @alberti42):** a file that you drop on the item pane, or on an expanded paper and its attachments in the list, is now attached to that paper. Before, Zinc added it to the library as an item of its own. Dropping a file elsewhere on the list still adds a new item. While you drag, a label says what will happen, such as "Attach to “Paper title”". Files dropped right after a key press are no longer ignored.
+- **Files dropped on a paper (#93, @alberti42):** a file that you drop on the item pane, or on an expanded paper and its attachments in the list, is now attached to that paper. Before, Zinc added it to the library as an item of its own. Dropping a file elsewhere on the list still adds a new item. While you drag, a label says what will happen, such as **Attach to** and the title of the item. Files dropped right after a key press are no longer ignored.
 - **Linked files in your own base folder:** with a folder chosen under **Settings > Files & Storage > Linked attachment base directory**, or one set in Zotero, Zinc looked for linked files in another place and could not open them. Opening, previews, **Show File**, plugins and AI Chat now use that folder, and a change works at once.
 - **Attachments folder in Settings:** it named, and opened, a folder that Zinc does not use. It now shows where the files you add are stored.
-- **Copy text in the reader with the keyboard:** `Ctrl+C` (`Cmd+C` on a Mac) did nothing for text selected in a PDF or in Reading View, and only the **Copy** button worked. It now copies the selected text, whichever annotation tool is on.
+- **Copy text in the reader with the keyboard (#105, @MDrueke):** `Ctrl+C` (`Cmd+C` on a Mac) did nothing for text selected in a PDF or in Reading View, and only the **Copy** button worked. It now copies the selected text, whichever annotation tool is on.
 - **The reader's annotation keys work:** `Alt+1`, `2`, `3`, `6`, `7` for the tools, `Alt+8` (`Alt+4` in Reading View) for the next colour, `1` to `5` to pick one, `S` to select, `Ctrl+Alt+1` and `2` to mark selected text, and `Delete` for the selected annotation did nothing.
 - **Go to a page:** `Ctrl+Alt+G`, or a click on the page number in the reader's toolbar, now lets you type a page. Before, there was no box.
 - **Moving in a PDF:** `Page Down`, `Page Up`, `Space` and the up and down arrows jumped a whole page. They now scroll, and the left and right arrows move sideways across a page that is wider than the window.
@@ -1216,7 +1220,8 @@ The first start upgrades the library database to schema v3 (it adds the search i
 - Institution sign-in window (OpenAthens, Shibboleth, library proxy) for Find Full Text; a sign-in from the earlier Electrobun build is carried over.
 - Browser connector (native messaging) included in the installer.
 
-[unreleased]: https://github.com/ABorakati/zinc/compare/v0.9.5...HEAD
+[unreleased]: https://github.com/ABorakati/zinc/compare/v0.9.6...HEAD
+[0.9.6]: https://github.com/ABorakati/zinc/compare/v0.9.5...v0.9.6
 [0.9.5]: https://github.com/ABorakati/zinc/compare/v0.9.4...v0.9.5
 [0.9.4]: https://github.com/ABorakati/zinc/compare/v0.9.3...v0.9.4
 [0.9.3]: https://github.com/ABorakati/zinc/compare/v0.9.2...v0.9.3
