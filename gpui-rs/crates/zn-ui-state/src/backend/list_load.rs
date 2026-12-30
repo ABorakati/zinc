@@ -1203,12 +1203,6 @@ impl AppState {
         self.list_load.cancel_hydration();
     }
 
-    /// Whether the rest of the list is still being read in the background.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn is_loading_list(&self) -> bool {
-        self.list_load.is_hydrating()
-    }
-
     /// Load the rest of the view on another thread. With `keep_shown` the rows and groups on
     /// screen are results of the current query and are not loaded again, and collection counts
     /// are skipped unless fast first paint left them pending.
