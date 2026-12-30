@@ -338,7 +338,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path "D:\t" | Out-Null
-          $paths = @("D:\t", $env:GITHUB_WORKSPACE, (Join-Path $HOME ".cargo"), (Join-Path $HOME ".forge"), (Join-Path $HOME ".rustup"))
+          $paths = @("D:\t", $env:GITHUB_WORKSPACE, (Join-Path $HOME ".cargo"), (Join-Path $HOME ".forge"), (Join-Path $HOME ".rustup"), (Join-Path $env:LOCALAPPDATA "Temp"))
           foreach ($p in $paths) {
             try { Add-MpPreference -ExclusionPath $p -ErrorAction Stop } catch { Write-Host "Skipped Defender exclusion for ${p}: $_" }
           }

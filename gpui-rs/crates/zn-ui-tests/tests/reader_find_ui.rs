@@ -84,6 +84,11 @@ fn text_pdf(pages: usize) -> Vec<u8> {
     out
 }
 
+/// The GPUI test window defaults to a pixel density of 2.0, which makes every page raster ~4x
+/// larger and these tests several times slower. Find reads text positions and logical bounds
+/// only, never pixel sizes, so the windows here run at 1.0.
+const TEST_SCALE_FACTOR: f32 = 1.0;
+
 fn open_rig<'a>(cx: &'a mut TestAppContext, label: &str, pages: usize, width: f32) -> Rig<'a> {
     let path = format!("mem://reader-find-{label}.pdf");
     register_memory_pdf(&path, text_pdf(pages));
@@ -103,6 +108,7 @@ fn open_rig<'a>(cx: &'a mut TestAppContext, label: &str, pages: usize, width: f3
             cx,
         )
     });
+    vcx.simulate_scale_factor_change(TEST_SCALE_FACTOR);
     vcx.simulate_resize(size(px(width), px(800.0)));
     let mut rig = Rig {
         cx: vcx,
@@ -384,6 +390,7 @@ fn escape_closes_find_in_the_full_app(cx: &mut TestAppContext) {
     let state = cx.update(|cx| cx.new(|_| app_state));
     let st = state.clone();
     let (app, vcx) = cx.add_window_view(move |_, cx| ZincApp::new(st, cx));
+    vcx.simulate_scale_factor_change(TEST_SCALE_FACTOR);
     vcx.simulate_resize(size(px(1500.0), px(900.0)));
     let draw = |vcx: &mut VisualTestContext| {
         vcx.executor().advance_clock(Duration::from_millis(200));
@@ -536,6 +543,7 @@ fn pending_reader_jump_with_query_opens_find_results_dropdown(cx: &mut TestAppCo
             cx,
         )
     });
+    vcx.simulate_scale_factor_change(TEST_SCALE_FACTOR);
     vcx.simulate_resize(size(px(1500.0), px(800.0)));
     let mut rig = Rig {
         cx: vcx,
@@ -670,6 +678,7 @@ fn clicking_contextual_find_result_jumps_to_match_in_reading_view(cx: &mut TestA
             cx,
         )
     });
+    vcx.simulate_scale_factor_change(TEST_SCALE_FACTOR);
     vcx.simulate_resize(size(px(1500.0), px(800.0)));
     let mut rig = Rig {
         cx: vcx,

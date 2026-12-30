@@ -522,6 +522,9 @@ fn open_reader_elastic_rig<'a>(cx: &'a mut TestAppContext, label: &str) -> Reade
             cx,
         )
     });
+    // The test window defaults to a pixel density of 2.0 (~4x the page raster). Stretch and
+    // scroll offsets are logical pixels, so this rig runs at 1.0.
+    vcx.simulate_scale_factor_change(1.0);
     vcx.simulate_resize(size(px(1000.), px(720.)));
 
     for _ in 0..80 {

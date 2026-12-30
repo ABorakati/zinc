@@ -12,6 +12,10 @@ use zn_ui_state::AppState;
 
 const ATT: &str = seed_keys::ATT_LANCET_PDF;
 
+/// The GPUI test window defaults to a pixel density of 2.0, which makes every page raster ~4x
+/// larger. These tests work in logical pixels and page fractions, so the rig runs at 1.0.
+const TEST_SCALE_FACTOR: f32 = 1.0;
+
 struct Rig<'a> {
     cx: &'a mut VisualTestContext,
     state: Entity<AppState>,
@@ -42,6 +46,7 @@ fn open_with_pdf<'a>(cx: &'a mut TestAppContext, label: &str, bytes: Option<&[u8
     let (reader, vcx) = cx.add_window_view(move |_, cx| {
         ReaderView::new(ATT.into(), "Sample Article".into(), pdf, st, cx)
     });
+    vcx.simulate_scale_factor_change(TEST_SCALE_FACTOR);
     vcx.simulate_resize(size(px(1300.), px(900.)));
     let mut rig = Rig {
         cx: vcx,

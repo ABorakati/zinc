@@ -58,9 +58,14 @@ impl Rig<'_> {
             .draw(point(px(0.), px(0.)), size(px(1280.), px(800.)), move |_, _| app.into_element());
     }
 
+    /// Press keys and let the work they start finish, without drawing a frame. GPUI draws a dirty
+    /// window itself before it dispatches the next key (`Window::dispatch_key_event`), so every
+    /// key already meets a frame that shows the effect of the one before. Steps that do not go
+    /// through a key (`begin_edit`, reset, confirm, `close_settings`) still call `settle`.
     fn press(&mut self, keys: &str) {
         self.cx.simulate_keystrokes(keys);
-        self.settle();
+        self.cx.executor().advance_clock(Duration::from_millis(50));
+        self.cx.run_until_parked();
     }
 
     fn sidebar_open(&self) -> bool {

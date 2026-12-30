@@ -38,6 +38,8 @@ struct Rig<'a> {
     app: Entity<ZincApp>,
     state: Entity<AppState>,
     fixture: TempLibraryFixture,
+    /// A key press ran since the last frame was drawn. See `press` and `ensure_drawn`.
+    stale: bool,
     _env: EnvIsolationGuard,
 }
 
@@ -94,6 +96,7 @@ fn rig(cx: &mut TestAppContext) -> Rig<'_> {
         app,
         state,
         fixture,
+        stale: false,
         _env: env,
     };
     // The app installs the real system clipboard and paste; a test must leave the person's alone.
@@ -156,11 +159,27 @@ impl Rig<'_> {
         self.draw();
         // What the frame itself asked for, such as the focus it moved.
         self.cx.run_until_parked();
+        self.stale = false;
     }
 
+    /// Draw the frame a key press left undrawn, if any. Call it before reading bounds, hit
+    /// testing a mouse event, or reading what the reader or an image view computes while drawing.
+    fn ensure_drawn(&mut self) {
+        if self.stale {
+            self.settle();
+        }
+    }
+
+    /// Press keys and let the work they start finish, without drawing a full 1500x1500 frame.
+    /// GPUI draws a dirty window itself before it dispatches the next key
+    /// (`Window::dispatch_key_event`), so consecutive presses see a frame that shows the effect of
+    /// the one before. Anything that needs the frame after the last key (bounds, mouse events,
+    /// the reader's and image view's probes, focus checks) goes through `ensure_drawn`.
     fn press(&mut self, keys: &str) {
         self.cx.simulate_keystrokes(keys);
-        self.settle();
+        self.cx.executor().advance_clock(Duration::from_millis(100));
+        self.cx.run_until_parked();
+        self.stale = true;
     }
 
     /// `ctrl-x` written for Windows and Linux, pressed with this platform's main key.
@@ -203,6 +222,7 @@ impl Rig<'_> {
     }
 
     fn click_at(&mut self, at: Point<Pixels>) {
+        self.ensure_drawn();
         self.cx
             .simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
         self.cx
@@ -211,10 +231,12 @@ impl Rig<'_> {
     }
 
     fn shown(&mut self, selector: &'static str) -> bool {
+        self.ensure_drawn();
         self.cx.debug_bounds(selector).is_some()
     }
 
     fn click(&mut self, selector: &'static str) {
+        self.ensure_drawn();
         let bounds = self
             .cx
             .debug_bounds(selector)
@@ -299,6 +321,7 @@ impl Rig<'_> {
     }
 
     fn search_focused(&mut self) -> bool {
+        self.ensure_drawn();
         let app = self.app.clone();
         self.cx.update(|window, cx| {
             app.read(cx)
@@ -375,6 +398,7 @@ impl Rig<'_> {
 
     /// Click the top of the details pane.
     fn focus_details(&mut self) {
+        self.ensure_drawn();
         let header = self
             .cx
             .debug_bounds("ip-header")
@@ -435,6 +459,7 @@ impl Rig<'_> {
     }
 
     fn on_page(&mut self, x: f32, y: f32) -> Point<Pixels> {
+        self.ensure_drawn();
         let reader = self.reader();
         let page = self
             .cx
@@ -448,6 +473,7 @@ impl Rig<'_> {
 
     /// The first two words of the `n`th line of body text on page 1: where each one is.
     fn pdf_words(&mut self, n: usize) -> [(Point<Pixels>, Point<Pixels>); 2] {
+        self.ensure_drawn();
         let reader = self.reader();
         let words = self.cx.read(|cx| reader.read(cx).page_words_for_test(0));
         let pair = words
@@ -484,18 +510,21 @@ impl Rig<'_> {
         self.settle();
     }
 
-    fn probe(&self) -> ReaderKeysProbe {
+    fn probe(&mut self) -> ReaderKeysProbe {
+        self.ensure_drawn();
         let reader = self.reader();
         self.cx.read(|cx| reader.read(cx).keys_probe_for_test(cx))
     }
 
-    fn read_aloud(&self) -> Option<ReadAloudProbe> {
+    fn read_aloud(&mut self) -> Option<ReadAloudProbe> {
+        self.ensure_drawn();
         let reader = self.reader();
         self.cx
             .read(|cx| reader.read(cx).read_aloud_probe_for_test())
     }
 
-    fn annotations(&self) -> usize {
+    fn annotations(&mut self) -> usize {
+        self.ensure_drawn();
         let reader = self.reader();
         self.cx
             .read(|cx| reader.read(cx).annotations_for_test().len())
@@ -1042,7 +1071,10 @@ const WINDOW: &[Case] = &[
         r.focus_list();
         r.command("app.layout_edit");
         assert!(r.read(|s| s.layout_editing));
-        let sidebar_at = |r: &mut Rig| r.cx.debug_bounds("col-row-0").expect("sidebar").left();
+        let sidebar_at = |r: &mut Rig| {
+            r.ensure_drawn();
+            r.cx.debug_bounds("col-row-0").expect("sidebar").left()
+        };
         let start = sidebar_at(r);
         r.click("pane-hdr-right-0-0");
         assert_ne!(sidebar_at(r), start, "the sidebar moved");
@@ -1411,7 +1443,7 @@ const READER: &[Case] = &[
                 r.settle();
                 std::thread::sleep(Duration::from_millis(5));
             }
-            let sentence = |r: &Rig| r.read_aloud().expect("the Read Aloud bar").sentence;
+            let sentence = |r: &mut Rig| r.read_aloud().expect("the Read Aloud bar").sentence;
             let first = sentence(r);
             r.command("reader.read_aloud_next");
             assert_eq!(sentence(r), first + 1, "next sentence");
@@ -1433,7 +1465,7 @@ const READER: &[Case] = &[
 
 /// Type into the box that has the keyboard, then use every editing key on it.
 fn edit_keys(r: &mut Rig, name: &str) {
-    let untouched = |r: &Rig| {
+    let untouched = |r: &mut Rig| {
         let reader = matches!(r.tab(), ActiveTab::Reader(_)).then(|| {
             let p = r.probe();
             (p.page, p.zoom, p.tool)
@@ -1597,7 +1629,8 @@ const OTHER: &[Case] = &[
     case(&[], |r| {
         // Zoom keys in an image tab, also after the focus went elsewhere.
         r.update(|s, cx| s.open_attachment_tab(IMAGE, "Figure", seed_keys::ITEM_GPU, cx));
-        let zoom = |r: &Rig| {
+        let zoom = |r: &mut Rig| {
+            r.ensure_drawn();
             r.cx.read(|cx| {
                 let image = r.app.read(cx).active_image_for_test(cx).expect("image tab");
                 image.read(cx).zoom_for_test()

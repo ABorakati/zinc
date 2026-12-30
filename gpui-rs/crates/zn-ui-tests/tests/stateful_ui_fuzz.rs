@@ -16,7 +16,7 @@
 //! - `ZN_UI_FUZZ_SEED`: explicit `u64` seed (decimal or `0x...` hex) or `random`
 //! - `ZN_UI_FUZZ_CASE`: optional single case index to replay directly
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
@@ -1125,6 +1125,28 @@ impl FuzzRig<'_> {
     }
 }
 
+/// Wrap a shrink predicate so a candidate sequence that was already evaluated is not run again.
+///
+/// Every evaluation builds a whole `ZincApp`, and `shrink_sequence` proposes the same candidate
+/// many times (e.g. the same chunk or element shrink after an earlier step was accepted). The
+/// predicate is deterministic for a given sequence, so replaying the stored outcome gives the
+/// shrinker exactly the answers it would have got; it still counts each proposal against its
+/// evaluation budget, so the reduced sequence and report are unchanged.
+fn memoised_check<T: std::fmt::Debug>(
+    mut check: impl FnMut(&[T]) -> Result<(), String>,
+) -> impl FnMut(&[T]) -> Result<(), String> {
+    let mut seen: HashMap<String, Result<(), String>> = HashMap::new();
+    move |cand| {
+        let key = format!("{cand:?}");
+        if let Some(outcome) = seen.get(&key) {
+            return outcome.clone();
+        }
+        let outcome = check(cand);
+        seen.insert(key, outcome.clone());
+        outcome
+    }
+}
+
 fn run_sequence_on_app(
     cx: &mut TestAppContext,
     label: &str,
@@ -1192,11 +1214,11 @@ fn stateful_whole_app_ui_fuzz_with_shrinking(cx: &mut TestAppContext) {
                 max_passes: 4,
             };
             let mut shrink_idx = 0usize;
-            let report = shrink_sequence(&actions, initial_err, shrink_cfg, |cand| {
+            let report = shrink_sequence(&actions, initial_err, shrink_cfg, memoised_check(|cand: &[UiAction]| {
                 shrink_idx += 1;
                 let shrink_label = format!("stateful-ui-shrink-{case_idx}-{shrink_idx}");
                 run_sequence_on_app(cx, &shrink_label, cand, &mut |_, _, _| Ok(()))
-            });
+            }));
             let banner = format_shrunk_failure(
                 "stateful_whole_app_ui_fuzz_with_shrinking",
                 seed,
@@ -1268,13 +1290,13 @@ fn stateful_ui_shrinker_minimizes_real_gpui_failure(cx: &mut TestAppContext) {
             max_evals: 60,
             max_passes: 4,
         },
-        |cand| {
+        memoised_check(|cand: &[UiAction]| {
             eval_n += 1;
             let label = format!("shrink-proof-{eval_n}");
             run_sequence_on_app(cx, &label, cand, &mut |rig, step, act| {
                 synthetic_invariant(rig, step, act)
             })
-        },
+        }),
     );
 
     assert_eq!(

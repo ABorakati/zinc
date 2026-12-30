@@ -5,14 +5,14 @@ use std::fs;
 use std::time::Duration;
 
 use gpui::{
-    AppContext as _, Context, Entity, Focusable as _, IntoElement, KeyDownEvent, Keystroke, Modifiers,
-    ParentElement as _, PinchEvent, Render, ScrollDelta, ScrollEvent, Styled as _, TestAppContext,
-    TouchPhase, VisualTestContext, Window, div, point, px, size,
+    div, point, px, size, AppContext as _, Context, Entity, Focusable as _, IntoElement,
+    KeyDownEvent, Keystroke, Modifiers, ParentElement as _, PinchEvent, Render, ScrollDelta,
+    ScrollEvent, Styled as _, TestAppContext, TouchPhase, VisualTestContext, Window,
 };
 use zn_gpui_app::ZincApp;
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 use zn_ui_reader::ReaderView;
 use zn_ui_state::{ActiveTab, AppState, ReaderTabInfo};
-use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 
 /// Build a valid multi-page US Letter PDF (`612 x 792` pt) with `pages` blank pages.
 pub(super) fn make_multi_page_pdf(pages: usize) -> Vec<u8> {
@@ -63,12 +63,30 @@ struct ReaderRig<'a> {
     _env: EnvIsolationGuard,
 }
 
+/// The window's pixel density in these tests. The GPUI test window defaults to 2.0, which makes
+/// every page raster ~4x larger and the tests several times slower. Nothing here reads pixel
+/// sizes (they check zoom, anchors, scroll and bounds in logical pixels), so 1.0 is enough;
+/// `pdf_ctrl_plus_variants_and_unfocused_tab_zoom` keeps 2.0 so deep zoom at HiDPI still runs.
+const FAST_SCALE_FACTOR: f32 = 1.0;
+const HIDPI_SCALE_FACTOR: f32 = 2.0;
+
 fn open_multi_page_reader<'a>(
     cx: &'a mut TestAppContext,
     label: &str,
     pages: usize,
     width: f32,
     height: f32,
+) -> ReaderRig<'a> {
+    open_multi_page_reader_at(cx, label, pages, width, height, FAST_SCALE_FACTOR)
+}
+
+fn open_multi_page_reader_at<'a>(
+    cx: &'a mut TestAppContext,
+    label: &str,
+    pages: usize,
+    width: f32,
+    height: f32,
+    scale_factor: f32,
 ) -> ReaderRig<'a> {
     let fixture = TempLibraryFixture::empty(label).expect("temp library fixture");
     let env = EnvIsolationGuard::enter(Some(&fixture));
@@ -90,6 +108,7 @@ fn open_multi_page_reader<'a>(
             cx,
         )
     });
+    vcx.simulate_scale_factor_change(scale_factor);
     vcx.simulate_resize(size(px(width), px(height)));
 
     for _ in 0..50 {
@@ -337,7 +356,10 @@ fn pdf_fit_width_follows_the_readers_own_pane(cx: &mut TestAppContext) {
     let whole_window = r.zoom();
     let reader = r.reader.clone();
     let root = r.cx.update(|window, cx| {
-        window.replace_root(cx, |_, _| ReaderBeside { reader, other_width: 400.0 })
+        window.replace_root(cx, |_, _| ReaderBeside {
+            reader,
+            other_width: 400.0,
+        })
     });
     let settle = |r: &mut ReaderRig<'_>| {
         for _ in 0..2 {
@@ -360,7 +382,11 @@ fn pdf_fit_width_follows_the_readers_own_pane(cx: &mut TestAppContext) {
         cx.notify();
     });
     settle(&mut r);
-    assert_eq!(r.zoom(), whole_window, "closing the other pane restores the zoom");
+    assert_eq!(
+        r.zoom(),
+        whole_window,
+        "closing the other pane restores the zoom"
+    );
 }
 
 #[gpui::test]
@@ -601,7 +627,14 @@ fn pdf_thumbnails_follow_scrolled_page_and_respect_manual_scroll(cx: &mut TestAp
 fn pdf_ctrl_plus_variants_and_unfocused_tab_zoom(cx: &mut TestAppContext) {
     // 1. Direct ReaderView: Ctrl++, Ctrl+add (Linux XKB KP_Add), Ctrl+equal, Ctrl+-,
     //    Ctrl+subtract (KP_Subtract), and international key_char fallback all zoom PDF cleanly.
-    let mut r = open_multi_page_reader(cx, "ctrl-plus-variants", 6, 1200.0, 800.0);
+    let mut r = open_multi_page_reader_at(
+        cx,
+        "ctrl-plus-variants",
+        6,
+        1200.0,
+        800.0,
+        HIDPI_SCALE_FACTOR,
+    );
     r.focus_reader();
 
     let z0 = r.zoom();
@@ -773,7 +806,9 @@ fn reading_view_lightbox_zoom_with_buttons_keys_wheel_and_pinch(cx: &mut TestApp
         );
     });
     r.draw_frame();
-    assert!(r.cx.read(|cx| r.reader.read(cx).reading_lightbox_open_for_test()));
+    assert!(r
+        .cx
+        .read(|cx| r.reader.read(cx).reading_lightbox_open_for_test()));
     assert_eq!(
         r.cx.read(|cx| r.reader.read(cx).lightbox_zoom_for_test()),
         None,
@@ -1247,10 +1282,9 @@ fn pdf_thumbnails_sweep_and_rapid_page_jumps_coalesce_without_dropping_scroll(
     //    Background thumbnail completions and coalesced redraws must never drop or reset scroll.
     let mut prev_thumbs_scroll = 0.0_f32;
     for target_page in [2usize, 5, 9, 13, 17, 21] {
-        let page_top = r
-            .cx
-            .read(|cx| r.reader.read(cx).page_scroll_top_for_test(target_page))
-            .unwrap_or_else(|| panic!("page {target_page} should exist in canvas layout"));
+        let page_top =
+            r.cx.read(|cx| r.reader.read(cx).page_scroll_top_for_test(target_page))
+                .unwrap_or_else(|| panic!("page {target_page} should exist in canvas layout"));
         let desired_y = page_top + 40.0;
 
         r.reader
@@ -1264,9 +1298,8 @@ fn pdf_thumbnails_sweep_and_rapid_page_jumps_coalesce_without_dropping_scroll(
         // Drain background thumbnail workers and any 40ms coalesced notifications.
         settle(&mut r, 6);
 
-        let actual_y = r
-            .cx
-            .read(|cx| r.reader.read(cx).canvas_scroll_offset_for_test().1);
+        let actual_y =
+            r.cx.read(|cx| r.reader.read(cx).canvas_scroll_offset_for_test().1);
         assert!(
             (actual_y - desired_y).abs() < 2.0,
             "thumbnail sweep to page {target_page} dropped canvas scroll ({desired_y} -> {actual_y})"
@@ -1276,9 +1309,8 @@ fn pdf_thumbnails_sweep_and_rapid_page_jumps_coalesce_without_dropping_scroll(
             (target_page.saturating_sub(1)..=(target_page + 1).min(23)).contains(&cur_page),
             "expected current_page near {target_page} during sweep, got {cur_page}"
         );
-        let thumbs_y = r
-            .cx
-            .read(|cx| r.reader.read(cx).thumbs_scroll_offset_for_test());
+        let thumbs_y =
+            r.cx.read(|cx| r.reader.read(cx).thumbs_scroll_offset_for_test());
         assert!(
             thumbs_y + 1.0 >= prev_thumbs_scroll,
             "thumbnail sidebar scroll regressed during downward sweep ({prev_thumbs_scroll} -> {thumbs_y})"
@@ -1294,8 +1326,7 @@ fn pdf_thumbnails_sweep_and_rapid_page_jumps_coalesce_without_dropping_scroll(
     //    Queued thumbnail work must coalesce cleanly without panicking, and land on the final page.
     let final_page = 18usize;
     for jump_page in [0usize, 22, 4, 19, 1, 23, 7, 15, 3, final_page] {
-        r.reader
-            .update(r.cx, |v, cx| v.go_to_page(jump_page, cx));
+        r.reader.update(r.cx, |v, cx| v.go_to_page(jump_page, cx));
         r.cx.executor().advance_clock(Duration::from_millis(5));
         r.draw_frame();
     }
@@ -1318,12 +1349,10 @@ fn pdf_thumbnails_sweep_and_rapid_page_jumps_coalesce_without_dropping_scroll(
         anchor_page, final_page,
         "viewport anchor must stay on final page {final_page} after jump storm"
     );
-    let settled_canvas_y = r
-        .cx
-        .read(|cx| r.reader.read(cx).canvas_scroll_offset_for_test().1);
-    let settled_thumbs_y = r
-        .cx
-        .read(|cx| r.reader.read(cx).thumbs_scroll_offset_for_test());
+    let settled_canvas_y =
+        r.cx.read(|cx| r.reader.read(cx).canvas_scroll_offset_for_test().1);
+    let settled_thumbs_y =
+        r.cx.read(|cx| r.reader.read(cx).thumbs_scroll_offset_for_test());
     assert!(
         settled_thumbs_y > 100.0,
         "thumbnail sidebar must follow final page {final_page} (got scroll {settled_thumbs_y})"
@@ -1335,12 +1364,10 @@ fn pdf_thumbnails_sweep_and_rapid_page_jumps_coalesce_without_dropping_scroll(
         r.cx.run_until_parked();
         r.force_draw_frame();
     }
-    let later_canvas_y = r
-        .cx
-        .read(|cx| r.reader.read(cx).canvas_scroll_offset_for_test().1);
-    let later_thumbs_y = r
-        .cx
-        .read(|cx| r.reader.read(cx).thumbs_scroll_offset_for_test());
+    let later_canvas_y =
+        r.cx.read(|cx| r.reader.read(cx).canvas_scroll_offset_for_test().1);
+    let later_thumbs_y =
+        r.cx.read(|cx| r.reader.read(cx).thumbs_scroll_offset_for_test());
     assert!(
         (later_canvas_y - settled_canvas_y).abs() < 1.0,
         "canvas scroll drifted after thumbnail burst settled ({settled_canvas_y} -> {later_canvas_y})"

@@ -69,6 +69,9 @@ fn open_reader_rig_with(cx: &mut TestAppContext, pdf: String) -> Rig<'_> {
             cx,
         )
     });
+    // The test window defaults to a pixel density of 2.0 (~4x the page raster); the read-aloud
+    // tests only look at logical bounds and reading position, so this rig runs at 1.0.
+    vcx.simulate_scale_factor_change(1.0);
     vcx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
     let mut rig = Rig {
         cx: vcx,
