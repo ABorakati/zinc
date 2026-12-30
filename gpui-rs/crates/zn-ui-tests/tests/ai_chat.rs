@@ -293,7 +293,7 @@ fn keys_in_the_chat_reach_nothing_behind_it(cx: &mut TestAppContext) {
 
         focus_box(vcx);
         assert!(has_keys(vcx));
-        press(vcx, "ctrl-a delete");
+        press(vcx, "secondary-a delete");
         // Each key, and what the box holds after it.
         for (keys, expected) in [
             ("a b", "ab"),
@@ -303,11 +303,14 @@ fn keys_in_the_chat_reach_nothing_behind_it(cx: &mut TestAppContext) {
             ("end x", "b 1/+mx"),
             ("up down pageup pagedown", "b 1/+mx"),
             ("end", "b 1/+mx"),
-            ("ctrl-a ctrl-c end ctrl-v", "b 1/+mxb 1/+mx"),
-            ("ctrl-z", "b 1/+mx"),
-            ("ctrl-a ctrl-x", ""),
-            ("ctrl-v", "b 1/+mx"),
-            ("ctrl-f ctrl-= ctrl-- ctrl-0 ctrl-b", "b 1/+mx"),
+            ("secondary-a secondary-c end secondary-v", "b 1/+mxb 1/+mx"),
+            ("secondary-z", "b 1/+mx"),
+            ("secondary-a secondary-x", ""),
+            ("secondary-v", "b 1/+mx"),
+            (
+                "secondary-f secondary-= secondary-- secondary-0 secondary-b",
+                "b 1/+mx",
+            ),
         ] {
             press(vcx, keys);
             assert_eq!(typed(vcx), expected, "{keys}, reading view: {reading}");
@@ -315,7 +318,7 @@ fn keys_in_the_chat_reach_nothing_behind_it(cx: &mut TestAppContext) {
         }
         press(vcx, "shift-enter");
         assert!(typed(vcx).contains('\n'), "{:?}", typed(vcx));
-        press(vcx, "ctrl-y enter");
+        press(vcx, "secondary-y enter");
         unchanged(vcx, "enter");
         // Escape leaves the box for the pane: the keys stay with the chat.
         press(vcx, "escape");
@@ -334,11 +337,11 @@ fn keys_in_the_chat_reach_nothing_behind_it(cx: &mut TestAppContext) {
         for keys in [
             "delete",
             "backspace",
-            "ctrl-a",
-            "ctrl-z",
-            "ctrl-f",
-            "ctrl-=",
-            "ctrl-b",
+            "secondary-a",
+            "secondary-z",
+            "secondary-f",
+            "secondary-=",
+            "secondary-b",
             "space",
             "pagedown",
             "pageup",
@@ -347,7 +350,7 @@ fn keys_in_the_chat_reach_nothing_behind_it(cx: &mut TestAppContext) {
             "up",
             "down",
             "escape",
-            "ctrl-v",
+            "secondary-v",
         ] {
             press(vcx, keys);
             unchanged(vcx, keys);
@@ -368,8 +371,8 @@ fn keys_in_the_chat_reach_nothing_behind_it(cx: &mut TestAppContext) {
         assert!(!has_keys(vcx));
         press(vcx, "pagedown");
         assert_ne!(view(vcx).0, pdf_before.0, "reading view: {reading}");
-        press(vcx, "ctrl-b");
-        assert_ne!(behind(vcx).3, before.3, "ctrl-b toggles the sidebar");
-        press(vcx, "ctrl-b");
+        press(vcx, "secondary-b");
+        assert_ne!(behind(vcx).3, before.3, "secondary-b toggles the sidebar");
+        press(vcx, "secondary-b");
     }
 }
