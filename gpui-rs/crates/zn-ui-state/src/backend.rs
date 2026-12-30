@@ -356,6 +356,8 @@ pub struct AppState {
     pub top_chrome_override: Option<zn_ui_theme::TopChromePlatform>,
     pub sidebar_width: f32,
     pub itempane_width: f32,
+    /// The widths of the sidebar and the item pane as last drawn: narrower than chosen in a small window.
+    pub drawn_side_widths: Option<(f32, f32)>,
     pub itempane_header_mode: ItemPaneHeaderMode,
     pub itempane_header_height: Option<f32>,
     pub collections_fraction: f32,
@@ -1613,6 +1615,7 @@ impl AppState {
             system_dark: false,
             sidebar_width: prefs.sidebar_width,
             itempane_width: prefs.itempane_width,
+            drawn_side_widths: None,
             itempane_header_mode: prefs.itempane_header_mode,
             itempane_header_height: prefs
                 .itempane_header_height

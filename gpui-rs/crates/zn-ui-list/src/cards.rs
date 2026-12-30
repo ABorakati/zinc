@@ -868,11 +868,12 @@ pub(crate) struct PaneLayoutSnapshot {
 
 impl PaneLayoutSnapshot {
     pub(crate) fn from_state(st: &AppState, viewport_w: f32, beside_w: f32) -> Self {
+        let (sidebar_w, itempane_w) = st.drawn_side_widths.unwrap_or((st.sidebar_width, st.itempane_width));
         Self {
             left_open: st.left_open,
             right_open: st.right_open,
-            sidebar_width_px: st.sidebar_width.round() as i32,
-            itempane_width_px: st.itempane_width.round() as i32,
+            sidebar_width_px: sidebar_w.round() as i32,
+            itempane_width_px: itempane_w.round() as i32,
             viewport_width_px: viewport_w.round() as i32,
             beside_px: beside_w.round() as i32,
         }
