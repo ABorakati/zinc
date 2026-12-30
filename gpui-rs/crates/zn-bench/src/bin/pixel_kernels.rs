@@ -10,7 +10,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use zn_ui_reader::gpu_render::{
-    gpu_adapter_summary, is_pdf_gpu_ready, prewarm_pdf_gpu_renderer, set_pdf_gpu_enabled,
+    allow_pdf_gpu, gpu_adapter_summary, is_pdf_gpu_ready, prewarm_pdf_gpu_renderer,
+    set_pdf_gpu_enabled,
 };
 use zn_ui_reader::pdf_engine::{
     NormalizedRect, PageAppearance, crop_figure_from_bgra, rasterize_page_bgra,
@@ -168,6 +169,7 @@ fn make_page_buffer(w: u32, h: u32) -> Vec<u8> {
 /// per page: the median of `runs`, and the range.
 fn bench_demo_article(runs: usize) {
     let bytes = Arc::new(include_bytes!("../../../../assets/demo-article.pdf").to_vec());
+    allow_pdf_gpu();
     prewarm_pdf_gpu_renderer();
     let started = Instant::now();
     while !is_pdf_gpu_ready() && started.elapsed() < Duration::from_secs(30) {
