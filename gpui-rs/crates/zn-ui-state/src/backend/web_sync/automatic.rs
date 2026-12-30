@@ -168,8 +168,12 @@ impl Schedule {
                 self.failures = 0;
                 PERIOD
             }
-            Ending::Stopped => PERIOD,
+            Ending::Stopped => {
+                self.synced_at = None;
+                PERIOD
+            }
             Ending::Failed => {
+                self.synced_at = None;
                 let doubled = FIRST_RETRY.saturating_mul(2_u32.saturating_pow(self.failures));
                 self.failures = self.failures.saturating_add(1);
                 doubled.min(LONGEST_RETRY)
@@ -513,6 +517,7 @@ mod tests {
             let mut schedule = Schedule::default();
             schedule.check_due(now);
             if let Some(ending) = ending {
+                schedule.synced_at = Some(ended);
                 schedule.finished(ending, 0, false, now);
             }
             schedule.returned(now, ended + RETURN_INTERVAL);
@@ -557,6 +562,7 @@ mod tests {
     #[test]
     fn a_reported_change_waits_for_the_next_try_while_syncs_fail() {
         let (mut schedule, now) = synced();
+        schedule.synced_at = Some(SystemTime::now());
         schedule.finished(Ending::Failed, 0, false, now);
         schedule.reported(now);
         schedule.listening(now, SystemTime::now());
