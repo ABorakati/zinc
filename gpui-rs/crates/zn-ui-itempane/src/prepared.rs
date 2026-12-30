@@ -7,11 +7,12 @@ use std::time::{Duration, SystemTime};
 
 use gpui::{Context, Task};
 use zn_ui_reader::pdf_engine::{page_from_png, page_to_png, rasterize_page_from_path};
+use zn_ui_state::backend::resolve_hinted_attachment_path;
 use zn_ui_state::{AttachmentKind, ItemSummary, PreparePreviews, classify_attachment};
 
 use crate::ItemPaneView;
 use crate::previews::{
-    HEADER_PREVIEW_W_PX, HeaderPdfLayout, PdfDoc, PreviewState, RENDER_OVERSAMPLE, load_preview,
+    HEADER_MINIMAL_THRESHOLD_H, HEADER_PREVIEW_W_PX, HeaderPdfLayout, PdfDoc, PreviewState, RENDER_OVERSAMPLE, load_preview,
 };
 
 /// How many papers above, and how many below the selected one have their preview made ahead.
@@ -35,6 +36,26 @@ struct Prepared {
     columns: usize,
     /// `None`: there is no PDF to show.
     pdf: Option<PreparedPdf>,
+}
+
+/// A paper whose preview is still to be made.
+struct Paper {
+    att_key: String,
+    content_type: String,
+    /// The path as the library stores it.
+    stored_path: Option<String>,
+}
+
+/// What the work in the background needs to know.
+struct Plan {
+    papers: Vec<Paper>,
+    db_path: String,
+    base_dir: Option<String>,
+    columns: usize,
+    stage_w: f32,
+    viewport_h: f32,
+    /// Asked before each paper, if the work stops on battery.
+    on_battery: Option<fn() -> bool>,
 }
 
 /// What the running or finished work was started for.
@@ -94,11 +115,11 @@ fn places_around(selected: usize, len: usize) -> impl Iterator<Item = usize> {
         .filter(move |i| *i < len)
 }
 
-/// The attachment that the top of the pane most likely shows for an item, with its type and name.
-fn attachment_of(item: &ItemSummary) -> Option<(&str, &str)> {
+/// The attachment that the top of the pane most likely shows for an item, with its type and stored path.
+fn attachment_of(item: &ItemSummary) -> Option<(&str, &str, Option<&str>)> {
     match &item.primary_attachment {
-        Some(main) => Some((&main.key, &main.content_type)),
-        None => (item.item_type == "attachment").then_some((&item.key, "")),
+        Some(main) => Some((&main.key, &main.content_type, main.path.as_deref())),
+        None => (item.item_type == "attachment").then_some((&item.key, "", None)),
     }
 }
 
@@ -114,15 +135,21 @@ fn is_online_only(path: &str) -> bool {
     zn_db::files::storage::is_online_only(path)
 }
 
-/// Reads one PDF and draws the pages that are in view before any scrolling. Runs in the background.
-fn prepare(path: String, columns: usize, stage_w: f32, viewport_h: f32) -> Option<PreparedPdf> {
-    if is_online_only(&path) {
+/// Finds and reads one PDF, and draws the pages that are in view before any scrolling. Runs in the background.
+fn prepare(plan: &Plan, paper: &Paper) -> Option<PreparedPdf> {
+    let path = resolve_hinted_attachment_path(
+        &plan.db_path,
+        plan.base_dir.as_deref(),
+        &paper.att_key,
+        paper.stored_path.as_deref(),
+    )?;
+    if classify_attachment(&paper.content_type, Some(&path)) != AttachmentKind::Pdf || is_online_only(&path) {
         return None;
     }
     let PreviewState::Pdf { doc, size, modified } = load_preview(Some(path), AttachmentKind::Pdf) else {
         return None;
     };
-    let layout = HeaderPdfLayout::new(&doc.sizes, columns, stage_w, viewport_h);
+    let layout = HeaderPdfLayout::new(&doc.sizes, plan.columns, plan.stage_w, plan.viewport_h);
     let in_view = layout.pages_of(layout.strict_visible(0.0));
     let pages = in_view.take(MAX_PAGES).map_while(|i| page_as_png(&doc.path, i, doc.sizes.get(i)?.0)).collect();
     Some(PreparedPdf { doc, size, modified, pages })
@@ -143,6 +170,12 @@ impl ItemPaneView {
         if self.only_section.is_some() {
             return;
         }
+        if self.header_height < HEADER_MINIMAL_THRESHOLD_H {
+            // The top of the pane is only the title.
+            self.attachment_previews.prepared.stop();
+            self.attachment_previews.prepared.wanted = false;
+            return;
+        }
         let Some(item) = self.last_item_key.clone() else {
             return;
         };
@@ -157,19 +190,42 @@ impl ItemPaneView {
         }
         prepared.reason = Some(reason);
         prepared.work = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(START_AFTER).await;
-            while let Ok(Some((key, path, columns, stage_w, viewport_h))) =
-                this.update(cx, |view, cx| view.next_to_prepare(cx))
-            {
-                // Also without a PDF, so that the window can draw between two papers.
-                let pdf = cx
+            // At the start, the rest of the list comes first.
+            loop {
+                cx.background_executor().timer(START_AFTER).await;
+                match this.update(cx, |view, cx| view.state.read(cx).is_loading_list()) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(_) => return,
+                }
+            }
+            let Ok(Some(mut plan)) = this.update(cx, |view, cx| view.papers_to_prepare(cx)) else {
+                return;
+            };
+            let mut papers = std::mem::take(&mut plan.papers).into_iter();
+            let plan = Arc::new(plan);
+            loop {
+                if let Some(on_battery) = plan.on_battery
+                    && cx.background_executor().spawn(async move { on_battery() }).await
+                {
+                    // Nothing adds to them any more, so do not keep their memory either.
+                    let _ = this.update(cx, |view, _| view.attachment_previews.prepared.by_attachment = HashMap::new());
+                    return;
+                }
+                let Some(paper) = papers.next() else {
+                    return;
+                };
+                let for_work = Arc::clone(&plan);
+                let (att_key, pdf) = cx
                     .background_executor()
                     .spawn_with_priority(gpui::Priority::Low, async move {
-                        prepare(path?, columns, stage_w, viewport_h)
+                        let pdf = prepare(&for_work, &paper);
+                        (paper.att_key, pdf)
                     })
                     .await;
+                let columns = plan.columns;
                 let kept = this.update(cx, |view, _| {
-                    view.attachment_previews.prepared.by_attachment.insert(key, Prepared { columns, pdf });
+                    view.attachment_previews.prepared.by_attachment.insert(att_key, Prepared { columns, pdf });
                 });
                 if kept.is_err() {
                     return;
@@ -178,34 +234,37 @@ impl ItemPaneView {
         }));
     }
 
-    /// The nearest paper without a preview: its attachment, the path of the file, and the size of the preview. Also
-    /// forgets the papers that are too far away now. `None` when all are made, or on battery.
-    #[allow(clippy::type_complexity, reason = "used in one place")]
-    fn next_to_prepare(&mut self, cx: &mut Context<Self>) -> Option<(String, Option<String>, usize, f32, f32)> {
+    /// The papers around the selected one without a preview, the nearest first. Also forgets the papers that are too
+    /// far away now. Reads no files: that is for the background.
+    fn papers_to_prepare(&mut self, cx: &mut Context<Self>) -> Option<Plan> {
         let columns = self.header_preview_columns(cx);
         let state = self.state.read(cx);
-        if state.prepare_previews == PreparePreviews::PluggedIn && (state.on_battery)() {
-            return None;
-        }
         let selected = self.last_item_key.as_deref()?;
         let place = state.items.iter().position(|item| item.key == selected)?;
-        let around: Vec<(&str, &str, &str)> = std::iter::once(place)
-            .chain(places_around(place, state.items.len()))
-            .filter_map(|i| state.items.get(i))
-            .filter_map(|item| attachment_of(item).map(|(key, kind)| (key, kind, item.title.as_str())))
-            .collect();
-        let shown = attachment_of(&state.items[place]).map(|(key, _)| key);
-        let near: HashSet<&str> = around.iter().map(|(key, _, _)| *key).collect();
+        let shown = attachment_of(&state.items[place]).map(|(key, ..)| key);
+        let around: Vec<(&str, &str, Option<&str>)> =
+            places_around(place, state.items.len()).filter_map(|i| attachment_of(state.items.get(i)?)).collect();
+        let near: HashSet<&str> = around.iter().map(|(key, ..)| *key).chain(shown).collect();
         let prepared = &mut self.attachment_previews.prepared.by_attachment;
         prepared.retain(|key, _| near.contains(key.as_str()));
-        let (key, content_type, title) = around
+        let papers = around
             .into_iter()
-            .find(|(key, _, _)| Some(*key) != shown && prepared.get(*key).is_none_or(|p| p.columns < columns))?;
-        let path = state.resolve_attachment_path_and_url(key).0;
-        let hint = path.as_deref().unwrap_or(title);
-        let path = path.clone().filter(|_| classify_attachment(content_type, Some(hint)) == AttachmentKind::Pdf);
-        let previews = &self.attachment_previews;
-        Some((key.to_owned(), path, columns, previews.header_stage_w(), self.header_preview_viewport_h()))
+            .filter(|(key, ..)| Some(*key) != shown && prepared.get(*key).is_none_or(|p| p.columns < columns))
+            .map(|(key, content_type, stored_path)| Paper {
+                att_key: key.to_owned(),
+                content_type: content_type.to_owned(),
+                stored_path: stored_path.map(str::to_owned),
+            })
+            .collect();
+        Some(Plan {
+            papers,
+            db_path: state.db_path.clone(),
+            base_dir: state.attachments_base_dir.clone(),
+            columns,
+            stage_w: self.attachment_previews.header_stage_w(),
+            viewport_h: self.header_preview_viewport_h(),
+            on_battery: (state.prepare_previews == PreparePreviews::PluggedIn).then_some(state.on_battery),
+        })
     }
 }
 

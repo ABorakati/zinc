@@ -1272,7 +1272,7 @@ impl ItemPaneView {
                 let Some(state) = state else {
                     // The preview was dropped in the meantime: the next draw reads the file.
                     if !previews.entries.contains_key(&key) {
-                        cx.notify();
+                        view.preview_arrived(cx);
                     }
                     return;
                 };
@@ -1638,7 +1638,7 @@ impl ItemPaneView {
                 .await;
             let _ = this.update(cx, |view, cx| {
                 if view.attachment_previews.page_queue.fire_coalesced_notify() {
-                    cx.notify();
+                    view.preview_arrived(cx);
                 }
             });
         })

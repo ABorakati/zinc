@@ -1032,6 +1032,24 @@ fn on_battery_previews_are_made_ahead_only_if_the_reader_wants_it(cx: &mut TestA
     assert!(made(&r).contains(&"PAPERPD2".to_owned()));
 }
 
+/// The battery is asked again for each selected paper.
+#[gpui::test]
+fn on_battery_the_previews_made_ahead_are_freed(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let places = add_papers(&mut r);
+    let made = |r: &Rig<'_>| r.cx.read(|cx| r.view.read(cx).test_prepared_previews());
+    select_paper(&mut r, 1, places[0]);
+    r.settle_n(10);
+    assert!(made(&r).contains(&"PAPERPD3".to_owned()));
+    r.state.update(r.cx, |s, _| s.on_battery = || true);
+    select_paper(&mut r, 2, places[1]);
+    r.redraw();
+    assert!(pages_of_paper(&r, 2).contains(&0), "what is there is still shown");
+    r.settle_n(10);
+    assert!(made(&r).is_empty(), "{:?}", made(&r));
+    assert!(pages_of_paper(&r, 2).contains(&0));
+}
+
 #[gpui::test]
 fn the_preview_waits_only_while_the_selection_moves_quickly(cx: &mut TestAppContext) {
     let mut r = rig(cx);

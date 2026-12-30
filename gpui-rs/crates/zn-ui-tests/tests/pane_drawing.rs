@@ -13,7 +13,7 @@ use zn_gpui_app::ZincApp;
 use zn_http_fetch::favicon_cache;
 use zn_http_fetch::proxies::{ProxyConfig, ProxyRule};
 use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture, seed_keys};
-use zn_ui_state::{ActiveAdvancedSearch, AppState, LibraryView, SavedSearchCondition};
+use zn_ui_state::{ActiveAdvancedSearch, AppState, LibraryView, PreparePreviews, SavedSearchCondition};
 
 struct Rig<'a> {
     cx: &'a mut VisualTestContext,
@@ -222,6 +222,37 @@ fn the_item_pane_does_not_wait_for_a_preview_it_does_not_show(cx: &mut TestAppCo
     add_papers(&mut r);
     select_key(&mut r, "PAPERIT1");
     assert!(r.shows_the_paper() && !was_read(&r, "PAPERPD1"));
+
+    // Nor does it make any ahead.
+    r.state.update(r.cx, |st, cx| {
+        st.prepare_previews = PreparePreviews::Always;
+        cx.notify();
+    });
+    select_key(&mut r, "PAPERIT2");
+    for _ in 0..12 {
+        r.cx.executor().advance_clock(Duration::from_millis(100));
+        r.cx.run_until_parked();
+    }
+    let made = r.cx.read(|cx| r.app.read(cx).item_pane().read(cx).test_prepared_previews());
+    assert!(made.is_empty(), "{made:?}");
+}
+
+/// Otherwise the pane would be drawn for the new paper, with an empty preview, while an arrow key is held down.
+#[gpui::test]
+fn a_late_preview_of_an_earlier_paper_does_not_draw_the_pane(cx: &mut TestAppContext) {
+    let mut r = rig(cx, "pane-late-preview");
+    add_papers(&mut r);
+    select_key(&mut r, "PAPERIT1");
+    // The selection moves on before the file of the first paper has been read. No time passes.
+    select_key(&mut r, "PAPERIT2");
+    r.cx.run_until_parked();
+    assert!(was_read(&r, "PAPERPD1") && !was_read(&r, "PAPERPD2"));
+    assert!(!r.shows_the_paper(), "the pane did not wait until the selection stops");
+    r.cx.executor().advance_clock(Duration::from_millis(200));
+    r.cx.run_until_parked();
+    r.cx.executor().advance_clock(Duration::from_millis(50));
+    r.cx.run_until_parked();
+    assert!(r.shows_the_paper() && was_read(&r, "PAPERPD2"));
 }
 
 #[gpui::test]
