@@ -10,6 +10,10 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 - **Pictures in What's New:** the notes about a new version can now show what changed.
 
+### Fixed
+
+- **Double-click in text fields:** a double-click on a word in the search box, or in any other text field, now selects the word, and a triple-click selects the whole line. Before, both only moved the cursor.
+
 ## [0.9.6] - 2026-12-30
 
 ### Added

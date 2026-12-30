@@ -9,7 +9,7 @@ use gpui::{
     prelude::*, px, relative, size,
 };
 
-use zn_richtext::editor::core::{next_grapheme, next_word, prev_grapheme, prev_word};
+use zn_richtext::editor::core::{next_grapheme, next_word, prev_grapheme, prev_word, word_at};
 
 use crate::tokens::{ThemeTokens, is_macos_platform, with_alpha};
 
@@ -491,6 +491,11 @@ impl ZnTextInput {
         cx.notify();
     }
 
+    fn select_range(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        self.move_to(range.start, cx);
+        self.select_to(range.end, cx);
+    }
+
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
         self.selected_all = false;
         let offset = self.clamp_char_boundary(offset);
@@ -571,6 +576,28 @@ impl ZnTextInput {
         let (start, line) = &self.last_lines[row.min(self.last_lines.len() - 1)];
         let idx = start + line.closest_index_for_x(position.x - bounds.left() - self.last_x_offset);
         self.clamp_char_boundary(idx).min(self.line_end(*start))
+    }
+
+    /// The word under the mouse. Right of a line's text it is the last word of the line.
+    fn word_at_mouse_position(&self, position: Point<Pixels>) -> Range<usize> {
+        // A password does not show where its words are.
+        if self.password {
+            return 0..self.content.len();
+        }
+        let nearest = self.index_for_mouse_position(position);
+        let line = self.line_start(nearest)..self.line_end(nearest);
+        let x = self.last_bounds.map(|b| position.x - b.left() - self.last_x_offset);
+        // The letter under the mouse, not the nearest gap between two letters: at the right half
+        // of a word's last letter that gap already belongs to what follows.
+        let under = self
+            .last_lines
+            .iter()
+            .find(|(start, _)| *start == line.start)
+            .zip(x)
+            .and_then(|((start, shaped), x)| Some(start + shaped.index_for_x(x.max(px(0.)))?))
+            .unwrap_or_else(|| self.previous_boundary(line.end).max(line.start));
+        let word = word_at(&self.content[line.clone()], under.saturating_sub(line.start));
+        line.start + word.start..line.start + word.end
     }
 
     fn vertical_move(&mut self, up: bool, cx: &mut Context<Self>) {
@@ -797,9 +824,15 @@ impl ZnTextInput {
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
-        self.is_selecting = true;
+        // Moving the mouse a little during a double or triple click keeps what it selected.
+        self.is_selecting = event.click_count < 2 || event.modifiers.shift;
         if event.modifiers.shift {
             self.select_to(self.index_for_mouse_position(event.position), cx);
+        } else if event.click_count == 2 {
+            self.select_range(self.word_at_mouse_position(event.position), cx);
+        } else if event.click_count > 2 {
+            let at = self.index_for_mouse_position(event.position);
+            self.select_range(self.line_start(at)..self.line_end(at), cx);
         } else {
             self.move_to(self.index_for_mouse_position(event.position), cx);
         }
@@ -1716,6 +1749,103 @@ mod tests {
             cx.update(|window, cx| window.blur(cx));
             cx.run_until_parked();
             assert_eq!(caret(cx).1, 0.);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    mod clicks {
+        use gpui::{Modifiers, TestAppContext, VisualTestContext};
+
+        use super::super::*;
+
+        fn field<'a>(
+            cx: &'a mut TestAppContext,
+            text: &str,
+            setup: impl FnOnce(ZnTextInput) -> ZnTextInput + 'static,
+        ) -> (Entity<ZnTextInput>, &'a mut VisualTestContext) {
+            let text = text.to_owned();
+            let (input, cx) = cx.add_window_view(|window, cx| {
+                cx.set_global(ThemeTokens::default());
+                let input = setup(ZnTextInput::new("", cx)).with_value(text);
+                window.focus(&input.focus_handle, cx);
+                input
+            });
+            cx.run_until_parked();
+            (input, cx)
+        }
+
+        /// Clicks `count` times at `fraction` of the letter that starts at `offset`, and gives what
+        /// is selected then.
+        fn click(
+            input: &Entity<ZnTextInput>,
+            cx: &mut VisualTestContext,
+            (offset, fraction): (usize, f32),
+            count: usize,
+        ) -> String {
+            let position = input.read_with(cx, |i, _| {
+                let row = i.last_lines.iter().rposition(|(start, _)| *start <= offset).unwrap();
+                let (start, line) = &i.last_lines[row];
+                let left = line.x_for_index(offset - start);
+                let right = line.x_for_index((i.next_boundary(offset) - start).min(line.len()));
+                let bounds = i.last_bounds.unwrap();
+                point(
+                    bounds.left() + i.last_x_offset + left + (right - left) * fraction,
+                    bounds.top() + i.last_line_h * (row as f32 + 0.5),
+                )
+            });
+            for click_count in 1..=count {
+                let (button, modifiers) = (MouseButton::Left, Modifiers::default());
+                cx.simulate_event(MouseDownEvent { button, position, modifiers, click_count, first_mouse: false });
+                // A hand is never quite still.
+                let position = position + point(px(1.), px(0.));
+                cx.simulate_event(MouseMoveEvent { position, modifiers, pressed_button: Some(button) });
+                cx.simulate_event(MouseUpEvent { button, position, modifiers, click_count });
+            }
+            input.read_with(cx, |i, _| i.content[i.selected_range.clone()].to_owned())
+        }
+
+        #[gpui::test]
+        fn a_double_click_selects_the_word_under_the_mouse(cx: &mut TestAppContext) {
+            let text = "dendritic plateau Größe";
+            let (input, cx) = field(cx, text, |i| i);
+            assert_eq!(click(&input, cx, (12, 0.1), 1), "");
+            for at in [(10, 0.1), (13, 0.5), (16, 0.9)] {
+                assert_eq!(click(&input, cx, at, 2), "plateau", "{at:?}");
+            }
+            assert_eq!(click(&input, cx, (0, 0.1), 2), "dendritic");
+            assert_eq!(click(&input, cx, (text.len() - 1, 0.9), 2), "Größe");
+            // Right of the text.
+            assert_eq!(click(&input, cx, (text.len() - 1, 6.), 2), "Größe");
+            assert_eq!(click(&input, cx, (13, 0.5), 3), text);
+
+            // Typing replaces the word.
+            click(&input, cx, (13, 0.5), 2);
+            cx.simulate_input("spike");
+            assert_eq!(input.read_with(cx, |i, _| i.content.clone()), "dendritic spike Größe");
+        }
+
+        #[gpui::test]
+        fn a_double_click_stays_on_its_line(cx: &mut TestAppContext) {
+            let (input, cx) = field(cx, "one two\nthree four", ZnTextInput::with_multiline);
+            assert_eq!(click(&input, cx, (4, 0.5), 2), "two");
+            assert_eq!(click(&input, cx, (6, 5.), 2), "two");
+            assert_eq!(click(&input, cx, (8, 0.2), 2), "three");
+            assert_eq!(click(&input, cx, (10, 0.5), 3), "three four");
+        }
+
+        #[gpui::test]
+        fn a_double_click_does_not_show_the_words_of_a_password(cx: &mut TestAppContext) {
+            let (input, cx) = field(cx, "my secret", ZnTextInput::with_password);
+            assert_eq!(click(&input, cx, (4, 0.5), 2), "my secret");
+        }
+
+        #[gpui::test]
+        fn a_double_click_in_an_empty_field_selects_nothing(cx: &mut TestAppContext) {
+            let (input, cx) = field(cx, "", |i| i);
+            let position = input.read_with(cx, |i, _| i.last_bounds.unwrap().center());
+            let (button, modifiers) = (MouseButton::Left, Modifiers::default());
+            cx.simulate_event(MouseDownEvent { button, position, modifiers, click_count: 2, first_mouse: false });
+            assert!(input.read_with(cx, |i, _| i.selected_range.is_empty()));
         }
     }
 }
