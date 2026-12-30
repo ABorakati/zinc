@@ -11,6 +11,7 @@ use gpui::{
 use zn_base::traits::{SqlBackend as _, SqlValue};
 use zn_gpui_app::ZincApp;
 use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
+use zn_ui_state::item_sections::{ItemSection, SectionDestination};
 use zn_ui_state::{ActiveTab, AppState, PopupMenuItem, ReaderTabInfo};
 
 /// A PDF of `pages` letter pages with a few lines of text each.
@@ -431,4 +432,54 @@ fn a_wide_item_pane_and_the_list_fit_beside_the_chat(cx: &mut TestAppContext) {
     draw(vcx);
     assert!(vcx.debug_bounds("ip-scroll-body").is_none());
     assert!(vcx.debug_bounds("zinc-chat-drop").is_some());
+}
+
+#[gpui::test]
+fn the_list_keeps_its_room_beside_the_chat_and_a_section_in_its_own_column(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("chat-section-column").expect("temp library");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    seed_item(&fixture, "CHATA001", "Alpha");
+    let (app, state, vcx) = open_app(cx, &fixture, true);
+    state.update(vcx, |st, cx| {
+        st.reload_all_sync();
+        st.selected_keys = vec!["CHATA001".to_owned()];
+        cx.notify();
+    });
+    app.update(vcx, |app, cx| {
+        app.test_menu_move_section(ItemSection::Tags, SectionDestination::OwnColumn, cx);
+    });
+    let widths = |vcx: &mut VisualTestContext| {
+        let list = vcx.debug_bounds("items-toolbar").expect("the item list");
+        let (sidebar, item_pane) = state.read_with(vcx, |st, _| st.drawn_side_widths).expect("the panes were drawn");
+        (f32::from(list.size.width), sidebar, item_pane)
+    };
+    let mut wrong = Vec::new();
+    for chosen in [390.0, 600.0, 1800.0] {
+        state.update(vcx, |st, cx| {
+            (st.sidebar_width, st.itempane_width) = (244.0, chosen);
+            cx.notify();
+        });
+        for window_w in [1280.0, 1400.0, 1600.0, 2000.0, 3000.0] {
+            vcx.simulate_resize(size(px(window_w), px(800.0)));
+            draw(vcx);
+            let without_chat = widths(vcx);
+            app.update(vcx, |app, cx| app.set_chat_sidebar_open(true, cx));
+            draw(vcx);
+            let (list, _, item_pane) = widths(vcx);
+            let chat = vcx.debug_bounds("zinc-chat-drop").expect("the chat");
+            let pane = vcx.debug_bounds("ip-scroll-body");
+            let list_right = vcx.debug_bounds("items-toolbar").expect("the item list").right();
+            // The separate section is the last column before the chat.
+            let columns = 1.0 + f32::from(u8::from(pane.is_some()));
+            let end = f32::from(list_right) + columns * (12.0 + item_pane);
+            if list < 270.0 || end > f32::from(chat.left()) + 0.5 || chat.right() > px(window_w + 0.5) {
+                wrong.push(format!("window {window_w}, chosen {chosen}: list {list}, columns end at {end}, chat {chat:?}"));
+            }
+            assert_eq!(state.read_with(vcx, |st, _| (st.sidebar_width, st.itempane_width)), (244.0, chosen));
+            app.update(vcx, |app, cx| app.set_chat_sidebar_open(false, cx));
+            draw(vcx);
+            assert_eq!(widths(vcx), without_chat, "window {window_w}: closing the chat brings the widths back");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

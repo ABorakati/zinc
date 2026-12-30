@@ -258,11 +258,12 @@ struct ReaderSyncKey {
     overlay_open: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// In a column with several panes, the last of these kinds decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum ColumnWidthKind {
-    Flex,
     Sidebar,
     Inspector,
+    Flex,
 }
 
 /// Floating Quiet Paper ghost pill rendered under the pointer while dragging a pane.
@@ -5120,23 +5121,11 @@ impl ZincApp {
                 Vec::with_capacity(self.dock_layout.columns.len());
             for (col_idx, col) in self.dock_layout.columns.iter().enumerate() {
                 let mut stacks = Vec::new();
-                let mut has_item_list = false;
-                let mut has_inspector = false;
-                let mut has_sidebar = false;
-                let mut has_section = false;
                 for (stack_idx, st) in col.iter().enumerate() {
                     let vis = st.visible_panes(inline_left_open, inline_right_open);
                     if let Some(active_slot) =
                         st.active_visible(inline_left_open, inline_right_open)
                     {
-                        for &s in &vis {
-                            match s {
-                                PaneSlot::ItemList => has_item_list = true,
-                                PaneSlot::Inspector => has_inspector = true,
-                                PaneSlot::Sidebar => has_sidebar = true,
-                                PaneSlot::Section(_) => has_section = true,
-                            }
-                        }
                         stacks.push(VisibleStack {
                             stack_idx,
                             stack: st.clone(),
@@ -5145,17 +5134,8 @@ impl ZincApp {
                         });
                     }
                 }
-                if !stacks.is_empty() {
-                    let width_kind = if has_item_list {
-                        ColumnWidthKind::Flex
-                    } else if has_inspector || has_section {
-                        ColumnWidthKind::Inspector
-                    } else {
-                        ColumnWidthKind::Sidebar
-                    };
-                    let is_pure_sidebar = has_sidebar
-                        && !has_item_list
-                        && !has_inspector
+                if let Some(width_kind) = column_width_kind(col, inline_left_open, inline_right_open) {
+                    let is_pure_sidebar = width_kind == ColumnWidthKind::Sidebar
                         && stacks.len() == 1
                         && stacks[0].visible_panes.len() == 1;
                     visible_cols.push(VisibleColumn {
@@ -5167,13 +5147,8 @@ impl ZincApp {
                 }
             }
 
-            let count = |kind| visible_cols.iter().filter(|c| c.width_kind == kind).count();
-            let shape = ColumnsShape {
-                window_w: library_viewport_w,
-                columns: visible_cols.len(),
-                sidebars: count(ColumnWidthKind::Sidebar),
-                item_panes: count(ColumnWidthKind::Inspector),
-            };
+            let shape =
+                ColumnsShape::of(&self.dock_layout, library_viewport_w, inline_left_open, inline_right_open);
             // What the chat leaves of these widths.
             let beside_chat = |sidebar_w, inspector_w| {
                 let panes = ResponsiveLibraryPanes { sidebar_w, inspector_w, ..before_chat };
@@ -7345,7 +7320,35 @@ struct ColumnsShape {
     item_panes: usize,
 }
 
+/// How the width of a column is found, or `None` when nothing in it is shown.
+fn column_width_kind(column: &[PaneStack], left_open: bool, right_open: bool) -> Option<ColumnWidthKind> {
+    column
+        .iter()
+        .flat_map(|stack| &stack.panes)
+        .filter(|&&slot| DockLayoutState::is_slot_visible(slot, left_open, right_open))
+        .map(|slot| match slot {
+            PaneSlot::ItemList => ColumnWidthKind::Flex,
+            PaneSlot::Inspector | PaneSlot::Section(_) => ColumnWidthKind::Inspector,
+            PaneSlot::Sidebar => ColumnWidthKind::Sidebar,
+        })
+        .max()
+}
+
 impl ColumnsShape {
+    fn of(layout: &DockLayoutState, window_w: f32, left_open: bool, right_open: bool) -> Self {
+        let mut shape = Self { window_w, columns: 0, sidebars: 0, item_panes: 0 };
+        for column in &layout.columns {
+            match column_width_kind(column, left_open, right_open) {
+                Some(ColumnWidthKind::Sidebar) => shape.sidebars += 1,
+                Some(ColumnWidthKind::Inspector) => shape.item_panes += 1,
+                Some(ColumnWidthKind::Flex) => {}
+                None => continue,
+            }
+            shape.columns += 1;
+        }
+        shape
+    }
+
     /// What the columns beside the list can take, so that the list keeps `LIST_MIN_W`.
     fn beside_the_list(&self) -> f32 {
         self.window_w - 24.0 - 12.0 * self.columns.saturating_sub(1) as f32 - LIST_MIN_W
@@ -7401,50 +7404,57 @@ impl ZincApp {
             return (panes, 0.);
         }
         // In a split view, both halves give up their part.
-        make_room_beside(panes, library_w * (1. - beside / window_w))
+        make_room_beside(panes, library_w * (1. - beside / window_w), &self.dock_layout)
     }
 }
 
 /// Fits the panes of the library into `available_w`, so that nothing is cut off: the item pane
-/// gets narrower, then the sidebar. The item pane is hidden before it is too narrow to read.
+/// gets narrower, then the sidebar. The item pane is hidden before it is too narrow to read. A
+/// section in a column of its own is as wide as the item pane, and stays.
 /// Also returns the width that the panes gave up.
 fn make_room_beside(
     mut panes: ResponsiveLibraryPanes,
     available_w: f32,
+    layout: &DockLayoutState,
 ) -> (ResponsiveLibraryPanes, f32) {
     const MIN_CENTER_W: f32 = 280.;
-    const MIN_SIDEBAR_W: f32 = 170.;
     const COMFORTABLE_INSPECTOR_W: f32 = 320.;
     const MIN_INSPECTOR_W: f32 = 280.;
     const GAP: f32 = 12.;
+    let shape = |p: &ResponsiveLibraryPanes| ColumnsShape::of(layout, available_w, p.left_open, p.right_open);
     let sides = |p: &ResponsiveLibraryPanes| {
-        let left = if p.left_open { p.sidebar_w + GAP } else { 0. };
-        let right = if p.right_open {
-            p.inspector_w + GAP
-        } else {
-            0.
-        };
-        GAP + left + right
+        let shape = shape(p);
+        GAP + shape.sidebars as f32 * (p.sidebar_w + GAP) + shape.item_panes as f32 * (p.inspector_w + GAP)
     };
-    let missing = |p: &ResponsiveLibraryPanes| (sides(p) + MIN_CENTER_W - available_w).max(0.);
+    // What each of `columns` has to give up.
+    let missing = |p: &ResponsiveLibraryPanes, columns: usize| {
+        (sides(p) + MIN_CENTER_W - available_w).max(0.) / columns.max(1) as f32
+    };
     let shrink = |width: f32, min: f32, by: f32| width - by.min((width - min).max(0.));
+    let narrower = |mut p: ResponsiveLibraryPanes, min_inspector_w: f32| {
+        let ColumnsShape { sidebars, item_panes, .. } = shape(&p);
+        if item_panes > 0 {
+            p.inspector_w = shrink(p.inspector_w, COMFORTABLE_INSPECTOR_W, missing(&p, item_panes));
+        }
+        if sidebars > 0 {
+            p.sidebar_w = shrink(p.sidebar_w, SIDEBAR_MIN_W, missing(&p, sidebars));
+        }
+        if item_panes > 0 {
+            p.inspector_w = shrink(p.inspector_w, min_inspector_w, missing(&p, item_panes));
+        }
+        p
+    };
 
     let before = sides(&panes);
     panes.center_min_w = panes.center_min_w.min(MIN_CENTER_W);
-    if panes.right_open {
-        let sidebar_w = panes.sidebar_w;
-        panes.inspector_w = shrink(panes.inspector_w, COMFORTABLE_INSPECTOR_W, missing(&panes));
-        if panes.left_open {
-            panes.sidebar_w = shrink(sidebar_w, MIN_SIDEBAR_W, missing(&panes));
+    let without_item_pane = ResponsiveLibraryPanes { right_open: false, ..panes };
+    if shape(&without_item_pane).item_panes < shape(&panes).item_panes {
+        panes = narrower(panes, MIN_INSPECTOR_W);
+        if missing(&panes, 1) > 0.5 {
+            panes = narrower(without_item_pane, ITEM_PANE_MIN_W);
         }
-        panes.inspector_w = shrink(panes.inspector_w, MIN_INSPECTOR_W, missing(&panes));
-        if missing(&panes) > 0.5 {
-            panes.right_open = false;
-            panes.sidebar_w = sidebar_w;
-        }
-    }
-    if panes.left_open {
-        panes.sidebar_w = shrink(panes.sidebar_w, MIN_SIDEBAR_W, missing(&panes));
+    } else {
+        panes = narrower(panes, ITEM_PANE_MIN_W);
     }
     let given = before - sides(&panes);
     (panes, given)
@@ -7607,7 +7617,7 @@ mod tests {
     fn panes_make_room_for_the_chat_without_cutting_anything_off() {
         let full = || compute_responsive_library_panes(1400.0, true, true, 240.0, 390.0);
         // The usual chat width: nothing changes.
-        let (usual, given) = make_room_beside(full(), 1400.0 - 368.0);
+        let (usual, given) = make_room_beside(full(), 1400.0 - 368.0, &DockLayoutState::default());
         assert_eq!(
             (usual.sidebar_w, usual.inspector_w, given),
             (240.0, 390.0, 0.0)
@@ -7615,7 +7625,7 @@ mod tests {
         for chat in [368.0_f32, 450.0, 520.0, 598.0, 648.0] {
             for window in [1100.0_f32, 1280.0, 1400.0, 1900.0] {
                 let available = window - chat;
-                let (p, given) = make_room_beside(full(), available);
+                let (p, given) = make_room_beside(full(), available, &DockLayoutState::default());
                 let right = if p.right_open {
                     p.inspector_w + 12.0
                 } else {
@@ -7633,11 +7643,11 @@ mod tests {
             }
         }
         // As in a 1400 px window with a wide chat: narrower, and still there.
-        let (wide, given) = make_room_beside(full(), 1400.0 - 598.0);
+        let (wide, given) = make_room_beside(full(), 1400.0 - 598.0, &DockLayoutState::default());
         assert!(wide.right_open && wide.sidebar_w == 170.0);
         assert!((wide.inspector_w - 316.0).abs() < 0.01 && (given - 144.0).abs() < 0.01);
         // Too little room for three: the item pane goes, and the sidebar keeps its width.
-        let (tight, _) = make_room_beside(full(), 1100.0 - 560.0);
+        let (tight, _) = make_room_beside(full(), 1100.0 - 560.0, &DockLayoutState::default());
         assert!(!tight.right_open && tight.sidebar_w == 236.0);
     }
 
@@ -7735,10 +7745,36 @@ mod tests {
     #[test]
     fn a_wide_item_pane_makes_room_for_the_chat() {
         let panes = compute_responsive_library_panes(3000.0, true, true, 240.0, 1800.0);
-        let (beside_chat, given) = make_room_beside(panes, 3000.0 - 900.0);
+        let (beside_chat, given) = make_room_beside(panes, 3000.0 - 900.0, &DockLayoutState::default());
         assert!(beside_chat.right_open && beside_chat.sidebar_w == 240.0);
         assert_eq!(beside_chat.inspector_w, 1544.0);
         assert_eq!(given, 1800.0 - 1544.0, "nothing is hidden");
+    }
+
+    #[test]
+    fn every_column_as_wide_as_the_item_pane_makes_room_for_the_chat() {
+        let column = |slot| vec![PaneStack::single(slot)];
+        let mut layout = DockLayoutState::default();
+        layout.columns.push(column(PaneSlot::Section(ItemSection::Tags)));
+        for sections in 1..=2 {
+            for left_open in [true, false] {
+                for right_open in [true, false] {
+                    // From the smallest window in which the list, the sidebar and the sections fit.
+                    for available in (766 + 272 * (sections - 1)..=3000).step_by(7) {
+                        let available = available as f32;
+                        let panes = compute_responsive_library_panes(3000.0, left_open, right_open, 244.0, 600.0);
+                        let (p, given) = make_room_beside(panes, available, &layout);
+                        let columns = sections as f32 + f32::from(u8::from(p.right_open));
+                        let left = if p.left_open { p.sidebar_w + 12.0 } else { 0.0 };
+                        let list = available - 12.0 - left - columns * (p.inspector_w + 12.0);
+                        assert!(list >= 279.5, "{available}: {list} for the list, {p:?}");
+                        assert!(p.left_open == left_open && (right_open || !p.right_open));
+                        assert!(p.inspector_w >= 260.0 && p.sidebar_w >= 170.0 && given >= 0.0);
+                    }
+                }
+            }
+            layout.columns.push(column(PaneSlot::Section(ItemSection::Notes)));
+        }
     }
 
     #[test]
