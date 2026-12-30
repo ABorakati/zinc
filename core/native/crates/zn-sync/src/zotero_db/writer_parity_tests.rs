@@ -276,6 +276,15 @@ fn parity_item_roundtrip_stores_zotero_exact_values_and_noop_reapply() {
         .unwrap();
     assert_eq!((synced, version, lib), (0, 0, 1));
     assert_eq!(date_added, client_dm);
+    // A new "Date Added" alone is a change for Zotero too.
+    let mut moved = data.clone();
+    moved["dateAdded"] = json!("2024-05-06T07:08:09Z");
+    let r = apply_ok(&writer, vec![wi(key, moved.clone())]);
+    assert_eq!(r[0].changed, Some(true));
+    let stored = |sql: &str| raw(&dir).query_row(sql, [key], |r| r.get::<_, String>(0)).unwrap();
+    assert_eq!(stored("SELECT dateAdded FROM items WHERE key = ?"), "2024-05-06 07:08:09");
+    moved["dateAdded"] = json!("2024-05-06T07:08:09.500Z");
+    assert_eq!(apply_ok(&writer, vec![wi(key, moved)])[0].changed, Some(false));
     assert_eq!(item_fields(&dir, key)["date"], "2024-04-16 2024-04-16");
     // The creator row exists; Zotero stores NULL in the *Normalized columns when normalising only changes ASCII case.
     assert_eq!(

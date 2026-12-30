@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-// bun plugin-api/samples/test.ts [--only word-count|quick-tags|chinese-title|mcp-tools|highlight-export] [--keep]
+// bun plugin-api/samples/test.ts [--only word-count|quick-tags|attachment-order|chinese-title|mcp-tools|highlight-export] [--keep]
 //
 // Builds the sample plugins with tools/plugin-kit/scripts/build-plugin.ts (the JS ones through sdk/js/scripts/build.ts, which
 // bundles the SDK and then calls it), loads each into Zinc's own plugin runtime (the Rust crate zn-wasm-runtime, the same Wasmtime
@@ -136,6 +136,60 @@ const samples: Sample[] = [
 				// an export the plugin does not implement is a no-op, not a trap
 				await p.call("events", "on-locale-changed", ["de"]);
 				await p.call("note-events", "on-note-event", [{ tag: "editor-closed", val: { id: "x", kind: "note", read_only: false } }]).catch(() => { });
+				check(await stillRunning(p), "plugin is still running");
+			} finally {
+				await p.shutdown();
+			}
+		},
+	},
+	{
+		name: "attachment-order",
+		build: (out) => buildJsPlugin({ dir: join(here, "attachment-order"), out, log: (l) => console.error("   ", l) }),
+		async run(out) {
+			const p = await open(out, { "extend.register-section": ok });
+			try {
+				const files = ["ATT00001", "ATT00002", "ATT00003"];
+				const web = { ...pdf("WEB00001", "AAAA1111") };
+				web.val = { key: "WEB00001", data: JSON.stringify({ itemType: "attachment", parentItem: "AAAA1111", linkMode: "imported_url", contentType: "text/html", title: "page" }) };
+				const added = (key: string, dateAdded: string) => ({ tag: "update-item", val: { key, patch: JSON.stringify({ dateAdded }) } });
+				await seed(p, [
+					paper("AAAA1111"), ...files.map((key) => pdf(key, "AAAA1111")), web,
+					added("ATT00001", "2026-01-05T10:00:00Z"), added("ATT00002", "2026-01-05T10:00:00Z"), added("ATT00003", "2026-03-01T10:00:00Z"), added("WEB00001", "2026-01-01T10:00:00Z"),
+					paper("BBBB2222"), create("SNAP0001", { itemType: "attachment", parentItem: "BBBB2222", linkMode: "imported_url", contentType: "text/html", title: "snapshot" }),
+					create("LINK0001", { itemType: "attachment", parentItem: "BBBB2222", linkMode: "linked_url", contentType: "text/html", url: "https://example.org", title: "link" }),
+					create("SNAP0002", { itemType: "attachment", parentItem: "BBBB2222", linkMode: "imported_url", contentType: "application/xhtml+xml", title: "xhtml" }),
+					added("SNAP0001", "2026-01-01T10:00:00Z"), added("LINK0001", "2026-01-01T10:00:05Z"), added("SNAP0002", "2026-01-01T10:00:09Z"),
+				]);
+				const best = () => host(p, "attachments", "best-attachments", ["AAAA1111"]);
+				const dates = async () => ((await host(p, "library", "get-summaries", [[...files, "WEB00001"], [], {}, false])) as { dateAdded: string }[]).map((s) => s.dateAdded);
+				const press = async (handler: string) => String(((await p.call("ui-events", "on-event", [1n, uiEvent(handler)])) as any)?.content?.val);
+				const inOrder = (tree: string) => [...tree.matchAll(/"up:(\w+)"/g)].map((m) => m[1]);
+				eq(calledWith(p, "extend.register-section").map((c) => (c.args[0] as any).paneId), ["attachment-order"], "registers the section");
+
+				const mounted = (await p.call("ui-events", "mount", [1n, viewContext("attachment-order", { itemKey: "AAAA1111" })])) as any;
+				eq(inOrder(String(mounted?.content?.val)), ["ATT00001", "WEB00001", "ATT00002", "ATT00003"], "lists the main file, then the others by date");
+
+				eq(inOrder(await press("up:ATT00003")), ["ATT00001", "WEB00001", "ATT00003", "ATT00002"], "a file moves up");
+				eq(await dates(), ["2026-01-05T10:00:00Z", "2026-03-01T10:00:01Z", "2026-03-01T10:00:00Z", "2026-01-01T10:00:00Z"], "only the file that was passed gets a new date");
+				eq(inOrder(await press("up:ATT00003")), ["ATT00001", "ATT00003", "WEB00001", "ATT00002"], "also past a web page");
+				eq(inOrder(await press("up:ATT00003")), ["ATT00003", "ATT00001", "WEB00001", "ATT00002"], "and to the first place");
+				eq((await best() as string[])[0], "ATT00003", "Zinc opens the file that is now first");
+				eq(inOrder(await press("up:WEB00001")), ["ATT00003", "WEB00001", "ATT00001", "ATT00002"], "a web page moves up");
+
+				const before = await dates();
+				check((await press("up:WEB00001")).includes("cannot be first"), "a web page does not replace a PDF as the main file, and the section says why");
+				check((await press("down:ATT00003")).includes("cannot be first"), "the same when the PDF moves down");
+				check(!(await press("down:ATT00002")).includes("cannot be first"), "the message goes away with the next press");
+				eq(await dates(), before, "none of these changes a date");
+
+				// A web link is never the main file, also when its type is that of the main file. The two types of web pages count as one.
+				await p.call("ui-events", "mount", [1n, viewContext("attachment-order", { itemKey: "BBBB2222" })]);
+				check((await press("up:LINK0001")).includes("cannot be first"), "a web link does not replace a saved web page as the main file");
+				await press("up:SNAP0002");
+				eq(inOrder(await press("up:SNAP0002")), ["SNAP0002", "SNAP0001", "LINK0001"], "a saved web page of the other type does");
+
+				const missing = (await p.call("ui-events", "mount", [2n, viewContext("attachment-order", { itemKey: "NOPE0000" })])) as any;
+				check(String(missing?.content?.val).includes("NOPE0000") && String(missing?.content?.val).includes("callout"), "an item that is gone gives a message", missing?.content);
 				check(await stillRunning(p), "plugin is still running");
 			} finally {
 				await p.shutdown();

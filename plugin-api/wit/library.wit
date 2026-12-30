@@ -352,6 +352,7 @@ interface library {
 
   /// A partial update (PATCH semantics): fields present in `patch` are set, absent fields are untouched, a
   /// field set to "" is cleared. `creators`, `tags`, `collections`, `relations` replace the whole list when present.
+  /// `dateAdded` takes an ISO 8601 date and time with seconds and a time zone (`2026-01-31T12:00:00Z`), kept to the second. It cannot be cleared. Zinc shows the attachments of an item in this order, after its main file.
   record item-update {
     key: item-key,
     patch: json,
