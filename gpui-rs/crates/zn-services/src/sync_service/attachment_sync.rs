@@ -90,6 +90,14 @@ impl AttachmentSync {
         }
     }
 
+    /// Counts the files of the group library `name` too.
+    pub fn add(&mut self, group: Self, name: &str) {
+        self.counts.downloaded += group.counts.downloaded;
+        self.counts.uploaded += group.counts.uploaded;
+        self.counts.failed += group.counts.failed;
+        self.phase_errors.extend(group.phase_errors.into_iter().map(|e| format!("{name}: {e}")));
+    }
+
     pub fn message_suffix(&self) -> String {
         let FileCounts {
             downloaded,

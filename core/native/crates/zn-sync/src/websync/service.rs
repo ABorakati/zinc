@@ -574,7 +574,11 @@ pub(super) fn without_outbox(
 }
 
 pub fn download_missing(ctx: &FilesContext<'_>, job: &mut FileJob) -> CoreResult<()> {
-    let todo = missing_locally(ctx.db, ctx.fs, ref_of(ctx).id)?;
+    let mut todo = missing_locally(ctx.db, ctx.fs, ref_of(ctx).id)?;
+    if ctx.webdav.is_none() {
+        // zotero.org gives the MD5 of every file it has. Without one, nobody has uploaded the file.
+        todo.retain(|a| a.md5.is_some());
+    }
     job.total = todo.len();
     job.done = 0;
     job.failed = 0;
@@ -1376,7 +1380,8 @@ impl WebSyncService {
         }
     }
 
-    fn group_libraries(&self, db: &dyn SqlBackend) -> CoreResult<Vec<Library>> {
+    /// The groups that this library knows, without the ones the account has left.
+    pub fn group_libraries(&self, db: &dyn SqlBackend) -> CoreResult<Vec<Library>> {
         Ok(list_libraries(db, false)?
             .into_iter()
             .filter(|l| l.library_type == zn_db::db::libraries::LibraryType::Group)
@@ -1546,7 +1551,8 @@ impl WebSyncService {
         serde_json::from_str(&raw).ok()
     }
 
-    fn discover_groups(&self, db: &dyn SqlBackend, http: &dyn HttpBackend) -> CoreResult<()> {
+    /// Asks zotero.org for the groups of the account, and notes their names and what the account may change.
+    pub fn discover_groups(&self, db: &dyn SqlBackend, http: &dyn HttpBackend) -> CoreResult<()> {
         let uid = self.user_id(db)?;
         let mut q = BTreeMap::new();
         q.insert("format".to_owned(), "versions".to_owned());
@@ -2221,7 +2227,7 @@ mod tests {
         )
         .unwrap();
         for (key, library) in [("USERFILE", 1), ("GROUPFI2", 2), ("GROUPFI3", 2)] {
-            let data = json!({"itemType": "attachment", "linkMode": "imported_file", "filename": "a.pdf"});
+            let data = json!({"itemType": "attachment", "linkMode": "imported_file", "filename": "a.pdf", "md5": "remote-md5"});
             zn_db::db::items::create_item(
                 &db,
                 data.as_object().unwrap(),
@@ -2327,7 +2333,7 @@ mod tests {
                         headers: h,
                         body: serde_json::to_vec(&json!([
                             {"key": "PARENT01", "version": 1, "data": {"key": "PARENT01", "version": 1, "itemType": "journalArticle", "title": "P"}},
-                            {"key": "SNAP0001", "version": 2, "data": {"key": "SNAP0001", "version": 2, "itemType": "attachment", "parentItem": "PARENT01", "linkMode": "imported_url", "contentType": "text/html", "filename": "index.html"}}
+                            {"key": "SNAP0001", "version": 2, "data": {"key": "SNAP0001", "version": 2, "itemType": "attachment", "parentItem": "PARENT01", "linkMode": "imported_url", "contentType": "text/html", "filename": "index.html", "md5": md5_bytes(b"<html>one</html>")}}
                         ]))
                         .unwrap(),
                     });

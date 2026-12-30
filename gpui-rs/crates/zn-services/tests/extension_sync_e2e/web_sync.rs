@@ -46,7 +46,7 @@ use zn_db::db::items::{
 use zn_db::db::libraries::library_by_group_id;
 use zn_db::db::rusqlite_backend::RusqliteBackend;
 use zn_db::files::storage::NativeFs;
-use zn_services::{ConflictResolution, FullSyncSummary, ServicesManager, ZoteroSyncConfig};
+use zn_services::{resolve_conflict, ConflictResolution, FullSyncSummary, ServicesManager, ZoteroSyncConfig};
 use zn_http_fetch::UreqHttpBackend;
 use zn_sync::import::resolve_files::md5_bytes;
 use zn_sync::websync::keystore::MemoryKeyStore;
@@ -2172,6 +2172,204 @@ fn a_webdav_server_that_disappears_is_not_asked_for_every_file() {
     assert_eq!(summary.files_failed, 2, "{summary:?}");
     let error = summary.webdav_error.expect("the problem is reported");
     assert!(error.contains("stopped answering"), "{error}");
+}
+
+// =================================================================================================
+// Group libraries, synced by the app
+// =================================================================================================
+
+const LAB_FILE: &[u8] = b"shared lab protocol";
+
+/// Two groups on the server: one that the person may edit, and one that is read-only for them.
+fn with_groups(label: &str) -> Env {
+    let env = Env::new(label);
+    env.fake.with(|st| {
+        st.add_group(LAB, "Lab", USER_ID, "members", "members");
+        st.add_group(READ_ONLY, "Journal Club", 999, "admins", "admins");
+        let lab = &mut st.groups.get_mut(&LAB).unwrap().lib;
+        lab.put_collection("LABCOLL1", "Protocols");
+        lab.put_item("LABPAPER", json!({"title": "Group paper", "collections": ["LABCOLL1"]}));
+        lab.put_item(
+            "LABFILE1",
+            json!({
+                "itemType": "attachment", "parentItem": "LABPAPER", "linkMode": "imported_file",
+                "contentType": "text/plain", "filename": "protocol.txt", "title": "protocol.txt",
+                "md5": md5_bytes(LAB_FILE)
+            }),
+        );
+        lab.put_file("LABFILE1", LAB_FILE);
+        let club = &mut st.groups.get_mut(&READ_ONLY).unwrap().lib;
+        club.put_item("ROPAPER1", json!({"title": "Read-only paper"}));
+        st.user.put_item("MYPAPER1", json!({"title": "My own paper"}));
+    });
+    env
+}
+
+fn library_of_group(env: &Env, group: i64) -> i64 {
+    library_by_group_id(&env.db, group).unwrap().expect("the group is in Zinc").id
+}
+
+fn writes_to_groups(env: &Env) -> Vec<String> {
+    let log = env.fake.log_since(0);
+    let writes = log.iter().filter(|l| l.req.method != "GET" && l.req.path.starts_with("/groups/"));
+    writes.map(|l| format!("{} {}", l.req.method, l.req.path)).collect()
+}
+
+#[test]
+fn the_app_syncs_group_libraries_in_both_directions() {
+    let env = with_groups("app-groups");
+    let summary = env.sync();
+    assert_eq!(summary.group_errors, Vec::<String>::new());
+    assert_eq!(summary.files_downloaded, 1, "{summary:?}");
+    let (lab, club) = (library_of_group(&env, LAB), library_of_group(&env, READ_ONLY));
+    assert_eq!(item_library(&env.db, "LABPAPER"), Some(lab));
+    assert_eq!(item_library(&env.db, "ROPAPER1"), Some(club));
+    assert_eq!(item_library(&env.db, "MYPAPER1"), Some(1));
+    assert_eq!(
+        count(&env.db, &format!("SELECT count(*) AS n FROM collections WHERE key = 'LABCOLL1' AND library_id = {lab}")),
+        1
+    );
+    let file = attachment_path(&env.db, "LABFILE1").expect("the file of the group has a path");
+    assert_eq!(fs::read(file).unwrap(), LAB_FILE);
+    assert_eq!(writes_to_groups(&env), Vec::<String>::new());
+
+    // A change, a new item and a new file made here reach the group, and nothing else does.
+    patch_title_at(&env.db, "LABPAPER", "Changed in Zinc", "2026-06-01T09:00:00Z");
+    create_local_item(
+        &env.db,
+        "LABNEW01",
+        lab,
+        json!({"itemType": "journalArticle", "title": "Added in Zinc"}),
+        "2026-06-01T09:00:00Z",
+    );
+    let folder = env.fixture.dir.join("storage").join("LABNEWF1");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("new.txt"), b"new file").unwrap();
+    create_local_attachment(&env.db, "LABNEWF1", "LABNEW01", lab, "new.txt", &folder.join("new.txt"));
+    // A change of the read-only group that is already in the queue is not sent.
+    env.db
+        .execute(
+            &format!("INSERT INTO sync_outbox(type, key, op, library_id) VALUES('item', 'ROPAPER1', 'upsert', {club})"),
+            &[],
+        )
+        .unwrap();
+    let summary = env.sync();
+    assert_eq!(summary.group_errors, Vec::<String>::new());
+    assert_eq!(summary.files_uploaded, 1, "{summary:?}");
+    env.fake.with(|st| {
+        let lab = &st.groups[&LAB].lib;
+        assert_eq!(lab.title("LABPAPER").as_deref(), Some("Changed in Zinc"));
+        assert_eq!(lab.title("LABNEW01").as_deref(), Some("Added in Zinc"));
+        assert!(lab.items.contains_key("LABNEWF1"));
+        assert_eq!(st.user.items.keys().collect::<Vec<_>>(), ["MYPAPER1"]);
+        assert_eq!(st.groups[&READ_ONLY].lib.version, 1);
+    });
+    assert!(writes_to_groups(&env).iter().all(|w| w.contains("/groups/100/")), "{:?}", writes_to_groups(&env));
+
+    // A deletion by somebody else arrives too.
+    env.fake.with(|st| st.groups.get_mut(&LAB).unwrap().lib.remove_item("LABNEW01"));
+    env.sync();
+    assert_eq!(item_library(&env.db, "LABNEW01"), None);
+}
+
+#[test]
+fn a_file_that_nobody_has_uploaded_is_not_asked_for() {
+    let env = with_groups("app-groups-no-file");
+    env.fake.with(|st| {
+        st.groups.get_mut(&LAB).unwrap().lib.put_item(
+            "LABEMPTY",
+            json!({
+                "itemType": "attachment", "parentItem": "LABPAPER", "linkMode": "imported_file",
+                "contentType": "application/pdf", "filename": "never.pdf", "title": "never.pdf"
+            }),
+        );
+    });
+    let summary = env.sync();
+    assert_eq!((summary.files_downloaded, summary.files_failed), (1, 0), "{summary:?}");
+    assert!(env.fake.log_since(0).iter().all(|l| !l.req.path.contains("LABEMPTY/file")));
+}
+
+#[test]
+fn nothing_is_sent_to_groups_while_sending_is_off() {
+    let env = with_groups("app-groups-receive-only");
+    let config = ZoteroSyncConfig { push: false, ..sync_config() };
+    env.sync_with(&config);
+    patch_title_at(&env.db, "LABPAPER", "Changed in Zinc", "2026-06-01T09:00:00Z");
+    let folder = env.fixture.dir.join("storage").join("LABNEWF1");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("new.txt"), b"new file").unwrap();
+    let lab = library_of_group(&env, LAB);
+    create_local_attachment(&env.db, "LABNEWF1", "LABPAPER", lab, "new.txt", &folder.join("new.txt"));
+    let summary = env.sync_with(&config);
+    assert_eq!((summary.pushed_items, summary.files_uploaded), (0, 0), "{summary:?}");
+    assert_eq!(writes_to_groups(&env), Vec::<String>::new());
+}
+
+#[test]
+fn files_of_groups_are_on_zotero_org_while_my_library_uses_webdav() {
+    let env = with_groups("app-groups-webdav");
+    let config = webdav_config(&env.fake, "secret");
+    assert_eq!(env.sync_with(&config).files_downloaded, 1);
+    let lab = library_of_group(&env, LAB);
+    let folder = env.fixture.dir.join("storage").join("LABNEWF1");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("new.txt"), b"new file").unwrap();
+    create_local_attachment(&env.db, "LABNEWF1", "LABPAPER", lab, "new.txt", &folder.join("new.txt"));
+    let summary = env.sync_with(&config);
+    assert_eq!((summary.files_uploaded, summary.files_failed), (1, 0), "{summary:?}");
+    assert!(env.fake.with(|st| st.groups[&LAB].lib.files.contains_key("LABNEWF1")));
+    assert!(env.fake.log_since(0).iter().all(|l| !l.req.path.contains("/dav/zotero/LAB")));
+}
+
+#[test]
+fn keeping_both_versions_of_a_deleted_group_item_stays_in_the_group() {
+    let env = with_groups("app-groups-deleted-conflict");
+    assert!(env.sync().groups_changed);
+    let lab = library_of_group(&env, LAB);
+    env.db.execute("DELETE FROM items WHERE key IN ('LABFILE1', 'LABPAPER')", &[]).unwrap();
+    env.fake.with(|st| {
+        st.groups.get_mut(&LAB).unwrap().lib.put_item(
+            "LABPAPER",
+            json!({"title": "Changed there", "dateModified": "2020-01-01T00:00:00Z"}),
+        );
+    });
+    let summary = env.sync();
+    let [conflict] = &summary.conflicts[..] else { panic!("one conflict: {summary:?}") };
+    assert_eq!((conflict.library_id, item_library(&env.db, "LABPAPER")), (Some(lab), None));
+    let outcome = resolve_conflict(&env.db, conflict, ConflictResolution::KeepBoth, None).unwrap();
+    assert_eq!(item_library(&env.db, &outcome.created_copy_key.unwrap()), Some(lab));
+}
+
+#[test]
+fn leaving_a_group_counts_as_a_change() {
+    let env = with_groups("app-groups-left");
+    env.sync();
+    let summary = env.sync();
+    assert!(!summary.changed_library(), "{summary:?}");
+    env.fake.with(|st| st.groups.remove(&READ_ONLY));
+    let summary = env.sync();
+    assert!(summary.groups_changed && summary.changed_library(), "{summary:?}");
+    assert!(library_by_group_id(&env.db, READ_ONLY).unwrap().unwrap().removed);
+}
+
+#[test]
+fn a_group_that_fails_does_not_stop_the_others() {
+    let env = with_groups("app-groups-error");
+    env.fake.with(|st| {
+        st.inject_api_replies.push(("/groups/200/".to_owned(), Reply::text(403, "Forbidden")));
+    });
+    let summary = env.sync();
+    assert_eq!(summary.group_errors.len(), 1, "{summary:?}");
+    assert!(summary.group_errors[0].starts_with("Journal Club: "), "{summary:?}");
+    assert!(!summary.group_errors[0].contains("Web API"), "{summary:?}");
+    assert!(summary.message.contains("Journal Club"), "{summary:?}");
+    assert_eq!(item_library(&env.db, "LABPAPER"), Some(library_of_group(&env, LAB)));
+    assert_eq!(item_library(&env.db, "MYPAPER1"), Some(1));
+    assert_eq!(item_library(&env.db, "ROPAPER1"), None);
+
+    let summary = env.sync();
+    assert_eq!(summary.group_errors, Vec::<String>::new());
+    assert!(item_library(&env.db, "ROPAPER1").is_some());
 }
 
 // =================================================================================================

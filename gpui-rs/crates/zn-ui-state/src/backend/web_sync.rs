@@ -409,7 +409,8 @@ impl AppState {
             SyncPartner::ZoteroOrg => {
                 let waiting = self
                     .db
-                    .query_rows("SELECT count(DISTINCT type || key) AS n FROM sync_outbox WHERE library_id = 1", &[])
+                    .query_rows("SELECT count(DISTINCT type || key) AS n FROM sync_outbox
+                          WHERE library_id IN (SELECT id FROM libraries WHERE editable = 1 AND removed = 0)", &[])
                     .ok()
                     .and_then(|rows| rows.first()?.get_i64("n"))
                     .unwrap_or(0);
@@ -421,7 +422,7 @@ impl AppState {
                         1 => " 1 change made in Zinc is waiting and will be sent now.".to_owned(),
                         n => format!(" {n} changes made in Zinc are waiting and will be sent now."),
                     };
-                    format!("What you change or delete in Zinc is also changed or deleted on zotero.org, and then in Zotero on all your computers.{now}")
+                    format!("What you change or delete in Zinc is also changed or deleted on zotero.org, and then in Zotero on all your computers. This includes your group libraries, where it changes for the other members too.{now}")
                 };
                 format!(
                     "{sends}\n\nZinc copies its own library before it syncs, but going back to that copy does not undo changes on zotero.org.\n\n{backup}"
@@ -821,6 +822,21 @@ mod native {
         text
     }
 
+    /// The title and the reasons, when My Library was synced but something else was not.
+    fn what_was_not_synced(summary: &FullSyncSummary) -> Option<(&'static str, String)> {
+        let files = summary.webdav_error.as_ref().map(|e| format!("Attachment files: {e}."));
+        let groups = (!summary.group_errors.is_empty())
+            .then(|| format!("Group libraries: {}.", summary.group_errors.join("; ")));
+        match (files, groups) {
+            (Some(files), Some(groups)) => {
+                Some(("Library synced, but not all files and group libraries", format!("{files} {groups}")))
+            }
+            (Some(files), None) => Some(("Library synced, but not all attachment files", files)),
+            (None, Some(groups)) => Some(("Library synced, but not all group libraries", groups)),
+            (None, None) => None,
+        }
+    }
+
     /// One sync cycle on an open library. Blocking.
     fn run_sync(
         job: &Job,
@@ -1105,19 +1121,17 @@ mod native {
                     } else {
                         self.sync_status = status_before.unwrap_or(SyncState::Idle);
                     }
-                    let webdav_error = summary.webdav_error.clone();
+                    let missing = what_was_not_synced(&summary);
+                    let incomplete = missing.is_some();
                     self.web_sync.last_summary = Some(summary);
-                    let (title, details) = match &webdav_error {
-                        Some(error) => (
-                            "Library synced, but not all attachment files",
-                            format!("{text}. Attachment files: {error}."),
-                        ),
+                    let (title, details) = match missing {
+                        Some((title, why)) => (title, format!("{text}. {why}")),
                         None => ("Library synced", text),
                     };
                     if same_library {
                         self.show_zotero_local_problem();
                     }
-                    if automatic && same_library && webdav_error.is_some() {
+                    if automatic && same_library && incomplete {
                         self.sync_status = SyncState::Error(format!("{title}. {details}"));
                     }
                     // New conflicts wait for the person's decision, so they are always announced.
@@ -1128,7 +1142,7 @@ mod native {
                     self.toast(
                         title,
                         Some(details),
-                        if webdav_error.is_some() {
+                        if incomplete {
                             ToastKind::Error
                         } else if has_conflicts {
                             ToastKind::Info
@@ -1277,12 +1291,23 @@ mod native {
             summary.conflicts.push(SyncConflict {
                 id: "conflict:A".to_owned(),
                 item_key: "A".to_owned(),
+                library_id: None,
                 title: "A".to_owned(),
                 local_modified: String::new(),
                 remote_modified: String::new(),
                 diff_summary: String::new(),
             });
             assert!(describe_summary(&summary).ends_with(". 1 conflict needs your review"));
+        }
+
+        #[test]
+        fn a_group_that_failed_is_named_with_the_reason() {
+            let mut summary = FullSyncSummary::default();
+            assert_eq!(what_was_not_synced(&summary), None);
+            summary.group_errors = vec!["Lab: no access".to_owned(), "Club: no answer".to_owned()];
+            let (title, why) = what_was_not_synced(&summary).unwrap();
+            assert_eq!(title, "Library synced, but not all group libraries");
+            assert_eq!(why, "Group libraries: Lab: no access; Club: no answer.");
         }
 
         #[test]

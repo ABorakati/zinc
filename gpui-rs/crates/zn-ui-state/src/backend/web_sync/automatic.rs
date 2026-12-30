@@ -138,14 +138,16 @@ impl Schedule {
     }
 }
 
-/// The newest change of My Library that is waiting to be sent, 0 for none, and whether one was made
-/// at or after `since`. Groups are left out, because this sync does not send their changes.
-fn unsent_changes(db: &dyn SqlBackend, since: Option<&str>) -> (i64, bool) {
+/// The newest change that is waiting to be sent, 0 for none, and whether one was made at or after
+/// `since`. Groups that the person may not edit, or has left, are left out, and so is My Library
+/// unless the API key may change it (`my_library`).
+fn unsent_changes(db: &dyn SqlBackend, since: Option<&str>, my_library: bool) -> (i64, bool) {
     let since = since.map_or(SqlValue::Null, |at| SqlValue::Text(at.to_owned()));
     let rows = db.query_rows(
         "SELECT coalesce(max(seq), 0) AS newest, coalesce(max(at >= ?), 0) AS changed
-         FROM sync_outbox WHERE library_id = 1",
-        &[since],
+         FROM sync_outbox WHERE library_id IN (SELECT id FROM libraries WHERE editable = 1 AND removed = 0)
+         AND (library_id <> 1 OR ?)",
+        &[since, SqlValue::Integer(i64::from(my_library))],
     );
     let Ok(rows) = rows else {
         return (0, false);
@@ -178,8 +180,8 @@ impl AppState {
             return;
         }
         let account = self.zotero_sync_account();
-        if account.settings.push && account.can_write {
-            let (newest, _) = unsent_changes(&*self.db, None);
+        if account.settings.push && (account.can_write || account.writable_groups > 0) {
+            let (newest, _) = unsent_changes(&*self.db, None, account.can_write);
             self.web_sync.schedule.note_changes(newest, now);
         }
         if !self.web_sync.schedule.sync_due(now) {
@@ -241,7 +243,8 @@ impl AppState {
     /// Plan the next automatic sync after one ended, whoever started it.
     pub(super) fn plan_next_sync(&mut self, ending: Ending, cx: &Context<Self>) {
         let started = self.web_sync.schedule.sync_started.take();
-        let (newest, changed) = unsent_changes(&*self.db, started.as_deref());
+        let can_write = self.zotero_sync_account().can_write;
+        let (newest, changed) = unsent_changes(&*self.db, started.as_deref(), can_write);
         let now = cx.background_executor().now();
         self.web_sync.schedule.finished(ending, newest, changed, now);
     }
@@ -260,6 +263,28 @@ mod tests {
         schedule.check_due(now);
         schedule.finished(Ending::Synced, 0, false, now);
         (schedule, now)
+    }
+
+    #[test]
+    fn a_change_in_a_group_counts_when_it_can_be_sent() {
+        let db = zn_db::db::rusqlite_backend::RusqliteBackend::open_library(":memory:").unwrap();
+        db.execute(
+            "INSERT INTO libraries(id, type, group_id, name, editable, removed)
+             VALUES(2, 'group', 10, 'Lab', 1, 0), (3, 'group', 11, 'Read-only', 0, 0), (4, 'group', 12, 'Left', 1, 1)",
+            &[],
+        )
+        .unwrap();
+        for (library, my_library, counts) in
+            [(3, true, false), (4, true, false), (2, false, true), (1, true, true), (1, false, false)]
+        {
+            db.execute("DELETE FROM sync_outbox", &[]).unwrap();
+            db.execute(
+                &format!("INSERT INTO sync_outbox(type, key, op, library_id) VALUES('item', 'ITEM0001', 'upsert', {library})"),
+                &[],
+            )
+            .unwrap();
+            assert_eq!(unsent_changes(&db, None, my_library).0 > 0, counts, "library {library}");
+        }
     }
 
     #[test]
