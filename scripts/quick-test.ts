@@ -39,7 +39,7 @@ while (result.status !== "completed") {
 }
 
 const job = (await $`gh api repos/${REPO}/actions/runs/${run}/jobs --jq .jobs[0].id`.text()).trim();
-const log = (await $`gh api repos/${REPO}/actions/jobs/${job}/logs`.quiet().nothrow().text())
+const log = (await $`gh api --allow-escape-sequences repos/${REPO}/actions/jobs/${job}/logs`.quiet().nothrow().text())
 	.split(/\r?\n/)
 	.map((l) => l.replace(/^\S+Z /, "").replace(/\x1b\[[0-9;]*m/g, ""));
 const at = log.findIndex((l) => /^\s*(Compiling|Finished|error)/.test(l));
