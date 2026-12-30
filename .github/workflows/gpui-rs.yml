@@ -62,6 +62,8 @@ env:
   ZN_UPDATE_PUBKEY: ${{ vars.ZN_UPDATE_PUBKEY }}
   RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag || (github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name) || '' }}
   PACK_VERSION: ${{ inputs.version || github.event.release.tag_name || inputs.release_tag || '' }}
+  # Every test process has its own data folder, so without this each one compiles the translator engine again.
+  ZN_TRANSLATOR_CACHE_DIR: ${{ github.workspace }}/gpui-rs/target/translator-cache
 
 jobs:
   # Fast (5s) gate: parses optional `targets` on `workflow_dispatch`, checks which of the 5

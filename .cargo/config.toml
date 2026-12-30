@@ -1,3 +1,7 @@
 [target.x86_64-pc-windows-msvc]
 linker = "rust-lld.exe"
 rustflags = ["-C", "linker-flavor=lld-link"]
+
+# Every test process has its own data folder, so without this each one compiles the translator engine again.
+[env]
+ZN_TRANSLATOR_CACHE_DIR = { value = "gpui-rs/target/translator-cache", relative = true }
