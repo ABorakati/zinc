@@ -1,3 +1,4 @@
+pub mod agent_files;
 pub mod http;
 pub mod library_io_tools;
 pub mod manage_tools;

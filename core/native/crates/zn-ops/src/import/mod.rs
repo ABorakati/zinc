@@ -865,7 +865,7 @@ pub(crate) fn import_text_with(
 }
 
 /// The path of the library database the connection has open, `None` for an in-memory one.
-fn main_db_file(db: &dyn SqlBackend) -> Option<String> {
+pub fn main_db_file(db: &dyn SqlBackend) -> Option<String> {
     db.query_rows("PRAGMA database_list", &[])
         .ok()?
         .into_iter()

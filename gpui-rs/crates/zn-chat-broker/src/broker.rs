@@ -1001,7 +1001,7 @@ impl ChatBroker {
                         "version": BROKER_SERVER_VERSION
                     },
                     "instructions": if scope.is_whole_library() {
-                        "The user's Zinc library. Zinc asks the user before it changes anything."
+                        "The user's Zinc library. Zinc asks the user before it changes anything except agent files."
                     } else {
                         "Papers the user chose from their Zinc library. Suggested edits wait for the user's approval."
                     }
@@ -1143,13 +1143,16 @@ impl ChatBroker {
         let Some(def) = find(&known).or_else(|| find(&self.fetch_library_defs()?)) else {
             return Ok(None);
         };
-        if !library_tools::needs_approval(&def, args) {
+        let read_only = scope.library_access != LibraryAccess::AskBeforeChanges;
+        if !library_tools::needs_approval(&def, args)
+            && !(read_only && matches!(name, "create_agent_file" | "agent_file_changed"))
+        {
             let result = tools
                 .call(name, args)
                 .unwrap_or_else(|e| text_result(&library_tools::host_message(&e), true));
             return Ok(Some(result));
         }
-        if scope.library_access != LibraryAccess::AskBeforeChanges {
+        if read_only {
             return Ok(Some(text_result(
                 "The user set this conversation to read only, so nothing was changed.",
                 true,

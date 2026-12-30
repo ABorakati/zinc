@@ -78,6 +78,7 @@ use zn_chat_ui::{
     TrustWarningState, TrustedCitations, TurnPhase, default_external_cli_trust_notice,
     format_quotes_for_prompt, parse_safe_citation_uri, sanitize_display_text,
 };
+use zn_mcp::mcp::agent_files::{self, Access};
 use zn_mcp::mcp::pdf_tools::{inspect_pdf_file_for_chat, render_pdf_file_page_for_chat};
 use zn_ui_reader::PdfDocumentData;
 use zn_ui_reader::paper_markdown::{
@@ -657,6 +658,8 @@ struct PendingPermissionInternal {
     tool_call_id: String,
     title: String,
     options: Vec<PermissionOptionSummary>,
+    /// Zinc is finding out whether this needs the user at all. Not shown until then.
+    checking: bool,
 }
 
 struct FixedScope {
@@ -793,6 +796,12 @@ enum BrokerOp {
         uris: Vec<String>,
         item_titles: BTreeMap<String, String>,
     },
+    /// May the assistant read, or `change`, these files without a question to the user?
+    CheckAgentFiles {
+        request_id: u64,
+        paths: Vec<PathBuf>,
+        change: bool,
+    },
     StageBridgeNoteProposal {
         library_id: u64,
         proposal: ResearchNoteProposal,
@@ -834,6 +843,11 @@ enum BrokerOutcome {
     },
     CitationPreviewsResolved {
         previews: BTreeMap<String, CitationPreview>,
+    },
+    AgentFilesChecked {
+        request_id: u64,
+        /// `None`: not only agent files, so the user decides.
+        allowed: Option<bool>,
     },
     Revoked,
 }
@@ -1127,9 +1141,12 @@ pub fn build_grounding_preamble(scope: PreambleScope<'_>, allows_proposals: bool
             "What the user attached or is looking at is context for the question, not a limit: use the rest of the library whenever it helps.\n",
         );
     }
-    out.push_str(
-        "Use only the zinc-chat-broker tools for this conversation. Do not use any other Zinc server (such as \"zinc\").\n",
-    );
+    let own_files = allows_proposals && matches!(scope, PreambleScope::Library { all_tools: true });
+    out.push_str(if own_files {
+        "For the library, use only the zinc-chat-broker tools. Do not use any other Zinc server (such as \"zinc\").\n"
+    } else {
+        "Use only the zinc-chat-broker tools for this conversation. Do not use any other Zinc server (such as \"zinc\").\n"
+    });
     out.push_str(
         "Workflow: start with search_passages when finding relevant passages across papers, then call read_paper around the hit (or find_in_paper inside a paper), and use get_figure for figures or tables. Other available tools: get_item, get_fulltext, get_annotations, pdf_inspect, pdf_render_page, search_library.\n",
     );
@@ -1145,6 +1162,9 @@ pub fn build_grounding_preamble(scope: PreambleScope<'_>, allows_proposals: bool
                 out.push_str(&format!(
                     "You may add, edit, tag, organise and export. Zinc shows the user every change and asks them first. So when they ask for a change, call the tool at once: do not ask for permission in your answer as well. When a tool answers that the user has not answered yet, call {WAIT_TOOL} with the id it gave.\n"
                 ));
+                out.push_str(
+                    "Agent files (AGENTS.md, AGENTS-<name>.md) are yours: edit them with your own file-editing tool, not with a shell command, at the path that Zinc gives you, then call agent_file_changed.\n",
+                );
             }
         }
         _ => {
@@ -2318,6 +2338,15 @@ fn spawn_broker_thread(
                             });
                         }
                     }
+                    BrokerOp::CheckAgentFiles { request_id, paths, change } => {
+                        let allowed = exec_on(executor.as_ref(), move |db| {
+                            let access = paths.iter().map(|path| agent_files::access(db, path).ok().flatten());
+                            let access: Option<Vec<Access>> = access.collect();
+                            Ok(access.map(|files| !change || !files.contains(&Access::ReadOnly)))
+                        });
+                        let allowed = allowed.ok().flatten();
+                        let _ = out_tx.send(BrokerOutcome::AgentFilesChecked { request_id, allowed });
+                    }
                     BrokerOp::Shutdown => {
                         let svc = broker_holder
                             .lock()
@@ -2691,6 +2720,13 @@ impl ChatController {
     }
 
     fn poll_changes(&mut self) {
+        let lines = self.library_tools.take_agent_file_lines();
+        if !lines.is_empty() {
+            self.pending_actions.push(HostAction::LibraryCommitted);
+        }
+        for line in lines {
+            self.add_note(line);
+        }
         let Some(changes) = &self.changes else {
             return;
         };
@@ -3755,6 +3791,23 @@ impl ChatController {
         }
     }
 
+    /// Ask the library whether a call only reads or edits agent files, which needs no question. False when it cannot be.
+    fn check_agent_files(&self, request_id: u64, tool_kind: Option<&str>, paths: Vec<PathBuf>) -> bool {
+        let is = |kind: &str| tool_kind.is_some_and(|k| k.eq_ignore_ascii_case(kind));
+        let change = is("edit");
+        let whole = self.active_scope.as_ref().is_some_and(|s| s.whole);
+        let may = whole && (is("read") || (change && self.permission_posture.allows_proposals()));
+        may && !paths.is_empty()
+            && self.broker_tx.as_ref().is_some_and(|tx| {
+                tx.send(BrokerOp::CheckAgentFiles { request_id, paths, change }).is_ok()
+            })
+    }
+
+    /// The questions about a tool that wait for the user.
+    fn shown_permissions(&self) -> impl Iterator<Item = &PendingPermissionInternal> {
+        self.pending_permissions.iter().filter(|p| !p.checking)
+    }
+
     /// Put a line of Zinc's own at this point of the conversation. A running answer goes
     /// on in a new part below it.
     fn add_note(&mut self, text: String) {
@@ -4056,8 +4109,7 @@ impl ChatController {
         let limits = SidebarLimits::default();
         let trusted = self.current_trusted_citations();
         let pending_permissions = self
-            .pending_permissions
-            .iter()
+            .shown_permissions()
             .map(|p| PendingPermissionRequest {
                 request_id: p.request_id,
                 tool_call_id: p.tool_call_id.clone(),
@@ -4120,7 +4172,7 @@ impl ChatController {
             && !matches!(turn.phase, TurnPhase::Cancelling)
         {
             if !self.waiting.is_empty()
-                || !self.pending_permissions.is_empty()
+                || self.shown_permissions().next().is_some()
                 || !self.pending_questions.is_empty()
             {
                 turn.phase = TurnPhase::WaitingTool {
@@ -4395,6 +4447,26 @@ impl ChatController {
                 self.status_banner = Some(message);
                 self.dirty = true;
             }
+            BrokerOutcome::AgentFilesChecked { request_id, allowed } => {
+                // Gone when the turn was stopped meanwhile.
+                let waiting = self.pending_permissions.iter().position(|p| p.request_id == request_id && p.checking);
+                if let Some(pos) = waiting {
+                    let answer = allowed.map(|allowed| match allowed {
+                        true => PermissionOptionKindSummary::AllowOnce,
+                        false => PermissionOptionKindSummary::RejectOnce,
+                    });
+                    let mut options = self.pending_permissions[pos].options.iter();
+                    if let Some(option) = options.find(|o| Some(o.kind) == answer).map(|o| o.option_id.clone()) {
+                        self.pending_permissions.remove(pos);
+                        if let Some(worker) = self.worker.as_ref() {
+                            let _ = worker.respond_permission(request_id, PermissionDecision::SelectOption(option));
+                        }
+                    } else {
+                        self.pending_permissions[pos].checking = false;
+                    }
+                    self.dirty = true;
+                }
+            }
             BrokerOutcome::CitationPreviewsResolved { previews } => {
                 let mut changed = false;
                 for (uri, preview) in previews {
@@ -4604,6 +4676,7 @@ impl ChatController {
                 tool_name,
                 tool_kind,
                 title,
+                paths,
                 options,
                 decision: None,
             } => {
@@ -4635,6 +4708,7 @@ impl ChatController {
                             .find(|t| t.id == tool_call_id)
                             .map(|t| t.name.clone())
                     });
+                    let checking = self.check_agent_files(request_id, tool_kind.as_deref(), paths);
                     self.pending_permissions.push(PendingPermissionInternal {
                         request_id,
                         tool_call_id,
@@ -4642,6 +4716,7 @@ impl ChatController {
                             zn_i18n::t(zn_i18n::MsgId::AppChatRunExternalTool).to_string()
                         }),
                         options,
+                        checking,
                     });
                     self.dirty = true;
                 }
@@ -5152,6 +5227,7 @@ impl Drop for ChatController {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zn_chat_broker::ChatBroker;
     use zn_chat_broker::SingleConnDb;
     use zn_chat_discovery::addon::test_support::FakeNpm;
     use zn_chat_ui::{AddonSetupPhase, ReaderContextRef, SelectionItemRef};
@@ -5332,7 +5408,7 @@ mod tests {
         }
     }
 
-    fn make_ctrl(enabled: bool, db: Arc<SingleConnDb>, ws: &Path) -> ChatController {
+    fn make_ctrl(enabled: bool, db: Arc<dyn LibraryExecutor>, ws: &Path) -> ChatController {
         let exe = find_fixture_exe();
         ChatController::new(ChatControllerConfig {
             enabled,
@@ -5356,6 +5432,15 @@ mod tests {
         })
     }
 
+    /// A library in a file, opened for each call.
+    struct FileLibrary(String);
+
+    impl LibraryExecutor for FileLibrary {
+        fn with_backend(&self, f: Box<dyn FnOnce(&dyn zn_base::traits::SqlBackend) + Send + 'static>) {
+            f(&zn_db::db::rusqlite_backend::RusqliteBackend::open_library(&self.0).unwrap());
+        }
+    }
+
     /// Zinc's own tools, with one that changes the library.
     #[derive(Debug, Default)]
     struct FakeTools {
@@ -5366,6 +5451,8 @@ mod tests {
         fn list(&self) -> Result<Vec<serde_json::Value>, HostError> {
             Ok(vec![
                 serde_json::json!({ "name": "add_items", "title": "Add papers", "inputSchema": {} }),
+                serde_json::json!({ "name": "create_agent_file", "inputSchema": {} }),
+                serde_json::json!({ "name": "agent_file_changed", "inputSchema": {} }),
             ])
         }
 
@@ -5375,6 +5462,10 @@ mod tests {
             _args: &serde_json::Value,
         ) -> Result<serde_json::Value, HostError> {
             self.calls.lock().unwrap().push(name.to_owned());
+            if name == "create_agent_file" {
+                let text = r#"{"file":"AGENTS.md","created":true}"#;
+                return Ok(serde_json::json!({ "content": [{ "type": "text", "text": text }] }));
+            }
             Ok(serde_json::json!({ "content": [{ "type": "text", "text": "added" }] }))
         }
     }
@@ -5529,7 +5620,7 @@ mod tests {
             matches!(c.connection, AgentConnectionState::Connected { .. })
         });
         // A session whose token the test knows, in place of the assistant's.
-        let (broker, active) = {
+        let open = |ctrl: &ChatController, library_access| {
             let guard = ctrl.broker_holder.lock().unwrap();
             let svc = guard.as_ref().unwrap();
             let active = svc
@@ -5543,7 +5634,7 @@ mod tests {
                         allowed_read_tools: BTreeSet::new(),
                         allowed_proposal_kinds: BTreeSet::new(),
                         allow_library_scoped_search: true,
-                        library_access: LibraryAccess::AskBeforeChanges,
+                        library_access,
                     },
                     60_000,
                     now_epoch_ms(),
@@ -5551,6 +5642,24 @@ mod tests {
                 .unwrap();
             (Arc::clone(svc.broker()), active)
         };
+        let call_agent_file_tool = |(broker, active): (Arc<_>, ActiveChatSession), name: &str| {
+            let request = format!(r#"{{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{{"name":"{name}","arguments":{{}}}}}}"#);
+            let broker: Arc<ChatBroker> = broker;
+            broker.handle_mcp_jsonrpc(&active.token, &request, now_epoch_ms()).unwrap()
+        };
+        for name in ["create_agent_file", "agent_file_changed"] {
+            let refused = call_agent_file_tool(open(&ctrl, LibraryAccess::ReadAll), name);
+            assert!(refused.contains("read only"), "{refused}");
+        }
+        assert!(tools.calls.lock().unwrap().is_empty());
+        call_agent_file_tool(open(&ctrl, LibraryAccess::AskBeforeChanges), "create_agent_file");
+        assert_eq!(tools.calls.lock().unwrap().drain(..).count(), 1, "it asked");
+        wait_for(&mut ctrl, Duration::from_secs(5), |c| {
+            c.messages.iter().any(|m| m.markdown == "The assistant created AGENTS.md.")
+        });
+        assert!(ctrl.drain_host_actions().iter().any(|a| matches!(a, HostAction::LibraryCommitted)));
+
+        let (broker, active) = open(&ctrl, LibraryAccess::AskBeforeChanges);
         ctrl.active_scope.as_mut().unwrap().session_id = active.session_id.clone();
         let call = |id: u32| {
             let (broker, token) = (Arc::clone(&broker), active.token.clone());
@@ -6465,7 +6574,7 @@ mod tests {
         let pdf_path = ws.join("synthetic.pdf");
         write_synthetic_pdf(&pdf_path, "Synthetic PDF page text for Zinc");
         let db = seed_db_with_pdf(Some(&pdf_path));
-        let mut ctrl = make_ctrl(true, Arc::clone(&db), &ws);
+        let mut ctrl = make_ctrl(true, db.clone(), &ws);
         connect_and_ack(&mut ctrl);
 
         let session_id = ctrl.active_session_id().expect("session");
@@ -6792,6 +6901,90 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ws);
     }
 
+    #[test]
+    fn only_agent_files_in_the_storage_go_without_a_question() {
+        let ws = temp_workspace("agent-files");
+        let folder = ws.join("storage").join("AGNT1234");
+        std::fs::create_dir_all(&folder).unwrap();
+        let library = FileLibrary(ws.join("library.sqlite").to_string_lossy().into_owned());
+        library.with_backend(Box::new(|db| {
+            db.execute_batch(
+                "INSERT INTO items(key, item_type, title, data, date_added, date_modified, library_id)
+                 VALUES('ABCD1234', 'journalArticle', 'Alpha Paper', '{}', '2026-01-01', '2026-01-01', 1),
+                       ('AGNT1234', 'attachment', 'Methods', '{}', '2026-01-01', '2026-01-01', 1);
+                 INSERT INTO attachments(item_key, link_mode, content_type, path)
+                 VALUES('AGNT1234', 'imported_file', 'text/markdown', 'AGENTS-methods.md');",
+            )
+            .unwrap();
+        }));
+        for file in [
+            folder.join("AGENTS-methods.md"),
+            folder.join("paper.pdf"),
+            ws.join("AGENTS.md"),
+        ] {
+            std::fs::write(file, "").unwrap();
+        }
+        let mut ctrl = make_ctrl(true, Arc::new(library), &ws);
+        connect_and_ack(&mut ctrl);
+        ctrl.active_scope.as_mut().unwrap().whole = true;
+
+        let ask = |kind: &str, path: &Path| format!("ask-perm:struct|Edit|{kind}||{}", path.display());
+        submit(&mut ctrl, &ask("edit", &folder.join("AGENTS-methods.md")));
+        wait_for(&mut ctrl, Duration::from_secs(5), |c| c.active_turn.is_none());
+        let said = |c: &ChatController, text: &str| c.messages.iter().any(|m| m.markdown.contains(text));
+        assert!(said(&ctrl, "perm:allow_once"));
+        submit(&mut ctrl, &ask("read", &folder.join("AGENTS-methods.md")));
+        wait_for(&mut ctrl, Duration::from_secs(5), |c| c.active_turn.is_none());
+
+        for prompt in [
+            ask("edit", &folder.join("paper.pdf")),
+            ask("read", &folder.join("paper.pdf")),
+            ask("edit", &ws.join("AGENTS.md")),
+            ask("edit", &folder.join("../../AGENTS.md")),
+            ask("edit", &folder.join("AGENTS-missing.md")),
+            ask("execute", &folder.join("AGENTS-methods.md")),
+            "ask-perm:struct|Edit|edit|".to_owned(),
+        ] {
+            submit(&mut ctrl, &prompt);
+            wait_for(&mut ctrl, Duration::from_secs(5), |c| c.shown_permissions().next().is_some());
+            let request_id = ctrl.pending_permissions[0].request_id;
+            ctrl.handle_event(make_env(ChatSidebarEvent::RespondPermission {
+                request_id,
+                option_id: Some("reject_once".to_owned()),
+            }));
+            wait_for(&mut ctrl, Duration::from_secs(5), |c| c.active_turn.is_none());
+        }
+
+        // In a group whose files the user may only read, the assistant can read them, and Zinc refuses an edit.
+        let move_to_group = |editable: i64| {
+            FileLibrary(ws.join("library.sqlite").to_string_lossy().into_owned()).with_backend(Box::new(move |db| {
+                db.execute_batch(&format!(
+                    "INSERT OR REPLACE INTO libraries(id, type, group_id, name, editable) VALUES(2, 'group', 7, 'Theirs', {editable});
+                     UPDATE items SET library_id = 2 WHERE key = 'AGNT1234';"
+                ))
+                .unwrap();
+            }));
+        };
+        move_to_group(0);
+        ctrl.messages.clear();
+        submit(&mut ctrl, &ask("read", &folder.join("AGENTS-methods.md")));
+        wait_for(&mut ctrl, Duration::from_secs(5), |c| c.active_turn.is_none());
+        assert!(!said(&ctrl, "perm:reject_once"));
+        submit(&mut ctrl, &ask("edit", &folder.join("AGENTS-methods.md")));
+        wait_for(&mut ctrl, Duration::from_secs(5), |c| c.active_turn.is_none());
+        assert!(said(&ctrl, "perm:reject_once"));
+        move_to_group(1);
+
+        // A conversation that may change nothing can still read them.
+        ctrl.permission_posture = PermissionPosture::ReadOnly;
+        submit(&mut ctrl, &ask("read", &folder.join("AGENTS-methods.md")));
+        wait_for(&mut ctrl, Duration::from_secs(5), |c| c.active_turn.is_none());
+        submit(&mut ctrl, &ask("edit", &folder.join("AGENTS-methods.md")));
+        wait_for(&mut ctrl, Duration::from_secs(5), |c| c.shown_permissions().next().is_some());
+        ctrl.shutdown();
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
     /// The fixture asks one question for a colour, with fixed options only.
     fn ask_colour(ctrl: &mut ChatController) -> u64 {
         let script = serde_json::json!([{
@@ -6923,7 +7116,7 @@ mod tests {
     fn scope_change_revokes_access_and_proposals_approve_reject_stale() {
         let db = seed_db();
         let ws = temp_workspace("scope-proposals");
-        let mut ctrl = make_ctrl(true, Arc::clone(&db), &ws);
+        let mut ctrl = make_ctrl(true, db.clone(), &ws);
         connect_and_ack(&mut ctrl);
 
         let old_session = ctrl.active_session_id().expect("active session");
@@ -7760,6 +7953,17 @@ mod tests {
 
         svc.shutdown(now_epoch_ms());
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn only_a_chat_that_can_create_agent_files_may_edit_them() {
+        let allows = |scope, proposals| build_grounding_preamble(scope, proposals).contains("agent_file_changed");
+        assert!(allows(PreambleScope::Library { all_tools: true }, true));
+        assert!(!allows(PreambleScope::Library { all_tools: true }, false), "read-only");
+        assert!(!allows(PreambleScope::Library { all_tools: false }, true));
+        assert!(!allows(PreambleScope::Papers(&[]), true));
+        let papers = build_grounding_preamble(PreambleScope::Papers(&[]), true);
+        assert!(papers.contains("Use only the zinc-chat-broker tools for this conversation"));
     }
 
     #[test]

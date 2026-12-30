@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agent_client_protocol::schema::ProtocolVersion;
@@ -8,7 +8,7 @@ use agent_client_protocol::v1::schema::{
     ImageContent, Implementation, InitializeRequest, NewSessionRequest, RequestPermissionOutcome,
     RequestPermissionRequest, RequestPermissionResponse, ResourceLink, SelectedPermissionOutcome,
     SessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
-    SetSessionModeRequest, StopReason, ToolCallUpdate,
+    SetSessionModeRequest, StopReason, ToolCallContent, ToolCallUpdate, ToolCallUpdateFields,
 };
 use agent_client_protocol::v1::{ActiveSession, ConnectionTo, SessionMessage, SessionSetup};
 use agent_client_protocol::{Agent, ByteStreams, Client};
@@ -368,6 +368,7 @@ impl AcpSessionHandle {
                         let tool_call_id = req.tool_call.tool_call_id.0.to_string();
                         let (tool_name, tool_kind) = tool_identity(&req.tool_call);
                         let title = req.tool_call.fields.title.clone();
+                        let paths = named_paths(&req.tool_call.fields);
                         responder.respond(RequestPermissionResponse::new(outcome))?;
                         event = Some(SessionEvent::PermissionRequested {
                             request_id,
@@ -375,6 +376,7 @@ impl AcpSessionHandle {
                             tool_name,
                             tool_kind,
                             title,
+                            paths,
                             options,
                             decision: Some(effective_decision),
                         });
@@ -526,6 +528,16 @@ pub(crate) fn tool_identity(call: &ToolCallUpdate) -> (Option<String>, Option<St
         return (Some(format!("mcp__{server}__{tool}")), None);
     }
     (fields.name.clone(), fields.kind.map(|k| format!("{k:?}")))
+}
+
+/// Every file a tool call names, in its locations and its diffs.
+pub(crate) fn named_paths(fields: &ToolCallUpdateFields) -> Vec<PathBuf> {
+    let located = fields.locations.iter().flatten().map(|l| l.path.clone());
+    let diffs = fields.content.iter().flatten().filter_map(|c| match c {
+        ToolCallContent::Diff(diff) => Some(diff.path.clone()),
+        _ => None,
+    });
+    located.chain(diffs).collect()
 }
 
 pub(crate) fn default_deny_permission_handler() -> PermissionHandler {

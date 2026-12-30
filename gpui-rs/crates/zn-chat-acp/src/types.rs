@@ -625,6 +625,8 @@ pub enum SessionEvent {
         tool_name: Option<String>,
         tool_kind: Option<String>,
         title: Option<String>,
+        /// The files the call names, in its locations and its diffs.
+        paths: Vec<PathBuf>,
         options: Vec<PermissionOptionSummary>,
         decision: Option<PermissionDecision>,
     },

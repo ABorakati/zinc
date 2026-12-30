@@ -180,6 +180,14 @@ impl ItemPaneView {
     pub fn test_preview_kind(&self, att_key: &str) -> Option<&'static str> {
         self.attachment_previews.state(att_key).map(|s| s.name())
     }
+
+    /// The size on the file card of attachment `att_key`, in bytes.
+    pub fn test_card_size(&self, att_key: &str) -> Option<u64> {
+        match self.attachment_previews.state(att_key)? {
+            crate::previews::PreviewState::Card { size, .. } => *size,
+            _ => None,
+        }
+    }
 }
 
 impl ItemPaneView {

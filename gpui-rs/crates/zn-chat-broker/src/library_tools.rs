@@ -318,6 +318,8 @@ pub(crate) fn needs_approval(def: &Value, args: &Value) -> bool {
         "manage_collections" => !preview,
         // They can save a citation style, which is not part of the library.
         "format_bibliography" | "format_document" => false,
+        // One makes an empty file and overwrites none, the other reads a file again for the search.
+        "create_agent_file" | "agent_file_changed" => false,
         _ => true,
     }
 }
@@ -564,6 +566,7 @@ mod tests {
                 json!({ "op": "delete", "confirm": false }),
             ),
             ("format_bibliography", json!({})),
+            ("create_agent_file", json!({ "itemKey": "ABCD1234" })),
         ] {
             assert!(!asks(name, args.clone()), "{name} {args}");
         }

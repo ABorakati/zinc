@@ -11,6 +11,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
 use zn_base::error::{CoreError, CoreResult};
+use crate::db::attachments::is_agent_file;
 use crate::files::zotmoov::{
     PATTERN_HELP, PatternOptions, base_name_for, clean_segment, expand_pattern, meta_of_item,
     strip_accents, validate_pattern,
@@ -3063,6 +3064,10 @@ pub fn plan_relocate(
             push_skip("already a stored file", None);
             continue;
         }
+        if imported && wanted.is_none() && is_agent_file(path_basename(from)) {
+            push_skip("agent file: assistants find it in Zinc's own storage", None);
+            continue;
+        }
         if link_mode == "imported_url" && is_snapshot(content_type) {
             push_skip(
                 "web page snapshot (kept together with its resources)",
@@ -3933,8 +3938,23 @@ mod tests {
             &[SqlValue::Text(orig.clone())],
         ).unwrap();
 
+        // An agent file stays where assistants can edit it.
+        let notes = att_dir.with_file_name("ATT00003").join("AGENTS.md").to_string_lossy().into_owned();
+        std::fs::create_dir_all(att_dir.with_file_name("ATT00003")).unwrap();
+        std::fs::write(&notes, b"notes").unwrap();
+        db.execute(
+            "INSERT INTO items(key, item_type, parent_key, title, data, date_added, date_modified)
+             VALUES('ATT00003', 'attachment', 'AAAAAAA1', 'AGENTS.md', '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            &[],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO attachments(item_key, link_mode, content_type, path) VALUES('ATT00003', 'imported_file', 'text/markdown', ?)",
+            &[SqlValue::Text(notes.clone())],
+        ).unwrap();
+
         let plan = plan_move(&db, Some(&db_file), None, None).unwrap();
-        assert_eq!(plan.count, 1);
+        assert_eq!((plan.count, plan.skipped.len()), (1, 1));
+        assert_eq!(plan.skipped[0].path, notes);
         let report = run_move(&db, Some(&db_file), None, &plan, MoveHooks::default()).unwrap();
         assert_eq!(report.moved, 1);
         assert!(report.failed.is_empty());

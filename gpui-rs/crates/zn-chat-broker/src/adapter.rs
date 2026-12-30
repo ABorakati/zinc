@@ -30,6 +30,7 @@ use zn_base::traits::{SqlBackend, SqlValue};
 use zn_base::util::format_iso_utc;
 use zn_db::db::annotations::{get_annotations, new_annotation_key, upsert_annotations_at};
 use zn_db::db::attachments::{
+    FILE_NAME_COLUMN, is_agent_file, row_file_name,
     get_attachment_with_base, pick_primary, resolve_stored_path_with_base,
 };
 use zn_db::db::items::get_item_detail_with;
@@ -1653,17 +1654,21 @@ fn read_fulltext(
             } else {
                 let rows = db
                     .query_rows(
-                        "SELECT i.key, a.content_type
-                         FROM items i
-                         LEFT JOIN attachments a ON a.item_key = i.key
-                         JOIN fulltext f ON f.attachment_key = i.key
-                         WHERE i.parent_key = ? AND i.item_type = 'attachment' AND i.deleted = 0
-                           AND length(f.content) > 0",
+                        &format!(
+                            "SELECT i.key, a.content_type, {FILE_NAME_COLUMN}
+                             FROM items i
+                             LEFT JOIN attachments a ON a.item_key = i.key
+                             JOIN fulltext f ON f.attachment_key = i.key
+                             WHERE i.parent_key = ? AND i.item_type = 'attachment' AND i.deleted = 0
+                               AND length(f.content) > 0"
+                        ),
                         &[SqlValue::Text(item_key.as_str().to_owned())],
                     )
                     .map_err(core_err_to_host)?;
                 let candidates: Vec<(&str, Option<&str>)> = rows
                     .iter()
+                    // Agent files hold what assistants wrote, not the paper.
+                    .filter(|r| !is_agent_file(row_file_name(r)))
                     .filter_map(|r| Some((r.get_str("key")?, r.get_str("content_type"))))
                     .collect();
                 let att_key = pick_primary(&candidates)

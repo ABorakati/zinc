@@ -2,10 +2,25 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::files::storage::path_basename;
 use zn_base::error::{CoreError, CoreResult};
-use zn_base::traits::{FsBackend, SqlBackend, SqlValue};
+use zn_base::traits::{FsBackend, SqlBackend, SqlRow, SqlValue};
 
 pub const RELATIVE_PREFIX: &str = "attachments:";
+
+/// The name of an attachment's file, for queries with `items i` and `attachments a`. See [`row_file_name`].
+pub const FILE_NAME_COLUMN: &str = "coalesce(json_extract(i.data, '$.filename'), a.path) AS file_name";
+
+/// The file name in a row with [`FILE_NAME_COLUMN`].
+pub fn row_file_name(row: &SqlRow) -> &str {
+    path_basename(row.get_str("file_name").unwrap_or_default())
+}
+
+/// Whether a file name is that of a file in which assistants keep their notes: `AGENTS.md` or `AGENTS-<name>.md`.
+pub fn is_agent_file(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name == "agents.md" || (name.starts_with("agents-") && name.ends_with(".md"))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttachmentRow {

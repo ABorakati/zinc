@@ -368,6 +368,18 @@ fn a_replaced_file_gets_a_new_preview_the_next_time(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_file_card_shows_the_new_size_after_the_library_was_reloaded(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let size = |r: &Rig| r.cx.read(|cx| r.view.read(cx).test_card_size("ATTDOC01"));
+    assert_eq!(size(&r), Some(24));
+    // An assistant creates an empty agent file, writes into it, then tells Zinc.
+    write_file(&r._fixture, "notes.docx", b"longer than it was before");
+    r.state.update(r.cx, |s, cx| s.reload_all_async(cx));
+    r.settle_n(6);
+    assert_eq!(size(&r), Some(25), "the paper stayed selected");
+}
+
+#[gpui::test]
 fn a_replaced_picture_is_read_again(cx: &mut TestAppContext) {
     let mut r = rig(cx);
     let path = r._fixture.dir.join("linked-files").join("figure.png");

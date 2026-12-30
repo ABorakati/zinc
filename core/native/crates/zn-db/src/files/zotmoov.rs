@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use unicode_normalization::UnicodeNormalization;
 
+use crate::db::attachments::{FILE_NAME_COLUMN, is_agent_file, row_file_name};
 use crate::files::storage::{
     FileUses, FilesConfig, MoveItem, MovePlan, MoveSample, MoveSkip, MoveTarget, RelocateOptions,
     StorageView, ext_allowed, is_inside, is_windows_reserved_filename, now_iso_utc, plan_relocate,
@@ -954,7 +955,7 @@ pub struct OrganizeRequest {
 }
 
 /// The attachment keys behind a selection: an attachment is itself, any other item stands for
-/// its (not trashed) attachments.
+/// its (not trashed) attachments. Agent files are left out there: they must keep their name and place.
 pub fn attachment_keys_of(db: &dyn SqlBackend, keys: &[String]) -> CoreResult<Vec<String>> {
     let mut seen_in = HashSet::new();
     let mut out = Vec::new();
@@ -976,10 +977,13 @@ pub fn attachment_keys_of(db: &dyn SqlBackend, keys: &[String]) -> CoreResult<Ve
             }
         } else {
             let children = db.query_rows(
-                "SELECT key FROM items WHERE parent_key = ? AND item_type = 'attachment' AND deleted = 0 ORDER BY date_added, key",
+                &format!(
+                    "SELECT i.key, {FILE_NAME_COLUMN} FROM items i LEFT JOIN attachments a ON a.item_key = i.key
+                     WHERE i.parent_key = ? AND i.item_type = 'attachment' AND i.deleted = 0 ORDER BY i.date_added, i.key"
+                ),
                 &[SqlValue::Text(k.clone())],
             )?;
-            for c in children {
+            for c in children.iter().filter(|c| !is_agent_file(row_file_name(c))) {
                 if let Some(ck) = c.get_str("key")
                     && out_set.insert(ck.to_owned())
                 {
@@ -1833,6 +1837,29 @@ mod tests {
         let start = format!("{}x", "\u{6f22}".repeat(76));
         let name = requested_file_name(&format!("{start}. {start}"), ".pdf").unwrap();
         assert_eq!(name, format!("{start}.pdf"));
+    }
+
+    #[test]
+    fn the_files_of_a_paper_do_not_include_its_agent_files() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        db.execute_batch("INSERT INTO items(key, item_type, title, data, date_added, date_modified) VALUES('PAPERAA2', 'journalArticle', '', '{}', '', '')")
+            .unwrap();
+        let files = ["AGENTS.md", "agents-methods.md", "AGENTS-data.csv", "methods.md", "paper.pdf"];
+        for (i, name) in files.iter().enumerate() {
+            let key = SqlValue::Text(format!("FILEAAA{}", i + 2));
+            db.execute(
+                "INSERT INTO items(key, item_type, parent_key, title, data, date_added, date_modified) VALUES(?, 'attachment', 'PAPERAA2', '', '{}', '', '')",
+                std::slice::from_ref(&key),
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO attachments(item_key, link_mode, path) VALUES(?, 'imported_file', ?)",
+                &[key, SqlValue::Text(format!("/library/storage/{name}"))],
+            )
+            .unwrap();
+        }
+        assert_eq!(attachment_keys_of(&db, &["PAPERAA2".to_owned()]).unwrap(), ["FILEAAA4", "FILEAAA5", "FILEAAA6"]);
+        assert_eq!(attachment_keys_of(&db, &["FILEAAA2".to_owned()]).unwrap(), ["FILEAAA2"], "chosen by itself");
     }
 
     #[test]
