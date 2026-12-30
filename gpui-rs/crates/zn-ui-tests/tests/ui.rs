@@ -65,6 +65,7 @@ mod pdf_citation_jump;
 mod plugin_events;
 mod plugin_host_ui;
 mod press_clicks;
+mod open_tabs_restored;
 mod quick_search_typing;
 mod read_aloud_ui;
 mod reader_annotations;

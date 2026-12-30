@@ -608,6 +608,19 @@ impl SettingsView {
                     .into_any_element();
                 setting_row(meta.label, meta.description, last, ctrl, theme)
             }
+            "general.reopen_tabs" => {
+                let ctrl = toggle_switch("settings-general-reopen-tabs", snap.reopen_tabs, theme)
+                    .debug_selector(|| "settings-general-reopen-tabs".into())
+                    .on_click(move |_ev, _window, cx| {
+                        state.update(cx, |s, cx| {
+                            s.reopen_tabs = !s.reopen_tabs;
+                            s.save_prefs_now();
+                            cx.notify();
+                        });
+                    })
+                    .into_any_element();
+                setting_row(meta.label, meta.description, last, ctrl, theme)
+            }
             "general.custom_titlebar" => {
                 let ctrl = toggle_switch(
                     "settings-general-custom-titlebar",

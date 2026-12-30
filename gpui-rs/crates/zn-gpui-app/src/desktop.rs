@@ -2551,6 +2551,18 @@ fn finish_startup_with_state(
         return;
     }
 
+    let main_window_stays = startup_error.is_none()
+        && !window_frame_disabled(
+            launch.demo,
+            std::env::var("ZN_AUTOMATION").ok().as_deref(),
+        );
+    // The tabs of last time first, so that a tab asked for on the command line is shown over them.
+    if main_window_stays {
+        let _span = telemetry::TraceSpan::start("restore_open_tabs", "");
+        app_state.update(cx, |st, cx| st.restore_open_tabs(had_prev_crash, cx));
+        zn_ui_state::backend::save_open_tabs_on_change(&app_state, cx);
+    }
+
     // Apply initial tab selection if requested via CLI
     let initial_tab = if launch.open_reader {
         "reader"
@@ -2596,11 +2608,7 @@ fn finish_startup_with_state(
         // Reopen where the window was last time, unless this is the demo library or an
         // automated run (`ZN_AUTOMATION`).
         // A stand-in state must not overwrite the saved frame.
-        remember_frame: startup_error.is_none()
-            && !window_frame_disabled(
-                launch.demo,
-                std::env::var("ZN_AUTOMATION").ok().as_deref(),
-            ),
+        remember_frame: main_window_stays,
         width: launch.width,
         height: launch.height,
         allow_background_handoff: !launch.demo && !is_automation && startup_error.is_none(),

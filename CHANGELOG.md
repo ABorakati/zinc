@@ -9,6 +9,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ### Added
 
 - **Pictures in What's New:** the notes about a new version can now show what changed.
+- **Your tabs come back:** when you open Zinc, the papers, notes and library tabs that were open last time are open again, in the same order, with their pins and split view, and the tab you were in is shown. Papers and notes that are gone since are left out. If Zinc stopped unexpectedly, it shows the **Library** tab first. You can turn this off with **Settings > General > Reopen tabs at the start**.
 
 ## [0.9.6] - 2026-12-30
 

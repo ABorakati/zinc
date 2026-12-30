@@ -570,6 +570,16 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
             "snap",
         ],
     },
+    // The browser version starts with the library: it keeps no tabs.
+    #[cfg(not(target_arch = "wasm32"))]
+    SettingMeta {
+        id: "general.reopen_tabs",
+        section: SectionId::General,
+        group: Some("Window"),
+        label: "Reopen tabs at the start",
+        description: Some("Open the papers, notes and library tabs that were open when you last used Zinc."),
+        keywords: &["tabs", "restore", "session", "start", "startup", "last", "previous", "reopen"],
+    },
     SettingMeta {
         id: "general.quick_search",
         section: SectionId::General,

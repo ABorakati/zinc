@@ -124,7 +124,8 @@ pub struct NewTabNoteEntry {
     pub date_modified: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum LibraryView {
     MyLibrary,
     Unfiled,
@@ -1455,6 +1456,10 @@ pub struct PersistedPrefs {
     /// Settings > Appearance). Older preference files have no such field.
     #[serde(default = "default_true")]
     pub elastic_scrolling: bool,
+    /// Open the tabs of last time again at the start ("Reopen tabs at the start" in Settings >
+    /// General).
+    #[serde(default = "default_true")]
+    pub reopen_tabs: bool,
     /// A soft glow under the pointer on rows and cards ("Pointer glow" in Settings > Appearance).
     /// Off by default: every movement of the pointer draws the pane again.
     #[serde(default)]
@@ -1659,6 +1664,7 @@ impl Default for PersistedPrefs {
             tags_section_open: true,
             show_auto_tags: true,
             elastic_scrolling: true,
+            reopen_tabs: true,
             pointer_glow: false,
             touchpad_scroll_scale: default_touchpad_scroll_scale(),
             reader_default_zoom: default_reader_zoom(),

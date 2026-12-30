@@ -137,6 +137,15 @@ pub(super) mod bg_persist {
         })
     }
 
+    /// Writes `content` to `path`: soon and off the UI thread, or at once in tests.
+    pub(in crate::backend) fn save(path: PathBuf, content: String) {
+        if !should_persist_sync() {
+            enqueue(path, content);
+        } else if let Err(err) = write_file_atomic(&path, &content) {
+            eprintln!("zinc-gpui: could not save {}: {err}", path.display());
+        }
+    }
+
     pub(in crate::backend) fn enqueue(path: PathBuf, content: String) {
         let w = writer();
         let mut st = w.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -288,6 +297,7 @@ impl AppState {
                 tags_section_open: self.tags_section_open,
                 show_auto_tags: self.show_auto_tags,
                 elastic_scrolling: self.elastic_scrolling,
+                reopen_tabs: self.reopen_tabs,
                 pointer_glow: self.pointer_glow,
                 touchpad_scroll_scale: self.touchpad_scroll_scale,
                 reader_default_zoom: self.reader_default_zoom.clone(),
@@ -332,11 +342,7 @@ impl AppState {
             };
             if let Some(path) = prefs_file_path() {
                 if let Ok(json) = serde_json::to_string_pretty(&prefs) {
-                    if bg_persist::should_persist_sync() {
-                        let _ = bg_persist::write_file_atomic(&path, &json);
-                    } else {
-                        bg_persist::enqueue(path, json);
-                    }
+                    bg_persist::save(path, json);
                 }
             }
         }

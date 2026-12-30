@@ -98,6 +98,7 @@ Shown at the top of **Settings > General**. Compatible with Zotero `#6012` (`bek
 | Show the item pane | Details of the selected item on the right of the library. | On |
 | Show the menu bar | Display the classic menu strip at the top of the window. | Off |
 | Themed window title bar | Merge the window title bar and window controls into Zinc's top bar so they match your active light or dark palette (preserving Windows 11 Snap Layouts on Maximize hover and Aero Snap, macOS traffic lights and double-click zoom, and Wayland/X11 window controls and resize edges on Linux). Turn off to use the operating system's standard title bar (takes effect immediately on Linux, and on restart on Windows and macOS). | **On** |
+| Reopen tabs at the start | Open the papers, notes and library tabs that were open when you last used Zinc (desktop app only). See [Tabs](library.md#tabs-split-view-multi-window--the-new-tab-page). | On |
 
 ### Item list
 

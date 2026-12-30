@@ -106,6 +106,10 @@ pub use persistence::{
 use prefs_apply::set_theme;
 pub mod semantic_search;
 mod tabs;
+#[cfg(not(target_arch = "wasm32"))]
+mod open_tabs;
+#[cfg(not(target_arch = "wasm32"))]
+pub use open_tabs::save_open_tabs_on_change;
 pub use semantic_search::SemanticRuntimeState;
 pub mod text_recognition;
 pub use text_recognition::TextRecognition;
@@ -365,6 +369,8 @@ pub struct AppState {
     pub show_auto_tags: bool,
     /// Rubber-band stretch past the ends of scrolling lists (Settings > Appearance).
     pub elastic_scrolling: bool,
+    /// Open the tabs of last time again at the start (saved with prefs).
+    pub reopen_tabs: bool,
     /// Change it with [`Self::set_pointer_glow`].
     pub pointer_glow: bool,
     /// Change it with [`Self::set_touchpad_scroll_scale`].
@@ -1625,6 +1631,7 @@ impl AppState {
             tags_section_open: !fast_boot && prefs.tags_section_open,
             show_auto_tags: prefs.show_auto_tags,
             elastic_scrolling: prefs.elastic_scrolling,
+            reopen_tabs: prefs.reopen_tabs,
             pointer_glow: prefs.pointer_glow,
             touchpad_scroll_scale: apply_touchpad_scroll_scale(prefs.touchpad_scroll_scale),
             libraries: Vec::new(),
