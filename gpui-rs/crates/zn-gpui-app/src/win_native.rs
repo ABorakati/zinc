@@ -74,7 +74,6 @@ mod imp {
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_NOMOVE: u32 = 0x0002;
     const SWP_NOACTIVATE: u32 = 0x0010;
-    const SWP_SHOWWINDOW: u32 = 0x0040;
 
     // COM / OLE drag-and-drop constants (ported from gpui-ui/native/pdf/src/drag.rs)
     const S_OK: Hresult = 0;
@@ -177,6 +176,7 @@ mod imp {
             flags: u32,
         ) -> i32;
         fn BringWindowToTop(hwnd: *mut c_void) -> i32;
+        fn GetWindowLongW(hwnd: *mut c_void, index: i32) -> i32;
         fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
         fn AllowSetForegroundWindow(process_id: u32) -> i32;
         fn IsWindowVisible(hwnd: *mut c_void) -> i32;
@@ -1044,6 +1044,12 @@ mod imp {
     // 4. Force Show & Lift HWND on Launch
     // -------------------------------------------------------------------------
 
+    unsafe fn is_topmost(hwnd: *mut c_void) -> bool {
+        const GWL_EXSTYLE: i32 = -20;
+        const WS_EX_TOPMOST: i32 = 0x8;
+        GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST != 0
+    }
+
     unsafe fn lift_hwnd(hwnd: *mut c_void, log_status: bool) {
         if hwnd.is_null() {
             if log_status {
@@ -1058,11 +1064,19 @@ mod imp {
             SW_SHOW
         };
         ShowWindow(hwnd, cmd);
-        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
-        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
-        SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
         BringWindowToTop(hwnd);
         SetForegroundWindow(hwnd);
+        // Windows can refuse the foreground. A short time on top of all windows then shows the window
+        // without the focus. A window that is on top already was pinned by the user: leave it so.
+        if GetForegroundWindow() != hwnd && !is_topmost(hwnd) {
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+            SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+            if is_topmost(hwnd) {
+                log::warn!("the window stayed on top of all windows after it was raised");
+                SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+            }
+        }
 
         if log_status {
             let vis = IsWindowVisible(hwnd) != 0;
