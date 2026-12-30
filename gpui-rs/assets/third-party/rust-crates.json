@@ -5929,13 +5929,13 @@
  },
  {
   "name": "zbus",
-  "version": "5.19.0",
+  "version": "5.19.2",
   "license": "MIT",
   "repository": "https://github.com/z-galaxy/zbus/"
  },
  {
   "name": "zbus_macros",
-  "version": "5.19.0",
+  "version": "5.19.2",
   "license": "MIT",
   "repository": "https://github.com/z-galaxy/zbus/"
  },
@@ -6103,7 +6103,7 @@
  },
  {
   "name": "zvariant",
-  "version": "5.15.1",
+  "version": "5.15.2",
   "license": "MIT",
   "repository": "https://github.com/z-galaxy/zbus/"
  },
@@ -6115,7 +6115,7 @@
  },
  {
   "name": "zvariant_utils",
-  "version": "4.2.0",
+  "version": "4.2.1",
   "license": "MIT",
   "repository": "https://github.com/z-galaxy/zbus/"
  }
