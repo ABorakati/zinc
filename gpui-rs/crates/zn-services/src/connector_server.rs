@@ -95,6 +95,8 @@ use crate::cite_items::{citable_item, ensure_item_citekey, load_citable_items, r
 #[cfg(not(target_arch = "wasm32"))]
 use zn_http_fetch::http_client::{UreqHttpBackend, percent_encode};
 #[cfg(not(target_arch = "wasm32"))]
+use zn_http_fetch::fulltext_sources::FullTextSettings;
+#[cfg(not(target_arch = "wasm32"))]
 use zn_base::util::base64::encode_base64;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_base::util::sha256::Sha256;
@@ -1057,6 +1059,9 @@ pub struct UiSelectionState {
     plugin_mcp_bridge: Mutex<Option<Arc<dyn PluginMcpBridge>>>,
     #[cfg(not(target_arch = "wasm32"))]
     page_resolver: Mutex<Option<Arc<dyn crate::mcp_add::PageResolver>>>,
+    /// Where to look for the PDF that a browser save could not download itself.
+    #[cfg(not(target_arch = "wasm32"))]
+    fulltext_settings: Mutex<FullTextSettings>,
     translator_status: Mutex<TranslatorStatusSnapshot>,
     /// Live resolved Desktop theme JSON exposed via `GET /api/ui/theme` so browser UIs match.
     ui_theme: Mutex<Option<Value>>,
@@ -1124,6 +1129,8 @@ impl Default for UiSelectionState {
             plugin_mcp_bridge: Mutex::new(None),
             #[cfg(not(target_arch = "wasm32"))]
             page_resolver: Mutex::new(None),
+            #[cfg(not(target_arch = "wasm32"))]
+            fulltext_settings: Mutex::new(FullTextSettings::default()),
             translator_status: Mutex::new(TranslatorStatusSnapshot::default()),
             ui_theme: Mutex::new(None),
             bbt_hints: Mutex::new(crate::bbt_service::BbtUiHints::default()),
@@ -1360,6 +1367,23 @@ impl UiSelectionState {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn page_resolver(&self) -> Option<Arc<dyn crate::mcp_add::PageResolver>> {
         self.page_resolver
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// The PDF sources chosen in Settings, used when a browser save has no PDF of its own.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_fulltext_settings(&self, settings: FullTextSettings) {
+        *self
+            .fulltext_settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = settings;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn fulltext_settings(&self) -> FullTextSettings {
+        self.fulltext_settings
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -2196,6 +2220,12 @@ impl crate::ServicesManager {
         self.ui_selection.set_page_resolver(resolver);
     }
 
+    /// The PDF sources chosen in Settings, used when a browser save has no PDF of its own.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_fulltext_settings(&self, settings: FullTextSettings) {
+        self.ui_selection.set_fulltext_settings(settings);
+    }
+
     /// Updates Desktop's live theme snapshot exposed via `GET /api/ui/theme`.
     pub fn set_ui_theme(&self, theme: Value) {
         self.ui_selection.set_ui_theme(theme);
@@ -2260,6 +2290,7 @@ mod native_impl {
     use super::*;
     use std::sync::mpsc;
     pub(super) mod connector_security;
+    mod pdf_resolver;
     mod reader_access;
     #[cfg(test)]
     mod reveal_tests;
@@ -2474,6 +2505,11 @@ impl Front {
                 ref_upd_call,
                 self.shared.ref_updates.as_ref(),
             );
+        }
+        // The search for an open-access PDF asks several websites, so it also stays off the lane.
+        if api.method == "POST" && api.path == pdf_resolver::PATH {
+            let res = pdf_resolver::serve(&self.shared, &api, &pdf_resolver::find_on_the_web);
+            return http_response(&api, res);
         }
         let lane = classify_lane(&api.method, &api.path);
         let queue = match lane {

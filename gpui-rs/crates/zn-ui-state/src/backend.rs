@@ -99,7 +99,10 @@ use persistence::bg_persist;
 use persistence::read_prefs_file;
 use persistence::{LoadedPrefs, PrefsProblem, load_prefs};
 #[cfg(not(target_arch = "wasm32"))]
-pub use persistence::{default_user_db_path, saved_cite_watch_config, saved_prefs_watch_documents};
+pub use persistence::{
+    default_user_db_path, saved_cite_watch_config, saved_fulltext_settings,
+    saved_prefs_watch_documents,
+};
 pub use persistence::{
     load_read_keys_from, platform_config_dir, prefs_path, read_state_path, save_read_keys_atomic,
 };
@@ -1494,6 +1497,8 @@ impl AppState {
                 )));
                 #[cfg(not(target_arch = "wasm32"))]
                 svcs.set_cite_runtime(Arc::clone(&cite_runtime));
+                #[cfg(not(target_arch = "wasm32"))]
+                svcs.set_fulltext_settings(fulltext_settings.clone());
                 let connector_db = if is_demo { None } else { Some(db_path.clone()) };
                 let _ = svcs.start_default(connector_db);
                 if !is_demo && !db_path.trim().is_empty() && db_path != ":memory:" {
@@ -2934,6 +2939,8 @@ impl AppState {
                         self.prefer_site_translators,
                     ),
                 )));
+                self.services
+                    .set_fulltext_settings(self.fulltext_settings.clone());
                 self.sync_services_selection();
                 self.sync_translator_status_bridge();
                 self.sync_watched_folders_service();

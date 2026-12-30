@@ -528,6 +528,13 @@ fn configure_daemon_cite_watch(services: &mut zn_services::ServicesManager) {
     }
 }
 
+/// Look for the PDFs of browser saves where the saved preferences say.
+fn configure_daemon_pdf_sources(services: &zn_services::ServicesManager) {
+    if let Some(settings) = zn_ui_state::backend::saved_fulltext_settings() {
+        services.set_fulltext_settings(settings);
+    }
+}
+
 /// Without a display a window process would run, and count as showing its dialog, unseen.
 fn ensure_display() -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
@@ -685,6 +692,7 @@ fn run_headless_daemon(args: ServeArgs) -> ! {
     let cite_runtime = std::sync::Arc::new(zn_cite_runtime::CiteRuntime::new());
     let _ = services.set_cite_runtime(cite_runtime);
     services.set_page_resolver(Some(mcp_page_resolver()));
+    configure_daemon_pdf_sources(&services);
 
     let wake_db = db_path.clone();
     services.set_on_dialog_wake(Box::new(move || {
@@ -771,6 +779,7 @@ fn run_headless_daemon(args: ServeArgs) -> ! {
             if current_mtime != last_prefs_mtime {
                 last_prefs_mtime = current_mtime;
                 configure_daemon_cite_watch(&mut services);
+                configure_daemon_pdf_sources(&services);
                 let (next_enabled, next_shortcut) = load_daemon_hotkey_pref();
                 if next_enabled != hotkey_enabled || next_shortcut != hotkey_shortcut {
                     hotkey_enabled = next_enabled;

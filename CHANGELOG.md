@@ -10,6 +10,10 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 - **Pictures in What's New:** the notes about a new version can now show what changed.
 
+### Fixed
+
+- **PDFs with the Zotero Connector:** when the browser could not download a paper's PDF, or the page had none, the Connector asked Zinc for an open-access copy, and Zinc never looked for one. It now searches the sources chosen under **Settings > Find Full Text** and attaches the PDF it finds.
+
 ## [0.9.6] - 2026-12-30
 
 ### Added
