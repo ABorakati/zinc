@@ -12,7 +12,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Pictures in What's New:** the notes about a new version can now show what changed.
 
 ### Changed
-- **Faster previews (#109, @alberti42):** when you select a single paper, Zinc draws its preview right away. It still waits while you hold an arrow key.
+- **Faster previews (#109, @alberti42):** when you select a single paper, Zinc draws its preview right away, and the item pane changes in one step together with it. Zinc still waits while you hold an arrow key.
 
 ## [0.9.6] - 2026-12-30
 

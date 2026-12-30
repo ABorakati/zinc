@@ -1285,7 +1285,7 @@ impl ItemPaneView {
                 }
                 previews.prepared.forget(&key);
                 previews.entries.insert(key, state);
-                cx.notify();
+                view.preview_arrived(cx);
             });
         })
         .detach();
@@ -1393,6 +1393,26 @@ impl ItemPaneView {
                 queue.enqueue(pk);
             }
             self.pump_preview_page_queue(cx);
+        }
+    }
+
+    /// Whether the pane can show the preview at the top without a placeholder.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn header_preview_is_there(&self, detail: &ItemDetail, cx: &gpui::App) -> bool {
+        let previews = &self.attachment_previews;
+        let Some(att) = header_preview_attachment(detail).filter(|att| att.kind == AttachmentKind::Pdf) else {
+            return true;
+        };
+        match previews.entries.get(&att.key) {
+            Some(PreviewState::Pdf { doc, .. }) if !doc.sizes.is_empty() => {
+                let columns = self.header_preview_columns(cx);
+                let (stage_w, viewport_h) = (previews.header_stage_w(), self.header_preview_viewport_h());
+                let lay = HeaderPdfLayout::new(&doc.sizes, columns, stage_w, viewport_h);
+                let top = scroll_top(&self.header_preview_scroll);
+                lay.pages_of(lay.strict_visible(top)).all(|page| previews.header_page_image(&att.key, page).is_some())
+            }
+            Some(_) => true,
+            None => false,
         }
     }
 
@@ -1586,7 +1606,7 @@ impl ItemPaneView {
                                 view.attachment_previews.insert_rendered_page(pk, img);
                                 view.attachment_previews.trim_pages();
                                 if in_view {
-                                    cx.notify();
+                                    view.preview_arrived(cx);
                                 } else {
                                     view.schedule_preview_notify(cx);
                                 }

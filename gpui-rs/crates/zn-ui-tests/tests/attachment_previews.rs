@@ -945,12 +945,12 @@ fn the_previews_under_files_have_their_own_choice_of_two_pages(cx: &mut TestAppC
     assert!((f32::from(fifth.top() - one.top()) - 10.0).abs() < 1.0, "{fifth:?}, {one:?}");
 }
 
-/// Adds three papers with a PDF each to the library, and returns their places in the item list.
-fn add_papers(r: &mut Rig<'_>) -> [usize; 3] {
-    let db = r._fixture.open_db().expect("open temp library");
+/// Adds three papers with a PDF each to the library.
+pub(crate) fn seed_papers(fixture: &TempLibraryFixture) {
+    let db = fixture.open_db().expect("open temp library");
     for n in 1..=3 {
-        let path = write_file(&r._fixture, &format!("paper{n}.pdf"), &make_pdf(3));
-        seed_attachment(&r._fixture, &format!("PAPERPD{n}"), "application/pdf", &format!("paper{n}.pdf"), &path);
+        let path = write_file(fixture, &format!("paper{n}.pdf"), &make_pdf(3));
+        seed_attachment(fixture, &format!("PAPERPD{n}"), "application/pdf", &format!("paper{n}.pdf"), &path);
         let now = "2026-01-01T00:00:00Z";
         db.execute(
             "INSERT INTO items(key, item_type, parent_key, title, creators_summary, year, publication, data, date_added, date_modified, deleted, library_id)
@@ -964,6 +964,11 @@ fn add_papers(r: &mut Rig<'_>) -> [usize; 3] {
         )
         .expect("move the attachment");
     }
+}
+
+/// Adds the papers and returns their places in the item list.
+fn add_papers(r: &mut Rig<'_>) -> [usize; 3] {
+    seed_papers(&r._fixture);
     r.state.update(r.cx, |s, _| s.reload_items_sync());
     let place = |n: usize| {
         let key = format!("PAPERIT{n}");
