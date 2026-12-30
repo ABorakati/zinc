@@ -1148,6 +1148,80 @@ pub fn list_items_to_end(
     Ok(())
 }
 
+/// The most connections that [`list_items_to_end_together`] opens.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_READERS: usize = 4;
+
+/// Like [`list_items_to_end`], for a library file: `open` gives more connections to it, and each
+/// reads the details of pages on a thread of its own. `on_page` still gets the pages in order, on
+/// the calling thread. `db` reads what another connection could not.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn list_items_to_end_together<D: SqlBackend>(
+    db: &dyn SqlBackend,
+    opts: &ListOptions,
+    open: &(dyn Fn() -> CoreResult<D> + Sync),
+    mut on_page: impl FnMut(ItemList) -> bool,
+) -> CoreResult<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let f = build_filter(db, opts)?;
+    let (field_names, inc) = parse_item_extras(opts)?;
+    let offset = opts.offset.unwrap_or(0).max(0);
+    let rows = list_rows(db, opts, &f, -1, offset)?;
+    let total = offset + rows.len() as i64;
+    let pages: Vec<&[SqlRow]> = rows.chunks(MAX_PAGE as usize).collect();
+    let readers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(MAX_READERS)
+        .min(pages.len());
+
+    let next = AtomicUsize::new(0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        if readers > 1 {
+            for _ in 0..readers {
+                let (tx, next, pages, field_names, inc) =
+                    (tx.clone(), &next, &pages, &field_names, &inc);
+                scope.spawn(move || {
+                    let Ok(db) = open() else { return };
+                    while let Some(rows) = pages.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let Ok(items) = items_from_rows(&db, rows, field_names, inc) else {
+                            continue;
+                        };
+                        // The rows tell the pages apart: each page starts at another one.
+                        if tx.send((rows.as_ptr() as usize, items)).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        }
+        drop(tx);
+        let mut early = HashMap::new();
+        let read = pages.iter().try_for_each(|&rows| {
+            let at = rows.as_ptr() as usize;
+            let items = loop {
+                if let Some(items) = early.remove(&at) {
+                    break items;
+                }
+                match rx.recv() {
+                    Ok((page, items)) => {
+                        early.insert(page, items);
+                    }
+                    Err(_) => break items_from_rows(db, rows, &field_names, &inc).map_err(Some)?,
+                }
+            };
+            if on_page(ItemList { total, items }) { Ok(()) } else { Err(None) }
+        });
+        // Nobody wants the pages that are left.
+        next.store(pages.len(), Ordering::Relaxed);
+        match read {
+            Err(Some(err)) => Err(err),
+            Ok(()) | Err(None) => Ok(()),
+        }
+    })
+}
+
 // ---------------------------------------------------------------- item detail & related
 
 const RELATION: &str = "dc:relation";
@@ -3815,6 +3889,66 @@ mod tests {
         };
         assert_eq!(sizes(true), [1000, 1000, 1]);
         assert_eq!(sizes(false), [1000]);
+    }
+
+    #[test]
+    fn readers_side_by_side_give_the_same_pages_in_order() {
+        let dir = std::env::temp_dir().join(format!("zn-db-together-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("library.sqlite").to_string_lossy().into_owned();
+        let db = RusqliteBackend::open_library(&path).unwrap();
+        db.execute_batch("PRAGMA synchronous = OFF").unwrap();
+        for n in 0..2300 {
+            let key = format!("B{n:07}");
+            let title = format!("Book {}", n * 7919 % 2300);
+            let publisher = format!("P{n}");
+            create_with_key(
+                &db,
+                json!({"itemType": "book", "title": title, "publisher": publisher}),
+                &key,
+            );
+            if n % 3 == 0 {
+                add_tags(&db, &key, &["third".into()]).unwrap();
+            }
+        }
+        let opts = ListOptions {
+            sort: Some("title".into()),
+            offset: Some(40),
+            fields: vec!["publisher".into()],
+            include: vec!["creators".into(), "tags".into()],
+            ..Default::default()
+        };
+        let mut want = Vec::new();
+        list_items_to_end(&db, &opts, |page| {
+            want.push((page.total, page.items));
+            true
+        })
+        .unwrap();
+        assert_eq!(want.len(), 3);
+
+        let opened = std::sync::atomic::AtomicUsize::new(0);
+        // All connections open, only one does, none does.
+        for allowed in [usize::MAX, 1, 0] {
+            opened.store(0, std::sync::atomic::Ordering::SeqCst);
+            let open = || {
+                if opened.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < allowed {
+                    RusqliteBackend::open_readonly(&path)
+                } else {
+                    Err(CoreError::Sql("no more connections".into()))
+                }
+            };
+            for stop_after in [usize::MAX, 2] {
+                let mut got = Vec::new();
+                list_items_to_end_together(&db, &opts, &open, |page| {
+                    got.push((page.total, page.items));
+                    got.len() < stop_after
+                })
+                .unwrap();
+                assert!(got[..] == want[..want.len().min(stop_after)], "{allowed} {stop_after}");
+            }
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

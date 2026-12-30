@@ -9,6 +9,8 @@
 use zn_base::traits::SqlValue;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_db::db::attachments::resolve_stored_path_with_base;
+#[cfg(not(target_arch = "wasm32"))]
+use zn_db::db::items::list_items_to_end_together;
 
 use super::*;
 
@@ -268,13 +270,15 @@ fn db_data_version(db: &dyn SqlBackend) -> Option<i64> {
 
 /// Load the rows that follow `shown`. Without `shown`, or when the library changed so that the
 /// rest no longer follows it (or its total or connection data version shifted), load the groups
-/// and all rows. Stops when `send` returns `false`.
+/// and all rows. `open` gives more connections to the same library. Stops when `send` returns
+/// `false`.
 #[cfg(not(target_arch = "wasm32"))]
 fn load_remaining_rows(
     db: &dyn SqlBackend,
     mut opts: ListOptions,
     group_by: Option<&str>,
     mut shown: Option<ShownPrefix>,
+    open: &(dyn Fn() -> zn_base::error::CoreResult<RusqliteBackend> + Sync),
     mut send: impl FnMut(ListPart) -> bool,
     cancelled: &impl Fn() -> bool,
 ) {
@@ -284,7 +288,7 @@ fn load_remaining_rows(
     // writes cannot leave the list stuck at the first page.
     for attempt in 0..MAX_ATTEMPTS {
         if let Some(prefix) = shown.take()
-            && (load_rows_after(db, &mut opts, &prefix, &mut send, cancelled) || cancelled())
+            && (load_rows_after(db, &mut opts, &prefix, open, &mut send, cancelled) || cancelled())
         {
             return;
         }
@@ -334,6 +338,7 @@ fn load_rows_after(
     db: &dyn SqlBackend,
     opts: &mut ListOptions,
     shown: &ShownPrefix,
+    open: &(dyn Fn() -> zn_base::error::CoreResult<RusqliteBackend> + Sync),
     send: &mut impl FnMut(ListPart) -> bool,
     cancelled: &impl Fn() -> bool,
 ) -> bool {
@@ -348,7 +353,7 @@ fn load_rows_after(
     let mut offset = shown.rows;
     let mut batch: Vec<ItemSummary> = Vec::new();
     let mut total = 0;
-    let res = list_items_to_end(db, opts, |page| {
+    let res = list_items_to_end_together(db, opts, open, |page| {
         let mut items = page.items.into_iter();
         if !follows {
             if let Some(expected_ver) = shown.data_version
@@ -1263,6 +1268,7 @@ impl AppState {
                     list_opts,
                     group_by_key,
                     shown,
+                    &|| RusqliteBackend::open_readonly(&db_path),
                     |part| {
                         let msg = match part {
                             ListPart::Groups(groups) => BgHydrateMsg::Groups {
@@ -1890,6 +1896,7 @@ mod tests {
             opts,
             Some("itemType"),
             shown,
+            &|| Err(zn_base::error::CoreError::Sql("one connection only".into())),
             |part| {
                 match part {
                     ListPart::Groups(_) => groups = true,

@@ -20,6 +20,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 
+- **Big libraries load faster:** after the first items show, the rest of the list now loads in about half the time.
 - **AI Chat connects by itself:** it uses the assistant you used last. The list of assistants only shows the first time, or when none can be used.
 - **Fewer messages:** Zinc no longer shows a message for something you can already see, such as copying, tagging, marking as read, opening a link or a folder, or changing a setting. Problems, finished background work, moves to the Trash and hints still show one.
 - **AI Chat works with your whole library:** it searches all your papers and notes by default and can use every library tool that other AI assistants get from Zinc. It asks you before each change. You can still limit it to some papers in the chat settings.
