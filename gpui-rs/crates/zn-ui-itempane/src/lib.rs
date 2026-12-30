@@ -2859,6 +2859,11 @@ impl ItemPaneView {
         } else {
             cur.saturating_add(delta as usize).min(total - 1)
         };
+        let next = if delta < 0 {
+            lay.row_above(next, previews::scroll_top(&self.header_preview_scroll))
+        } else {
+            next
+        };
         let target_y = lay.row_top(next);
         self.header_preview_inertia.cancel();
         self.header_preview_scroll

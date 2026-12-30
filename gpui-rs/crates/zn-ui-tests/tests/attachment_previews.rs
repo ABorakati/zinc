@@ -1125,6 +1125,55 @@ fn the_preview_waits_only_while_the_selection_moves_quickly(cx: &mut TestAppCont
     assert!(pages_of_paper(&r, 2).contains(&0));
 }
 
+/// The preview at the top is small, that under Files is large, and both show the same page.
+#[gpui::test]
+fn a_page_is_drawn_for_the_files_preview_only_while_that_is_in_view(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let places = add_papers(&mut r);
+    select_paper(&mut r, 1, places[0]);
+    r.settle_n(8);
+    let top = r.cx.debug_bounds("ip-header-preview").expect("the preview at the top").center();
+    r.cx.simulate_mouse_move(top, None, Modifiers::default());
+    r.settle();
+    let small = r.cx.debug_bounds("ip-header-preview-expand").expect("the button").center();
+    r.cx.simulate_click(small, Modifiers::default());
+    r.settle_n(8);
+    let pixels = |r: &mut Rig<'_>, page: &'static str| {
+        let scale = r.cx.update(|window, _| window.scale_factor());
+        ((f32::from(r.cx.debug_bounds(page).expect(page).size.width) - 2.) * scale).round() as i32
+    };
+    let drawn = |r: &Rig<'_>, file: &str| {
+        r.cx.read(|cx| r.view.read(cx).test_pdf_preview_bitmap_width(file, 0)).expect("the page is drawn")
+    };
+
+    r.show("ip-att-preview-strip-PAPERPD1");
+    r.settle_n(8);
+    let large = drawn(&r, "PAPERPD1");
+    assert!((large - pixels(&mut r, "ip-att-preview-page-PAPERPD1-0")).abs() <= 1, "{large} pixels");
+
+    // Meanwhile the page is also made ahead for the small preview.
+    select_paper(&mut r, 2, places[1]);
+    r.settle_n(12);
+    select_paper(&mut r, 1, places[0]);
+    for _ in 0..12 {
+        while r.cx.executor().tick() {
+            assert_eq!(drawn(&r, "PAPERPD1"), large, "the sharp page was replaced");
+        }
+        r.redraw();
+        assert_eq!(drawn(&r, "PAPERPD1"), large, "the sharp page was replaced");
+    }
+
+    // The Files section is further down.
+    r.cx.simulate_resize(size(px(520.), px(420.)));
+    r.cx.read(|cx| r.view.read(cx).test_scroll_body(0.));
+    r.settle_untouched();
+    select_paper(&mut r, 3, places[2]);
+    r.settle_untouched();
+    let small = pixels(&mut r, "ip-header-preview-page-0");
+    assert!(small < large / 2);
+    assert!((drawn(&r, "PAPERPD3") - small).abs() <= 1, "{} pixels", drawn(&r, "PAPERPD3"));
+}
+
 #[gpui::test]
 fn the_pressed_preview_stays_under_the_pointer_while_the_pane_holds_the_section(cx: &mut TestAppContext) {
     const STRIP: &str = "ip-att-preview-strip-ATTLONG1";

@@ -134,8 +134,12 @@ impl PreparedPdf {
         self.px == px && page < self.pages.len()
     }
 
-    pub(crate) fn drawn_pages(&self) -> impl Iterator<Item = (usize, Arc<gpui::RenderImage>)> + '_ {
-        self.pages.iter().enumerate().filter_map(|(i, png)| Some((i, page_from_png(png)?)))
+    pub(crate) fn page_count(&self) -> usize {
+        self.pages.len()
+    }
+
+    pub(crate) fn drawn_page(&self, page: usize) -> Option<Arc<gpui::RenderImage>> {
+        page_from_png(self.pages.get(page)?)
     }
 }
 

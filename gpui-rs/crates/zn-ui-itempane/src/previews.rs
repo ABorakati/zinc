@@ -132,7 +132,7 @@ const MAX_CACHED_BYTES: usize = 100 << 20;
 #[derive(Clone)]
 struct DrawnPage {
     image: Arc<RenderImage>,
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code, reason = "the web edition draws no pages"))]
     px: u32,
 }
 
@@ -435,6 +435,8 @@ pub(crate) struct AttachmentPreviews {
     /// The strips that the last draw put in or near the visible part of the pane, by attachment
     /// key. Only their pages are made.
     strips_in_view: Rc<RefCell<HashSet<String>>>,
+    /// The files of the items selected before, the latest first.
+    shown_before: Vec<String>,
     /// The PDF whose strip the pointer is over: it shows its button.
     pub(crate) pointer_on_strip: Rc<RefCell<Option<String>>>,
     /// The scroll movement that is going on, for each PDF's strip.
@@ -480,6 +482,7 @@ impl Default for AttachmentPreviews {
             avail_bits: Arc::new(AtomicU32::new(0)),
             layouts: RefCell::new(HashMap::new()),
             strips_in_view: Rc::default(),
+            shown_before: Vec::new(),
             pointer_on_strip: Rc::default(),
             strip_scrolls: Rc::default(),
             header_avail_bits: Arc::new(AtomicU32::new(0)),
@@ -654,18 +657,39 @@ impl AttachmentPreviews {
         self.scrolls.get(att_key).cloned()
     }
 
-    /// How many pixels wide the pages of a file are drawn: for the preview that shows them widest.
+    /// How many pixels wide the pages of a file are drawn: for the preview in view that shows them widest.
     #[cfg(not(target_arch = "wasm32"))]
     fn wanted_px(&self, att_key: &str) -> u32 {
         let header = self.header_layout.borrow().as_ref().filter(|(k, _)| k == att_key).map(|(_, note)| note.page_w);
-        let files = self.layout_note(att_key).map(|note| note.page_w);
+        let in_view = self.strips_in_view.borrow().contains(att_key);
+        let files = self.layout_note(att_key).filter(|_| in_view).map(|note| note.page_w);
         page_px(header.into_iter().chain(files).fold(0.0, f32::max), self.scale_factor)
     }
 
     /// Whether a page is not drawn yet, or for another width. While the size changes, a stretched page is enough.
     #[cfg(not(target_arch = "wasm32"))]
     fn needs_drawing(&self, key: &PageKey) -> bool {
-        self.pages.get(key).is_none_or(|drawn| self.size_changes.is_none() && drawn.px != self.wanted_px(&key.0))
+        self.pages.get(key).is_none_or(|drawn| {
+            self.size_changes.is_none() && !self.is_sharp(&key.0, drawn.px, self.wanted_px(&key.0))
+        })
+    }
+
+    /// Whether a page drawn `px` wide can stay when `wanted` is asked for. One drawn for the preview under Files can,
+    /// also while that preview is out of view.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn is_sharp(&self, att_key: &str, px: u32, wanted: u32) -> bool {
+        px == wanted || (px > wanted && self.files_px(att_key) == Some(px))
+    }
+
+    /// How many pixels wide a page of a file is under Files.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn files_px(&self, att_key: &str) -> Option<u32> {
+        let size = self.size?;
+        let Some(PreviewState::Pdf { doc, .. }) = self.entries.get(att_key) else {
+            return None;
+        };
+        let page_w = PdfPages::page_width(doc.sizes.len(), size.files_columns, size.files_width);
+        Some(page_px(page_w, self.scale_factor))
     }
 
     /// Insert a newly rasterized page bitmap, routing any replaced image to `pending_gpu_drops`.
@@ -697,8 +721,12 @@ impl AttachmentPreviews {
             &mut self.pages,
             &mut self.pending_gpu_drops,
             most,
-            |key| distance(key).is_some_and(|d| d <= 8),
-            |key| distance(key).unwrap_or(usize::MAX),
+            |key| distance(key).is_none_or(|d| d <= 8),
+            // The files that are not shown now go first, and of those the ones shown longest ago.
+            |key| {
+                let since = || self.shown_before.iter().position(|k| *k == key.0).unwrap_or(MAX_CACHED);
+                distance(key).unwrap_or_else(|| usize::MAX / 2 + since())
+            },
         );
     }
 
@@ -795,7 +823,10 @@ impl AttachmentPreviews {
         self.later_files.clear();
         self.later_missing.clear();
         self.later_epoch += 1;
-        *self.header_layout.borrow_mut() = None;
+        let header = self.header_layout.borrow_mut().take().map(|(key, _)| key);
+        let shown: HashSet<String> = self.layouts.borrow().keys().cloned().chain(header).collect();
+        self.shown_before.retain(|key| !shown.contains(key) && self.entries.contains_key(key));
+        self.shown_before.splice(0..0, shown);
         // Otherwise the pages of earlier items count as in view, and can push out those of this item.
         self.layouts.borrow_mut().clear();
         self.strips_in_view.borrow_mut().clear();
@@ -842,9 +873,18 @@ impl AttachmentPreviews {
                 self.recheck.insert(att_key.to_owned());
             }
         }
-        for (page, image) in pdf.drawn_pages() {
+        // A page from an earlier visit is replaced only by one that fits better.
+        let wanted = self.size.map_or(pdf.px, |size| {
+            let page_w = PdfPages::page_width(pdf.doc.sizes.len(), size.header.columns, size.header.width);
+            page_px(page_w, self.scale_factor)
+        });
+        for page in 0..pdf.page_count() {
             let key = (att_key.to_owned(), page);
-            if self.pages.get(&key).is_none_or(|drawn| drawn.px != pdf.px) {
+            let stays = |drawn: &DrawnPage| pdf.px != wanted || self.is_sharp(att_key, drawn.px, wanted);
+            if self.pages.get(&key).is_some_and(stays) {
+                continue;
+            }
+            if let Some(image) = pdf.drawn_page(page) {
                 let page = DrawnPage { image, px: pdf.px };
                 insert_cached_page(&mut self.pages, &mut self.pending_gpu_drops, key, page);
             }
@@ -1841,7 +1881,7 @@ fn render_pdf_card(
         Rc::clone(&previews.pointer_on_strip),
     );
 
-    // Measures the width the strip has; the pages are made as wide as that (when fitting).
+    // Measures the width the strip has; the pages are made as wide as that.
     // Also notes whether the strip is in view: its pages are made only then.
     let bits = Arc::clone(&previews.avail_bits);
     let in_view = Rc::clone(&previews.strips_in_view);

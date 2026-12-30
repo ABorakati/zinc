@@ -25,7 +25,7 @@ const STRIP_H: (f32, f32) = (80.0, 720.0);
 const BORDER: f32 = 1.0;
 
 /// How many pixels of the screen a page fills that is shown `page_w` wide. It is drawn with that many.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code, reason = "the web edition draws no pages"))]
 pub(crate) fn page_px(page_w: f32, scale_factor: f32) -> u32 {
     ((page_w - 2.0 * BORDER) * scale_factor).round().max(1.0) as u32
 }
@@ -65,6 +65,12 @@ impl PdfPages {
         let first_h = lay.heights.first().copied().unwrap_or(lay.page_w * 1.294);
         lay.view_h = (first_h + 2.0 * PAGE_GAP).clamp(STRIP_H.0, STRIP_H.1).round();
         lay
+    }
+
+    /// How wide the pages of a PDF are in a preview.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code, reason = "the web edition draws no pages"))]
+    pub(crate) fn page_width(pages: usize, columns: usize, width: f32) -> f32 {
+        Self::in_width(&vec![(1.0, 1.0); pages.min(columns)], columns, width).page_w
     }
 
     fn in_width(sizes: &[(f32, f32)], columns: usize, width: f32) -> Self {
@@ -119,6 +125,11 @@ impl PdfPages {
     /// Where the preview is when `row` is at its top.
     pub(crate) fn row_top(&self, row: usize) -> f32 {
         self.offsets[row.min(self.row_count().saturating_sub(1))].min(self.max_top())
+    }
+
+    /// `row`, or the nearest one before it that starts above `top`. Several short rows at the end share one position.
+    pub(crate) fn row_above(&self, row: usize, top: f32) -> usize {
+        (0..=row).rev().find(|row| self.row_top(*row) < top - 0.5).unwrap_or(0)
     }
 
     fn row_at(&self, y: f32) -> usize {
@@ -420,6 +431,16 @@ mod tests {
         assert_eq!(lay.pages_of((1, 3)), 2..5, "the last row has one page");
         // One page alone keeps the whole width.
         assert_eq!(PdfPages::new(&sizes[..1], 2, 350.0, 300.0).page_w, 322.0);
+    }
+
+    #[test]
+    fn going_back_from_the_end_moves_short_pages() {
+        let slides = PdfPages::new(&[(960.0, 540.0); 5], 1, 468.0, 600.0);
+        let end = slides.max_top();
+        assert_eq!(slides.current_row(end), 4);
+        assert_eq!(slides.row_top(3), end);
+        assert_eq!(slides.row_above(3, end), 2);
+        assert_eq!(slides.row_above(0, 0.0), 0);
     }
 
     #[test]
