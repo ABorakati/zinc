@@ -52,6 +52,10 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Search from anywhere:** `Ctrl+Shift+K` in a document now puts the cursor in the search box, and `Ctrl+Shift+F` opens Advanced Search from every tab. `Esc` also clears a tag filter.
 - **Keys shown on a Mac:** menus, tooltips and Settings said `Ctrl` where the key is `Cmd`.
 
+### Security
+
+- **Two security updates on Linux (#110, @alberti42):** Zinc uses newer versions of two libraries that talk to the desktop (`zbus` and `zvariant`).
+
 ## [0.9.5] - 2026-12-29
 
 ### Added
