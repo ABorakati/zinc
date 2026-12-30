@@ -270,10 +270,16 @@ pub fn run_headless_gpui_with_fixture<R: Send + 'static>(
     let _guard = EnvIsolationGuard::enter(Some(&fixture));
     let slot: Arc<Mutex<Option<std::thread::Result<R>>>> = Arc::new(Mutex::new(None));
     let slot_inner = Arc::clone(&slot);
+    // The folder is removed when the last handle goes. The caller's handle outlives `run`, which
+    // drops the app (and with it the open database); a handle that only the callback held would
+    // be dropped while the app still has the database open, which Windows refuses to remove.
+    let fixture = Arc::new(fixture);
+    let fixture_inner = Arc::clone(&fixture);
 
     gpui_platform::headless().run(move |cx: &mut App| {
         cx.set_global(ThemeTokens::default());
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&fixture, cx)));
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&fixture_inner, cx)));
         *slot_inner.lock().unwrap() = Some(outcome);
         quit_once_running(cx);
     });

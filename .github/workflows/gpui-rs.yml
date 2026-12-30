@@ -553,6 +553,15 @@ jobs:
             forge test --fast --no-fail-fast --slow 60 --manifest-path gpui-rs/Cargo.toml -p zn-ui-tests --test ui --locked --target-dir "$TARGET_DIR"
           fi
 
+      - name: Count test folders left behind
+        if: always()
+        shell: bash
+        run: |
+          tmp="$(cygpath -u "${TEMP:-${TMPDIR:-/tmp}}" 2>/dev/null || echo "${TMPDIR:-/tmp}")"
+          echo "temp folder: $tmp"
+          echo "fixture folders left behind: $(find "$tmp" -maxdepth 1 -name 'zn-ui-tests-*' | wc -l)"
+          echo "shared library templates: $(find "$tmp" -maxdepth 1 -name 'zn-fixture-template-*' | wc -l)"
+
       # The gate reuses a test job on a release only when this step ran.
       - &full-suites-marker
         name: Full citation and fuzz suites passed

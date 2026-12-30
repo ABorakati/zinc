@@ -13,17 +13,17 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use zn_base::traits::{SqlBackend, SqlValue};
 use zn_db::db::{
-    collections::{CreateCollectionOptions, add_items_to_collection, create_collection},
-    items::{CreateItemOptions, add_related, create_item},
+    collections::{add_items_to_collection, create_collection, CreateCollectionOptions},
+    items::{add_related, create_item, CreateItemOptions},
     rusqlite_backend::RusqliteBackend,
     tags::{add_tags, set_tag_colors},
 };
 use zn_search::{
     search::fts::rebuild_search_index,
-    searches::store::{SystemClock, create_saved_search},
+    searches::store::{create_saved_search, SystemClock},
 };
 
 static FIXTURE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -56,7 +56,10 @@ pub fn read_watched_note(path: &Path) -> String {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         match std::fs::read_to_string(path) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound && std::time::Instant::now() < deadline => {
+            Err(err)
+                if err.kind() == std::io::ErrorKind::NotFound
+                    && std::time::Instant::now() < deadline =>
+            {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             read => return read.unwrap_or_else(|err| panic!("{}: {err}", path.display())),
@@ -96,8 +99,9 @@ pub struct TempLibraryFixture {
 }
 
 impl TempLibraryFixture {
-    /// Allocate an empty, migrated throwaway SQLite library in a unique temp directory.
-    pub fn empty(label: &str) -> Result<Self> {
+    /// A unique temp folder with its sub-folders and no database yet.
+    fn allocate(label: &str) -> Result<Self> {
+        remove_folders_of_finished_processes();
         let seq = FIXTURE_SEQ.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -126,11 +130,6 @@ impl TempLibraryFixture {
         let collection_style_path = dir.join("collection-style.json");
         let read_state_path = dir.join("read-state.json");
 
-        // Initialize and migrate the empty DB so callers can immediately query or open AppState.
-        let db = RusqliteBackend::open_library(db_path.to_str().context("non-UTF8 db path")?)
-            .map_err(|e| anyhow::anyhow!("failed to open temp library: {e}"))?;
-        drop(db);
-
         Ok(Self {
             dir,
             db_path,
@@ -139,6 +138,16 @@ impl TempLibraryFixture {
             attachments_dir,
             appdata_dir,
         })
+    }
+
+    /// Allocate an empty, migrated throwaway SQLite library in a unique temp directory.
+    pub fn empty(label: &str) -> Result<Self> {
+        let fixture = Self::allocate(label)?;
+        // Initialize and migrate the empty DB so callers can immediately query or open AppState.
+        let db = RusqliteBackend::open_library(fixture.db_path_str()?)
+            .map_err(|e| anyhow::anyhow!("failed to open temp library: {e}"))?;
+        drop(db);
+        Ok(fixture)
     }
 
     /// Create an isolated temp SQLite library pre-seeded with realistic multilingual items:
@@ -485,9 +494,105 @@ impl TempLibraryFixture {
     }
 }
 
+/// Folders whose database was still open when their fixture was dropped; removed when the process exits.
+static PENDING_REMOVAL: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+unsafe extern "C" {
+    fn atexit(callback: extern "C" fn()) -> i32;
+}
+
+extern "C" fn remove_pending_folders() {
+    let folders = std::mem::take(&mut *PENDING_REMOVAL.lock().unwrap_or_else(|p| p.into_inner()));
+    // Best effort: a database that this process still holds open is only released when it ends,
+    // and the next test process removes the folder then (`remove_folders_of_finished_processes`).
+    for dir in folders {
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(windows)]
+fn process_is_running(pid: u32) -> bool {
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut core::ffi::c_void;
+        fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+    }
+    // SAFETY: plain Win32 calls; the handle is closed straight away and never used.
+    unsafe {
+        let handle = OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        CloseHandle(handle);
+        true
+    }
+}
+
+#[cfg(not(windows))]
+fn process_is_running(pid: u32) -> bool {
+    Path::new("/proc").join(pid.to_string()).exists() || !Path::new("/proc/self").exists()
+}
+
+/// Remove fixture folders that earlier test processes could not (their app still held the
+/// database open when they ended). The folder name carries the owner's process id; a folder whose
+/// owner has ended is nobody's, so it is removed. Runs once per process, before its first fixture.
+fn remove_folders_of_finished_processes() {
+    static SWEPT: std::sync::Once = std::sync::Once::new();
+    SWEPT.call_once(|| {
+        let Ok(entries) = fs::read_dir(std::env::temp_dir()) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("zn-ui-tests-") {
+                continue;
+            }
+            // zn-ui-tests-{label}-{pid}-{seq}-{nanos}
+            let mut parts = name.rsplit('-');
+            let (Some(nanos), Some(seq), Some(pid)) = (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let all_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+            let (true, true, true) = (all_digits(nanos), all_digits(seq), all_digits(pid)) else {
+                continue;
+            };
+            let Ok(pid) = pid.parse::<u32>() else {
+                continue;
+            };
+            if pid != std::process::id() && !process_is_running(pid) {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+    });
+}
+
+fn remove_when_process_exits(dir: PathBuf) {
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(|| {
+        // SAFETY: `atexit` is the C runtime's own function and the callback is a plain
+        // `extern "C" fn` that takes no arguments and never unwinds into the runtime.
+        unsafe { atexit(remove_pending_folders) };
+    });
+    PENDING_REMOVAL
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push(dir);
+}
+
 impl Drop for TempLibraryFixture {
+    /// Windows refuses to remove a database file that is still open, and a test's app (which owns
+    /// the connection) often outlives its fixture: removing the folder then fails after doing
+    /// slow, partial work. Opening for removal the database file alone tells at once whether it is
+    /// still open. If it is, the folder is removed when the process exits instead.
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
+        match fs::remove_file(&self.db_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return remove_when_process_exits(std::mem::take(&mut self.dir)),
+        }
+        if fs::remove_dir_all(&self.dir).is_err() && self.dir.exists() {
+            remove_when_process_exits(std::mem::take(&mut self.dir));
+        }
     }
 }
 
