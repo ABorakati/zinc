@@ -122,7 +122,10 @@ You start the first sync of a library yourself, with **Sync now**. After that, w
 - a few seconds after it starts;
 - when you come back to Zinc from another program, unless it synced less than a minute ago;
 - about 10 seconds after your last change, if **Send changes to zotero.org** is on;
+- a few seconds after something changed on zotero.org, for example from another computer;
 - every 5 minutes.
+
+For the changes on zotero.org, Zinc keeps a connection open to `stream.zotero.org`, as Zotero does. If your network blocks it, or reaches the internet only through a proxy, the other syncs go on as usual.
 
 Automatic syncs show no messages, except when a conflict needs your decision. While one runs, the status bar shows **Syncing…**. If Zinc cannot reach zotero.org, the status bar shows **Offline** and Zinc tries again after 1 minute, then after 2, 4 and so on, up to 30 minutes. **Sync now** tries at once. If a sync fails for another reason, the status bar shows **Sync error**; click it for the details.
 
