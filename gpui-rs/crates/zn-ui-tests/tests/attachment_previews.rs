@@ -1034,18 +1034,24 @@ fn the_previews_of_the_papers_around_the_selected_one_are_made_ahead(cx: &mut Te
     assert!(!ahead.contains(&"PAPERPD1".to_owned()), "the selected paper is not drawn twice");
     assert!(pages_of_paper(&r, 2).is_empty(), "they take the memory of drawn pages only when they are shown");
 
-    // The first draw after the selection has the page, before any work in the background.
+    // The page is only unpacked: the file cannot be drawn any more, but looks the same. No time passes.
+    let path = r._fixture.dir.join("linked-files").join("paper2.pdf");
+    let modified = std::fs::metadata(&path).and_then(|meta| meta.modified()).expect("the file");
+    let length = std::fs::read(&path).expect("the file").len();
+    std::fs::write(&path, vec![b' '; length]).expect("spoil the file");
+    std::fs::File::options().write(true).open(&path).and_then(|f| f.set_modified(modified)).expect("the same time");
     select_paper(&mut r, 2, places[1]);
     r.redraw();
-    assert!(pages_of_paper(&r, 2).contains(&0));
+    assert!(pages_of_paper(&r, 2).is_empty(), "unpacking does not hold up the window");
     r.cx.run_until_parked();
+    assert!(pages_of_paper(&r, 2).contains(&0));
     assert!(made(&r).contains(&"PAPERPD2".to_owned()), "the Files section keeps the prepared pages");
 
     // The file of the third paper is another one now.
     write_file(&r._fixture, "paper3.pdf", &make_pdf(5));
     r.settle_n(8);
     select_paper(&mut r, 3, places[2]);
-    r.redraw();
+    r.cx.run_until_parked();
     assert!(pages_of_paper(&r, 3).contains(&0));
     r.settle_n(8);
     let pages = r.cx.read(|cx| r.view.read(cx).test_header_preview_row_top(4, cx));
@@ -1063,12 +1069,20 @@ fn the_drawn_pages_of_a_prepared_paper_are_freed_when_another_is_selected(cx: &m
     r.settle_n(11);
     assert!(pages_of_paper(&r, 2).contains(&0));
     assert!(pages_of_paper(&r, 1).contains(&0), "paper 1 was not prepared, so its pages stay for a return");
+    let width = |r: &Rig<'_>, page| r.cx.read(|cx| r.view.read(cx).test_pdf_preview_bitmap_width("PAPERPD2", page));
+    let at_the_top = width(&r, 0);
     select_paper(&mut r, 3, places[2]);
     r.redraw();
-    assert!(pages_of_paper(&r, 2).is_empty(), "{:?}", pages_of_paper(&r, 2));
+    // Those that were drawn for the preview under Files have another width, and stay.
+    let left = pages_of_paper(&r, 2);
+    assert!(left.iter().all(|page| width(&r, *page) != at_the_top), "{left:?}");
+    assert!(!left.contains(&0));
+    // Two steps right after each other count as quick, and quick steps wait.
+    r.settle_n(11);
+    assert!(!pages_of_paper(&r, 2).contains(&0));
     select_paper(&mut r, 2, places[1]);
-    r.redraw();
-    assert!(pages_of_paper(&r, 2).contains(&0), "the first draw has the page again");
+    r.cx.run_until_parked();
+    assert!(pages_of_paper(&r, 2).contains(&0), "the prepared page is unpacked again");
 }
 
 #[gpui::test]
@@ -1097,7 +1111,7 @@ fn on_battery_the_previews_made_ahead_are_freed(cx: &mut TestAppContext) {
     assert!(made(&r).contains(&"PAPERPD3".to_owned()));
     r.state.update(r.cx, |s, _| s.on_battery = || true);
     select_paper(&mut r, 2, places[1]);
-    r.redraw();
+    r.cx.run_until_parked();
     assert!(pages_of_paper(&r, 2).contains(&0), "what is there is still shown");
     r.settle_n(10);
     assert!(made(&r).is_empty(), "{:?}", made(&r));

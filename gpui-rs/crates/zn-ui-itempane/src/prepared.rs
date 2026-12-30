@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use gpui::{Context, Task};
-use zn_ui_reader::pdf_engine::{page_from_png, page_to_png, rasterize_page_from_path};
+use zn_ui_reader::pdf_engine::{page_to_png, rasterize_page_from_path};
 use zn_ui_state::backend::resolve_hinted_attachment_path;
 use zn_ui_state::{AttachmentKind, ItemSummary, PreparePreviews, classify_attachment};
 
@@ -30,7 +30,7 @@ pub(crate) struct PreparedPdf {
     pub(crate) size: u64,
     pub(crate) modified: Option<SystemTime>,
     /// The pages as PNG: about an eighth of the memory of the drawn pages, or two thirds if they are scanned.
-    pages: Vec<Vec<u8>>,
+    pages: Vec<Arc<Vec<u8>>>,
     /// The width in pixels they were drawn for.
     pub(crate) px: u32,
 }
@@ -44,7 +44,7 @@ struct Prepared {
 
 impl Prepared {
     fn bytes(&self) -> usize {
-        self.pdf.iter().flat_map(|pdf| &pdf.pages).map(Vec::len).sum()
+        self.pdf.iter().flat_map(|pdf| &pdf.pages).map(|png| png.len()).sum()
     }
 }
 
@@ -103,6 +103,11 @@ impl PreparedPreviews {
         self.by_attachment.remove(att_key);
     }
 
+    /// Forgets the papers that are too far away now, and the pages of another size.
+    fn keep_only(&mut self, near: &HashSet<&str>, size: HeaderPreviewSize) {
+        self.by_attachment.retain(|key, paper| paper.size == size && near.contains(key.as_str()));
+    }
+
     /// Keeps the preview of a paper. Beyond `max_bytes` it drops the papers last in `around`, so the furthest away.
     /// Returns whether there is room for papers further away.
     fn insert(&mut self, att_key: String, made: Prepared, around: &[String], max_bytes: usize) -> bool {
@@ -129,17 +134,9 @@ impl PreparedPreviews {
 }
 
 impl PreparedPdf {
-    /// Whether it holds this page, drawn `px` wide.
-    pub(crate) fn has(&self, page: usize, px: u32) -> bool {
-        self.px == px && page < self.pages.len()
-    }
-
-    pub(crate) fn page_count(&self) -> usize {
-        self.pages.len()
-    }
-
-    pub(crate) fn drawn_page(&self, page: usize) -> Option<Arc<gpui::RenderImage>> {
-        page_from_png(self.pages.get(page)?)
+    /// A page that was drawn `px` wide. `page_from_png` unpacks it, which takes 35 ms for a very wide page.
+    pub(crate) fn page(&self, page: usize, px: u32) -> Option<Arc<Vec<u8>>> {
+        self.pages.get(page).filter(|_| self.px == px).cloned()
     }
 }
 
@@ -188,7 +185,7 @@ fn prepare(plan: &Plan, paper: &Paper) -> Option<PreparedPdf> {
     let layout = PdfPages::new(&doc.sizes, plan.size.columns, plan.size.width, plan.viewport_h);
     let in_view = layout.pages_of(layout.visible(0.0));
     let px = page_px(layout.page_w, plan.size.scale_factor);
-    let pages = in_view.take(MAX_PAGES).map_while(|i| page_as_png(&doc.path, i, doc.sizes.get(i)?.0, px)).collect();
+    let pages = in_view.take(MAX_PAGES).map_while(|i| page_as_png(&doc.path, i, doc.sizes.get(i)?.0, px).map(Arc::new)).collect();
     Some(PreparedPdf { doc, size: bytes, modified, pages, px })
 }
 
@@ -272,8 +269,8 @@ impl ItemPaneView {
         }));
     }
 
-    /// The papers around the selected one without a preview, the nearest first. Also forgets the papers that are too
-    /// far away now. Reads no files: that is for the background.
+    /// The papers around the selected one without a preview, the nearest first. Also forgets what is of no use any
+    /// more. Reads no files: that is for the background.
     fn papers_to_prepare(&mut self, cx: &mut Context<Self>) -> Option<Plan> {
         let size = self.header_preview_size(cx);
         let state = self.state.read(cx);
@@ -283,12 +280,12 @@ impl ItemPaneView {
         let around: Vec<(&str, &str, Option<&str>)> =
             places_around(place, state.items.len()).filter_map(|i| attachment_of(state.items.get(i)?)).collect();
         let near: HashSet<&str> = around.iter().map(|(key, ..)| *key).chain(shown).collect();
-        let prepared = &mut self.attachment_previews.prepared.by_attachment;
-        prepared.retain(|key, _| near.contains(key.as_str()));
+        self.attachment_previews.prepared.keep_only(&near, size);
+        let prepared = &self.attachment_previews.prepared.by_attachment;
         let papers = around
             .iter()
             .copied()
-            .filter(|(key, ..)| Some(*key) != shown && prepared.get(*key).is_none_or(|p| p.size != size))
+            .filter(|(key, ..)| Some(*key) != shown && !prepared.contains_key(*key))
             .map(|(key, content_type, stored_path)| Paper {
                 att_key: key.to_owned(),
                 content_type: content_type.to_owned(),
@@ -309,14 +306,12 @@ impl ItemPaneView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Prepared, PreparedPdf, PreparedPreviews, places_around};
-    use crate::previews::{HeaderPreviewSize, PdfDoc};
-    use std::sync::Arc;
+    use super::*;
 
     fn page_of(bytes: usize) -> Prepared {
         let doc = Arc::new(PdfDoc { path: Default::default(), sizes: Vec::new() });
         let size = HeaderPreviewSize { width: 300.0, columns: 1, scale_factor: 2.0 };
-        Prepared { size, pdf: Some(PreparedPdf { doc, size: 0, modified: None, pages: vec![vec![0; bytes]], px: 600 }) }
+        Prepared { size, pdf: Some(PreparedPdf { doc, size: 0, modified: None, pages: vec![Arc::new(vec![0; bytes])], px: 600 }) }
     }
 
     #[test]
@@ -330,6 +325,17 @@ mod tests {
         assert!(previews.get("d").is_none(), "the nearer papers need its room");
         assert!(!previews.insert("c".into(), page_of(4), &around, 10), "no room for papers further away");
         assert!(["a", "b"].iter().all(|key| previews.get(key).is_some()));
+    }
+
+    #[test]
+    fn after_a_resize_the_pages_of_the_old_size_are_forgotten() {
+        let size = |width| HeaderPreviewSize { width, columns: 1, scale_factor: 2.0 };
+        let mut prepared = PreparedPreviews::default();
+        for (key, width) in [("OLD", 300.0), ("NEW", 400.0), ("FAR", 400.0)] {
+            prepared.by_attachment.insert(key.to_owned(), Prepared { size: size(width), pdf: None });
+        }
+        prepared.keep_only(&HashSet::from(["OLD", "NEW"]), size(400.0));
+        assert_eq!(prepared.by_attachment.keys().collect::<Vec<_>>(), ["NEW"]);
     }
 
     #[test]

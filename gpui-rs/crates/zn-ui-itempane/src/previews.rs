@@ -190,6 +190,34 @@ fn trim_cached_pages<K, T, KeepFn, RankFn>(
     }
 }
 
+/// Evict the farthest pages until the others take at most `max_bytes`. Those at distance 0 stay.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn trim_cached_bytes<K, T>(
+    pages: &mut HashMap<K, T>,
+    pending_drops: &mut Vec<T>,
+    max_bytes: usize,
+    bytes_of: impl Fn(&T) -> usize,
+    distance_rank: impl Fn(&K) -> usize,
+) where
+    K: Eq + std::hash::Hash + Clone + Ord,
+{
+    let mut bytes: usize = pages.values().map(&bytes_of).sum();
+    if bytes <= max_bytes {
+        return;
+    }
+    let mut far: Vec<(usize, K)> =
+        pages.keys().map(|key| (distance_rank(key), key.clone())).filter(|(distance, _)| *distance > 0).collect();
+    far.sort();
+    while bytes > max_bytes
+        && let Some((_, key)) = far.pop()
+    {
+        if let Some(page) = pages.remove(&key) {
+            bytes -= bytes_of(&page);
+            pending_drops.push(page);
+        }
+    }
+}
+
 /// Clear all cached pages, routing every removed image into `pending_drops`.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn clear_cached_pages<K, T>(pages: &mut HashMap<K, T>, pending_drops: &mut Vec<T>) {
@@ -710,24 +738,15 @@ impl AttachmentPreviews {
             let notes = header.into_iter().chain(layouts.get(key));
             notes.map(|n| n.first.saturating_sub(*page).max((*page + 1).saturating_sub(n.last))).min()
         };
-        let bytes: usize = self.pages.values().map(|d| d.image.as_bytes(0).map_or(0, <[u8]>::len)).sum();
-        let most = if bytes > MAX_CACHED_BYTES {
-            let near = self.pages.keys().filter(|key| distance(key) == Some(0)).count();
-            (self.pages.len() * MAX_CACHED_BYTES / bytes).max(near).min(MAX_CACHED_PAGES)
-        } else {
-            MAX_CACHED_PAGES
+        // The files that are not shown now go first, and of those the ones shown longest ago.
+        let rank = |key: &PageKey| {
+            let since = || self.shown_before.iter().position(|k| *k == key.0).unwrap_or(MAX_CACHED);
+            distance(key).unwrap_or_else(|| usize::MAX / 2 + since())
         };
-        trim_cached_pages(
-            &mut self.pages,
-            &mut self.pending_gpu_drops,
-            most,
-            |key| distance(key).is_none_or(|d| d <= 8),
-            // The files that are not shown now go first, and of those the ones shown longest ago.
-            |key| {
-                let since = || self.shown_before.iter().position(|k| *k == key.0).unwrap_or(MAX_CACHED);
-                distance(key).unwrap_or_else(|| usize::MAX / 2 + since())
-            },
-        );
+        let keep = |key: &PageKey| distance(key).is_none_or(|d| d <= 8);
+        trim_cached_pages(&mut self.pages, &mut self.pending_gpu_drops, MAX_CACHED_PAGES, keep, rank);
+        let bytes_of = |page: &DrawnPage| page.image.as_bytes(0).map_or(0, <[u8]>::len);
+        trim_cached_bytes(&mut self.pages, &mut self.pending_gpu_drops, MAX_CACHED_BYTES, bytes_of, rank);
     }
 
     /// Clear all cached preview page bitmaps, queueing every texture for GPU atlas reclamation.
@@ -837,20 +856,19 @@ impl AttachmentPreviews {
         {
             self.page_queue.reset_item();
             self.looked_in_prepared = false;
-            // The prepared pages are much smaller and there at once, so do not keep the drawn ones as well.
+            // The prepared pages are much smaller, so do not keep the drawn ones as well.
             let prepared = &self.prepared;
             self.pending_gpu_drops.extend(
                 self.pages
-                    .extract_if(|(key, page), drawn| prepared.get(key).is_some_and(|pdf| pdf.has(*page, drawn.px)))
+                    .extract_if(|(key, _), drawn| prepared.get(key).is_some_and(|pdf| pdf.px == drawn.px))
                     .map(|(_, drawn)| drawn),
             );
-            // Prepared pages come without the drawing that otherwise trims the cache.
             self.trim_pages();
         }
     }
 
-    /// Shows the pages that were made ahead for the attachment, if there are any. Its file is still looked at again,
-    /// as for an item seen earlier.
+    /// Uses what was made ahead for the attachment, if there is anything: the sizes of its pages now, and the pages in
+    /// `pump_preview_page_queue`. Its file is still looked at again, as for an item seen earlier.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn show_prepared(&mut self, detail: &ItemDetail) {
         let Some(HeaderPreviewAttachment { key, .. }) = header_preview_attachment(detail) else {
@@ -863,31 +881,10 @@ impl AttachmentPreviews {
         let Some(pdf) = self.prepared.get(att_key) else {
             return;
         };
-        match self.entries.get(att_key) {
-            Some(PreviewState::Pdf { doc, size, modified })
-                if doc.path == pdf.doc.path && *size == pdf.size && *modified == pdf.modified => {}
-            Some(_) => return,
-            None => {
-                let (doc, size, modified) = (Arc::clone(&pdf.doc), pdf.size, pdf.modified);
-                self.entries.insert(att_key.to_owned(), PreviewState::Pdf { doc, size, modified });
-                self.recheck.insert(att_key.to_owned());
-            }
-        }
-        // A page from an earlier visit is replaced only by one that fits better.
-        let wanted = self.size.map_or(pdf.px, |size| {
-            let page_w = PdfPages::page_width(pdf.doc.sizes.len(), size.header.columns, size.header.width);
-            page_px(page_w, self.scale_factor)
-        });
-        for page in 0..pdf.page_count() {
-            let key = (att_key.to_owned(), page);
-            let stays = |drawn: &DrawnPage| pdf.px != wanted || self.is_sharp(att_key, drawn.px, wanted);
-            if self.pages.get(&key).is_some_and(stays) {
-                continue;
-            }
-            if let Some(image) = pdf.drawn_page(page) {
-                let page = DrawnPage { image, px: pdf.px };
-                insert_cached_page(&mut self.pages, &mut self.pending_gpu_drops, key, page);
-            }
+        if !self.entries.contains_key(att_key) {
+            let (doc, size, modified) = (Arc::clone(&pdf.doc), pdf.size, pdf.modified);
+            self.entries.insert(att_key.to_owned(), PreviewState::Pdf { doc, size, modified });
+            self.recheck.insert(att_key.to_owned());
         }
     }
 }
@@ -1292,21 +1289,27 @@ impl ItemPaneView {
                 self.attachment_previews.page_queue.complete_ok(job_epoch, &pk);
                 continue;
             }
-            let Some(PreviewState::Pdf { doc, .. }) = self.attachment_previews.entries.get(&pk.0)
+            let Some(PreviewState::Pdf { doc, size, modified }) = self.attachment_previews.entries.get(&pk.0)
             else {
                 self.attachment_previews.page_queue.complete_ok(job_epoch, &pk);
                 continue;
             };
+            let ahead = self.attachment_previews.prepared.get(&pk.0);
+            let ahead = ahead.filter(|a| a.doc.path == doc.path && a.size == *size && a.modified == *modified);
             let path = doc.path.clone();
             let page_idx = pk.1;
             let pt_w = doc.sizes.get(page_idx).map_or(612.0, |s| s.0).max(1.0);
             let page_px = self.attachment_previews.wanted_px(&pk.0);
             let scale = page_px as f32 / pt_w;
+            let made_ahead = ahead.and_then(|pdf| pdf.page(page_idx, page_px));
 
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                 let image = cx
                     .background_executor()
                     .spawn_with_priority(gpui::Priority::Low, async move {
+                        if let Some(page) = made_ahead.and_then(|png| zn_ui_reader::pdf_engine::page_from_png(&png)) {
+                            return Some(page);
+                        }
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             zn_ui_reader::pdf_engine::rasterize_page_from_path(
                                 &path,
@@ -2554,6 +2557,23 @@ mod tests {
             }
             assert_eq!(previews.cached_pages(&item), [0, 1, 2, 3], "{item}");
         }
+    }
+
+    #[test]
+    fn the_farthest_pages_go_until_the_others_fit() {
+        // Each page is as large as its number here, and as far away as its key.
+        let trimmed = |sizes: &[usize]| {
+            let mut pages: HashMap<usize, usize> = sizes.iter().copied().enumerate().collect();
+            let mut dropped = Vec::new();
+            trim_cached_bytes(&mut pages, &mut dropped, 100, |size| *size, |key| *key);
+            assert_eq!(pages.len() + dropped.len(), sizes.len());
+            let mut left: Vec<usize> = pages.into_keys().collect();
+            left.sort_unstable();
+            left
+        };
+        assert_eq!(trimmed(&[40, 40, 20]), [0, 1, 2]);
+        assert_eq!(trimmed(&[40, 40, 30, 1, 1, 1, 1]), [0, 1], "small pages do not make up for the large ones");
+        assert_eq!(trimmed(&[120, 10]), [0], "what is shown stays, however large it is");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
