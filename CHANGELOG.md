@@ -26,6 +26,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **The same width everywhere in the item pane (#112, @alberti42):** the sections are now as wide as the preview at the top, and a PDF under **Files** no longer has a second grey frame. Its pages grow with the item pane.
 - **Less memory:** Zinc keeps the previews it prepared in much less memory, and reserves less for drawing PDFs. On Linux it also returns memory that it no longer needs. Previews appear as quickly as before.
 - **Safer questions in AI Chat:** **Allow** works only after the question has been in its place for a moment without typing, so a click or key meant for something else is not an answer. Dialogs, menus and messages of plugins wait while Zinc asks whether an assistant or a program may do something.
+- **Attachments before notes (#128, @alberti42):** the item pane now shows the attachments of a paper before its notes, as Zotero does. If you changed the order of the sections, yours stays. To change it, choose **Edit layout** in the Tools menu, and drag the grip on the heading of a section.
 
 ### Fixed
 

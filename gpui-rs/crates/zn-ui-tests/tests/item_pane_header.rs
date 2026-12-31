@@ -221,22 +221,22 @@ fn scrolling_body_updates_active_section_tab_and_clicking_tab_scrolls(cx: &mut T
         .cx
         .read(|cx| r.view.read(cx).test_section_top_offset(1))
         .expect("Abstract section bounds were measured");
-    let notes_y = r
+    let files_y = r
         .cx
         .read(|cx| r.view.read(cx).test_section_top_offset(2))
-        .expect("Notes section bounds were measured");
+        .expect("Attachments section bounds were measured");
     assert!(abstract_y > 50.0, "Abstract sits below Info: {abstract_y}");
-    assert!(notes_y > abstract_y, "Notes sits below Abstract: {notes_y} vs {abstract_y}");
+    assert!(files_y > abstract_y, "Attachments sits below Abstract: {files_y} vs {abstract_y}");
 
     // Scroll to Abstract -> tab follows to "abstract".
     r.cx.read(|cx| r.view.read(cx).test_scroll_body(abstract_y));
     r.redraw();
     assert_eq!(r.active_section(), "abstract");
 
-    // Scroll to Notes -> tab follows to "notes".
-    r.cx.read(|cx| r.view.read(cx).test_scroll_body(notes_y));
+    // Scroll to Attachments -> tab follows to "attachments".
+    r.cx.read(|cx| r.view.read(cx).test_scroll_body(files_y));
     r.redraw();
-    assert_eq!(r.active_section(), "notes");
+    assert_eq!(r.active_section(), "attachments");
 
     // Scroll back to the top -> tab returns to "info".
     r.cx.read(|cx| r.view.read(cx).test_scroll_body(0.0));
@@ -842,8 +842,8 @@ fn responsive_section_tab_labels_show_when_wide_and_hide_when_narrow(cx: &mut Te
     let expected_wide: Vec<(String, Option<String>)> = vec![
         ("info".into(), Some("Details".into())),
         ("abstract".into(), Some("Abstract".into())),
-        ("notes".into(), Some("Notes".into())),
         ("attachments".into(), Some("Files".into())),
+        ("notes".into(), Some("Notes".into())),
         ("collections".into(), Some("Collections".into())),
         ("tags".into(), Some("Tags".into())),
         ("related".into(), Some("Related".into())),

@@ -138,8 +138,8 @@ pub(crate) fn text_tooltip(
 pub const SECTIONS: &[(&str, &str, &str)] = &[
     ("info", "Details", "info"),
     ("abstract", "Abstract", "align-left"),
-    ("notes", "Notes", "sticky-note"),
     ("attachments", "Files", "paperclip"),
+    ("notes", "Notes", "sticky-note"),
     ("collections", "Collections", "library"),
     ("tags", "Tags", "tag"),
     ("related", "Related", "link-2"),

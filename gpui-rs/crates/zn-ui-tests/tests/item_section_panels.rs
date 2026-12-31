@@ -136,7 +136,7 @@ fn a_section_dropped_below_the_item_list_becomes_a_panel_of_its_own(cx: &mut Tes
         Some(LANCET_ABSTRACT)
     );
     // The item pane no longer draws it, so it never shows twice.
-    assert_eq!(r.in_item_pane(), vec![Info, Notes, Attachments, Collections, Tags, Related]);
+    assert_eq!(r.in_item_pane(), vec![Info, Attachments, Notes, Collections, Tags, Related]);
     assert_eq!(r.cx.read(|cx| r.state.read(cx).detached_sections.clone()), vec![Abstract]);
 }
 
@@ -217,7 +217,7 @@ fn closing_a_panel_or_dropping_it_on_the_item_pane_puts_the_section_back(cx: &mu
     r.state.update(r.cx, |s, cx| s.request_section_move(Notes, SectionDestination::ItemPane, cx));
     r.settle();
     assert!(r.panel(Notes).is_none());
-    assert_eq!(r.in_item_pane(), vec![Info, Notes, Attachments, Collections, Tags, Related]);
+    assert_eq!(r.in_item_pane(), vec![Info, Attachments, Notes, Collections, Tags, Related]);
 
     // Dragging the Abstract panel's grip onto the Tags section of the item pane puts it there.
     let pane = r.item_pane();
@@ -225,7 +225,7 @@ fn closing_a_panel_or_dropping_it_on_the_item_pane_puts_the_section_back(cx: &mu
     r.settle();
     assert!(r.panel(Abstract).is_none());
     assert_eq!(r.layout(), default_layout());
-    assert_eq!(r.in_item_pane(), vec![Info, Notes, Attachments, Collections, Abstract, Tags, Related]);
+    assert_eq!(r.in_item_pane(), vec![Info, Attachments, Notes, Collections, Abstract, Tags, Related]);
 }
 
 #[gpui::test]
@@ -238,7 +238,7 @@ fn the_move_menu_can_send_a_section_below_the_item_list_or_to_its_own_column(cx:
     );
     r.app_update(|a, cx| a.test_menu_move_section(Related, SectionDestination::OwnColumn, cx));
     assert_eq!(r.layout().last().unwrap(), &vec![vec![PaneSlot::Section(Related)]]);
-    assert_eq!(r.in_item_pane(), vec![Info, Abstract, Notes, Attachments, Collections]);
+    assert_eq!(r.in_item_pane(), vec![Info, Abstract, Attachments, Notes, Collections]);
 }
 
 #[gpui::test]

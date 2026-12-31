@@ -1,4 +1,4 @@
-//! The movable sections of the item pane (Details, Abstract, Notes, ...), their default order and
+//! The movable sections of the item pane (Details, Abstract, Files, ...), their default order and
 //! how a saved order is merged with the sections the app knows about.
 
 use gpui::{Context, SharedString};
@@ -22,8 +22,8 @@ impl ItemSection {
     pub const DEFAULT_ORDER: [ItemSection; 7] = [
         ItemSection::Info,
         ItemSection::Abstract,
-        ItemSection::Notes,
         ItemSection::Attachments,
+        ItemSection::Notes,
         ItemSection::Collections,
         ItemSection::Tags,
         ItemSection::Related,
@@ -299,7 +299,7 @@ mod tests {
         let merged = merge_section_order(&saved);
         assert_eq!(
             ids(&merged),
-            vec!["tags", "abstract", "info", "notes", "attachments", "collections", "related"]
+            vec!["tags", "abstract", "info", "attachments", "notes", "collections", "related"]
         );
     }
 
@@ -327,13 +327,13 @@ mod tests {
     #[test]
     fn step_skips_sections_shown_elsewhere() {
         let mut o = ItemSection::DEFAULT_ORDER.to_vec();
-        // Notes is shown in its own panel: it is not in the item pane.
+        // Attachments is shown in its own panel: it is not in the item pane.
         let visible: Vec<ItemSection> =
-            o.iter().copied().filter(|s| *s != ItemSection::Notes).collect();
-        // Attachments moves up past the hidden Notes, landing before Abstract's neighbour.
-        assert!(step_section(&mut o, &visible, ItemSection::Attachments, -1));
+            o.iter().copied().filter(|s| *s != ItemSection::Attachments).collect();
+        // Notes moves up past the hidden Attachments, landing before Abstract's neighbour.
+        assert!(step_section(&mut o, &visible, ItemSection::Notes, -1));
         let shown: Vec<_> = o.iter().copied().filter(|s| visible.contains(s)).collect();
-        assert_eq!(shown[1], ItemSection::Attachments);
+        assert_eq!(shown[1], ItemSection::Notes);
         assert_eq!(shown[2], ItemSection::Abstract);
         // Cannot move the first section up or the last one down.
         assert!(!step_section(&mut o, &visible, shown[0], -1));
@@ -341,7 +341,7 @@ mod tests {
         // Down by one.
         assert!(step_section(&mut o, &visible, ItemSection::Info, 1));
         let shown: Vec<_> = o.iter().copied().filter(|s| visible.contains(s)).collect();
-        assert_eq!(shown[0], ItemSection::Attachments);
+        assert_eq!(shown[0], ItemSection::Notes);
         assert_eq!(shown[1], ItemSection::Info);
     }
 
