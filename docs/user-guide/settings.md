@@ -51,7 +51,7 @@ What the left sidebar shows, and in which order. See [Library basics](library.md
 | Setting | What it does | Default / options |
 | --- | --- | --- |
 | Left sidebar | The groups of the left sidebar. Switches open and close Library, Collections and Tags. **Up** and **Down** move a group; you can also drag its heading in the sidebar. Tags is always the last one. | Library, Saved Searches, Collections, Group Libraries, Tags (all shown) |
-| Reset sidebars (button: **Reset**) | Opens every group of the left sidebar and every section of the item pane again, in the default order, and restores the default widths. | |
+| Reset sidebars (button: **Reset**) | Opens every group of the left sidebar and every section of the item pane again, in the default order, shows the hidden group libraries, and restores the default widths. | |
 
 Group Libraries appears only when you belong to a group.
 

@@ -1210,6 +1210,8 @@ impl SettingsView {
                         s.collections_section_open = true;
                         s.searches_section_open = true;
                         s.groups_section_open = true;
+                        s.hidden_groups.clear();
+                        s.show_hidden_groups = false;
                         s.set_tags_section_open(true, cx);
                         s.show_auto_tags = true;
                         s.collapsed_itempane_sections.clear();

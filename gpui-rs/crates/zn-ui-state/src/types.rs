@@ -820,6 +820,9 @@ pub enum MenuAction {
     },
     ConfirmEmptyTrash,
     ToggleShowAutoTags,
+    ToggleShowHiddenGroups,
+    /// Hide the group library with this id in the sidebar, or show it again.
+    ToggleGroupHidden(i64),
     ClearTagFilter,
     OpenTagColorPicker(String),
     ConfirmDeleteTag(String),
@@ -1442,6 +1445,11 @@ pub struct PersistedPrefs {
     /// older preference files have no such field.
     #[serde(default)]
     pub sidebar_section_order: Vec<String>,
+    /// Groups that the sidebar leaves out, by their id on zotero.org.
+    #[serde(default)]
+    pub hidden_groups: Vec<i64>,
+    #[serde(default)]
+    pub show_hidden_groups: bool,
     /// Ids of the item pane's collapsed sections, sorted. Older preference files have no such field.
     #[serde(default)]
     pub collapsed_itempane_sections: Vec<String>,
@@ -1674,6 +1682,8 @@ impl Default for PersistedPrefs {
             shortcut_overrides: Default::default(),
             item_section_order: Vec::new(),
             sidebar_section_order: Vec::new(),
+            hidden_groups: Vec::new(),
+            show_hidden_groups: false,
             collapsed_itempane_sections: Vec::new(),
             lock_preview_scrolling: false,
             two_page_preview: false,

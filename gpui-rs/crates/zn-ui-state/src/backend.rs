@@ -493,6 +493,10 @@ pub struct AppState {
     pub item_section_order: Vec<ItemSection>,
     /// Order of the left sidebar's movable sections, top to bottom (all sections, saved with prefs).
     pub sidebar_section_order: Vec<crate::sidebar_sections::SidebarSection>,
+    /// Groups that the sidebar leaves out, by their id on zotero.org. They still sync.
+    pub hidden_groups: Vec<i64>,
+    /// The sidebar shows the hidden groups too, greyed out.
+    pub show_hidden_groups: bool,
     /// Which entries the item right-click menu shows at the top level, and their order (saved with prefs).
     pub item_menu: crate::item_menu::ItemMenuLayout,
     /// Sections the window layout shows in panels of their own (kept in step by the app).
@@ -1746,6 +1750,8 @@ impl AppState {
             sidebar_section_order: crate::sidebar_sections::merge_sidebar_order(
                 &prefs.sidebar_section_order,
             ),
+            hidden_groups: prefs.hidden_groups,
+            show_hidden_groups: prefs.show_hidden_groups,
             item_menu: crate::item_menu::ItemMenuLayout::from_prefs(
                 &prefs.item_menu_order,
                 &prefs.item_menu_switches,
@@ -6783,6 +6789,12 @@ impl AppState {
             }
             MenuAction::ToggleShowAutoTags => {
                 self.show_auto_tags = !self.show_auto_tags;
+                self.save_prefs_now();
+                cx.notify();
+            }
+            MenuAction::ToggleGroupHidden(library_id) => self.toggle_group_hidden(library_id, cx),
+            MenuAction::ToggleShowHiddenGroups => {
+                self.show_hidden_groups = !self.show_hidden_groups;
                 self.save_prefs_now();
                 cx.notify();
             }

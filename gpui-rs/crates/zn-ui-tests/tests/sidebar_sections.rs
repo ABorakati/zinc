@@ -10,7 +10,7 @@ use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 use zn_ui_chrome::SidebarView;
 use zn_ui_settings::SettingsView;
 use zn_ui_state::SidebarSection::{self, *};
-use zn_ui_state::{AppState, ItemSection, LibraryView};
+use zn_ui_state::{AppState, ItemSection, LibraryView, MenuAction, PopupMenuItem};
 
 const HEADINGS: [(&str, SidebarSection); 4] = [
     ("sidebar-hdr-library", Library),
@@ -68,6 +68,84 @@ fn a_folded_section_stays_folded_after_a_restart(cx: &mut TestAppContext) {
         app.groups_section_open,
     ];
     assert_eq!(still_open, [false; 4]);
+}
+
+#[gpui::test]
+fn a_group_can_be_hidden_and_shown_again(cx: &mut TestAppContext) {
+    let fixture = library("sidebar-hide-group");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let state = state(&fixture, cx);
+    let st = state.clone();
+    let (sidebar, cx) = cx.add_window_view(move |_, cx| SidebarView::new(st, cx));
+    cx.simulate_resize(size(px(260.), px(900.)));
+    state.update(cx, |st, cx| st.switch_library(2, LibraryView::MyLibrary, cx));
+    redraw(cx);
+    let eye = "group-lib-eye-2";
+    let click_eye = |cx: &mut VisualTestContext| {
+        let place = cx.debug_bounds(eye).unwrap().center();
+        cx.simulate_click(place, Modifiers::default());
+        redraw(cx);
+    };
+
+    click_eye(cx);
+    assert!(cx.debug_bounds(eye).is_none(), "the group is not in the list");
+    assert_eq!(cx.read(|cx| state.read(cx).library_id), 1, "the open group is hidden, so My Library opens");
+    assert_eq!(drawn(cx), [Library, SavedSearches, Collections, GroupLibraries], "the heading has the menu");
+    assert_eq!(open(&fixture).hidden_groups, [99], "the next start hides it too");
+
+    // A link can still open it. Then it is in the list.
+    state.update(cx, |st, cx| st.switch_library(2, LibraryView::MyLibrary, cx));
+    redraw(cx);
+    assert!(cx.debug_bounds(eye).is_some());
+    state.update(cx, |st, cx| st.switch_library(1, LibraryView::MyLibrary, cx));
+    redraw(cx);
+    assert!(cx.debug_bounds(eye).is_none());
+
+    // The menu of the heading.
+    let heading = cx.debug_bounds("sidebar-hdr-groups").unwrap().center();
+    cx.simulate_mouse_down(heading, MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(heading, MouseButton::Right, Modifiers::default());
+    assert!(cx.read(|cx| state.read(cx).open_menu.is_some()));
+    state.update(cx, |st, cx| st.run_menu_action(MenuAction::ToggleShowHiddenGroups, cx));
+    redraw(cx);
+    click_eye(cx);
+    assert!(cx.read(|cx| state.read(cx).hidden_groups.is_empty()));
+    assert_eq!(cx.read(|cx| state.read(cx).library_id), 1, "the eye does not open the group");
+
+    // While hidden groups are shown, hiding the open one leaves it open.
+    state.update(cx, |st, cx| st.switch_library(2, LibraryView::MyLibrary, cx));
+    redraw(cx);
+    click_eye(cx);
+    assert_eq!(cx.read(|cx| state.read(cx).library_id), 2);
+    click_eye(cx);
+
+    // No group is hidden now, but the switch in the menu can still be turned off. The keyboard opens the menu too.
+    cx.update(|window, cx| window.focus(&gpui::Focusable::focus_handle(sidebar.read(cx), cx), cx));
+    cx.simulate_keystrokes("shift-f10");
+    let menu = state.update(cx, |st, _| st.open_menu.take()).expect("the menu of the group");
+    let entries: Vec<_> = menu
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            PopupMenuItem::Action { label, checked, disabled, .. } => Some((label.as_str(), *checked, *disabled)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(entries, [("Hide Group", false, false), ("Show Hidden Groups", true, false)]);
+    state.update(cx, |st, cx| st.run_menu_action(MenuAction::ToggleShowHiddenGroups, cx));
+
+    // With several libraries selected, only the hidden one is left out.
+    state.update(cx, |st, cx| {
+        st.switch_library(1, LibraryView::MyLibrary, cx);
+        st.set_view(LibraryView::Trash, cx);
+        st.toggle_select_view(2, LibraryView::MyLibrary, cx);
+        st.run_menu_action(MenuAction::ToggleGroupHidden(2), cx);
+    });
+    let open_now = cx.read(|cx| {
+        let st = state.read(cx);
+        (st.library_id, st.view.clone(), st.selected_views.len())
+    });
+    assert_eq!(open_now, (1, LibraryView::Trash, 0));
 }
 
 /// The headings in the window, top to bottom.
@@ -175,9 +253,11 @@ fn the_buttons_in_settings_move_a_section_and_reset_restores_the_order(cx: &mut 
     state.update(cx, |s, _| {
         s.searches_section_open = false;
         s.groups_section_open = false;
+        s.hidden_groups = vec![99];
     });
     assert_eq!(click(cx, "settings-sidebars-reset"), SidebarSection::DEFAULT_ORDER);
     assert!(cx.read(|cx| state.read(cx).searches_section_open && state.read(cx).groups_section_open));
+    assert!(cx.read(|cx| state.read(cx).hidden_groups.is_empty()));
     let item_pane = cx.read(|cx| state.read(cx).item_section_order.clone());
     assert_eq!(item_pane, ItemSection::DEFAULT_ORDER);
 }
