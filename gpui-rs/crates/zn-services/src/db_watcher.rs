@@ -83,6 +83,20 @@ pub(crate) struct DbWatcherShared {
     plugin_writes: Arc<AtomicU64>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+impl DbWatcherShared {
+    fn change_waits(&self) -> bool {
+        if self.leases.load(Ordering::Acquire) > 0 {
+            return false;
+        }
+        self.changed.load(Ordering::Acquire)
+            || self
+                .last_stamp
+                .lock()
+                .is_ok_and(|last| *last != snapshot_db(&self.db_path, &self.wal_path))
+    }
+}
+
 /// Shared in-process self-write lease state that can be held by [`crate::ServicesManager`] even
 /// before a [`DbChangeWatcher`] starts (e.g. during fast boot) and bound to the watcher later.
 #[cfg(not(target_arch = "wasm32"))]
@@ -133,6 +147,12 @@ impl DbSelfWriteState {
                 shared_slot: Some(Arc::clone(&self.watcher)),
             }),
         }
+    }
+
+    /// See [`DbChangeWatcher::change_waits`].
+    pub(crate) fn change_waits(&self) -> bool {
+        let watcher = self.watcher.lock().ok().and_then(|slot| slot.clone());
+        watcher.is_some_and(|watcher| watcher.change_waits())
     }
 
     pub(crate) fn bind_watcher(&self, shared: Option<Arc<DbWatcherShared>>) {
@@ -389,15 +409,7 @@ impl DbChangeWatcher {
 
     /// Whether the file has a change that nobody has reported or acknowledged yet. A lease taken now would hide it.
     pub fn change_waits(&self) -> bool {
-        if self.shared.leases.load(Ordering::Acquire) > 0 {
-            return false;
-        }
-        self.shared.changed.load(Ordering::Acquire)
-            || self
-                .shared
-                .last_stamp
-                .lock()
-                .is_ok_and(|last| *last != snapshot_db(&self.shared.db_path, &self.shared.wal_path))
+        self.shared.change_waits()
     }
 
     /// Records Zinc's own write so the watcher treats the current file state as already known.

@@ -209,6 +209,10 @@ fn try_translator_fallback_on_db(
     if keys.is_empty() {
         return None;
     }
+    let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+    if let Err(error) = zn_search::search::fts::index_items(db, &refs) {
+        eprintln!("Could not update search: {error}");
+    }
     let filed = match collection_name {
         Some(name) => create_collection(
             db,

@@ -26,6 +26,8 @@ pub mod mcp_add;
 pub mod mcp_ref_updates;
 pub mod oauth_and_mendeley;
 pub mod on_demand;
+#[cfg(not(target_arch = "wasm32"))]
+mod search_repair;
 pub mod sync_service;
 pub mod watched_folder;
 pub mod word_processor_server;
@@ -247,6 +249,8 @@ pub struct ServicesManager {
     watched_folder: Option<WatchedFolderService>,
     #[cfg(not(target_arch = "wasm32"))]
     cite_watch: Option<CiteWatchService>,
+    #[cfg(not(target_arch = "wasm32"))]
+    search_repair: Option<search_repair::SearchRepair>,
 }
 
 /// Where the text of notes from before Zinc changed them is kept: `zotero-next/note-originals` in
@@ -276,6 +280,8 @@ impl Default for ServicesManager {
             watched_folder: None,
             #[cfg(not(target_arch = "wasm32"))]
             cite_watch: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            search_repair: None,
         }
     }
 }
@@ -390,6 +396,13 @@ impl ServicesManager {
             let trimmed = p.trim();
             if !trimmed.is_empty() && trimmed != ":memory:" {
                 self.start_db_watcher(PathBuf::from(trimmed));
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.search_repair = Some(search_repair::SearchRepair::start(
+                        trimmed,
+                        self.db_self_write_state.clone(),
+                    ));
+                }
             }
         }
 

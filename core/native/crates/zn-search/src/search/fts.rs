@@ -96,14 +96,15 @@ fn for_index(s: &str) -> String {
     segmented.unwrap_or_else(|| folded.into_owned())
 }
 
-fn insert_row(
+/// What the `search` table holds of one item: title, creators, abstract, publication, tags, notes
+/// and full text.
+pub(super) fn index_columns(
     db: &dyn SqlBackend,
-    rowid: i64,
     key: &str,
     title: Option<&str>,
     publication: Option<&str>,
     data_json: &str,
-) -> CoreResult<()> {
+) -> CoreResult<[String; 7]> {
     let data: Value = serde_json::from_str(data_json)?;
 
     let creators = data
@@ -185,18 +186,31 @@ fn insert_row(
 
     let abstract_note = val_to_string(data.get("abstractNote"));
 
+    Ok([
+        for_index(title.unwrap_or("")),
+        for_index(&creators),
+        for_index(&abstract_note),
+        for_index(publication.unwrap_or("")),
+        for_index(&tags),
+        for_index(&notes),
+        for_index(&fulltext),
+    ])
+}
+
+fn insert_row(
+    db: &dyn SqlBackend,
+    rowid: i64,
+    key: &str,
+    title: Option<&str>,
+    publication: Option<&str>,
+    data_json: &str,
+) -> CoreResult<()> {
+    let columns = index_columns(db, key, title, publication, data_json)?;
+    let mut params = vec![SqlValue::Integer(rowid)];
+    params.extend(columns.map(SqlValue::Text));
     db.execute(
         "INSERT INTO search(rowid, title, creators, abstract, publication, tags, notes, fulltext) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
-        &[
-            SqlValue::Integer(rowid),
-            SqlValue::Text(for_index(title.unwrap_or(""))),
-            SqlValue::Text(for_index(&creators)),
-            SqlValue::Text(for_index(&abstract_note)),
-            SqlValue::Text(for_index(publication.unwrap_or(""))),
-            SqlValue::Text(for_index(&tags)),
-            SqlValue::Text(for_index(&notes)),
-            SqlValue::Text(for_index(&fulltext)),
-        ],
+        &params,
     )?;
 
     Ok(())
@@ -240,7 +254,7 @@ pub fn rebuild_search_index(db: &dyn SqlBackend) -> CoreResult<()> {
             let data = r.get_str("data").unwrap_or("{}");
             insert_row(db, rowid, key, title, publication, data)?;
         }
-        Ok(())
+        super::repair::mark_done(db)
     })
 }
 

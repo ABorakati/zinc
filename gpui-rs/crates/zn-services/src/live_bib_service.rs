@@ -161,6 +161,8 @@ pub struct LiveBibSession {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
+    use zn_search::search::fts::index_item;
+
     use super::*;
 
     const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -824,6 +826,7 @@ mod native {
             return Ok(false);
         }
         let _ = patch_item(db, item_key, &patch)?;
+        index_item(db, item_key)?;
         Ok(true)
     }
 
@@ -1325,6 +1328,7 @@ mod native {
                     }
                     let created = create_item(db, &data, None, CreateItemOptions::default())?;
                     if let Some(ik) = created.data.get("key").and_then(Value::as_str) {
+                        index_item(db, ik)?;
                         session
                             .entry_item_map
                             .insert(entry.citekey.clone(), ik.to_owned());
@@ -2036,16 +2040,7 @@ mod tests {
         );
         fs::write(&bib_path, &with_new).expect("write external addition");
 
-        let reloaded = poll_live_bib_sync(&db, &mut session, true).expect("sync disk->zinc");
-        assert_eq!(
-            reloaded,
-            LiveBibSyncOutcome::ReloadedFromDisk {
-                added: 1,
-                updated: 0,
-                removed: 0,
-                kept: 0,
-            }
-        );
+        assert_eq!(poll(&db, &mut session), reloaded(1, 0, 0, 0));
 
         let jones_key = session
             .entry_item_map
@@ -2060,6 +2055,17 @@ mod tests {
             poll_live_bib_sync(&db, &mut session, true).expect("idle after reload"),
             LiveBibSyncOutcome::Unchanged
         );
+
+        let found = |word: &str| {
+            zn_search::search::fts::search_items(&db, word, Default::default()).expect("search").total
+        };
+        assert_eq!(found("external addition"), 1, "a new entry");
+        let edited = fs::read_to_string(&bib_path)
+            .expect("read")
+            .replace("External Collection Addition", "Quokka Census");
+        fs::write(&bib_path, edited).expect("edit the entry");
+        assert_eq!(poll(&db, &mut session), reloaded(0, 1, 0, 0));
+        assert_eq!((found("quokka"), found("external")), (1, 0), "an edited entry");
     }
 
     fn reloaded(added: usize, updated: usize, removed: usize, kept: usize) -> LiveBibSyncOutcome {

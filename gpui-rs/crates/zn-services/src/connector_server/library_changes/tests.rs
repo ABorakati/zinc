@@ -404,6 +404,24 @@ fn a_command_of_the_assistant_waits_for_the_person_and_needs_zincs_token() {
     }
 }
 
+#[test]
+fn what_a_program_writes_with_its_key_is_found_at_once() {
+    let srv = TestServer::start("found-at-once");
+    let id = server_id(&srv);
+    let found = |word: &str| srv.get(&format!("/api/search?q={word}")).json()["total"].clone();
+    assert_eq!(send(&srv, "POST", ITEMS, book("quokka"), &[("Zotero-Server-ID", &id)]).status, 401);
+    assert_eq!(found("quokka"), 0, "no key, no paper");
+
+    let key = key_for(&srv, &id, "Tool", PromptAnswer::AlwaysAllow);
+    let added = add(&srv, &id, &key, "quokka");
+    assert_eq!(added.status, 200);
+    assert_eq!(found("quokka"), 1);
+    let item = format!("{ITEMS}/{}", added.json()["success"]["0"].as_str().unwrap());
+    let headers = [("Zotero-Server-ID", id.as_str()), ("Zotero-API-Key", key.as_str())];
+    assert_eq!(send(&srv, "PATCH", &item, Some(json!({ "title": "wombat" })), &headers).status, 204);
+    assert_eq!((found("wombat"), found("quokka")), (json!(1), json!(0)));
+}
+
 /// Everything that Zinc itself logged in this process. The HTTP library can write whole requests at
 /// `trace`, also those of this test's client; `zn_ui_theme::telemetry` drops them.
 static LOGGED: Mutex<String> = Mutex::new(String::new());

@@ -39,6 +39,7 @@ use zn_db::db::libraries::{
 use zn_db::files::storage::{
     configured_zotero_data_dir, effective_base_dir, guess_content_type, read_config,
 };
+use zn_search::search::fts::index_items;
 use zn_search::searches::store::{get_saved_search, list_saved_searches};
 use zn_search::searches::types::SavedSearch;
 use zn_zport::bbt_rpc::export_better_format;
@@ -2111,8 +2112,9 @@ fn handle_post_items(
     let mut new_ver = current_ver;
     let mut successful = Map::new();
     let cv_out = if !created.is_empty() {
-        new_ver = next_library_version(ctx.db, scope.library_id)?;
         let keys: Vec<&str> = created.iter().map(|(_, r)| r.key.as_str()).collect();
+        index_for_search(ctx.db, &keys);
+        new_ver = next_library_version(ctx.db, scope.library_id)?;
         let keys_json = serde_json::to_string(&keys)?;
         ctx.db.execute(
             "UPDATE items
@@ -2235,6 +2237,7 @@ fn handle_put_or_patch_item(
             ],
         )?;
     }
+    index_for_search(ctx.db, &[key]);
 
     Ok((no_content(), new_ver, cv))
 }
@@ -2432,6 +2435,22 @@ fn put_item_replace(
     })
 }
 
+/// Updates the full-text search after a write. The write is saved by now, so an item that cannot
+/// be indexed is no reason to fail.
+fn index_for_search(db: &dyn SqlBackend, keys: &[&str]) {
+    if let Err(err) = index_items(db, keys) {
+        log::warn!("zn-services: could not index items: {err}");
+    }
+}
+
+fn trash_items(db: &dyn SqlBackend, keys: &[String]) -> CoreResult<()> {
+    let trashed = set_items_deleted(db, keys, true)?;
+    // Search leaves out items in the trash by itself, but not the text of a parent's notes and files.
+    let parents: Vec<&str> = trashed.iter().filter_map(|item| item.parent_key.as_deref()).collect();
+    index_for_search(db, &parents);
+    Ok(())
+}
+
 fn handle_delete_item_single(
     ctx: &RouteCtx<'_>,
     req: &ApiRequest,
@@ -2452,7 +2471,7 @@ fn handle_delete_item_single(
     let expected = parse_if_unmodified_since(req)?;
     check_version_precondition(expected, existing_ver)?;
 
-    set_items_deleted(ctx.db, &[key.to_owned()], true)?;
+    trash_items(ctx.db, &[key.to_owned()])?;
     let new_ver = next_library_version(ctx.db, scope.library_id)?;
     ctx.db.execute(
         "UPDATE items SET version = ?, data = json_set(data, '$.version', ?) WHERE key = ? AND library_id = ?",
@@ -2502,7 +2521,7 @@ fn handle_delete_items_batch(
         return Ok((no_content(), current_ver, extract_client_version(req)));
     }
 
-    set_items_deleted(ctx.db, &valid_keys, true)?;
+    trash_items(ctx.db, &valid_keys)?;
     let new_ver = next_library_version(ctx.db, scope.library_id)?;
     let valid_json = serde_json::to_string(&valid_keys)?;
     ctx.db.execute(
@@ -2785,7 +2804,7 @@ fn handle_delete_tags(
 
     let tags_json = serde_json::to_string(&tags)?;
     let now = resolve_now_iso(ctx.db, None);
-    let new_ver = in_tx(ctx.db, || {
+    let (new_ver, affected_keys) = in_tx(ctx.db, || {
         let affected_rows = ctx.db.query_rows(
             "SELECT DISTINCT t.item_key
              FROM item_tags t
@@ -2798,7 +2817,7 @@ fn handle_delete_tags(
             .filter_map(|r| r.get_str("item_key").map(str::to_owned))
             .collect();
         if affected_keys.is_empty() {
-            return Ok(current_ver);
+            return Ok((current_ver, affected_keys));
         }
 
         ctx.db.execute(
@@ -2829,8 +2848,8 @@ fn handle_delete_tags(
             }
         }
 
-        for ik in affected_keys {
-            let rem = remaining_by_key.remove(&ik).unwrap_or_default();
+        for ik in &affected_keys {
+            let rem = remaining_by_key.remove(ik).unwrap_or_default();
             let rem_json = serde_json::to_string(&rem)?;
             ctx.db.execute(
                 "UPDATE items
@@ -2844,13 +2863,14 @@ fn handle_delete_tags(
                     SqlValue::Integer(ver),
                     SqlValue::Text(now.clone()),
                     SqlValue::Integer(ver),
-                    SqlValue::Text(ik),
+                    SqlValue::Text(ik.clone()),
                     SqlValue::Integer(scope.library_id),
                 ],
             )?;
         }
-        Ok(ver)
+        Ok((ver, affected_keys))
     })?;
+    index_for_search(ctx.db, &affected_keys.iter().map(String::as_str).collect::<Vec<_>>());
 
     Ok((no_content(), new_ver, extract_client_version(req)))
 }
@@ -3598,6 +3618,7 @@ mod tests {
     use zn_db::db::items::{create_item, patch_item, CreateItemOptions};
     use zn_db::db::libraries::{upsert_group_library, GroupInfo};
     use zn_db::db::rusqlite_backend::RusqliteBackend;
+    use zn_search::search::fts::{rebuild_search_index, search_items, SearchOpts};
     use zn_search::searches::store::{create_saved_search, SystemClock};
 
     use super::*;
@@ -4301,6 +4322,50 @@ mod tests {
             r.body = Some(serde_json::to_vec(b).unwrap());
         }
         r
+    }
+
+    #[test]
+    fn full_text_search_follows_every_write() {
+        let db = seed_db();
+        rebuild_search_index(&db).unwrap();
+        let found = |word: &str| -> Vec<String> {
+            let hits = search_items(&db, word, SearchOpts::default()).unwrap().hits;
+            hits.into_iter().map(|hit| hit.key).collect()
+        };
+        let none: [&str; 0] = [];
+        with_ctx(&db, |ctx| {
+            let send = |method: &str, path: &str, query: &[(&str, &str)], body: Option<Value>| {
+                let req = req_with(method, path, query, &[], body.as_ref());
+                let res = handle(ctx, &req, true).unwrap();
+                assert!(res.status < 300, "{method} {path}: {}", String::from_utf8_lossy(&res.body));
+            };
+            let new = json!([
+                { "key": "NEWBOOK1", "itemType": "book", "title": "Quokka" },
+                { "key": "NEWNOTE1", "itemType": "note", "parentItem": "NEWBOOK1", "note": "<p>numbat</p>" }
+            ]);
+            send("POST", "/api/users/0/items", &[], Some(new));
+            assert_eq!(found("quokka"), ["NEWBOOK1"]);
+            assert_eq!(found("numbat"), ["NEWBOOK1"], "a note is found with its item");
+
+            send("PATCH", "/api/users/0/items/NEWBOOK1", &[], Some(json!({ "title": "Bilby" })));
+            assert_eq!(found("bilby"), ["NEWBOOK1"]);
+            assert_eq!(found("quokka"), none, "the old title is gone");
+
+            let put = json!({ "itemType": "book", "title": "Wombat", "tags": [{ "tag": "marsupial" }] });
+            send("PUT", "/api/users/0/items/NEWBOOK1", &[], Some(put));
+            assert_eq!(found("wombat marsupial"), ["NEWBOOK1"]);
+            assert_eq!(found("bilby"), none);
+
+            send("DELETE", "/api/users/0/tags", &[("tag", "marsupial")], None);
+            assert_eq!(found("marsupial"), none);
+
+            send("DELETE", "/api/users/0/items/NEWNOTE1", &[], None);
+            assert_eq!(found("numbat"), none, "a note in the trash");
+            send("PATCH", "/api/users/0/items/NEWNOTE1", &[], Some(json!({ "deleted": 0 })));
+            assert_eq!(found("numbat"), ["NEWBOOK1"], "and back");
+            send("DELETE", "/api/users/0/items", &[("itemKey", "NEWNOTE1")], None);
+            assert_eq!(found("numbat"), none);
+        });
     }
 
     #[test]

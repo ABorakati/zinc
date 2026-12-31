@@ -338,6 +338,13 @@ fn differing_fields(wanted: &Map<String, Value>, other: &Map<String, Value>) -> 
         .collect()
 }
 
+/// The choice is saved by now, so an item that cannot be indexed is no reason to fail.
+fn index_for_search(db: &dyn SqlBackend, key: &str) {
+    if let Err(err) = zn_search::search::fts::index_item(db, key) {
+        log::warn!("zn-services: could not index item {key}: {err}");
+    }
+}
+
 /// Applies the user's chosen [`ConflictResolution`] for `conflict` against `db`.
 ///
 /// The sync has already put the newer value of each field in conflict into the library.
@@ -372,6 +379,7 @@ pub fn resolve_conflict(
         if stored.used_remote == (resolution == ConflictResolution::KeepLocal) {
             patch_item(db, &conflict.item_key, &fields)
                 .map_err(|e| anyhow::anyhow!("failed applying the chosen version: {e}"))?;
+            index_for_search(db, &conflict.item_key);
         }
         return Ok(SyncConflictResolutionOutcome {
             conflict_id: conflict.id.clone(),
@@ -437,6 +445,7 @@ pub fn resolve_conflict(
                     )
                     .map_err(|e| anyhow::anyhow!("failed inserting remote item: {e}"))?;
                 }
+                index_for_search(db, &conflict.item_key);
             }
             Ok(SyncConflictResolutionOutcome {
                 conflict_id: conflict.id.clone(),
@@ -492,6 +501,9 @@ pub fn resolve_conflict(
                 .get("key")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
+            if let Some(key) = &copy_key {
+                index_for_search(db, key);
+            }
 
             Ok(SyncConflictResolutionOutcome {
                 conflict_id: conflict.id.clone(),
@@ -1739,6 +1751,7 @@ mod tests {
                 let here = if used == "local" { "Mine" } else { "Theirs" };
                 let options = CreateItemOptions { key: Some("ITEM0001".to_owned()), now_iso: None };
                 create_item(&db, version(here).as_object().unwrap(), Some(USER_LIBRARY), options).unwrap();
+                rebuild_search_index(&db).unwrap();
                 let text = |v: Value| SqlValue::Text(v.to_string());
                 db.execute(
                     "INSERT INTO sync_conflicts(type, key, local, remote, resolved) VALUES('item', 'ITEM0001', ?, ?, ?)",
@@ -1762,6 +1775,11 @@ mod tests {
                     _ => vec![format!("{title}/Later")],
                 };
                 assert_eq!(titles, expected, "{choice:?} after {used}");
+                let hits = |word: &str| {
+                    zn_search::search::fts::search_items(&db, word, Default::default()).unwrap().total
+                };
+                let shown = |title: &str| titles.iter().any(|t| t.starts_with(title)) as i64;
+                assert_eq!((hits("mine"), hits("theirs")), (shown("Mine"), shown("Theirs")), "{choice:?} after {used}");
             }
         }
     }
