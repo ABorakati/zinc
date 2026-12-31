@@ -22,6 +22,11 @@ use zn_ui_state::{ActiveDialog, ActiveTab, AppState, MenuAction};
 use zn_ui_theme::bidi::Dir;
 use zn_ui_theme::{ThemeMode, ThemeTokens, ZincAssets, register_bundled_fonts, tr};
 
+/// A file of the repository. A Windows checkout ends its lines with \r\n.
+fn read_source(path: impl AsRef<Path>) -> std::io::Result<String> {
+    std::fs::read_to_string(path).map(|text| text.replace("\r\n", "\n"))
+}
+
 const W: f32 = 1280.0;
 const H: f32 = 800.0;
 
@@ -1228,7 +1233,7 @@ fn hardcoded_ui_string_guard_cannot_grow() {
             if static_meta_tables.contains(&rel.as_str()) {
                 continue;
             }
-            let src = std::fs::read_to_string(&path)
+            let src = read_source(&path)
                 .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
             for (line_no, kind, lit) in scan_hardcoded_ui_literals(&src) {
                 if !allowlist.iter().any(|(allowed, _)| *allowed == lit) {
@@ -1369,7 +1374,7 @@ fn every_msg_id_is_used_in_production_ui() {
             let mut files = Vec::new();
             collect_rs(&src_dir, &mut files);
             for file in files {
-                let Ok(raw) = std::fs::read_to_string(&file) else {
+                let Ok(raw) = read_source(&file) else {
                     continue;
                 };
                 let stripped = strip_cfg_test_items(&raw);
@@ -1535,7 +1540,7 @@ fn security_surfaces_use_only_critical_messages() {
         "zn-ui-chrome/src/overlays/plugin_install.rs",
         "zn-ui-chrome/src/overlays/trash_confirm_dialog.rs",
     ] {
-        let raw = std::fs::read_to_string(crates_root.join(rel))
+        let raw = read_source(crates_root.join(rel))
             .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
         let prod = strip_trailing_test_mod(&raw);
         check_chunk(rel, &prod);
@@ -1574,7 +1579,7 @@ fn security_surfaces_use_only_critical_messages() {
     let mut file_cache: HashMap<&str, String> = HashMap::new();
     for &(rel, marker) in named_blocks {
         let raw = file_cache.entry(rel).or_insert_with(|| {
-            std::fs::read_to_string(crates_root.join(rel))
+            read_source(crates_root.join(rel))
                 .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"))
         });
         let prod = strip_trailing_test_mod(raw);
@@ -1611,7 +1616,7 @@ fn security_surfaces_use_only_critical_messages() {
         let mut files = Vec::new();
         collect_rs(&crates_root.join(krate).join("src"), &mut files);
         for file in files {
-            let Ok(raw) = std::fs::read_to_string(&file) else {
+            let Ok(raw) = read_source(&file) else {
                 continue;
             };
             let prod = strip_trailing_test_mod(&raw);
@@ -1839,7 +1844,7 @@ fn guide_example_language_pack_installs_and_switches_live(cx: &mut TestAppContex
         .and_then(Path::parent)
         .and_then(Path::parent)
         .expect("repo root");
-    let guide = std::fs::read_to_string(repo_root.join("docs/developer-guide/translating-zinc.md"))
+    let guide = read_source(repo_root.join("docs/developer-guide/translating-zinc.md"))
         .expect("read translating-zinc.md");
     let blocks = extract_json_code_blocks(&guide);
     assert!(
@@ -2225,7 +2230,7 @@ fn capture_guide_language_pack_walkthrough() {
         .and_then(Path::parent)
         .and_then(Path::parent)
         .expect("repo root");
-    let guide = std::fs::read_to_string(repo_root.join("docs/developer-guide/translating-zinc.md"))
+    let guide = read_source(repo_root.join("docs/developer-guide/translating-zinc.md"))
         .expect("read translating-zinc.md");
     let blocks = extract_json_code_blocks(&guide);
     let archive_path = fixture.dir.join("lang-fr.znplugin");
@@ -3306,7 +3311,7 @@ fn helper_crate_ui_text_boundary_guard() {
                 .unwrap_or(&file)
                 .to_string_lossy()
                 .replace('\\', "/");
-            let Ok(src) = std::fs::read_to_string(&file) else {
+            let Ok(src) = read_source(&file) else {
                 continue;
             };
             for (line, rule, snippet) in scan_helper_crate_ui_boundary(&rel, &src) {
