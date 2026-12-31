@@ -61,7 +61,7 @@ A change needs benchmarks when it touches code that runs in one of these places.
 | Opening Zinc, scrolling, selecting papers, typing in the search box | Windows: `bun scripts/ui-bench.ts --db big.sqlite old\zinc-gpui.exe new\zinc-gpui.exe --runs 5` ([more](docs/developer-guide/testing.md)). Linux: `gpui-rs/scripts/ui_perf_bench.py --compare` |
 | Loading the library, search, duplicates, opening and searching a PDF, Reading View | `zinc-bench --synthetic 12000` |
 | Start-up time, and memory right after the start | `zinc-bench --exe <zinc-gpui> --runs 5` |
-| Memory while you work | See [Memory](#memory) |
+| Memory while you work | `zinc-bench --memory <old> <new>`, see [Memory](#memory) |
 | Citations and bibliographies, also in Word | `zinc-cite-bench` |
 | Upgrading a library | `zinc-upgrade-bench` |
 | Work while Zinc is idle | Wake-ups and processor time per second, with the window open and untouched |
@@ -76,23 +76,27 @@ A change needs benchmarks when it touches code that runs in one of these places.
 
 Measure memory when a change keeps something for later (a cache, previews, images, open documents), starts a thread, a process or a connection, uses the graphics card, adds a dependency, or loads more of the library. The start alone does not show it: most memory is taken later, by PDFs.
 
-Take the numbers of the old and the new version at these points, always in this order:
+One command measures the old and the new version, in optimised builds, and prints a table for the pull request:
 
-1. 10 seconds after the start, with a library in which many papers have a PDF.
-2. After you move through 100 papers with the arrow keys, with the item pane open, and wait 10 seconds.
-3. With a PDF open, after you scroll through it.
-4. After you open and close 10 PDFs and wait 10 seconds. Then do steps 2 to 4 again: the numbers must not keep growing.
+```
+cargo run --release --manifest-path gpui-rs/Cargo.toml -p zn-bench --bin zinc-bench -- --memory <old zinc-gpui> <new zinc-gpui> --runs 5
+```
 
-| System | What to read | Where |
-|---|---|---|
-| Linux | `Pss` and `Anonymous` | `cat /proc/<pid>/smaps_rollup` |
-| Windows | Private memory | `(Get-Process zinc-gpui).PrivateMemorySize64 / 1MB` |
-| macOS | Physical footprint | `footprint <pid>` |
+It makes up a library of 300 papers with PDFs of text and scanned PDFs, in a temporary folder. Zinc then presses its own keys, and the memory of all its processes is read at these points:
 
-- **Add up all processes** that your change starts, not only `zinc-gpui`.
-- **Try scanned PDFs too** if you touch pages or previews. Their pages take several times the memory of pages of text.
-- **Name the graphics card.** Its driver is part of the number and differs a lot between computers. A virtual machine or a remote screen often draws without the card, so its numbers cannot be compared with others.
-- **Look at the window while you measure.** A dialog such as **What's New** takes the key presses, and then nothing was tested.
+1. 10 seconds after the start.
+2. After moving through 100 papers with the item pane open, and 10 seconds.
+3. With a PDF open, after scrolling through it.
+4. After opening and closing 10 PDFs, and 10 seconds. Then steps 2 to 4 again: the table says so if the numbers keep growing.
+
+A run takes 2 to 3 minutes, so 5 runs of two versions take about half an hour. Keep the window of Zinc visible and leave the computer alone meanwhile. If a dialog opens, a paper is not selected, a PDF does not open or Zinc crashes, the command says so and prints no numbers. `--pdfs scanned` uses only scanned PDFs, and `--json <file>` saves the numbers of every run.
+
+Zinc 0.9.7 and earlier cannot press their own keys, so the command refuses them. For those, or for something the command does not do, read the memory by hand: `Pss` and `Anonymous` in `/proc/<pid>/smaps_rollup` on Linux, `(Get-Process zinc-gpui).PrivateMemorySize64 / 1MB` on Windows, `footprint <pid>` on macOS.
+
+- **Add up all processes** that your change starts, not only `zinc-gpui`, when you measure by hand.
+- **Measure scanned PDFs alone too** (`--pdfs scanned`) if you touch pages or previews. Their pages take several times the memory of pages of text.
+- **Name the graphics card.** The table has it. Its driver is part of the number and differs a lot between computers. A virtual machine or a remote screen often draws without the card, so its numbers cannot be compared with others.
+- **Look at the window while you measure by hand.** A dialog such as **What's New** takes the key presses, and then nothing was tested.
 - **Every cache needs a limit in bytes,** not only in the number of entries. Say what the limit is, and test that it holds.
 - Memory that makes something faster can be worth it. Say what a user gains and what it costs, for example "previews appear at once, for 60 MB more".
 
