@@ -5091,19 +5091,21 @@ mod tests {
             if exact.exists() {
                 return exact;
             }
-            if let Ok(entries) = std::fs::read_dir(dir) {
-                for p in entries.filter_map(Result::ok).map(|e| e.path()) {
-                    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                    if name.starts_with("chat_stdio_fixture-")
-                        && ((cfg!(windows) && name.ends_with(".exe"))
-                            || (!cfg!(windows) && !name.ends_with(".d")))
-                    {
-                        return p;
-                    }
-                }
-            }
         }
-        panic!("chat_stdio_fixture binary not found in {dirs:?}");
+        // Earlier builds stay beside the new one: the last one built is the current one.
+        dirs.iter()
+            .filter_map(|dir| std::fs::read_dir(dir).ok())
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|p| {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                name.starts_with("chat_stdio_fixture-")
+                    && ((cfg!(windows) && name.ends_with(".exe"))
+                        || (!cfg!(windows) && !name.ends_with(".d")))
+            })
+            .max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok())
+            .unwrap_or_else(|| panic!("chat_stdio_fixture binary not found in {dirs:?}"))
     }
 
     /// Writes a minimal valid 1-page PDF containing readable text for real `hayro` parsing.
