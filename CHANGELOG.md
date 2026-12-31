@@ -8,6 +8,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 
+- **Quieter cards in the List view (#125, @alberti42):** the action buttons appear on the card under the pointer, so longer titles fit. To see all buttons at all times, turn off **Only when pointing at a card** under **Customise**.
 - **Less memory:** Zinc keeps the previews it prepared in much less memory, and reserves less for drawing PDFs. On Linux it also returns memory that it no longer needs. Previews appear as quickly as before.
 
 ## [0.9.7] - 2026-12-30

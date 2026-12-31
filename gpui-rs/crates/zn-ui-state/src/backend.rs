@@ -424,6 +424,7 @@ pub struct AppState {
     pub show_card_doi: bool,
     pub show_card_citekey: bool,
     pub show_card_actions: bool,
+    pub card_actions_on_hover: bool,
     pub show_card_action_primary: bool,
     pub show_card_action_webpage: bool,
     pub show_card_action_cite: bool,
@@ -1673,6 +1674,7 @@ impl AppState {
             show_card_doi: prefs.show_card_doi,
             show_card_citekey: prefs.show_card_citekey,
             show_card_actions: prefs.show_card_actions,
+            card_actions_on_hover: prefs.card_actions_on_hover,
             show_card_action_primary: prefs.show_card_action_primary,
             show_card_action_webpage: prefs.show_card_action_webpage,
             show_card_action_cite: prefs.show_card_action_cite,
@@ -4197,6 +4199,7 @@ impl AppState {
             show_citekey: self.show_card_citekey,
             show_icons: self.show_card_icons,
             show_actions: self.show_card_actions,
+            actions_on_hover: self.card_actions_on_hover,
             show_unread: self.show_unread_dots,
             actions: CardActions {
                 primary: self.show_card_action_primary,
@@ -4225,6 +4228,7 @@ impl AppState {
         self.show_card_doi = false;
         self.show_card_citekey = false;
         self.show_card_actions = true;
+        self.card_actions_on_hover = true;
         self.show_card_action_primary = true;
         self.show_card_action_webpage = true;
         self.show_card_action_cite = true;
@@ -9062,6 +9066,7 @@ mod tests {
         st.show_card_citekey = true;
         st.show_card_icons = false;
         st.show_card_actions = false;
+        st.card_actions_on_hover = false;
         st.show_unread_dots = false;
         st.show_card_action_primary = false;
         st.show_card_action_webpage = false;
@@ -9074,6 +9079,7 @@ mod tests {
         assert!(!custom.show_tags && !custom.show_checkbox && !custom.show_star);
         assert!(custom.show_doi && custom.show_citekey && !custom.show_venue);
         assert!(!custom.show_icons && !custom.show_actions && !custom.show_unread);
+        assert!(!custom.actions_on_hover);
         assert!(!custom.actions.primary && !custom.actions.webpage && !custom.actions.cite);
         assert!(custom.actions.quick_copy);
 
@@ -9085,6 +9091,7 @@ mod tests {
         assert!(reset.show_tags && reset.show_checkbox && reset.show_star);
         assert!(!reset.show_doi && !reset.show_citekey && reset.show_venue);
         assert!(reset.show_icons && reset.show_actions && reset.show_unread);
+        assert!(reset.actions_on_hover);
         assert!(reset.actions.primary && reset.actions.webpage && reset.actions.cite);
         assert!(!reset.actions.quick_copy);
     }

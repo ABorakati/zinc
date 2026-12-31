@@ -255,6 +255,8 @@ pub struct CardViewConfig {
     pub show_citekey: bool,
     pub show_icons: bool,
     pub show_actions: bool,
+    /// The action buttons appear only on the card under the pointer and on the selected one.
+    pub actions_on_hover: bool,
     pub show_unread: bool,
     pub actions: CardActions,
 }
@@ -1407,6 +1409,8 @@ pub struct PersistedPrefs {
     #[serde(default = "default_true")]
     pub show_card_actions: bool,
     #[serde(default = "default_true")]
+    pub card_actions_on_hover: bool,
+    #[serde(default = "default_true")]
     pub show_card_action_primary: bool,
     #[serde(default = "default_true")]
     pub show_card_action_webpage: bool,
@@ -1652,6 +1656,7 @@ impl Default for PersistedPrefs {
             show_card_doi: false,
             show_card_citekey: false,
             show_card_actions: true,
+            card_actions_on_hover: true,
             show_card_action_primary: true,
             show_card_action_webpage: true,
             show_card_action_cite: true,

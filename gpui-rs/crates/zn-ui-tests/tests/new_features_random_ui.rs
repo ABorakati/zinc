@@ -193,6 +193,7 @@ fn random_folio_split_card_configs_and_tiers_never_panic_or_overflow(cx: &mut Te
         let act_webpage = rng.next_bool();
         let act_cite = rng.next_bool();
         let act_quick_copy = rng.next_bool();
+        let on_hover = rng.next_bool();
 
         state.update(vcx, |st, cx| {
             st.view_mode = ViewMode::Cards;
@@ -212,6 +213,7 @@ fn random_folio_split_card_configs_and_tiers_never_panic_or_overflow(cx: &mut Te
             st.show_card_action_webpage = act_webpage;
             st.show_card_action_cite = act_cite;
             st.show_card_action_quick_copy = act_quick_copy;
+            st.card_actions_on_hover = on_hover;
             cx.notify();
         });
 
@@ -256,7 +258,12 @@ fn random_folio_split_card_configs_and_tiers_never_panic_or_overflow(cx: &mut Te
                 );
             }
 
-            if let Some(actions) = vcx.debug_bounds("card-actions-row-0") {
+            vcx.simulate_mouse_move(rich.center(), None, gpui::Modifiers::default());
+            draw_items_pane(vcx, &list, width, viewport_h, 3);
+            let buttons = vcx.debug_bounds("card-actions-row-0");
+            let buttons_wanted = show_actions && (act_primary || act_webpage || act_cite || act_quick_copy);
+            assert_eq!(buttons.is_some(), buttons_wanted, "step {step} ({tier_name} {width}px)");
+            if let Some(actions) = buttons {
                 assert!(
                     actions.left() >= rich.left() - px(0.5)
                         && actions.right() <= rich.right() + px(0.5)

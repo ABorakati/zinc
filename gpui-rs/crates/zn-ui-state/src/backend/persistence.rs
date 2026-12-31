@@ -262,6 +262,7 @@ impl AppState {
                 show_card_doi: self.show_card_doi,
                 show_card_citekey: self.show_card_citekey,
                 show_card_actions: self.show_card_actions,
+                card_actions_on_hover: self.card_actions_on_hover,
                 show_card_action_primary: self.show_card_action_primary,
                 show_card_action_webpage: self.show_card_action_webpage,
                 show_card_action_cite: self.show_card_action_cite,

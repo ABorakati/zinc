@@ -3779,6 +3779,12 @@ impl OverlayHostView {
             ))
             .when(cards.show_actions, |d| {
                 d.child(toggle(
+                    "card-opt-actions-on-hover",
+                    "Only when pointing at a card",
+                    cards.actions_on_hover,
+                    |st| &mut st.card_actions_on_hover,
+                ))
+                .child(toggle(
                     "card-opt-action-primary",
                     "Open / Find PDF",
                     cards.actions.primary,

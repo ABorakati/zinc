@@ -6,7 +6,7 @@
 //! `+N` chip counts, and how much of the Citekey row the key keeps beside Copy and Pin.
 //! The GPUI tests also check the rendered card and action bounds after a resize.
 
-use gpui::{AppContext as _, IntoElement, TestAppContext, point, px, size};
+use gpui::{AppContext as _, IntoElement, Modifiers, TestAppContext, point, px, size};
 use serde_json::json;
 use zn_db::db::items::{CreateItemOptions, create_item};
 use zn_ui_itempane::{citekey_row_widths, meta_value_width};
@@ -328,6 +328,7 @@ fn cards_skip_empty_rows_and_reflow_without_overflow_at_each_tier(cx: &mut TestA
     app.show_card_abstract = true;
     app.show_card_tags = true;
     app.show_card_action_quick_copy = true;
+    app.card_actions_on_hover = false;
     app.reload_all_sync();
     // Tied sort keys need not come back in insertion order.
     app.items
@@ -395,6 +396,7 @@ fn cards_never_clip_bottom_action_buttons_in_compact_or_comfortable_mode(cx: &mu
     let _env = EnvIsolationGuard::enter(Some(&fixture));
     let mut app =
         AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false).expect("open");
+    app.card_actions_on_hover = false;
     // Seed an item that shows every optional card row: title, meta, 2-line abstract, tag pill,
     // and bottom action buttons (Find full text + Open webpage + Cite).
     let item_data = json!({
@@ -471,6 +473,85 @@ fn cards_never_clip_bottom_action_buttons_in_compact_or_comfortable_mode(cx: &mu
                     f32::from(actions.size.height),
                 );
             }
+        }
+    }
+}
+
+/// The buttons are drawn over the authors and the source line: no card moves or grows for them.
+#[gpui::test]
+fn card_buttons_appear_on_the_card_under_the_pointer_and_nothing_moves(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("card-hover-buttons").expect("fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let mut app = AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false).expect("open");
+    for title in ["Paper one", "Paper two"] {
+        let item = json!({
+            "itemType": "journalArticle",
+            "title": title,
+            "publicationTitle": "Journal of Layout",
+            "url": "https://example.org/study"
+        });
+        create_item(app.db(), item.as_object().unwrap(), Some(1), CreateItemOptions::default()).expect("create card");
+    }
+    app.view_mode = ViewMode::Cards;
+    app.group_by = GroupBy::None;
+    app.reload_all_sync();
+    cx.update(|cx| cx.set_global(app.build_theme_tokens()));
+    let state = cx.new(|_| app);
+    let st = state.clone();
+    let (_, cx) = cx.add_window_view(move |_, cx| ItemsPaneView::new(st, cx));
+    let outside = point(px(1.), px(1.));
+
+    for width in [420., 600., 760., 920.] {
+        cx.simulate_resize(size(px(width), px(900.)));
+        cx.simulate_mouse_move(outside, None, Modifiers::default());
+        let cards = |cx: &mut gpui::VisualTestContext, on_hover| {
+            state.update(cx, |st, cx| {
+                st.card_actions_on_hover = on_hover;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            ["card-surface-0", "card-surface-1"].map(|card| cx.debug_bounds(card).expect(card))
+        };
+        let always = cards(cx, false);
+        let at_rest = cards(cx, true);
+        assert_eq!(at_rest, always, "{width}: the cards keep their place");
+        assert!(cx.debug_bounds("card-actions-row-0").is_none(), "{width}");
+
+        cx.simulate_mouse_move(at_rest[1].center(), None, Modifiers::default());
+        cx.run_until_parked();
+        let buttons = cx.debug_bounds("card-actions-row-1").expect("the buttons under the pointer");
+        assert!(at_rest[1].contains(&buttons.origin) && at_rest[1].contains(&buttons.bottom_right()), "{width}");
+        assert!(cx.debug_bounds("card-actions-row-0").is_none(), "{width}: only on that card");
+        assert_eq!(cards(cx, true), at_rest, "{width}: nothing moves");
+    }
+
+    // Selecting a card does not show them.
+    cx.simulate_mouse_move(outside, None, Modifiers::default());
+    state.update(cx, |st, cx| {
+        let key = st.items[0].key.clone();
+        st.select_item(key, 0, false, false, cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("card-actions-row-0").is_none());
+
+    // They leave room where they would cover the title (without the star and a year), or the first author of a
+    // right-to-left list.
+    for (star, authors) in [(false, "Doe"), (true, "\u{5db}\u{5d4}\u{5df}, \u{5dc}\u{5d5}\u{5d9}")] {
+        state.update(cx, |st, cx| {
+            st.show_card_star = star;
+            st.items[1].creators_summary = authors.to_owned();
+            cx.notify();
+        });
+        for width in [600., 760., 920.] {
+            cx.simulate_resize(size(px(width), px(900.)));
+            cx.run_until_parked();
+            let card = cx.debug_bounds("card-surface-1").expect("the card");
+            cx.simulate_mouse_move(card.center(), None, Modifiers::default());
+            cx.run_until_parked();
+            let buttons = cx.debug_bounds("card-actions-row-1").expect("the buttons under the pointer");
+            let text = cx.debug_bounds("card-head-1").expect("the title and the authors");
+            // The box has 4 pixels around the buttons, for their shadow.
+            assert!(!buttons.dilate(px(-4.)).intersects(&text), "{width}, {authors}: {buttons:?} covers {text:?}");
         }
     }
 }

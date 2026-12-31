@@ -2509,7 +2509,8 @@ struct CardRowCtx<'a> {
 ///                        | Narrow only: [actions]                [mark row]
 /// ```
 ///
-/// Every enabled control is visible at rest; hover only brightens the surface and the buttons.
+/// The actions are drawn over the authors and the source line, on the card under the pointer. With
+/// `actions_on_hover` off, they are always there and take their width from the head.
 fn render_card_row(
     ctx: &CardRowCtx<'_>,
     item: &ItemSummary,
@@ -2642,6 +2643,7 @@ fn render_card_row(
         .flex_1()
         .min_w_0()
         .overflow_hidden()
+        .debug_selector(move || format!("card-head-{row_idx}"))
         .child(
             div()
                 .min_w_0()
@@ -2654,10 +2656,12 @@ fn render_card_row(
                 .when(title_dir == Dir::Rtl, |d| d.text_right())
                 .child(title_display),
         );
+    let mut authors_rtl = false;
     if has_authors(item) {
         let authors = authors_text(item).trim().to_owned();
         let authors_dir = field_direction("creator", None, item_lang_opt).resolve(&authors);
-        let authors_display = if authors_dir == Dir::Rtl {
+        authors_rtl = authors_dir == Dir::Rtl;
+        let authors_display = if authors_rtl {
             bidi_isolate(&authors, Dir::Rtl)
         } else {
             authors
@@ -2670,7 +2674,7 @@ fn render_card_row(
                 .line_height(px(m.meta_lh))
                 .text_color(theme.muted_foreground)
                 .truncate()
-                .when(authors_dir == Dir::Rtl, |d| d.text_right())
+                .when(authors_rtl, |d| d.text_right())
                 .child(authors_display),
         );
     }
@@ -2725,8 +2729,9 @@ fn render_card_row(
         (fit.primary_labeled, false, fit.visible_count)
     };
     let visible = &actions[..visible_actions.min(actions.len())];
+    let hover_group = SharedString::from(format!("card-{row_idx}"));
     let strip = (!visible.is_empty()).then(|| {
-        render_action_strip(
+        let buttons = render_action_strip(
             visible,
             primary_labeled,
             secondary_labeled,
@@ -2737,7 +2742,17 @@ fn render_card_row(
             row_idx,
             &m,
             theme,
-        )
+        );
+        if !cfg.actions_on_hover {
+            return buttons;
+        }
+        let buttons = div().flex_none().invisible().group_hover(hover_group.clone(), |s| s.visible()).child(buttons);
+        // Without a mark row they would cover the title, and right-to-left authors begin here: these keep the room.
+        if tier.actions_in_rail() && mark && !authors_rtl {
+            div().relative().flex_none().h(px(m.strip_h())).child(buttons.absolute().top_0().right_0())
+        } else {
+            buttons
+        }
     });
     let mark_row = mark.then(|| render_mark_row(state, item, cfg, index, row_idx, &m, theme));
 
@@ -2878,6 +2893,7 @@ fn render_card_row(
 
     let card = div()
         .id(("card-item", row_idx))
+        .group(hover_group)
         .debug_selector(move || format!("card-surface-{row_idx}"))
         .role(Role::ListItem)
         .when(a11y, |d| d.aria_label(row_name(item, &title_dbl)))
@@ -4351,6 +4367,7 @@ mod tests {
             show_citekey: false,
             show_icons: true,
             show_actions: true,
+            actions_on_hover: true,
             show_unread: true,
             actions: zn_ui_state::CardActions {
                 primary: true,

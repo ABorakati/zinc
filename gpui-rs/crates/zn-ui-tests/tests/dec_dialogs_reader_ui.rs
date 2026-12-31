@@ -985,6 +985,7 @@ fn customise_cards_keeps_reset_and_done_visible_in_a_short_window(cx: &mut TestA
     app.show_card_action_webpage = false;
     app.show_card_action_cite = false;
     app.show_card_action_quick_copy = true;
+    app.card_actions_on_hover = false;
     cx.update(|cx| {
         bind_text_input_keys(cx);
         cx.set_global(app.build_theme_tokens());
@@ -1046,6 +1047,7 @@ fn responsive_cards_compact_and_comfortable_stay_non_clipped_across_widths_and_f
     app.show_card_icons = true;
     app.show_card_doi = true;
     app.show_card_citekey = true;
+    app.card_actions_on_hover = false;
     app.reload_all_sync();
     // Compare the same populated item across densities, not the heights of adjacent cards.
     let first = &app.items[0];
