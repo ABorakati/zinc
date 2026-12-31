@@ -149,7 +149,16 @@ impl WebSyncProgress {
         }
         match counts {
             Some((done, total)) => {
-                self.label = format!("{}: {} of {}", text.as_str(), count(done), count(total));
+                let done_s = count(done);
+                let total_s = count(total);
+                self.label = zn_i18n::tf(
+                    zn_i18n::MsgId::StateWebSyncStepProgress,
+                    &[
+                        ("label", zn_i18n::Arg::Text(text.as_str())),
+                        ("done", zn_i18n::Arg::Ltr(&done_s)),
+                        ("total", zn_i18n::Arg::Ltr(&total_s)),
+                    ],
+                );
                 self.percent = done
                     .min(total)
                     .saturating_mul(100)
@@ -306,29 +315,29 @@ fn precheck(config: &ZoteroSyncConfig, db_path: &str, is_demo: bool) -> Result<(
     if cfg!(target_arch = "wasm32") {
         return Err(WebSyncError::new(
             WebSyncErrorKind::Unavailable,
-            "Zotero sync is not available in the browser version",
+            zn_i18n::t(zn_i18n::MsgId::StateWebSyncErrBrowserUnavailable).as_str(),
             None,
         ));
     }
     if config.api_key.trim().is_empty() {
         return Err(WebSyncError::new(
             WebSyncErrorKind::NotSignedIn,
-            "Sign in to Zotero first",
-            Some("Open Settings, choose Sync, and add your Zotero API key."),
+            zn_i18n::t(zn_i18n::MsgId::StateWebSyncErrSignInFirst).as_str(),
+            Some(zn_i18n::t(zn_i18n::MsgId::StateWebSyncErrSignInDetail).as_str()),
         ));
     }
     let path = db_path.trim();
     if is_demo || path.is_empty() || path == ":memory:" {
         return Err(WebSyncError::new(
             WebSyncErrorKind::Unavailable,
-            "Sync needs a saved library",
-            Some("This session uses a temporary library that is not saved on this computer."),
+            zn_i18n::t(zn_i18n::MsgId::StateWebSyncErrNeedsSavedLib).as_str(),
+            Some(zn_i18n::t(zn_i18n::MsgId::StateWebSyncErrTempLibDetail).as_str()),
         ));
     }
     if !std::path::Path::new(path).is_file() {
         return Err(WebSyncError::new(
             WebSyncErrorKind::Unavailable,
-            "Your library file could not be found",
+            zn_i18n::t(zn_i18n::MsgId::StateWebSyncErrLibMissing).as_str(),
             Some(path),
         ));
     }
@@ -705,18 +714,21 @@ mod native {
             if seen.transport_failed {
                 return WebSyncError::new(
                     WebSyncErrorKind::Offline,
-                    "Could not reach Zotero",
-                    Some("Check your internet connection and try again."),
+                    zn_i18n::t(zn_i18n::MsgId::StateWebSyncErrOffline).as_str(),
+                    Some(zn_i18n::t(zn_i18n::MsgId::StateWebSyncErrOfflineDetail).as_str()),
                 );
             }
             if matches!(seen.account_status, Some(401 | 403 | 404)) {
                 return WebSyncError::new(
                     WebSyncErrorKind::KeyRejected,
-                    "Zotero did not accept your API key",
-                    Some("Check the key in Settings, then try again."),
+                    zn_i18n::t(zn_i18n::MsgId::StateWebSyncErrKeyRejected).as_str(),
+                    Some(zn_i18n::t(zn_i18n::MsgId::StateWebSyncErrKeyRejectedDetail).as_str()),
                 );
             }
-            WebSyncError::failed("Zotero sync did not finish", format!("{error:#}"))
+            WebSyncError::failed(
+                zn_i18n::t(zn_i18n::MsgId::StateWebSyncErrDidNotFinish).as_str(),
+                format!("{error:#}"),
+            )
         }
     }
 
@@ -797,54 +809,63 @@ mod native {
         }
     }
 
-    fn count(n: usize, one: &str, many: &str) -> String {
-        format!("{n} {}", if n == 1 { one } else { many })
-    }
-
     /// A finished sync in plain words, e.g. "Received 3 changes, sent 1 change".
     pub(super) fn describe_summary(summary: &FullSyncSummary) -> String {
+        use zn_i18n::{Arg, MsgId};
         let mut parts = Vec::new();
         if summary.pulled_items > 0 {
-            parts.push(format!(
-                "received {}",
-                count(summary.pulled_items, "change", "changes")
+            let n = summary.pulled_items as i64;
+            parts.push(zn_i18n::tp(
+                MsgId::StateWebSyncSummaryReceived,
+                n,
+                &[("count", Arg::Int(n))],
             ));
         }
         if summary.pushed_items > 0 {
-            parts.push(format!(
-                "sent {}",
-                count(summary.pushed_items, "change", "changes")
+            let n = summary.pushed_items as i64;
+            parts.push(zn_i18n::tp(
+                MsgId::StateWebSyncSummarySent,
+                n,
+                &[("count", Arg::Int(n))],
             ));
         }
         if summary.files_downloaded > 0 {
-            parts.push(format!(
-                "downloaded {}",
-                count(summary.files_downloaded, "file", "files")
+            let n = summary.files_downloaded as i64;
+            parts.push(zn_i18n::tp(
+                MsgId::StateWebSyncSummaryDownloaded,
+                n,
+                &[("count", Arg::Int(n))],
             ));
         }
         if summary.files_uploaded > 0 {
-            parts.push(format!(
-                "uploaded {}",
-                count(summary.files_uploaded, "file", "files")
+            let n = summary.files_uploaded as i64;
+            parts.push(zn_i18n::tp(
+                MsgId::StateWebSyncSummaryUploaded,
+                n,
+                &[("count", Arg::Int(n))],
             ));
         }
         if summary.files_failed > 0 {
-            parts.push(format!(
-                "{} could not be synced",
-                count(summary.files_failed, "attachment file", "attachment files")
+            let n = summary.files_failed as i64;
+            parts.push(zn_i18n::tp(
+                MsgId::StateWebSyncSummaryFilesFailed,
+                n,
+                &[("count", Arg::Int(n))],
             ));
         }
         if summary.files_too_large > 0 {
-            parts.push(format!(
-                "{} larger than 1 GB",
-                count(summary.files_too_large, "of them is", "of them are")
+            let n = summary.files_too_large as i64;
+            parts.push(zn_i18n::tp(
+                MsgId::StateWebSyncSummaryFilesTooLarge,
+                n,
+                &[("count", Arg::Int(n))],
             ));
         }
         if !summary.attachment_errors.is_empty() {
-            parts.push("attachment syncing did not finish".to_owned());
+            parts.push(zn_i18n::t(MsgId::StateWebSyncSummaryAttachUnfinished).to_string());
         }
         let mut text = if parts.is_empty() {
-            zn_i18n::t(zn_i18n::MsgId::StateWebSyncUpToDate).to_string()
+            zn_i18n::t(MsgId::StateWebSyncUpToDate).to_string()
         } else {
             let joined = parts.join(", ");
             let mut chars = joined.chars();
@@ -853,25 +874,44 @@ mod native {
                 .map(|first| first.to_uppercase().collect::<String>() + chars.as_str())
                 .unwrap_or_default()
         };
-        match summary.conflicts.len() {
-            0 => {}
-            1 => text.push_str(". 1 conflict needs your review"),
-            n => text.push_str(&format!(". {n} conflicts need your review")),
+        if !summary.conflicts.is_empty() {
+            let n = summary.conflicts.len() as i64;
+            text = zn_i18n::tp(
+                MsgId::StateWebSyncSummaryConflicts,
+                n,
+                &[("base", Arg::Text(&text)), ("count", Arg::Int(n))],
+            );
         }
         text
     }
 
     /// The title and the reasons, when My Library was synced but something else was not.
-    fn what_was_not_synced(summary: &FullSyncSummary) -> Option<(&'static str, String)> {
-        let files = summary.webdav_error.as_ref().map(|e| format!("Attachment files: {e}."));
-        let groups = (!summary.group_errors.is_empty())
-            .then(|| format!("Group libraries: {}.", summary.group_errors.join("; ")));
+    fn what_was_not_synced(summary: &FullSyncSummary) -> Option<(String, String)> {
+        use zn_i18n::{Arg, MsgId};
+        let files = summary
+            .webdav_error
+            .as_ref()
+            .map(|e| zn_i18n::tf(MsgId::StateWebSyncMissingFilesPrefix, &[("err", Arg::Text(e))]));
+        let groups = (!summary.group_errors.is_empty()).then(|| {
+            let joined = summary.group_errors.join("; ");
+            zn_i18n::tf(
+                MsgId::StateWebSyncMissingGroupsPrefix,
+                &[("err", Arg::Text(&joined))],
+            )
+        });
         match (files, groups) {
-            (Some(files), Some(groups)) => {
-                Some(("Library synced, but not all files and group libraries", format!("{files} {groups}")))
-            }
-            (Some(files), None) => Some(("Library synced, but not all attachment files", files)),
-            (None, Some(groups)) => Some(("Library synced, but not all group libraries", groups)),
+            (Some(files), Some(groups)) => Some((
+                zn_i18n::t(MsgId::StateWebSyncPartialBothTitle).to_string(),
+                format!("{files} {groups}"),
+            )),
+            (Some(files), None) => Some((
+                zn_i18n::t(MsgId::StateWebSyncPartialFilesTitle).to_string(),
+                files,
+            )),
+            (None, Some(groups)) => Some((
+                zn_i18n::t(MsgId::StateWebSyncPartialGroupsTitle).to_string(),
+                groups,
+            )),
             (None, None) => None,
         }
     }
@@ -886,8 +926,8 @@ mod native {
         if state_value(db, "mode").as_deref() == Some("off") {
             return Err(WebSyncError::new(
                 WebSyncErrorKind::TurnedOff,
-                "Sync is turned off for this library",
-                Some("Turn it on in Settings, under Sync, then try again."),
+                zn_i18n::t(zn_i18n::MsgId::StateWebSyncErrTurnedOff).as_str(),
+                Some(zn_i18n::t(zn_i18n::MsgId::StateWebSyncErrTurnedOffDetail).as_str()),
             ));
         }
         let tracked = ProgressHttp::new(http, tx, &job.cancel);
@@ -919,7 +959,7 @@ mod native {
             // Stopped runs end "successfully" when only file requests were left, so check the flag.
             Ok(_) if job.cancel.load(Ordering::Relaxed) => Err(WebSyncError::new(
                 WebSyncErrorKind::Cancelled,
-                "Sync stopped",
+                zn_i18n::t(zn_i18n::MsgId::StateWebSyncStopped).as_str(),
                 None,
             )),
             Ok(summary) => Ok(summary),
@@ -934,8 +974,12 @@ mod native {
         tx: &mpsc::Sender<Msg>,
     ) -> Result<FullSyncSummary, WebSyncError> {
         let _ = tx.send(Msg::Progress(WebSyncProgress::new(WebSyncPhase::Starting, 0)));
-        let db = RusqliteBackend::open_existing(&job.db_path)
-            .map_err(|e| WebSyncError::failed("Could not open your library for syncing", e))?;
+        let db = RusqliteBackend::open_existing(&job.db_path).map_err(|e| {
+            WebSyncError::failed(
+                zn_i18n::t(zn_i18n::MsgId::StateWebSyncErrOpenLib).as_str(),
+                e,
+            )
+        })?;
         // What is noted as sent must still be there after a power cut.
         let _ = db.execute_batch("PRAGMA synchronous = FULL");
         let ureq;
@@ -962,7 +1006,12 @@ mod native {
                 let outcome = execute(&job, hook.as_deref(), &tx);
                 let _ = tx.send(Msg::Done(outcome));
             })
-            .map_err(|e| WebSyncError::failed("Could not start syncing", e))?;
+            .map_err(|e| {
+                WebSyncError::failed(
+                    zn_i18n::t(zn_i18n::MsgId::StateWebSyncErrStartSync).as_str(),
+                    e,
+                )
+            })?;
         Ok(rx)
     }
 
@@ -1040,8 +1089,8 @@ mod native {
                             Err(mpsc::TryRecvError::Empty) => break,
                             Err(mpsc::TryRecvError::Disconnected) => {
                                 done = Some(Err(WebSyncError::failed(
-                                    "Zotero sync stopped unexpectedly",
-                                    "the sync thread ended without a result",
+                                    zn_i18n::t(zn_i18n::MsgId::StateWebSyncErrUnexpected).as_str(),
+                                    zn_i18n::t(zn_i18n::MsgId::StateWebSyncErrThreadEnded),
                                 )));
                                 break;
                             }
@@ -1168,7 +1217,7 @@ mod native {
                     let incomplete = missing.is_some();
                     self.web_sync.last_summary = Some(summary);
                     let (title, details) = match missing {
-                        Some((title, why)) => (title.to_owned(), format!("{text}. {why}")),
+                        Some((title, why)) => (title, format!("{text}. {why}")),
                         None => (
                             zn_i18n::t(zn_i18n::MsgId::StateWebSyncLibrarySynced).to_string(),
                             text,

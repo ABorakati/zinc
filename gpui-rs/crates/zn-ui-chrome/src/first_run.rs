@@ -28,6 +28,7 @@ use zn_ui_state::backend::first_run;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_state::CiteprocJsSource;
 use zn_ui_state::{ActiveDialog, CiteEngine, ToastKind, ZOTERO_KEYS_URL, ZoteroPortState};
+use zn_ui_theme::rtl::{DirExt, LogicalStyled};
 use zn_ui_theme::{ButtonVariant, ThemeTokens, button, focus_ring_shadows, icon, with_alpha};
 
 use crate::overlays::{OverlayHostView, open_browser_url};
@@ -143,7 +144,7 @@ fn start_card(
         .tab_index(0)
         .role(Role::Button)
         .aria_label(a11y_label)
-        .flex()
+        .flex_row_dir(theme.dir)
         .items_center()
         .gap(px(12.))
         .rounded(px(theme.radius_lg))
@@ -174,9 +175,10 @@ fn start_card(
                 .flex_1()
                 .min_w_0()
                 .gap(px(3.))
+                .text_start(theme.dir)
                 .child(
                     div()
-                        .flex()
+                        .flex_row_dir(theme.dir)
                         .flex_wrap()
                         .items_center()
                         .gap(px(6.))
@@ -185,6 +187,7 @@ fn start_card(
                                 .text_size(px(13. * theme.scale))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.popover_foreground)
+                                .text_start(theme.dir)
                                 .child(title),
                         )
                         .child(status_pill(badge, PillTone::Neutral, theme)),
@@ -194,10 +197,15 @@ fn start_card(
                         .text_size(px(12. * theme.scale))
                         .line_height(px(16. * theme.scale))
                         .text_color(theme.muted_foreground)
+                        .text_start(theme.dir)
                         .child(desc),
                 ),
         )
-        .child(icon("chevron-right", 15., theme.muted_foreground))
+        .child(icon(
+            theme.dir.directional_icon("chevron-right"),
+            15.,
+            theme.muted_foreground,
+        ))
 }
 
 /// Top 5-step progress strip. Once a library is open (Steps 2–5), users can click between Steps 2–5.
@@ -207,7 +215,11 @@ fn render_stepper(
     theme: &ThemeTokens,
     cx: &mut Context<OverlayHostView>,
 ) -> Div {
-    let mut row = div().flex().items_center().gap(px(6.)).w_full();
+    let mut row = div()
+        .flex_row_dir(theme.dir)
+        .items_center()
+        .gap(px(6.))
+        .w_full();
     for step in FirstRunStep::ALL {
         let is_active = step == current;
         let is_done = step.number() < current.number();
@@ -229,7 +241,7 @@ fn render_stepper(
             .id(step_id)
             .debug_selector(move || step_id.to_owned())
             .flex_1()
-            .flex()
+            .flex_row_dir(theme.dir)
             .items_center()
             .justify_center()
             .gap(px(5.))
@@ -346,9 +358,10 @@ pub(crate) fn render_first_run_page(
                         .flex()
                         .flex_col()
                         .gap(px(7.))
+                        .text_start(theme.dir)
                         .child(
                             div()
-                                .flex()
+                                .flex_row_dir(theme.dir)
                                 .items_center()
                                 .justify_between()
                                 .gap(px(8.))
@@ -384,6 +397,7 @@ pub(crate) fn render_first_run_page(
                                 .text_size(px(21. * theme.scale))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.foreground)
+                                .text_start(theme.dir)
                                 .child(heading),
                         )
                         .child(
@@ -391,6 +405,7 @@ pub(crate) fn render_first_run_page(
                                 .text_size(px(12.5 * theme.scale))
                                 .line_height(px(18. * theme.scale))
                                 .text_color(theme.muted_foreground)
+                                .text_start(theme.dir)
                                 .child(subtitle),
                         ),
                 )
@@ -598,7 +613,7 @@ fn render_step_citation_engine(
             })
             .child(
                 div()
-                    .flex()
+                    .flex_row_dir(theme.dir)
                     .items_start()
                     .gap(px(10.))
                     .child(
@@ -631,9 +646,10 @@ fn render_step_citation_engine(
                             .flex_1()
                             .min_w_0()
                             .gap(px(3.))
+                            .text_start(theme.dir)
                             .child(
                                 div()
-                                    .flex()
+                                    .flex_row_dir(theme.dir)
                                     .flex_wrap()
                                     .items_center()
                                     .gap(px(6.))
@@ -642,6 +658,7 @@ fn render_step_citation_engine(
                                             .text_size(px(13. * theme.scale))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme.foreground)
+                                            .text_start(theme.dir)
                                             .child(title),
                                     )
                                     .child(status_pill(badge_text, badge_tone, theme)),
@@ -651,6 +668,7 @@ fn render_step_citation_engine(
                                     .text_size(px(12. * theme.scale))
                                     .line_height(px(16. * theme.scale))
                                     .text_color(theme.muted_foreground)
+                                    .text_start(theme.dir)
                                     .child(desc),
                             ),
                     )
@@ -682,11 +700,11 @@ fn render_step_citation_engine(
 
     // Inline Download / Remove controls for optional citeproc-js on desktop.
     let mut citeproc_controls = div()
-        .flex()
+        .flex_row_dir(theme.dir)
         .flex_wrap()
         .items_center()
         .gap(px(8.))
-        .pl(px(44.));
+        .ps(theme.dir, px(44.));
     #[cfg(not(target_arch = "wasm32"))]
     {
         if !citeproc_installed && !no_download {
@@ -819,7 +837,7 @@ fn connector_card(
         .p(px(12.))
         .child(
             div()
-                .flex()
+                .flex_row_dir(theme.dir)
                 .items_start()
                 .gap(px(10.))
                 .child(
@@ -842,9 +860,10 @@ fn connector_card(
                         .flex_1()
                         .min_w_0()
                         .gap(px(3.))
+                        .text_start(theme.dir)
                         .child(
                             div()
-                                .flex()
+                                .flex_row_dir(theme.dir)
                                 .flex_wrap()
                                 .items_center()
                                 .justify_between()
@@ -854,6 +873,7 @@ fn connector_card(
                                         .text_size(px(13. * theme.scale))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme.foreground)
+                                        .text_start(theme.dir)
                                         .child(title.into()),
                                 )
                                 .child(status_pill(badge_text, badge_tone, theme)),
@@ -863,6 +883,7 @@ fn connector_card(
                                 .text_size(px(12. * theme.scale))
                                 .line_height(px(16. * theme.scale))
                                 .text_color(theme.muted_foreground)
+                                .text_start(theme.dir)
                                 .child(desc.into()),
                         ),
                 ),
@@ -907,11 +928,11 @@ fn render_step_connectors(
     };
 
     let mut browser_actions = div()
-        .flex()
+        .flex_row_dir(theme.dir)
         .flex_wrap()
         .items_center()
         .gap(px(8.))
-        .pl(px(44.));
+        .ps(theme.dir, px(44.));
     #[cfg(not(target_arch = "wasm32"))]
     {
         if int_status.chrome.available {
@@ -986,7 +1007,12 @@ fn render_step_connectors(
         } else {
             zn_ui_theme::tr(zn_i18n::MsgId::FirstRunInstallWord)
         };
-        let row = div().flex().items_center().gap(px(8.)).pl(px(44.)).child(
+        let row = div()
+            .flex_row_dir(theme.dir)
+            .items_center()
+            .gap(px(8.))
+            .ps(theme.dir, px(44.))
+            .child(
             button(
                 "first-run-install-word",
                 label,
@@ -1054,11 +1080,11 @@ fn render_step_connectors(
         (SharedString::from(picker_hotkey.clone()), PillTone::Primary)
     };
     let mut universal_actions = div()
-        .flex()
+        .flex_row_dir(theme.dir)
         .flex_wrap()
         .items_center()
         .gap(px(8.))
-        .pl(px(44.));
+        .ps(theme.dir, px(44.));
     #[cfg(not(target_arch = "wasm32"))]
     {
         let next_enabled = !edge_tab_enabled;
@@ -1209,7 +1235,11 @@ fn render_step_ai(
             this.state
                 .update(cx, |st, cx| st.set_ai_chat_enabled(!chat_on, cx));
         }));
-        (badge, tone, Some(div().flex().pl(px(44.)).child(toggle)))
+        (
+            badge,
+            tone,
+            Some(div().flex_row_dir(theme.dir).ps(theme.dir, px(44.)).child(toggle)),
+        )
     };
 
     // Other AI assistants, and the same tools in a terminal
@@ -1219,11 +1249,11 @@ fn render_step_ai(
     let ai_actions =
         (terminal != TerminalCommand::Unavailable || skill != AiSkill::Unavailable).then(|| {
             let mut row = div()
-                .flex()
+                .flex_row_dir(theme.dir)
                 .flex_wrap()
                 .items_center()
                 .gap(px(8.))
-                .pl(px(44.));
+                .ps(theme.dir, px(44.));
             if terminal != TerminalCommand::Unavailable {
                 let on = terminal == TerminalCommand::On;
                 row = row.child(
@@ -1338,13 +1368,13 @@ fn render_step_sync(
         .flex()
         .flex_col()
         .gap(px(8.))
-        .pl(px(44.));
+        .ps(theme.dir, px(44.));
 
     if zotero_user.is_none() {
         zotero_body = zotero_body
             .child(
                 div()
-                    .flex()
+                    .flex_row_dir(theme.dir)
                     .flex_wrap()
                     .items_center()
                     .gap(px(8.))
@@ -1387,7 +1417,7 @@ fn render_step_sync(
             )
             .child(
                 div()
-                    .flex()
+                    .flex_row_dir(theme.dir)
                     .items_center()
                     .gap(px(6.))
                     .w_full()
@@ -1453,9 +1483,11 @@ fn render_footer(
     theme: &ThemeTokens,
     cx: &mut Context<OverlayHostView>,
 ) -> Div {
+    let back_icon = theme.dir.directional_icon("arrow-left");
+    let next_icon = theme.dir.directional_icon("arrow-right");
     match step {
         FirstRunStep::Library => div()
-            .flex()
+            .flex_row_dir(theme.dir)
             .items_center()
             .justify_between()
             .gap(px(8.))
@@ -1463,24 +1495,25 @@ fn render_footer(
                 div()
                     .text_size(px(11.5 * theme.scale))
                     .text_color(theme.muted_foreground)
+                    .text_start(theme.dir)
                     .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeFirstRunBackupHint)),
             ),
         FirstRunStep::CitationEngine => div()
-            .flex()
+            .flex_row_dir(theme.dir)
             .items_center()
             .justify_between()
             .gap(px(8.))
             .pt(px(2.))
             .child(
                 div()
-                    .flex()
+                    .flex_row_dir(theme.dir)
                     .items_center()
                     .gap(px(6.))
                     .child(
                         button(
                             "first-run-back",
                             zn_ui_theme::tr(zn_i18n::MsgId::ReaderBack),
-                            Some("arrow-left"),
+                            Some(back_icon),
                             ButtonVariant::Ghost,
                             30.,
                             theme,
@@ -1509,7 +1542,7 @@ fn render_footer(
                 button(
                     "first-run-next",
                     zn_ui_theme::tr(zn_i18n::MsgId::ChromeNextConnectors),
-                    Some("arrow-right"),
+                    Some(next_icon),
                     ButtonVariant::Primary,
                     30.,
                     theme,
@@ -1520,21 +1553,21 @@ fn render_footer(
                 })),
             ),
         FirstRunStep::Connectors => div()
-            .flex()
+            .flex_row_dir(theme.dir)
             .items_center()
             .justify_between()
             .gap(px(8.))
             .pt(px(2.))
             .child(
                 div()
-                    .flex()
+                    .flex_row_dir(theme.dir)
                     .items_center()
                     .gap(px(6.))
                     .child(
                         button(
                             "first-run-back",
                             zn_ui_theme::tr(zn_i18n::MsgId::ReaderBack),
-                            Some("arrow-left"),
+                            Some(back_icon),
                             ButtonVariant::Ghost,
                             30.,
                             theme,
@@ -1563,7 +1596,7 @@ fn render_footer(
                 button(
                     "first-run-next",
                     zn_ui_theme::tr(zn_i18n::MsgId::ChromeNextAi),
-                    Some("arrow-right"),
+                    Some(next_icon),
                     ButtonVariant::Primary,
                     30.,
                     theme,
@@ -1574,21 +1607,21 @@ fn render_footer(
                 })),
             ),
         FirstRunStep::Ai => div()
-            .flex()
+            .flex_row_dir(theme.dir)
             .items_center()
             .justify_between()
             .gap(px(8.))
             .pt(px(2.))
             .child(
                 div()
-                    .flex()
+                    .flex_row_dir(theme.dir)
                     .items_center()
                     .gap(px(6.))
                     .child(
                         button(
                             "first-run-back",
                             zn_ui_theme::tr(zn_i18n::MsgId::ReaderBack),
-                            Some("arrow-left"),
+                            Some(back_icon),
                             ButtonVariant::Ghost,
                             30.,
                             theme,
@@ -1617,7 +1650,7 @@ fn render_footer(
                 button(
                     "first-run-next",
                     zn_ui_theme::tr(zn_i18n::MsgId::ChromeNextSyncSignIn),
-                    Some("arrow-right"),
+                    Some(next_icon),
                     ButtonVariant::Primary,
                     30.,
                     theme,
@@ -1630,21 +1663,21 @@ fn render_footer(
         FirstRunStep::Sync => {
             let summary = host.first_run_library_summary.clone();
             div()
-                .flex()
+                .flex_row_dir(theme.dir)
                 .items_center()
                 .justify_between()
                 .gap(px(8.))
                 .pt(px(2.))
                 .child(
                     div()
-                        .flex()
+                        .flex_row_dir(theme.dir)
                         .items_center()
                         .gap(px(8.))
                         .child(
                             button(
                                 "first-run-back",
                                 zn_ui_theme::tr(zn_i18n::MsgId::ReaderBack),
-                                Some("arrow-left"),
+                                Some(back_icon),
                                 ButtonVariant::Ghost,
                                 30.,
                                 theme,
@@ -1659,6 +1692,7 @@ fn render_footer(
                                 div()
                                     .text_size(px(11. * theme.scale))
                                     .text_color(theme.muted_foreground)
+                                    .text_start(theme.dir)
                                     .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeFirstRunLibraryReady)),
                             )
                         }),

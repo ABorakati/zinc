@@ -651,7 +651,12 @@ fn render_style_picker_panel<V: 'static>(
         let style_id_click = entry.id.clone();
         let style_id_sel = entry.id.clone();
         let row_id: SharedString = format!("{id_prefix}-installed-style-{idx}").into();
-        let meta = format!("{} · {}", entry.id, entry.category_label());
+        let cat_label = zn_i18n::t(match entry.category.as_str() {
+            "numeric" => zn_i18n::MsgId::IntStyleNumeric,
+            "note" => zn_i18n::MsgId::ListChildNote,
+            _ => zn_i18n::MsgId::IntStyleAuthorDate,
+        });
+        let meta = format!("{} · {}", entry.id, cat_label);
         style_list = style_list.child(
             div()
                 .id(row_id)
@@ -852,7 +857,14 @@ fn render_style_picker_panel<V: 'static>(
                         let style_title_click = entry.title.clone();
                         let style_id_sel = entry.id.clone();
                         let row_id: SharedString = format!("{id_prefix}-repo-style-{idx}").into();
-                        let meta = format!("{} · {}", entry.id, entry.format_label());
+                        let fmt_label = zn_i18n::t(match entry.format.as_str() {
+                            "numeric" => zn_i18n::MsgId::IntStyleNumeric,
+                            "note" => zn_i18n::MsgId::ListChildNote,
+                            "author" => zn_i18n::MsgId::ItemPaneAuthor,
+                            "label" => zn_i18n::MsgId::CiteStyleFormatLabel,
+                            _ => zn_i18n::MsgId::IntStyleAuthorDate,
+                        });
+                        let meta = format!("{} · {}", entry.id, fmt_label);
 
                         style_list = style_list.child(
                             div()
@@ -1459,7 +1471,7 @@ pub(super) fn render_standalone_cite_settings<V: 'static>(
                             theme.secondary_foreground
                         })
                         .whitespace_nowrap()
-                        .child(fmt.label()),
+                        .child(zn_ui_state::universal_cite_format_label(fmt).to_string()),
                 ),
         );
     }
@@ -2944,7 +2956,7 @@ impl Render for EdgeCiteSidebarView {
                         } else {
                             theme.foreground
                         })
-                        .child(active_fmt.label()),
+                        .child(zn_ui_state::universal_cite_format_label(active_fmt).to_string()),
                 )
                 .child(icon(
                     if fmt_open {
@@ -3090,7 +3102,7 @@ impl Render for EdgeCiteSidebarView {
                                             } else {
                                                 theme.foreground
                                             })
-                                            .child(fmt.label()),
+                                            .child(zn_ui_state::universal_cite_format_label(fmt).to_string()),
                                     )
                                     .child(
                                         div()

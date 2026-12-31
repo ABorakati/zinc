@@ -146,9 +146,11 @@ mod native {
         args_override: Option<String>,
     }
 
+    pub use super::self_replace::ManualInstallReason;
+
     struct Detected {
         replace: Option<Box<dyn SelfReplace>>,
-        manual_reason: Option<String>,
+        manual_reason: Option<ManualInstallReason>,
     }
 
     /// Detect how this copy replaces itself (Windows uses the installer, so it has no
@@ -157,9 +159,7 @@ mod native {
         let Some(platform) = current_platform() else {
             return Detected {
                 replace: None,
-                manual_reason: Some(
-                    "Automatic updates are not available for this build of Zinc.".to_owned(),
-                ),
+                manual_reason: Some(ManualInstallReason::UnsupportedBuild),
             };
         };
         if platform == "win-x64" {
@@ -182,7 +182,7 @@ mod native {
             exec_path.as_deref(),
         ) {
             Some(replace) => {
-                let manual_reason = replace.manual_reason();
+                let manual_reason = replace.manual_reason_kind();
                 Detected {
                     replace: Some(replace),
                     manual_reason,
@@ -190,16 +190,19 @@ mod native {
             }
             None => Detected {
                 replace: None,
-                manual_reason: Some(
-                    "Automatic updates are not available for this build of Zinc.".to_owned(),
-                ),
+                manual_reason: Some(ManualInstallReason::UnsupportedBuild),
             },
         }
     }
 
-    /// Why this copy cannot install an update itself (it must be installed by hand), if it cannot.
-    pub fn manual_install_reason(_manifest: &UpdateManifest) -> Option<String> {
+    /// Structured reason why this copy cannot install an update itself, so UI crates can translate it.
+    pub fn manual_install_reason_kind(_manifest: &UpdateManifest) -> Option<ManualInstallReason> {
         detect().manual_reason
+    }
+
+    /// Why this copy cannot install an update itself (it must be installed by hand), if it cannot.
+    pub fn manual_install_reason(manifest: &UpdateManifest) -> Option<String> {
+        manual_install_reason_kind(manifest).map(|r| r.english_message())
     }
 
     /// Where a verified download for `manifest` goes: next to the AppImage when the swap must be
@@ -224,16 +227,14 @@ mod native {
         }
         let detected = detect();
         let (method, replace) = match detected.manual_reason {
-            Some(reason) => (InstallMethod::Manual(reason), None),
+            Some(reason) => (InstallMethod::Manual(reason.english_message()), None),
             None if platform == Some("win-x64") => {
                 (InstallMethod::WindowsInstaller, None)
             }
             None => match detected.replace {
                 Some(replace) => (InstallMethod::SelfReplace, Some(replace)),
                 None => (
-                    InstallMethod::Manual(
-                        "Automatic updates are not available for this build of Zinc.".to_owned(),
-                    ),
+                    InstallMethod::Manual(ManualInstallReason::UnsupportedBuild.english_message()),
                     None,
                 ),
             },
@@ -381,8 +382,8 @@ mod native {
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{
     INSTALLER_ARGS_ENV, InstallMethod, InstallPlan, InstallerArgsInput, InstallerRunner,
-    RELAUNCH_PARAM, default_installer_args, download_dir, install_plan, installer_args,
-    manual_install_reason, verify_download,
+    ManualInstallReason, RELAUNCH_PARAM, default_installer_args, download_dir, install_plan,
+    installer_args, manual_install_reason, manual_install_reason_kind, verify_download,
 };
 
 #[cfg(test)]

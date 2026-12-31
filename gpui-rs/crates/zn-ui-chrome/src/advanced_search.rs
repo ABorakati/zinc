@@ -872,7 +872,7 @@ fn make_row(
         value.to_owned()
     };
     let input = cx.new(move |cx| {
-        let mut inp = ZnTextInput::new(hint, cx).with_bordered().with_font_size(12.5);
+        let mut inp = ZnTextInput::new(hint.to_string(), cx).with_bordered().with_font_size(12.5);
         if !val.is_empty() {
             inp.set_text(val, cx);
         }
@@ -1539,7 +1539,7 @@ fn pick_field(
         row.field = field;
         row.operator = operator.as_str().to_owned();
         row.input.update(cx, |input, cx| {
-            input.set_placeholder(hint, cx);
+            input.set_placeholder(hint.to_string(), cx);
             input.set_text("", cx);
         });
     }
@@ -1554,7 +1554,7 @@ fn pick_operator(
     operator: saved_search_full::Operator,
     cx: &mut Context<OverlayHostView>,
 ) {
-    let fallback_ph = zn_ui_theme::tr(zn_i18n::MsgId::AdvSearchMatchValuePh);
+    let fallback_ph = zn_i18n::t(zn_i18n::MsgId::AdvSearchMatchValuePh);
     let hint = this
         .advanced_search
         .root_group
@@ -1565,11 +1565,11 @@ fn pick_operator(
                 operator,
             )
         })
-        .unwrap_or(fallback_ph.as_ref());
+        .unwrap_or(fallback_ph);
     if let Some(row) = this.advanced_search.root_group.find_row_mut(row_id) {
         row.operator = operator.as_str().to_owned();
         row.input.update(cx, |input, cx| {
-            input.set_placeholder(hint, cx);
+            input.set_placeholder(hint.to_string(), cx);
             input.set_text("", cx);
         });
     }
@@ -2035,7 +2035,7 @@ fn field_picker(
             let id = field.id.clone();
             wrap = wrap.child(chip(
                 ("ss-fpick", (rid << 8) | fidx),
-                field.label.clone(),
+                saved_search_full::field_label(&field.id),
                 active,
                 theme,
                 hover_border,
@@ -2084,7 +2084,7 @@ fn field_picker(
             let id = field.id.clone();
             more.push(chip(
                 ("ss-mpick", (rid << 10) | fidx),
-                field.label.clone(),
+                saved_search_full::field_label(&field.id),
                 active,
                 theme,
                 hover_border,
@@ -2119,7 +2119,7 @@ fn operator_picker(
         let active = row.operator == operator.as_str();
         chips = chips.child(chip(
             ("ss-opick", (rid << 4) | oidx),
-            saved_search_full::operator_label(operator.as_str()).to_owned(),
+            saved_search_full::operator_label(operator.as_str()).to_string(),
             active,
             theme,
             hover_border,
@@ -2167,7 +2167,7 @@ fn typed_controls(
             };
             chips = chips.child(chip(
                 ("ss-unit", (rid << 3) | uidx),
-                unit.to_owned(),
+                saved_search_full::period_unit_chip_label(unit).to_string(),
                 active,
                 theme,
                 hover_border,
@@ -2203,8 +2203,8 @@ fn typed_controls(
     let items: Vec<(String, String)> = match kind {
         saved_search_full::FieldKind::ItemType => saved_search_full::item_types(),
         saved_search_full::FieldKind::FileType => saved_search_full::file_types()
-            .iter()
-            .map(|(id, label)| ((*id).to_owned(), (*label).to_owned()))
+            .into_iter()
+            .map(|(id, label)| (id.to_owned(), label.to_string()))
             .collect(),
         saved_search_full::FieldKind::AnnotationType => ANNOTATION_TYPES
             .iter()
@@ -2519,7 +2519,7 @@ fn render_leaf_row(
                     .text_ellipsis()
                     .text_size(px(12. * theme.scale))
                     .text_color(theme.foreground)
-                    .child(saved_search_full::operator_label(&row.operator).to_owned()),
+                    .child(saved_search_full::operator_label(&row.operator).to_string()),
             )
             .child(icon("chevron-down", 12., theme.muted_foreground)),
     );

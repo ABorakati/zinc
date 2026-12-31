@@ -937,13 +937,13 @@ impl ChatSidebarView {
     }
 
     /// Why a prompt cannot be added to a message of `written` bytes.
-    fn prompt_problem(&self, prompt: &PluginPrompt, written: usize) -> Option<&'static str> {
+    fn prompt_problem(&self, prompt: &PluginPrompt, written: usize) -> Option<zn_i18n::SharedText> {
         if prompt.needs_paper() && self.prompt_papers.count == 0 {
-            Some("Select, open or attach a paper first.")
+            Some(zn_i18n::t(zn_i18n::MsgId::ChatPromptNeedsPaper))
         } else if written + 2 + prompt.filled_len(&self.prompt_papers)
             > self.chat_limits.max_composer_bytes
         {
-            Some("Your message is too long to add this.")
+            Some(zn_i18n::t(zn_i18n::MsgId::ChatPromptTooLong))
         } else {
             None
         }
@@ -953,12 +953,16 @@ impl ChatSidebarView {
         let written = self.composer.read(cx).text().len();
         let mut rows = Vec::new();
         for plugin in &self.plugin_prompts {
-            rows.push(Row::Heading(format!("Plugin: {}", plugin.plugin_name)));
+            rows.push(Row::Heading(zn_i18n::tf(
+                zn_i18n::MsgId::ChatPromptPluginHeading,
+                &[("name", zn_i18n::Arg::Text(&plugin.plugin_name))],
+            )));
             rows.extend(plugin.prompts.iter().map(|prompt| {
                 let problem = self.prompt_problem(prompt, written);
+                let is_problem = problem.is_some();
                 let note = problem
-                    .map_or_else(|| prompt.preview(&self.prompt_papers), str::to_owned);
-                Row::prompt(&plugin.plugin_id, prompt, note, problem.is_some())
+                    .map_or_else(|| prompt.preview(&self.prompt_papers), |p| p.to_string());
+                Row::prompt(&plugin.plugin_id, prompt, note, is_problem)
             }));
         }
         rows
@@ -967,15 +971,29 @@ impl ChatSidebarView {
     /// The paperclip's entries as rows, for a sidebar too narrow to give the prompts a button.
     fn attach_rows(&self) -> Vec<Row> {
         let selected = self.selected_item_count.max(self.context.selected_items.len());
-        let row = |key: &str, label: &str, icon, disabled, event| {
-            Row::action("attach", key, label.to_owned(), Icon::new(icon), false, disabled, event)
+        let row = |key: &str, label: zn_i18n::MsgId, icon, disabled, event| {
+            Row::action(
+                "attach",
+                key,
+                zn_i18n::t(label).to_string(),
+                Icon::new(icon),
+                false,
+                disabled,
+                event,
+            )
         };
         let mut rows = vec![
-            Row::Heading("Add to message".into()),
-            row("files", "Files or images…", IconName::File, false, ChatSidebarEvent::AttachFiles),
+            Row::Heading(zn_i18n::t(zn_i18n::MsgId::ChatAddToMessage).to_string()),
+            row(
+                "files",
+                zn_i18n::MsgId::ChatAttachFilesOrImages,
+                IconName::File,
+                false,
+                ChatSidebarEvent::AttachFiles,
+            ),
             row(
                 "selected",
-                "Selected papers",
+                zn_i18n::MsgId::ChatAttachSelectedPapers,
                 IconName::FileText,
                 selected == 0,
                 ChatSidebarEvent::AttachSelectedPapers,
@@ -983,7 +1001,13 @@ impl ChatSidebarView {
         ];
         if self.active_collection_name.is_some() {
             let event = ChatSidebarEvent::AttachCollection;
-            rows.push(row("collection", "This collection", IconName::Folder, false, event));
+            rows.push(row(
+                "collection",
+                zn_i18n::MsgId::ChatAttachThisCollection,
+                IconName::Folder,
+                false,
+                event,
+            ));
         }
         rows
     }
@@ -6972,7 +6996,7 @@ impl ChatSidebarView {
         let attach_picker = if prompts && !prompt_button {
             let mut rows = self.attach_rows();
             rows.extend(self.prompt_rows(cx));
-            let name = SharedString::from("Add to message");
+            let name = zn_ui_theme::tr(zn_i18n::MsgId::ChatAddToMessage);
             self.icon_menu("sidebar-attach-menu", name, Icon::new(IconName::Paperclip), rows, cx)
                 .into_any_element()
         } else if enabled {
@@ -7001,7 +7025,7 @@ impl ChatSidebarView {
         };
 
         let prompt_picker = prompt_button.then(|| {
-            let name = SharedString::from("Prompts from plugins");
+            let name = zn_ui_theme::tr(zn_i18n::MsgId::ChatPromptsFromPlugins);
             let icon = Icon::from_path("icons/puzzle.svg");
             self.icon_menu(PROMPT_MENU, name, icon, self.prompt_rows(cx), cx)
         });

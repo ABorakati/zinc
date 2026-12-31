@@ -362,6 +362,49 @@ impl CslStyleItem {
     }
 }
 
+fn localized_repo_format_label(format: &str) -> SharedString {
+    match format {
+        "numeric" => tr(MsgId::IntStyleNumeric),
+        "note" => tr(MsgId::ListChildNote),
+        "author" => tr(MsgId::ItemPaneAuthor),
+        "label" => tr(MsgId::CiteStyleFormatLabel),
+        _ => tr(MsgId::IntStyleAuthorDate),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn localized_manual_install_reason(
+    reason: zn_updater::update_install::ManualInstallReason,
+) -> String {
+    use zn_updater::update_install::ManualInstallReason;
+    match reason {
+        ManualInstallReason::UnsupportedBuild => {
+            zn_i18n::t(MsgId::SettingsUpdateManualUnsupported).to_string()
+        }
+        ManualInstallReason::NotAppImage => {
+            zn_i18n::t(MsgId::SettingsUpdateManualNotAppImage).to_string()
+        }
+        ManualInstallReason::AppImageMissing(path) => zn_i18n::tf(
+            MsgId::SettingsUpdateManualAppImageMissing,
+            &[("path", zn_i18n::Arg::Ltr(&path))],
+        ),
+        ManualInstallReason::AppImageDirReadOnly(dir) => zn_i18n::tf(
+            MsgId::SettingsUpdateManualAppImageReadOnly,
+            &[("dir", zn_i18n::Arg::Ltr(&dir))],
+        ),
+        ManualInstallReason::NotMacAppBundle => {
+            zn_i18n::t(MsgId::SettingsUpdateManualNotMacApp).to_string()
+        }
+        ManualInstallReason::MacAppTranslocated => {
+            zn_i18n::t(MsgId::SettingsUpdateManualMacTranslocated).to_string()
+        }
+        ManualInstallReason::MacAppReadOnly(dir) => zn_i18n::tf(
+            MsgId::SettingsUpdateManualMacReadOnly,
+            &[("dir", zn_i18n::Arg::Ltr(&dir))],
+        ),
+    }
+}
+
 const BUILTIN_CSL_CATALOG: &[(&'static str, &'static str, &'static str, &'static str)] = &[
     (
         "apa",
@@ -2380,7 +2423,7 @@ impl SettingsView {
                         let manual_only = if use_velopack {
                             false
                         } else {
-                            zn_updater::update_install::manual_install_reason(&manifest).is_some()
+                            zn_updater::update_install::manual_install_reason_kind(&manifest).is_some()
                         };
                         #[cfg(target_arch = "wasm32")]
                         let manual_only = true;
@@ -2570,9 +2613,10 @@ impl SettingsView {
                         let manual_reason = if use_velopack {
                             None
                         } else {
-                            zn_updater::update_install::manual_install_reason(
+                            zn_updater::update_install::manual_install_reason_kind(
                                 &manifest_for_install,
                             )
+                            .map(localized_manual_install_reason)
                         };
                         #[cfg(target_arch = "wasm32")]
                         let manual_reason =
@@ -5035,7 +5079,7 @@ impl SettingsView {
                                     .map(|f| format_repo_field(f));
 
                                 let mut subtitle_parts = Vec::new();
-                                subtitle_parts.push(entry.format_label().to_owned());
+                                subtitle_parts.push(localized_repo_format_label(&entry.format).to_string());
                                 if let Some(field_label) = first_field {
                                     subtitle_parts.push(field_label);
                                 }
@@ -5173,7 +5217,7 @@ impl SettingsView {
                                                         .items_center()
                                                         .gap(px(6.))
                                                         .child(status_badge(
-                                                            entry.format_label(),
+                                                            localized_repo_format_label(&entry.format),
                                                             format_tone,
                                                             theme,
                                                         ))

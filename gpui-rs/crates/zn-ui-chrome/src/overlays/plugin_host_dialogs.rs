@@ -2364,12 +2364,22 @@ impl PluginHostDialogs {
                         this.answer(request, UiAnswer::Confirm { accepted, checkbox }, cx);
                     }
                 };
+                let cancel_label: SharedString = confirm
+                    .cancel_label
+                    .clone()
+                    .map(SharedString::from)
+                    .unwrap_or_else(|| zn_ui_theme::tr(zn_i18n::MsgId::CommonCancel));
+                let accept_label: SharedString = confirm
+                    .accept_label
+                    .clone()
+                    .map(SharedString::from)
+                    .unwrap_or_else(|| zn_ui_theme::tr(zn_i18n::MsgId::CommonOk));
                 body = body.child(
                     actions()
                         .child(
                             button(
                                 "plugin-confirm-cancel",
-                                confirm.cancel_text().to_owned(),
+                                cancel_label,
                                 None,
                                 ButtonVariant::Outline,
                                 30.,
@@ -2380,7 +2390,7 @@ impl PluginHostDialogs {
                         .child(
                             button(
                                 "plugin-confirm-accept",
-                                confirm.accept_text().to_owned(),
+                                accept_label,
                                 None,
                                 accept,
                                 30.,

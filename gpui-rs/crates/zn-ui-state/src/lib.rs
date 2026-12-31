@@ -148,6 +148,30 @@ pub use zn_db::db::{
     libraries::Library,
     tags::{TagColor, TagCount},
 };
+
+/// Localized display label for a [`ScanDocumentKind`] (translates `zn-doc-cite` enum in UI).
+pub fn scan_document_kind_label(kind: ScanDocumentKind) -> zn_i18n::SharedText {
+    use zn_i18n::MsgId;
+    zn_i18n::t(match kind {
+        ScanDocumentKind::Markdown => MsgId::DocScanKindMarkdown,
+        ScanDocumentKind::Rtf => MsgId::DocScanKindRtf,
+        ScanDocumentKind::Docx => MsgId::DocScanKindDocx,
+        ScanDocumentKind::Odt => MsgId::DocScanKindOdt,
+    })
+}
+
+/// Localized display label for a [`UniversalCiteFormat`] (translates `zn-doc-cite` enum in UI;
+/// `LaTeX` and `Pandoc` remain proper format names).
+pub fn universal_cite_format_label(fmt: UniversalCiteFormat) -> zn_i18n::SharedText {
+    use zn_i18n::{MsgId, SharedText};
+    match fmt {
+        UniversalCiteFormat::PlainText => zn_i18n::t(MsgId::CiteFmtPlainText),
+        UniversalCiteFormat::Formatted => zn_i18n::t(MsgId::CiteFmtRichCitation),
+        UniversalCiteFormat::Bibliography => zn_i18n::t(MsgId::CiteFmtBibliography),
+        UniversalCiteFormat::Scannable => zn_i18n::t(MsgId::CiteFmtScannable),
+        UniversalCiteFormat::Latex | UniversalCiteFormat::Pandoc => SharedText::Static(fmt.label()),
+    }
+}
 #[cfg(not(target_arch = "wasm32"))]
 pub use zn_db::files::storage::{BaseDirInfo, BaseDirMode, StoragePatch, StorageView};
 pub use zn_search::search::fts::SearchHit;

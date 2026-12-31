@@ -2212,7 +2212,7 @@ impl SettingsView {
                     pills = pills.child(
                         button(
                             SharedString::from(format!("settings-cite-universal-fmt-{idx}")),
-                            fmt.label(),
+                            zn_ui_state::universal_cite_format_label(fmt).to_string(),
                             None,
                             if active {
                                 ButtonVariant::Primary

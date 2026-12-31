@@ -18,6 +18,7 @@ use zn_ui_state::read_aloud::{
     self as ra, MathReading, ProviderKind, Replacement, SpeechEvent, Speaker,
 };
 use zn_ui_state::{AppState, ToastKind};
+use zn_ui_theme::rtl::{DirExt, LogicalStyled};
 use zn_ui_theme::{
     ButtonVariant, TextInputEvent, ThemeTokens, WhenExt, ZnTextInput, button, icon, spinner,
     toggle_switch, tr, tr_args, tr_plural,
@@ -244,7 +245,7 @@ impl ReadAloudUi {
         self.state.update(cx, |s, cx| {
             match s.set_read_aloud_key(kind, &key, cx) {
                 Ok(()) => s.toast(
-                    tr_args(MsgId::SettingsRaKeySaved, &[("provider", kind.label())]),
+                    tr_args(MsgId::SettingsRaKeySaved, &[("provider", ra::provider_label(kind).as_str())]),
                     Some(tr(MsgId::SettingsRaKeyKeychain).to_string()),
                     ToastKind::Success,
                     cx,
@@ -265,8 +266,9 @@ impl ReadAloudUi {
 
     fn test_provider(&mut self, kind: ProviderKind, cx: &mut Context<SettingsView>) {
         let settings = self.draft(kind, cx);
-        if let Some(missing) = settings.missing(kind) {
-            self.tests.insert(kind, TestState::Failed(missing.to_owned()));
+        if let Some(missing) = settings.missing_kind(kind) {
+            self.tests
+                .insert(kind, TestState::Failed(ra::missing_setting_label(missing).to_string()));
             cx.notify();
             return;
         }
@@ -536,7 +538,7 @@ fn voice_row(
         let problems: Vec<String> = catalogue
             .problems
             .iter()
-            .map(|(kind, why)| format!("{}: {why}", kind.label()))
+            .map(|(kind, why)| format!("{}: {why}", ra::provider_label(*kind)))
             .collect();
         (
             st.read_aloud_voice_label(),
@@ -581,7 +583,7 @@ fn voice_row(
     let options: Vec<(usize, SharedString, Option<SharedString>)> = providers
         .iter()
         .enumerate()
-        .map(|(i, (kind, n))| (i, kind.label().into(), Some(voices_count(*n).into())))
+        .map(|(i, (kind, n))| (i, ra::provider_label(*kind).to_string().into(), Some(voices_count(*n).into())))
         .collect();
     let providers: Vec<ProviderKind> = providers.into_iter().map(|(kind, _)| kind).collect();
     let provider_menu = {
@@ -590,7 +592,10 @@ fn voice_row(
         choice_dropdown_list(
             "settings-read-aloud-provider",
             190.,
-            provider.map_or_else(|| tr(MsgId::SettingsChooseEllipsis), |k| k.label().into()),
+            provider.map_or_else(
+                || tr(MsgId::SettingsChooseEllipsis),
+                |k| ra::provider_label(k).to_string().into(),
+            ),
             &options,
             providers.iter().position(|k| Some(*k) == provider),
             ui.open_menu == Some("settings-read-aloud-provider"),
@@ -621,7 +626,7 @@ fn voice_row(
         let current = languages.iter().position(|t| *t == language);
         choice_dropdown_list(
             "settings-read-aloud-language",
-            170.,
+            if theme.dir.is_rtl() { 215. } else { 170. },
             ra::language_label(&language).into(),
             &options,
             current,
@@ -672,8 +677,7 @@ fn voice_row(
     };
 
     let menus = div()
-        .flex()
-        .flex_row()
+        .flex_row_dir(theme.dir)
         .flex_wrap()
         .items_center()
         .gap(px(8.))
@@ -681,8 +685,7 @@ fn voice_row(
         .when(has_languages, |d| d.child(language_menu))
         .child(voice_menu);
     let buttons = div()
-        .flex()
-        .flex_row()
+        .flex_row_dir(theme.dir)
         .flex_wrap()
         .items_center()
         .gap(px(8.))
@@ -943,8 +946,11 @@ fn provider_row(
     let status = if !on {
         status_badge(zn_ui_theme::tr(zn_i18n::MsgId::CommonOff).as_ref(), BadgeTone::Muted, theme)
     } else {
-        match saved.missing(kind) {
-            Some(what) => status_badge(what, BadgeTone::Warning, theme),
+        match saved.missing_kind(kind) {
+            Some(what) => {
+                let text = ra::missing_setting_label(what);
+                status_badge(text.as_str(), BadgeTone::Warning, theme)
+            }
             None => status_badge(zn_ui_theme::tr(zn_i18n::MsgId::ChromeAddIdReady).as_ref(), BadgeTone::Success, theme),
         }
     };

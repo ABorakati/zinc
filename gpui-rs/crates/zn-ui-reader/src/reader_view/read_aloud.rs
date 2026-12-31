@@ -259,7 +259,7 @@ fn voice_menu_entries(
             .map(|kind| {
                 let count = catalogue.voices.iter().filter(|v| v.provider == kind).count();
                 (
-                    kind.label().to_owned(),
+                    ra::provider_label(kind).to_string(),
                     voices_count(count),
                     provider == Some(kind),
                     VoicePick::Provider(kind),
@@ -1791,7 +1791,7 @@ impl ReaderView {
                     catalogue
                         .problems
                         .iter()
-                        .map(|(kind, why)| format!("{}: {why}", kind.label()))
+                        .map(|(kind, why)| format!("{}: {why}", ra::provider_label(*kind)))
                         .collect()
                 } else {
                     Vec::new()
@@ -1851,7 +1851,7 @@ impl ReaderView {
             .as_ref()
             .map_or_else(
                 || zn_ui_theme::tr(zn_i18n::MsgId::SettingsGrpVoice).to_string(),
-                |(kind, _)| kind.label().to_owned(),
+                |(kind, _)| ra::provider_label(*kind).to_string(),
             );
         let language_name = place
             .as_ref()

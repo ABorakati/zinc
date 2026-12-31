@@ -739,7 +739,22 @@ impl WatchedFoldersSection {
             .iter()
             .find(|(k, _, _)| *k == current_key)
             .map(|(_, lbl, _)| tr(*lbl))
-            .unwrap_or_else(|| SharedString::from(current.label()));
+            .unwrap_or_else(|| match &current {
+                WatchedFileAction::KeepInPlace => tr(MsgId::SettingsWatchedKeepOriginal),
+                WatchedFileAction::MoveToStorage => tr(MsgId::SettingsWatchedMoveStorage),
+                WatchedFileAction::MoveToSubfolder(name) => {
+                    let sub = if name.trim().is_empty() {
+                        "Imported"
+                    } else {
+                        name.trim()
+                    };
+                    zn_ui_theme::tf(
+                        MsgId::SettingsWatchedActionSubfolder,
+                        &[("sub", zn_i18n::Arg::Ltr(sub))],
+                    )
+                }
+                WatchedFileAction::TrashOriginal => tr(MsgId::SettingsWatchedMoveTrash),
+            });
         let hover_bg = theme.accent;
         let fid_toggle = folder_id.to_owned();
 

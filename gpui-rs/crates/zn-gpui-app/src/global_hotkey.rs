@@ -146,6 +146,27 @@ impl GlobalHotkeyStatus {
             Self::Unavailable { reason } => format!("Unavailable — {reason}"),
         }
     }
+
+    pub fn display_summary(&self) -> String {
+        match self {
+            Self::Disabled => zn_i18n::t(zn_i18n::MsgId::FirstRunBadgeDisabled).to_string(),
+            Self::Active { shortcut, backend } => zn_i18n::tf(
+                zn_i18n::MsgId::AppHotkeyActive,
+                &[
+                    ("shortcut", zn_i18n::Arg::Ltr(shortcut)),
+                    ("backend", zn_i18n::Arg::Ltr(backend)),
+                ],
+            ),
+            Self::Limited { detail } => zn_i18n::tf(
+                zn_i18n::MsgId::AppHotkeyLimited,
+                &[("detail", zn_i18n::Arg::Text(detail))],
+            ),
+            Self::Unavailable { reason } => zn_i18n::tf(
+                zn_i18n::MsgId::AppHotkeyUnavailable,
+                &[("reason", zn_i18n::Arg::Text(reason))],
+            ),
+        }
+    }
 }
 
 /// Compute the live status for an X11 `GrabKey` registration.

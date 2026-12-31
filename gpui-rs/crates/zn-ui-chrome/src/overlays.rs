@@ -7172,8 +7172,7 @@ impl OverlayHostView {
         let close_hover = with_alpha(theme.foreground, 0.08);
 
         let mut actions = div()
-            .flex()
-            .flex_row()
+            .flex_row_dir(theme.dir)
             .flex_wrap()
             .items_center()
             .gap(px(6.))
@@ -7293,7 +7292,7 @@ impl OverlayHostView {
             .shadow(theme.raised_shadow())
             .child(
                 div()
-                    .flex()
+                    .flex_row_dir(theme.dir)
                     .items_start()
                     .gap(px(10.))
                     .child(
@@ -7308,18 +7307,31 @@ impl OverlayHostView {
                             .flex_1()
                             .min_w_0()
                             .gap(px(2.))
+                            .text_start(theme.dir)
                             .child(
                                 div()
                                     .text_size(px(13. * theme.scale))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.popover_foreground)
-                                    .child(notice.title()),
+                                    .text_start(theme.dir)
+                                    .child(tr(match (notice.word_missing, notice.browser_missing) {
+                                        (true, true) => MsgId::ChromeConnectorBothTitle,
+                                        (true, false) => MsgId::ChromeConnectorWordTitle,
+                                        (false, true) => MsgId::ChromeConnectorBrowserTitle,
+                                        (false, false) => MsgId::ChromeConnectorReadyTitle,
+                                    })),
                             )
                             .child(
                                 div()
                                     .text_size(px(11.5 * theme.scale))
                                     .text_color(theme.muted_foreground)
-                                    .child(notice.description()),
+                                    .text_start(theme.dir)
+                                    .child(match (notice.word_missing, notice.browser_missing) {
+                                        (true, true) => tr(MsgId::ChromeConnectorBothDesc),
+                                        (true, false) => tr(MsgId::ChromeConnectorWordDesc),
+                                        (false, true) => tr(MsgId::ChromeConnectorBrowserDesc),
+                                        (false, false) => SharedString::new_static(""),
+                                    }),
                             ),
                     )
                     .child(

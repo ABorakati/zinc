@@ -871,8 +871,13 @@ impl FullTextSection {
             if index + 1 < order.len() {
                 controls = controls.child(self.move_button(source, 1, theme));
             }
+            let source_label: gpui::SharedString = match source {
+                FullTextSource::BioRxiv => zn_ui_theme::tr(zn_i18n::MsgId::SettingsFulltextSrcBiorxiv),
+                FullTextSource::ItemPage => zn_ui_theme::tr(zn_i18n::MsgId::SettingsFulltextSrcItemPage),
+                _ => gpui::SharedString::new_static(source.label()),
+            };
             setting_row(
-                source.label(),
+                &source_label,
                 None,
                 index + 1 == order.len(),
                 controls.into_any_element(),

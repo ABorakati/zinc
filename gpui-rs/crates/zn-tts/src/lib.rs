@@ -161,6 +161,24 @@ pub struct ProviderSettings {
     pub api_key: String,
 }
 
+/// Which required configuration field is missing before a TTS provider can be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingSetting {
+    ApiKey,
+    AzureRegion,
+    ServerAddress,
+}
+
+impl MissingSetting {
+    pub fn english_message(self) -> &'static str {
+        match self {
+            Self::ApiKey => "Add an API key.",
+            Self::AzureRegion => "Add the region of your Speech resource.",
+            Self::ServerAddress => "Add the server's address.",
+        }
+    }
+}
+
 impl ProviderSettings {
     pub fn address_or_default(&self, kind: ProviderKind) -> String {
         let a = self.address.trim().trim_end_matches('/');
@@ -190,18 +208,23 @@ impl ProviderSettings {
             .collect()
     }
 
-    /// What is missing before the provider can be used, in words for Settings.
-    pub fn missing(&self, kind: ProviderKind) -> Option<&'static str> {
+    /// Structured reason why this provider cannot be used yet, so UI crates can translate it.
+    pub fn missing_kind(&self, kind: ProviderKind) -> Option<MissingSetting> {
         if kind.needs_key() && self.api_key.trim().is_empty() {
-            return Some("Add an API key.");
+            return Some(MissingSetting::ApiKey);
         }
         if kind == ProviderKind::Azure && self.region.trim().is_empty() {
-            return Some("Add the region of your Speech resource.");
+            return Some(MissingSetting::AzureRegion);
         }
         if kind == ProviderKind::Compatible && self.address.trim().is_empty() {
-            return Some("Add the server's address.");
+            return Some(MissingSetting::ServerAddress);
         }
         None
+    }
+
+    /// What is missing before the provider can be used, in words for Settings.
+    pub fn missing(&self, kind: ProviderKind) -> Option<&'static str> {
+        self.missing_kind(kind).map(MissingSetting::english_message)
     }
 }
 

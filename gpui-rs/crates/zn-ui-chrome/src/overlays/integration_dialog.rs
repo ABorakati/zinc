@@ -2450,7 +2450,7 @@ impl IntegrationDialogView {
                                     theme.secondary_foreground
                                 })
                                 .whitespace_nowrap()
-                                .child(fmt.label()),
+                                .child(zn_ui_state::universal_cite_format_label(fmt).to_string()),
                         )
                         .child(
                             div()
@@ -4655,7 +4655,8 @@ pub(super) fn alt_key_name() -> &'static str {
 
 /// Says which format the picker will copy, why it starts with that one, and how to change it.
 fn universal_format_line(format: UniversalCiteFormat, app: Option<&str>, style: &str) -> String {
-    let format = format.label();
+    let format = zn_ui_state::universal_cite_format_label(format);
+    let format = format.as_str();
     let alt = alt_key_name();
     match app {
         Some(app) => zn_ui_theme::tf(

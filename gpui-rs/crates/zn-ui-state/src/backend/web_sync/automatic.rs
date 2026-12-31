@@ -271,8 +271,8 @@ impl AppState {
             // The account is linked, so the key was there: for example, the keychain is locked.
             None => Some(WebSyncError::new(
                 WebSyncErrorKind::NotSignedIn,
-                "Could not read your Zotero API key",
-                Some("Unlock the keychain, or enter the key again in Settings, under Sync."),
+                zn_i18n::t(zn_i18n::MsgId::StateWebSyncErrReadKey).as_str(),
+                Some(zn_i18n::t(zn_i18n::MsgId::StateWebSyncErrUnlockKeychain).as_str()),
             )),
             Some(key) => {
                 self.follow_live(account.user_id, &key);

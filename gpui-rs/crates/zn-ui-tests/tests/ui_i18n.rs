@@ -872,6 +872,8 @@ fn scan_hardcoded_ui_literals(source: &str) -> Vec<(usize, &'static str, String)
         "watch_list(",
         "name_field(",
         ".toast(",
+        "WebSyncError::new(",
+        "WebSyncError::failed(",
     ];
 
     // Full-expression accessibility sinks: `aria_label(<expr>)`, `with_aria_label(<expr>)`
@@ -2895,6 +2897,68 @@ fn qps_ploc_renders_translated_surfaces_without_english_leaks(cx: &mut TestAppCo
         }
     });
 
+    // 6b. Helper-crate boundary display helpers in qps-ploc: Read Aloud, Advanced Search, and
+    // ConnectorSetupNotice rendering.
+    assert_pseudo(
+        "read_aloud::provider_label(System)",
+        zn_ui_state::read_aloud::provider_label(zn_ui_state::read_aloud::ProviderKind::System)
+            .as_str(),
+    );
+    assert_pseudo(
+        "read_aloud::provider_label(Compatible)",
+        zn_ui_state::read_aloud::provider_label(zn_ui_state::read_aloud::ProviderKind::Compatible)
+            .as_str(),
+    );
+    for missing in [
+        zn_ui_state::read_aloud::MissingSetting::ApiKey,
+        zn_ui_state::read_aloud::MissingSetting::AzureRegion,
+        zn_ui_state::read_aloud::MissingSetting::ServerAddress,
+    ] {
+        assert_pseudo(
+            "read_aloud::missing_setting_label",
+            zn_ui_state::read_aloud::missing_setting_label(missing).as_str(),
+        );
+    }
+    for tag in ["", "en-US", "en-GB", "zh-Hans-CN", "ar-EG", "fr"] {
+        assert_pseudo(
+            &format!("read_aloud::language_label({tag})"),
+            &zn_ui_state::read_aloud::language_label(tag),
+        );
+    }
+    for op in [
+        "is", "isNot", "contains", "doesNotContain", "beginsWith", "isBefore", "isAfter",
+        "isInTheLast", "isEmpty", "isNotEmpty", "isGreaterThan", "isLessThan",
+    ] {
+        assert_pseudo(
+            &format!("saved_search_full::operator_label({op})"),
+            zn_ui_state::backend::saved_search_full::operator_label(op).as_str(),
+        );
+    }
+    for unit in zn_ui_state::backend::saved_search_full::PERIOD_UNITS {
+        assert_pseudo(
+            &format!("saved_search_full::period_unit_chip_label({unit})"),
+            zn_ui_state::backend::saved_search_full::period_unit_chip_label(unit).as_str(),
+        );
+    }
+    vcx.update(|_, cx| {
+        state.update(cx, |st, cx| {
+            st.connector_setup_notice = Some(zn_ui_state::ConnectorSetupNotice {
+                word_missing: false,
+                browser_missing: true,
+                word_available: false,
+                browser_available: true,
+            });
+            cx.notify();
+        });
+    });
+    draw(vcx);
+    vcx.update(|_, cx| {
+        state.update(cx, |st, cx| {
+            st.connector_setup_notice = None;
+            cx.notify();
+        });
+    });
+
     // 7. Empty library & empty search states render cleanly in qps-ploc.
     vcx.update(|_, cx| {
         app_view.update(cx, |view, cx| view.set_chat_sidebar_open(false, cx));
@@ -2913,4 +2977,446 @@ fn qps_ploc_renders_translated_surfaces_without_english_leaks(cx: &mut TestAppCo
             st.set_ui_locale(Some("en".to_owned()), cx);
         });
     });
+}
+
+/// Scans non-test UI source for direct calls to raw-English display functions/methods from
+/// non-UI helper crates (`zn-engine-ctl`, `zn-tts`, `zn-updater`, `zn-services`, `zn-chat-*`,
+/// `zn-wasm-runtime`, `zn-cite-runtime`, `zn-http-fetch`, `core/native/*`) passed into UI
+/// drawing sinks or rendered directly.
+///
+/// Returns `(line_no, rule_name, snippet)` for every violation not explicitly allowlisted.
+fn scan_helper_crate_ui_boundary(rel_path: &str, src: &str) -> Vec<(usize, &'static str, String)> {
+    let non_test = src.split("#[cfg(test)]").next().unwrap_or(src);
+
+    // Raw-English helper-crate functions/methods that MUST NOT be called directly in UI crates
+    // (each has a structured enum/kind or UI-crate translation wrapper instead).
+    // Format: (needle, rule_name, allowed_files)
+    const BANNED_HELPER_TEXT_CALLS: &[(&str, &str, &[&str])] = &[
+        ("notice.title(", "zn_engine_ctl::ConnectorSetupNotice::title", &[]),
+        ("notice.description(", "zn_engine_ctl::ConnectorSetupNotice::description", &[]),
+        (
+            "zn_updater::update_install::manual_install_reason(",
+            "zn_updater::manual_install_reason (use manual_install_reason_kind)",
+            &[],
+        ),
+        (
+            "confirm.accept_text(",
+            "zn_wasm_runtime::ConfirmRequest::accept_text (fallback via MsgId::CommonOk)",
+            &[],
+        ),
+        (
+            "confirm.cancel_text(",
+            "zn_wasm_runtime::ConfirmRequest::cancel_text (fallback via MsgId::CommonCancel)",
+            &[],
+        ),
+        (
+            "kind.label(",
+            "zn_tts::ProviderKind::label (use zn_ui_state::read_aloud::provider_label)",
+            &["zn-ui-state/src/read_aloud.rs"],
+        ),
+        (
+            ".missing(",
+            "zn_tts::ProviderSettings::missing (use missing_kind + missing_setting_label)",
+            &[],
+        ),
+        (
+            "entry.format_label(",
+            "zn_cite_runtime::RepoStyleEntry::format_label (translate entry.format)",
+            &[],
+        ),
+        (
+            "entry.category_label(",
+            "zn_cite_runtime::StyleCatalogEntry::category_label (translate entry.category)",
+            &[],
+        ),
+        (
+            "hk.status().summary(",
+            "GlobalHotkeyStatus::summary (use display_summary)",
+            &[],
+        ),
+        (
+            "current.label(",
+            "zn_services::WatchedFileAction::label (match enum in UI)",
+            &[],
+        ),
+        (
+            "preview.kind.label(",
+            "zn_doc_cite::ScanDocumentKind::label (use zn_ui_state::scan_document_kind_label)",
+            &[],
+        ),
+        (
+            "fmt.label(",
+            "zn_doc_cite::UniversalCiteFormat::label (use zn_ui_state::universal_cite_format_label)",
+            &["zn-ui-state/src/lib.rs"],
+        ),
+        (
+            "active_fmt.label(",
+            "zn_doc_cite::UniversalCiteFormat::label (use zn_ui_state::universal_cite_format_label)",
+            &[],
+        ),
+        (
+            "zn_search::searches::catalogue::field_label",
+            "zn_search::catalogue::field_label (use saved_search_full::field_label)",
+            &["zn-ui-state/src/backend/saved_search_full.rs"],
+        ),
+        (
+            "zn_search::searches::catalogue::operator_label",
+            "zn_search::catalogue::operator_label (use saved_search_full::operator_label)",
+            &[],
+        ),
+        (
+            "zn_search::searches::catalogue::value_placeholder",
+            "zn_search::catalogue::value_placeholder (use saved_search_full::value_placeholder)",
+            &[],
+        ),
+        (
+            "zn_chat_acp::policy::filter_auth_methods",
+            "zn_chat_acp::policy::filter_auth_methods (returns English sentence)",
+            &[],
+        ),
+        (
+            "zn_chat_acp::policy::build_auth_guidance",
+            "zn_chat_acp::policy::build_auth_guidance (returns English sentences)",
+            &[],
+        ),
+        (
+            "zn_cite_runtime::styles::citeproc_js_install_hint",
+            "zn_cite_runtime::styles::citeproc_js_install_hint (returns English sentence)",
+            &[],
+        ),
+        (
+            "zn_sync::import::endnote::legacy_endnote_error_message",
+            "zn_sync::legacy_endnote_error_message (returns English sentence)",
+            &[],
+        ),
+        (
+            "zn_connector::fulltext::service::source_label",
+            "zn_connector::fulltext::service::source_label (returns English label)",
+            &[],
+        ),
+    ];
+
+    // Direct helper-crate path calls passed inside UI drawing sinks.
+    const UI_DRAWING_SINKS: &[&str] = &[
+        ".child(",
+        "button(",
+        "status_badge(",
+        "setting_row(",
+        "setting_row_block(",
+        "dialog_title(",
+        "dialog_description(",
+        "text_line(",
+        "note_line(",
+        "error_line(",
+        ".toast(",
+        "Tooltip::text(",
+        "aria_label(",
+    ];
+    const HELPER_CRATE_PREFIXES: &[&str] = &[
+        "zn_engine_ctl::",
+        "zn_tts::",
+        "zn_updater::",
+        "zn_services::",
+        "zn_chat_acp::",
+        "zn_chat_discovery::",
+        "zn_chat_broker::",
+        "zn_wasm_runtime::",
+        "zn_cite_runtime::",
+        "zn_doc_cite::",
+        "zn_http_fetch::",
+        "zn_plugin_sup::",
+        "zn_sync::",
+        "zn_search::",
+        "zn_connector::",
+        "zn_ops::",
+        "zn_pdf::",
+        "zn_ocr::",
+        "zn_speech::",
+        "zn_io::",
+        "zn_zport::",
+        "zn_bbt::",
+    ];
+
+    // Reviewed allowlist of helper-crate calls inside drawing sinks that return non-English data
+    // (icons, versions, schema-localized names, config paths, or enum IDs), NOT English UI prose.
+    const ALLOWED_SINK_HELPER_CALLS: &[(&str, &str)] = &[
+        // Version numbers / channel identifiers (data, not translatable prose).
+        ("zn_updater::updater::display_version", "app version number"),
+        ("zn_updater::updater::build_version", "app build version number"),
+        ("zn_updater::updater::installed_version", "installed version number"),
+        ("zn_updater::updater::current_platform", "platform identifier"),
+        // Schema-localized names (already driven by active locale).
+        ("zn_base::schema_l10n::", "already locale-aware schema localization"),
+        // Structured enum/constant values (not display prose).
+        ("zn_tts::ProviderKind::", "enum discriminant"),
+        ("zn_http_fetch::FullTextSource::", "enum discriminant"),
+        ("zn_services::WatchedFileAction::", "enum discriminant"),
+        ("zn_engine_ctl::", "non-prose config/command/prompt type"),
+        ("zn_wasm_runtime::host_ui::", "plugin-supplied UI node or tone"),
+        ("zn_wasm_runtime::UiIcon::", "icon name"),
+    ];
+
+    let mut findings = Vec::new();
+
+    // Pass 1: check every non-comment line for banned raw-English helper calls.
+    for (idx, line) in non_test.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        let code = trimmed.split("//").next().unwrap_or(trimmed);
+        for &(needle, rule, allowed_files) in BANNED_HELPER_TEXT_CALLS {
+            if allowed_files.contains(&rel_path) {
+                continue;
+            }
+            if code.contains(needle) {
+                findings.push((idx + 1, rule, trimmed.to_owned()));
+            }
+        }
+    }
+
+    // Pass 2: check UI drawing sinks for direct calls into helper crates that are not allowlisted.
+    for (idx, line) in non_test.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        let code = trimmed.split("//").next().unwrap_or(trimmed);
+        let has_sink = UI_DRAWING_SINKS.iter().any(|s| code.contains(s));
+        if !has_sink {
+            continue;
+        }
+        for &prefix in HELPER_CRATE_PREFIXES {
+            if let Some(pos) = code.find(prefix) {
+                let tail = &code[pos..];
+                let allowed = ALLOWED_SINK_HELPER_CALLS
+                    .iter()
+                    .any(|(allow_pat, _)| tail.starts_with(allow_pat));
+                if !allowed {
+                    findings.push((
+                        idx + 1,
+                        "unreviewed helper-crate call inside UI drawing sink",
+                        trimmed.to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+
+    findings
+}
+
+#[test]
+fn helper_crate_boundary_guard_catches_connector_notice_and_tts() {
+    // Prove the guard catches the exact pre-fix connector start notice (`zn-engine-ctl`)
+    // and Read Aloud provider/missing calls (`zn-tts`).
+    let pre_fix_overlays = r#"
+        div()
+            .child(notice.title())
+            .child(notice.description())
+    "#;
+    let overlay_hits = scan_helper_crate_ui_boundary("zn-ui-chrome/src/overlays.rs", pre_fix_overlays);
+    assert!(
+        overlay_hits
+            .iter()
+            .any(|(_, rule, _)| rule.contains("ConnectorSetupNotice::title")),
+        "expected guard to catch notice.title(), got {overlay_hits:?}"
+    );
+    assert!(
+        overlay_hits
+            .iter()
+            .any(|(_, rule, _)| rule.contains("ConnectorSetupNotice::description")),
+        "expected guard to catch notice.description(), got {overlay_hits:?}"
+    );
+
+    let pre_fix_tts = r#"
+        let label = kind.label();
+        let badge = match saved.missing(kind) {
+            Some(what) => status_badge(what, BadgeTone::Warning, theme),
+            None => status_badge("Ready", BadgeTone::Success, theme),
+        };
+    "#;
+    let tts_hits =
+        scan_helper_crate_ui_boundary("zn-ui-settings/src/read_aloud_section.rs", pre_fix_tts);
+    assert!(
+        tts_hits
+            .iter()
+            .any(|(_, rule, _)| rule.contains("ProviderKind::label")),
+        "expected guard to catch kind.label(), got {tts_hits:?}"
+    );
+    assert!(
+        tts_hits
+            .iter()
+            .any(|(_, rule, _)| rule.contains("ProviderSettings::missing")),
+        "expected guard to catch saved.missing(), got {tts_hits:?}"
+    );
+
+    let pre_fix_updater = r#"
+        let reason = zn_updater::update_install::manual_install_reason(&manifest);
+    "#;
+    let updater_hits =
+        scan_helper_crate_ui_boundary("zn-ui-settings/src/view.rs", pre_fix_updater);
+    assert!(
+        updater_hits
+            .iter()
+            .any(|(_, rule, _)| rule.contains("manual_install_reason")),
+        "expected guard to catch manual_install_reason(), got {updater_hits:?}"
+    );
+}
+
+#[test]
+fn helper_crate_ui_text_boundary_guard() {
+    let crates_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates dir");
+    let ui_crates = [
+        "zn-ui-chrome",
+        "zn-ui-settings",
+        "zn-ui-state",
+        "zn-ui-itempane",
+        "zn-ui-list",
+        "zn-gpui-app",
+        "zn-gpui-web",
+        "zn-ui-reader",
+        "zn-chat-ui",
+        "zn-ui-theme",
+    ];
+
+    fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    collect_rs(&p, out);
+                } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    out.push(p);
+                }
+            }
+        }
+    }
+
+    let mut violations = Vec::new();
+    for krate in ui_crates {
+        let mut files = Vec::new();
+        collect_rs(&crates_root.join(krate).join("src"), &mut files);
+        files.sort();
+        for file in files {
+            let rel = file
+                .strip_prefix(crates_root)
+                .unwrap_or(&file)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let Ok(src) = std::fs::read_to_string(&file) else {
+                continue;
+            };
+            for (line, rule, snippet) in scan_helper_crate_ui_boundary(&rel, &src) {
+                violations.push(format!("{rel}:{line} [{rule}]: {snippet}"));
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Found {} helper-crate UI text boundary violation(s):\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+}
+
+#[test]
+#[ignore]
+fn capture_first_start_and_notice_shots() {
+    let _reset = LocaleResetGuard::enter();
+    let out_dir = std::env::var("ZN_SHOT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/tmp/zinc-i18n-shots"));
+    std::fs::create_dir_all(&out_dir).expect("create out dir");
+
+    let text_system = gpui_platform::current_platform(true).text_system();
+    let mut cx = HeadlessAppContext::with_platform(
+        text_system,
+        Arc::new(ZincAssets::discover()),
+        || gpui_platform::current_headless_renderer(),
+    );
+    cx.update(|app| {
+        register_bundled_fonts(app);
+    });
+
+    let mut app_state = AppState::open(None, true).expect("open demo library");
+    app_state.theme_mode = ThemeMode::Light;
+    app_state.left_open = true;
+    app_state.right_open = true;
+    app_state.reload_items_sync();
+    // Seed a representative system voice so Settings > Read Aloud shows translated
+    // "System voices" and "English (US)" in both languages.
+    app_state.read_aloud_voices.voices = vec![zn_ui_state::read_aloud::Voice::new(
+        zn_ui_state::read_aloud::ProviderKind::System,
+        "en-us",
+        "English (America)",
+        "en-US",
+        "",
+    )];
+    app_state.read_aloud_voices.current = true;
+    app_state.read_aloud.voice = "system:en-us".to_owned();
+
+    let tokens = app_state.build_theme_tokens();
+    cx.update(|app| app.set_global(tokens));
+    let state = cx.update(|app| app.new(|_| app_state));
+
+    let state_for_view = state.clone();
+    let window = cx
+        .open_window(size(px(W), px(H)), move |_, app| {
+            app.new(|cx| ZincApp::new(state_for_view, cx))
+        })
+        .expect("open offscreen window");
+    let win: AnyWindowHandle = window.into();
+
+    for locale in ["zh-Hans", "ar"] {
+        // 1. First start (ActiveDialog::FirstRun)
+        cx.update(|app| {
+            state.update(app, |st, cx| {
+                st.select_tab(ActiveTab::Library, cx);
+                st.connector_setup_notice = None;
+                st.open_dialog = Some(ActiveDialog::FirstRun);
+                st.set_ui_locale(Some(locale.to_owned()), cx);
+            });
+        });
+        draw_and_save(
+            &mut cx,
+            win,
+            &out_dir.join(format!("{locale}_first_start.png")),
+        );
+
+        // 2. Start notice (Zinc Browser Connector not installed banner)
+        cx.update(|app| {
+            state.update(app, |st, cx| {
+                st.open_dialog = None;
+                st.connector_setup_notice = Some(zn_ui_state::ConnectorSetupNotice {
+                    word_missing: false,
+                    browser_missing: true,
+                    word_available: false,
+                    browser_available: true,
+                });
+                cx.notify();
+            });
+        });
+        draw_and_save(
+            &mut cx,
+            win,
+            &out_dir.join(format!("{locale}_start_notice.png")),
+        );
+
+        // 3. Settings > Read Aloud (verifies "System voices" and "English (US)" translated)
+        cx.update(|app| {
+            state.update(app, |st, cx| {
+                st.connector_setup_notice = None;
+                st.run_menu_action(MenuAction::OpenSettingsSection("read_aloud".into()), cx);
+            });
+        });
+        draw_and_save(
+            &mut cx,
+            win,
+            &out_dir.join(format!("{locale}_read_aloud_settings.png")),
+        );
+    }
 }

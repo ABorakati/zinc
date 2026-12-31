@@ -119,9 +119,14 @@ mod native {
 
     impl IndexReport {
         fn summary(&self) -> String {
-            format!(
-                "{} indexed · {} unavailable · {} password-protected · {} failed",
-                self.indexed, self.without_file, self.locked, self.failed,
+            zn_i18n::tf(
+                zn_i18n::MsgId::StateFulltextIndexSummary,
+                &[
+                    ("indexed", zn_i18n::Arg::Int(self.indexed as i64)),
+                    ("unavailable", zn_i18n::Arg::Int(self.without_file as i64)),
+                    ("locked", zn_i18n::Arg::Int(self.locked as i64)),
+                    ("failed", zn_i18n::Arg::Int(self.failed as i64)),
+                ],
             )
         }
     }

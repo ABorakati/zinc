@@ -837,10 +837,11 @@ impl Render for DocumentScannerDialog {
             );
         } else if let Some(ref preview) = self.preview {
             let unmatched_count = preview.unmatched_markers.len();
+            let kind_label = zn_ui_state::scan_document_kind_label(preview.kind);
             let summary_line = zn_ui_theme::tf(
                 zn_i18n::MsgId::DocScanClustersSummary,
                 &[
-                    ("name", zn_i18n::Arg::Text(preview.kind.label())),
+                    ("name", zn_i18n::Arg::Text(kind_label.as_str())),
                     ("clusters", zn_i18n::Arg::Int(preview.total_clusters as i64)),
                     ("matched", zn_i18n::Arg::Int(preview.matched_clusters as i64)),
                     ("unmatched", zn_i18n::Arg::Int(unmatched_count as i64)),

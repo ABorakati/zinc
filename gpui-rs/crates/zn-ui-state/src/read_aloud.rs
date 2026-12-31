@@ -11,7 +11,9 @@ use gpui::{AsyncApp, WeakEntity};
 use gpui::{App, Context, EntityId, Global};
 use serde::{Deserialize, Serialize};
 pub use zn_speech::{MathReading, Replacement, SpeechOptions};
-pub use zn_tts::{ProviderKind, ProviderSettings, Providers, SpeechEvent, Speaker, Voice};
+pub use zn_tts::{
+    MissingSetting, ProviderKind, ProviderSettings, Providers, SpeechEvent, Speaker, Voice,
+};
 
 use crate::AppState;
 
@@ -283,42 +285,103 @@ pub fn language_tag(voice: &Voice) -> String {
     out
 }
 
+/// Localized display label for a Read Aloud voice provider (`System voices` and
+/// `OpenAI-compatible server` are translated; third-party brand names stay as-is).
+pub fn provider_label(kind: ProviderKind) -> zn_i18n::SharedText {
+    match kind {
+        ProviderKind::System => zn_i18n::t(zn_i18n::MsgId::ReadAloudProviderSystem),
+        ProviderKind::Compatible => zn_i18n::t(zn_i18n::MsgId::ReadAloudProviderCompatible),
+        _ => zn_i18n::SharedText::Static(kind.label()),
+    }
+}
+
+/// Localized display sentence for a missing TTS provider configuration field.
+pub fn missing_setting_label(missing: zn_tts::MissingSetting) -> zn_i18n::SharedText {
+    match missing {
+        zn_tts::MissingSetting::ApiKey => zn_i18n::t(zn_i18n::MsgId::ReadAloudMissingApiKey),
+        zn_tts::MissingSetting::AzureRegion => {
+            zn_i18n::t(zn_i18n::MsgId::ReadAloudMissingAzureRegion)
+        }
+        zn_tts::MissingSetting::ServerAddress => {
+            zn_i18n::t(zn_i18n::MsgId::ReadAloudMissingServerAddress)
+        }
+    }
+}
+
 /// Language names for the voice menus.
-const LANGUAGES: &[(&str, &str)] = &[
-    ("af", "Afrikaans"), ("am", "Amharic"), ("ar", "Arabic"), ("as", "Assamese"),
-    ("az", "Azerbaijani"), ("be", "Belarusian"), ("bg", "Bulgarian"), ("bn", "Bengali"),
-    ("bs", "Bosnian"), ("ca", "Catalan"), ("cs", "Czech"), ("cy", "Welsh"), ("da", "Danish"),
-    ("de", "German"), ("el", "Greek"), ("en", "English"), ("es", "Spanish"), ("et", "Estonian"),
-    ("eu", "Basque"), ("fa", "Persian"), ("fi", "Finnish"), ("fil", "Filipino"),
-    ("fr", "French"), ("ga", "Irish"), ("gl", "Galician"), ("gu", "Gujarati"), ("he", "Hebrew"),
-    ("hi", "Hindi"), ("hr", "Croatian"), ("hu", "Hungarian"), ("hy", "Armenian"),
-    ("id", "Indonesian"), ("is", "Icelandic"), ("it", "Italian"), ("ja", "Japanese"),
-    ("jv", "Javanese"), ("ka", "Georgian"), ("kk", "Kazakh"), ("km", "Khmer"),
-    ("kn", "Kannada"), ("ko", "Korean"), ("lo", "Lao"), ("lt", "Lithuanian"),
-    ("lv", "Latvian"), ("mk", "Macedonian"), ("ml", "Malayalam"), ("mn", "Mongolian"),
-    ("mr", "Marathi"), ("ms", "Malay"), ("mt", "Maltese"), ("my", "Burmese"),
-    ("nb", "Norwegian"), ("ne", "Nepali"), ("nl", "Dutch"), ("no", "Norwegian"),
-    ("or", "Odia"), ("pa", "Punjabi"), ("pl", "Polish"), ("ps", "Pashto"),
-    ("pt", "Portuguese"), ("ro", "Romanian"), ("ru", "Russian"), ("si", "Sinhala"),
-    ("sk", "Slovak"), ("sl", "Slovenian"), ("so", "Somali"), ("sq", "Albanian"),
-    ("sr", "Serbian"), ("su", "Sundanese"), ("sv", "Swedish"), ("sw", "Swahili"),
-    ("ta", "Tamil"), ("te", "Telugu"), ("th", "Thai"), ("tr", "Turkish"), ("uk", "Ukrainian"),
-    ("ur", "Urdu"), ("uz", "Uzbek"), ("vi", "Vietnamese"), ("wuu", "Chinese, Wu"),
-    ("yue", "Cantonese"), ("zh", "Chinese"), ("zu", "Zulu"),
-];
+const LANGUAGES: &[(&str, zn_i18n::MsgId)] = {
+    use zn_i18n::MsgId;
+    &[
+        ("af", MsgId::ReadAloudLangAf), ("am", MsgId::ReadAloudLangAm),
+        ("ar", MsgId::ReadAloudLangAr), ("as", MsgId::ReadAloudLangAs),
+        ("az", MsgId::ReadAloudLangAz), ("be", MsgId::ReadAloudLangBe),
+        ("bg", MsgId::ReadAloudLangBg), ("bn", MsgId::ReadAloudLangBn),
+        ("bs", MsgId::ReadAloudLangBs), ("ca", MsgId::ReadAloudLangCa),
+        ("cs", MsgId::ReadAloudLangCs), ("cy", MsgId::ReadAloudLangCy),
+        ("da", MsgId::ReadAloudLangDa), ("de", MsgId::ReadAloudLangDe),
+        ("el", MsgId::ReadAloudLangEl), ("en", MsgId::ReadAloudLangEn),
+        ("es", MsgId::ReadAloudLangEs), ("et", MsgId::ReadAloudLangEt),
+        ("eu", MsgId::ReadAloudLangEu), ("fa", MsgId::ReadAloudLangFa),
+        ("fi", MsgId::ReadAloudLangFi), ("fil", MsgId::ReadAloudLangFil),
+        ("fr", MsgId::ReadAloudLangFr), ("ga", MsgId::ReadAloudLangGa),
+        ("gl", MsgId::ReadAloudLangGl), ("gu", MsgId::ReadAloudLangGu),
+        ("he", MsgId::ReadAloudLangHe), ("hi", MsgId::ReadAloudLangHi),
+        ("hr", MsgId::ReadAloudLangHr), ("hu", MsgId::ReadAloudLangHu),
+        ("hy", MsgId::ReadAloudLangHy), ("id", MsgId::ReadAloudLangId),
+        ("is", MsgId::ReadAloudLangIs), ("it", MsgId::ReadAloudLangIt),
+        ("ja", MsgId::ReadAloudLangJa), ("jv", MsgId::ReadAloudLangJv),
+        ("ka", MsgId::ReadAloudLangKa), ("kk", MsgId::ReadAloudLangKk),
+        ("km", MsgId::ReadAloudLangKm), ("kn", MsgId::ReadAloudLangKn),
+        ("ko", MsgId::ReadAloudLangKo), ("lo", MsgId::ReadAloudLangLo),
+        ("lt", MsgId::ReadAloudLangLt), ("lv", MsgId::ReadAloudLangLv),
+        ("mk", MsgId::ReadAloudLangMk), ("ml", MsgId::ReadAloudLangMl),
+        ("mn", MsgId::ReadAloudLangMn), ("mr", MsgId::ReadAloudLangMr),
+        ("ms", MsgId::ReadAloudLangMs), ("mt", MsgId::ReadAloudLangMt),
+        ("my", MsgId::ReadAloudLangMy), ("nb", MsgId::ReadAloudLangNb),
+        ("ne", MsgId::ReadAloudLangNe), ("nl", MsgId::ReadAloudLangNl),
+        ("no", MsgId::ReadAloudLangNb), ("or", MsgId::ReadAloudLangOr),
+        ("pa", MsgId::ReadAloudLangPa), ("pl", MsgId::ReadAloudLangPl),
+        ("ps", MsgId::ReadAloudLangPs), ("pt", MsgId::ReadAloudLangPt),
+        ("ro", MsgId::ReadAloudLangRo), ("ru", MsgId::ReadAloudLangRu),
+        ("si", MsgId::ReadAloudLangSi), ("sk", MsgId::ReadAloudLangSk),
+        ("sl", MsgId::ReadAloudLangSl), ("so", MsgId::ReadAloudLangSo),
+        ("sq", MsgId::ReadAloudLangSq), ("sr", MsgId::ReadAloudLangSr),
+        ("su", MsgId::ReadAloudLangSu), ("sv", MsgId::ReadAloudLangSv),
+        ("sw", MsgId::ReadAloudLangSw), ("ta", MsgId::ReadAloudLangTa),
+        ("te", MsgId::ReadAloudLangTe), ("th", MsgId::ReadAloudLangTh),
+        ("tr", MsgId::ReadAloudLangTr), ("uk", MsgId::ReadAloudLangUk),
+        ("ur", MsgId::ReadAloudLangUr), ("uz", MsgId::ReadAloudLangUz),
+        ("vi", MsgId::ReadAloudLangVi), ("wuu", MsgId::ReadAloudLangWuu),
+        ("yue", MsgId::ReadAloudLangYue), ("zh", MsgId::ReadAloudLangZh),
+        ("zu", MsgId::ReadAloudLangZu),
+    ]
+};
 
 /// Country and region names for the voice menus, where they differ from the code.
-const REGIONS: &[(&str, &str)] = &[
-    ("AE", "UAE"), ("AR", "Argentina"), ("AT", "Austria"), ("AU", "Australia"),
-    ("BE", "Belgium"), ("BR", "Brazil"), ("CA", "Canada"), ("CH", "Switzerland"),
-    ("CL", "Chile"), ("CN", "China"), ("CO", "Colombia"), ("DE", "Germany"), ("EG", "Egypt"),
-    ("ES", "Spain"), ("FR", "France"), ("GB", "UK"), ("HK", "Hong Kong"), ("IE", "Ireland"),
-    ("IN", "India"), ("IT", "Italy"), ("JP", "Japan"), ("KE", "Kenya"), ("KR", "Korea"),
-    ("MX", "Mexico"), ("MY", "Malaysia"), ("NG", "Nigeria"), ("NL", "Netherlands"),
-    ("NZ", "New Zealand"), ("PH", "Philippines"), ("PK", "Pakistan"), ("PT", "Portugal"),
-    ("SA", "Saudi Arabia"), ("SG", "Singapore"), ("TW", "Taiwan"), ("TZ", "Tanzania"),
-    ("US", "US"), ("ZA", "South Africa"),
-];
+const REGIONS: &[(&str, zn_i18n::MsgId)] = {
+    use zn_i18n::MsgId;
+    &[
+        ("AE", MsgId::ReadAloudRegionAe), ("AR", MsgId::ReadAloudRegionAr),
+        ("AT", MsgId::ReadAloudRegionAt), ("AU", MsgId::ReadAloudRegionAu),
+        ("BE", MsgId::ReadAloudRegionBe), ("BR", MsgId::ReadAloudRegionBr),
+        ("CA", MsgId::ReadAloudRegionCa), ("CH", MsgId::ReadAloudRegionCh),
+        ("CL", MsgId::ReadAloudRegionCl), ("CN", MsgId::ReadAloudRegionCn),
+        ("CO", MsgId::ReadAloudRegionCo), ("DE", MsgId::ReadAloudRegionDe),
+        ("EG", MsgId::ReadAloudRegionEg), ("ES", MsgId::ReadAloudRegionEs),
+        ("FR", MsgId::ReadAloudRegionFr), ("GB", MsgId::ReadAloudRegionGb),
+        ("HK", MsgId::ReadAloudRegionHk), ("IE", MsgId::ReadAloudRegionIe),
+        ("IN", MsgId::ReadAloudRegionIn), ("IT", MsgId::ReadAloudRegionIt),
+        ("JP", MsgId::ReadAloudRegionJp), ("KE", MsgId::ReadAloudRegionKe),
+        ("KR", MsgId::ReadAloudRegionKr), ("MX", MsgId::ReadAloudRegionMx),
+        ("MY", MsgId::ReadAloudRegionMy), ("NG", MsgId::ReadAloudRegionNg),
+        ("NL", MsgId::ReadAloudRegionNl), ("NZ", MsgId::ReadAloudRegionNz),
+        ("PH", MsgId::ReadAloudRegionPh), ("PK", MsgId::ReadAloudRegionPk),
+        ("PT", MsgId::ReadAloudRegionPt), ("SA", MsgId::ReadAloudRegionSa),
+        ("SG", MsgId::ReadAloudRegionSg), ("TW", MsgId::ReadAloudRegionTw),
+        ("TZ", MsgId::ReadAloudRegionTz), ("US", MsgId::ReadAloudRegionUs),
+        ("ZA", MsgId::ReadAloudRegionZa),
+    ]
+};
 
 /// How a language is named in the voice menus: "en-GB" is "English (UK)", and voices that do
 /// not say are under "Any language".
@@ -328,16 +391,27 @@ pub fn language_label(tag: &str) -> String {
     }
     let mut parts = tag.split('-');
     let code = parts.next().unwrap_or("");
-    let Some(name) = LANGUAGES.iter().find(|(c, _)| *c == code).map(|(_, n)| *n) else {
+    let Some(lang_id) = LANGUAGES.iter().find(|(c, _)| *c == code).map(|(_, id)| *id) else {
         return tag.to_owned();
     };
+    let name = zn_i18n::t(lang_id);
     let region = parts.find(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_uppercase()));
     match region {
         Some(r) => {
-            let place = REGIONS.iter().find(|(c, _)| *c == r).map_or(r, |(_, n)| *n);
-            format!("{name} ({place})")
+            let place = REGIONS
+                .iter()
+                .find(|(c, _)| *c == r)
+                .map(|(_, id)| zn_i18n::t(*id));
+            let place_str = place.as_deref().unwrap_or(r);
+            zn_i18n::tf(
+                zn_i18n::MsgId::ReadAloudLangWithRegion,
+                &[
+                    ("language", zn_i18n::Arg::Text(&name)),
+                    ("region", zn_i18n::Arg::Text(place_str)),
+                ],
+            )
         }
-        None => name.to_owned(),
+        None => name.to_string(),
     }
 }
 
@@ -432,7 +506,7 @@ impl AppState {
             return voice_label(&v);
         }
         match zn_tts::split_voice_id(&id) {
-            Some((kind, voice)) => format!("{voice} ({})", kind.label()),
+            Some((kind, voice)) => format!("{voice} ({})", provider_label(kind)),
             None => id,
         }
     }

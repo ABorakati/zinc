@@ -6,6 +6,46 @@ use std::path::PathBuf;
 
 use zn_base::error::{CoreError, CoreResult};
 
+/// Structured reason why this copy cannot install an update itself and must be updated by hand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManualInstallReason {
+    UnsupportedBuild,
+    NotAppImage,
+    AppImageMissing(String),
+    AppImageDirReadOnly(String),
+    NotMacAppBundle,
+    MacAppTranslocated,
+    MacAppReadOnly(String),
+}
+
+impl ManualInstallReason {
+    pub fn english_message(&self) -> String {
+        match self {
+            Self::UnsupportedBuild => {
+                "Automatic updates are not available for this build of Zinc.".to_owned()
+            }
+            Self::NotAppImage => {
+                "This Zinc is not running from an AppImage, so it cannot replace itself. Download the new AppImage from the release page.".to_owned()
+            }
+            Self::AppImageMissing(path) => format!(
+                "The AppImage {path} is not there any more, so Zinc cannot replace it. Download the new AppImage by hand."
+            ),
+            Self::AppImageDirReadOnly(dir) => format!(
+                "Zinc cannot write to {dir}, so it cannot replace its AppImage. Download the new AppImage and replace the old file by hand."
+            ),
+            Self::NotMacAppBundle => {
+                "This Zinc is not running from Zinc.app, so it cannot replace itself. Download the new disk image from the release page.".to_owned()
+            }
+            Self::MacAppTranslocated => {
+                "macOS runs this Zinc from a temporary read-only copy, so it cannot replace itself. Move Zinc to Applications and open it from there.".to_owned()
+            }
+            Self::MacAppReadOnly(dir) => format!(
+                "Zinc cannot write to {dir}, so it cannot replace Zinc.app. Download the new disk image and drag Zinc to Applications by hand."
+            ),
+        }
+    }
+}
+
 /// One platform's way of putting a verified download in place. Errors are sentences for the
 /// person.
 pub trait SelfReplace {
@@ -13,8 +53,16 @@ pub trait SelfReplace {
     fn download_dir(&self) -> Option<&str> {
         None
     }
+    /// Structured reason if this copy cannot replace itself.
+    fn manual_reason_kind(&self) -> Option<ManualInstallReason> {
+        None
+    }
     /// `None` if this copy can replace itself; `Some(reason)` otherwise.
-    fn manual_reason(&self) -> Option<String>;
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn manual_reason(&self) -> Option<String> {
+        self.manual_reason_kind()
+            .map(|r| r.english_message())
+    }
     /// After the download is verified and before the app closes: make it runnable or unpack it.
     fn prepare(&self, file: &str, sha256: &str) -> Result<(), String>;
     /// Synchronous apply in the exit path.
@@ -232,18 +280,12 @@ impl<O: ReplaceOps> SelfReplace for AppImageReplace<O> {
     fn download_dir(&self) -> Option<&str> {
         Some(&self.dir)
     }
-    fn manual_reason(&self) -> Option<String> {
+    fn manual_reason_kind(&self) -> Option<ManualInstallReason> {
         if !self.ops.exists(&self.appimage) {
-            return Some(format!(
-                "The AppImage {} is not there any more, so Zinc cannot replace it. Download the new AppImage by hand.",
-                self.appimage
-            ));
+            return Some(ManualInstallReason::AppImageMissing(self.appimage.clone()));
         }
         if !self.ops.can_write(&self.dir) {
-            return Some(format!(
-                "Zinc cannot write to {}, so it cannot replace its AppImage. Download the new AppImage and replace the old file by hand.",
-                self.dir
-            ));
+            return Some(ManualInstallReason::AppImageDirReadOnly(self.dir.clone()));
         }
         None
     }
@@ -322,15 +364,13 @@ impl<O: ReplaceOps> MacAppReplace<O> {
 }
 
 impl<O: ReplaceOps> SelfReplace for MacAppReplace<O> {
-    fn manual_reason(&self) -> Option<String> {
+    fn manual_reason_kind(&self) -> Option<ManualInstallReason> {
         if self.app.contains("/AppTranslocation/") {
-            return Some("macOS runs this Zinc from a temporary read-only copy, so it cannot replace itself. Move Zinc to Applications and open it from there.".into());
+            return Some(ManualInstallReason::MacAppTranslocated);
         }
         let parent = parent_dir(&self.app);
         if !self.ops.can_write(&parent) || !self.ops.can_write(&self.app) {
-            return Some(format!(
-                "Zinc cannot write to {parent}, so it cannot replace Zinc.app. Download the new disk image and drag Zinc to Applications by hand."
-            ));
+            return Some(ManualInstallReason::MacAppReadOnly(parent));
         }
         None
     }
@@ -403,18 +443,18 @@ impl<O: ReplaceOps> SelfReplace for MacAppReplace<O> {
 
 /// A copy that can only be updated by hand; `manual_reason` explains why.
 struct ManualReplace {
-    reason: String,
+    reason: ManualInstallReason,
 }
 
 impl SelfReplace for ManualReplace {
-    fn manual_reason(&self) -> Option<String> {
+    fn manual_reason_kind(&self) -> Option<ManualInstallReason> {
         Some(self.reason.clone())
     }
     fn prepare(&self, _file: &str, _sha256: &str) -> Result<(), String> {
-        Err(self.reason.clone())
+        Err(self.reason.english_message())
     }
     fn apply(&self, _file: &str, _relaunch: bool, _pid: u32) -> Result<(), String> {
-        Err(self.reason.clone())
+        Err(self.reason.english_message())
     }
 }
 
@@ -426,10 +466,8 @@ pub fn detect_self_replace(
     env: &BTreeMap<String, String>,
     exec_path: Option<&str>,
 ) -> Option<Box<dyn SelfReplace>> {
-    let manual = |reason: &str| -> Option<Box<dyn SelfReplace>> {
-        Some(Box::new(ManualReplace {
-            reason: reason.to_owned(),
-        }))
+    let manual = |reason: ManualInstallReason| -> Option<Box<dyn SelfReplace>> {
+        Some(Box::new(ManualReplace { reason }))
     };
     match platform {
         "linux-x64" => match env.get("APPIMAGE").filter(|s| !s.is_empty()) {
@@ -438,9 +476,7 @@ pub fn detect_self_replace(
                 env.clone(),
                 NativeReplaceOps,
             ))),
-            None => manual(
-                "This Zinc is not running from an AppImage, so it cannot replace itself. Download the new AppImage from the release page.",
-            ),
+            None => manual(ManualInstallReason::NotAppImage),
         },
         "darwin-arm64" | "darwin-x64" => {
             let app = exec_path
@@ -454,9 +490,7 @@ pub fn detect_self_replace(
                     updates_dir,
                     NativeReplaceOps,
                 ))),
-                None => manual(
-                    "This Zinc is not running from Zinc.app, so it cannot replace itself. Download the new disk image from the release page.",
-                ),
+                None => manual(ManualInstallReason::NotMacAppBundle),
             }
         }
         _ => None,

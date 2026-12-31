@@ -6390,7 +6390,7 @@ impl ZincApp {
                     ));
                 }
                 if let Some(ref hk) = self.global_hotkey {
-                    let status_text = hk.status().summary();
+                    let status_text = hk.status().display_summary();
                     if self.state.read(cx).universal_hotkey_status != status_text {
                         self.state
                             .update(cx, |s, cx| s.set_universal_hotkey_status(status_text, cx));
@@ -6405,9 +6405,10 @@ impl ZincApp {
                 if self.global_hotkey.is_some() {
                     self.stop_global_hotkey();
                 }
-                if self.state.read(cx).universal_hotkey_status != "Disabled" {
+                let disabled = zn_i18n::t(zn_i18n::MsgId::FirstRunBadgeDisabled).to_string();
+                if self.state.read(cx).universal_hotkey_status != disabled {
                     self.state.update(cx, |s, cx| {
-                        s.set_universal_hotkey_status("Disabled".into(), cx)
+                        s.set_universal_hotkey_status(disabled, cx)
                     });
                 }
             }

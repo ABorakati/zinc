@@ -32,13 +32,152 @@ use crate::types::{
 };
 
 // The editor catalogue, re-exported so the UI crate needs no direct `zn-search` dependency.
+// Display-label helpers are wrapped below to translate via `zn-i18n` / `zn_base::schema_l10n`
+// without making `zn-search` depend on `zn-i18n`.
 pub use zn_search::searches::catalogue::{
-    base_fields, field_kind, field_label, file_types, item_types, more_fields, operator_label,
-    operators_for, parse_period, period_value, value_placeholder, FieldDef, FILE_TYPES,
-    PERIOD_UNITS,
+    base_fields, field_kind, more_fields, operators_for, parse_period, period_value, FieldDef,
+    FILE_TYPES, PERIOD_UNITS,
 };
 pub use zn_search::searches::eval::FieldKind;
 pub use zn_search::searches::types::{ConditionGroup, ConditionNode, Operator, SearchResultLevel};
+
+/// Localized display label for an Advanced Search field (base fields via `zn-i18n`,
+/// schema fields via `zn_base::schema_l10n`). Byte-identical to `zn_search` in English.
+pub fn field_label(field: &str) -> String {
+    use zn_i18n::MsgId;
+    let base_id = match field {
+        f if f.eq_ignore_ascii_case("title") => Some(MsgId::ColTitle),
+        f if f.eq_ignore_ascii_case("creator") => Some(MsgId::ColCreator),
+        f if f.eq_ignore_ascii_case("year") => Some(MsgId::ColYear),
+        f if f.eq_ignore_ascii_case("date") => Some(MsgId::ColDate),
+        f if f.eq_ignore_ascii_case("dateAdded") => Some(MsgId::ColDateAdded),
+        f if f.eq_ignore_ascii_case("dateModified") => Some(MsgId::ColDateModified),
+        f if f.eq_ignore_ascii_case("publicationTitle") => Some(MsgId::ColPublication),
+        f if f.eq_ignore_ascii_case("itemType") => Some(MsgId::ColItemType),
+        f if f.eq_ignore_ascii_case("tag") => Some(MsgId::AdvSearchFieldTag),
+        f if f.eq_ignore_ascii_case("collection") => Some(MsgId::ChromeColStyleDefaultName),
+        f if f.eq_ignore_ascii_case("note") => Some(MsgId::ListChildNote),
+        f if f.eq_ignore_ascii_case("attachmentFileType") => Some(MsgId::AdvSearchFieldAttachFileType),
+        f if f.eq_ignore_ascii_case("fulltextContent") => Some(MsgId::AdvSearchFieldAttachContent),
+        f if f.eq_ignore_ascii_case("anyField") => Some(MsgId::AdvSearchFieldAllFieldsTags),
+        f if f.eq_ignore_ascii_case("annotationType") => Some(MsgId::AdvSearchFieldAnnotType),
+        f if f.eq_ignore_ascii_case("annotationColor") => Some(MsgId::AdvSearchFieldAnnotColor),
+        f if f.eq_ignore_ascii_case("annotationAuthor") => Some(MsgId::AdvSearchFieldAnnotAuthor),
+        f if f.eq_ignore_ascii_case("attachmentStorageType") => Some(MsgId::AdvSearchFieldAttachStorageType),
+        f if f.eq_ignore_ascii_case("attachmentLastRead") => Some(MsgId::AdvSearchFieldAttachLastRead),
+        f if f.eq_ignore_ascii_case("annotationCount") => Some(MsgId::AdvSearchFieldAnnotCount),
+        f if f.eq_ignore_ascii_case("attachmentCount") => Some(MsgId::AdvSearchFieldAttachCount),
+        f if f.eq_ignore_ascii_case("noteCount") => Some(MsgId::AdvSearchFieldNoteCount),
+        f if f.eq_ignore_ascii_case("tagCount") => Some(MsgId::AdvSearchFieldTagCount),
+        _ => None,
+    };
+    if let Some(id) = base_id {
+        return zn_i18n::t(id).to_string();
+    }
+    let en = zn_search::searches::catalogue::field_label(field);
+    let loc = zn_i18n::active_locale();
+    if loc == zn_i18n::ENGLISH_LOCALE {
+        return en;
+    }
+    if loc.as_str().starts_with("qps-") {
+        return zn_i18n::pseudolocalize(&en, zn_i18n::is_rtl());
+    }
+    let localized = zn_base::schema_l10n::field_label(loc.as_str(), field);
+    if localized != field {
+        localized.to_owned()
+    } else {
+        en
+    }
+}
+
+/// Localized display label for an Advanced Search operator.
+pub fn operator_label(op: &str) -> zn_i18n::SharedText {
+    use zn_i18n::MsgId;
+    zn_i18n::t(match op {
+        "is" => MsgId::AdvSearchOpIs,
+        "isNot" => MsgId::AdvSearchOpIsNot,
+        "contains" => MsgId::AdvSearchOpContains,
+        "doesNotContain" => MsgId::AdvSearchOpDoesNotContain,
+        "beginsWith" | "startsWith" => MsgId::AdvSearchOpBeginsWith,
+        "isBefore" | "lessThan" => MsgId::AdvSearchOpIsBefore,
+        "isAfter" | "greaterThan" => MsgId::AdvSearchOpIsAfter,
+        "isInTheLast" => MsgId::AdvSearchOpIsInTheLast,
+        "isEmpty" => MsgId::AdvSearchOpIsEmpty,
+        "isNotEmpty" => MsgId::AdvSearchOpIsNotEmpty,
+        "isGreaterThan" => MsgId::AdvSearchOpIsGreaterThan,
+        "isLessThan" => MsgId::AdvSearchOpIsLessThan,
+        _ => MsgId::AdvSearchOpContains,
+    })
+}
+
+/// Localized value placeholder for an Advanced Search condition input.
+pub fn value_placeholder(kind: FieldKind, operator: Operator) -> zn_i18n::SharedText {
+    use zn_i18n::{MsgId, SharedText};
+    if operator.is_valueless() {
+        return SharedText::Static("");
+    }
+    if operator == Operator::IsInTheLast {
+        return zn_i18n::t(MsgId::AdvSearchPhInTheLast);
+    }
+    match kind {
+        FieldKind::ItemType => zn_i18n::t(MsgId::AdvSearchPhItemType),
+        FieldKind::Collection => zn_i18n::t(MsgId::AdvSearchPhCollection),
+        FieldKind::FileType => zn_i18n::t(MsgId::AdvSearchPhFileType),
+        FieldKind::AnnotationType => zn_i18n::t(MsgId::AdvSearchPhAnnotType),
+        FieldKind::AnnotationColor => SharedText::Static("#ffd400"),
+        FieldKind::AnnotationAuthor => zn_i18n::t(MsgId::AdvSearchPhAnnotAuthor),
+        FieldKind::AttachmentStorageType => zn_i18n::t(MsgId::AdvSearchPhStorageType),
+        FieldKind::Date | FieldKind::Datetime | FieldKind::AttachmentLastRead => {
+            SharedText::Static("YYYY-MM-DD")
+        }
+        FieldKind::Year => SharedText::Static("2020"),
+        FieldKind::Count => SharedText::Static("0"),
+        FieldKind::Note | FieldKind::Fulltext => zn_i18n::t(MsgId::AdvSearchPhFulltext),
+        FieldKind::Tag => zn_i18n::t(MsgId::AdvSearchPhTag),
+        _ => zn_i18n::t(MsgId::AdvSearchMatchValuePh),
+    }
+}
+
+/// Localized `(id, label)` list of item types for the Advanced Search picker.
+pub fn item_types() -> Vec<(String, String)> {
+    zn_search::searches::catalogue::item_types()
+        .into_iter()
+        .map(|(id, _)| {
+            let label = zn_ui_theme::localized_item_type_label(&id).to_string();
+            (id, label)
+        })
+        .collect()
+}
+
+/// Localized `(id, label)` list of attachment file types for the Advanced Search picker.
+pub fn file_types() -> Vec<(&'static str, zn_i18n::SharedText)> {
+    use zn_i18n::{MsgId, SharedText};
+    zn_search::searches::catalogue::file_types()
+        .iter()
+        .map(|&(id, fallback)| {
+            let label = match id {
+                "image" => zn_i18n::t(MsgId::AdvSearchAnnotImage),
+                "snapshot" => zn_i18n::t(MsgId::AdvSearchFileSnapshot),
+                "audio" => zn_i18n::t(MsgId::AdvSearchFileAudio),
+                "video" => zn_i18n::t(MsgId::AdvSearchFileVideo),
+                "document" => zn_i18n::t(MsgId::AdvSearchFileDocument),
+                _ => SharedText::Static(fallback),
+            };
+            (id, label)
+        })
+        .collect()
+}
+
+/// Localized chip label for an `isInTheLast` period unit (`days`, `weeks`, `months`, `years`).
+pub fn period_unit_chip_label(unit: &str) -> zn_i18n::SharedText {
+    use zn_i18n::MsgId;
+    zn_i18n::t(match unit {
+        "days" => MsgId::AdvSearchUnitDaysChip,
+        "weeks" => MsgId::AdvSearchUnitWeeksChip,
+        "years" => MsgId::AdvSearchUnitYearsChip,
+        _ => MsgId::AdvSearchUnitMonthsChip,
+    })
+}
 
 /// What the Advanced Search window shows while its conditions change.
 #[derive(Debug, Clone, Default)]
@@ -669,13 +808,16 @@ pub fn format_condition_summary(
 
     if canonical == Some(Operator::IsInTheLast) {
         let (n, unit) = parse_period(trimmed);
-        let display_unit = if n == "1" {
-            unit.strip_suffix('s').unwrap_or(unit)
-        } else {
-            unit
-        };
         if !n.is_empty() {
-            return format!("{field_lbl} {op_lbl} {n} {display_unit}");
+            let count = n.parse::<i64>().unwrap_or(2);
+            let period_id = match unit {
+                "days" => zn_i18n::MsgId::AdvSearchPeriodDays,
+                "weeks" => zn_i18n::MsgId::AdvSearchPeriodWeeks,
+                "years" => zn_i18n::MsgId::AdvSearchPeriodYears,
+                _ => zn_i18n::MsgId::AdvSearchPeriodMonths,
+            };
+            let period = zn_i18n::tp(period_id, count, &[("count", zn_i18n::Arg::Ltr(&n))]);
+            return format!("{field_lbl} {op_lbl} {period}");
         }
     }
 
@@ -698,10 +840,11 @@ pub fn format_condition_summary(
             format!("{field_lbl} {op_lbl} {lbl}")
         }
         FieldKind::FileType => {
-            let lbl = file_types()
+            let types = file_types();
+            let lbl = types
                 .iter()
                 .find(|(id, _)| *id == trimmed)
-                .map(|(_, l)| *l)
+                .map(|(_, l)| l.as_str())
                 .unwrap_or(trimmed);
             format!("{field_lbl} {op_lbl} {lbl}")
         }
