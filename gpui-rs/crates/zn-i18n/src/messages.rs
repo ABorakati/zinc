@@ -4641,6 +4641,18 @@ define_messages! {
     CiteFmtScannable => { key: "cite.fmt.scannable", en: "Scannable" },
     StateWebSyncErrReadKey => { key: "state.web_sync.err.read_key", en: "Could not read your Zotero API key" },
     StateWebSyncErrUnlockKeychain => { key: "state.web_sync.err.unlock_keychain", en: "Unlock the keychain, or enter the key again in Settings, under Sync." },
+    // AI Chat: reading answers aloud, page pictures and the model for them.
+    ChatVoiceSameAsReadAloud => { key: "chat.voice.same_as_read_aloud", en: "Same as Read Aloud" },
+    ChatVoiceSystem => { key: "chat.voice.system", en: "System voice" },
+    ChatVoiceMyServer => { key: "chat.voice.my_server", en: "My server" },
+    ChatVoiceHeading => { key: "chat.voice.heading", en: "Voice for reading answers aloud" },
+    ChatVoiceServerHint => { key: "chat.voice.server_hint", en: "Set up an OpenAI-compatible server in Settings › Read Aloud." },
+    ChatAnswerPause => { key: "chat.answer.pause", en: "Pause" },
+    ChatAnswerResume => { key: "chat.answer.resume", en: "Resume" },
+    AppChatNoVoice => { key: "app.chat.answer.no_voice", en: "No voice yet. Set one up in Settings › Read Aloud." },
+    AppChatNoSystemVoice => { key: "app.chat.answer.no_system_voice", en: "This computer has no system voice." },
+    AppChatServerNoVoice => { key: "app.chat.answer.server_no_voice", en: "Your server has no voice yet. Add one in Settings › Read Aloud." },
+    AppChatNothingToRead => { key: "app.chat.answer.nothing", en: "There is nothing to read in this answer." },
 }
 
 /// Lookup a [`MsgId`] from its JSON string key (used only when compiling a language pack,

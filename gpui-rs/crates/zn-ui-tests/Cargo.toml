@@ -28,6 +28,7 @@ zn-gpui-workspace-hack = { version = "0.1", path = "../zn-gpui-workspace-hack" }
 
 [dev-dependencies]
 zn-gpui-app = { path = "../zn-gpui-app", features = ["test-support"] }
+zn-chat-ui = { path = "../zn-chat-ui" }
 hayro.workspace = true
 ureq.workspace = true
 tiny_http.workspace = true

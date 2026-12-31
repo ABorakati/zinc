@@ -4684,6 +4684,17 @@
     "cite.fmt.bibliography": "Bibliography",
     "cite.fmt.scannable": "Scannable",
     "state.web_sync.err.read_key": "Could not read your Zotero API key",
-    "state.web_sync.err.unlock_keychain": "Unlock the keychain, or enter the key again in Settings, under Sync."
+    "state.web_sync.err.unlock_keychain": "Unlock the keychain, or enter the key again in Settings, under Sync.",
+    "chat.voice.same_as_read_aloud": "Same as Read Aloud",
+    "chat.voice.system": "System voice",
+    "chat.voice.my_server": "My server",
+    "chat.voice.heading": "Voice for reading answers aloud",
+    "chat.voice.server_hint": "Set up an OpenAI-compatible server in Settings › Read Aloud.",
+    "chat.answer.pause": "Pause",
+    "chat.answer.resume": "Resume",
+    "app.chat.answer.no_voice": "No voice yet. Set one up in Settings › Read Aloud.",
+    "app.chat.answer.no_system_voice": "This computer has no system voice.",
+    "app.chat.answer.server_no_voice": "Your server has no voice yet. Add one in Settings › Read Aloud.",
+    "app.chat.answer.nothing": "There is nothing to read in this answer."
   }
 }

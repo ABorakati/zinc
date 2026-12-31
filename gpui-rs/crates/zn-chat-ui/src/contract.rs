@@ -2036,6 +2036,66 @@ pub enum ChatSidebarEvent {
         expected_version: String,
     },
     CloseSidebar,
+    /// Read the answer `message_id` aloud. The app speaks it, not the controller.
+    ReadAnswer {
+        message_id: String,
+    },
+    PauseAnswer,
+    ResumeAnswer,
+    StopAnswer,
+    /// The voice for reading answers, chosen in the chat's settings.
+    SetAnswerVoice {
+        voice: AnswerVoice,
+    },
+}
+
+/// The voice that reads answers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AnswerVoice {
+    /// The voice chosen in Settings > Read Aloud.
+    #[default]
+    ReadAloud,
+    /// The computer's own voice.
+    System,
+    /// The user's OpenAI-compatible server, as set up in Settings > Read Aloud.
+    Server,
+}
+
+impl AnswerVoice {
+    pub const ALL: [Self; 3] = [Self::ReadAloud, Self::System, Self::Server];
+
+    /// The value kept in the settings file.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::ReadAloud => "",
+            Self::System => "system",
+            Self::Server => "server",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Self {
+        Self::ALL.into_iter().find(|v| v.id() == id).unwrap_or_default()
+    }
+
+    pub fn label(self) -> String {
+        use zn_i18n::MsgId;
+        zn_i18n::t(match self {
+            Self::ReadAloud => MsgId::ChatVoiceSameAsReadAloud,
+            Self::System => MsgId::ChatVoiceSystem,
+            Self::Server => MsgId::ChatVoiceMyServer,
+        })
+        .to_string()
+    }
+}
+
+/// What the reading of one answer is doing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnswerSpeech {
+    Playing,
+    Paused,
+    /// It stopped, with why in plain words.
+    Failed(String),
 }
 
 /// Sequenced event envelope delivered from the sidebar UI to the chat controller.

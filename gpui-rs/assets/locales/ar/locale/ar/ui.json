@@ -5121,6 +5121,17 @@
     "cite.fmt.bibliography": "قائمة المراجع",
     "cite.fmt.scannable": "قابل للمسح",
     "state.web_sync.err.read_key": "تعذرت قراءة مفتاح Zotero API الخاص بك",
-    "state.web_sync.err.unlock_keychain": "افتح سلسلة المفاتيح، أو أعد إدخال المفتاح في الإعدادات ضمن المزامنة."
+    "state.web_sync.err.unlock_keychain": "افتح سلسلة المفاتيح، أو أعد إدخال المفتاح في الإعدادات ضمن المزامنة.",
+    "chat.voice.same_as_read_aloud": "مثل القراءة بصوت عالٍ",
+    "chat.voice.system": "صوت النظام",
+    "chat.voice.my_server": "خادمي",
+    "chat.voice.heading": "صوت قراءة الإجابات",
+    "chat.voice.server_hint": "أعِدّ خادمًا متوافقًا مع OpenAI في الإعدادات › القراءة بصوت عالٍ.",
+    "chat.answer.pause": "إيقاف مؤقت",
+    "chat.answer.resume": "استئناف",
+    "app.chat.answer.no_voice": "لا يوجد صوت بعد. أعِدّ صوتًا في الإعدادات › القراءة بصوت عالٍ.",
+    "app.chat.answer.no_system_voice": "لا يوجد صوت نظام على هذا الحاسوب.",
+    "app.chat.answer.server_no_voice": "لا يوجد صوت على خادمك بعد. أضف صوتًا في الإعدادات › القراءة بصوت عالٍ.",
+    "app.chat.answer.nothing": "لا يوجد ما يُقرأ في هذه الإجابة."
   }
 }

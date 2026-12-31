@@ -66,6 +66,7 @@ use crate::config_menu::{
     Face, Host, OpenMenu, OptionMenu, Row, assistant_icon, current_label, dropdown, row_menus,
 };
 use crate::contract::{
+    AnswerSpeech, AnswerVoice,
     ActiveTurnState, AddonSetupPhase, AddonSetupView, AgentAuthStatus, AgentConnectionState,
     AgentDescriptor, CatalogEntryState, CatalogEntryView, CatalogView, ChatControllerEnvelope,
     ChatLimits, ChatMessageSpec, ChatPolicyError, ChatQuoteItem, ChatRole, ChatScopeMode,
@@ -605,6 +606,10 @@ pub struct ChatSidebarView {
     selection: Entity<Selection>,
     /// The message just copied by its button, until the "Copied" mark goes.
     copied: Option<(SharedString, Task<()>)>,
+    /// The answer being read aloud, as the app says.
+    speaking: Option<(SharedString, AnswerSpeech)>,
+    /// The voice for answers, and whether the user's server is set up for speech.
+    answer_voice: (AnswerVoice, bool),
     /// The composer's caret and text at the last Escape: another one without a change between
     /// them moves the focus to the pane.
     escape_armed: Option<(std::ops::Range<usize>, String)>,
@@ -774,6 +779,8 @@ impl ChatSidebarView {
             row_focus: Vec::new(),
             selection,
             copied: None,
+            speaking: None,
+            answer_voice: (AnswerVoice::default(), false),
             escape_armed: None,
             context: crate::contract::ChatContextSnapshot::default(),
             trusted_citations: Arc::new(TrustedCitations::empty()),
@@ -1861,6 +1868,50 @@ impl ChatSidebarView {
     pub fn drain_events(&self) -> Vec<ChatControllerEnvelope> {
         let mut guard = self.queued_events.lock().unwrap_or_else(|p| p.into_inner());
         std::mem::take(&mut *guard)
+    }
+
+    /// Shows which answer is being read aloud.
+    pub fn set_answer_speech(
+        &mut self,
+        speaking: Option<(&str, AnswerSpeech)>,
+        cx: &mut Context<Self>,
+    ) {
+        let next = speaking.map(|(id, state)| (SharedString::from(id.to_owned()), state));
+        if self.speaking != next {
+            self.speaking = next;
+            cx.notify();
+        }
+    }
+
+    /// The answer being read aloud.
+    pub fn answer_speech(&self) -> Option<(&str, &AnswerSpeech)> {
+        self.speaking.as_ref().map(|(id, state)| (id.as_ref(), state))
+    }
+
+    /// Shows the chosen voice for answers; `server_ready` says whether the user's speech server
+    /// is set up in Settings.
+    pub fn set_answer_voice(
+        &mut self,
+        voice: AnswerVoice,
+        server_ready: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.answer_voice != (voice, server_ready) {
+            self.answer_voice = (voice, server_ready);
+            cx.notify();
+        }
+    }
+
+    /// Whether the transcript holds the message `id`.
+    pub fn has_message(&self, id: &str) -> bool {
+        self.message_index.contains_key(id)
+    }
+
+    /// The finished answer `id` as text for a voice, `None` when it is not in the chat.
+    pub fn spoken_answer(&self, id: &str, options: &zn_speech::SpeechOptions) -> Option<Vec<String>> {
+        let row = self.messages.get(*self.message_index.get(id)?)?;
+        matches!(row.role, ChatRole::Assistant)
+            .then(|| crate::speech::spoken_answer(&row.parsed, options))
     }
 
     /// Surfaces an explicit host error banner when applying a snapshot fails.
@@ -5737,6 +5788,8 @@ impl ChatSidebarView {
             body = body.child(opts_box);
         }
 
+        body = body.child(self.render_answer_voice(cx));
+
         if let Some(summary) = custom_summary {
             body = body.child(
                 div()
@@ -5877,6 +5930,60 @@ impl ChatSidebarView {
                     ))
                     .child(sb),
             )
+    }
+
+    /// "Voice for answers" in the chat's settings.
+    fn render_answer_voice(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
+        let text_xs = theme.text_size(TextSize::Xs);
+        let (chosen, server_ready) = self.answer_voice;
+        let mut choices = div().flex().flex_row().flex_wrap().gap(px(4.));
+        for voice in AnswerVoice::ALL {
+            let weak = cx.entity().downgrade();
+            choices = choices.child(
+                div()
+                    .debug_selector(move || format!("answer-voice-{}", voice.id()))
+                    .child(
+                        Button::new(
+                            SharedString::from(format!("answer-voice-{}", voice.id())),
+                            voice.label(),
+                        )
+                        .variant(if chosen == voice {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Ghost
+                        })
+                        .size(ControlSize::Sm)
+                        .on_click(move |_, _, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.emit_event(ChatSidebarEvent::SetAnswerVoice { voice });
+                                cx.notify();
+                            });
+                        }),
+                    ),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .text_size(text_xs)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(colors.fg_muted)
+                    .child(zn_ui_theme::tr(zn_i18n::MsgId::ChatVoiceHeading)),
+            )
+            .child(choices)
+            .when(chosen == AnswerVoice::Server && !server_ready, |el| {
+                el.child(
+                    div()
+                        .text_size(text_xs)
+                        .text_color(colors.warning)
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::ChatVoiceServerHint)),
+                )
+            })
     }
 
     /// A line of Zinc's own, such as a question and its answer.
@@ -6119,6 +6226,8 @@ impl ChatSidebarView {
         // Drawn always, so that Tab reaches it; seen on hover, or while the message or the
         // button has the focus.
         let show = copied || focus.contains_focused(window, cx);
+        let copy_view = view.clone();
+        let copy_id = id.clone();
         let button = Button::new(
             SharedString::from(format!("copy-{id}")),
             zn_ui_theme::tr(if copied {
@@ -6135,21 +6244,99 @@ impl ChatSidebarView {
             IconName::Copy
         })
         .on_click(move |_, _, cx| {
-            let _ = view.update(cx, |this, cx| this.copy_message(&id, cx));
+            let _ = copy_view.update(cx, |this, cx| this.copy_message(&copy_id, cx));
         });
         let own = matches!(row.role, ChatRole::User);
+        let speech = matches!(row.role, ChatRole::Assistant)
+            .then(|| self.speech_buttons(&id, view));
+        let speaking = self.speaking.as_ref().filter(|(at, _)| *at == id);
+        let failure = match speaking {
+            Some((_, AnswerSpeech::Failed(why))) => {
+                Some(sanitize_display_text(why, 240, false))
+            }
+            _ => None,
+        };
+        let failed = failure.is_some();
         // Below the message, on the side where it stands.
-        el.pb(px(26.)).child(
+        let actions = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(2.))
+            .opacity(0.)
+            .group_hover(group, |style| style.opacity(1.))
+            // While it is read, Pause and Stop stay in sight.
+            .when(show || speaking.is_some(), |el| el.opacity(1.))
+            .cursor(CursorStyle::Arrow)
+            .child(button)
+            .when_some(speech, |el, speech| el.children(speech));
+        el.pb(px(if failed { 44. } else { 26. })).child(
             div()
                 .absolute()
                 .bottom_0()
                 .map(|el| if own { el.right_0() } else { el.left_0() })
-                .opacity(0.)
-                .group_hover(group, |style| style.opacity(1.))
-                .when(show, |el| el.opacity(1.))
-                .cursor(CursorStyle::Arrow)
-                .child(button),
+                .flex()
+                .flex_col()
+                .when_some(failure, |el, why| {
+                    el.child(
+                        div()
+                            .debug_selector(|| "answer-speech-error".to_owned())
+                            .text_size(cx.theme().text_size(TextSize::Xs))
+                            .text_color(cx.theme().colors.danger)
+                            .truncate()
+                            .child(why),
+                    )
+                })
+                .child(actions),
         )
+    }
+
+    /// Read aloud under an answer; Pause or Resume, and Stop, while it is read.
+    fn speech_buttons(&self, id: &SharedString, view: gpui::WeakEntity<Self>) -> Vec<gpui::AnyElement> {
+        let button = |name: &str,
+                      label: gpui::SharedString,
+                      icon: IconName,
+                      event: ChatSidebarEvent| {
+            let view = view.clone();
+            let selector = format!("{name}-{id}");
+            div()
+                .debug_selector({
+                    let selector = selector.clone();
+                    move || selector
+                })
+                .child(
+                    Button::new(SharedString::from(selector), label)
+                        .variant(ButtonVariant::Ghost)
+                        .size(ControlSize::Sm)
+                        .icon(icon)
+                        .on_click(move |_, _, cx| {
+                            let _ = view.update(cx, |this, cx| {
+                                this.emit_event(event.clone());
+                                cx.notify();
+                            });
+                        }),
+                )
+                .into_any_element()
+        };
+        let stop = || button("answer-stop", zn_ui_theme::tr(zn_i18n::MsgId::CommonStop), IconName::Square, ChatSidebarEvent::StopAnswer);
+        match self.speaking.as_ref().filter(|(at, _)| at == id) {
+            Some((_, AnswerSpeech::Playing)) => vec![
+                button("answer-pause", zn_ui_theme::tr(zn_i18n::MsgId::ChatAnswerPause), IconName::Pause, ChatSidebarEvent::PauseAnswer),
+                stop(),
+            ],
+            Some((_, AnswerSpeech::Paused)) => vec![
+                button("answer-resume", zn_ui_theme::tr(zn_i18n::MsgId::ChatAnswerResume), IconName::Play, ChatSidebarEvent::ResumeAnswer),
+                stop(),
+            ],
+            Some((_, AnswerSpeech::Failed(_))) | None => vec![button(
+                "answer-read",
+                zn_ui_theme::tr(zn_i18n::MsgId::ReaderTipReadAloud),
+                IconName::Volume2,
+                ChatSidebarEvent::ReadAnswer {
+                    message_id: id.to_string(),
+                },
+            )],
+        }
     }
 
     /// A message as readable text: citations by their labels, never as `cite:` addresses.

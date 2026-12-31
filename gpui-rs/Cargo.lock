@@ -11345,6 +11345,7 @@ dependencies = [
  "wasm-bindgen",
  "web-sys",
  "zn-i18n",
+ "zn-speech",
  "zn-ui-theme",
 ]
 
@@ -12243,6 +12244,7 @@ dependencies = [
  "ureq",
  "zn-base",
  "zn-bbt",
+ "zn-chat-ui",
  "zn-cite",
  "zn-cite-format",
  "zn-cite-runtime",

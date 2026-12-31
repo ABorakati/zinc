@@ -1427,6 +1427,9 @@ pub struct AiChatPrefs {
     pub chosen_options: ChosenOptions,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sidebar_width: Option<f32>,
+    /// The voice for reading answers aloud: empty for Read Aloud's, else `system` or `server`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub answer_voice: String,
 }
 
 /// What `prefs.json` holds. A field the file lacks takes its [`Default`] value, so a file from

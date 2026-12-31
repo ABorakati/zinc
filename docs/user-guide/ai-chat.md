@@ -123,6 +123,16 @@ Ask for one, for example "draw the study design as a flowchart".
 
 ![An AI Chat answer with a sortable table of papers and choices to pick from](../screenshots/ai-chat-cards-light.png)
 
+## Reading answers aloud
+
+Point at a finished answer and click **Read aloud** under it. **Pause**, **Resume** and **Stop** take its place while it reads. Nothing is sent to the assistant for this.
+
+Zinc reads the answer as it reads a paper, with your [Read Aloud](read-aloud.md) speed and choices for formulas and citations. Addresses of web pages are said as "link", code is announced and left out, a small table is read row by row, and of a large one you hear its size and column names.
+
+The answer is read with your Read Aloud voice. Under **Chat settings > Voice for reading answers aloud** you can choose **System voice** or **My server** (an OpenAI-compatible server you set up for Read Aloud) instead. An online voice sends the text to its provider and may cost money.
+
+Only one thing speaks at a time: starting a paper stops the answer, and the other way round. **New chat**, closing the chat and turning AI Chat off stop it too.
+
 ## Ask AI in the reader
 
 When AI Chat is turned on, **Ask AI** appears on selected text, annotations, figures and tables in both the PDF view and the Reading view of the [PDF reader](reader.md).

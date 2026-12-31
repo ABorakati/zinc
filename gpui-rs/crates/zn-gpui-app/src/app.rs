@@ -605,6 +605,9 @@ pub struct ZincApp {
     chat_controller: Option<crate::chat_controller::ChatController>,
     #[cfg(not(target_arch = "wasm32"))]
     chat_sidebar_view: Option<Entity<zn_chat_ui::ChatSidebarView>>,
+    /// Reads AI Chat's answers aloud. Made when first asked.
+    #[cfg(not(target_arch = "wasm32"))]
+    answer_reader: Option<Entity<crate::answer_reader::AnswerReader>>,
     #[cfg(not(target_arch = "wasm32"))]
     chat_prompts_shown: crate::chat_context::OfferedPrompts,
     #[cfg(not(target_arch = "wasm32"))]
@@ -1541,7 +1544,10 @@ impl ZincApp {
                         this.chat_snapshot_dirty = true;
                         cx.notify();
                     }
-                    // Off means gone: also the sidebar.
+                    // Off means gone: also the sidebar, and what it was reading aloud.
+                    if !enabled {
+                        this.stop_answer_reading(cx);
+                    }
                     if !enabled && this.chat_sidebar.open {
                         this.chat_sidebar.open = false;
                         this.queued_chat_quotes.clear();
@@ -1756,7 +1762,9 @@ impl ZincApp {
             #[cfg(not(target_arch = "wasm32"))]
             chat_sidebar_view: None,
             #[cfg(not(target_arch = "wasm32"))]
-            chat_prompts_shown: Vec::new(),
+            chat_prompts_shown: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            answer_reader: None,
             #[cfg(not(target_arch = "wasm32"))]
             queued_chat_quotes: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -6477,8 +6485,129 @@ impl ZincApp {
                 self.ensure_chat_sidebar_mounted(cx);
                 self.sync_chat_context(cx);
                 self.resume_chat();
+            } else {
+                // Its Stop button goes with it.
+                self.stop_answer_reading(cx);
             }
             cx.notify();
+        }
+    }
+
+    /// Test hook: puts an answer into the chat.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn push_chat_answer_for_test(&mut self, id: &str, markdown: &str, cx: &mut Context<Self>) {
+        if let Some(ctrl) = self.chat_controller.as_mut() {
+            ctrl.push_answer_for_test(id, markdown);
+            self.chat_snapshot_dirty = true;
+            cx.notify();
+        }
+    }
+
+    /// Test hook: the chat's view, once it has been opened.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn chat_view_for_test(&self) -> Option<Entity<zn_chat_ui::ChatSidebarView>> {
+        self.chat_sidebar_view.clone()
+    }
+
+    fn stop_answer_reading(&mut self, cx: &mut Context<Self>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(reader) = &self.answer_reader {
+            reader.update(cx, |r, cx| r.stop(cx));
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = cx;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn answer_reader(&mut self, cx: &mut Context<Self>) -> Entity<crate::answer_reader::AnswerReader> {
+        if let Some(reader) = &self.answer_reader {
+            return reader.clone();
+        }
+        let state = self.state.clone();
+        let reader = cx.new(|_| crate::answer_reader::AnswerReader::new(state));
+        cx.observe(&reader, |app, reader, cx| {
+            if let Some(view) = app.chat_sidebar_view.clone() {
+                let status = reader
+                    .read(cx)
+                    .status()
+                    .map(|(id, speech)| (id.to_owned(), speech));
+                view.update(cx, |v, cx| {
+                    let status = status.as_ref().map(|(id, speech)| (id.as_str(), speech.clone()));
+                    v.set_answer_speech(status, cx);
+                });
+            }
+        })
+        .detach();
+        self.answer_reader = Some(reader.clone());
+        reader
+    }
+
+    /// Acts on what the chat asks about reading aloud. `false` for every other event, which is
+    /// the controller's.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn take_reading_event(
+        &mut self,
+        event: &zn_chat_ui::ChatSidebarEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use zn_chat_ui::ChatSidebarEvent as Event;
+        match event {
+            Event::ReadAnswer { message_id } => {
+                let options = self.state.read(cx).read_aloud.speech_options();
+                let choice = self.answer_voice(cx);
+                let pieces = self
+                    .chat_sidebar_view
+                    .as_ref()
+                    .and_then(|v| v.read(cx).spoken_answer(message_id, &options));
+                if let Some(pieces) = pieces {
+                    let id = message_id.clone();
+                    self.answer_reader(cx)
+                        .update(cx, |r, cx| r.start(id, pieces, choice, cx));
+                }
+            }
+            Event::PauseAnswer => {
+                self.answer_reader(cx).update(cx, |r, cx| r.pause(cx));
+            }
+            Event::ResumeAnswer => {
+                self.answer_reader(cx).update(cx, |r, cx| r.resume(cx));
+            }
+            Event::StopAnswer => self.stop_answer_reading(cx),
+            Event::SetAnswerVoice { voice } => {
+                let id = voice.id();
+                self.state.update(cx, |st, cx| {
+                    st.ai_chat.answer_voice = id.to_owned();
+                    st.save_prefs_now();
+                    cx.notify();
+                });
+                self.show_answer_voice(cx);
+            }
+            Event::NewChat => {
+                self.stop_answer_reading(cx);
+                return false;
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn answer_voice(&self, cx: &App) -> zn_chat_ui::AnswerVoice {
+        zn_chat_ui::AnswerVoice::from_id(&self.state.read(cx).ai_chat.answer_voice)
+    }
+
+    /// Tells the chat's settings which voice reads answers.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn show_answer_voice(&mut self, cx: &mut Context<Self>) {
+        let voice = self.answer_voice(cx);
+        let server_ready = self
+            .state
+            .read(cx)
+            .read_aloud
+            .providers
+            .ready()
+            .contains(&zn_ui_state::read_aloud::ProviderKind::Compatible);
+        if let Some(view) = self.chat_sidebar_view.clone() {
+            view.update(cx, |v, cx| v.set_answer_voice(voice, server_ready, cx));
         }
     }
 
@@ -6794,11 +6923,12 @@ impl ZincApp {
     }
 
     fn pump_chat_once(&mut self, cx: &mut Context<Self>) {
-        let events = self
+        let mut events = self
             .chat_sidebar_view
             .as_ref()
             .map(|v| v.read(cx).drain_events())
             .unwrap_or_default();
+        events.retain(|ev| !self.take_reading_event(&ev.event, cx));
         if self.chat_sidebar.open {
             self.sync_chat_reading(cx);
         }
@@ -7030,6 +7160,16 @@ impl ZincApp {
             }
             v.set_composer_quote_scope_membership(true, |key| ctrl.limit_allows(key), cx);
         });
+        self.show_answer_voice(cx);
+        // An answer that left the chat is not read on.
+        let gone = self.answer_reader.as_ref().is_some_and(|r| {
+            r.read(cx)
+                .status()
+                .is_some_and(|(id, _)| !view.read(cx).has_message(id))
+        });
+        if gone {
+            self.stop_answer_reading(cx);
+        }
     }
 
     fn shutdown_chat_controller(&mut self) {

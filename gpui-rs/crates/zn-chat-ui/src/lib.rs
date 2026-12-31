@@ -24,11 +24,13 @@ pub mod scrollbar;
 pub mod security;
 mod selection;
 pub mod sidebar;
+pub mod speech;
 pub mod widget;
 pub mod widgets;
 
 pub use config_menu::never_asks;
 pub use contract::{
+    AnswerSpeech, AnswerVoice,
     ActiveTurnState, AddonDownloadView, AddonSetupPhase, AddonSetupView, AgentAuthStatus,
     AgentConnectionState, AgentDescriptor, AgentProviderKind, ChatContextSnapshot,
     ChatControllerEnvelope, ChatEventPayload, ChatLimits, ChatMessageSpec, ChatPolicyError,

@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 pub use zn_speech::{MathReading, Replacement, SpeechOptions};
 pub use zn_tts::{
     MissingSetting, ProviderKind, ProviderSettings, Providers, SpeechEvent, Speaker, Voice,
+    split_voice_id,
 };
 
 use crate::AppState;

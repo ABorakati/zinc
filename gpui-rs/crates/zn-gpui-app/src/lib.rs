@@ -1,5 +1,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod ai_apps;
+#[cfg(not(target_arch = "wasm32"))]
+mod answer_reader;
 pub mod app;
 #[cfg(not(target_arch = "wasm32"))]
 mod chat_addon;

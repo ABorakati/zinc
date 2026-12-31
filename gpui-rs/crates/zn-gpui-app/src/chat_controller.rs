@@ -3108,6 +3108,13 @@ impl ChatController {
         st.broker = None;
     }
 
+    /// Test hook: an answer as if the assistant had given it.
+    pub fn push_answer_for_test(&mut self, id: &str, markdown: &str) {
+        self.messages
+            .push(ChatMessageSpec::new(id, ChatRole::Assistant, "Assistant", markdown));
+        self.dirty = true;
+    }
+
     /// Handles one event emitted by `ChatSidebarView`. Never blocks the UI thread.
     pub fn handle_event(&mut self, env: ChatControllerEnvelope) {
         match env.event {
@@ -3397,6 +3404,12 @@ impl ChatController {
             ChatSidebarEvent::CloseSidebar => {
                 self.pending_actions.push(HostAction::CloseSidebar);
             }
+            // Reading answers aloud is the app's: it has the voices.
+            ChatSidebarEvent::ReadAnswer { .. }
+            | ChatSidebarEvent::PauseAnswer
+            | ChatSidebarEvent::ResumeAnswer
+            | ChatSidebarEvent::StopAnswer
+            | ChatSidebarEvent::SetAnswerVoice { .. } => {}
         }
     }
 
@@ -5155,6 +5168,16 @@ mod tests {
     use zn_chat_broker::SingleConnDb;
     use zn_chat_discovery::addon::test_support::FakeNpm;
     use zn_chat_ui::{AddonSetupPhase, ReaderContextRef, SelectionItemRef};
+
+    thread_local! {
+        /// Where the last session's tools answer and with which key, to call them as the
+        /// assistant would.
+        static TOOLS_ENDPOINT: std::cell::RefCell<Option<(String, String)>> = Default::default();
+    }
+
+    pub(super) fn keep_tools_endpoint(url: &str, token: &str) {
+        TOOLS_ENDPOINT.set(Some((url.to_owned(), token.to_owned())));
+    }
 
     fn wait_for(
         ctrl: &mut ChatController,

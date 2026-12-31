@@ -12,6 +12,7 @@ path = "src/lib.rs"
 
 [dependencies]
 gpui.workspace = true
+zn-speech.workspace = true
 ely-core.workspace = true
 ely-chat.workspace = true
 ely-agent.workspace = true

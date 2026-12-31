@@ -17,6 +17,84 @@ use zn_engine_ctl::{PendingLibraryChange, PendingPrompt};
 use zn_ui_state::backend::plugin_host_ui::dispatch_test_ui_import;
 use zn_ui_state::{ActiveDialog, ActiveTab, AppState, PopupMenuItem, ReaderTabInfo};
 
+#[gpui::test]
+fn an_answer_is_read_aloud_with_pause_and_stop_and_only_one_voice(cx: &mut TestAppContext) {
+    use zn_chat_ui::AnswerSpeech;
+
+    let fixture = TempLibraryFixture::empty("chat-read").expect("temp library");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let (app, state, vcx) = open_app(cx, &fixture, true);
+    // A server that takes the request and never answers: the voice stays on its way, silently.
+    let server = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let address = format!("http://{}/v1", server.local_addr().expect("its address"));
+    state.update(vcx, |st, _| {
+        let own = &mut st.read_aloud.providers.compatible;
+        own.enabled = true;
+        own.address = address;
+        own.voices = "test".to_owned();
+        st.read_aloud.voice = "compatible:test".to_owned();
+    });
+    app.update(vcx, |app, cx| app.set_chat_sidebar_open(true, cx));
+    draw(vcx);
+    let view = vcx
+        .read(|cx| app.read(cx).chat_view_for_test())
+        .expect("the chat");
+    app.update(vcx, |app, cx| app.push_chat_answer_for_test("answer-1", "Water boils.", cx));
+    draw(vcx);
+    let speech = |vcx: &mut VisualTestContext| {
+        view.read_with(vcx, |v, _| v.answer_speech().map(|(id, s)| (id.to_owned(), s.clone())))
+    };
+    let playing = Some(("answer-1".to_owned(), AnswerSpeech::Playing));
+    let click = |vcx: &mut VisualTestContext, selector: &'static str| {
+        let at = vcx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} should be drawn"))
+            .center();
+        vcx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+        vcx.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+        draw(vcx);
+    };
+    let speaker = |vcx: &mut VisualTestContext| {
+        vcx.update(|_, cx| zn_ui_state::read_aloud::player(cx).owner)
+    };
+
+    click(vcx, "answer-read-answer-1");
+    assert_eq!(speech(vcx), playing);
+    assert!(speaker(vcx).is_some(), "the app's one speaker reads it");
+    click(vcx, "answer-pause-answer-1");
+    assert_eq!(speech(vcx), Some(("answer-1".to_owned(), AnswerSpeech::Paused)));
+    click(vcx, "answer-resume-answer-1");
+    assert_eq!(speech(vcx), playing);
+    click(vcx, "answer-stop-answer-1");
+    assert_eq!(speech(vcx), None);
+    assert_eq!(speaker(vcx), None);
+
+    // Something else that speaks takes over.
+    click(vcx, "answer-read-answer-1");
+    let other = state.entity_id();
+    vcx.update(|_, cx| zn_ui_state::read_aloud::player(cx).claim(other));
+    draw(vcx);
+    assert_eq!(speech(vcx), None);
+    assert_eq!(speaker(vcx), Some(other), "the other one is not silenced");
+
+    // Closing the chat takes its Stop button away, so the reading ends; so does turning it off.
+    click(vcx, "answer-read-answer-1");
+    app.update(vcx, |app, cx| app.set_chat_sidebar_open(false, cx));
+    draw(vcx);
+    assert_eq!(speaker(vcx), None);
+    app.update(vcx, |app, cx| app.set_chat_sidebar_open(true, cx));
+    draw(vcx);
+    click(vcx, "answer-read-answer-1");
+    assert!(speaker(vcx).is_some());
+    state.update(vcx, |st, cx| {
+        st.ai_chat.enabled = false;
+        cx.notify();
+    });
+    draw(vcx);
+    assert_eq!(speaker(vcx), None);
+    drop(server);
+}
+
 /// A PDF of `pages` letter pages with a few lines of text each.
 fn text_pdf(pages: usize) -> Vec<u8> {
     let kids: Vec<String> = (0..pages).map(|i| format!("{} 0 R", 4 + 2 * i)).collect();

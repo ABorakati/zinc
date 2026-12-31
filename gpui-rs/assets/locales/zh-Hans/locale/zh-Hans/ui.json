@@ -4438,6 +4438,17 @@
     "cite.fmt.bibliography": "参考文献",
     "cite.fmt.scannable": "可扫描标记",
     "state.web_sync.err.read_key": "无法读取您的 Zotero API 密钥",
-    "state.web_sync.err.unlock_keychain": "请解锁钥匙串，或在“设置”中的“同步”下重新输入密钥。"
+    "state.web_sync.err.unlock_keychain": "请解锁钥匙串，或在“设置”中的“同步”下重新输入密钥。",
+    "chat.voice.same_as_read_aloud": "与朗读功能相同",
+    "chat.voice.system": "系统语音",
+    "chat.voice.my_server": "我的服务器",
+    "chat.voice.heading": "朗读回答所用的语音",
+    "chat.voice.server_hint": "请在“设置 › 朗读”中设置兼容 OpenAI 的服务器。",
+    "chat.answer.pause": "暂停",
+    "chat.answer.resume": "继续",
+    "app.chat.answer.no_voice": "尚无语音。请在“设置 › 朗读”中设置。",
+    "app.chat.answer.no_system_voice": "此计算机没有系统语音。",
+    "app.chat.answer.server_no_voice": "您的服务器尚无语音。请在“设置 › 朗读”中添加。",
+    "app.chat.answer.nothing": "此回答中没有可朗读的内容。"
   }
 }
