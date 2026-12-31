@@ -11,7 +11,7 @@ use zn_base::error::CoreResult;
 use zn_db::files::storage::{
     FilesConfig, relative_under, stored_form_for_new_link,
 };
-use zn_search::search::fts::index_item_in_transaction;
+use zn_search::search::repair::IndexLater;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::sync::build::main_db_file;
 use crate::sync::protocol::{EntityType, ZoteroChanges, ZoteroDelete, ZoteroJson, ZoteroUpsert};
@@ -1297,6 +1297,7 @@ pub fn apply_changes_with(
         run_apply_chunk(&mut ctx, |c| FOR_LOCAL_ZOTERO.keep_members(c.db, &c.erased))?;
     }
     let total_ops = upserts.len() + deletes.len();
+    let later = if total_ops > 0 { Some(in_tx(db, || IndexLater::note(db))?) } else { None };
     if total_ops <= APPLY_BATCH_SIZE {
         if total_ops > 0 {
             run_apply_chunk(&mut ctx, |c| {
@@ -1483,15 +1484,11 @@ pub fn apply_changes_with(
             })?;
         }
     }
-    if !ctx.reindex.is_empty() {
-        let reindex_keys: Vec<String> = ctx.reindex.iter().cloned().collect();
-        for chunk in reindex_keys.chunks(APPLY_BATCH_SIZE) {
-            in_tx(ctx.db, || {
-                for k in chunk {
-                    let _ = index_item_in_transaction(ctx.db, k);
-                }
-                Ok(())
-            })?;
+    if let Some(later) = later {
+        let keys: Vec<&str> = ctx.reindex.iter().map(String::as_str).collect();
+        // The changes are saved, so the sync goes on. The next start of Zinc checks the index.
+        if let Err(err) = later.index(ctx.db, &keys) {
+            eprintln!("zn-sync: could not index what was synced: {err}");
         }
     }
 

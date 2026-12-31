@@ -16,7 +16,7 @@ use zn_db::files::storage::{
     FilesConfig, effective_base_dir, join_rel, relative_under_platform,
     resolve_stored_path_with_base, stored_form_for_new_link,
 };
-use zn_search::search::fts::index_item;
+use zn_search::search::repair::IndexLater;
 use zn_base::traits::{FsBackend, HttpBackend, HttpResponse, SqlBackend, SqlValue};
 use crate::websync::client::{
     SyncStep,
@@ -1698,7 +1698,7 @@ pub fn apply_changes(
     };
 
     db.begin_transaction()?;
-    let tx_res: CoreResult<()> = (|| {
+    let tx_res: CoreResult<Option<IndexLater>> = (|| {
         db.execute("INSERT OR IGNORE INTO sync_flags(name) VALUES('suppress')", &[])?;
         db.execute_batch("PRAGMA defer_foreign_keys = ON")?;
         let inner_res: CoreResult<()> = (|| {
@@ -1824,21 +1824,23 @@ pub fn apply_changes(
         for rowid in &c.unindex {
             db.execute("DELETE FROM search WHERE rowid = ?", &[SqlValue::Integer(*rowid)])?;
         }
-        for k in &c.reindex {
-            // An item that cannot be indexed is still synced.
-            db.execute_batch("SAVEPOINT ws_index")?;
-            if index_item(db, k).is_err() {
-                db.execute_batch("ROLLBACK TO SAVEPOINT ws_index")?;
-            }
-            db.execute_batch("RELEASE SAVEPOINT ws_index")?;
-        }
-        Ok(())
+        if c.reindex.is_empty() { Ok(None) } else { IndexLater::note(db).map(Some) }
     })();
-    match tx_res {
-        Ok(()) => db.commit()?,
+    let later = match tx_res {
+        Ok(later) => {
+            db.commit()?;
+            later
+        }
         Err(e) => {
             let _ = db.rollback();
             return Err(e);
+        }
+    };
+    if let Some(later) = later {
+        let keys: Vec<&str> = c.reindex.iter().map(String::as_str).collect();
+        // The changes are saved, so the sync goes on. The next start of Zinc checks the index.
+        if let Err(err) = later.index(db, &keys) {
+            eprintln!("zn-sync: could not index what was synced: {err}");
         }
     }
 
@@ -2461,6 +2463,129 @@ mod tests {
         assert_eq!(ms(Some("2026-06-01 10:00:00")), 1_780_308_000_000);
         assert_eq!(ms(Some("invalid")), 0);
         assert_eq!(ms(None), 0);
+    }
+
+    /// Passes everything on to the library, records the transactions and what they put into the
+    /// index, and can refuse the latter.
+    struct Watched<'a> {
+        db: &'a RusqliteBackend,
+        log: std::cell::RefCell<String>,
+        no_index: bool,
+    }
+
+    impl SqlBackend for Watched<'_> {
+        fn query_rows(&self, sql: &str, params: &[SqlValue]) -> CoreResult<Vec<zn_base::traits::SqlRow>> {
+            self.db.query_rows(sql, params)
+        }
+        fn execute(&self, sql: &str, params: &[SqlValue]) -> CoreResult<usize> {
+            if sql.starts_with("INSERT INTO search(") {
+                if self.no_index {
+                    return Err(CoreError::Sql("stopped".into()));
+                }
+                self.log.borrow_mut().push('i');
+            }
+            self.db.execute(sql, params)
+        }
+        fn execute_batch(&self, sql: &str) -> CoreResult<()> {
+            if sql == "COMMIT" {
+                self.log.borrow_mut().push(' ');
+            }
+            self.db.execute_batch(sql)
+        }
+        fn last_insert_rowid(&self) -> CoreResult<i64> {
+            self.db.last_insert_rowid()
+        }
+    }
+
+    fn watch(db: &RusqliteBackend, no_index: bool) -> Watched<'_> {
+        Watched { db, log: Default::default(), no_index }
+    }
+
+    /// `items` as (key, parent or "", title or note) arrive from zotero.org at `version`.
+    fn pull_items(db: &dyn SqlBackend, version: i64, items: &[(&str, &str, &str)]) {
+        let date = format!("2026-06-{version:02}T10:00:00Z");
+        let upserts = items
+            .iter()
+            .map(|(key, parent, text)| {
+                let data = if parent.is_empty() {
+                    json!({ "key": key, "version": version, "itemType": "book", "title": text })
+                } else {
+                    json!({ "key": key, "version": version, "itemType": "note", "parentItem": parent, "note": text })
+                };
+                RemoteUpsert {
+                    entity_type: EntityType::Item,
+                    key: (*key).into(),
+                    data: data.as_object().unwrap().clone(),
+                    date_modified: date.clone(),
+                }
+            })
+            .collect();
+        let changes = RemoteChanges { upserts, ..Default::default() };
+        let report = apply_changes(db, &NativeFs, &changes, "/tmp", 1, None, None, None).unwrap();
+        assert_eq!(report.applied, items.len());
+    }
+
+    fn found(db: &RusqliteBackend, word: &str) -> Vec<String> {
+        let hits = zn_search::search::fts::search_items(db, word, Default::default()).unwrap().hits;
+        hits.into_iter().map(|hit| hit.key).collect()
+    }
+
+    #[test]
+    fn papers_from_zotero_org_are_found_past_a_broken_one() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        pull_items(&db, 1, &[("ITEM0001", "", "quokka"), ("ITEM0002", "", "wombat"), ("NOTE0001", "ITEM0002", "<p>numbat</p>")]);
+        assert_eq!(found(&db, "quokka"), ["ITEM0001"]);
+        assert_eq!(found(&db, "numbat"), ["ITEM0002"], "a note is found with its paper");
+
+        db.execute("UPDATE items SET data = 'broken' WHERE key = 'ITEM0002'", &[]).unwrap();
+        pull_items(&db, 2, &[("NOTE0002", "ITEM0002", "<p>dunnart</p>"), ("ITEM0001", "", "bilby"), ("ITEM0003", "", "potoroo")]);
+        assert_eq!(found(&db, "bilby"), ["ITEM0001"]);
+        assert_eq!(found(&db, "potoroo"), ["ITEM0003"]);
+        assert!(found(&db, "quokka").is_empty(), "the old title is gone");
+    }
+
+    #[test]
+    fn a_sync_stopped_before_indexing_is_finished_by_the_check_at_the_next_start() {
+        use zn_search::search::repair::{Repair, is_done, repair};
+        struct Start;
+        impl Repair for Start {
+            type Writing = ();
+            fn begin_write(&self) {}
+            fn pause(&self, _: std::time::Duration) -> bool {
+                true
+            }
+        }
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        repair(&db, &Start).unwrap();
+        assert!(is_done(&db).unwrap());
+        pull_items(&watch(&db, true), 1, &[("ITEM0001", "", "quokka")]);
+        assert_eq!(db.query_rows("SELECT key FROM items", &[]).unwrap().len(), 1, "the sync itself is saved");
+        assert!(found(&db, "quokka").is_empty());
+        // The next sync does not hide that something is left to do.
+        pull_items(&db, 2, &[("ITEM0002", "", "wombat")]);
+        assert_eq!(found(&db, "wombat"), ["ITEM0002"]);
+        assert!(!is_done(&db).unwrap());
+        assert!(repair(&db, &Start).unwrap().finished);
+        assert_eq!(found(&db, "quokka"), ["ITEM0001"]);
+        assert!(is_done(&db).unwrap());
+    }
+
+    #[test]
+    fn a_large_sync_indexes_in_short_transactions_after_its_changes_are_saved() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let keys: Vec<String> = (0..90).map(|i| format!("ITEM{i:04}")).collect();
+        let items: Vec<_> = keys.iter().map(|key| (key.as_str(), "", "quokka")).collect();
+        let watched = watch(&db, false);
+        pull_items(&watched, 1, &items);
+        let log = watched.log.take();
+        let transactions: Vec<usize> = log.trim_end().split(' ').map(str::len).collect();
+        assert_eq!(transactions[0], 0, "nothing is indexed while the changes are saved: {log}");
+        assert_eq!(transactions.iter().sum::<usize>(), 90);
+        assert!(transactions.iter().all(|items| *items <= 20), "{log}");
+        // What did not change for the index is not written again.
+        let watched = watch(&db, false);
+        pull_items(&watched, 2, &items);
+        assert!(!watched.log.take().contains('i'));
     }
 
     /// A library with ITEM0001 as zotero.org has it at version 1, then changed here by `edits`.
