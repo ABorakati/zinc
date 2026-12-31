@@ -916,6 +916,7 @@ pub enum MenuAction {
     },
     ToggleColumn(String),
     ToggleListCheckboxes,
+    SetChildOrder(ChildOrder),
     RestoreColumnOrder,
     AutofitColumn(String),
     AutofitAllColumns,

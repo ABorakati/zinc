@@ -1,7 +1,7 @@
 use gpui::SharedString;
 use zn_i18n::{Arg, MsgId};
 use zn_ui_state::{
-    AppState, ExtraAction, GroupBy, ItemMenuEntry, ItemSummary, LibraryView, MenuAction,
+    AppState, ChildOrder, ExtraAction, GroupBy, ItemMenuEntry, ItemSummary, LibraryView, MenuAction,
     PluginColumnDef, PopupMenuItem, QuickSearchMode, SortLevel, ViewMode,
 };
 use zn_ui_theme::{tp, tr};
@@ -1184,7 +1184,7 @@ fn item_menu_entry_items(
     out
 }
 
-/// What can be changed about the Classic view: the checkboxes and the columns.
+/// What can be changed about the Classic view: the checkboxes, the order of files and notes, and the columns.
 pub fn customise_table_menu(st: &AppState) -> Vec<PopupMenuItem> {
     let mut out = vec![
         action_item(
@@ -1197,7 +1197,23 @@ pub fn customise_table_menu(st: &AppState) -> Vec<PopupMenuItem> {
             MenuAction::ToggleListCheckboxes,
         ),
         PopupMenuItem::Separator,
+        PopupMenuItem::Heading(tr(MsgId::CardChildOrder).into()),
     ];
+    for (order, label) in [
+        (ChildOrder::ByDate, MsgId::CardChildOrderDate),
+        (ChildOrder::ByTitle, MsgId::CardChildOrderTitle),
+    ] {
+        out.push(action_item(
+            tr(label),
+            None,
+            None,
+            st.child_order == order,
+            false,
+            false,
+            MenuAction::SetChildOrder(order),
+        ));
+    }
+    out.push(PopupMenuItem::Separator);
     out.extend(column_picker_menu(&st.visible_columns, &st.plugins.columns, None));
     out
 }
