@@ -1,0 +1,22 @@
+{
+  "manifest_version": 1,
+  "id": "lang-ar@zinc.app",
+  "name": "العربية (Arabic)",
+  "version": "1.0.0",
+  "description": "Arabic UI translation for Zinc (machine-translated; native speaker review needed).",
+  "author": "Zinc Project",
+  "license": "Apache-2.0",
+  "zinc": {
+    "api_version": "0.1",
+    "min_version": "0.9.7"
+  },
+  "language_pack": {
+    "locale": "ar",
+    "native_name": "العربية",
+    "english_name": "Arabic",
+    "direction": "rtl",
+    "catalog": "locale/ar/ui.json",
+    "glossary": "locale/ar/glossary.json",
+    "review_status": "machine-translated"
+  }
+}

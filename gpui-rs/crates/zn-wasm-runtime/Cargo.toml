@@ -24,6 +24,7 @@ zn-plugin-sup.workspace = true
 zn-cite-runtime = { path = "../zn-cite-runtime" }
 zn-cite-format = { path = "../zn-cite-format" }
 zn-doc-cite = { path = "../zn-doc-cite" }
+zn-i18n = { path = "../zn-i18n" }
 zn-gpui-workspace-hack = { version = "0.1", path = "../zn-gpui-workspace-hack" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

@@ -1,0 +1,16 @@
+{
+  "locale": "ar",
+  "review_status": "machine-translated",
+  "note": "Initial Arabic terminology glossary for Zinc (machine-translated; awaiting native speaker review). Keep terms consistent across all UI strings.",
+  "terms": {
+    "library": "المكتبة",
+    "collection": "مجموعة",
+    "attachment": "مرفق",
+    "citation": "استشهاد",
+    "sync": "مزامنة",
+    "annotation": "حاشية",
+    "item": "عنصر",
+    "tag": "وسم",
+    "note": "ملاحظة"
+  }
+}

@@ -230,8 +230,11 @@ impl PluginHostRuntime {
             if !manifest_path.is_file() {
                 bail!("manifest.json not found in plugin package");
             }
-            let raw_manifest = fs::read_to_string(&manifest_path)
-                .with_context(|| format!("failed to read {}", manifest_path.display()))?;
+            let raw_manifest = zn_i18n::read_file_bounded(
+                &manifest_path,
+                zn_i18n::MAX_MANIFEST_JSON_BYTES,
+            )
+            .with_context(|| format!("failed to read {}", manifest_path.display()))?;
             let (manifest, full_json, _wasm_rel) =
                 validate_plugin_manifest_json(&raw_manifest, &source_root)?;
             self.ensure_id_has_own_folders(&manifest.id)?;
@@ -415,8 +418,11 @@ impl PluginHostRuntime {
             if !manifest_path.is_file() {
                 bail!("manifest.json not found in plugin package");
             }
-            let raw_manifest = fs::read_to_string(&manifest_path)
-                .with_context(|| format!("failed to read {}", manifest_path.display()))?;
+            let raw_manifest = zn_i18n::read_file_bounded(
+                &manifest_path,
+                zn_i18n::MAX_MANIFEST_JSON_BYTES,
+            )
+            .with_context(|| format!("failed to read {}", manifest_path.display()))?;
             let (manifest, _full_json, _wasm_rel) =
                 validate_plugin_manifest_json(&raw_manifest, &source_root)?;
             let id = manifest.id.clone();
@@ -528,11 +534,12 @@ impl PluginHostRuntime {
             }
 
             let should_start = record.summary.enabled
-                && record
-                    .summary
-                    .wasm_path
-                    .as_ref()
-                    .is_some_and(|p| p.is_file());
+                && (record.summary.world == "language-pack"
+                    || record
+                        .summary
+                        .wasm_path
+                        .as_ref()
+                        .is_some_and(|p| p.is_file()));
             self.plugins.insert(id.clone(), record);
             self.grant_records.insert(id.clone(), decision.record);
 

@@ -6,6 +6,7 @@ pub mod glass;
 pub mod overscroll;
 pub mod platform;
 pub mod primitives;
+pub mod rtl;
 pub mod scroll_inertia;
 pub mod skeleton;
 pub mod telemetry;
@@ -46,13 +47,18 @@ pub use primitives::{
     format_number, icon_button, is_context_menu_key, is_tab_key, list_checkbox, scroll_thumb_overlay, spinner,
     toggle_switch, v_divider,
 };
+pub use rtl::{
+    DirExt, LogicalStep, LogicalStyled, dir_from_text_dir, tf, to_shared_string, tp, tr, tr_args,
+    tr_plural,
+};
+pub use zn_i18n;
 pub use text_input::{TextInputEvent, ZnTextInput, bind_text_input_keys, is_typing};
 pub use tokens::{
     BasePalette, CardSurfaceStyle, ColorSchemeId, ContrastLevel, CornerStyle, CustomThemeOverrides,
     FontChoice, ItemHeaderStyle, JournalColorStyle, ModeColorOverrides, SectionHeaderStyle,
     ThemeAppearance, ThemeMode, ThemeTokens, TintedPillColors, TitleFontChoice, attachment_icon,
     collection_folder_color, default_custom_journal, is_web_snapshot_content_type, item_type_icon,
-    item_type_label, mix_hsla, parse_hex_color, with_alpha,
+    item_type_label, localized_item_type_label, mix_hsla, parse_hex_color, with_alpha,
 };
 pub use work_strip::WorkStrip;
 pub use window_chrome::{

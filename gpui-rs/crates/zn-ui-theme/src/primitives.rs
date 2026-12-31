@@ -8,7 +8,9 @@ use gpui::{
 
 use crate::assets::icon;
 use crate::glass::pressable;
+use crate::rtl::{DirExt, LogicalStyled, tr};
 use crate::tokens::{ThemeTokens, with_alpha};
+use zn_i18n::MsgId;
 
 /// Raised 14px rounded card matching `const CARD = "min-w-0 rounded-[14px] bg-background shadow-raised"`.
 ///
@@ -107,21 +109,9 @@ pub fn count_badge(n: i64, theme: &ThemeTokens) -> Div {
         )
 }
 
-/// Format an integer with comma grouping (`1234` -> `"1,234"`).
+/// Format an integer with locale grouping (`1234` -> `"1,234"` in English).
 pub fn format_number(n: i64) -> String {
-    let neg = n < 0;
-    let s = n.unsigned_abs().to_string();
-    let mut out = String::with_capacity(s.len() + s.len() / 3 + 1);
-    if neg {
-        out.push('-');
-    }
-    for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
+    zn_i18n::format_int(n)
 }
 
 /// Crisp 2px focus ring used by `:focus-visible` across shared interactive primitives.
@@ -164,50 +154,50 @@ pub fn is_tab_key(ks: &Keystroke) -> Option<bool> {
 /// supplied a more specific `.aria_label(...)`.
 pub fn default_icon_label(icon_name: &str) -> SharedString {
     let known = match icon_name {
-        "panel-left" => Some("Toggle sidebar"),
-        "panel-right" => Some("Toggle item pane"),
-        "x" => Some("Close"),
-        "plus" => Some("Add"),
-        "minus" => Some("Remove"),
-        "search" => Some("Search"),
-        "settings" => Some("Settings"),
-        "wrench" => Some("Tools"),
-        "chevron-down" => Some("Expand"),
-        "chevron-up" => Some("Collapse"),
-        "chevron-left" => Some("Previous"),
-        "chevron-right" => Some("Next"),
-        "refresh-cw" => Some("Refresh"),
-        "trash-2" => Some("Delete"),
-        "copy" => Some("Copy"),
-        "ellipsis" | "more-horizontal" | "more-vertical" => Some("More options"),
-        "sun" | "moon" => Some("Switch theme"),
-        "list" => Some("List view"),
-        "table" => Some("Classic table view"),
-        "bell" => Some("Notifications"),
-        "sliders-horizontal" => Some("Customize"),
-        "layout-grid" => Some("Edit layout"),
-        "pin" => Some("Pin tab"),
-        "columns-2" => Some("Split view"),
-        "undo-2" => Some("Undo"),
-        "redo-2" => Some("Redo"),
-        "star" => Some("Favorite"),
-        "globe" => Some("Open webpage"),
-        "book-open" => Some("Open document"),
-        "quote" => Some("Cite"),
-        "paperclip" => Some("Attachments"),
-        "sticky-note" => Some("Notes"),
-        "tag" => Some("Tags"),
-        "folder-plus" => Some("New collection"),
-        "keyboard" => Some("Keyboard shortcuts"),
+        "panel-left" => Some(MsgId::A11yToggleSidebar),
+        "panel-right" => Some(MsgId::A11yToggleItemPane),
+        "x" => Some(MsgId::CommonClose),
+        "plus" => Some(MsgId::CommonAdd),
+        "minus" => Some(MsgId::CommonRemove),
+        "search" => Some(MsgId::CommonSearch),
+        "settings" => Some(MsgId::A11ySettings),
+        "wrench" => Some(MsgId::A11yTools),
+        "chevron-down" => Some(MsgId::CommonExpand),
+        "chevron-up" => Some(MsgId::CommonCollapse),
+        "chevron-left" => Some(MsgId::CommonPrevious),
+        "chevron-right" => Some(MsgId::CommonNext),
+        "refresh-cw" => Some(MsgId::CommonRefresh),
+        "trash-2" => Some(MsgId::CommonDelete),
+        "copy" => Some(MsgId::CommonCopy),
+        "ellipsis" | "more-horizontal" | "more-vertical" => Some(MsgId::CommonMoreOptions),
+        "sun" | "moon" => Some(MsgId::A11ySwitchTheme),
+        "list" => Some(MsgId::A11yListView),
+        "table" => Some(MsgId::A11yTableView),
+        "bell" => Some(MsgId::A11yNotifications),
+        "sliders-horizontal" => Some(MsgId::A11yCustomize),
+        "layout-grid" => Some(MsgId::A11yEditLayout),
+        "pin" => Some(MsgId::A11yPinTab),
+        "columns-2" => Some(MsgId::A11ySplitView),
+        "undo-2" => Some(MsgId::A11yUndo),
+        "redo-2" => Some(MsgId::A11yRedo),
+        "star" => Some(MsgId::A11yFavorite),
+        "globe" => Some(MsgId::A11yOpenWebpage),
+        "book-open" => Some(MsgId::A11yOpenDocument),
+        "quote" => Some(MsgId::A11yCite),
+        "paperclip" => Some(MsgId::A11yAttachments),
+        "sticky-note" => Some(MsgId::A11yNotes),
+        "tag" => Some(MsgId::A11yTags),
+        "folder-plus" => Some(MsgId::A11yNewCollection),
+        "keyboard" => Some(MsgId::A11yKeyboardShortcuts),
         _ => None,
     };
-    if let Some(label) = known {
-        return SharedString::from(label);
+    if let Some(id) = known {
+        return tr(id);
     }
     let spaced = icon_name.replace(['-', '_'], " ");
     let mut chars = spaced.chars();
     let Some(first) = chars.next() else {
-        return SharedString::from("Button");
+        return tr(MsgId::CommonButton);
     };
     let mut out = String::with_capacity(spaced.len());
     for ch in first.to_uppercase() {
@@ -248,7 +238,7 @@ pub fn icon_button(
         .justify_center()
         .rounded(px(theme.radius_md))
         .cursor_pointer()
-        .child(icon(icon_name, icon_px, fg));
+        .child(icon(theme.dir.directional_icon(icon_name), icon_px, fg));
     let el = if active {
         pressable(el.bg(theme.border), theme, theme.border, false)
     } else {
@@ -281,8 +271,8 @@ pub fn toggle_switch(
         .bg(track_bg)
         .cursor_pointer()
         .focus_visible(move |s| s.shadow(ring))
-        .when(checked, |d| d.justify_end())
-        .when(!checked, |d| d.justify_start())
+        .when(checked, |d| d.justify_end_dir(theme.dir))
+        .when(!checked, |d| d.justify_start_dir(theme.dir))
         .child(
             div()
                 .size(px(16.))
@@ -344,6 +334,7 @@ pub fn button(
         .role(Role::Button)
         .aria_label(label.clone())
         .flex()
+        .flex_row_dir(theme.dir)
         .flex_none()
         .h(px(theme.fixed_height(height_px)))
         .items_center()
@@ -363,7 +354,7 @@ pub fn button(
         d = d.shadow(theme.primary_shadow());
     }
     if let Some(ic) = icon_name {
-        d = d.child(icon(ic, 14., fg));
+        d = d.child(icon(theme.dir.directional_icon(ic), 14., fg));
     }
     d.child(
         div()
@@ -410,7 +401,7 @@ pub fn list_checkbox(
         .id(id)
         .tab_index(0)
         .role(Role::CheckBox)
-        .aria_label("Select item")
+        .aria_label(tr(MsgId::A11ySelectItem))
         .aria_toggled(toggled)
         .flex()
         .flex_none()
@@ -459,7 +450,7 @@ pub fn scroll_thumb_overlay(handle: &ScrollHandle, theme: &ThemeTokens) -> Optio
         div()
             .absolute()
             .top(px(thumb_top))
-            .right(px(2.))
+            .inset_e(theme.dir, px(2.))
             .w(px(4.))
             .h(px(thumb_h))
             .rounded_full()

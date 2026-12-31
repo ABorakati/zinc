@@ -1,0 +1,22 @@
+{
+  "manifest_version": 1,
+  "id": "lang-zh-hans@zinc.app",
+  "name": "简体中文 (Simplified Chinese)",
+  "version": "1.0.0",
+  "description": "Simplified Chinese UI translation for Zinc (machine-translated; native speaker review needed).",
+  "author": "Zinc Project",
+  "license": "Apache-2.0",
+  "zinc": {
+    "api_version": "0.1",
+    "min_version": "0.9.7"
+  },
+  "language_pack": {
+    "locale": "zh-Hans",
+    "native_name": "简体中文",
+    "english_name": "Simplified Chinese",
+    "direction": "ltr",
+    "catalog": "locale/zh-Hans/ui.json",
+    "glossary": "locale/zh-Hans/glossary.json",
+    "review_status": "machine-translated"
+  }
+}

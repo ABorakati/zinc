@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/zn-gpui-workspace-hack",
+    "crates/zn-i18n",
     "crates/zn-ui-theme",
     "crates/zn-cite-format",
     "crates/zn-cite-runtime",
@@ -354,6 +355,7 @@ gpui = { path = "third_party/gpui" }
 gpui_platform_linux = { path = "third_party/gpui_linux" }
 gpui_platform_windows = { path = "third_party/gpui_windows" }
 gpui_renderer_d3d11 = { path = "third_party/gpui_d3d11" }
+gpui_renderer_wgpu = { path = "third_party/gpui_wgpu" }
 hayro-cmap = { path = "third_party/hayro_cmap" }
 hayro-font = { path = "third_party/hayro_font" }
 hayro-jbig2 = { path = "third_party/hayro_jbig2" }

@@ -1,7 +1,9 @@
-use gpui::{point, px, rgb, rgba, BoxShadow, FontWeight, Global, Hsla, SharedString};
+use gpui::{point, px, rgb, rgba, BoxShadow, FontFallbacks, FontWeight, Global, Hsla, SharedString};
 use serde::{Deserialize, Serialize};
 
+use crate::bidi::Dir;
 use crate::glass::GlassTokens;
+use crate::rtl::{dir_from_text_dir, to_shared_string};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -111,6 +113,14 @@ impl FontChoice {
             Self::Plex => "IBM Plex Sans",
             Self::Source => "Source Sans 3",
             Self::System => "System font",
+        }
+    }
+
+    pub fn localized_label(self) -> SharedString {
+        match self {
+            Self::Inter => crate::tr(zn_i18n::MsgId::ThemeFontInterDefault),
+            Self::System => crate::tr(zn_i18n::MsgId::ThemeFontSystem),
+            other => SharedString::from(other.label()),
         }
     }
 
@@ -690,6 +700,15 @@ pub struct ThemeTokens {
 
     /// Colours and numbers of the glass look (translucent list, pointer glow, pressed buttons).
     pub glass: GlassTokens,
+
+    /// Active UI layout direction (`Dir::Ltr` or `Dir::Rtl`), derived from `zn_i18n`.
+    pub dir: Dir,
+    /// Canonical BCP-47 tag of the active UI language (`"en"`, `"zh-Hans"`, `"ar"`, ...).
+    pub locale: SharedString,
+    /// Monotonic locale generation counter so observers re-render on live language switches.
+    pub locale_generation: u64,
+    /// Locale-specific font fallbacks (`None` for English so English font lookup is unchanged).
+    pub font_fallbacks: Option<FontFallbacks>,
 }
 
 impl Global for ThemeTokens {}
@@ -802,6 +821,18 @@ impl ThemeTokens {
         let font_card_title = font_title.clone();
         let high_contrast = contrast == ContrastLevel::High;
         let glass = GlassTokens::for_palette(base_palette, dark, high_contrast);
+        let dir = dir_from_text_dir(zn_i18n::active_dir());
+        let locale_text = zn_i18n::active_locale();
+        let fallbacks_list = zn_i18n::fallback_font_families(locale_text.as_str());
+        let font_fallbacks = if fallbacks_list.is_empty() {
+            None
+        } else {
+            Some(FontFallbacks::from_fonts(
+                fallbacks_list.iter().map(|&s| s.to_owned()).collect(),
+            ))
+        };
+        let locale = to_shared_string(locale_text);
+        let locale_generation = zn_i18n::active_generation();
 
         let mut t = if !dark {
             Self {
@@ -860,6 +891,10 @@ impl ThemeTokens {
                 radius_lg,
                 radius_panel,
                 glass,
+                dir,
+                locale: locale.clone(),
+                locale_generation,
+                font_fallbacks: font_fallbacks.clone(),
             }
         } else {
             Self {
@@ -918,6 +953,10 @@ impl ThemeTokens {
                 radius_lg,
                 radius_panel,
                 glass,
+                dir,
+                locale,
+                locale_generation,
+                font_fallbacks,
             }
         };
 
@@ -1817,6 +1856,24 @@ pub fn item_type_label(item_type: &str) -> &'static str {
         "attachment" => "Attachment",
         _ => "Document",
     }
+}
+
+/// Locale-aware display label for a Zotero item type.
+///
+/// Zero-allocation `&'static str` in English; uses `zn_base::schema_l10n` (which ships 17
+/// locales including Simplified Chinese and Arabic) in non-English locales.
+pub fn localized_item_type_label(item_type: &str) -> SharedString {
+    let loc = zn_i18n::active_locale();
+    if loc == zn_i18n::ENGLISH_LOCALE {
+        return SharedString::new_static(item_type_label(item_type));
+    }
+    if loc.as_str().starts_with("qps-") {
+        return SharedString::from(zn_i18n::pseudolocalize(
+            item_type_label(item_type),
+            zn_i18n::is_rtl(),
+        ));
+    }
+    SharedString::from(zn_base::schema_l10n::item_type_label(loc.as_str(), item_type))
 }
 
 #[inline]

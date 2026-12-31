@@ -1354,6 +1354,11 @@ impl PluginHostRuntime {
         ZhwBridge::find_binary()
     }
 
+    /// Returns the user plugins directory configured on this runtime, if any.
+    pub fn plugins_dir(&self) -> Option<&Path> {
+        self.plugins_dir.as_deref()
+    }
+
     /// Returns a reference to the underlying [`WasmSandboxEngine`], lazily initializing
     /// Wasmtime on first access.
     pub fn sandbox(&self) -> &WasmSandboxEngine {
@@ -1530,7 +1535,8 @@ impl PluginHostRuntime {
                 rec.summary.enabled
                     && rec.component.is_none()
                     && !is_document_format_only(rec)
-                    && rec.summary.wasm_path.as_ref().is_some_and(|p| p.is_file())
+                    && (rec.summary.world == "language-pack"
+                        || rec.summary.wasm_path.as_ref().is_some_and(|p| p.is_file()))
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -3412,7 +3418,7 @@ fn load_plugin_record(
     saved_grants: &crate::plugin_grants::GrantMap,
     saved_mcp_exposure: &HashMap<String, bool>,
 ) -> Result<LoadedPluginRecord> {
-    let raw = fs::read_to_string(manifest_path)
+    let raw = zn_i18n::read_file_bounded(manifest_path, zn_i18n::MAX_MANIFEST_JSON_BYTES)
         .with_context(|| format!("failed to read {}", manifest_path.display()))?;
     let manifest: PluginManifest = serde_json::from_str(&raw)
         .with_context(|| format!("failed to parse PluginManifest {}", manifest_path.display()))?;
@@ -3443,17 +3449,29 @@ fn load_plugin_record(
         .pointer("/main/language")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let world = full_json
-        .pointer("/main/world")
-        .and_then(Value::as_str)
-        .unwrap_or("plugin")
-        .to_owned();
-    let wasm_rel = full_json
-        .pointer("/main/wasm")
-        .and_then(Value::as_str)
-        .unwrap_or("plugin.wasm");
-    let candidate_wasm = plugin_dir.join(wasm_rel);
-    let wasm_path = candidate_wasm.is_file().then_some(candidate_wasm);
+    let is_language_pack = full_json.get("language_pack").is_some();
+    if is_language_pack {
+        validate_plugin_manifest_json(&raw, plugin_dir)?;
+    }
+    let world = if is_language_pack {
+        "language-pack".to_owned()
+    } else {
+        full_json
+            .pointer("/main/world")
+            .and_then(Value::as_str)
+            .unwrap_or("plugin")
+            .to_owned()
+    };
+    let wasm_path = if is_language_pack {
+        None
+    } else {
+        let wasm_rel = full_json
+            .pointer("/main/wasm")
+            .and_then(Value::as_str)
+            .unwrap_or("plugin.wasm");
+        let candidate_wasm = plugin_dir.join(wasm_rel);
+        candidate_wasm.is_file().then_some(candidate_wasm)
+    };
     // A plugin that only opens a file type is compiled by the reader's own engine, into its own file.
     let cwasm_candidate = if world == "plugin-format" {
         format_cwasm_path(cache_dir, &manifest.id)
@@ -3463,10 +3481,16 @@ fn load_plugin_record(
     let aot_cached = cwasm_candidate.is_file();
     let cwasm_path = aot_cached.then_some(cwasm_candidate);
 
-    let requested_enabled = saved_enabled
-        .get(&manifest.id)
-        .copied()
-        .unwrap_or(!is_sample);
+    let requested_enabled = if is_language_pack {
+        // Language packs are active only when explicitly enabled in `state.json` (set by the
+        // installer or the Plugins toggle), so a folder copied into `plugins/` never turns on.
+        saved_enabled.get(&manifest.id).copied().unwrap_or(false)
+    } else {
+        saved_enabled
+            .get(&manifest.id)
+            .copied()
+            .unwrap_or(!is_sample)
+    };
     let grant_record = saved_grants.get(&manifest.id);
     let required = required_ids(&declared);
     let pending_approval: Vec<String> = required
@@ -4131,6 +4155,80 @@ fn plugin_cache_dir() -> PathBuf {
     }
 }
 
+/// Default directory where user-installed plugins (including data-only language packs) live.
+pub fn default_user_plugins_dir() -> Option<PathBuf> {
+    user_plugins_dir()
+}
+
+/// Registers only the data-only language packs inside `plugins_root` that are explicitly enabled
+/// in `<plugins_root>/state.json` and pass full language-pack validation.
+///
+/// Follows the exact same activation rule as [`PluginHostRuntime`], so fast startup and separate
+/// prompt/upgrade windows (which have no plugin host) never activate disabled or copied-in packs.
+pub fn load_enabled_language_packs_from_dir(plugins_root: &Path) -> usize {
+    if !plugins_root.is_dir() {
+        return 0;
+    }
+    let Some(saved_enabled) = load_enabled_map(&plugins_root.join("state.json")) else {
+        return 0;
+    };
+    if !saved_enabled.values().any(|&on| on) {
+        return 0;
+    }
+
+    let mut scan_dirs = Vec::new();
+    let installed_sub = plugins_root.join("installed");
+    if installed_sub.is_dir() {
+        scan_dirs.push(installed_sub);
+    }
+    scan_dirs.push(plugins_root.to_path_buf());
+
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut loaded = 0usize;
+    for dir in scan_dirs {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let plugin_dir = entry.path();
+            if !plugin_dir.is_dir() {
+                continue;
+            }
+            let manifest_path = plugin_dir.join("manifest.json");
+            if !manifest_path.is_file() {
+                continue;
+            }
+            let Ok(raw) =
+                zn_i18n::read_file_bounded(&manifest_path, zn_i18n::MAX_MANIFEST_JSON_BYTES)
+            else {
+                continue;
+            };
+            let Ok(full_json) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            if full_json.get("language_pack").is_none() {
+                continue;
+            }
+            let Some(id) = full_json.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            if !is_valid_plugin_id(id) || !seen_ids.insert(id.to_owned()) {
+                continue;
+            }
+            if saved_enabled.get(id).copied() != Some(true) {
+                continue;
+            }
+            if validate_plugin_manifest_json(&raw, &plugin_dir).is_err() {
+                continue;
+            }
+            if zn_i18n::load_pack_from_dir(&plugin_dir, zn_i18n::PackTrust::ThirdParty).is_ok() {
+                loaded += 1;
+            }
+        }
+    }
+    loaded
+}
+
 /// This crate's own tests never get the user's folders from the environment, so nothing they do can reach a
 /// real one: they pass temporary folders to [`PluginHostRuntime::discover_in`].
 #[cfg(test)]
@@ -4389,7 +4487,7 @@ fn sanitize_relative_package_path(raw: &str) -> Result<PathBuf> {
 fn validate_plugin_manifest_json(
     raw: &str,
     plugin_root: &Path,
-) -> Result<(PluginManifest, Value, PathBuf)> {
+) -> Result<(PluginManifest, Value, Option<PathBuf>)> {
     let full_json: Value = serde_json::from_str(raw).context("manifest.json is not valid JSON")?;
     if !full_json.is_object() {
         bail!("manifest.json must be a JSON object");
@@ -4420,6 +4518,88 @@ fn validate_plugin_manifest_json(
             "invalid plugin version '{}': expected semantic version (e.g. 1.0.0)",
             manifest.version
         );
+    }
+
+    // Data-only language pack: no WASM code, no permissions, no executable contributions.
+    if let Some(lp_val) = full_json.get("language_pack") {
+        for forbidden in [
+            "main",
+            "entry",
+            "permissions",
+            "optional_permissions",
+            "mcp",
+            "web_extractor",
+            "document_format",
+            "contributes",
+        ] {
+            if full_json.get(forbidden).is_some() {
+                bail!("language pack manifest must not declare '{forbidden}'");
+            }
+        }
+        let block: zn_i18n::LanguagePackManifestBlock = serde_json::from_value(lp_val.clone())
+            .context("invalid language_pack block in manifest.json")?;
+        let norm_locale = zn_i18n::normalize_locale_tag(&block.locale)
+            .ok_or_else(|| anyhow::anyhow!("invalid language_pack.locale '{}'", block.locale))?;
+        if zn_i18n::is_reserved_third_party_locale(&norm_locale) {
+            bail!(
+                "locale '{norm_locale}' is reserved for Zinc's built-in language and cannot be replaced by a third-party language pack"
+            );
+        }
+        let cat_rel = sanitize_relative_package_path(&block.catalog)
+            .with_context(|| format!("invalid language_pack.catalog path '{}'", block.catalog))?;
+        if cat_rel.extension().and_then(|e| e.to_str()) != Some("json") {
+            bail!(
+                "language_pack.catalog '{}' must be a .json file",
+                cat_rel.display()
+            );
+        }
+        let full_cat = plugin_root.join(&cat_rel);
+        if !full_cat.is_file() {
+            bail!(
+                "language_pack.catalog '{}' not found in package",
+                cat_rel.display()
+            );
+        }
+        let canon_root = fs::canonicalize(plugin_root).with_context(|| {
+            format!(
+                "failed to resolve plugin package root {}",
+                plugin_root.display()
+            )
+        })?;
+        let canon_cat = fs::canonicalize(&full_cat).with_context(|| {
+            format!(
+                "failed to resolve language_pack.catalog {}",
+                full_cat.display()
+            )
+        })?;
+        if !canon_cat.starts_with(&canon_root) {
+            bail!(
+                "language_pack.catalog '{}' escapes the package directory",
+                cat_rel.display()
+            );
+        }
+        if package_contains_wasm_file(&canon_root) {
+            bail!("language pack must not contain any .wasm files");
+        }
+        let raw_cat = zn_i18n::read_file_bounded(&canon_cat, zn_i18n::MAX_PACK_JSON_BYTES)
+            .with_context(|| format!("failed to read {}", canon_cat.display()))?;
+        let info = zn_i18n::LanguageInfo {
+            locale: norm_locale,
+            native_name: block.native_name.clone(),
+            english_name: if block.english_name.is_empty() {
+                block.native_name.clone()
+            } else {
+                block.english_name.clone()
+            },
+            direction: zn_i18n::resolve_pack_direction(&block),
+            trust: zn_i18n::PackTrust::ThirdParty,
+            review_status: block.review_status,
+            plugin_id: Some(manifest.id.clone()),
+            pack_name: Some(trimmed_name.to_owned()),
+        };
+        zn_i18n::validate_and_compile_pack(&raw_cat, info)
+            .map_err(|e| anyhow::anyhow!("invalid language pack catalog: {e}"))?;
+        return Ok((manifest, full_json, None));
     }
 
     let wasm_rel_str = full_json
@@ -4472,7 +4652,28 @@ fn validate_plugin_manifest_json(
             .map_err(|e| anyhow::anyhow!("manifest declares invalid net host '{host}': {e}"))?;
     }
 
-    Ok((manifest, full_json, wasm_rel))
+    Ok((manifest, full_json, Some(wasm_rel)))
+}
+
+fn package_contains_wasm_file(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            if package_contains_wasm_file(&p) {
+                return true;
+            }
+        } else if p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("wasm"))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn copy_plugin_dir_safe(src: &Path, dst: &Path) -> Result<()> {
@@ -6768,5 +6969,324 @@ mod tests {
             .call_host_import("reader-demo@zinc.test", "reader", "get-state", &[json!("PDF00001")])
             .expect("get-state");
         assert_eq!(state["primary"]["pageIndex"], 2);
+    }
+
+    #[test]
+    fn language_pack_plugin_validates_and_rejects_code_or_permissions() {
+        let tmp = std::env::temp_dir().join(format!(
+            "zinc-lang-pack-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let valid_dir = tmp.join("lang-fr");
+        fs::create_dir_all(valid_dir.join("locale/fr")).expect("mkdir");
+        fs::write(
+            valid_dir.join("manifest.json"),
+            r#"{
+  "manifest_version": 1,
+  "id": "lang-fr@zinc.test",
+  "name": "French (Test)",
+  "version": "1.0.0",
+  "zinc": { "api_version": "0.1" },
+  "language_pack": {
+    "locale": "fr",
+    "native_name": "Français",
+    "direction": "ltr",
+    "catalog": "locale/fr/ui.json"
+  }
+}"#,
+        )
+        .expect("write manifest");
+        fs::write(
+            valid_dir.join("locale/fr/ui.json"),
+            r#"{"locale": "fr", "messages": {"menu.file": "Fichier", "common.cancel": "Annuler"}}"#,
+        )
+        .expect("write catalog");
+
+        let host = PluginHostRuntime::discover_with_options(
+            &[(tmp.clone(), false)],
+            tmp.join("cache"),
+            Some(tmp.join("state.json")),
+        )
+        .expect("discover");
+        let plugins = host.list_plugins();
+        let pack = plugins
+            .iter()
+            .find(|p| p.id == "lang-fr@zinc.test")
+            .expect("language pack should be discovered");
+        assert_eq!(pack.world, "language-pack");
+        assert!(pack.permissions.is_empty());
+
+        // Reject a language pack that bundles a .wasm file.
+        let with_wasm = tmp.join("bad-wasm");
+        fs::create_dir_all(with_wasm.join("locale/de")).expect("mkdir");
+        fs::write(
+            with_wasm.join("manifest.json"),
+            r#"{
+  "id": "bad-wasm@zinc.test",
+  "name": "Bad Pack",
+  "version": "1.0.0",
+  "language_pack": {
+    "locale": "de",
+    "native_name": "Deutsch",
+    "direction": "ltr",
+    "catalog": "locale/de/ui.json"
+  }
+}"#,
+        )
+        .expect("write manifest");
+        fs::write(with_wasm.join("locale/de/ui.json"), r#"{"menu.file": "Datei"}"#).expect("write");
+        fs::write(with_wasm.join("sneaky.wasm"), b"\0asm\x01\0\0\0").expect("write wasm");
+        let manifest_raw = fs::read_to_string(with_wasm.join("manifest.json")).expect("read");
+        assert!(
+            validate_plugin_manifest_json(&manifest_raw, &with_wasm).is_err(),
+            "language pack with .wasm must be rejected"
+        );
+
+        // Reject a language pack that declares permissions.
+        let with_perms = tmp.join("bad-perms");
+        fs::create_dir_all(with_perms.join("locale/es")).expect("mkdir");
+        fs::write(
+            with_perms.join("manifest.json"),
+            r#"{
+  "id": "bad-perms@zinc.test",
+  "name": "Bad Perms",
+  "version": "1.0.0",
+  "permissions": ["library.read"],
+  "language_pack": {
+    "locale": "es",
+    "native_name": "Español",
+    "direction": "ltr",
+    "catalog": "locale/es/ui.json"
+  }
+}"#,
+        )
+        .expect("write manifest");
+        fs::write(with_perms.join("locale/es/ui.json"), r#"{"menu.file": "Archivo"}"#).expect("write");
+        let perms_raw = fs::read_to_string(with_perms.join("manifest.json")).expect("read");
+        assert!(
+            validate_plugin_manifest_json(&perms_raw, &with_perms).is_err(),
+            "language pack with permissions must be rejected"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn copied_or_disabled_language_pack_is_not_enabled_and_en_pack_is_rejected() {
+        let tmp = std::env::temp_dir().join(format!(
+            "zinc-lang-pack-state-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let plugins_root = tmp.join("plugins");
+        let cache_dir = tmp.join("cache");
+        let state_file = plugins_root.join("state.json");
+        fs::create_dir_all(&plugins_root).expect("mkdir");
+
+        // 1. A language pack folder merely copied into `plugins/` (never installed or approved
+        //    in `state.json`) MUST stay disabled and MUST NOT be started or registered.
+        let copied_dir = plugins_root.join("copied-it");
+        fs::create_dir_all(copied_dir.join("locale/it")).expect("mkdir");
+        fs::write(
+            copied_dir.join("manifest.json"),
+            r#"{
+  "manifest_version": 1,
+  "id": "copied-it@zinc.test",
+  "name": "Italian (Copied)",
+  "version": "1.0.0",
+  "zinc": { "api_version": "0.1" },
+  "language_pack": {
+    "locale": "it",
+    "native_name": "Italiano",
+    "catalog": "locale/it/ui.json"
+  }
+}"#,
+        )
+        .expect("write manifest");
+        fs::write(
+            copied_dir.join("locale/it/ui.json"),
+            r#"{"locale":"it","messages":{"menu.file":"File IT"}}"#,
+        )
+        .expect("write catalog");
+
+        let mut host = PluginHostRuntime::discover_with_options(
+            &[(plugins_root.clone(), false)],
+            cache_dir.clone(),
+            Some(state_file.clone()),
+        )
+        .expect("discover");
+        let copied = host
+            .get_plugin("copied-it@zinc.test")
+            .expect("copied pack discovered");
+        assert!(
+            !copied.enabled,
+            "a language pack folder merely copied into plugins/ must NOT be enabled by default"
+        );
+        host.start_enabled_plugins();
+        assert!(
+            !zn_i18n::available_languages(false)
+                .iter()
+                .any(|l| l.plugin_id.as_deref() == Some("copied-it@zinc.test")),
+            "copied unapproved language pack must not be registered"
+        );
+
+        // 2. Installer must reject an outside pack claiming `en`, `qps-ploc`, or `qps-rtl`.
+        for reserved in ["en", "qps-ploc", "qps-rtl"] {
+            let src = tmp.join(format!("bad-{reserved}"));
+            fs::create_dir_all(src.join("locale")).expect("mkdir");
+            fs::write(
+                src.join("manifest.json"),
+                format!(
+                    r#"{{
+  "manifest_version": 1,
+  "id": "bad-{reserved}@zinc.test",
+  "name": "Bad {reserved}",
+  "version": "1.0.0",
+  "zinc": {{ "api_version": "0.1" }},
+  "language_pack": {{
+    "locale": "{reserved}",
+    "native_name": "Bad",
+    "catalog": "locale/ui.json"
+  }}
+}}"#
+                ),
+            )
+            .expect("write manifest");
+            fs::write(
+                src.join("locale/ui.json"),
+                r#"{"locale":"en","messages":{"menu.file":"Hijack"}}"#,
+            )
+            .expect("write catalog");
+            let err = host.plan_plugin_install(&src).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.to_ascii_lowercase().contains(&reserved.to_ascii_lowercase()),
+                "rejection reason for '{reserved}' should name the reserved locale, got: {msg}"
+            );
+        }
+
+        // 3. Installed pack switched OFF stays OFF after restart.
+        let src_pt = tmp.join("src-pt");
+        fs::create_dir_all(src_pt.join("locale/pt")).expect("mkdir");
+        fs::write(
+            src_pt.join("manifest.json"),
+            r#"{
+  "manifest_version": 1,
+  "id": "lang-pt@zinc.test",
+  "name": "Portuguese (Test)",
+  "version": "1.0.0",
+  "zinc": { "api_version": "0.1" },
+  "language_pack": {
+    "locale": "pt",
+    "native_name": "Português",
+    "catalog": "locale/pt/ui.json"
+  }
+}"#,
+        )
+        .expect("write pt manifest");
+        fs::write(
+            src_pt.join("locale/pt/ui.json"),
+            r#"{"locale":"pt","messages":{"menu.file":"Ficheiro"}}"#,
+        )
+        .expect("write pt catalog");
+
+        host.install_plugin_with_approval(&src_pt, Some(&[]))
+            .expect("install pt pack");
+        assert!(
+            zn_i18n::available_languages(false)
+                .iter()
+                .any(|l| l.plugin_id.as_deref() == Some("lang-pt@zinc.test"))
+        );
+
+        host.set_enabled("lang-pt@zinc.test", false)
+            .expect("disable pt pack");
+        assert!(
+            !zn_i18n::available_languages(false)
+                .iter()
+                .any(|l| l.plugin_id.as_deref() == Some("lang-pt@zinc.test"))
+        );
+
+        // Simulate restart: new PluginHostRuntime reading the same plugins_root & state.json.
+        let mut restarted = PluginHostRuntime::discover_with_options(
+            &[(plugins_root.clone(), false)],
+            cache_dir,
+            Some(state_file),
+        )
+        .expect("discover after restart");
+        assert!(
+            !restarted
+                .get_plugin("lang-pt@zinc.test")
+                .expect("pt still installed")
+                .enabled
+        );
+        restarted.start_enabled_plugins();
+        assert!(
+            !zn_i18n::available_languages(false)
+                .iter()
+                .any(|l| l.plugin_id.as_deref() == Some("lang-pt@zinc.test")),
+            "disabled pack must NOT come back after restart"
+        );
+        // The prompt/upgrade window helper (`load_enabled_language_packs_from_dir`) follows the
+        // exact same `state.json` rule and must load neither the disabled nor the copied pack.
+        assert_eq!(load_enabled_language_packs_from_dir(&plugins_root), 0);
+        assert!(
+            !zn_i18n::available_languages(false)
+                .iter()
+                .any(|l| l.plugin_id.as_deref() == Some("lang-pt@zinc.test")
+                    || l.plugin_id.as_deref() == Some("copied-it@zinc.test"))
+        );
+
+        // 4. Oversized manifest.json (> 64 KiB) and oversized catalog (> 512 KiB) are rejected
+        //    before reading into memory.
+        let big_manifest = tmp.join("big-manifest");
+        fs::create_dir_all(big_manifest.join("locale/nl")).expect("mkdir");
+        let pad_m = "a".repeat(zn_i18n::MAX_MANIFEST_JSON_BYTES + 128);
+        fs::write(
+            big_manifest.join("manifest.json"),
+            format!("{{\"pad\":\"{pad_m}\"}}"),
+        )
+        .expect("write big manifest");
+        assert!(
+            host.plan_plugin_install(&big_manifest).is_err(),
+            "oversized manifest.json must be rejected"
+        );
+
+        let big_cat = tmp.join("big-catalog");
+        fs::create_dir_all(big_cat.join("locale/nl")).expect("mkdir");
+        fs::write(
+            big_cat.join("manifest.json"),
+            r#"{
+  "manifest_version": 1,
+  "id": "big-nl@zinc.test",
+  "name": "Big Dutch",
+  "version": "1.0.0",
+  "zinc": { "api_version": "0.1" },
+  "language_pack": {
+    "locale": "nl",
+    "native_name": "Nederlands",
+    "catalog": "locale/nl/ui.json"
+  }
+}"#,
+        )
+        .expect("write manifest");
+        let pad_c = "x".repeat(zn_i18n::MAX_PACK_JSON_BYTES + 128);
+        fs::write(
+            big_cat.join("locale/nl/ui.json"),
+            format!("{{\"locale\":\"nl\",\"messages\":{{\"menu.file\":\"{pad_c}\"}}}}"),
+        )
+        .expect("write big catalog");
+        assert!(
+            host.plan_plugin_install(&big_cat).is_err(),
+            "oversized ui.json catalog must be rejected"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

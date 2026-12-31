@@ -1522,6 +1522,14 @@ impl PluginHostRuntime {
             if !rec.summary.enabled {
                 bail!("cannot start disabled plugin '{id}'");
             }
+            if rec.summary.world == "language-pack" {
+                // Data-only language pack: register translations, never start WASM code.
+                let _ = zn_i18n::load_pack_from_dir(
+                    &rec.summary.plugin_dir,
+                    zn_i18n::PackTrust::ThirdParty,
+                );
+                return Ok(WireResult::Ok(Value::Null));
+            }
             if is_document_format_only(rec) {
                 // Nothing to start: its instances are made per open document.
                 return Ok(WireResult::Ok(Value::Null));
@@ -1578,6 +1586,14 @@ impl PluginHostRuntime {
     /// Stops a plugin: runs its pending stop plan (`shutdown`, then `uninstall` when it is
     /// removed or replaced), drops the component and clears what the plugin registered.
     pub fn stop_plugin_lifecycle(&mut self, id: &str) -> Result<()> {
+        if self
+            .plugins
+            .get(id)
+            .is_some_and(|r| r.summary.world == "language-pack")
+        {
+            zn_i18n::unregister_external_pack_by_plugin_id(id);
+            return Ok(());
+        }
         let reason = self.take_stop_reason(id);
         let reports = self.stop_lifecycle(id, reason);
         for report in &reports {

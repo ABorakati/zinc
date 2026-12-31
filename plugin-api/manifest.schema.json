@@ -4,7 +4,11 @@
   "title": "Zinc plugin manifest (manifest.json)",
   "description": "The manifest at the root of a Zinc WASM plugin package (a zip with the extension .zplugin). It follows the layout of a Zotero 7 manifest.json (name, version, description, author, homepage_url, icons, applications) so a Zotero plugin author finds the same fields. Differences: `applications.zotero` is replaced by the top-level `id` and a `zinc` block; the entry is a WebAssembly component, not bootstrap.js; and permissions are declared. Version 0.1 of the plugin API; the file is design only, nothing reads it yet.",
   "type": "object",
-  "required": ["manifest_version", "id", "name", "version", "zinc", "main"],
+  "required": ["manifest_version", "id", "name", "version", "zinc"],
+  "oneOf": [
+    { "required": ["main"], "not": { "required": ["language_pack"] } },
+    { "required": ["language_pack"], "not": { "required": ["main"] } }
+  ],
   "additionalProperties": false,
   "if": { "required": ["mcp"], "properties": { "mcp": { "required": ["tools"] } } },
   "then": {
@@ -276,6 +280,22 @@
           "maxLength": 128,
           "pattern": "^(?:(?!\\.+(?:/|$))[A-Za-z0-9._-]+)(?:/(?!\\.+(?:/|$))[A-Za-z0-9._-]+)*$"
         }
+      }
+    },
+
+    "language_pack": {
+      "description": "Data-only UI language pack (no WebAssembly code, no permissions). Mutually exclusive with `main`, `permissions`, `mcp`, `web_extractor`, `document_format`, and `contributes`.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["locale", "native_name", "catalog"],
+      "properties": {
+        "locale": { "$ref": "#/$defs/localeTag" },
+        "native_name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "english_name": { "type": "string", "maxLength": 80 },
+        "direction": { "enum": ["ltr", "rtl"] },
+        "catalog": { "$ref": "#/$defs/packagePath" },
+        "glossary": { "$ref": "#/$defs/packagePath" },
+        "review_status": { "enum": ["reviewed", "machine-translated", "pseudo"], "default": "reviewed" }
       }
     },
 

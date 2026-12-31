@@ -3688,8 +3688,6 @@ dependencies = [
 [[package]]
 name = "gpui_renderer_wgpu"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e18c61ed6fc8c58788a14d847138a601f80e35298c7a51c03e5063624ab1a60"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -3708,6 +3706,7 @@ dependencies = [
  "swash",
  "ttf-parser",
  "unicode-bidi",
+ "unicode-script",
  "unicode-segmentation",
  "web-sys",
  "wgpu 31.0.1",
@@ -11345,6 +11344,7 @@ dependencies = [
  "usvg",
  "wasm-bindgen",
  "web-sys",
+ "zn-i18n",
  "zn-ui-theme",
 ]
 
@@ -11593,6 +11593,7 @@ dependencies = [
  "zn-doc-cite",
  "zn-engine-ctl",
  "zn-gpui-workspace-hack",
+ "zn-i18n",
  "zn-mcp",
  "zn-search",
  "zn-services",
@@ -11797,6 +11798,19 @@ dependencies = [
  "log",
  "ureq",
  "ureq-proto",
+]
+
+[[package]]
+name = "zn-i18n"
+version = "0.1.0"
+dependencies = [
+ "js-sys",
+ "serde",
+ "serde_json",
+ "smallvec",
+ "wasm-bindgen",
+ "web-sys",
+ "zn-gpui-workspace-hack",
 ]
 
 [[package]]
@@ -12056,6 +12070,7 @@ dependencies = [
  "serde_json",
  "zn-engine-ctl",
  "zn-gpui-workspace-hack",
+ "zn-i18n",
  "zn-plugin-sup",
  "zn-ui-state",
  "zn-ui-theme",
@@ -12073,6 +12088,7 @@ dependencies = [
  "zn-base",
  "zn-db",
  "zn-gpui-workspace-hack",
+ "zn-i18n",
  "zn-notes",
  "zn-richtext",
  "zn-ui-reader",
@@ -12095,6 +12111,7 @@ dependencies = [
  "smallvec",
  "ureq",
  "zn-gpui-workspace-hack",
+ "zn-i18n",
  "zn-ui-reader",
  "zn-ui-state",
  "zn-ui-theme",
@@ -12127,6 +12144,7 @@ dependencies = [
  "zn-connector",
  "zn-db",
  "zn-gpui-workspace-hack",
+ "zn-i18n",
  "zn-ocr",
  "zn-pdf",
  "zn-pdf-annot",
@@ -12163,6 +12181,7 @@ dependencies = [
  "zn-engine-ctl",
  "zn-gpui-workspace-hack",
  "zn-http-fetch",
+ "zn-i18n",
  "zn-services",
  "zn-tts",
  "zn-ui-state",
@@ -12190,6 +12209,7 @@ dependencies = [
  "zn-engine-ctl",
  "zn-gpui-workspace-hack",
  "zn-http-fetch",
+ "zn-i18n",
  "zn-io",
  "zn-notes",
  "zn-ocr",
@@ -12232,6 +12252,7 @@ dependencies = [
  "zn-gpui-app",
  "zn-gpui-workspace-hack",
  "zn-http-fetch",
+ "zn-i18n",
  "zn-notes",
  "zn-ops",
  "zn-pdf-annot",
@@ -12269,6 +12290,7 @@ dependencies = [
  "web-time",
  "zn-base",
  "zn-gpui-workspace-hack",
+ "zn-i18n",
  "zn-richtext",
 ]
 
@@ -12342,6 +12364,7 @@ dependencies = [
  "zn-db",
  "zn-doc-cite",
  "zn-gpui-workspace-hack",
+ "zn-i18n",
  "zn-io",
  "zn-ops",
  "zn-plugin-sup",

@@ -1,0 +1,16 @@
+{
+  "locale": "zh-Hans",
+  "review_status": "machine-translated",
+  "note": "Initial Simplified Chinese terminology glossary for Zinc (machine-translated; awaiting native speaker review). Keep terms consistent across all UI strings.",
+  "terms": {
+    "library": "文献库",
+    "collection": "分类",
+    "attachment": "附件",
+    "citation": "引文",
+    "sync": "同步",
+    "annotation": "批注",
+    "item": "条目",
+    "tag": "标签",
+    "note": "笔记"
+  }
+}

@@ -177,7 +177,7 @@ impl WorkStrip {
             .id("library-work-strip")
             .debug_selector(|| "library-work-strip".into())
             .role(Role::ProgressIndicator)
-            .aria_label("Updating library")
+            .aria_label(crate::tr(zn_i18n::MsgId::A11yUpdatingLibrary))
             .aria_numeric_value(f64::from(self.percent().unwrap_or(0)))
             .aria_min_numeric_value(0.)
             .aria_max_numeric_value(100.)

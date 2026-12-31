@@ -16,6 +16,7 @@ serde.workspace = true
 serde_json.workspace = true
 web-time = "1"
 zn-base.workspace = true
+zn-i18n = { path = "../zn-i18n" }
 # word movement in text fields, the same as in the note editor
 zn-richtext.workspace = true
 zn-gpui-workspace-hack = { version = "0.1", path = "../zn-gpui-workspace-hack" }

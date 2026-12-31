@@ -489,12 +489,14 @@ pub fn validate_open_file_path(path: &Path) -> Result<(), String> {
         return Err("Path contains invalid NUL byte".to_owned());
     }
     if is_executable_or_installer_path(path) {
+        let fallback_name = zn_i18n::t(zn_i18n::MsgId::PlatformThisFile);
         let display_name = path
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or("This file");
-        return Err(format!(
-            "For your safety, Zinc won't open \"{display_name}\" automatically because it is a program, script, or installer. Reveal it in your file manager if you want to run it."
+            .unwrap_or(fallback_name.as_str());
+        return Err(zn_i18n::tf(
+            zn_i18n::MsgId::PlatformRefuseProgramOpen,
+            &[("name", zn_i18n::Arg::Text(display_name))],
         ));
     }
     Ok(())
