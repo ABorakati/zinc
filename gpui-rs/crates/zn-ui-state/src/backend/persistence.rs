@@ -277,6 +277,8 @@ impl AppState {
                 sidebar_section_order: crate::sidebar_sections::sidebar_order_to_ids(
                     &self.sidebar_section_order,
                 ),
+                hidden_groups: self.hidden_groups.clone(),
+                show_hidden_groups: self.show_hidden_groups,
                 collapsed_itempane_sections: {
                     let mut ids: Vec<String> = self.collapsed_itempane_sections.iter().cloned().collect();
                     ids.sort();

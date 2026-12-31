@@ -5,6 +5,8 @@
 use gpui::Context;
 
 use crate::backend::AppState;
+use crate::types::LibraryView;
+use zn_db::db::libraries::Library;
 
 /// One movable section of the left sidebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -77,6 +79,37 @@ impl AppState {
         let groups = self.libraries.iter().any(|l| l.id != 1 && !l.removed);
         let order = self.sidebar_section_order.iter().copied();
         order.filter(|s| groups || *s != SidebarSection::GroupLibraries).collect()
+    }
+
+    pub fn is_group_hidden(&self, group: &Library) -> bool {
+        group.group_id.is_some_and(|id| self.hidden_groups.contains(&id))
+    }
+
+    fn is_library_open(&self, library_id: i64) -> bool {
+        self.library_id == library_id || self.selected_views.iter().any(|(id, _)| *id == library_id)
+    }
+
+    /// The groups in the sidebar. A hidden one is there only while it is open, or if hidden groups are shown.
+    pub fn shown_groups(&self) -> impl Iterator<Item = &Library> {
+        let groups = self.libraries.iter().filter(|l| l.id != 1 && !l.removed);
+        groups.filter(|l| self.show_hidden_groups || !self.is_group_hidden(l) || self.is_library_open(l.id))
+    }
+
+    /// Hide a group in the sidebar, or show it again. Hiding the open one goes to My Library.
+    pub fn toggle_group_hidden(&mut self, library_id: i64, cx: &mut Context<Self>) {
+        let Some(group_id) = self.libraries.iter().find(|l| l.id == library_id).and_then(|l| l.group_id) else {
+            return;
+        };
+        if let Some(place) = self.hidden_groups.iter().position(|id| *id == group_id) {
+            self.hidden_groups.remove(place);
+        } else {
+            self.hidden_groups.push(group_id);
+            if self.is_library_open(library_id) {
+                self.switch_library(1, LibraryView::MyLibrary, cx);
+            }
+        }
+        self.save_prefs_now();
+        cx.notify();
     }
 
     /// Move `section` to the place of `target`, and save the order. The sections in between shift

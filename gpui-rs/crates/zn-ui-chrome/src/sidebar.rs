@@ -268,11 +268,7 @@ impl SidebarView {
                     }
                 }
                 SidebarSection::GroupLibraries if st.groups_section_open && st.libraries.len() > 1 => {
-                    for lib in &st.libraries {
-                        if lib.id != 1 && !lib.removed {
-                            targets.push(SidebarNavTarget::GroupLibrary(lib.id));
-                        }
-                    }
+                    targets.extend(st.shown_groups().map(|lib| SidebarNavTarget::GroupLibrary(lib.id)));
                 }
                 _ => {}
             }
@@ -780,7 +776,6 @@ impl SidebarView {
                 collections: st.collections.clone(),
                 expanded_collections: st.expanded_collections.clone(),
                 collection_styles: st.collection_styles.clone(),
-                libraries: st.libraries.clone(),
                 tag_colors: st.tag_colors.clone(),
                 tag_filter: st.tag_filter.clone(),
                 tag_search_query: st.tag_search_query.clone(),
@@ -788,12 +783,10 @@ impl SidebarView {
             (snap, has_vis, total_filt, shown)
         };
 
-        let group_libs: Vec<Library> = snap
-            .libraries
-            .iter()
-            .filter(|l| l.id != 1 && !l.removed)
-            .cloned()
-            .collect();
+        let group_libs: Vec<(Library, bool)> = {
+            let st = self.state.read(cx);
+            st.shown_groups().map(|lib| (lib.clone(), st.is_group_hidden(lib))).collect()
+        };
 
         let collection_rows = build_collection_rows(
             &snap.collections,
@@ -1057,6 +1050,9 @@ impl SidebarView {
         let toggle = cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_section(section, cx));
         section_header(id, label, None, open, action, theme, toggle)
             .debug_selector(move || id.to_owned())
+            .when(section == SidebarSection::GroupLibraries, |d| {
+                d.on_mouse_down(MouseButton::Right, cx.listener(Self::open_groups_menu))
+            })
             .on_drag(DragSidebarSectionPayload(section), move |_, _pos, _window, cx| {
                 cx.new(|_| DragSectionGhost(label))
             })
@@ -1070,6 +1066,21 @@ impl SidebarView {
                     }
                 },
             ))
+    }
+
+    fn open_groups_menu(&mut self, ev: &MouseDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        self.state.update(cx, |st, cx| {
+            let show_hidden = PopupMenuItem::Action {
+                label: "Show Hidden Groups".into(),
+                icon: None,
+                shortcut: None,
+                checked: st.show_hidden_groups,
+                danger: false,
+                disabled: !st.libraries.iter().any(|lib| !lib.removed && st.is_group_hidden(lib)),
+                action: MenuAction::ToggleShowHiddenGroups,
+            };
+            st.open_popup_menu(ev.position, 190., vec![show_hidden], cx);
+        });
     }
 
     fn move_section(&self, section: SidebarSection, target: SidebarSection, cx: &mut Context<Self>) {
@@ -2219,7 +2230,7 @@ impl SidebarView {
 
     fn render_group_libraries_section(
         &self,
-        group_libs: &[Library],
+        group_libs: &[(Library, bool)],
         snap: &SidebarSnapshot,
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
@@ -2236,24 +2247,36 @@ impl SidebarView {
         ));
 
         if snap.groups_section_open {
-            let group_ids: Rc<[i64]> = group_libs.iter().map(|l| l.id).collect::<Vec<_>>().into();
-            for (idx, lib) in group_libs.iter().enumerate() {
+            if group_libs.is_empty() {
+                sec = sec.child(
+                    div()
+                        .pl(px(24.))
+                        .py(px(4.))
+                        .text_size(px(12. * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .child("All groups are hidden"),
+                );
+            }
+            let group_ids: Rc<[i64]> = group_libs.iter().map(|(l, _)| l.id).collect::<Vec<_>>().into();
+            for (idx, (lib, hidden)) in group_libs.iter().enumerate() {
+                let hidden = *hidden;
                 let selected = snap.is_view_selected(lib.id, &LibraryView::MyLibrary);
-                let icon_color = if selected {
-                    theme.primary
+                // A hidden group is grey, also while it is open.
+                let (icon_color, label_color) = if hidden {
+                    let grey = with_alpha(theme.foreground, 0.45);
+                    (grey, grey)
+                } else if selected {
+                    (theme.primary, theme.primary_deep)
                 } else {
-                    theme.muted_foreground
-                };
-                let label_color = if selected {
-                    theme.primary_deep
-                } else {
-                    with_alpha(theme.foreground, 0.9)
+                    (theme.muted_foreground, with_alpha(theme.foreground, 0.9))
                 };
                 let lib_id = lib.id;
+                let row_group = SharedString::from(format!("group-lib-{lib_id}"));
                 let group_ids_for_click = Rc::clone(&group_ids);
 
                 let mut row = div()
                     .id(("group-lib", idx))
+                    .group(row_group.clone())
                     .flex()
                     .min_h(px(28.))
                     .mb(px(1.))
@@ -2336,6 +2359,27 @@ impl SidebarView {
 
                 if !lib.editable {
                     row = row.child(icon("lock", 12., theme.muted_foreground));
+                }
+                if lib.group_id.is_some() {
+                    let (eye, tip) = if hidden { ("eye-off", "Show group") } else { ("eye", "Hide group") };
+                    let accent = theme.accent;
+                    let button = div()
+                        .id(("group-lib-eye", idx))
+                        .debug_selector(move || format!("group-lib-eye-{lib_id}"))
+                        .flex()
+                        .size(px(20.))
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(theme.radius_md))
+                        .hover(move |s| s.bg(accent))
+                        .tooltip(topbar_tooltip(tip))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.update(cx, |st, cx| st.toggle_group_hidden(lib_id, cx));
+                        }))
+                        .child(icon(eye, 13., theme.muted_foreground));
+                    // The row would open the group otherwise.
+                    let button = div().flex_none().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(button);
+                    row = row.child(button.when(!hidden, |d| d.opacity(0.).group_hover(row_group, |s| s.opacity(1.))));
                 }
 
                 sec = sec.child(row);
@@ -2839,7 +2883,6 @@ struct SidebarSnapshot {
     collections: Vec<Collection>,
     expanded_collections: HashSet<String>,
     collection_styles: CollectionStyleStore,
-    libraries: Vec<Library>,
     tag_colors: HashMap<String, TagColor>,
     tag_filter: Vec<String>,
     tag_search_query: String,
@@ -2890,6 +2933,8 @@ struct SidebarObserveSnapshot {
     libraries_len: usize,
     libraries_ptr: usize,
     libraries_hash: u64,
+    hidden_groups: Vec<i64>,
+    show_hidden_groups: bool,
     tags_len: usize,
     tags_ptr: usize,
     tags_sample_hash: u64,
@@ -2967,6 +3012,8 @@ impl SidebarObserveSnapshot {
             libraries_len: st.libraries.len(),
             libraries_ptr: st.libraries.as_ptr() as usize,
             libraries_hash,
+            hidden_groups: st.hidden_groups.clone(),
+            show_hidden_groups: st.show_hidden_groups,
             tags_len: st.tags.len(),
             tags_ptr: st.tags.as_ptr() as usize,
             tags_sample_hash: hash_tags_sample(&st.tags),
