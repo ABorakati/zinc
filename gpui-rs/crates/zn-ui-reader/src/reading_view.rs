@@ -22,7 +22,7 @@ use crate::pdf_engine::{
     NormalizedRect, PageAppearance, PdfDocumentData, ReaderAnnotation, TextWord,
 };
 use crate::rtl;
-use crate::spacing;
+use crate::spacing::{self, word_count};
 use crate::reading_selection::{
     ReadingBlockRegistry, ReadingSelection, ReadingTextBlock, merge_selection_highlight,
     register_block, snap_to_char_boundary,
@@ -1195,7 +1195,7 @@ fn filter_rotated_vertical_runs<'a>(words: &'a [TextWord]) -> Vec<(usize, &'a Te
         return words
             .iter()
             .enumerate()
-            .filter(|(_, w)| !w.vertical)
+            .filter(|(_, w)| !w.vertical && !w.style.hidden)
             .collect();
     }
 
@@ -1204,7 +1204,7 @@ fn filter_rotated_vertical_runs<'a>(words: &'a [TextWord]) -> Vec<(usize, &'a Te
     // Pass 1: explicit PDF text-matrix vertical flag or tall single-word rotated boxes along the
     // extreme left/right margins.
     for (idx, w) in words.iter().enumerate() {
-        if w.vertical {
+        if w.vertical || w.style.hidden {
             excluded[idx] = true;
             continue;
         }
@@ -3653,12 +3653,6 @@ fn numbered_heading_depth(trimmed: &str) -> Option<u8> {
     } else {
         None
     }
-}
-
-/// The words of a line; for scripts without spaces, about what they would be.
-fn word_count(text: &str) -> usize {
-    let ideographs = text.chars().filter(|c| spacing::is_ideograph(*c)).count();
-    text.split_whitespace().count() + ideographs / 2
 }
 
 /// The heading level of a line, by the lines around it as well as by itself.
@@ -11595,8 +11589,8 @@ mod tests {
         }
     }
 
-    const PLAIN: WordStyle = WordStyle { bold: false, italic: false, font: 1 };
-    const BOLD: WordStyle = WordStyle { bold: true, italic: false, font: 3 };
+    const PLAIN: WordStyle = WordStyle { bold: false, italic: false, font: 1, hidden: false };
+    const BOLD: WordStyle = WordStyle { bold: true, italic: false, font: 3, hidden: false };
     const LEFT: (f32, f32) = (0.10, 0.47);
     const RIGHT: (f32, f32) = (0.53, 0.90);
     const WIDE: (f32, f32) = (0.10, 0.90);

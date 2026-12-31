@@ -6,6 +6,7 @@ pub mod controls;
 mod find_text;
 pub mod gpu_render;
 pub mod hayro_render;
+mod hidden_text;
 pub mod ink_and_area;
 pub mod paper_markdown;
 pub mod pdf_engine;

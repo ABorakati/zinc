@@ -27,6 +27,7 @@ use smallvec::smallvec;
 use zn_pdf_annot::PdfAnnotation;
 
 use crate::annotation_model::{self, PageSpace};
+use crate::hidden_text::{Canvas, Ink, Placed, hidden_words};
 use crate::rtl;
 
 /// Largest rendered side in device pixels (`hayro`'s `RenderContext` uses `u16`).
@@ -190,6 +191,8 @@ pub struct WordStyle {
     pub italic: bool,
     /// Tells fonts apart; zero when it is not known or the word has several.
     pub font: u32,
+    /// Nobody sees the word: white on white, too small, covered or outside the page.
+    pub hidden: bool,
 }
 
 /// Document outline (table of contents) entry.
@@ -3130,6 +3133,7 @@ struct GlyphBox {
     run: u32,
     vertical: bool,
     style: WordStyle,
+    ink: Ink,
 }
 
 #[derive(Default)]
@@ -3138,20 +3142,50 @@ struct TextCollector {
     run: u32,
     /// The style of every font seen.
     styles: HashMap<u128, WordStyle>,
+    canvas: Canvas,
 }
 
 impl<'a> Device<'a> for TextCollector {
-    fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
-    fn push_clip_path(&mut self, _: &ClipPath) {}
-    fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode, _: bool, _: bool) {}
-    fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {}
-    fn pop_clip(&mut self) {}
-    fn pop_transparency_group(&mut self) {}
+    fn draw_path(&mut self, path: &BezPath, props: DrawProps<'a>, mode: &DrawMode) {
+        let see_through =
+            props.soft_mask.is_some() || !matches!(props.blend_mode, BlendMode::Normal);
+        self.canvas.path(path, props.transform, &props.paint, see_through, mode);
+    }
+    fn push_clip_path(&mut self, clip: &ClipPath) {
+        self.canvas.push_clip(&clip.path);
+    }
+    fn push_transparency_group(
+        &mut self,
+        opacity: f32,
+        mask: Option<SoftMask<'a>>,
+        blend: BlendMode,
+        _isolated: bool,
+        _knockout: bool,
+    ) {
+        self.canvas.push_group(opacity, mask.is_some(), blend);
+    }
+    fn draw_image(&mut self, image: Image<'a, '_>, props: ImageDrawProps<'a>) {
+        self.canvas.picture(props.transform, (image.width(), image.height()));
+    }
+    fn pop_clip(&mut self) {
+        self.canvas.pop_clip();
+    }
+    fn pop_transparency_group(&mut self) {
+        self.canvas.pop_group();
+    }
 
-    fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, _mode: &DrawMode) {
+    fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, mode: &DrawMode) {
         self.run += 1;
+        let first = self.glyphs.len();
         for glyph in run.glyphs() {
             self.push_glyph(glyph, props.transform * glyph.transform());
+        }
+        if let Some(at) = self.glyphs.get(first) {
+            let middle = Point::new(f64::from(at.x0 + at.x1) / 2.0, f64::from(at.y0 + at.y1) / 2.0);
+            let ink = self.canvas.ink(middle, &props.paint, mode);
+            for glyph in &mut self.glyphs[first..] {
+                glyph.ink = ink;
+            }
         }
     }
 }
@@ -3179,6 +3213,7 @@ impl TextCollector {
                         bold,
                         italic,
                         font: font as u32 | 1,
+                        hidden: false,
                     }
                 });
                 (font, o.advance_width(), style)
@@ -3207,6 +3242,7 @@ impl TextCollector {
                     run: self.run,
                     vertical,
                     style,
+                    ink: Ink::default(),
                 });
             }
             return;
@@ -3246,6 +3282,7 @@ impl TextCollector {
             run: self.run,
             vertical,
             style,
+            ink: Ink::default(),
         });
     }
 }
@@ -3489,6 +3526,26 @@ fn extract_page_words<'a>(
     }
     if let Some(w) = cur.take() {
         raw_words.push(w);
+    }
+
+    let placed: Vec<Placed> = (raw_words.iter())
+        .map(|w| {
+            let first = &col.glyphs[w.glyphs.start];
+            Placed {
+                rect: Rect::new(w.x0.into(), w.y0.into(), w.x1.into(), w.y1.into()),
+                text: &w.text,
+                height: match (first.font, w.vertical) {
+                    (0, _) => None,
+                    (_, true) => Some(first.x1 - first.x0),
+                    (_, false) => Some(first.y1 - first.y0),
+                },
+                ink: first.ink,
+            }
+        })
+        .collect();
+    let hidden = hidden_words(&col.canvas, &placed, (pw.into(), ph.into()));
+    for (w, hidden) in raw_words.iter_mut().zip(hidden) {
+        w.style.hidden = hidden;
     }
 
     if let Some(RtlLines { page_rtl, .. }) = rtl_lines {

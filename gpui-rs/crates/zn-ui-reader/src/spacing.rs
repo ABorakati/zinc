@@ -7,6 +7,12 @@ pub(crate) fn is_ideograph(c: char) -> bool {
         | '\u{F900}'..='\u{FAFF}' | '\u{20000}'..='\u{3FFFF}')
 }
 
+/// The words of a line; for scripts without spaces, about what they would be.
+pub(crate) fn word_count(text: &str) -> usize {
+    let ideographs = text.chars().filter(|c| is_ideograph(*c)).count();
+    text.split_whitespace().count() + ideographs / 2
+}
+
 /// Punctuation as wide as an ideograph, with its own room around it.
 fn is_wide_punctuation(c: char) -> bool {
     matches!(c, '\u{3001}'..='\u{3003}' | '\u{3008}'..='\u{3011}' | '\u{3014}'..='\u{301F}'
