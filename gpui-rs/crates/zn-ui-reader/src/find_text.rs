@@ -12,6 +12,7 @@ use std::ops::Range;
 
 use crate::pdf_engine::{NormalizedRect, SearchMatch, TextWord};
 use crate::rtl;
+use crate::spacing::has_space_between;
 
 /// Most matches one search keeps: past this the counter shows "2000+".
 pub const MAX_FIND_MATCHES: usize = 2000;
@@ -63,10 +64,12 @@ fn is_line_wrap_hyphen(word: &str) -> bool {
 /// ligatures expand, soft hyphens strip, and Turkish/Greek characters fold cleanly.
 pub fn normalize_query(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
-    for (i, token) in raw.split_whitespace().enumerate() {
-        if i > 0 {
+    let mut before = "";
+    for token in raw.split_whitespace() {
+        if !before.is_empty() && has_space_between(before, token) {
             out.push(' ');
         }
+        before = token;
         for c in token.chars() {
             push_folded_char(c, &mut out);
         }
@@ -180,7 +183,7 @@ impl PageFindText {
         if trimmed.is_empty() {
             return;
         }
-        if !self.spans.is_empty() {
+        if !self.spans.is_empty() && has_space_between(&self.orig, trimmed) {
             self.lower.push(' ');
             self.orig.push(' ');
         }
@@ -222,7 +225,8 @@ impl PageFindText {
             let mut bounds = Vec::with_capacity(self.spans.len());
             let mut glue_prev = false;
             for (i, sp) in self.spans.iter().enumerate() {
-                if i > 0 && !glue_prev {
+                let spaced = i > 0 && self.spans[i - 1].orig.1 < sp.orig.0;
+                if spaced && !glue_prev {
                     lower.push(' ');
                 }
                 let raw_orig = &self.orig[sp.orig.0 as usize..sp.orig.1 as usize];

@@ -191,10 +191,7 @@ fn words_to_page_lines(page_index: usize, words: &[TextWord]) -> Vec<PageLine> {
         if token.is_empty() {
             continue;
         }
-        if !cur_text.is_empty() {
-            cur_text.push(' ');
-        }
-        cur_text.push_str(token);
+        crate::spacing::push_word(&mut cur_text, token);
         cur_spans.push((w.x, w.x + w.w));
         x0 = x0.min(w.x);
         y0 = y0.min(w.y);

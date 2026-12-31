@@ -23,6 +23,7 @@ mod rtl;
 mod scrollbar;
 pub mod session_and_ops;
 mod sidebar;
+mod spacing;
 #[cfg(test)]
 mod test_pdf;
 pub mod tile_cache;

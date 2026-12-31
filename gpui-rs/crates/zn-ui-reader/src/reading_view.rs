@@ -22,6 +22,7 @@ use crate::pdf_engine::{
     NormalizedRect, PageAppearance, PdfDocumentData, ReaderAnnotation, TextWord,
 };
 use crate::rtl;
+use crate::spacing;
 use crate::reading_selection::{
     ReadingBlockRegistry, ReadingSelection, ReadingTextBlock, merge_selection_highlight,
     register_block, snap_to_char_boundary,
@@ -2067,7 +2068,7 @@ fn format_line_words_with_superscripts(
         if let Some((stem, cite)) =
             split_glued_superscript_word(trimmed, geom_protrudes, page_has_sup_cites)
         {
-            if !out.is_empty() {
+            if !out.is_empty() && spacing::has_space_between(&out, stem) {
                 out.push(' ');
             }
             let run_start = out.len();
@@ -2088,7 +2089,7 @@ fn format_line_words_with_superscripts(
             continue;
         }
 
-        if !out.is_empty() {
+        if !out.is_empty() && spacing::has_space_between(&out, trimmed) {
             out.push(' ');
         }
         let run_start = out.len();
@@ -2125,8 +2126,7 @@ fn segment_row_into_cells(words: &[(usize, &TextWord)], row_h: f32) -> Vec<Table
         if let Some(last) = cells.last_mut() {
             let gap = w.x - last.x_end;
             if gap <= col_gap_threshold {
-                last.text.push(' ');
-                last.text.push_str(tok);
+                spacing::push_word(&mut last.text, tok);
                 last.x_end = last.x_end.max(w.x + w.w);
                 continue;
             }
@@ -2143,7 +2143,7 @@ fn segment_row_into_cells(words: &[(usize, &TextWord)], row_h: f32) -> Vec<Table
             let end = starts.get(k + 1).copied().unwrap_or(words.len());
             let mut own: Vec<&TextWord> = words[starts[k]..end].iter().map(|(_, w)| *w).collect();
             rtl::words_in_logical_order(&mut own, false, |w| *w);
-            cell.text = own.iter().map(|w| w.text.trim()).collect::<Vec<_>>().join(" ");
+            cell.text = spacing::join_words(own.iter().map(|w| w.text.trim()));
         }
     }
     cells
@@ -3657,13 +3657,8 @@ fn numbered_heading_depth(trimmed: &str) -> Option<u8> {
 
 /// The words of a line; for scripts without spaces, about what they would be.
 fn word_count(text: &str) -> usize {
-    let ideographs = text.chars().filter(|c| is_ideograph(*c)).count();
+    let ideographs = text.chars().filter(|c| spacing::is_ideograph(*c)).count();
     text.split_whitespace().count() + ideographs / 2
-}
-
-fn is_ideograph(c: char) -> bool {
-    matches!(c, '\u{3040}'..='\u{30FF}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}'
-        | '\u{F900}'..='\u{FAFF}' | '\u{20000}'..='\u{3FFFF}')
 }
 
 /// The heading level of a line, by the lines around it as well as by itself.
@@ -3743,7 +3738,11 @@ fn heading_level_in_flow(
         (below.x_start - line.x_start).abs() <= 0.025 || (middle(below) - middle(line)).abs() <= 0.02
     };
     let placed = text_below.is_some_and(|below| {
-        line.bold || depth.is_some() || (in_column(below) && (taller || below.font != line.font))
+        line.bold
+            || depth.is_some()
+            || (in_column(below)
+                && (taller
+                    || below.font != line.font && !fills_column(lines, region_of, end - 1)))
     });
     (ends_above && placed).then(|| depth.unwrap_or(3))
 }
@@ -4190,13 +4189,16 @@ impl DocumentWords {
         if hyphen == '\u{00AD}' {
             return LineEnd::Divided;
         }
-        let before = line[..line.len() - hyphen.len_utf8()].split_whitespace().next_back();
+        let stem = &line[..line.len() - hyphen.len_utf8()];
+        // Chinese typesetting programs set this one as a character of its own.
+        let stem = if hyphen == '\u{2043}' { stem.trim_end() } else { stem };
+        let before = stem.split_whitespace().next_back();
         let before = before.unwrap_or_default().trim_start_matches(|c: char| !c.is_alphanumeric());
         let after = next.split_whitespace().next().unwrap_or_default();
         let after = after.trim_end_matches(|c: char| !c.is_alphanumeric());
         // A dash or a minus sign, not a hyphen: "a -", "--".
         if line.ends_with("--")
-            || line[..line.len() - hyphen.len_utf8()].ends_with(char::is_whitespace)
+            || stem.ends_with(char::is_whitespace)
             || !before.ends_with(char::is_alphanumeric)
             || !after.starts_with(char::is_alphanumeric)
         {
@@ -4254,10 +4256,12 @@ fn join_hyphenated_line_with_runs(
 
     if !target.is_empty() {
         match words.line_end(target, next_trimmed) {
-            LineEnd::Space => target.push(' '),
+            LineEnd::Space if spacing::has_space_between(target, next_trimmed) => target.push(' '),
+            LineEnd::Space => {}
             LineEnd::Joined => {}
             LineEnd::Divided => {
                 target.pop();
+                target.truncate(target.trim_end().len());
                 let new_len = target.len() as u32;
                 while let Some(last) = target_runs.last_mut() {
                     if last.byte_start >= new_len {
@@ -4426,10 +4430,7 @@ fn build_grid_from_flow_lines(rows: &[&FlowLine]) -> Option<(Vec<String>, Vec<Ve
             if best_dist <= 0.06 {
                 aligned_cells += 1;
             }
-            if !cells[best_col].is_empty() {
-                cells[best_col].push(' ');
-            }
-            cells[best_col].push_str(span.text.trim());
+            spacing::push_word(&mut cells[best_col], span.text.trim());
         }
         grid.push(cells);
     }

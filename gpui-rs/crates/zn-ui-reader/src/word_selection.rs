@@ -362,11 +362,7 @@ pub(crate) fn compute_word_selection(
         return (Vec::new(), String::new());
     }
     let selected = words_between(words, anchor, focus);
-    let text = selected
-        .iter()
-        .map(|w| w.text.as_str())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let text = crate::spacing::join_words(selected.iter().map(|w| w.text.as_str()));
     (crate::reader_view::merge_words_to_rects(&selected), text)
 }
 

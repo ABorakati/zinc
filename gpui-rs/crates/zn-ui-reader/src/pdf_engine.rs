@@ -3555,7 +3555,7 @@ fn words_to_plain_text(words: &[TextWord]) -> String {
         if let Some(prev) = last_line {
             if prev != w.line {
                 out.push('\n');
-            } else {
+            } else if crate::spacing::has_space_between(&out, &w.text) {
                 out.push(' ');
             }
         }

@@ -512,9 +512,8 @@ impl ReaderView {
             .filter(|w| w.line <= first_line + 1)
             .take(6)
             .map(|w| w.text.trim())
-            .filter(|t| !t.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
+            .filter(|t| !t.is_empty());
+        let snippet = crate::spacing::join_words(snippet);
         (snippet.len() >= 4).then_some(snippet)
     }
 
