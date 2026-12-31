@@ -1,7 +1,7 @@
 # Prompts for AI Chat
 
 A plugin can offer ready-made prompts in [AI Chat](../../user-guide/ai-chat.md). The WIT is `plugin-api/wit/chat.wit` (interface `chat`), in the worlds
-`plugin`, `plugin-ui` and `plugin-minimal`. It needs **Zinc 0.9.8** or later. The sample is `plugin-api/samples/reading-prompts`.
+`plugin`, `plugin-ui` and `plugin-minimal`. It needs **Zinc 0.10.0** or later. The sample is `plugin-api/samples/reading-prompts`.
 
 ## What the user sees
 
@@ -64,7 +64,7 @@ long runs of blank space, so that the user sees all of what is added. The icon i
 
 ## Older versions of Zinc
 
-Name the version in the manifest: `"zinc": { "api_version": "0.1", "min_version": "0.9.8" }`. An older Zinc still loads the plugin and answers `set-prompts` with the error `unavailable`.
+Name the version in the manifest: `"zinc": { "api_version": "0.1", "min_version": "0.10.0" }`. An older Zinc still loads the plugin and answers `set-prompts` with the error `unavailable`.
 A plugin that does other things too should catch it, so that its `startup` goes on:
 
 ```js

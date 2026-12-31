@@ -6,19 +6,22 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-31
+
 ### Added
 
 - **Interface languages and language packs (#111):** switch Zinc's menus, dialogs and settings to another language under **Settings > Appearance > Language** without restarting, leaving your library data and PDFs untouched. Zinc starts in English until you pick another language or choose **System language**. Simplified Chinese and Arabic are included as machine translations that native speakers have not checked yet (with mirrored right-to-left layout for Arabic, tested on Linux only so far), and other languages can be installed as data-only `.znplugin` language packs in **Settings > Plugins**.
-- **Give a file a title (#120, @alberti42):** right-click a file and choose **Edit Title…**. The file keeps its name. When you rename a file, a title that was only its old name now changes with it, as in Zotero.
-- **Hide groups you do not need (#126, @alberti42):** right-click a group in the sidebar and choose **Hide Group**. Right-click **Group Libraries** and choose **Show Hidden Groups** to see them again. Hidden groups still sync.
-- **A switch for other AI apps:** **Settings > AI > Let other AI apps use your library** lets AI apps you connected, such as Claude Code, use your library, or stops them all at once. If you already use Zinc, it is on and your apps stay connected. New users start with it off.
-- **Plugin actions beside selected PDF text (#99, @letrangerj):** plugins with Reader access can add buttons to the floating text selection popup, for tools such as translation or dictionaries.
-- **Choose the assistant's mode, model and more in AI Chat (#123, reported by @alberti42):** menus under the message box and in **Chat settings** change the settings the assistant offers, such as its mode, model and thinking level, and Zinc remembers your choice for the next chat. Assistants and models now show their logos. Before, they could only be read, and the mode was shown twice.
-- **OpenCode and Oh My Pi in AI Chat:** they are now listed like Claude Code and Codex when Zinc finds them on your computer. Zinc starts them so that they ask before they change files or run commands. If you added OpenCode before, from the list or by its command, it stays as it was.
-- **Ready-made prompts from plugins in AI Chat:** plugins can bring prompts, which you find in a menu at the message box. Picking one adds its text to your message, and you send it yourself. For plugin authors, the new guide *Prompts for AI Chat* shows how.
+- **AI Chat can look at pages as pictures:** for scans, figures and formulas. It asks before more than 15 pages of a paper for one question, and again after 60. You can give this to another assistant or model in the chat settings.
 - **Hear AI Chat answers:** **Read aloud** under a finished answer reads it with your Read Aloud voice, or one you choose in the chat settings. Tables, formulas, code and web addresses are said sensibly, and **Read with explanations** has a model put them into plain sentences first.
 - **Ask AI Chat to read a paper to you:** "read me the abstract" opens the PDF and starts Read Aloud there. Zinc asks first before it uses an online voice that may cost money.
-- **AI Chat can look at pages as pictures:** for scans, figures and formulas. It asks before more than 15 pages of a paper for one question, and again after 60. You can give this to another assistant or model in the chat settings.
+- **Choose the assistant's mode, model and more in AI Chat (#123, reported by @alberti42):** menus under the message box and in **Chat settings** change the settings the assistant offers, such as its mode, model and thinking level, and Zinc remembers your choice for the next chat. Assistants and models now show their logos. Before, they could only be read, and the mode was shown twice.
+- **OpenCode and Oh My Pi in AI Chat:** they are now listed like Claude Code and Codex when Zinc finds them on your computer. Zinc starts them so that they ask before they change files or run commands. If you added OpenCode before, from the list or by its command, it stays as it was.
+- **Tools from plugins:** plugins can bring tools for assistants. In **Settings > AI > Tools from plugins** you choose for each plugin whether AI Chat and other AI apps may use them; both are off at first. AI Chat asks you before every single use and shows the plugin and everything that is sent to it. Other AI apps get only the tools you agreed to: those that an update adds or changes wait until you offer them too.
+- **Ready-made prompts from plugins in AI Chat:** plugins can bring prompts, which you find in a menu at the message box. Picking one adds its text to your message, and you send it yourself. For plugin authors, the new guide *Prompts for AI Chat* shows how.
+- **A switch for other AI apps:** **Settings > AI > Let other AI apps use your library** lets AI apps you connected, such as Claude Code, use your library, or stops them all at once. If you already use Zinc, it is on and your apps stay connected. New users start with it off.
+- **Plugin actions beside selected PDF text (#99, @letrangerj):** plugins with Reader access can add buttons to the floating text selection popup, for tools such as translation or dictionaries.
+- **Give a file a title (#120, @alberti42):** right-click a file and choose **Edit Title…**. The file keeps its name. When you rename a file, a title that was only its old name now changes with it, as in Zotero.
+- **Hide groups you do not need (#126, @alberti42):** right-click a group in the sidebar and choose **Hide Group**. Right-click **Group Libraries** and choose **Show Hidden Groups** to see them again. Hidden groups still sync.
 
 ### Changed
 
@@ -29,31 +32,34 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Sharp previews at every size (#112, @alberti42):** the pages in the item pane, at the top and under **Files**, are now drawn for the exact size they have on your screen. While you resize the item pane they are stretched, and they no longer flicker.
 - **The same width everywhere in the item pane (#112, @alberti42):** the sections are now as wide as the preview at the top, and a PDF under **Files** no longer has a second grey frame. Its pages grow with the item pane.
 - **Less memory:** Zinc keeps the previews it prepared in much less memory, and reserves less for drawing PDFs. On Linux it also returns memory that it no longer needs. Previews appear as quickly as before.
-- **Tools from plugins:** plugins can bring tools for assistants. In **Settings > AI > Tools from plugins** you choose for each plugin whether AI Chat and other AI apps may use them; both are off at first. AI Chat asks you before every single use and shows the plugin and everything that is sent to it. Other AI apps get only the tools you agreed to: those that an update adds or changes wait until you offer them too.
 - **Safer questions in AI Chat:** **Allow** works only after the question has been in its place for a moment without typing, so a click or key meant for something else is not an answer. Dialogs, menus and messages of plugins wait while Zinc asks whether an assistant, a program or a new plugin may do something.
 
 ### Fixed
 
-- **AI Chat right after Zinc starts:** a chat opened while Zinc was still starting said that the assistant could not add, organise or export anything. The chat now waits until Zinc has started, and the assistant gets all tools.
-- **The questions of AI Chat are in your language:** what Zinc asks before the assistant changes your library, looks at many pages as pictures or reads with an online voice was in English also with Zinc set to Chinese or Arabic. Names and values stay as they are, and what the assistant is told stays in English.
-- **The key of your own speech server is kept after a restart:** with an API key for an **OpenAI-compatible server**, Read Aloud stopped sending it once Zinc was closed, so a server that asks for it refused to speak until you entered the key again. This was so since Read Aloud arrived in 0.4.15.
-- **Hidden text in PDFs:** some files hold text that you cannot see, such as white letters on white paper, and it can tell an AI assistant to praise the paper. AI Chat, Reading View and Read Aloud now leave such text out, and the assistant is told on which pages it is. The text layer of scanned pages is kept.
-- **Long documents are read to the end:** AI Chat and Reading View stopped after page 120 of a long document without saying so. Now they have all pages, up to 2,000. For a longer document, both say which pages are missing.
-- **Arabic, Persian and Hebrew PDFs:** in many of these files each word came out backwards, so Find did not find it, and copied text, Read Aloud, Reading View and AI Chat were wrong. Words now have their letters in the right order, also beside Latin words and numbers. Find treats the Arabic and Persian forms of the same letter alike and ignores vowel signs.
+- **Papers from zotero.org and from other programs are found:** a paper that a program added or changed through Zotero's local address (`/api/users/...`, for example with `pyzotero`) was missing from **Full text** in the search box and New Tab, and from the search of AI Chat, of connected AI apps and of the `zinc` command, until something else changed it. Its notes were also missing from **Everything**. The same happened to **every paper that arrived or changed through the sync with zotero.org**, and to papers changed by a linked `.bib` file or by your choice in a sync conflict. After the update, Zinc repairs the search of your library once, in the background, so papers that were missing or found by their old text are found as they are now.
 - **Whole sentences in Reading View and AI Chat:** a sentence that goes on in the next column or on the next page is no longer cut in two, with a caption, a note or the page title in between. In papers with many formulas, each printed line was a paragraph of its own; now the lines of a paragraph stay together.
+- **Tables in Reading View and AI Chat:** many more tables with a caption and lines are now read with their rows and columns, and a source in an AI answer marks the row it means. Formulas and figures are no longer shown as tables. Where a table cannot be read with certainty, the assistant is told to look at its picture.
 - **Headings in Reading View and AI Chat:** lines of text are no longer shown as headings, long titles are one heading instead of several, and bold headings in the size of the text are found.
+- **Long documents are read to the end:** AI Chat and Reading View stopped after page 120 of a long document without saying so. Now they have all pages, up to 2,000. For a longer document, both say which pages are missing.
+- **Hidden text in PDFs:** some files hold text that you cannot see, such as white letters on white paper, and it can tell an AI assistant to praise the paper. AI Chat, Reading View and Read Aloud now leave such text out, and the assistant is told on which pages it is. The text layer of scanned pages is kept.
 - **Hyphens at the end of a line:** "open-domain" became "opendomain" when a line ended after the hyphen. Zinc now looks at how the document writes the word elsewhere and keeps hyphens that belong to it.
 - **Chinese and Japanese PDFs:** spaces between the characters of stretched lines ("乙 炔 雌 醇") are gone from Reading View, AI Chat and copied text, and Find finds such words.
-- **Tables in Reading View and AI Chat:** many more tables with a caption and lines are now read with their rows and columns, and a source in an AI answer marks the row it means. Formulas and figures are no longer shown as tables. Where a table cannot be read with certainty, the assistant is told to look at its picture.
+- **Arabic, Persian and Hebrew PDFs:** in many of these files each word came out backwards, so Find did not find it, and copied text, Read Aloud, Reading View and AI Chat were wrong. Words now have their letters in the right order, also beside Latin words and numbers. Find treats the Arabic and Persian forms of the same letter alike and ignores vowel signs. In Reading View, long paragraphs in these languages can still stand partly outside the column.
 - **Links to a passage of a long book:** opening one from AI Chat no longer stops the window while Zinc reads the book.
-- **Tools made for Zotero 10 can add papers through the local address:** `pyzotero` and Zotero MCP servers refused to write to Zinc, or said that a paper was not added when it was. Zinc now sends the `Zotero-Server-ID` and the list of new keys that they look for.
-- **Keys in the log:** with the most detailed log level (`ZN_LOG=trace`), Zinc wrote whole requests, with their keys, into its log file. It no longer does.
-- **Papers from zotero.org and from other programs are found:** a paper that a program added or changed through Zotero's local address (`/api/users/...`, for example with `pyzotero`) was missing from **Full text** in the search box and New Tab, and from the search of AI Chat, of connected AI apps and of the `zinc` command, until something else changed it. Its notes were also missing from **Everything**. The same happened to **every paper that arrived or changed through the sync with zotero.org**, and to papers changed by a linked `.bib` file or by your choice in a sync conflict. After the update, Zinc repairs the search of your library once, in the background, so papers that were missing or found by their old text are found as they are now.
-- **Folded sections stay folded (#124, @alberti42):** **Saved Searches** and **Group Libraries** in the sidebar were open again after each start. Zinc now remembers them. A link and a new saved search open the section they belong to.
-- **An emptied field stays empty (#127, @alberti42):** if you deleted the text of a field in the item pane, such as the date, and then clicked elsewhere, the old text came back. Now Zinc saves the empty field, as it already did with `Enter`. A title keeps its text.
+- **AI Chat right after Zinc starts:** a chat opened while Zinc was still starting said that the assistant could not add, organise or export anything. The chat now waits until Zinc has started, and the assistant gets all tools.
 - **Your assistant asks in the chat:** if you also connected your assistant to Zinc for use outside the chat, AI Chat now keeps it on Zinc's tools in the chat, which ask you before each change. This works fully for Claude Code and Codex, and partly for others; the user guide has a table. Your assistant's own settings are not changed.
 - **Antigravity finds Zinc again:** **Add to Antigravity** in **Settings > AI** wrote to a file that current versions of Antigravity do not read. It now writes to the right one, and Antigravity can use your library while Zinc is closed too. If you added Zinc before, press the button once more.
-- **AI Chat uses only Zinc's own tools:** tools that plugins bring stay out of AI Chat until you can allow them for each plugin. The user guide no longer mentions a setting for this that does not exist yet.
+- **The key of your own speech server is kept after a restart:** with an API key for an **OpenAI-compatible server**, Read Aloud stopped sending it once Zinc was closed, so a server that asks for it refused to speak until you entered the key again. This was so since Read Aloud arrived in 0.4.15.
+- **Tools made for Zotero 10 can add papers through the local address:** `pyzotero` and Zotero MCP servers refused to write to Zinc, or said that a paper was not added when it was. Zinc now sends the `Zotero-Server-ID` and the list of new keys that they look for.
+- **Folded sections stay folded (#124, @alberti42):** **Saved Searches** and **Group Libraries** in the sidebar were open again after each start. Zinc now remembers them. A link and a new saved search open the section they belong to.
+- **An emptied field stays empty (#127, @alberti42):** if you deleted the text of a field in the item pane, such as the date, and then clicked elsewhere, the old text came back. Now Zinc saves the empty field, as it already did with `Enter`. A title keeps its text.
+- **Keys in the log:** with the most detailed log level (`ZN_LOG=trace`), Zinc wrote whole requests, with their keys, into its log file. It no longer does.
+
+### Contributors
+
+- **Andrea Alberti (@alberti42):** sharp previews and one width in the item pane (#112), titles for files (#120), folded sections stay folded (#124), the double-click on the preview of a card (#125), hidden groups (#126), and a field that stays empty (#127). The page with all AI settings (#122) and the menus for mode and model (#123) go back to an idea and a report of his.
+- **@letrangerj:** plugin actions beside selected PDF text (#99).
+- **@tuoyuangui:** asked for Zinc in other languages, first of all Simplified Chinese (#111).
 
 ## [0.9.7] - 2026-12-30
 
@@ -1325,7 +1331,8 @@ The first start upgrades the library database to schema v3 (it adds the search i
 - Institution sign-in window (OpenAthens, Shibboleth, library proxy) for Find Full Text; a sign-in from the earlier Electrobun build is carried over.
 - Browser connector (native messaging) included in the installer.
 
-[unreleased]: https://github.com/ABorakati/zinc/compare/v0.9.7...HEAD
+[unreleased]: https://github.com/ABorakati/zinc/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/ABorakati/zinc/compare/v0.9.7...v0.10.0
 [0.9.7]: https://github.com/ABorakati/zinc/compare/v0.9.6...v0.9.7
 [0.9.6]: https://github.com/ABorakati/zinc/compare/v0.9.5...v0.9.6
 [0.9.5]: https://github.com/ABorakati/zinc/compare/v0.9.4...v0.9.5

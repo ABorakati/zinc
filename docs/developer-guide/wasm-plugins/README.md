@@ -52,7 +52,7 @@ One package, `zinc:plugin@0.1.0`, spread over twelve files.
 | `reader-events`, `note-events` | reader.wit | plugin exports | Reader and note editor callbacks |
 | `web-extractor` | extract.wit | plugin exports | Data-only web metadata detection and extraction (`detect`, `extract`); sample in `plugin-api/samples/youtube-extractor/` |
 | `document-format` | format.wit | plugin exports | Open a file format in the page reader (`open`, `render-page`, `page-words`, `outline`, `page-links`), one instance per document; world `plugin-format` only ([document-formats.md](document-formats.md), community example: [zinc-djvu-reader](https://github.com/ashutoshjangle/zinc-djvu-reader)) |
-| `chat` | chat.wit | host imports | Ready-made prompts for AI Chat (`set-prompts`); Zinc 0.9.8 and later ([chat.md](chat.md)); sample in `plugin-api/samples/reading-prompts/` |
+| `chat` | chat.wit | host imports | Ready-made prompts for AI Chat (`set-prompts`); Zinc 0.10.0 and later ([chat.md](chat.md)); sample in `plugin-api/samples/reading-prompts/` |
 | `research` | research.wit | host imports | Deny-by-default research workflow bridge (`capabilities`, `run-workflow`, `stage-note-proposal`) letting explicitly authorized plugins run scoped `compare-sources`, `synthesize-sources` or `ask-sources` turns through the host's connected AI Chat assistant and stage save-as-note proposals (`pending-approval`) without direct library writes or agent-launch access; sample in `plugin-api/samples/research-chat/` |
 
 Check the whole package from the worktree root:

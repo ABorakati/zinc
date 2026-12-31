@@ -1,6 +1,6 @@
 package zinc:plugin@0.1.0;
 
-/// Ready-made prompts for AI Chat, Zinc's optional chat with an assistant (Zinc 0.9.8 and later).
+/// Ready-made prompts for AI Chat, Zinc's optional chat with an assistant (Zinc 0.10.0 and later).
 ///
 /// Zinc shows the prompts in a menu at the chat's message box, under the plugin's name. Choosing one adds its text to what the
 /// user is writing. The user reads it and sends it, or not: a plugin cannot send, and it is not told that its prompt was chosen.

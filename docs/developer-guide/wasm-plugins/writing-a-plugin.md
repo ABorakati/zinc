@@ -139,7 +139,7 @@ A plugin can offer tools to AI agents, through Zinc's MCP server and in AI Chat:
 
 ## Prompts for AI Chat
 
-A plugin can offer ready-made prompts in a menu at the message box of AI Chat (Zinc 0.9.8 and later). Choosing one adds its text to the user's message; the user sends it. It needs no permission: `chat.set-prompts` (JS `ext.chatPrompt`). See [chat.md](chat.md) and the sample `plugin-api/samples/reading-prompts`.
+A plugin can offer ready-made prompts in a menu at the message box of AI Chat (Zinc 0.10.0 and later). Choosing one adds its text to the user's message; the user sends it. It needs no permission: `chat.set-prompts` (JS `ext.chatPrompt`). See [chat.md](chat.md) and the sample `plugin-api/samples/reading-prompts`.
 
 ## Installing and managing
 

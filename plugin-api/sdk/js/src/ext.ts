@@ -116,7 +116,7 @@ export function readerListener(id: string, target: { tag: "slot"; val: "toolbar"
 	return fill("reader/ListenerRegistration", { id, target, readerKinds: ["pdf", "epub"], staticMenu });
 }
 
-/** A ready-made prompt for `chat.setPrompts` (AI Chat, Zinc 0.9.8 and later). `text` may use `{title}`, `{titles}` and `{count}`. */
+/** A ready-made prompt for `chat.setPrompts` (AI Chat, Zinc 0.10.0 and later). `text` may use `{title}`, `{titles}` and `{count}`. */
 export const chatPrompt = (id: string, title: Text, text: Text, iconName?: string) =>
 	fill("chat/Prompt", { id, title: t(title), icon: iconName ? { tag: "builtin", val: iconName } : undefined, text: t(text) });
 

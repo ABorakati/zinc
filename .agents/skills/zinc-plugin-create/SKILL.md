@@ -37,7 +37,7 @@ If a build or test step fails for reasons outside the plugin (a missing `tools/p
 | menus, columns, pref panes, toolbar, section registration | `plugin-extend` | `extend` |
 | toasts (no dialog, no view) | `plugin-dialogs` | `dialogs` |
 | item pane sections, dialogs (their close events arrive in `ui-events`), windows | `plugin-ui` | `ui` |
-| ready-made prompts for AI Chat (`chat`, Zinc 0.9.8+) | `plugin-minimal` (JS), `plugin-ui` | `ui` |
+| ready-made prompts for AI Chat (`chat`, Zinc 0.10.0+) | `plugin-minimal` (JS), `plugin-ui` | `ui` |
 | reader listeners, annotations, note editor | `plugin-reader` | `reader` |
 | tools for AI agents (MCP), with library access | `plugin-mcp` | `mcp` |
 | sandboxed, data-only web metadata extractor (`web-extractor`) | `plugin-extractor` | `extractor` |
