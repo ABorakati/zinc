@@ -25,6 +25,7 @@ mod resilience_tests;
 #[cfg(not(target_arch = "wasm32"))]
 mod shermes_worker;
 mod styles;
+mod without_numbers;
 #[cfg(target_arch = "wasm32")]
 mod web_citeproc;
 #[cfg(not(target_arch = "wasm32"))]
@@ -987,8 +988,24 @@ impl CiteRuntime {
         items: &[Value],
         format: CiteOutputFormat,
     ) -> Result<FormattedCitation> {
+        self.format_references(engine, style_id, items, format, true)
+    }
+
+    /// Like [`Self::format_items`]. Without `numbers`, the references do not have the number that a numbered style
+    /// gives them in the list of a document.
+    pub fn format_references(
+        &self,
+        engine: CiteRuntimeEngine,
+        style_id: &str,
+        items: &[Value],
+        format: CiteOutputFormat,
+        numbers: bool,
+    ) -> Result<FormattedCitation> {
         let started = ElapsedTimer::start();
-        let (style_xml, default_locale) = self.styles.resolve_style(style_id)?;
+        let (mut style_xml, default_locale) = self.styles.resolve_style(style_id)?;
+        if !numbers && let Some(changed) = without_numbers::without_numbers(&style_xml) {
+            style_xml = changed;
+        }
         let csl_items: Vec<Value> = self.library_items_to_csl(items);
 
         if csl_items.is_empty() {

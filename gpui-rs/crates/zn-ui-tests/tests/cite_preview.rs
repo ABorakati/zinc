@@ -10,7 +10,7 @@ use gpui::{
 use zn_ui_itempane::ItemPaneView;
 use zn_ui_list::ItemsPaneView;
 use zn_ui_settings::SettingsView;
-use zn_ui_state::{AppState, CiteEngine, CitePreviewResult, GroupBy, ViewMode};
+use zn_ui_state::{AppState, CiteEngine, CitePreviewResult, ExtraAction, GroupBy, MenuAction, ViewMode};
 use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture, seed_keys};
 
 struct Rig {
@@ -261,10 +261,21 @@ fn copy_reference_buttons_copy_the_full_reference(cx: &mut TestAppContext) {
     let (list, vcx) = cx.add_window_view(move |_, cx| ItemsPaneView::new(state, cx));
     let copied = copied_by(vcx, &list, "card-cite-0");
     assert!(copied.contains("Patel") && copied.contains(&start), "{copied}");
+    assert!(!copied.starts_with('1'), "a single reference has no number: {copied}");
 
     cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new()));
     let state = r.state.clone();
     let (pane, vcx) = cx.add_window_view(move |_, cx| ItemPaneView::new(state, cx));
     let copied = copied_by(vcx, &pane, "ip-action-cite");
     assert!(copied.contains("Patel") && copied.contains(&start), "{copied}");
+    assert!(!copied.starts_with('1'), "a single reference has no number: {copied}");
+
+    // "Create Bibliography from Items…" makes a list, so it keeps the numbers of the style.
+    r.state.update(vcx, |s, cx| {
+        let keys = vec![seed_keys::ITEM_LANCET.to_owned()];
+        s.run_menu_action(MenuAction::Extra(ExtraAction::CreateBibliography(keys)), cx);
+    });
+    vcx.run_until_parked();
+    let list = vcx.read_from_clipboard().and_then(|c| c.text()).expect("clipboard text");
+    assert!(list.starts_with('1') && list.ends_with(&copied), "{list}");
 }

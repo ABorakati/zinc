@@ -1009,6 +1009,7 @@ impl AppState {
                     CitationCopy {
                         keys,
                         bibliography: true,
+                        numbers: true,
                         toast_title: format!(
                             "Copied bibliography of {}",
                             plural(n, "item", "items")

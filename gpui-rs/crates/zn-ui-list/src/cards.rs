@@ -3424,6 +3424,7 @@ fn render_action_strip(
                                 CitationCopy {
                                     keys,
                                     bibliography: true,
+                                    numbers: true,
                                     toast_title,
                                     start_drag: true,
                                 },

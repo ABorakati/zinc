@@ -2220,7 +2220,7 @@ pub(crate) fn extract_independent_parent(xml: &str) -> Option<String> {
     None
 }
 
-fn extract_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
+pub(crate) fn extract_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
     for quote in ['"', '\''] {
         let needle = format!("{attr}={quote}");
         if let Some(pos) = tag.find(&needle) {

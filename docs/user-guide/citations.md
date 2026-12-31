@@ -50,7 +50,7 @@ Quick Copy puts a formatted reference on the clipboard in one step. Select one o
 | Action | Shortcut | Result |
 | --- | --- | --- |
 | Copy Citation | Ctrl+Shift+A | In-text citation(s) for the selection, such as "[1]" or "(Smith, 2023)" |
-| Copy Reference | Ctrl+Shift+C | Full reference(s) for the selection |
+| Copy Reference | Ctrl+Shift+C | Full reference(s) for the selection, without the number that a numbered style puts before each reference of a list. **Create Bibliography from Items…** keeps the numbers. |
 
 Both actions are also in the item right-click menu. **Copy Reference** is also a button in the item pane and on the cards of the List view. The clipboard receives rich text (HTML) and plain text together, so pasting into Word keeps italics and other formatting, while pasting into a plain-text editor gives clean text. A copied citation carries the same hidden link as a [Rich Citation](#formats), so **Refresh Clipboard** can update it later. A toast confirms what was copied, how many items, and which style was used.
 

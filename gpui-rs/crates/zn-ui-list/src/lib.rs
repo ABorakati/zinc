@@ -1331,6 +1331,7 @@ impl ItemsPaneView {
                     CitationCopy {
                         keys,
                         bibliography,
+                        numbers: false,
                         toast_title,
                         start_drag: false,
                     },
