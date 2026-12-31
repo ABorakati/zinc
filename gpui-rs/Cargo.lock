@@ -11252,9 +11252,13 @@ name = "zn-bench"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "image",
+ "libc",
  "rusty_alloc-api",
  "serde",
  "serde_json",
+ "ttf-parser",
+ "windows-sys 0.61.2",
  "zn-base",
  "zn-cite-format",
  "zn-cite-runtime",

@@ -4,12 +4,15 @@
 //! citation engine throughput (`citeproc-js` via QuickJS-NG vs pure-Rust Hayagriva),
 //! native PDF reader pipeline (open, 2x rasterization, search, intelligence analysis,
 //! figure cropping, continuous Reading View reflow), web translator discovery & QuickJS
-//! execution, and optional end-to-end GPUI startup + RAM profiling (`--exe`).
+//! execution, and optional end-to-end GPUI startup + RAM profiling (`--exe`). `--memory` measures
+//! the memory of one or two versions while they are used ([`memory`]).
 
 // Pure-Rust mimalloc-style global allocator on desktop; matches `zinc-gpui`.
 #[cfg(not(target_arch = "wasm32"))]
 #[global_allocator]
 static GLOBAL: rusty_alloc_api::RustyAlloc = rusty_alloc_api::RustyAlloc;
+
+mod memory;
 
 use std::fmt::Write as _;
 use std::fs;
@@ -42,6 +45,7 @@ use zn_wasm_runtime::{TranslatorCatalog, run_web_translator_source};
 
 const DEFAULT_SYNTHETIC_ITEMS: usize = 5_000;
 const DEFAULT_EXE_RUNS: usize = 3;
+const DEFAULT_MEMORY_RUNS: usize = 5;
 const DEFAULT_EXE_WAIT_SECS: u64 = 5;
 const DEFAULT_ITERS: usize = 5;
 const WARM_CITE_CALLS: usize = 10;
@@ -58,7 +62,11 @@ struct CliConfig {
     allow_readonly: bool,
     synthetic: usize,
     exe_path: Option<PathBuf>,
-    runs: usize,
+    /// The old and the new version, or one.
+    memory: Vec<PathBuf>,
+    pdfs: memory::Pdfs,
+    /// `None`: the default of `--exe` or `--memory`.
+    runs: Option<usize>,
     wait_secs: u64,
     iters: usize,
     json_out: Option<PathBuf>,
@@ -72,7 +80,9 @@ impl Default for CliConfig {
             allow_readonly: false,
             synthetic: DEFAULT_SYNTHETIC_ITEMS,
             exe_path: None,
-            runs: DEFAULT_EXE_RUNS,
+            memory: Vec::new(),
+            pdfs: memory::Pdfs::default(),
+            runs: None,
             wait_secs: DEFAULT_EXE_WAIT_SECS,
             iters: DEFAULT_ITERS,
             json_out: None,
@@ -87,7 +97,7 @@ where
     S: Into<String>,
 {
     let mut cfg = CliConfig::default();
-    let mut iter = args.into_iter().map(Into::into);
+    let mut iter = args.into_iter().map(Into::into).peekable();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "-h" | "--help" => {
@@ -126,6 +136,18 @@ where
                 }
                 cfg.exe_path = Some(PathBuf::from(val));
             }
+            "--memory" => {
+                while let Some(path) = iter.next_if(|arg| !arg.starts_with('-')) {
+                    cfg.memory.push(PathBuf::from(path));
+                }
+                if !matches!(cfg.memory.len(), 1 | 2) {
+                    bail!("--memory requires one zinc-gpui, or the old one and the new one");
+                }
+            }
+            "--pdfs" => {
+                let val = iter.next().ok_or_else(|| anyhow!("--pdfs requires mixed, text or scanned"))?;
+                cfg.pdfs = memory::Pdfs::parse(&val)?;
+            }
             "--runs" => {
                 let raw = iter
                     .next()
@@ -136,7 +158,7 @@ where
                 if r == 0 {
                     bail!("--runs must be >= 1");
                 }
-                cfg.runs = r;
+                cfg.runs = Some(r);
             }
             "--wait" => {
                 let raw = iter
@@ -197,10 +219,15 @@ OPTIONS:
                        when --db is not passed.
   --exe <path>         Launch zinc-gpui(.exe) across --runs to measure end-to-end
                        cold/warm window startup and private/working-set RAM.
-  --runs <R>           Number of launch runs for --exe (default: {DEFAULT_EXE_RUNS}).
+  --memory <old> [new] Measure only the memory of one or two zinc-gpui(.exe) while they are used:
+                       at the start, after 100 papers, with a PDF open, and after 10 PDFs,
+                       two rounds. Takes 2 to 3 minutes per run and version. Prints a
+                       table for a pull request.
+  --pdfs <kind>        PDFs in the made-up library of --memory: mixed (default), text or scanned.
+  --runs <R>           Number of launch runs (default: {DEFAULT_EXE_RUNS} for --exe, {DEFAULT_MEMORY_RUNS} for --memory).
   --wait <S>           Seconds to let --exe settle before sampling RAM (default: {DEFAULT_EXE_WAIT_SECS}).
   --iters <K>          Timed iterations per sub-benchmark for p50/mean (default: {DEFAULT_ITERS}).
-  --json <path>        Write structured JSON BenchmarkReport to <path>.
+  --json <path>        Also write the results as JSON to <path>.
   -h, --help           Show this help message."
     );
 }
@@ -1416,7 +1443,8 @@ fn sample_unix_memory_mb(pid: u32) -> (Option<f64>, Option<f64>) {
         return (priv_mb, ws);
     }
 
-    // Fallback to `ps -o rss= -p <pid>` on macOS / BSD.
+    // Fallback to `ps -o rss= -p <pid>` on macOS / BSD for the working set. The resident size of macOS
+    // leaves out compressed memory and counts shared files, so private is the physical footprint.
     if let Ok(out) = Command::new("ps")
         .args(["-o", "rss=", "-p", &pid.to_string()])
         .output()
@@ -1425,7 +1453,8 @@ fn sample_unix_memory_mb(pid: u32) -> (Option<f64>, Option<f64>) {
             let txt = String::from_utf8_lossy(&out.stdout);
             if let Some(kb) = txt.trim().parse::<f64>().ok() {
                 let mb = round3(kb / 1024.0);
-                return (Some(mb), Some(mb));
+                let private = memory::usage::of_process(pid).ok().flatten().map(|usage| round3(usage.total));
+                return (private, Some(mb));
             }
         }
     }
@@ -1584,10 +1613,10 @@ fn bench_exe_startup_and_ram(
 
 fn format_markdown_table(headers: &[&str], rows: &[Vec<String>], right_align: &[bool]) -> String {
     let cols = headers.len();
-    let mut widths: Vec<usize> = headers.iter().map(|h| h.len()).collect();
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
     for row in rows {
         for (c, cell) in row.iter().enumerate().take(cols) {
-            widths[c] = widths[c].max(cell.len());
+            widths[c] = widths[c].max(cell.chars().count());
         }
     }
 
@@ -1735,6 +1764,10 @@ fn run(cfg: CliConfig) -> Result<()> {
         print_help();
         return Ok(());
     }
+    if !cfg.memory.is_empty() {
+        let runs = cfg.runs.unwrap_or(DEFAULT_MEMORY_RUNS);
+        return memory::run(&cfg.memory, runs, cfg.pdfs, cfg.json_out.as_deref());
+    }
 
     if let Some(ref db_path) = cfg.db_path {
         validate_db_safety_guard(db_path, cfg.allow_readonly, cfg.exe_path.is_some())?;
@@ -1772,7 +1805,7 @@ fn run(cfg: CliConfig) -> Result<()> {
         Some(bench_exe_startup_and_ram(
             exe_path,
             cfg.db_path.as_deref(),
-            cfg.runs,
+            cfg.runs.unwrap_or(DEFAULT_EXE_RUNS),
             cfg.wait_secs,
         )?)
     } else {
@@ -1844,7 +1877,7 @@ mod tests {
         assert!(!def.allow_readonly);
         assert_eq!(def.synthetic, DEFAULT_SYNTHETIC_ITEMS);
         assert_eq!(def.exe_path, None);
-        assert_eq!(def.runs, DEFAULT_EXE_RUNS);
+        assert_eq!(def.runs, None);
         assert_eq!(def.wait_secs, DEFAULT_EXE_WAIT_SECS);
         assert_eq!(def.iters, DEFAULT_ITERS);
         assert_eq!(def.json_out, None);
@@ -1877,7 +1910,7 @@ mod tests {
             parsed.exe_path,
             Some(PathBuf::from("target/release/zinc-gpui.exe"))
         );
-        assert_eq!(parsed.runs, 4);
+        assert_eq!(parsed.runs, Some(4));
         assert_eq!(parsed.wait_secs, 8);
         assert_eq!(parsed.iters, 7);
         assert_eq!(parsed.json_out, Some(PathBuf::from("bench_report.json")));
@@ -1886,6 +1919,14 @@ mod tests {
         assert!(parse_cli_args(["--runs", "0"]).is_err());
         assert!(parse_cli_args(["--unknown-flag"]).is_err());
         assert!(parse_cli_args(["--db"]).is_err());
+
+        let memory = parse_cli_args(["--memory", "old/zinc-gpui", "new/zinc-gpui", "--pdfs", "scanned"])
+            .expect("two versions should parse");
+        assert_eq!(memory.memory, [PathBuf::from("old/zinc-gpui"), PathBuf::from("new/zinc-gpui")]);
+        assert_eq!(memory.pdfs, memory::Pdfs::Scanned);
+        assert!(parse_cli_args(["--memory", "--runs", "5"]).is_err());
+        assert!(parse_cli_args(["--memory", "a", "b", "c"]).is_err());
+        assert!(parse_cli_args(["--memory", "a", "--pdfs", "none"]).is_err());
     }
 
     #[test]

@@ -22,10 +22,19 @@ zn-services = { path = "../zn-services" }
 zn-wasm-runtime = { path = "../zn-wasm-runtime" }
 zn-ui-reader = { path = "../zn-ui-reader" }
 zn-ui-state = { path = "../zn-ui-state" }
+# The PDFs of the made-up library of `zinc-bench --memory`. Both are in every build of Zinc already.
+image = { workspace = true, features = ["jpeg"] }
+ttf-parser = "0.25"
 zn-gpui-workspace-hack = { version = "0.1", path = "../zn-gpui-workspace-hack" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rusty_alloc-api.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
 
 [[bin]]
 name = "zinc-cite-bench"
