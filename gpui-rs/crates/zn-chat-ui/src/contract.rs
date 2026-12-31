@@ -957,9 +957,10 @@ impl TrustWarningState {
 /// Plain-language disclosure shown before sending prompts to an external assistant.
 pub fn default_external_cli_trust_notice() -> &'static str {
     "This assistant runs outside Zinc with your own permissions. It can search your whole library, \
-     and sends the text of the papers and notes it reads to its provider. You can limit it to some \
-     papers in the chat settings. Zinc does not read or store your sign-in details, and library \
-     changes always need your approval."
+     or the papers you choose in the chat settings, and sends what it reads to its provider. Zinc \
+     asks before every change made with its tools, but an assistant that can run commands could \
+     also read or change your library another way. Zinc does not read or store your sign-in \
+     details."
 }
 
 /// One choice inside a generic session option advertised by the connected assistant.

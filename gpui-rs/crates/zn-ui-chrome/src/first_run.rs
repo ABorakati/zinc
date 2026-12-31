@@ -1270,7 +1270,7 @@ fn render_step_ai(
             "AI Chat",
             chat_badge,
             chat_tone,
-            "Ask about your papers in a sidebar, with links to the exact lines. It uses Claude Code, Codex or Antigravity with the sign-in you already have. The text of the papers and notes you choose goes to that provider, and changes to your library need your approval. You can turn it on or off later in Settings > AI.",
+            "Ask about your papers in a sidebar, with links to the exact lines. It uses an assistant on this computer, such as Claude Code or Codex, with the sign-in you already have. The text of the papers and notes you choose goes to that provider. Zinc asks before every change made with its tools, but an assistant that can run commands could also change your library another way. You can turn it on or off later in Settings > AI.",
             chat_actions,
             theme,
         ))

@@ -1,6 +1,6 @@
 # MCP for AI agents
 
-Zinc has two separate [Model Context Protocol](https://modelcontextprotocol.io) servers, so an AI agent such as Claude Code can work with your references. To chat about your papers inside Zinc's own window instead (desktop app only, off by default), see [AI Chat](ai-chat.md). It can use the same library tools, and asks you before each change.
+Zinc has two separate [Model Context Protocol](https://modelcontextprotocol.io) servers, so an AI agent such as Claude Code can work with your references. To chat about your papers inside Zinc's own window instead (desktop app only, off by default), see [AI Chat](ai-chat.md). It can use the same library tools, and asks you before each change it makes with them.
 
 | Server | What an agent can do | Where it runs |
 | --- | --- | --- |
