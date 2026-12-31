@@ -1921,8 +1921,8 @@ pub fn render_note_pane(
     let parent_key = data_str(detail, "parentItem").to_owned();
     let note_html = data_str(detail, "note");
     let title = first_note_title(note_html);
-    // Duplicate Item and Create Parent Item for a standalone note (a note under an item has none).
-    let note_menu = item_copy_menu_items(detail);
+    // Duplicate Item, Copy to… and Create Parent Item for a standalone note (a note under an item has none).
+    let note_menu = item_copy_menu_items(view.state.read(cx), detail);
 
     div()
         .flex()

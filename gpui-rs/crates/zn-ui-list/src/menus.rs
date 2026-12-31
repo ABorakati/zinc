@@ -914,8 +914,8 @@ fn item_menu_entry_items(
             }
         }
         ItemMenuEntry::DuplicateItem => {
-            // Duplicate Item copies top-level items.
-            if !in_trash {
+            // Duplicate Item copies top-level items into the same library.
+            if !in_trash && !st.is_active_library_readonly() {
                 out.push(action_item(
                     if keys.len() > 1 {
                         tr(MsgId::SidebarDuplicateItems)
@@ -928,6 +928,19 @@ fn item_menu_entry_items(
                     false,
                     false,
                     MenuAction::DuplicateItems(keys.to_vec()),
+                ));
+            }
+        }
+        ItemMenuEntry::CopyTo => {
+            if !in_trash && !st.copy_targets().is_empty() {
+                out.push(action_item(
+                    tr(MsgId::ItemMenuCopyTo),
+                    Some("folders"),
+                    None,
+                    false,
+                    false,
+                    false,
+                    MenuAction::CopyItemsTo(keys.to_vec()),
                 ));
             }
         }

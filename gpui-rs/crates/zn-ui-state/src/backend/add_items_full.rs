@@ -141,6 +141,7 @@ pub enum AddItemsPrompt {
     Duplicate(DuplicatePrompt),
     Choose(ChoosePrompt),
     CreateParent(CreateParentPrompt),
+    CopyTo(super::copy_to_library::CopyToPrompt),
 }
 
 impl AddItemsPrompt {
@@ -154,6 +155,7 @@ impl AddItemsPrompt {
                 p.choices.first().map(|c| c.title.as_str()).unwrap_or("")
             ),
             Self::CreateParent(p) => format!("parent:{}", p.item_key),
+            Self::CopyTo(p) => format!("copy:{}", p.keys.join(",")),
         }
     }
 }

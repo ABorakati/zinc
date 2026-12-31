@@ -20,6 +20,7 @@ mod cite_preview;
 mod citeproc_js_install_ui;
 mod connectors_and_wasm;
 mod creator_editing;
+mod copy_to_library;
 mod dec_dialogs_reader_ui;
 mod dec_settings_integrations;
 mod delete_attachment;

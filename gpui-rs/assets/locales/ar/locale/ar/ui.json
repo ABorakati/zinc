@@ -5343,6 +5343,21 @@
     "itempane.section.ai_notes": "ملاحظات الذكاء الاصطناعي",
     "itempane.no_ai_notes": "لا توجد ملاحظات للذكاء الاصطناعي",
     "settings.row.integrations.agent_files_section.label": "إظهار ملاحظات الذكاء الاصطناعي في قسم خاص بها",
-    "settings.row.integrations.agent_files_section.desc": "تعرض لوحة العنصر الملفات التي يحتفظ فيها المساعدون بملاحظاتهم ضمن «ملاحظات الذكاء الاصطناعي». عند إيقاف هذا الخيار، تظهر ملفات مثل AGENTS.md وAGENTS-<name>.md مع المرفقات الأخرى."
+    "settings.row.integrations.agent_files_section.desc": "تعرض لوحة العنصر الملفات التي يحتفظ فيها المساعدون بملاحظاتهم ضمن «ملاحظات الذكاء الاصطناعي». عند إيقاف هذا الخيار، تظهر ملفات مثل AGENTS.md وAGENTS-<name>.md مع المرفقات الأخرى.",
+    "item_menu.copy_to": "نسخ إلى…",
+    "copy_to.title": "نسخ إلى مكتبة أخرى",
+    "copy_to.desc": "يبقى الأصل في مكانه. تُنسخ أيضًا الملفات والروابط والتعليقات التوضيحية والوسوم.",
+    "copy_to.include_notes": "تضمين الملاحظات",
+    "copy_to.include_ai_notes": "تضمين ملاحظات الذكاء الاصطناعي",
+    "copy_to.done": {"zero": "لم يُنسخ أي عنصر إلى «{library}» ({count})", "one": "تم نسخ عنصر واحد ({count}) إلى «{library}»", "two": "تم نسخ عنصرين ({count}) إلى «{library}»", "few": "تم نسخ {count} عناصر إلى «{library}»", "many": "تم نسخ {count} عنصرًا إلى «{library}»", "other": "تم نسخ {count} عنصر إلى «{library}»"},
+    "copy_to.all_there": "موجود بالفعل في «{library}»",
+    "copy_to.nothing": "لم يُنسخ أي شيء",
+    "copy_to.failed": "تعذّر نسخ كل شيء إلى «{library}»",
+    "copy_to.already_there": "موجود هناك بالفعل: {count}",
+    "copy_to.notes_left_out": "ملاحظات لم تُنسخ: {count}",
+    "copy_to.ai_notes_left_out": "ملاحظات الذكاء الاصطناعي التي لم تُنسخ: {count}",
+    "copy_to.files_not_allowed": "ملفات لم تُنسخ لأن المجموعة لا تسمح بها: {count}",
+    "copy_to.files_missing": "ملفات لم تُنسخ لأنها غير موجودة على هذا الكمبيوتر: {count}",
+    "copy_to.notes_hint": "يمكن لخيار «نسخ إلى…» في قائمة النقر بزر الفأرة الأيمن تضمينها."
   }
 }

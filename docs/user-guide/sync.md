@@ -161,7 +161,7 @@ The library you replace is not deleted: it joins the list, so you can go back to
 ## Not available yet
 
 - Group sync with a local Zotero data folder: only My Library is shared.
-- Trash, saved searches and drag-and-drop between libraries are not handled for group libraries yet.
+- Trash and saved searches are not handled for group libraries yet.
 
 ## Related
 

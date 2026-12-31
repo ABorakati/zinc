@@ -4,14 +4,16 @@
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    div, px, AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
     SharedString, Styled,
 };
 use zn_ui_state::{
-    AddItemsDialog, AddItemsPrompt, ChoosePrompt, CreateParentPrompt, DuplicateChoice,
+    AddItemsDialog, AddItemsPrompt, ChoosePrompt, CopyToPrompt, CreateParentPrompt, DuplicateChoice,
     DuplicatePrompt,
 };
-use zn_ui_theme::{button, icon, item_type_icon, with_alpha, ButtonVariant, ThemeTokens};
+use zn_i18n::MsgId;
+use zn_ui_theme::bidi::auto_bidi;
+use zn_ui_theme::{button, icon, item_type_icon, tr, with_alpha, ButtonVariant, LogicalStyled as _, ThemeTokens};
 
 use super::{dialog_description, dialog_title, OverlayHostView, NEW_ITEM_TYPES};
 
@@ -20,6 +22,25 @@ fn small_text(text: impl Into<SharedString>, theme: &ThemeTokens) -> impl IntoEl
         .text_size(px(12. * theme.scale))
         .text_color(theme.muted_foreground)
         .child(text.into())
+}
+
+fn check_box(ticked: bool, theme: &ThemeTokens) -> Div {
+    let check = div()
+        .flex()
+        .flex_none()
+        .size(px(16.))
+        .items_center()
+        .justify_center()
+        .rounded(px(theme.radius_sm))
+        .border_1();
+    if ticked {
+        check
+            .border_color(theme.primary)
+            .bg(theme.primary)
+            .child(icon("check", 11., theme.primary_foreground))
+    } else {
+        check.border_color(theme.border).bg(theme.background)
+    }
 }
 
 fn waiting_text(waiting: usize) -> String {
@@ -43,6 +64,7 @@ impl OverlayHostView {
             AddItemsPrompt::Duplicate(p) => self.render_duplicate_prompt(p, waiting, theme, cx),
             AddItemsPrompt::Choose(p) => self.render_choose_prompt(p, waiting, theme, cx),
             AddItemsPrompt::CreateParent(p) => self.render_create_parent_prompt(p, theme, cx),
+            AddItemsPrompt::CopyTo(p) => self.render_copy_to_prompt(p, theme, cx),
         }
     }
 
@@ -167,22 +189,7 @@ impl OverlayHostView {
             .p(px(4.));
         for (idx, choice) in p.choices.iter().enumerate() {
             let ticked = choice.selected;
-            let mut check = div()
-                .flex()
-                .flex_none()
-                .size(px(16.))
-                .items_center()
-                .justify_center()
-                .rounded(px(theme.radius_sm))
-                .border_1();
-            check = if ticked {
-                check
-                    .border_color(theme.primary)
-                    .bg(theme.primary)
-                    .child(icon("check", 11., theme.primary_foreground))
-            } else {
-                check.border_color(theme.border).bg(theme.background)
-            };
+            let check = check_box(ticked, theme);
             let mut text = div()
                 .flex()
                 .flex_col()
@@ -482,6 +489,105 @@ impl OverlayHostView {
                         })),
                     ),
             )
+            .into_any_element()
+    }
+
+    fn render_copy_to_prompt(&self, p: &CopyToPrompt, theme: &ThemeTokens, cx: &mut Context<Self>) -> AnyElement {
+        let hover = with_alpha(theme.primary, 0.08);
+        let mut list = div()
+            .id("copy-to-places")
+            .occlude()
+            .flex()
+            .flex_col()
+            .max_h(px(300.))
+            .overflow_y_scroll()
+            .rounded(px(theme.radius_lg))
+            .border_1()
+            .border_color(theme.border)
+            .p(px(4.));
+        for (idx, place) in p.places.iter().enumerate() {
+            let selected = p.selected == Some(idx);
+            let (picture, weight) = match place.target.library_id {
+                _ if place.depth > 0 => ("folder", FontWeight::NORMAL),
+                1 => ("library", FontWeight::MEDIUM),
+                _ => ("users", FontWeight::MEDIUM),
+            };
+            let color = if selected { theme.primary_deep } else { theme.popover_foreground };
+            list = list.child(
+                div()
+                    .id(("copy-to-place", idx))
+                    .debug_selector(move || format!("copy-to-place-{idx}"))
+                    .flex()
+                    .flex_row_dir(theme.dir)
+                    .flex_none()
+                    .items_center()
+                    .gap(px(8.))
+                    .min_h(px(28.))
+                    .ps(theme.dir, px(8. + place.depth as f32 * 16.))
+                    .pe(theme.dir, px(8.))
+                    .rounded(px(theme.radius_md))
+                    .cursor_pointer()
+                    .when(selected, |row| row.bg(theme.primary_tint))
+                    .when(!selected, |row| row.hover(move |s| s.bg(hover)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.update(cx, |st, cx| st.update_copy_dialog(|p| p.selected = Some(idx), cx));
+                    }))
+                    .child(icon(picture, 14., if selected { theme.primary } else { theme.muted_foreground }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13. * theme.scale))
+                            .font_weight(weight)
+                            .text_color(color)
+                            .child(auto_bidi(&place.name)),
+                    ),
+            );
+        }
+
+        let option = |id: &'static str, label: MsgId, ticked: bool, toggle: fn(&mut CopyToPrompt)| {
+            div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .flex()
+                .flex_row_dir(theme.dir)
+                .items_center()
+                .gap(px(8.))
+                .cursor_pointer()
+                .text_size(px(13. * theme.scale))
+                .text_color(theme.popover_foreground)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.state.update(cx, |st, cx| st.update_copy_dialog(toggle, cx));
+                }))
+                .child(check_box(ticked, theme))
+                .child(tr(label))
+        };
+        let notes = option("copy-to-notes", MsgId::CopyIncludeNotes, p.options.notes, |p| {
+            p.options.notes = !p.options.notes;
+        });
+        let ai_notes = option("copy-to-ai-notes", MsgId::CopyIncludeAiNotes, p.options.agent_files, |p| {
+            p.options.agent_files = !p.options.agent_files;
+        });
+
+        let cancel = button("copy-to-cancel", tr(MsgId::CommonCancel), None, ButtonVariant::Outline, 30., theme)
+            .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx)));
+        let copy = button("copy-to-copy", tr(MsgId::CommonCopy), None, ButtonVariant::Primary, 30., theme)
+            .debug_selector(|| "copy-to-copy".into())
+            .when(p.selected.is_none(), |button| button.opacity(0.5))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.state.update(cx, |st, cx| st.confirm_copy_dialog(cx));
+            }));
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .w_full()
+            .child(dialog_title(tr(MsgId::CopyToTitle).as_ref(), theme))
+            .child(dialog_description(tr(MsgId::CopyToDesc), theme))
+            .child(list)
+            .child(div().flex().flex_col().gap(px(8.)).child(notes).child(ai_notes))
+            .child(div().mt(px(4.)).flex().items_center().justify_end().gap(px(8.)).child(cancel).child(copy))
             .into_any_element()
     }
 }
