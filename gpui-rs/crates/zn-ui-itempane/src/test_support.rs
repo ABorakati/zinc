@@ -326,10 +326,10 @@ impl ItemPaneView {
         f32::from(self.header_preview_scroll.max_offset().y).max(0.0)
     }
 
-    /// The drawn pages of an attachment for the preview at the top.
+    /// The drawn pages of an attachment, which the preview at the top shares with those under Files.
     #[cfg(all(feature = "test-support", not(target_arch = "wasm32")))]
     pub fn test_header_preview_pages(&self, att_key: &str) -> Vec<usize> {
-        self.attachment_previews.header_pages(att_key)
+        self.attachment_previews.cached_pages(att_key)
     }
 
     /// The attachments whose preview was made ahead.

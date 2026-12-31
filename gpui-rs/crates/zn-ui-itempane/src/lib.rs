@@ -4,6 +4,7 @@ mod native_note;
 mod note_session;
 pub mod note_tab;
 mod note_toolbar;
+mod pdf_pages;
 pub mod plugin_view;
 #[cfg(not(target_arch = "wasm32"))]
 mod prepared;
@@ -814,7 +815,7 @@ impl ItemPaneView {
             && self.drawn_since_wait
             && self.state.read(cx).selected_detail.as_ref().is_some_and(|detail| {
                 previews::header_preview_attachment(detail)
-                    .is_some_and(|att| self.attachment_previews.header_page_image(&att.key, 0).is_some())
+                    .is_some_and(|att| self.attachment_previews.page_image(&att.key, 0).is_some())
                     && self.header_preview_is_there(detail, cx)
             })
     }
@@ -2599,7 +2600,7 @@ impl ItemPaneView {
         let (_, layout) = self.header_preview_pdf_layout(s.selected_detail.as_ref()?, cx)?;
         let page_h = layout.heights.get(row).copied()?;
         let around_page = self.rendered_header_h.get() - self.header_preview_viewport_h();
-        let needed = around_page + page_h + 2. * previews::HEADER_PREVIEW_TOP_PAD;
+        let needed = around_page + page_h + 2. * pdf_pages::PAGE_GAP;
         Some(needed.round().max(previews::HEADER_STAGE_THRESHOLD_H))
     }
 
@@ -2784,7 +2785,7 @@ impl ItemPaneView {
         &self,
         detail: &zn_ui_state::ItemDetail,
         cx: &gpui::App,
-    ) -> Option<(String, previews::HeaderPdfLayout)> {
+    ) -> Option<(String, pdf_pages::PdfPages)> {
         let att = previews::header_preview_attachment(detail)?;
         if att.kind != zn_ui_state::AttachmentKind::Pdf {
             return None;
@@ -2796,7 +2797,7 @@ impl ItemPaneView {
         if doc.sizes.is_empty() {
             return None;
         }
-        let lay = previews::HeaderPdfLayout::new(
+        let lay = pdf_pages::PdfPages::new(
             &doc.sizes,
             self.header_preview_columns(cx),
             self.attachment_previews.header_stage_w(),
@@ -2824,8 +2825,7 @@ impl ItemPaneView {
         }
         if self.header_preview_jump_pending.get() {
             self.header_preview_row = self.header_preview_row.min(total - 1);
-            let max = (lay.content_height() - lay.viewport_h).max(0.0);
-            let top = lay.row_top(self.header_preview_row).min(max);
+            let top = lay.row_top(self.header_preview_row);
             self.header_preview_scroll.set_offset(gpui::point(px(0.), px(-top)));
             return;
         }
@@ -2858,6 +2858,11 @@ impl ItemPaneView {
             cur.saturating_sub(delta.unsigned_abs())
         } else {
             cur.saturating_add(delta as usize).min(total - 1)
+        };
+        let next = if delta < 0 {
+            lay.row_above(next, previews::scroll_top(&self.header_preview_scroll))
+        } else {
+            next
         };
         let target_y = lay.row_top(next);
         self.header_preview_inertia.cancel();
@@ -2909,6 +2914,8 @@ impl ItemPaneView {
             self.drawn_since_wait = true;
         }
         self.update_chosen_height(cx);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.note_preview_size(window, cx);
         self.ensure_native_editor(window, cx);
         self.attachment_previews.drain_pending_gpu_drops(window);
         self.attachment_previews.clear_visible_pages();

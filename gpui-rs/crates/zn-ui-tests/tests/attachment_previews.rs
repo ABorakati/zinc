@@ -356,13 +356,15 @@ fn a_replaced_file_gets_a_new_preview_the_next_time(cx: &mut TestAppContext) {
     r.show_long_pdf();
     assert_eq!(r.strip().3, 3);
 
-    // Also a file of the same size: these pages are half as wide.
-    let before = r.strip().0;
+    // Also a file of the same size: these pages are half as wide, so they are shown twice as high.
+    let height = |r: &mut Rig| r.cx.debug_bounds("ip-att-preview-page-ATTLONG1-0").expect("the page").size.height;
+    let before = height(&mut r);
     let narrow = String::from_utf8(make_pdf(3)).unwrap().replace("612 792", "306 792");
     fs::write(r._fixture.dir.join("linked-files").join("long.pdf"), narrow).expect("replace the PDF");
     leave_and_come_back(&mut r);
     r.show_long_pdf();
-    assert!(r.strip().0 < before, "{} px, before {before} px", r.strip().0);
+    let after = height(&mut r);
+    assert!(after > before * 1.9, "{after}, before {before}");
 }
 
 #[gpui::test]
@@ -580,16 +582,45 @@ fn the_pages_are_as_wide_as_the_pane(cx: &mut TestAppContext) {
         fitted <= pane && fitted >= pane - 20.0 - 8.0,
         "fitted page width {fitted} should fill the pane width {pane}"
     );
-    let bitmap = r.bitmap_width(0).expect("first page drawn at the fitted width");
-    assert!(
-        (bitmap as f32 - fitted * 1.5).abs() <= 2.0,
-        "the drawn page ({bitmap}px) was made for the fitted width ({fitted}px)"
-    );
 
     // The strip is as high as one page.
     let strip = r.cx.debug_bounds("ip-att-preview-strip-ATTLONG1").expect("the strip").size;
     let room = f32::from(strip.height) - fitted * 792.0 / 612.0;
     assert!((0.0..30.0).contains(&room), "{room} px more than the page");
+}
+
+#[gpui::test]
+fn the_pages_are_stretched_while_the_pane_is_resized_and_then_drawn_again(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    r.show_long_pdf();
+    // As many pixels as the page fills inside its border.
+    let pixels = |r: &mut Rig| {
+        let scale = r.cx.update(|window, _| window.scale_factor());
+        ((r.strip().0 - 2.) * scale).round() as i32
+    };
+    let drawn = r.bitmap_width(0).expect("the first page is drawn");
+    assert!((drawn - pixels(&mut r)).abs() <= 1, "{drawn} pixels");
+    for width in [500., 430., 330., 600.] {
+        r.cx.simulate_resize(size(px(width), px(1200.)));
+        r.cx.run_until_parked();
+        r.cx.executor().advance_clock(Duration::from_millis(60));
+        r.cx.run_until_parked();
+        assert_ne!(pixels(&mut r), drawn, "the page is shown at another width");
+        assert_eq!(r.bitmap_width(0), Some(drawn), "at {width}");
+    }
+    r.settle_untouched();
+    let sharp = r.bitmap_width(0).expect("the page is still there");
+    assert!((sharp - pixels(&mut r)).abs() <= 1, "{sharp} pixels");
+}
+
+#[gpui::test]
+fn the_pages_under_files_line_up_with_those_at_the_top(cx: &mut TestAppContext) {
+    let mut r = rig_with(cx, None, true);
+    r.view.update(r.cx, |v, cx| v.test_expand_preview(cx));
+    r.settle_n(8);
+    let top = r.cx.debug_bounds("ip-header-preview-page-0").expect("the page at the top");
+    let files = r.cx.debug_bounds("ip-att-preview-page-ATTGONE1-0").expect("the page under Files");
+    assert_eq!((top.left(), top.right()), (files.left(), files.right()));
 }
 
 #[gpui::test]
@@ -1003,18 +1034,24 @@ fn the_previews_of_the_papers_around_the_selected_one_are_made_ahead(cx: &mut Te
     assert!(!ahead.contains(&"PAPERPD1".to_owned()), "the selected paper is not drawn twice");
     assert!(pages_of_paper(&r, 2).is_empty(), "they take the memory of drawn pages only when they are shown");
 
-    // The first draw after the selection has the page, before any work in the background.
+    // The page is only unpacked: the file cannot be drawn any more, but looks the same. No time passes.
+    let path = r._fixture.dir.join("linked-files").join("paper2.pdf");
+    let modified = std::fs::metadata(&path).and_then(|meta| meta.modified()).expect("the file");
+    let length = std::fs::read(&path).expect("the file").len();
+    std::fs::write(&path, vec![b' '; length]).expect("spoil the file");
+    std::fs::File::options().write(true).open(&path).and_then(|f| f.set_modified(modified)).expect("the same time");
     select_paper(&mut r, 2, places[1]);
     r.redraw();
-    assert!(pages_of_paper(&r, 2).contains(&0));
+    assert!(pages_of_paper(&r, 2).is_empty(), "unpacking does not hold up the window");
     r.cx.run_until_parked();
+    assert!(pages_of_paper(&r, 2).contains(&0));
     assert!(made(&r).contains(&"PAPERPD2".to_owned()), "the Files section keeps the prepared pages");
 
     // The file of the third paper is another one now.
     write_file(&r._fixture, "paper3.pdf", &make_pdf(5));
     r.settle_n(8);
     select_paper(&mut r, 3, places[2]);
-    r.redraw();
+    r.cx.run_until_parked();
     assert!(pages_of_paper(&r, 3).contains(&0));
     r.settle_n(8);
     let pages = r.cx.read(|cx| r.view.read(cx).test_header_preview_row_top(4, cx));
@@ -1032,12 +1069,20 @@ fn the_drawn_pages_of_a_prepared_paper_are_freed_when_another_is_selected(cx: &m
     r.settle_n(11);
     assert!(pages_of_paper(&r, 2).contains(&0));
     assert!(pages_of_paper(&r, 1).contains(&0), "paper 1 was not prepared, so its pages stay for a return");
+    let width = |r: &Rig<'_>, page| r.cx.read(|cx| r.view.read(cx).test_pdf_preview_bitmap_width("PAPERPD2", page));
+    let at_the_top = width(&r, 0);
     select_paper(&mut r, 3, places[2]);
     r.redraw();
-    assert!(pages_of_paper(&r, 2).is_empty(), "{:?}", pages_of_paper(&r, 2));
+    // Those that were drawn for the preview under Files have another width, and stay.
+    let left = pages_of_paper(&r, 2);
+    assert!(left.iter().all(|page| width(&r, *page) != at_the_top), "{left:?}");
+    assert!(!left.contains(&0));
+    // Two steps right after each other count as quick, and quick steps wait.
+    r.settle_n(11);
+    assert!(!pages_of_paper(&r, 2).contains(&0));
     select_paper(&mut r, 2, places[1]);
-    r.redraw();
-    assert!(pages_of_paper(&r, 2).contains(&0), "the first draw has the page again");
+    r.cx.run_until_parked();
+    assert!(pages_of_paper(&r, 2).contains(&0), "the prepared page is unpacked again");
 }
 
 #[gpui::test]
@@ -1066,7 +1111,7 @@ fn on_battery_the_previews_made_ahead_are_freed(cx: &mut TestAppContext) {
     assert!(made(&r).contains(&"PAPERPD3".to_owned()));
     r.state.update(r.cx, |s, _| s.on_battery = || true);
     select_paper(&mut r, 2, places[1]);
-    r.redraw();
+    r.cx.run_until_parked();
     assert!(pages_of_paper(&r, 2).contains(&0), "what is there is still shown");
     r.settle_n(10);
     assert!(made(&r).is_empty(), "{:?}", made(&r));
@@ -1092,6 +1137,55 @@ fn the_preview_waits_only_while_the_selection_moves_quickly(cx: &mut TestAppCont
     assert!(pages_of_paper(&r, 2).is_empty(), "a second step right after it");
     r.settle_n(8);
     assert!(pages_of_paper(&r, 2).contains(&0));
+}
+
+/// The preview at the top is small, that under Files is large, and both show the same page.
+#[gpui::test]
+fn a_page_is_drawn_for_the_files_preview_only_while_that_is_in_view(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let places = add_papers(&mut r);
+    select_paper(&mut r, 1, places[0]);
+    r.settle_n(8);
+    let top = r.cx.debug_bounds("ip-header-preview").expect("the preview at the top").center();
+    r.cx.simulate_mouse_move(top, None, Modifiers::default());
+    r.settle();
+    let small = r.cx.debug_bounds("ip-header-preview-expand").expect("the button").center();
+    r.cx.simulate_click(small, Modifiers::default());
+    r.settle_n(8);
+    let pixels = |r: &mut Rig<'_>, page: &'static str| {
+        let scale = r.cx.update(|window, _| window.scale_factor());
+        ((f32::from(r.cx.debug_bounds(page).expect(page).size.width) - 2.) * scale).round() as i32
+    };
+    let drawn = |r: &Rig<'_>, file: &str| {
+        r.cx.read(|cx| r.view.read(cx).test_pdf_preview_bitmap_width(file, 0)).expect("the page is drawn")
+    };
+
+    r.show("ip-att-preview-strip-PAPERPD1");
+    r.settle_n(8);
+    let large = drawn(&r, "PAPERPD1");
+    assert!((large - pixels(&mut r, "ip-att-preview-page-PAPERPD1-0")).abs() <= 1, "{large} pixels");
+
+    // Meanwhile the page is also made ahead for the small preview.
+    select_paper(&mut r, 2, places[1]);
+    r.settle_n(12);
+    select_paper(&mut r, 1, places[0]);
+    for _ in 0..12 {
+        while r.cx.executor().tick() {
+            assert_eq!(drawn(&r, "PAPERPD1"), large, "the sharp page was replaced");
+        }
+        r.redraw();
+        assert_eq!(drawn(&r, "PAPERPD1"), large, "the sharp page was replaced");
+    }
+
+    // The Files section is further down.
+    r.cx.simulate_resize(size(px(520.), px(420.)));
+    r.cx.read(|cx| r.view.read(cx).test_scroll_body(0.));
+    r.settle_untouched();
+    select_paper(&mut r, 3, places[2]);
+    r.settle_untouched();
+    let small = pixels(&mut r, "ip-header-preview-page-0");
+    assert!(small < large / 2);
+    assert!((drawn(&r, "PAPERPD3") - small).abs() <= 1, "{} pixels", drawn(&r, "PAPERPD3"));
 }
 
 #[gpui::test]

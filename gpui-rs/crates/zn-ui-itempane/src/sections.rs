@@ -71,6 +71,7 @@ fn render_section_frame(
     } else {
         "chevron-down"
     };
+    let pad_x = pane_pad_x(view.pane_size.get().0);
     let head_bg = theme.section_header_bg();
     let head_hover = theme.section_header_hover();
     let head_border = theme.section_header_border();
@@ -87,7 +88,7 @@ fn render_section_frame(
         .w_full()
         .items_center()
         .gap(px(6.))
-        .px(px(20.))
+        .px(px(pad_x))
         .bg(head_bg)
         .cursor_pointer()
         .hover(move |s| s.bg(head_hover))
@@ -180,7 +181,7 @@ fn render_section_frame(
                 .flex()
                 .flex_col()
                 .w_full()
-                .px(px(20.))
+                .px(px(pad_x))
                 .pt(px(6.))
                 .pb(px(14.))
                 .gap(px(4.))
@@ -424,12 +425,15 @@ fn render_empty_hint(text: &str, theme: &ThemeTokens) -> Div {
         .child(text.to_owned())
 }
 
+/// Space left and right of the content, the same in the top part of the pane and in the sections below.
+pub(crate) fn pane_pad_x(pane_width: f32) -> f32 {
+    if pane_width < 360.0 { 13.0 } else { 16.0 }
+}
+
 /// Label column of an Info row (`render_meta_row`), in pixels at scale 1.
 const META_LABEL_W: f32 = 104.0;
 /// Gap between an Info row's label column and its value.
 const META_ROW_GAP: f32 = 12.0;
-/// Horizontal padding on each side of a section's body.
-const SECTION_BODY_PAD_X: f32 = 20.0;
 /// Horizontal padding on each side of the citekey chip row.
 const CITEKEY_ROW_PAD_X: f32 = 4.0;
 /// Gap between the citekey chip and the Copy / Pin buttons.
@@ -438,7 +442,7 @@ const CITEKEY_BUTTON_GAP: f32 = 5.0;
 /// Space an Info row's value gets at `pane_width`: the pane minus the section body padding,
 /// the label column and the gap before the value.
 pub fn meta_value_width(pane_width: f32) -> f32 {
-    (pane_width - SECTION_BODY_PAD_X * 2.0 - META_LABEL_W - META_ROW_GAP).max(0.0)
+    (pane_width - pane_pad_x(pane_width) * 2.0 - META_LABEL_W - META_ROW_GAP).max(0.0)
 }
 
 /// Estimated width of one citekey chip button: its padding, icon, gap and label.
