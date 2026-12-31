@@ -4441,6 +4441,10 @@
     "state.web_sync.err.unlock_keychain": "请解锁钥匙串，或在“设置”中的“同步”下重新输入密钥。",
     "chat.perm.shared_files_note": "{files}：群组中的所有人都会看到此文件。",
     "chat.agent_file.created": "助手创建了“{title}”。",
-    "chat.agent_file.updated": "助手更新了“{title}”。"
+    "chat.agent_file.updated": "助手更新了“{title}”。",
+    "itempane.section.ai_notes": "AI 笔记",
+    "itempane.no_ai_notes": "无 AI 笔记",
+    "settings.row.integrations.agent_files_section.label": "在单独的区域中显示 AI 笔记",
+    "settings.row.integrations.agent_files_section.desc": "条目面板会在“AI 笔记”下显示助手用来保存笔记的文件。关闭后，AGENTS.md 和 AGENTS-<name>.md 等文件会与其他附件一起显示。"
   }
 }

@@ -142,7 +142,7 @@ pub const SECTIONS: &[(&str, &str, &str)] = &[
     ("abstract", "Abstract", "align-left"),
     ("notes", "Notes", "sticky-note"),
     ("attachments", "Files", "paperclip"),
-    ("agent-files", "Agent files", "sparkles"),
+    ("agent-files", "AI notes", "sparkles"),
     ("collections", "Collections", "library"),
     ("tags", "Tags", "tag"),
     ("related", "Related", "link-2"),

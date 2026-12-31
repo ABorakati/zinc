@@ -330,7 +330,7 @@ Below the splitter, a tab row jumps between sections of the scrolling metadata p
 | **Abstract** | The abstract. |
 | **Notes** | Child notes of the item; see [Notes and web tabs](notes-and-web-tabs.md). |
 | **Files** | Attachments (PDFs, snapshots, links), with a preview of the PDF's pages at the top. |
-| **Agent files** | Only for items that have them: the [files in which assistants keep their notes](mcp.md#ai-notes). |
+| **AI notes** | Only for items that have them: the [files in which assistants keep their notes](mcp.md#ai-notes). |
 | **Collections** | The collections the item belongs to. |
 | **Tags** | The item's tags. |
 | **Related** | Segmented **Linked**, **Similar** (instant local vector similarity), **Cited By**, and **Related** (OpenAlex discovery with citation counts, **In Library** badges, and one-click **+ Add**) sub-tabs. |

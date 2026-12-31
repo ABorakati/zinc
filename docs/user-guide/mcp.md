@@ -139,7 +139,7 @@ An assistant can keep what it learned in a file, so that you do not have to expl
 
 - **Where:** the file lies directly in a collection, or on a paper. It is a normal attachment: you can open, rename, sync and delete it like any other.
 - **Name:** `AGENTS.md`, or `AGENTS-<name>.md` for further files. Zinc shows the title **AI notes**, or for example **AI notes: methods** for `AGENTS-methods.md`; you can change it, and you can ask the assistant for another one.
-- **In Zinc:** the item pane shows those of a paper in a section of their own, **Agent files**. To see them among the other attachments, turn off **Settings > AI > Show agent files in their own section**. Those of a collection are in the list of its papers.
+- **In Zinc:** the item pane shows those of a paper in a section of their own, **AI notes**. To see them among the other attachments, turn off **Settings > AI > Show AI notes in their own section**. Those of a collection are in the list of its papers.
 - **How it works:** the assistant gives Zinc the first text, and Zinc creates the file with it. Later, the assistant edits the file directly with its own tools, which are made for this, so it needs access to your disk. Then it tells Zinc, and the search finds the new text.
 - **Later conversations:** the assistant sees the files of a collection in `list_collections`, and those of a paper in `get_item`.
 

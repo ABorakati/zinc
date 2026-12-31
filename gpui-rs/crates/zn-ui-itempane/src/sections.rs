@@ -3073,10 +3073,10 @@ pub fn render_agent_files_section(
     let (key, title) = (data_str(detail, "key"), data_str(detail, "title"));
     let files = files_of(view, detail, ItemSection::AgentFiles, cx);
     let (section, count) = (ItemSection::AgentFiles, Some(files.len() as i64));
-    render_section_frame(view, section.id(), section.label(), section.icon(), count, false, None, theme, cx, |cx| {
+    render_section_frame(view, section.id(), &section.label_tr(), section.icon(), count, false, None, theme, cx, |cx| {
         let body = div().flex().flex_col().w_full().gap(px(8.));
         if files.is_empty() {
-            return body.child(render_empty_hint("No agent files", theme));
+            return body.child(render_empty_hint(tr(MsgId::ItemPaneNoAiNotes), theme));
         }
         body.children(render_attachment_cards(view, &files, (key, title), theme, cx))
     })

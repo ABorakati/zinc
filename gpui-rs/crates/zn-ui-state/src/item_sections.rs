@@ -74,7 +74,7 @@ impl ItemSection {
             Self::Abstract => "Abstract",
             Self::Notes => "Notes",
             Self::Attachments => "Attachments",
-            Self::AgentFiles => "Agent files",
+            Self::AgentFiles => "AI notes",
             Self::Collections => "Collections",
             Self::Tags => "Tags",
             Self::Related => "Related",
@@ -89,6 +89,7 @@ impl ItemSection {
             Self::Abstract => MsgId::ItemPaneSecAbstract,
             Self::Notes => MsgId::ItemPaneSecNotes,
             Self::Attachments => MsgId::ItemPaneSecAttachments,
+            Self::AgentFiles => MsgId::ItemPaneSecAiNotes,
             Self::Collections => MsgId::SidebarCollections,
             Self::Tags => MsgId::ItemPaneSecTags,
             Self::Related => MsgId::ItemPaneSecRelated,
@@ -206,7 +207,7 @@ pub fn step_section(
 }
 
 impl AppState {
-    /// Whether the item pane shows this file under "Agent files" and not under "Attachments".
+    /// Whether the item pane shows this file under "AI notes" and not under "Attachments".
     pub fn is_shown_as_agent_file(&self, child: &ChildSummary) -> bool {
         self.agent_files_section && child.agent_file
     }

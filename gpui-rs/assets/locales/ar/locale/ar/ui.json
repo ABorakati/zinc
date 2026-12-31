@@ -5124,6 +5124,10 @@
     "state.web_sync.err.unlock_keychain": "افتح سلسلة المفاتيح، أو أعد إدخال المفتاح في الإعدادات ضمن المزامنة.",
     "chat.perm.shared_files_note": "{files}: سيرى كل من في المجموعة هذا الملف.",
     "chat.agent_file.created": "أنشأ المساعد «{title}».",
-    "chat.agent_file.updated": "حدّث المساعد «{title}»."
+    "chat.agent_file.updated": "حدّث المساعد «{title}».",
+    "itempane.section.ai_notes": "ملاحظات الذكاء الاصطناعي",
+    "itempane.no_ai_notes": "لا توجد ملاحظات للذكاء الاصطناعي",
+    "settings.row.integrations.agent_files_section.label": "إظهار ملاحظات الذكاء الاصطناعي في قسم خاص بها",
+    "settings.row.integrations.agent_files_section.desc": "تعرض لوحة العنصر الملفات التي يحتفظ فيها المساعدون بملاحظاتهم ضمن «ملاحظات الذكاء الاصطناعي». عند إيقاف هذا الخيار، تظهر ملفات مثل AGENTS.md وAGENTS-<name>.md مع المرفقات الأخرى."
   }
 }

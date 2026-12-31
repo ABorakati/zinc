@@ -1470,8 +1470,8 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         id: "integrations.agent_files_section",
         section: SectionId::Ai,
         group: Some("AI notes"),
-        label: "Show agent files in their own section",
-        description: Some("The item pane shows the files in which assistants keep their notes under \"Agent files\". When this is off, files such as AGENTS.md and AGENTS-<name>.md are shown together with the other attachments."),
+        label: "Show AI notes in their own section",
+        description: Some("The item pane shows the files in which assistants keep their notes under \"AI notes\". When this is off, files such as AGENTS.md and AGENTS-<name>.md are shown together with the other attachments."),
         keywords: &["ai", "agent", "agents", "files", "notes", "assistant", "attachments", "section", "item pane"],
     },
     SettingMeta {
@@ -2132,6 +2132,7 @@ pub fn localized_group_label(group: &'static str) -> gpui::SharedString {
     use zn_ui_theme::tr;
     match group {
         "AI Chat" => tr(MsgId::SettingsGrpAiChat),
+        "AI notes" => tr(MsgId::ItemPaneSecAiNotes),
         "Other AI apps" => tr(MsgId::SettingsGrpOtherAiApps),
         "Command line" => tr(MsgId::SettingsGrpCommandLine),
         "Search by meaning (semantic search)" => tr(MsgId::SetRowGeneralGraphicsEmbeddingsGpuLbl),
@@ -2332,6 +2333,7 @@ pub fn localized_setting_label(meta: &SettingMeta) -> gpui::SharedString {
         "integrations.mcp" => tr(MsgId::SetRowIntegrationsMcpLbl),
         "integrations.terminal_command" => tr(MsgId::SetRowIntegrationsTerminalCommandLbl),
         "integrations.ai_skill" => tr(MsgId::SetRowIntegrationsAiSkillLbl),
+        "integrations.agent_files_section" => tr(MsgId::SetRowAgentFilesSectionLbl),
         "ai.search_by_meaning" => tr(MsgId::SetRowGeneralGraphicsEmbeddingsGpuLbl),
         "shortcuts.reference" => tr(MsgId::SetRowShortcutsReferenceLbl),
         "updates.version" => tr(MsgId::SetRowUpdatesVersionLbl),
@@ -2516,6 +2518,7 @@ pub fn localized_setting_description(meta: &SettingMeta) -> Option<gpui::SharedS
         "integrations.mcp" => Some(tr(MsgId::SetRowIntegrationsMcpDesc)),
         "integrations.terminal_command" => Some(tr(MsgId::SetRowIntegrationsTerminalCommandDesc)),
         "integrations.ai_skill" => Some(tr(MsgId::SetRowIntegrationsAiSkillDesc)),
+        "integrations.agent_files_section" => Some(tr(MsgId::SetRowAgentFilesSectionDesc)),
         "ai.search_by_meaning" => Some(tr(MsgId::SetRowAiSearchByMeaningDesc)),
         "shortcuts.reference" => Some(tr(MsgId::SetRowShortcutsReferenceDesc)),
         "updates.version" => Some(tr(MsgId::SetRowUpdatesVersionDesc)),
