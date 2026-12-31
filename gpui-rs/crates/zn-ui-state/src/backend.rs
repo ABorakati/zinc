@@ -4078,6 +4078,7 @@ impl AppState {
 
         self.services.acknowledge_db_self_write();
         self.apply_saved_search_update_sync(&saved_key, final_name, match_all, active);
+        self.searches_section_open = true;
         self.set_view(LibraryView::SavedSearch(saved_key), cx);
     }
 

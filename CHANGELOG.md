@@ -12,7 +12,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
-- **Folded sections stay folded (@alberti42):** **Saved Searches** and **Group Libraries** in the sidebar were open again after each start. Zinc now remembers them, as it does for the other sections.
+- **Folded sections stay folded (#124, @alberti42):** **Saved Searches** and **Group Libraries** in the sidebar were open again after each start. Zinc now remembers them. A link and a new saved search open the section they belong to.
 
 ## [0.9.7] - 2026-12-30
 

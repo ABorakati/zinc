@@ -1,5 +1,5 @@
 //! The sections of the left sidebar: dragging a heading, the arrow keys, the buttons in Settings,
-//! and the saved order.
+//! the saved order, and folded sections.
 
 use gpui::{
     AppContext as _, Entity, IntoElement as _, Modifiers, MouseButton, TestAppContext,
@@ -172,7 +172,12 @@ fn the_buttons_in_settings_move_a_section_and_reset_restores_the_order(cx: &mut 
     assert_eq!(shown, [SavedSearches, Collections, Library]);
     assert!(cx.debug_bounds("settings-sidebar-up-group-libraries").is_none());
 
+    state.update(cx, |s, _| {
+        s.searches_section_open = false;
+        s.groups_section_open = false;
+    });
     assert_eq!(click(cx, "settings-sidebars-reset"), SidebarSection::DEFAULT_ORDER);
+    assert!(cx.read(|cx| state.read(cx).searches_section_open && state.read(cx).groups_section_open));
     let item_pane = cx.read(|cx| state.read(cx).item_section_order.clone());
     assert_eq!(item_pane, ItemSection::DEFAULT_ORDER);
 }

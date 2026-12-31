@@ -384,6 +384,7 @@ fn quick_search_and_saved_search_and_tags_all_render_in_filter_bars(cx: &mut Tes
     // 3. Viewing a Saved Search shows its conditions and Edit button in search-filter-bar.
     r.state.update(r.cx, |st, cx| {
         st.clear_tag_filter(cx);
+        st.searches_section_open = false;
         st.save_saved_search_with_options(
             None,
             "RTL Papers",
@@ -394,6 +395,7 @@ fn quick_search_and_saved_search_and_tags_all_render_in_filter_bars(cx: &mut Tes
         );
     });
     r.draw(980.0, 720.0);
+    assert!(r.cx.read(|cx| r.state.read(cx).searches_section_open), "the sidebar shows the new search");
     assert!(r.cx.debug_bounds("search-filter-bar").is_some());
     assert!(r.cx.debug_bounds("saved-search-chip-0").is_some());
     assert!(r.cx.debug_bounds("saved-search-edit").is_some());
