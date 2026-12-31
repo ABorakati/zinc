@@ -1081,9 +1081,12 @@ impl ItemPaneView {
     }
 
     /// Write an inline edit (`item key, field, text it started with`) that is being closed, if
-    /// its text was changed.
+    /// its text was changed. Text of spaces and line breaks counts as empty.
     fn save_edit(&mut self, (item_key, field, initial): (String, String, String), cx: &mut Context<Self>) {
-        let typed = self.edit_snapshot(&field, cx);
+        let mut typed = self.edit_snapshot(&field, cx);
+        if typed.trim().is_empty() {
+            typed.clear();
+        }
         if should_autosave_snapshot(&field, &typed, &initial) {
             self.apply_field_or_creator_patch(&item_key, &field, typed, cx);
         }
@@ -1092,6 +1095,12 @@ impl ItemPaneView {
     /// Write everything typed but not yet confirmed: an open field edit, the note's text box and
     /// the note editor. Called when the window closes, when Zinc quits and before this view moves.
     pub fn flush_pending_edits(&mut self, cx: &mut Context<Self>) {
+        self.close_field_edit(cx);
+        self.flush_note_session(true, cx);
+    }
+
+    /// Save and close the open field edit, if there is one.
+    pub(crate) fn close_field_edit(&mut self, cx: &mut Context<Self>) {
         if let Some(edit) = self.active_edit.take() {
             self.save_edit(edit, cx);
             self.state.update(cx, |s, cx| {
@@ -1099,7 +1108,6 @@ impl ItemPaneView {
                 cx.notify();
             });
         }
-        self.flush_note_session(true, cx);
     }
 
     pub(crate) fn commit_field_edit(&mut self, cx: &mut Context<Self>) {
@@ -1258,11 +1266,8 @@ impl ItemPaneView {
             .is_some_and(|(_, f, _)| f == field);
         if !already_editing {
             // Save a different row that is still open before switching to this one.
-            if let Some((prev_key, prev_field, prev_initial)) = self.active_edit.take() {
-                let typed = self.edit_snapshot(&prev_field, cx);
-                if should_autosave_snapshot(&prev_field, &typed, &prev_initial) {
-                    self.apply_field_or_creator_patch(&prev_key, &prev_field, typed, cx);
-                }
+            if let Some(previous) = self.active_edit.take() {
+                self.save_edit(previous, cx);
             }
             let creators = self.load_creators_array(&item_key, cx);
             let row = match field
@@ -3348,19 +3353,15 @@ fn append_block(src: &str, block: &str) -> String {
     }
 }
 
-pub(crate) fn should_autosave_edit(typed: &str, initial: &str) -> bool {
-    !typed.trim().is_empty() && typed != initial
-}
-
-/// Like [`should_autosave_edit`], for the text returned by `edit_snapshot`. A creator row's
-/// snapshot covers both name boxes and the mode, so a change to any of them counts, and an edit
-/// that was never opened (empty starting snapshot) is never saved.
+/// Whether an edit that is closed without Enter is saved. `typed` and `initial` come from `edit_snapshot`. A creator
+/// row's snapshot covers both name boxes and the mode, so a change to any of them counts, and an edit that was never
+/// opened (empty starting snapshot) is never saved. An emptied field is saved too, but a title keeps its text.
 pub(crate) fn should_autosave_snapshot(field: &str, typed: &str, initial: &str) -> bool {
     if field.starts_with("creator:") {
-        !initial.is_empty() && typed != initial
-    } else {
-        should_autosave_edit(typed, initial)
+        return !initial.is_empty() && typed != initial;
     }
+    let is_title = matches!(field, "header:title" | "title" | "caseName" | "nameOfAct" | "subject");
+    typed != initial && !(is_title && typed.trim().is_empty())
 }
 
 /// The space above an attachment held at the top.
@@ -3842,15 +3843,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn autosave_guard_skips_empty_or_unchanged_and_saves_edits() {
-        assert!(!should_autosave_edit("", "Old Title"));
-        assert!(!should_autosave_edit("   ", "Old Title"));
-        assert!(!should_autosave_edit("Old Title", "Old Title"));
-        assert!(should_autosave_edit("New Title", "Old Title"));
-        assert!(should_autosave_edit("Spring 2020", ""));
-        assert!(should_autosave_edit("c. 1890", "1890"));
-        assert!(should_autosave_edit("Feb 2026", "2026"));
-        assert!(should_autosave_edit("2024-05", ""));
+    fn autosave_guard_skips_unchanged_fields_and_empty_titles_and_saves_edits() {
+        for title in ["header:title", "title", "caseName", "nameOfAct", "subject"] {
+            assert!(!should_autosave_snapshot(title, "", "Old Title"), "{title}");
+            assert!(!should_autosave_snapshot(title, "   ", "Old Title"), "{title}");
+            assert!(!should_autosave_snapshot(title, "Old Title", "Old Title"), "{title}");
+            assert!(should_autosave_snapshot(title, "New Title", "Old Title"), "{title}");
+        }
+        assert!(should_autosave_snapshot("date", "Spring 2020", ""));
+        assert!(should_autosave_snapshot("date", "c. 1890", "1890"));
+        assert!(should_autosave_snapshot("date", "", "2026"));
+        assert!(!should_autosave_snapshot("date", "", ""));
     }
 
     #[test]

@@ -113,9 +113,7 @@ impl ItemPaneView {
 
     fn apply_item_type_change(&mut self, item_key: &str, to: &str, cx: &mut Context<Self>) {
         // Text typed into a field and not yet saved goes into the item before it is converted.
-        if self.active_edit.is_some() {
-            self.commit_field_edit(cx);
-        }
+        self.close_field_edit(cx);
         let to = to.to_owned();
         self.state.update(cx, |s, cx| {
             s.patch_item_field(item_key, "itemType", Value::String(to), cx);

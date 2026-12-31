@@ -284,6 +284,77 @@ fn abstract_typed_without_enter_is_saved_on_flush_and_close(cx: &mut TestAppCont
     );
 }
 
+/// Emptying a field without Enter, and then opening another field or paper, or changing the item type.
+#[gpui::test]
+fn an_emptied_field_is_saved_but_a_title_keeps_its_text(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::seeded("review-emptied-field").expect("seeded fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let app_state = AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false).expect("open");
+    cx.update(|cx| {
+        bind_text_input_keys(cx);
+        cx.set_global(app_state.build_theme_tokens());
+    });
+    let state = cx.update(|cx| cx.new(|_| app_state));
+    let st = state.clone();
+    let (view, vcx) = cx.add_window_view(move |_, cx| ItemPaneView::new(st, cx));
+    let key = seed_keys::ITEM_LANCET;
+    state.update(vcx, |s, cx| {
+        let idx = s.items.iter().position(|it| it.key == key).expect("seeded ITEM_LANCET");
+        s.select_item(key.to_owned(), idx, false, false, cx);
+    });
+    settle_view(vcx, &view, 520., 900.);
+    let saved = |field: &str| {
+        let detail = load_item_detail(&fixture, key);
+        detail.data.get(field).and_then(Value::as_str).unwrap_or_default().to_owned()
+    };
+    let year = |cx: &gpui::App| state.read(cx).items.iter().find(|it| it.key == key).expect("the paper").year;
+    let (title, date) = (saved("title"), saved("date"));
+    assert!(!title.is_empty() && !date.is_empty() && vcx.read(year).is_some());
+
+    let type_into = |vcx: &mut gpui::VisualTestContext, field: &str, keys: &str| {
+        let before = saved(field);
+        vcx.update(|window, cx| view.update(cx, |v, cx| v.test_begin_field_edit(field, &before, window, cx)));
+        settle_view(vcx, &view, 520., 900.);
+        vcx.simulate_keystrokes(&format!("{MAIN_KEY}-a backspace {keys}"));
+    };
+
+    assert_eq!(saved("callNumber"), "");
+    type_into(vcx, "callNumber", "space");
+    type_into(vcx, "title", "");
+    type_into(vcx, "date", "space");
+    type_into(vcx, "volume", "7");
+    assert_eq!(saved("callNumber"), "", "a space is no text");
+    assert_eq!(saved("date"), "");
+    assert_eq!(vcx.read(year), None, "the list shows no year");
+    assert_eq!(saved("title"), title);
+
+    state.update(vcx, |s, cx| s.undo(cx));
+    assert_eq!(saved("date"), date, "a space in an empty field and an emptied title leave nothing to undo");
+
+    type_into(vcx, "date", "");
+    state.update(vcx, |s, cx| {
+        let idx = s.items.iter().position(|it| it.key != key).expect("another paper");
+        s.select_item(s.items[idx].key.clone(), idx, false, false, cx);
+    });
+    settle_view(vcx, &view, 520., 900.);
+    assert_eq!(saved("date"), "", "another paper is open");
+
+    state.update(vcx, |s, cx| {
+        let idx = s.items.iter().position(|it| it.key == key).expect("seeded ITEM_LANCET");
+        s.select_item(key.to_owned(), idx, false, false, cx);
+    });
+    settle_view(vcx, &view, 520., 900.);
+    type_into(vcx, "title", "");
+    vcx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.test_choose_item_type(key, "book", cx);
+            v.test_confirm_item_type_change(cx);
+        })
+    });
+    settle_view(vcx, &view, 520., 900.);
+    assert_eq!((saved("itemType").as_str(), saved("title")), ("book", title));
+}
+
 // ---------------------------------------------------------------------------------------------
 // 2. Ctrl+Shift+C copies bibliography and Ctrl+Shift+A copies in-text citation
 // ---------------------------------------------------------------------------------------------
