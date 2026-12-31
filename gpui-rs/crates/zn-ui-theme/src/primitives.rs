@@ -109,6 +109,22 @@ pub fn count_badge(n: i64, theme: &ThemeTokens) -> Div {
         )
 }
 
+/// The label of the file that opens with its paper.
+pub fn main_file_label(theme: &ThemeTokens) -> Div {
+    div()
+        .debug_selector(|| "main-file-label".into())
+        .flex_none()
+        .rounded(px(theme.radius_sm))
+        // Translucent, so that it is visible on a selected row too.
+        .bg(with_alpha(theme.primary_deep, 0.12))
+        .px(px(5.))
+        .py(px(1.))
+        .text_size(px(10. * theme.scale))
+        .text_color(theme.primary_deep)
+        .whitespace_nowrap()
+        .child(crate::tr(zn_i18n::MsgId::FileLabelMain))
+}
+
 /// Format an integer with locale grouping (`1234` -> `"1,234"` in English).
 pub fn format_number(n: i64) -> String {
     zn_i18n::format_int(n)

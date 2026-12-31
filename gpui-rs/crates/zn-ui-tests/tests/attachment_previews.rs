@@ -453,16 +453,10 @@ fn a_jump_to_an_attachment_brings_its_card_to_the_top(cx: &mut TestAppContext) {
         let body = r.cx.debug_bounds("ip-scroll-body").expect("the pane").top();
         f32::from(r.cx.debug_bounds(id).unwrap_or_else(|| panic!("{id}")).top() - body)
     };
-    let first = r.cx.read(|cx| {
-        let detail = r.state.read(cx).selected_detail.clone().expect("the item");
-        zn_ui_state::attachment_kind::primary_attachment(&detail.children).expect("the main file").key.clone()
-    });
-    assert_eq!(first, LONG, "the PDF that exists");
     // Also the last card, which needs empty space below it, and back up.
     for (key, id) in [
         ("ATTGONE1", "ip-att-main-ATTGONE1"),
         ("ATTWEB01", "ip-att-main-ATTWEB01"),
-        ("ATTDOC01", "ip-att-main-ATTDOC01"),
         ("ATTIMG01", "ip-att-main-ATTIMG01"),
     ] {
         jump_to(&mut r, key);
@@ -471,7 +465,7 @@ fn a_jump_to_an_attachment_brings_its_card_to_the_top(cx: &mut TestAppContext) {
         assert_eq!(r.cx.read(|cx| r.state.read(cx).active_itempane_section.clone()), "attachments");
     }
     // The first one keeps the heading of the section in view.
-    jump_to(&mut r, &first);
+    jump_to(&mut r, "ATTDOC01");
     let y = from_top(&mut r, "ip-sec-head-attachments");
     assert!(y.abs() < 2., "the heading is {y} px below the top");
 
@@ -716,18 +710,11 @@ fn each_attachment_has_one_card_with_its_own_menu(cx: &mut TestAppContext) {
         cx.notify();
     });
     r.settle_n(8);
-    let mut keys: Vec<String> = r.cx.read(|cx| {
+    let keys: Vec<String> = r.cx.read(|cx| {
         let detail = r.state.read(cx).selected_detail.clone().expect("the item");
         detail.children.iter().filter(|c| c.item_type == "attachment").map(|c| c.key.clone()).collect()
     });
     assert!(keys.len() >= 13, "{keys:?}");
-    // The main file comes first.
-    let main = r.cx.read(|cx| {
-        let detail = r.state.read(cx).selected_detail.clone().expect("the item");
-        zn_ui_state::attachment_kind::primary_attachment(&detail.children).expect("the main file").key.clone()
-    });
-    let main = keys.iter().position(|k| *k == main).expect("one of the attachments");
-    keys[..=main].rotate_right(1);
     let mut last = px(-1e6);
     for key in &keys {
         let id = |name: &str| -> &'static str { format!("ip-att-{name}-{key}").leak() };
@@ -1300,7 +1287,7 @@ fn the_arrows_turn_the_pages_of_the_preview(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn the_main_file_comes_first(cx: &mut TestAppContext) {
+fn the_main_file_keeps_its_place_and_has_a_label(cx: &mut TestAppContext) {
     let mut r = rig(cx);
     // As the browser extension saves them: the web page before the PDF. A second PDF comes last.
     let db = r._fixture.open_db().expect("open db");
@@ -1318,48 +1305,26 @@ fn the_main_file_comes_first(cx: &mut TestAppContext) {
         s.expanded_items.clear();
         s.toggle_item_children(PARENT, cx);
         let list: Vec<&str> = s.item_children[PARENT].iter().map(|c| c.key.as_str()).collect();
-        assert_eq!(list, ["PDFONE", "PAGE", "PDFTWO"]);
+        assert_eq!(list, ["PAGE", "PDFONE", "PDFTWO"]);
 
         // Also after an attachment is edited, moved to the Trash and restored.
         let order = |s: &AppState| s.item_children[PARENT].iter().map(|c| c.key.clone()).collect::<Vec<_>>();
         s.patch_item_field("PAGE", "title", "A new name".into(), cx);
-        assert_eq!(order(s), ["PDFONE", "PAGE", "PDFTWO"]);
+        assert_eq!(order(s), ["PAGE", "PDFONE", "PDFTWO"]);
         s.set_items_deleted(&["PDFONE".to_owned()], true, cx);
-        assert_eq!(order(s), ["PDFTWO", "PAGE"]);
+        assert_eq!(order(s), ["PAGE", "PDFTWO"]);
         s.set_items_deleted(&["PDFONE".to_owned()], false, cx);
-        assert_eq!(order(s), ["PDFONE", "PAGE", "PDFTWO"]);
+        assert_eq!(order(s), ["PAGE", "PDFONE", "PDFTWO"]);
     });
     r.settle_n(8);
-    let tops = ["ip-att-more-PDFONE", "ip-att-more-PAGE", "ip-att-more-PDFTWO"].map(|id| r.cx.debug_bounds(id).expect(id).top());
+    let tops = ["ip-att-more-PAGE", "ip-att-more-PDFONE", "ip-att-more-PDFTWO"].map(|id| r.cx.debug_bounds(id).expect(id).top());
     assert!(tops[0] < tops[1] && tops[1] < tops[2], "{tops:?}");
+    let label = r.cx.debug_bounds("main-file-label").expect("the label").top();
+    assert!((label - tops[1]).abs() < px(12.), "{label:?} is on the card of the first PDF: {tops:?}");
 }
 
-#[gpui::test]
-fn deleting_the_main_file_permanently_puts_the_next_main_file_first(cx: &mut TestAppContext) {
-    let r = rig(cx);
-    let db = r._fixture.open_db().expect("open db");
-    db.execute("DELETE FROM items WHERE parent_key = ?1", &[text(PARENT)]).expect("no attachments");
-    drop(db);
-    for (i, (key, kind)) in [("PAGE", "text/html"), ("PDFONE", "application/pdf"), ("PDFTWO", "application/pdf")].iter().enumerate() {
-        let path = write_file(&r._fixture, key, &make_pdf(1));
-        seed_attachment(&r._fixture, key, kind, key, &path);
-        let db = r._fixture.open_db().expect("open db");
-        db.execute("UPDATE items SET date_added = ?1 WHERE key = ?2", &[text(&format!("2026-01-0{}", i + 1)), text(key)]).expect("date");
-    }
-    r.state.update(r.cx, |s, cx| {
-        s.load_selected_detail_sync();
-        s.item_children.clear();
-        s.expanded_items.clear();
-        s.toggle_item_children(PARENT, cx);
-        let order = |s: &AppState| s.item_children[PARENT].iter().map(|c| c.key.clone()).collect::<Vec<_>>();
-        assert_eq!(order(s), ["PDFONE", "PAGE", "PDFTWO"]);
-        s.delete_permanently(&["PDFONE".to_owned()], cx);
-        assert_eq!(order(s), ["PDFTWO", "PAGE"]);
-    });
-}
-
-/// The oldest PDF of the article is gone, and a newer one is there: **Open PDF**, the preview at the top and the first
-/// attachment in the list are the one that can be shown.
+/// The oldest PDF of the article is gone, and a newer one is there: **Open PDF**, the preview at the top and the label
+/// in the list belong to the one that can be shown.
 #[gpui::test]
 fn a_pdf_that_exists_goes_before_an_older_one_that_is_gone(cx: &mut TestAppContext) {
     let mut r = rig(cx);
@@ -1391,8 +1356,8 @@ fn a_pdf_that_exists_goes_before_an_older_one_that_is_gone(cx: &mut TestAppConte
             s.item_children.clear();
             s.expanded_items.clear();
             s.toggle_item_children(PARENT, cx);
-            let first = s.item_children[PARENT].first().map(|c| c.key.clone());
-            assert_eq!(first.as_deref(), Some("PDFGOOD1"), "in the list, in_storage={in_storage}");
+            let main = zn_ui_state::attachment_kind::main_file_to_label(&s.item_children[PARENT]);
+            assert_eq!(main, Some("PDFGOOD1"), "in the list, in_storage={in_storage}");
             assert_eq!(s.main_file_of(PARENT).as_deref(), Some("PDFGOOD1"), "to open, in_storage={in_storage}");
         });
         r.select_article();

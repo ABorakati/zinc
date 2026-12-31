@@ -590,7 +590,6 @@ impl crate::AppState {
                     let before = children.len();
                     children.retain(|c| !key_set.contains(c.key.as_str()));
                     if children.len() < before {
-                        crate::attachment_kind::put_main_file_first(children);
                         // The row of the item shows the number of its attachments and opens its main file.
                         needs_async_reload = true;
                     }

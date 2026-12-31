@@ -5121,6 +5121,8 @@
     "cite.fmt.bibliography": "قائمة المراجع",
     "cite.fmt.scannable": "قابل للمسح",
     "state.web_sync.err.read_key": "تعذرت قراءة مفتاح Zotero API الخاص بك",
-    "state.web_sync.err.unlock_keychain": "افتح سلسلة المفاتيح، أو أعد إدخال المفتاح في الإعدادات ضمن المزامنة."
+    "state.web_sync.err.unlock_keychain": "افتح سلسلة المفاتيح، أو أعد إدخال المفتاح في الإعدادات ضمن المزامنة.",
+    "list.child.main_file": "الملف الرئيسي",
+    "list.child.main_label": "رئيسي"
   }
 }

@@ -21,9 +21,11 @@ use zn_ui_theme::bidi::{Dir, bidi_isolate, field_direction};
 use zn_ui_theme::{
     DirExt, LogicalStyled, ScrollEdges, ThemeTokens, WhenExt, attachment_icon, elastic_listener,
     focus_ring_shadows, format_number, glow_layer_rounded, icon, inertia_listener, item_type_icon,
-    list_checkbox, localized_item_type_label, mix_hsla, parse_hex_color, stretch_layer, tr,
+    list_checkbox, localized_item_type_label, main_file_label, mix_hsla, parse_hex_color, stretch_layer, tr,
     with_alpha,
 };
+
+use zn_ui_state::attachment_kind::main_file_to_label;
 
 use crate::a11y::{RowClick, row_name};
 use crate::ItemsPaneView;
@@ -348,6 +350,7 @@ pub(crate) enum TableRow {
         parent_index: usize,
         parent_key: String,
         child: ChildSummary,
+        is_main: bool,
     },
 }
 
@@ -454,11 +457,13 @@ fn push_item_and_children(st: &AppState, idx: usize, rows: &mut Vec<TableRow>) {
     let has_children = (item.attachment_count + item.note_count) > 0;
     if has_children && st.expanded_items.contains(&item.key) {
         if let Some(children) = st.item_children.get(&item.key) {
+            let main = main_file_to_label(children);
             for child in children {
                 rows.push(TableRow::Child {
                     parent_index: idx,
                     parent_key: item.key.clone(),
                     child: child.clone(),
+                    is_main: main == Some(child.key.as_str()),
                 });
             }
         }
@@ -1542,11 +1547,13 @@ fn render_table_range(
                 parent_index,
                 parent_key,
                 child,
+                is_main,
             } => render_table_child_row(
                 &this.state,
                 parent_key,
                 *parent_index,
                 child,
+                *is_main,
                 row_idx,
                 total_width,
                 st.show_list_checkboxes,
@@ -2575,6 +2582,7 @@ fn render_table_child_row(
     parent_key: &str,
     parent_index: usize,
     child: &ChildSummary,
+    is_main: bool,
     row_idx: usize,
     total_width: f32,
     show_checkboxes: bool,
@@ -2610,7 +2618,9 @@ fn render_table_child_row(
         .when(a11y, |d| {
             d.aria_label(format!(
                 "{label}, {}",
-                if is_attachment {
+                if is_main {
+                    tr(MsgId::ListChildMainFile)
+                } else if is_attachment {
                     tr(MsgId::ListChildAttachment)
                 } else {
                     tr(MsgId::ListChildNote)
@@ -2673,13 +2683,13 @@ fn render_table_child_row(
         .child(icon(ic_name, 14., ic_color))
         .child(
             div()
-                .flex_1()
                 .min_w_0()
                 .text_size(px(13. * theme.scale))
                 .text_color(with_alpha(theme.foreground, 0.85))
                 .truncate()
                 .child(label),
         )
+        .when(is_main, |d| d.child(main_file_label(theme)))
 }
 
 #[cfg(test)]

@@ -4632,7 +4632,6 @@ impl AppState {
                 if deleted {
                     if let Some(children) = self.item_children.get_mut(pk) {
                         children.retain(|ch| !key_set.contains(ch.key.as_str()));
-                        crate::attachment_kind::put_main_file_first(children);
                         self.note_children_change(pk);
                     }
                 } else if self.item_children.contains_key(pk) {

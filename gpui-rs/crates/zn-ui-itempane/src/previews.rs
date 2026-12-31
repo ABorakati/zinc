@@ -32,7 +32,7 @@ use zn_ui_state::{
     AttachmentKind, ChildSummary, ItemDetail, MenuAction, ToastKind, classify_attachment,
 };
 use zn_ui_state::backend::child_menu::CHILD_MENU_W;
-use zn_ui_theme::{ThemeTokens, icon, icon_button, with_alpha};
+use zn_ui_theme::{ThemeTokens, icon, icon_button, main_file_label, with_alpha};
 
 use crate::ItemPaneView;
 use crate::header::{is_double_click, page_arrows, page_label, pane_vertical_scrollbar, preview_pointer_probe, text_tooltip, two_pages_button};
@@ -1144,7 +1144,6 @@ impl ItemPaneView {
             .filter(|c| c.item_type == "attachment")
             .cloned()
             .collect();
-        zn_ui_state::attachment_kind::put_main_file_first(&mut atts);
         // The same files as in `render_attachments_section`.
         atts.retain(|c| c.link_mode.as_deref() != Some("linked_url"));
         #[cfg(not(target_arch = "wasm32"))]
@@ -1532,6 +1531,7 @@ fn attachment_heading(
     view: &ItemPaneView,
     att: &ChildSummary,
     line_icon: bool,
+    is_main: bool,
     meta: String,
     (parent_key, parent_title): (&str, &str),
     theme: &ThemeTokens,
@@ -1584,6 +1584,7 @@ fn attachment_heading(
                 .when(missing, |d| d.line_through())
                 .child(title),
         )
+        .when(is_main, |d| d.child(main_file_label(theme)))
         .when(is_linked, |d| d.child(badge(zn_ui_theme::tr(zn_i18n::MsgId::ItemPaneBadgeLinkedFile), theme.muted, theme.muted_foreground)))
         .when(missing, |d| d.child(badge(zn_ui_theme::tr(zn_i18n::MsgId::ItemPaneBadgeMissing), theme.warning, theme.warning_foreground)))
         .when(!meta.is_empty(), |d| {
@@ -1663,13 +1664,14 @@ pub(crate) fn render_attachment_card(
     view: &ItemPaneView,
     att: &ChildSummary,
     with_preview: bool,
+    is_main: bool,
     parent: (&str, &str),
     theme: &ThemeTokens,
     cx: &mut Context<ItemPaneView>,
 ) -> Div {
     let state = with_preview.then(|| view.attachment_previews.state(&att.key).cloned()).flatten();
     if let Some(PreviewState::Pdf { doc, size, .. }) = &state {
-        return render_pdf_card(view, att, doc, *size, parent, theme, cx);
+        return render_pdf_card(view, att, doc, *size, is_main, parent, theme, cx);
     }
     let (_, url) = resolve_attachment_path_and_url(view, &att.key, cx);
     let is_url = att.link_mode.as_deref() == Some("linked_url");
@@ -1685,7 +1687,7 @@ pub(crate) fn render_attachment_card(
         _ if is_url => zn_ui_theme::tr(zn_i18n::MsgId::ItemPaneWebLinkTitle).to_string(),
         _ => join_meta("", "", att.annotation_count),
     };
-    let heading = attachment_heading(view, att, true, meta, parent, theme, cx);
+    let heading = attachment_heading(view, att, true, is_main, meta, parent, theme, cx);
 
     let (key, parent_key) = (att.key.clone(), parent.0.to_owned());
     let tab_title = if parent.1.is_empty() { attachment_title(att) } else { parent.1.to_owned() };
@@ -1842,6 +1844,7 @@ fn render_pdf_card(
     att: &ChildSummary,
     doc: &Arc<PdfDoc>,
     size: u64,
+    is_main: bool,
     parent: (&str, &str),
     theme: &ThemeTokens,
     cx: &mut Context<ItemPaneView>,
@@ -2051,7 +2054,7 @@ fn render_pdf_card(
                 .cursor_pointer()
                 .tooltip(name_tooltip(att))
                 .on_click(cx.listener(open(att.key.clone(), tab_title, parent_key)))
-                .child(attachment_heading(view, att, false, meta, parent, theme, cx)),
+                .child(attachment_heading(view, att, false, is_main, meta, parent, theme, cx)),
         )
         .child(div().relative().w_full().h(px(lay.view_h)).child(measure).child(scroll_owner).child(strip).children(scrollbar).child(probe).children(buttons).children(arrows));
     held_card_frame(view, &att.key).child(card)

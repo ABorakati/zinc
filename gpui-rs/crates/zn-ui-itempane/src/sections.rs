@@ -2709,13 +2709,13 @@ pub fn render_attachments_section(
     let parent_key = data_str(detail, "key").to_owned();
     let parent_title = data_str(detail, "title").to_owned();
     let is_standalone_att = data_str(detail, "itemType") == "attachment";
-    let mut atts: Vec<ChildSummary> = detail
+    let atts: Vec<ChildSummary> = detail
         .children
         .iter()
         .filter(|c| c.item_type == "attachment")
         .cloned()
         .collect();
-    zn_ui_state::attachment_kind::put_main_file_first(&mut atts);
+    let main_file = zn_ui_state::attachment_kind::main_file_to_label(&detail.children);
     let count = atts.len() as i64;
     let attach_form = view.attach_form;
     let is_demo = view.state.read(cx).is_demo;
@@ -3035,6 +3035,7 @@ pub fn render_attachments_section(
                     view,
                     att,
                     is_file && files <= crate::previews::MAX_PREVIEWS,
+                    main_file == Some(att.key.as_str()),
                     (&parent_key, &parent_title),
                     theme,
                     cx,

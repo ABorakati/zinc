@@ -1116,6 +1116,7 @@ mod tests {
                 },
                 child_index: 0,
                 is_last: true,
+                is_main: false,
             },
             CardListRow::Item { item_index: 1, expanded: false },
         ];

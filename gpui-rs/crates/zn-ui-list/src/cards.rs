@@ -19,9 +19,11 @@ use zn_ui_theme::bidi::{bidi_isolate, field_direction, safe_truncate_chars, Dir}
 use zn_ui_theme::{
     elastic_listener, focus_ring_shadows, format_number, glow_layer_rounded, icon,
     inertia_listener, item_type_icon, item_type_label, list_checkbox, localized_item_type_label,
-    mix_hsla, parse_hex_color, pressable, stretch_layer, tr, with_alpha, DirExt, LogicalStyled,
-    ScrollEdges, ThemeTokens, WhenExt,
+    main_file_label, mix_hsla, parse_hex_color, pressable, stretch_layer, tr, with_alpha, DirExt,
+    LogicalStyled, ScrollEdges, ThemeTokens, WhenExt,
 };
+
+use zn_ui_state::attachment_kind::main_file_to_label;
 
 use crate::a11y::{row_name, RowClick};
 use crate::card_thumbs::{pdf_attachment_key, render_card_tile, resolve_card_tile, CardTile};
@@ -53,6 +55,7 @@ pub(crate) enum CardListRow {
         child: ChildSummary,
         child_index: usize,
         is_last: bool,
+        is_main: bool,
     },
 }
 
@@ -1400,6 +1403,7 @@ fn push_card_item_and_children(
     if expanded {
         if let Some(children) = item_children.get(&item.key) {
             let count = children.len();
+            let main = main_file_to_label(children);
             for (c_idx, child) in children.iter().enumerate() {
                 rows.push(CardListRow::Child {
                     parent_index: idx,
@@ -1407,6 +1411,7 @@ fn push_card_item_and_children(
                     child: child.clone(),
                     child_index: c_idx,
                     is_last: c_idx + 1 == count,
+                    is_main: main == Some(child.key.as_str()),
                 });
             }
         }
@@ -2255,6 +2260,7 @@ fn render_card_list_row(
             child,
             child_index,
             is_last,
+            is_main,
         }) => render_card_child_row(
             &this.state,
             parent_key,
@@ -2263,6 +2269,7 @@ fn render_card_list_row(
             *child_index,
             row_idx,
             *is_last,
+            *is_main,
             compact,
             crate::scrollbar::card_child_height(compact, theme.scale),
             &this.focus_handle,
@@ -3782,6 +3789,7 @@ fn render_card_child_row(
     child_index: usize,
     row_idx: usize,
     is_last: bool,
+    is_main: bool,
     compact: bool,
     row_h: f32,
     focus_handle: &FocusHandle,
@@ -3821,12 +3829,13 @@ fn render_card_child_row(
     } else {
         tr(MsgId::ListChildNote).to_string()
     };
+    let main_note = if is_main { format!(", {}", tr(MsgId::ListChildMainFile)) } else { String::new() };
 
     let mut inner = div()
         .id(row_id)
         .debug_selector(|| "card-child-row".into())
         .role(Role::ListItem)
-        .when(a11y, |d| d.aria_label(format!("{label}, {kind_subtitle}")))
+        .when(a11y, |d| d.aria_label(format!("{label}, {kind_subtitle}{main_note}")))
         .aria_selected(child_selected)
         .when(child_selected, |d| d.aria_active_descendant())
         .flex()
@@ -3899,12 +3908,20 @@ fn render_card_child_row(
                 .gap(px(2.))
                 .child(
                     div()
+                        .flex()
                         .min_w_0()
-                        .text_size(px(13. * theme.scale))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.foreground)
-                        .truncate()
-                        .child(label.clone()),
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_size(px(13. * theme.scale))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.foreground)
+                                .truncate()
+                                .child(label.clone()),
+                        )
+                        .when(is_main, |d| d.child(main_file_label(theme))),
                 )
                 .child(
                     div()
@@ -4739,6 +4756,7 @@ mod tests {
                 child: sample_child("C1", "note", "N"),
                 child_index: 0,
                 is_last: true,
+                is_main: false,
             },
             row(2),
         ];

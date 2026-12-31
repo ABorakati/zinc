@@ -36,45 +36,42 @@ fn is_reader_content_type(ct: Option<&str>) -> bool {
 /// The main file of an item, which "Open PDF" opens: a PDF first, then a file type of a plugin, an e-book and a
 /// saved web page. Of two files of one type, the one that is on this computer.
 pub fn primary_attachment(children: &[ChildSummary]) -> Option<&ChildSummary> {
-    let mut best: Option<((u8, bool), &ChildSummary)> = None;
-    for c in children {
-        if c.item_type != "attachment" {
-            continue;
-        }
-        if c.link_mode.as_deref() == Some("linked_url") {
-            continue;
-        }
-        // A file type an installed extension opens in the reader (DjVu, ...).
-        let from_plugin =
-            plugin_document_format(c.content_type.as_deref().unwrap_or(""), Some(&c.title))
-                .is_some();
-        if !from_plugin && !is_reader_content_type(c.content_type.as_deref()) {
-            continue;
-        }
-        let ct = c.content_type.as_deref().unwrap_or("").to_ascii_lowercase();
-        let rank = if ct.contains("pdf") {
-            0
-        } else if from_plugin {
-            1
-        } else if ct.contains("epub") {
-            2
-        } else {
-            3
-        };
-        let rank = (rank, !c.has_file);
-        if best.map(|(r, _)| rank < r).unwrap_or(true) {
-            best = Some((rank, c));
-        }
-    }
-    best.map(|(_, c)| c)
+    let candidates = children.iter().filter_map(|c| Some((main_file_rank(c)?, c)));
+    candidates.min_by_key(|(rank, _)| *rank).map(|(_, c)| c)
 }
 
-/// Puts the main file of an item before its other attachments and notes, which keep their order.
-pub fn put_main_file_first(children: &mut [ChildSummary]) {
-    let main = primary_attachment(children).map(|main| main.key.clone());
-    if let Some(at) = main.and_then(|main| children.iter().position(|c| c.key == main)) {
-        children[..=at].rotate_right(1);
+/// The key of the main file, for its label. `None` when no other file of the item could be the main one.
+pub fn main_file_to_label(children: &[ChildSummary]) -> Option<&str> {
+    let several = children.iter().filter(|c| main_file_rank(c).is_some()).nth(1).is_some();
+    primary_attachment(children).filter(|_| several).map(|main| main.key.as_str())
+}
+
+/// The lowest rank is the main file. `None` for notes, web links and files that the reader does not open.
+fn main_file_rank(c: &ChildSummary) -> Option<(u8, bool)> {
+    if c.item_type != "attachment" || c.link_mode.as_deref() == Some("linked_url") {
+        return None;
     }
+    // A file type an installed extension opens in the reader (DjVu, ...).
+    let from_plugin = plugin_document_format(c.content_type.as_deref().unwrap_or(""), Some(&c.title)).is_some();
+    if !from_plugin && !is_reader_content_type(c.content_type.as_deref()) {
+        return None;
+    }
+    let ct = c.content_type.as_deref().unwrap_or("").to_ascii_lowercase();
+    let rank = if ct.contains("pdf") {
+        0
+    } else if from_plugin {
+        1
+    } else if ct.contains("epub") {
+        2
+    } else {
+        3
+    };
+    Some((rank, !c.has_file))
+}
+
+/// Puts the attachments of an item before its notes. Both keep their order.
+pub fn put_attachments_before_notes(children: &mut [ChildSummary]) {
+    children.sort_by_key(|c| c.item_type != "attachment");
 }
 
 fn main_mime(content_type: &str) -> String {

@@ -674,6 +674,8 @@ define_messages! {
     ListCollapseChildren => { key: "list.collapse_children", en: "Collapse attachments and notes" },
     ListExpandChildren => { key: "list.expand_children", en: "Expand attachments and notes" },
     ListChildAttachment => { key: "list.child.attachment", en: "Attachment" },
+    ListChildMainFile => { key: "list.child.main_file", en: "Main file" },
+    FileLabelMain => { key: "list.child.main_label", en: "Main" },
     ListChildNote => { key: "list.child.note", en: "Note" },
     ListPdfAttachment => { key: "list.child.pdf_attachment", en: "PDF Attachment" },
     ListEpubAttachment => { key: "list.child.epub_attachment", en: "EPUB Attachment" },
