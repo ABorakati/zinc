@@ -25,7 +25,7 @@ The setting does not change [AI Chat](ai-chat.md), the [`zinc` command](command-
 
 The easiest way to connect an assistant is **Settings > AI > Other AI apps** in Zinc:
 
-- **One-click add and remove:** **Claude Desktop**, **Claude Code**, **Cursor**, **Antigravity**, and **Pi** each have **Add** and **Remove** buttons. Zinc adds or updates only its own `"zinc"` entry and leaves your other tools and settings untouched. If a `"zinc"` entry already exists that Zinc did not create (or that you customised), Zinc leaves it alone and tells you.
+- **One-click add and remove:** **Claude Desktop**, **Claude Code**, **Cursor**, **Antigravity**, and **Pi** each have **Add** and **Remove** buttons. Zinc adds or updates only its own `"zinc"` entry and leaves your other tools and settings untouched. If a `"zinc"` entry already exists that Zinc did not create (or that you customised), Zinc leaves it alone and tells you. If you added Zinc to **Antigravity** with version 0.9.7 or earlier, press **Add to Antigravity** once more: it now uses the settings file that current versions of Antigravity read, and works while Zinc is closed.
 - **Copy to set up:** **ChatGPT** and **Codex** provide copyable setup commands and settings.
 
 You can also connect manually:

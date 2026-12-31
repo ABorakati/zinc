@@ -165,7 +165,7 @@ You may have [connected an assistant to Zinc](mcp.md) to use it outside the chat
 | Claude Code | Blocked | Blocked |
 | Codex | Blocked | Blocked |
 | OpenCode | Blocked | Blocked if it is named `zinc` or `zinc-http`, as in this guide |
-| Antigravity | Blocked | **Not blocked.** The **Add** button in **Settings > AI** sets up this kind |
+| Antigravity | Blocked. The **Add** button in **Settings > AI** sets up this kind | **Not blocked.** Zinc 0.9.7 and earlier set up this kind: press **Add to Antigravity** once more to replace it |
 | Oh My Pi | Not used in a chat, unless you listed it under `mcp.acpServers`; then usually blocked | The same, but then **not blocked** |
 | Others | Blocked if the assistant passes its environment variables on to its servers | **Not blocked** |
 
