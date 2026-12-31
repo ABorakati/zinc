@@ -526,6 +526,18 @@ impl PluginReaderHost {
         }
     }
 
+    /// The context of a genuine PDF selection published by the active PDF view.
+    pub fn pdf_popup_context(&self, reader_id: &str) -> Option<Value> {
+        let state = self.lock();
+        let reader = state.readers.iter().find(|r| r.id == reader_id && r.kind == "pdf")?;
+        let selection = reader.selection.as_ref()?;
+        Some(json!({
+            "slot": "text-selection-popup",
+            "reader": reader.to_info_json(),
+            "selection": selection,
+        }))
+    }
+
     /// Drains all queued reader control actions in FIFO order.
     pub fn drain_actions(&self) -> Vec<ReaderControlAction> {
         self.lock().actions.drain(..).collect()

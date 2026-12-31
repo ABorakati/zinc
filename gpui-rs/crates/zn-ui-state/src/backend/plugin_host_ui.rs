@@ -75,6 +75,16 @@ impl AppState {
         Some(self.plugin_reader_host.clone())
     }
 
+    /// Handles needed by native reader popup views. Cloning them takes no runtime lock.
+    pub fn plugin_popup_runtime(&self) -> std::sync::Arc<std::sync::Mutex<PluginHostRuntime>> {
+        self.plugin_host.clone()
+    }
+
+    /// The live UI import state for native popup mounting, without taking the runtime lock.
+    pub fn plugin_popup_ui_host(&self) -> PluginUiHost {
+        self.plugin_popup_ui_host.clone()
+    }
+
     /// Non-blocking variant of [`Self::plugin_reader_host`] for render/poll paths.
     pub fn try_plugin_reader_host(&self) -> Option<PluginReaderHost> {
         self.plugin_host

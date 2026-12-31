@@ -294,6 +294,9 @@ The `ui` area passes `view-context.params` as JSON. For the views registered her
 
 `reader-info`, `text-selection`, `annotation` and `editor-info` are the WIT records, written as JSON with camelCase names (the convention in `ui-tree.schema.json`).
 
+The native PDF `text-selection-popup` slot mounts a `popover` instance per plugin (registering a new listener for this slot replaces the previous one) for a completed, readable selection. It requires granted `reader.ui` and `reader.read` permissions. Its first native renderer supports up to eight ordinary `button` nodes per plugin with an `on.press` handler in layout containers. Button labels omit control and text-direction characters and blank labels are ignored; a host-owned tooltip identifies the contributing plugin. Render JSON and patches are limited to the same byte budget as the other native plugin UI surfaces. Hidden and disabled nodes retain their meaning; press events use the mounted instance and tree revision. Changing the selection or dismissing the popup unmounts it. The native strip consumes the render results returned by mount, update-context and press callbacks; arbitrary asynchronous `ui.push`/`ui.refresh`, other controls, standalone overlays, EPUB, snapshots and Reading View are not yet supported here.
+
+
 ## Open questions for the user
 
 1. **EPUB and snapshot parity in phase 2.** Zinc's PDF reader is native; EPUB and snapshots are Zotero's web reader in a web view. Should plugin UI (toolbar strips, popups, menus) work in the web reader at launch, or is PDF first enough? The WIT supports both; only the host work differs.

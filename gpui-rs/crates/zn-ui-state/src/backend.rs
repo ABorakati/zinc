@@ -316,6 +316,9 @@ pub struct AppState {
     /// Event bus of the current runtime, separately locked so pointer input never waits for guest code.
     #[cfg(not(target_arch = "wasm32"))]
     plugin_reader_event_bus: Arc<Mutex<zn_wasm_runtime::PluginEventBus>>,
+    /// Shared popup UI host: cloning it never waits for the plugin runtime.
+    #[cfg(not(target_arch = "wasm32"))]
+    plugin_popup_ui_host: zn_wasm_runtime::host_ui::PluginUiHost,
     /// Wakes the event pump, whichever `plugin_host` raises it.
     #[cfg(not(target_arch = "wasm32"))]
     plugin_pump_signal: Arc<zn_wasm_runtime::PumpSignal>,
@@ -917,6 +920,7 @@ impl Drop for AppState {
 pub(super) struct BgServicesReady {
     plugin_host: Arc<Mutex<PluginHostRuntime>>,
     plugin_reader_event_bus: Arc<Mutex<zn_wasm_runtime::PluginEventBus>>,
+    plugin_popup_ui_host: zn_wasm_runtime::host_ui::PluginUiHost,
     services: ServicesManager,
 }
 
@@ -1552,11 +1556,12 @@ impl AppState {
             prefs.graphics_mode != GraphicsMode::Cpu && prefs.onnx_gpu,
         );
         #[cfg(not(target_arch = "wasm32"))]
-        let (plugin_reader_host, plugin_reader_event_bus, plugin_pump_signal) = {
+        let (plugin_reader_host, plugin_reader_event_bus, plugin_popup_ui_host, plugin_pump_signal) = {
             let host = plugin_host.lock().unwrap_or_else(|e| e.into_inner());
             (
                 host.plugin_reader_host(),
                 host.event_bus(),
+                host.plugin_ui_host(),
                 host.pump_signal(),
             )
         };
@@ -1565,11 +1570,7 @@ impl AppState {
         #[cfg(not(target_arch = "wasm32"))]
         services.activity().tell_with(Arc::clone(&window_news));
         #[cfg(not(target_arch = "wasm32"))]
-        plugin_host
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .plugin_ui_host()
-            .tell_with(Some(Arc::clone(&window_news)));
+        plugin_popup_ui_host.tell_with(Some(Arc::clone(&window_news)));
         let mut state = Self {
             db,
             db_path,
@@ -1590,6 +1591,8 @@ impl AppState {
             plugin_reader_host,
             #[cfg(not(target_arch = "wasm32"))]
             plugin_reader_event_bus,
+            #[cfg(not(target_arch = "wasm32"))]
+            plugin_popup_ui_host,
             #[cfg(not(target_arch = "wasm32"))]
             plugin_pump_signal,
             #[cfg(not(target_arch = "wasm32"))]
@@ -2876,8 +2879,8 @@ impl AppState {
                 let mut ph = PluginHostRuntime::discover();
                 ph.set_plugin_reader_host(reader_host);
                 ph.set_pump_signal(pump_signal);
-                ph.plugin_ui_host()
-                    .tell_with(Some(Arc::clone(&window_news)));
+                let plugin_popup_ui_host = ph.plugin_ui_host();
+                plugin_popup_ui_host.tell_with(Some(Arc::clone(&window_news)));
                 let mut plugin_context = build_plugin_host_context(
                     &db_path,
                     is_demo,
@@ -2906,6 +2909,7 @@ impl AppState {
                 let _ = tx.send(BgServicesReady {
                     plugin_host,
                     plugin_reader_event_bus,
+                    plugin_popup_ui_host,
                     services,
                 });
             });
@@ -2923,6 +2927,7 @@ impl AppState {
             Ok(ready) => {
                 self.services_rt.bg_services_rx = None;
                 self.plugin_host = ready.plugin_host;
+                self.plugin_popup_ui_host = ready.plugin_popup_ui_host;
                 // Keep any connected research workflow bridge and user-approved plugin allowlist.
                 self.sync_research_bridge_to_host();
                 // The setting can have changed while this host was made.
@@ -5215,6 +5220,7 @@ impl AppState {
         let mut menus = Vec::new();
         let mut sections = Vec::new();
         let mut reader_buttons = Vec::new();
+        let mut selection_popup_listeners = Vec::new();
         for c in contributions {
             let label = c.title.clone().unwrap_or_else(|| c.id.clone());
             match c.kind {
@@ -5253,15 +5259,34 @@ impl AppState {
                         body,
                     });
                 }
-                ContributionKind::ReaderButton => reader_buttons.push(PluginReaderButton {
-                    plugin_id: c.plugin_id,
-                    id: c.id,
-                    label,
-                    icon: c.icon.unwrap_or_else(|| "sparkles".into()),
-                }),
+                ContributionKind::ReaderButton => {
+                    // A popup listener is not a toolbar button. Only the PDF slot is handled
+                    // here; leave the legacy handling of other reader registrations unchanged.
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if c.metadata["target"]["tag"].as_str() == Some("slot")
+                        && c.metadata["target"]["val"].as_str() == Some("text-selection-popup")
+                    {
+                        if zn_wasm_runtime::plugins::is_pdf_selection_popup_listener(&c.metadata)
+                            && ph.require_permission(&c.plugin_id, "reader.ui").is_ok()
+                            && ph.require_permission(&c.plugin_id, "reader.read").is_ok()
+                        {
+                            let generation = ph.plugin_ui_host().plugin_generation(&c.plugin_id);
+                            selection_popup_listeners.push((c.plugin_id, c.id, generation));
+                        }
+                        continue;
+                    }
+                    reader_buttons.push(PluginReaderButton {
+                        plugin_id: c.plugin_id,
+                        id: c.id,
+                        label,
+                        icon: c.icon.unwrap_or_else(|| "sparkles".into()),
+                    });
+                }
                 _ => {}
             }
         }
+        selection_popup_listeners.sort();
+        selection_popup_listeners.dedup();
         drop(ph);
         #[cfg(not(target_arch = "wasm32"))]
         let columns = self.take_plugin_columns(extend_registry);
@@ -5274,6 +5299,7 @@ impl AppState {
             columns,
             sections,
             reader_buttons,
+            selection_popup_listeners,
         };
     }
 

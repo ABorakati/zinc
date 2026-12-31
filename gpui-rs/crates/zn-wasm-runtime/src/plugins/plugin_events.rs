@@ -35,7 +35,7 @@ fn jobs() -> MutexGuard<'static, HashMap<String, VecDeque<Job>>> {
 
 /// Runs `job` on another thread, after the jobs already queued under `key`; the caller never waits. A key's
 /// thread ends when nothing is left for it.
-fn queue_job(key: String, job: impl FnOnce() + Send + 'static) {
+pub(super) fn queue_job(key: String, job: impl FnOnce() + Send + 'static) {
     let mut queues = jobs();
     if let Some(queue) = queues.get_mut(&key) {
         queue.push_back(Box::new(job));

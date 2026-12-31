@@ -498,6 +498,8 @@ pub struct PluginUiRegistry {
     pub columns: Vec<PluginColumnDef>,
     pub sections: Vec<PluginSectionDef>,
     pub reader_buttons: Vec<PluginReaderButton>,
+    /// (Plugin id, listener id, lifecycle generation) for native PDF selection popovers.
+    pub selection_popup_listeners: Vec<(String, String, u64)>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

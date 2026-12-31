@@ -29,6 +29,8 @@ pub mod host_research;
 pub mod host_ui;
 
 pub mod document_format;
+#[cfg(all(feature = "test-support", not(target_arch = "wasm32")))]
+pub mod mock_reader_popup;
 #[cfg(not(target_arch = "wasm32"))]
 mod epoch_clock;
 pub mod events;

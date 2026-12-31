@@ -318,13 +318,15 @@ impl ReaderView {
                 Some((norm_in_pane, ay, ah))
             };
 
-        let floating_bar = self.selection.as_ref().and_then(|sel| {
+        let selection_anchor = self.selection.as_ref().and_then(|sel| {
             if sel.dragging || (sel.rects.is_empty() && !sel.is_note_pin) {
                 return None;
             }
-            let anchor_rect = selection_anchor_rect(sel);
-            let (norm_in_pane, anchor_y_px, anchor_h_px) =
-                anchor_to_pane(sel.page_index, anchor_rect)?;
+            anchor_to_pane(sel.page_index, selection_anchor_rect(sel))
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        self.sync_plugin_popup_views(selection_anchor.is_some(), pane_w, cx);
+        let floating_bar = selection_anchor.and_then(|(norm_in_pane, anchor_y_px, anchor_h_px)| {
             self.render_floating_annotation_bar(
                 theme,
                 norm_in_pane,
