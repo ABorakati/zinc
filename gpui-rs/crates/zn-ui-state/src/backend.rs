@@ -6934,6 +6934,7 @@ impl AppState {
             }
             MenuAction::DuplicateItems(keys) => self.duplicate_items(keys, cx),
             MenuAction::OpenCreateParentDialog(key) => self.open_create_parent_dialog(key, cx),
+            MenuAction::EditAttachmentTitle(key) => self.open_attachment_title_dialog(key, cx),
             MenuAction::CopyCitationKeys(keys) => self.copy_citation_keys(&keys, cx),
             MenuAction::RefreshCitationKeys(keys) => self.bbt_refresh_citekeys(Some(keys), cx),
             MenuAction::PinCitekey(k) => {

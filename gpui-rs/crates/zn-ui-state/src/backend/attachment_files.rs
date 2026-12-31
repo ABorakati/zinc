@@ -151,13 +151,26 @@ mod native {
         zn_ui_theme::platform::reveal_in_file_manager(Path::new(path))
     }
 
+    /// Renames files. Their titles can change too, so the search learns about them.
+    fn rename_and_index(
+        db: &RusqliteBackend,
+        db_path: &str,
+        keys: &[String],
+        new_name: Option<&str>,
+    ) -> CoreResult<(MovePlan, MoveReport)> {
+        let (plan, report) = run_rename(db, Some(db_path), None, keys, new_name)?;
+        let renamed: Vec<&str> = plan.items.iter().map(|item| item.key.as_str()).collect();
+        zn_search::search::fts::index_items(db, &renamed)?;
+        Ok((plan, report))
+    }
+
     fn job_rename(
         db_path: String,
         keys: Vec<String>,
         new_name: Option<String>,
     ) -> CoreResult<FilesSummary> {
         let db = RusqliteBackend::open_existing(&db_path)?;
-        let (plan, report) = run_rename(&db, Some(&db_path), None, &keys, new_name.as_deref())?;
+        let (plan, report) = rename_and_index(&db, &db_path, &keys, new_name.as_deref())?;
         let mut summary = FilesSummary::from_report(&report, false);
         let extra: Vec<String> = plan
             .skipped
@@ -241,7 +254,7 @@ mod native {
             summary.skipped.extend(moved.skipped);
             summary.failed.extend(moved.failed);
         } else if view.rename {
-            let (_, report) = run_rename(&db, Some(&db_path), None, &keys, None)?;
+            let (_, report) = rename_and_index(&db, &db_path, &keys, None)?;
             let renamed = FilesSummary::from_report(&report, false);
             summary.done += renamed.done;
             summary.bytes += renamed.bytes;
@@ -1119,6 +1132,32 @@ mod tests {
         )
         .expect("insert attachment row");
         file_path
+    }
+
+    #[test]
+    fn the_search_finds_a_renamed_file_by_its_new_title() {
+        let (dir, db_str) = make_temp_library("search");
+        seed_stored_attachment(&dir, &db_str, "ATT00001", "download.pdf");
+        let db = RusqliteBackend::open_existing(&db_str).expect("reopen db");
+        // Only a file that lies directly in a collection is found by its own title.
+        for sql in [
+            "UPDATE items SET parent_key = NULL WHERE key = 'ATT00001'",
+            "INSERT INTO fulltext(attachment_key, content, source, indexed_at) VALUES('ATT00001', 'text', 'pdf', '2026-01-01')",
+        ] {
+            db.execute(sql, &[]).expect("prepare the file");
+        }
+        zn_search::search::fts::index_item(&db, "ATT00001").expect("index");
+        let found = |word: &str| {
+            let sql = "SELECT 1 FROM search WHERE search MATCH ?";
+            db.query_rows(sql, &[SqlValue::Text(format!("title : {word}"))]).expect("search").len()
+        };
+        assert_eq!((found("download"), found("Smith")), (1, 0));
+
+        let rename =
+            AttachmentFilesJob::Rename { keys: vec!["ATT00001".to_owned()], new_name: Some("Smith 2020.pdf".to_owned()) };
+        assert_eq!(attachment_files_job(&db_str, rename).expect("rename").done, 1);
+        assert_eq!((found("download"), found("Smith")), (0, 1));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

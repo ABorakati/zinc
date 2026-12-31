@@ -1733,6 +1733,10 @@ fn rename_file(
     };
     let report = run_move(db, Some(db_path), None, &plan, hooks).map_err(core_err_to_import_err)?;
     if report.moved == 1 {
+        // The title can have changed too.
+        if let Err(err) = index_item(db, key) {
+            log::warn!("plugin {plugin_id}: could not index {key} after a rename: {err}");
+        }
         return Ok(json!(wanted));
     }
     if taken_meanwhile.get()
@@ -4849,6 +4853,17 @@ mod tests {
         let rename = |host: &Host, key: &str, name: &str| {
             host.call("attachments", "rename-file", json!([key, name, false]))
         };
+        let title_is = |host: &Host, title: &str| {
+            let sql = "SELECT title FROM items WHERE key = 'ATT00001'";
+            let rows = host.ctx.with_db(true, |db| db.query_rows(sql, &[]).map_err(core_err_to_import_err)).unwrap();
+            assert_eq!(rows[0].get_str("title"), Some(title));
+        };
+        let set_title = |host: &Host, title: &str| {
+            let sql = "UPDATE items SET title = ? WHERE key = 'ATT00001'";
+            let title = [SqlValue::Text(title.to_owned())];
+            host.ctx.with_db(true, |db| db.execute(sql, &title).map_err(core_err_to_import_err)).unwrap();
+        };
+        set_title(&host, "old.pdf");
 
         host.grant(&["library.read", "library.write", "library.files.read"]);
         let denied = rename(&host, "ATT00001", "New name.pdf").unwrap_err();
@@ -4859,6 +4874,12 @@ mod tests {
         // The extension stays, given or not, and characters no file name can have are taken out.
         assert_eq!(rename(&host, "ATT00001", "New: name").unwrap(), rename(&host, "ATT00001", "New: name.PDF").unwrap());
         assert_eq!(rename(&host, "ATT00001", "New name.pdf").unwrap(), "New name.pdf");
+        // A title that was only the file name follows, and one that somebody wrote stays.
+        title_is(&host, "New name.pdf");
+        set_title(&host, "Supplement");
+        assert_eq!(rename(&host, "ATT00001", "Other.pdf").unwrap(), "Other.pdf");
+        assert_eq!(rename(&host, "ATT00001", "New name.pdf").unwrap(), "New name.pdf");
+        title_is(&host, "Supplement");
         let renamed = file.with_file_name("New name.pdf");
         assert_eq!(fs::read(&renamed).unwrap(), b"%PDF-1.4 ATT00001");
         assert!(!file.exists());

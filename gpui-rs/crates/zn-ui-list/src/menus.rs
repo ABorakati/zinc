@@ -741,6 +741,17 @@ fn item_menu_entry_items(
         }
         ItemMenuEntry::FileTools => {
             if !in_trash {
+                if keys.len() == 1 && item.item_type == "attachment" {
+                    out.push(action_item(
+                        "Edit Title…",
+                        Some("type"),
+                        None,
+                        false,
+                        false,
+                        st.is_active_library_readonly(),
+                        MenuAction::EditAttachmentTitle(item.key.clone()),
+                    ));
+                }
                 out.push(action_item(
                     "Rename File from Parent Metadata",
                     Some("file-pen"),

@@ -1108,6 +1108,13 @@ pub fn requested_file_name(typed: &str, ext: &str) -> CoreResult<String> {
     Ok(format!("{cleaned}{ext}"))
 }
 
+/// The title of an attachment after its file was renamed, when it changes too. As in Zotero, a title that was only the
+/// name of the file, with or without its ending, follows. Any other title stays.
+pub fn title_after_rename(title: &str, old_name: &str, new_name: &str) -> Option<String> {
+    let stem = old_name.strip_suffix(crate::files::storage::path_extname(old_name));
+    (!title.is_empty() && (title == old_name || Some(title) == stem)).then(|| new_name.to_owned())
+}
+
 /// `new_name`: a name typed by the user (`None` = from the configured pattern).
 #[allow(clippy::too_many_arguments)]
 pub fn plan_rename_with(
@@ -1133,7 +1140,7 @@ pub fn plan_rename_with(
     }
 
     let rows = db.query_rows(
-        "SELECT a.item_key AS key, a.link_mode, a.path, a.content_type, i.parent_key, i.library_id, i.deleted
+        "SELECT a.item_key AS key, a.link_mode, a.path, a.content_type, i.title, i.parent_key, i.library_id, i.deleted
          FROM attachments a JOIN items i ON i.key = a.item_key
          WHERE a.link_mode IN ('imported_file', 'imported_url', 'linked_file') AND a.path IS NOT NULL
          ORDER BY i.date_added, i.key",
@@ -1292,7 +1299,7 @@ pub fn plan_rename_with(
             becomes_linked: false,
             copy_only: false,
             to_own: false,
-            title: None,
+            title: title_after_rename(r.get_str("title").unwrap_or(""), &current, &unique),
             tag: None,
         });
         plan.total_bytes += size;
@@ -2136,6 +2143,17 @@ mod tests {
         );
         assert_eq!(base_name_for(None, None, None), None);
         assert_eq!(sanitize_file_name("  CON  ", false), "_CON");
+    }
+
+    #[test]
+    fn a_title_follows_a_rename_only_when_it_was_the_file_name() {
+        let after = |title| title_after_rename(title, "old.pdf", "new.pdf");
+        assert_eq!(after("old.pdf").as_deref(), Some("new.pdf"));
+        assert_eq!(after("old").as_deref(), Some("new.pdf"));
+        for own in ["", "PDF", "Old.pdf", "old.pdf (supplement)"] {
+            assert_eq!(after(own), None, "{own}");
+        }
+        assert_eq!(title_after_rename("README", "README", "NOTES").as_deref(), Some("NOTES"));
     }
 
     #[cfg(not(target_arch = "wasm32"))]

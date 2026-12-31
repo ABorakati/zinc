@@ -612,6 +612,7 @@ interface attachments {
   /// Rename the file of an attachment (Item.renameAttachmentFile). The extension stays, characters that no file
   /// name can have are taken out, and a long name is cut. Returns the name used. A taken name fails with `conflict`,
   /// and a file that Zinc leaves alone (in Zotero's folder, shared, in a group library) with `read-only`.
+  /// A title that was only the old name of the file changes too.
   /// `overwrite` true is not supported yet: `unavailable`.
   rename-file: func(key: item-key, new-name: string, overwrite: bool) -> result<string, error>;
 

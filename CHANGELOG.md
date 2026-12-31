@@ -6,6 +6,10 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Added
+
+- **Give a file a title (#120, @alberti42):** right-click a file and choose **Edit Title…**. The file keeps its name. When you rename a file, a title that was only its old name now changes with it, as in Zotero.
+
 ### Changed
 
 - **Double-click the preview of a card (#125, @alberti42):** in the List view, one click on the picture of a PDF opened it. Now one click selects the paper and a double-click opens the PDF, as in the item pane. The icon of a website works the same way. A PDF without a paper opens with a double-click on its card too.

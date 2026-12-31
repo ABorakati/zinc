@@ -15,6 +15,7 @@ use zn_base::util::venue::venue_of;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_db::files::storage::rename_file;
 use zn_db::files::storage::same_on_disk;
+use zn_db::files::zotmoov::title_after_rename;
 
 pub const USER_LIBRARY: i64 = 1;
 pub const RELATIVE_PREFIX: &str = "attachments:";
@@ -1916,6 +1917,11 @@ fn apply_rename_db(
         data.insert("path".to_owned(), Value::String(plan.to_path.clone()));
     }
     data.insert("filename".to_owned(), Value::String(plan.new_filename.clone()));
+    let old_title = data.get("title").and_then(Value::as_str).unwrap_or_default();
+    let new_title = title_after_rename(old_title, path_basename(&plan.from_path), &plan.new_filename);
+    if let Some(title) = &new_title {
+        data.insert("title".to_owned(), Value::String(title.clone()));
+    }
     data.insert("dateModified".to_owned(), Value::String(now.to_owned()));
     let stored_path = if plan.was_relative {
         to_stored_path(&plan.to_path, base_dir)
@@ -1930,9 +1936,10 @@ fn apply_rename_db(
             &[SqlValue::Text(stored_path), SqlValue::Text(plan.key.clone())],
         )?;
         db.execute(
-            "UPDATE items SET data = ?, date_modified = ? WHERE key = ?",
+            "UPDATE items SET data = ?, title = coalesce(?, title), date_modified = ? WHERE key = ?",
             &[
                 SqlValue::Text(data_out),
+                new_title.map_or(SqlValue::Null, SqlValue::Text),
                 SqlValue::Text(now.to_owned()),
                 SqlValue::Text(plan.key.clone()),
             ],
@@ -2661,6 +2668,12 @@ mod tests {
                 &[SqlValue::Text(own.to_string_lossy().into_owned())],
             )
             .unwrap();
+        fx.db
+            .execute(
+                "UPDATE items SET title = 'download.pdf', data = json_set(data, '$.title', 'download.pdf') WHERE key = 'ATT00002'",
+                &[],
+            )
+            .unwrap();
         fx.db.execute("DELETE FROM sync_outbox", &[]).unwrap();
 
         let keys = vec![
@@ -2681,6 +2694,10 @@ mod tests {
         );
         assert!(expected.exists());
         assert!(!own.exists());
+        let sql = "SELECT title, json_extract(data, '$.title') AS data_title FROM items WHERE key = 'ATT00002'";
+        let titles = fx.db.query_rows(sql, &[]).unwrap();
+        let name = expected.file_name().and_then(|n| n.to_str());
+        assert_eq!((titles[0].get_str("title"), titles[0].get_str("data_title")), (name, name));
         assert!(has_outbox(&fx.db, "item", "ATT00002", "upsert"));
         for k in ["ATT00001", "ATT00003", "NOTE0001", "AAAAAAA1"] {
             assert_eq!(by[k].status, RenameStatus::Skipped);

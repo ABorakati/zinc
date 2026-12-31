@@ -414,6 +414,13 @@ impl OverlayHostView {
                             });
                             this.needs_input_focus = true;
                         }
+                        Some(ActiveDialog::EditAttachmentTitle { current_title, .. }) => {
+                            this.dialog_input.update(cx, |inp, cx| {
+                                inp.set_placeholder("Title", cx);
+                                inp.set_text(current_title, cx);
+                            });
+                            this.needs_input_focus = true;
+                        }
                         Some(ActiveDialog::RenameAttachmentFile { current_name, .. }) => {
                             this.dialog_input.update(cx, |inp, cx| {
                                 inp.set_placeholder("New file name", cx);
@@ -1001,6 +1008,15 @@ impl OverlayHostView {
                     } else {
                         cx.notify();
                     }
+                });
+            }
+            Some(ActiveDialog::EditAttachmentTitle { key, current_title }) => {
+                self.state.update(cx, |st, cx| {
+                    st.open_dialog = None;
+                    if text != current_title {
+                        st.save_attachment_title(&key, &text, cx);
+                    }
+                    cx.notify();
                 });
             }
             Some(ActiveDialog::RenameAttachmentFile { keys, current_name }) => {
@@ -2298,6 +2314,7 @@ impl OverlayHostView {
             ActiveDialog::CustomizeCards
             | ActiveDialog::NewItem { .. }
             | ActiveDialog::AddByIdentifier
+            | ActiveDialog::EditAttachmentTitle { .. }
             | ActiveDialog::RenameAttachmentFile { .. }
             | ActiveDialog::ConfirmMoveAttachments { .. }
             | ActiveDialog::ConfirmConvertToStored { .. }
@@ -2657,6 +2674,17 @@ impl OverlayHostView {
             ActiveDialog::ReferenceUpdates => {
                 self.render_reference_update_dialog(theme, cx)
             }
+            ActiveDialog::EditAttachmentTitle { .. } => div()
+                .debug_selector(|| "dialog-edit-attachment-title".into())
+                .w_full()
+                .child(self.render_input_dialog(
+                    "Edit Title",
+                    Some("Zinc shows this title in the library. The file keeps its name."),
+                    "Save",
+                    theme,
+                    cx,
+                ))
+                .into_any_element(),
             ActiveDialog::RenameAttachmentFile { .. } => div()
                 .debug_selector(|| "dialog-rename-attachment-file".into())
                 .w_full()
@@ -7561,6 +7589,7 @@ fn dialog_a11y_role_and_label(dialog: &ActiveDialog) -> (Role, String) {
         ActiveDialog::DocumentScanner => (Role::Dialog, "Document Scanner".into()),
         ActiveDialog::IntegrationDialog(_) => (Role::Dialog, "Citation Dialog".into()),
         ActiveDialog::ReferenceUpdates => (Role::Dialog, "Reference Updates".into()),
+        ActiveDialog::EditAttachmentTitle { .. } => (Role::Dialog, "Edit Title".into()),
         ActiveDialog::RenameAttachmentFile { .. } => {
             (Role::Dialog, "Rename Attachment File".into())
         }
@@ -8362,6 +8391,7 @@ fn dialog_identity_tag(dialog: &ActiveDialog) -> String {
         }
         ActiveDialog::ReferenceUpdates => "reference-updates".into(),
         ActiveDialog::DocumentScanner => "document-scanner".into(),
+        ActiveDialog::EditAttachmentTitle { key, .. } => format!("edit-attachment-title:{key}"),
         ActiveDialog::RenameAttachmentFile { keys, current_name } => {
             format!("rename-attachment-file:{}:{current_name}", keys.join(","))
         }
