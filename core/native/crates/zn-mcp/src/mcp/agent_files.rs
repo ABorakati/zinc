@@ -8,11 +8,13 @@ use serde_json::{Map, Value, json};
 
 use zn_base::error::{CoreError, CoreResult};
 use zn_base::traits::{SqlBackend, SqlRow, SqlValue};
-use zn_db::db::attachments::{FILE_NAME_COLUMN, is_agent_file, resolve_stored_path_with_base, row_file_name};
+use zn_db::db::attachments::{
+    FILE_NAME_COLUMN, agent_file_name, is_agent_file, resolve_stored_path_with_base, row_file_name,
+};
 use zn_db::files::storage::{USER_LIBRARY, assert_files_writable};
 
 use crate::mcp::tools::{
-    McpOptions, ToolDef, ToolResult, check_file_exists, effective_base_dir, write_hints,
+    MAX_TEXT_CHARS, McpOptions, ToolDef, ToolResult, check_file_exists, effective_base_dir, write_hints,
 };
 
 const MAX_NAME_CHARS: usize = 60;
@@ -24,10 +26,13 @@ fn storage_dir(db: &dyn SqlBackend) -> Option<PathBuf> {
 }
 
 /// What an assistant may do with an agent file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Access {
     /// It belongs to a group whose files the user may only read: a change would never reach the group.
     ReadOnly,
+    /// It belongs to a group: everyone there gets a change. With the title of the file.
+    Shared(String),
+    /// It belongs to the user alone.
     Full,
 }
 
@@ -44,19 +49,27 @@ pub fn access(db: &dyn SqlBackend, path: &Path) -> CoreResult<Option<Access>> {
     };
     let key = folder.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let row = attachment(db, key)?.filter(|row| is_agent_file(row_file_name(row)));
-    Ok(row.map(|row| if check_writable(db, &row).is_ok() { Access::Full } else { Access::ReadOnly }))
+    Ok(row.map(|row| {
+        if check_writable(db, &row).is_err() {
+            Access::ReadOnly
+        } else if library_of(&row) != USER_LIBRARY {
+            Access::Shared(row.get_str("title").unwrap_or_default().to_owned())
+        } else {
+            Access::Full
+        }
+    }))
 }
 
 pub fn tool_defs() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: "create_agent_file".into(),
-            title: Some("Create agent file".into()),
+            title: Some("Create AI notes".into()),
             description: concat!(
-                "Create an empty Markdown file in a collection or on a paper, where you can keep what you learned for later conversations. ",
-                "Returns its path on disk: write into it with your own file tools, then call agent_file_changed. ",
-                "The file is AGENTS.md, or AGENTS-<name>.md with a name. If it already exists, nothing changes and you get its path. ",
-                "list_collections and get_item show the files that are already there. Do not change one marked readOnly."
+                "Create a Markdown file in a collection or on a paper, where you can keep what you learned for later conversations. ",
+                "Pass its first text. If the file is already there, Zinc does not overwrite it. ",
+                "To change a file, edit it at its path with your own file tools, then call agent_file_changed. ",
+                "Do not change a file with \"readOnly\": true."
             )
             .into(),
             input_schema: json!({
@@ -65,7 +78,8 @@ pub fn tool_defs() -> Vec<ToolDef> {
                     "collectionKey": { "type": "string", "description": "Collection for the file. Pass this or itemKey" },
                     "itemKey": { "type": "string", "description": "Paper for the file. Pass this or collectionKey" },
                     "name": { "type": "string", "maxLength": MAX_NAME_CHARS, "description": "For a further file, letters, digits, - and _: 'methods' gives AGENTS-methods.md" },
-                    "title": { "type": "string", "description": "Title that the user sees in Zinc (default: the file name)" }
+                    "text": { "type": "string", "maxLength": MAX_TEXT_CHARS, "description": "First text of the file, as Markdown" },
+                    "title": { "type": "string", "description": "Title that the user sees in Zinc (default: AI notes)" }
                 }
             }),
             output_schema: None,
@@ -73,7 +87,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "agent_file_changed".into(),
-            title: Some("Agent file changed".into()),
+            title: Some("AI notes changed".into()),
             description: "Call this after you changed an agent file on disk, so that Zinc's search finds the new text.".into(),
             input_schema: json!({
                 "type": "object",
@@ -118,15 +132,22 @@ fn attachment(db: &dyn SqlBackend, key: &str) -> CoreResult<Option<SqlRow>> {
     Ok(rows.into_iter().next())
 }
 
+fn agent_file(db: &dyn SqlBackend, key: &str) -> CoreResult<Option<SqlRow>> {
+    Ok(attachment(db, key)?.filter(|row| is_agent_file(row_file_name(row))))
+}
+
 /// Whether this is an agent file in a group whose files the user may only read.
 pub(crate) fn is_read_only(db: &dyn SqlBackend, key: &str) -> CoreResult<bool> {
-    let row = attachment(db, key)?;
-    Ok(row.is_some_and(|row| is_agent_file(row_file_name(&row)) && check_writable(db, &row).is_err()))
+    Ok(agent_file(db, key)?.is_some_and(|row| check_writable(db, &row).is_err()))
+}
+
+fn library_of(row: &SqlRow) -> i64 {
+    row.get_i64("library_id").unwrap_or(USER_LIBRARY)
 }
 
 /// Fails in a group whose files the user may only read: a change would never reach the group.
 fn check_writable(db: &dyn SqlBackend, row: &SqlRow) -> CoreResult<()> {
-    assert_files_writable(db, row.get_i64("library_id").unwrap_or(USER_LIBRARY))
+    assert_files_writable(db, library_of(row))
 }
 
 fn describe(db: &dyn SqlBackend, row: &SqlRow, base: Option<&str>, opts: &McpOptions<'_>) -> Value {
@@ -192,7 +213,7 @@ mod native {
 
     fn file_name(name: Option<&str>) -> CoreResult<String> {
         let Some(name) = name else {
-            return Ok("AGENTS.md".to_owned());
+            return Ok(agent_file_name(None));
         };
         let allowed = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_');
         if name.chars().count() > MAX_NAME_CHARS || !name.chars().all(allowed) {
@@ -200,7 +221,7 @@ mod native {
                 "name can have up to {MAX_NAME_CHARS} letters, digits, - and _"
             )));
         }
-        Ok(format!("AGENTS-{name}.md"))
+        Ok(agent_file_name(Some(name)))
     }
 
     pub(super) fn create(
@@ -218,8 +239,15 @@ mod native {
             (None, Some(key)) => ("i.parent_key = ?", key),
             _ => return Err(CoreError::InvalidInput("pass either collectionKey or itemKey".to_owned())),
         };
-        let name = file_name(opt_nonempty_str(args, "name")?.as_deref())?;
-        let title = opt_nonempty_str(args, "title")?;
+        let name = opt_nonempty_str(args, "name")?;
+        // Many people do not know what `AGENTS.md` is.
+        let title = opt_nonempty_str(args, "title")?
+            .unwrap_or_else(|| name.as_ref().map_or("AI notes".to_owned(), |name| format!("AI notes: {name}")));
+        let name = file_name(name.as_deref())?;
+        let text = opt_nonempty_str(args, "text")?.unwrap_or_default();
+        if text.chars().count() > MAX_TEXT_CHARS {
+            return Err(CoreError::InvalidInput(format!("text can have up to {MAX_TEXT_CHARS} characters")));
+        }
         let base = effective_base_dir(opts);
 
         let find = || {
@@ -237,13 +265,16 @@ mod native {
             file
         };
         if let Some(row) = find()?.iter().find(|row| row_file_name(row).eq_ignore_ascii_case(&name)) {
-            let file = answer(row, false);
+            let mut file = answer(row, false);
             // `hasFile` can be a few seconds old.
             if !file["path"].as_str().is_some_and(|path| Path::new(path).is_file()) {
                 return Err(CoreError::http(
                     404,
                     format!("{name} exists, but its file is not on this computer. The user can download it in Zinc"),
                 ));
+            }
+            if !text.is_empty() {
+                file["note"] = json!("This file was already there, so your text was not written. Edit the file instead.");
             }
             return Ok(ToolResult::json_value(&file));
         }
@@ -262,12 +293,10 @@ mod native {
         if let Some(view) = env.storage_view.as_mut() {
             view.dir = None;
         }
-        let added = add_file_with(db, &NativeFs, &request, Some(b""), &env)?;
+        let added = add_file_with(db, &NativeFs, &request, Some(text.as_bytes()), &env)?;
         let key = added.data.get("key").and_then(Value::as_str).unwrap_or_default().to_owned();
-        if let Some(title) = title {
-            patch_item(db, &key, &Map::from_iter([("title".to_owned(), Value::String(title))]))?;
-            index_item(db, &key)?;
-        }
+        patch_item(db, &key, &Map::from_iter([("title".to_owned(), Value::String(title))]))?;
+        index_item(db, &key)?;
         // The search finds a file in a collection only after it read it once.
         extract_fulltext(db, Some(&db_file), &key, ExtractOptions { force: true })?;
         match find()?.iter().find(|row| row.get_str("key") == Some(&key)) {
@@ -278,7 +307,7 @@ mod native {
 
     pub(super) fn changed(db: &dyn SqlBackend, args: &Map<String, Value>) -> CoreResult<ToolResult> {
         let key = req_nonempty_str(args, "key")?;
-        let Some(row) = attachment(db, key)?.filter(|row| is_agent_file(row_file_name(row))) else {
+        let Some(row) = agent_file(db, key)? else {
             return Err(CoreError::InvalidInput(format!("{key} is not an agent file")));
         };
         check_writable(db, &row)?;
@@ -289,6 +318,7 @@ mod native {
         Ok(ToolResult::json_value(&json!({
             "key": key,
             "file": row_file_name(&row),
+            "title": row.get_str("title"),
             "updated": true,
             // False when the user turned the indexing off, or the file does not have the type of a text.
             "searchable": read.skipped.is_none(),
@@ -361,13 +391,18 @@ mod tests {
         library.call("agent_file_changed", json!({ "key": made["key"] })).unwrap();
         assert_eq!(library.found("zymurgy"), json!(1));
 
+        let mut args = args;
+        args["text"] = json!("Another text.");
         let again = library.call("create_agent_file", args).unwrap();
         assert_eq!((&again["created"], &again["key"]), (&json!(false), &made["key"]));
+        assert!(again["note"].as_str().unwrap().contains("not written"));
         assert!(std::fs::read_to_string(&path).unwrap().contains("zymurgy"), "an existing file stays as it is");
 
-        let more = json!({ "collectionKey": "COLLAAA2", "name": "methods" });
+        let more = json!({ "collectionKey": "COLLAAA2", "name": "methods", "text": "Cooling with a **quokka**." });
         let more = library.call("create_agent_file", more).unwrap();
-        assert_eq!(more["title"], "AGENTS-methods.md");
+        assert_eq!(std::fs::read_to_string(more["path"].as_str().unwrap()).unwrap(), "Cooling with a **quokka**.");
+        assert_eq!(library.found("quokka"), json!(1));
+        assert_eq!((&more["title"], &more["file"]), (&json!("AI notes: methods"), &json!("AGENTS-methods.md")));
         let listed = library.call("list_collections", json!({})).unwrap();
         let files = listed["collections"][0]["agentFiles"].as_array().unwrap();
         assert_eq!(files.iter().map(|f| &f["path"]).collect::<Vec<_>>(), [&made["path"], &more["path"]]);
@@ -384,7 +419,7 @@ mod tests {
             let made = library.call("create_agent_file", place).unwrap();
             let path = Path::new(made["path"].as_str().unwrap());
             assert_eq!(access(&library.db, path).unwrap(), Some(Access::Full), "{made}");
-            assert_eq!(made["file"], "AGENTS.md");
+            assert_eq!((&made["file"], &made["title"]), (&json!("AGENTS.md"), &json!("AI notes")));
         }
         assert!(!folder.exists());
     }
@@ -401,6 +436,8 @@ mod tests {
         assert!(library.call("agent_file_changed", json!({ "key": key })).unwrap_err().contains("read-only"));
         let path = Path::new(made["path"].as_str().unwrap());
         assert_eq!(access(&library.db, path).unwrap(), Some(Access::ReadOnly));
+        library.db.execute("UPDATE libraries SET editable = 1 WHERE id = 2", &[]).unwrap();
+        assert_eq!(access(&library.db, path).unwrap(), Some(Access::Shared("AI notes".to_owned())));
         library.db.execute("UPDATE items SET deleted = 1 WHERE key = ?", &[SqlValue::Text(key.to_owned())]).unwrap();
         assert_eq!(access(&library.db, path).unwrap(), None, "in the Trash");
         library.db.execute("UPDATE items SET deleted = 0 WHERE key = ?", &[SqlValue::Text(key.to_owned())]).unwrap();
@@ -464,6 +501,7 @@ mod tests {
             json!({ "collectionKey": "GROUPAA2" }),
             json!({ "collectionKey": "COLLAAA2", "name": "../escape" }),
             json!({ "collectionKey": "COLLAAA2", "name": "a.b" }),
+            json!({ "collectionKey": "COLLAAA2", "text": "a".repeat(MAX_TEXT_CHARS + 1) }),
             json!({ "collectionKey": "COLLAAA2", "name": "a".repeat(MAX_NAME_CHARS + 1) }),
         ] {
             assert!(library.call("create_agent_file", args.clone()).is_err(), "{args}");
@@ -471,7 +509,7 @@ mod tests {
         assert!(library.call("agent_file_changed", json!({ "key": "PAPERAA2" })).is_err());
         let rows = library.db.query_rows("SELECT 1 FROM attachments", &[]).unwrap();
         assert!(rows.is_empty() && !library.dir.join("storage").exists());
-        let longest = json!({ "collectionKey": "COLLAAA2", "name": "a".repeat(MAX_NAME_CHARS) });
+        let longest = json!({ "collectionKey": "COLLAAA2", "name": "a".repeat(MAX_NAME_CHARS), "text": "a".repeat(MAX_TEXT_CHARS) });
         library.call("create_agent_file", longest).unwrap();
     }
 }

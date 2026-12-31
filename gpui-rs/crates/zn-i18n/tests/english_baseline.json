@@ -4684,6 +4684,9 @@
     "cite.fmt.bibliography": "Bibliography",
     "cite.fmt.scannable": "Scannable",
     "state.web_sync.err.read_key": "Could not read your Zotero API key",
-    "state.web_sync.err.unlock_keychain": "Unlock the keychain, or enter the key again in Settings, under Sync."
+    "state.web_sync.err.unlock_keychain": "Unlock the keychain, or enter the key again in Settings, under Sync.",
+    "chat.perm.shared_files_note": "{files}: Everyone in the group will see this file.",
+    "chat.agent_file.created": "The assistant created “{title}”.",
+    "chat.agent_file.updated": "The assistant updated “{title}”."
   }
 }

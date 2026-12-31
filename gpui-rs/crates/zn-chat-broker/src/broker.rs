@@ -1001,7 +1001,7 @@ impl ChatBroker {
                         "version": BROKER_SERVER_VERSION
                     },
                     "instructions": if scope.is_whole_library() {
-                        "The user's Zinc library. Zinc asks the user before it changes anything except agent files."
+                        "The user's Zinc library. Zinc asks the user before it changes anything."
                     } else {
                         "Papers the user chose from their Zinc library. Suggested edits wait for the user's approval."
                     }
@@ -1144,7 +1144,11 @@ impl ChatBroker {
             return Ok(None);
         };
         let read_only = scope.library_access != LibraryAccess::AskBeforeChanges;
+        // Everyone in a group gets the file, so the user decides. Also when Zinc cannot find out.
+        let shared = library_tools::agent_file_to_create(name, args)
+            .is_some_and(|(place, file)| self.read_port.is_new_agent_file_in_group(place, file).unwrap_or(true));
         if !library_tools::needs_approval(&def, args)
+            && !shared
             && !(read_only && matches!(name, "create_agent_file" | "agent_file_changed"))
         {
             let result = tools
@@ -1163,12 +1167,16 @@ impl ChatBroker {
             .read_port
             .names(library_tools::keys_in(args))
             .unwrap_or_default();
+        let mut details = library_tools::details(&def, args, &names);
+        if shared {
+            library_tools::describe_shared_file(&mut details);
+        }
         let id = self.changes.add(
             session_id,
             name,
             args.clone(),
             library_tools::title(&def, args),
-            library_tools::details(&def, args, &names),
+            details,
             library_tools::is_destructive(&def, args),
         )?;
         self.changes.result(session_id, &id, wait).map(Some)

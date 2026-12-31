@@ -660,6 +660,8 @@ struct PendingPermissionInternal {
     options: Vec<PermissionOptionSummary>,
     /// Zinc is finding out whether this needs the user at all. Not shown until then.
     checking: bool,
+    /// Says that everyone in a group gets the change.
+    note: Option<String>,
 }
 
 struct FixedScope {
@@ -811,6 +813,26 @@ enum BrokerOp {
     Shutdown,
 }
 
+#[derive(Clone)]
+enum AgentFilesAnswer {
+    Allow,
+    Refuse,
+    /// The user decides. The note names the files of a group that everyone there gets.
+    Ask { note: Option<String> },
+}
+
+/// Names the files of a group and says who gets them, `None` when no file belongs to a group.
+fn shared_files_note(files: &[Access]) -> Option<String> {
+    let title = |file: &Access| match file {
+        Access::Shared(title) => Some(format!("“{}”", sanitize_display_text(title, 120, false))),
+        _ => None,
+    };
+    let titles: Vec<String> = files.iter().filter_map(title).collect();
+    let files = titles.join(", ");
+    (!files.is_empty())
+        .then(|| zn_i18n::tf(zn_i18n::MsgId::ChatSharedFilesNote, &[("files", zn_i18n::Arg::Text(&files))]))
+}
+
 enum BrokerOutcome {
     SessionOpened {
         attempt_id: u64,
@@ -846,8 +868,7 @@ enum BrokerOutcome {
     },
     AgentFilesChecked {
         request_id: u64,
-        /// `None`: not only agent files, so the user decides.
-        allowed: Option<bool>,
+        answer: AgentFilesAnswer,
     },
     Revoked,
 }
@@ -1163,7 +1184,7 @@ pub fn build_grounding_preamble(scope: PreambleScope<'_>, allows_proposals: bool
                     "You may add, edit, tag, organise and export. Zinc shows the user every change and asks them first. So when they ask for a change, call the tool at once: do not ask for permission in your answer as well. When a tool answers that the user has not answered yet, call {WAIT_TOOL} with the id it gave.\n"
                 ));
                 out.push_str(
-                    "Agent files (AGENTS.md, AGENTS-<name>.md) are yours: edit them with your own file-editing tool, not with a shell command, at the path that Zinc gives you, then call agent_file_changed.\n",
+                    "Agent files (AGENTS.md, AGENTS-<name>.md) are yours: edit them with your own file-editing tool, not with a shell command.\n",
                 );
             }
         }
@@ -2339,13 +2360,22 @@ fn spawn_broker_thread(
                         }
                     }
                     BrokerOp::CheckAgentFiles { request_id, paths, change } => {
-                        let allowed = exec_on(executor.as_ref(), move |db| {
+                        let answer = exec_on(executor.as_ref(), move |db| {
                             let access = paths.iter().map(|path| agent_files::access(db, path).ok().flatten());
                             let access: Option<Vec<Access>> = access.collect();
-                            Ok(access.map(|files| !change || !files.contains(&Access::ReadOnly)))
+                            Ok(match access {
+                                // Not only agent files.
+                                None => AgentFilesAnswer::Ask { note: None },
+                                Some(_) if !change => AgentFilesAnswer::Allow,
+                                Some(files) if files.contains(&Access::ReadOnly) => AgentFilesAnswer::Refuse,
+                                Some(files) => match shared_files_note(&files) {
+                                    None => AgentFilesAnswer::Allow,
+                                    note => AgentFilesAnswer::Ask { note },
+                                },
+                            })
                         });
-                        let allowed = allowed.ok().flatten();
-                        let _ = out_tx.send(BrokerOutcome::AgentFilesChecked { request_id, allowed });
+                        let answer = answer.unwrap_or(AgentFilesAnswer::Ask { note: None });
+                        let _ = out_tx.send(BrokerOutcome::AgentFilesChecked { request_id, answer });
                     }
                     BrokerOp::Shutdown => {
                         let svc = broker_holder
@@ -4114,6 +4144,7 @@ impl ChatController {
                 request_id: p.request_id,
                 tool_call_id: p.tool_call_id.clone(),
                 title: p.title.clone(),
+                note: p.note.clone(),
                 // More buttons than this no card can hold.
                 options: p.options.iter().take(12).map(permission_choice).collect(),
             })
@@ -4447,14 +4478,15 @@ impl ChatController {
                 self.status_banner = Some(message);
                 self.dirty = true;
             }
-            BrokerOutcome::AgentFilesChecked { request_id, allowed } => {
+            BrokerOutcome::AgentFilesChecked { request_id, answer } => {
                 // Gone when the turn was stopped meanwhile.
                 let waiting = self.pending_permissions.iter().position(|p| p.request_id == request_id && p.checking);
                 if let Some(pos) = waiting {
-                    let answer = allowed.map(|allowed| match allowed {
-                        true => PermissionOptionKindSummary::AllowOnce,
-                        false => PermissionOptionKindSummary::RejectOnce,
-                    });
+                    let (answer, note) = match answer {
+                        AgentFilesAnswer::Allow => (Some(PermissionOptionKindSummary::AllowOnce), None),
+                        AgentFilesAnswer::Refuse => (Some(PermissionOptionKindSummary::RejectOnce), None),
+                        AgentFilesAnswer::Ask { note } => (None, note),
+                    };
                     let mut options = self.pending_permissions[pos].options.iter();
                     if let Some(option) = options.find(|o| Some(o.kind) == answer).map(|o| o.option_id.clone()) {
                         self.pending_permissions.remove(pos);
@@ -4462,7 +4494,13 @@ impl ChatController {
                             let _ = worker.respond_permission(request_id, PermissionDecision::SelectOption(option));
                         }
                     } else {
-                        self.pending_permissions[pos].checking = false;
+                        let pending = &mut self.pending_permissions[pos];
+                        pending.checking = false;
+                        if note.is_some() {
+                            // The user is asked each time.
+                            pending.options.retain(|o| o.kind != PermissionOptionKindSummary::AllowAlways);
+                        }
+                        pending.note = note;
                     }
                     self.dirty = true;
                 }
@@ -4717,6 +4755,7 @@ impl ChatController {
                         }),
                         options,
                         checking,
+                        note: None,
                     });
                     self.dirty = true;
                 }
@@ -5227,6 +5266,7 @@ impl Drop for ChatController {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zn_chat_broker::library_tools::SHARED_FILE_NOTE;
     use zn_chat_broker::ChatBroker;
     use zn_chat_broker::SingleConnDb;
     use zn_chat_discovery::addon::test_support::FakeNpm;
@@ -5463,7 +5503,7 @@ mod tests {
         ) -> Result<serde_json::Value, HostError> {
             self.calls.lock().unwrap().push(name.to_owned());
             if name == "create_agent_file" {
-                let text = r#"{"file":"AGENTS.md","created":true}"#;
+                let text = r#"{"title":"AI notes","created":true}"#;
                 return Ok(serde_json::json!({ "content": [{ "type": "text", "text": text }] }));
             }
             Ok(serde_json::json!({ "content": [{ "type": "text", "text": "added" }] }))
@@ -5608,8 +5648,18 @@ mod tests {
     #[test]
     fn chat_changes_wait_for_the_user_and_stop_refuses_them() {
         let db = seed_db();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO libraries(id, type, group_id, name) VALUES(2, 'group', 7, 'Ours');
+                 INSERT INTO collections(key, name, parent_key, library_id)
+                 VALUES('MINEAAA2', 'Mine', NULL, 1), ('GROUPAA2', 'Shared papers', NULL, 2);",
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
         let ws = temp_workspace("approvals");
-        let mut ctrl = make_ctrl(true, db, &ws);
+        let mut ctrl = make_ctrl(true, db.clone(), &ws);
         let tools = Arc::new(FakeTools::default());
         ctrl.library_tools = Arc::new(KnownTools::new(tools.clone()));
         ack(&mut ctrl);
@@ -5643,7 +5693,9 @@ mod tests {
             (Arc::clone(svc.broker()), active)
         };
         let call_agent_file_tool = |(broker, active): (Arc<_>, ActiveChatSession), name: &str| {
-            let request = format!(r#"{{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{{"name":"{name}","arguments":{{}}}}}}"#);
+            let request = format!(
+                r#"{{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{{"name":"{name}","arguments":{{"collectionKey":"MINEAAA2"}}}}}}"#
+            );
             let broker: Arc<ChatBroker> = broker;
             broker.handle_mcp_jsonrpc(&active.token, &request, now_epoch_ms()).unwrap()
         };
@@ -5655,20 +5707,20 @@ mod tests {
         call_agent_file_tool(open(&ctrl, LibraryAccess::AskBeforeChanges), "create_agent_file");
         assert_eq!(tools.calls.lock().unwrap().drain(..).count(), 1, "it asked");
         wait_for(&mut ctrl, Duration::from_secs(5), |c| {
-            c.messages.iter().any(|m| m.markdown == "The assistant created AGENTS.md.")
+            c.messages.iter().any(|m| m.markdown == "The assistant created “AI notes”.")
         });
         assert!(ctrl.drain_host_actions().iter().any(|a| matches!(a, HostAction::LibraryCommitted)));
 
         let (broker, active) = open(&ctrl, LibraryAccess::AskBeforeChanges);
         ctrl.active_scope.as_mut().unwrap().session_id = active.session_id.clone();
-        let call = |id: u32| {
+        let call = |id: u32, name: &'static str, args: &'static str| {
             let (broker, token) = (Arc::clone(&broker), active.token.clone());
             thread::spawn(move || {
                 broker
                     .handle_mcp_jsonrpc(
                         &token,
                         &format!(
-                            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"add_items","arguments":{{}}}}}}"#
+                            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{name}","arguments":{args}}}}}"#
                         ),
                         now_epoch_ms(),
                     )
@@ -5680,7 +5732,7 @@ mod tests {
             ctrl.snapshot().pending_changes.remove(0)
         };
 
-        let allowed = call(1);
+        let allowed = call(1, "add_items", "{}");
         let question = wait_for_question(&mut ctrl);
         assert_eq!(question.title, "Add items");
         assert!(
@@ -5701,14 +5753,45 @@ mod tests {
                 .any(|a| matches!(a, HostAction::LibraryCommitted))
         );
 
-        let stopped = call(2);
+        // Everyone in a group gets the file, so it needs a question there.
+        let shared = call(3, "create_agent_file", r#"{"collectionKey":"GROUPAA2","text":"Open questions"}"#);
+        let question = wait_for_question(&mut ctrl);
+        assert!(question.details.contains(&("Collection".to_owned(), "Shared papers".to_owned())), "{question:?}");
+        assert!(question.details.contains(&("Group".to_owned(), SHARED_FILE_NOTE.to_owned())), "{question:?}");
+        assert!(!format!("{question:?}").contains("Open questions"), "the text can be long: {question:?}");
+        ctrl.handle_event(make_env(ChatSidebarEvent::AnswerChange {
+            id: question.id,
+            allow: false,
+        }));
+        assert!(shared.join().unwrap().contains("did not allow"));
+        assert_eq!(tools.calls.lock().unwrap().len(), 1);
+        wait_for(&mut ctrl, Duration::from_secs(5), |c| c.waiting.is_empty());
+
+        // A file that is there already stays as it is.
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO items(key, item_type, title, data, date_added, date_modified, library_id)
+                 VALUES('AGNTGRP2', 'attachment', 'AI notes', '{}', '2026-01-01', '2026-01-01', 2);
+                 INSERT INTO attachments(item_key, link_mode, path) VALUES('AGNTGRP2', 'imported_file', 'AGENTS.md');
+                 INSERT INTO collection_items(collection_key, item_key) VALUES('GROUPAA2', 'AGNTGRP2');",
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+        let known = call(5, "create_agent_file", r#"{"collectionKey":"GROUPAA2"}"#);
+        assert!(known.join().unwrap().contains("AI notes"));
+        assert!(ctrl.waiting.is_empty());
+        assert_eq!(tools.calls.lock().unwrap().len(), 2);
+
+        let stopped = call(2, "add_items", "{}");
         wait_for_question(&mut ctrl);
         ctrl.handle_event(make_env(ChatSidebarEvent::CancelTurn {
             turn_id: String::new(),
         }));
         assert!(stopped.join().unwrap().contains("did not allow"));
         assert!(ctrl.snapshot().pending_changes.is_empty());
-        assert_eq!(tools.calls.lock().unwrap().len(), 1);
+        assert_eq!(tools.calls.lock().unwrap().len(), 2);
         ctrl.shutdown();
         let _ = std::fs::remove_dir_all(&ws);
     }
@@ -6947,9 +7030,10 @@ mod tests {
         ] {
             submit(&mut ctrl, &prompt);
             wait_for(&mut ctrl, Duration::from_secs(5), |c| c.shown_permissions().next().is_some());
-            let request_id = ctrl.pending_permissions[0].request_id;
+            let question = ctrl.snapshot().pending_permissions.remove(0);
+            assert!(question.note.is_none() && question.options.iter().any(|o| o.id == "allow_always"), "{prompt}");
             ctrl.handle_event(make_env(ChatSidebarEvent::RespondPermission {
-                request_id,
+                request_id: question.request_id,
                 option_id: Some("reject_once".to_owned()),
             }));
             wait_for(&mut ctrl, Duration::from_secs(5), |c| c.active_turn.is_none());
@@ -6973,7 +7057,23 @@ mod tests {
         submit(&mut ctrl, &ask("edit", &folder.join("AGENTS-methods.md")));
         wait_for(&mut ctrl, Duration::from_secs(5), |c| c.active_turn.is_none());
         assert!(said(&ctrl, "perm:reject_once"));
+
+        // In a group whose files the user may change, the user is asked each time.
         move_to_group(1);
+        submit(&mut ctrl, &ask("read", &folder.join("AGENTS-methods.md")));
+        wait_for(&mut ctrl, Duration::from_secs(5), |c| c.active_turn.is_none());
+        for _ in 0..2 {
+            submit(&mut ctrl, &ask("edit", &folder.join("AGENTS-methods.md")));
+            wait_for(&mut ctrl, Duration::from_secs(5), |c| c.shown_permissions().next().is_some());
+            let question = ctrl.snapshot().pending_permissions.remove(0);
+            assert_eq!(question.note, Some(format!("“Methods”: {SHARED_FILE_NOTE}")));
+            assert!(question.options.iter().all(|o| o.id != "allow_always"), "{question:?}");
+            ctrl.handle_event(make_env(ChatSidebarEvent::RespondPermission {
+                request_id: question.request_id,
+                option_id: Some("allow_once".to_owned()),
+            }));
+            wait_for(&mut ctrl, Duration::from_secs(5), |c| c.active_turn.is_none());
+        }
 
         // A conversation that may change nothing can still read them.
         ctrl.permission_posture = PermissionPosture::ReadOnly;
@@ -7957,7 +8057,7 @@ mod tests {
 
     #[test]
     fn only_a_chat_that_can_create_agent_files_may_edit_them() {
-        let allows = |scope, proposals| build_grounding_preamble(scope, proposals).contains("agent_file_changed");
+        let allows = |scope, proposals| build_grounding_preamble(scope, proposals).contains("Agent files");
         assert!(allows(PreambleScope::Library { all_tools: true }, true));
         assert!(!allows(PreambleScope::Library { all_tools: true }, false), "read-only");
         assert!(!allows(PreambleScope::Library { all_tools: false }, true));

@@ -5121,6 +5121,9 @@
     "cite.fmt.bibliography": "قائمة المراجع",
     "cite.fmt.scannable": "قابل للمسح",
     "state.web_sync.err.read_key": "تعذرت قراءة مفتاح Zotero API الخاص بك",
-    "state.web_sync.err.unlock_keychain": "افتح سلسلة المفاتيح، أو أعد إدخال المفتاح في الإعدادات ضمن المزامنة."
+    "state.web_sync.err.unlock_keychain": "افتح سلسلة المفاتيح، أو أعد إدخال المفتاح في الإعدادات ضمن المزامنة.",
+    "chat.perm.shared_files_note": "{files}: سيرى كل من في المجموعة هذا الملف.",
+    "chat.agent_file.created": "أنشأ المساعد «{title}».",
+    "chat.agent_file.updated": "حدّث المساعد «{title}»."
   }
 }

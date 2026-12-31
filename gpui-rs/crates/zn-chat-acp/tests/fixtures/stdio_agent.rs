@@ -602,6 +602,7 @@ fn main() {
                                     "toolCall": tool_call,
                                     "options": [
                                         { "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" },
+                                        { "optionId": "allow_always", "name": "Always allow", "kind": "allow_always" },
                                         { "optionId": "reject_once", "name": "Reject", "kind": "reject_once" }
                                     ]
                                 }

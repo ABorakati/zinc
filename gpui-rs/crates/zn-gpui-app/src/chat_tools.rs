@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use zn_chat_broker::{HostError, LibraryTools, WAIT_TOOL};
 use zn_chat_ui::sanitize_display_text;
 use zn_engine_ctl::{DEFAULT_API_PORT, DEFAULT_CONNECTOR_PORT, configured_api_port};
+use zn_i18n::MsgId;
 use zn_mcp::mcp::tools::{BUILTIN_TOOL_NAMES, builtin_tool_defs};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -176,19 +177,17 @@ pub(crate) struct KnownTools {
 
 /// The line for a call that made or changed an agent file, from the call's answer.
 fn agent_file_line(name: &str, answer: &Value) -> Option<String> {
-    let (flag, verb) = match name {
-        "create_agent_file" => ("created", "created"),
-        "agent_file_changed" => ("updated", "updated"),
+    let (flag, line) = match name {
+        "create_agent_file" => ("created", MsgId::ChatAgentFileCreated),
+        "agent_file_changed" => ("updated", MsgId::ChatAgentFileUpdated),
         _ => return None,
     };
     let text = answer.pointer("/content/0/text")?.as_str()?;
     let file: Value = serde_json::from_str(text).ok()?;
     (file.get(flag)? == true).then_some(())?;
-    Some(format!(
-        "The assistant {verb} {}.",
-        // Someone else in a group can have chosen the name.
-        sanitize_display_text(file.get("file")?.as_str()?, 200, false)
-    ))
+    // Someone else in a group can have chosen the title.
+    let title = sanitize_display_text(file.get("title")?.as_str()?, 200, false);
+    Some(zn_i18n::tf(line, &[("title", zn_i18n::Arg::Text(&title))]))
 }
 
 impl KnownTools {
@@ -274,16 +273,16 @@ mod tests {
             let answer = json!({ "content": [{ "type": "text", "text": text.to_string() }] });
             agent_file_line(name, &answer)
         };
-        let new = |created: bool| json!({ "file": "AGENTS.md", "created": created });
+        let new = |created: bool| json!({ "title": "AI notes", "created": created });
         assert_eq!(
             line("create_agent_file", new(true)).unwrap(),
-            "The assistant created AGENTS.md."
+            "The assistant created “AI notes”."
         );
         assert_eq!(line("create_agent_file", new(false)), None);
-        let changed = json!({ "file": "AGENTS-a.md", "updated": true });
+        let changed = json!({ "title": "Methods", "updated": true });
         assert_eq!(
             line("agent_file_changed", changed).unwrap(),
-            "The assistant updated AGENTS-a.md."
+            "The assistant updated “Methods”."
         );
         assert_eq!(line("add_items", new(true)), None);
     }

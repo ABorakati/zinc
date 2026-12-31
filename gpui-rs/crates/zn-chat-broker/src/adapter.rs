@@ -30,7 +30,7 @@ use zn_base::traits::{SqlBackend, SqlValue};
 use zn_base::util::format_iso_utc;
 use zn_db::db::annotations::{get_annotations, new_annotation_key, upsert_annotations_at};
 use zn_db::db::attachments::{
-    FILE_NAME_COLUMN, is_agent_file, row_file_name,
+    FILE_NAME_COLUMN, is_agent_file, is_new_agent_file_in_group, row_file_name,
     get_attachment_with_base, pick_primary, resolve_stored_path_with_base,
 };
 use zn_db::db::items::get_item_detail_with;
@@ -542,6 +542,12 @@ impl HostReadPort for ZincHostAdapter {
         }
         exec_on(self.reader.as_ref(), move |db| {
             crate::library_tools::names_of(db, &keys).map_err(core_err_to_host)
+        })
+    }
+
+    fn is_new_agent_file_in_group(&self, place: String, file: String) -> Result<bool, HostError> {
+        exec_on(self.reader.as_ref(), move |db| {
+            is_new_agent_file_in_group(db, &place, &file).map_err(core_err_to_host)
         })
     }
 

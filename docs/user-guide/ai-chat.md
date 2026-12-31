@@ -141,7 +141,7 @@ You can ask for changes, such as "add the tag *reviewed* to these papers" or "sa
 
 The buttons that say yes work only after the question has been in its place for a moment without typing, so you cannot agree by accident. **Don't allow** works at once. Dialogs, menus and messages of [plugins](plugins.md) wait until the questions in the chat are answered, so that none of them can cover a question.
 
-Zinc's tools change nothing until you allow it, except for [agent files](mcp.md#agent-files): the assistant writes its own notes without asking. When it tells Zinc about a new or changed file, a line in the chat says so. To stop the assistant from asking for changes with them at all, turn off **Allow suggested edits** in **Chat settings**, or click the pencil in the message box.
+Zinc's tools change nothing until you allow it, except for [AI notes](mcp.md#ai-notes) in your own library: the assistant writes its own notes without asking. In a group library, AI Chat asks you, because everyone in the group will see the file. When it tells Zinc about a new or changed file, a line in the chat says so. To stop the assistant from asking for changes with them at all, turn off **Allow suggested edits** in **Chat settings**, or click the pencil in the message box.
 
 ![A change suggested in AI Chat, waiting for Allow or Don't allow](../screenshots/ai-chat-approve-light.png)
 
