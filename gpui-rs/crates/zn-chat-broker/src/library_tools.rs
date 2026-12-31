@@ -15,6 +15,7 @@ use zn_base::traits::{SqlBackend, SqlValue};
 
 use crate::error::BrokerError;
 use crate::host::HostError;
+use crate::phrase::Phrase;
 use crate::scope::ItemKey;
 use crate::token::SessionId;
 
@@ -38,10 +39,10 @@ pub trait LibraryTools: Send + Sync + std::fmt::Debug {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaitingChange {
     pub id: String,
-    /// What it does, for example "Add tags".
-    pub title: String,
+    /// What it does, for example adding tags.
+    pub title: Phrase,
     /// Label and value, with papers and collections by name.
-    pub details: Vec<(String, String)>,
+    pub details: Vec<(Phrase, Phrase)>,
     /// It removes or replaces something.
     pub destructive: bool,
     /// Its own answer is wanted: "Allow all" leaves it out.
@@ -105,8 +106,8 @@ impl ChangeQueue {
         session: &SessionId,
         tool: &str,
         args: Value,
-        title: String,
-        details: Vec<(String, String)>,
+        title: Phrase,
+        details: Vec<(Phrase, Phrase)>,
         destructive: bool,
     ) -> Result<String, BrokerError> {
         let action = Action::Tool {
@@ -121,8 +122,8 @@ impl ChangeQueue {
     pub(crate) fn ask(
         &self,
         session: &SessionId,
-        title: String,
-        details: Vec<(String, String)>,
+        title: Phrase,
+        details: Vec<(Phrase, Phrase)>,
         run: Box<dyn FnOnce(bool) -> Value + Send>,
         refused: Value,
     ) -> Result<String, BrokerError> {
@@ -136,8 +137,8 @@ impl ChangeQueue {
     fn push(
         &self,
         session: &SessionId,
-        title: String,
-        details: Vec<(String, String)>,
+        title: Phrase,
+        details: Vec<(Phrase, Phrase)>,
         destructive: bool,
         action: Action,
     ) -> Result<String, BrokerError> {
@@ -250,7 +251,7 @@ impl ChangeQueue {
     ) -> Result<String, BrokerError> {
         let id = self.push(
             session,
-            String::new(),
+            Phrase::As(String::new()),
             Vec::new(),
             false,
             Action::Zinc {
@@ -435,7 +436,7 @@ pub fn change_to_allow(
     db: &dyn SqlBackend,
     def: &Value,
     args: &Value,
-) -> Option<(String, Vec<(String, String)>)> {
+) -> Option<(Phrase, Vec<(Phrase, Phrase)>)> {
     if !needs_approval(def, args) {
         return None;
     }
@@ -505,14 +506,22 @@ fn action_title(def: &Value, args: &Value) -> Option<&'static str> {
     })
 }
 
-pub(crate) fn title(def: &Value, args: &Value) -> String {
-    action_title(def, args)
+pub(crate) fn title(def: &Value, args: &Value) -> Phrase {
+    let english = action_title(def, args);
+    // The action is named only when it has words of its own.
+    let action = english.and(args.get("op").and_then(Value::as_str));
+    let english = english
         .or_else(|| {
             def.get("title")
                 .and_then(Value::as_str)
                 .filter(|t| !t.trim().is_empty())
         })
-        .map_or_else(|| words(def_name(def).unwrap_or("Change")), str::to_owned)
+        .map_or_else(|| words(def_name(def).unwrap_or("Change")), str::to_owned);
+    Phrase::Tool {
+        name: def_name(def).unwrap_or_default().to_owned(),
+        action: action.map(str::to_owned),
+        english,
+    }
 }
 
 /// Whether an argument holds library keys: `key`, `itemKeys`, `parentKey`. A tag or a title may
@@ -543,17 +552,17 @@ pub(crate) fn details(
     def: &Value,
     args: &Value,
     names: &HashMap<String, String>,
-) -> Vec<(String, String)> {
+) -> Vec<(Phrase, Phrase)> {
     let mut out = Vec::new();
     if let Value::Object(map) = args {
         // The title already says it.
         let skip = action_title(def, args).map(|_| "op");
-        add_details(map, skip, names, &mut out);
+        add_details(map, skip, false, names, &mut out);
     }
     if out.len() > MAX_DETAILS {
         let more = out.len() - (MAX_DETAILS - 1);
         out.truncate(MAX_DETAILS - 1);
-        out.push(("More".to_owned(), format!("{more} more details")));
+        out.push((Phrase::More, Phrase::MoreDetails(more)));
     }
     out
 }
@@ -561,25 +570,38 @@ pub(crate) fn details(
 fn add_details(
     map: &Map<String, Value>,
     skip: Option<&str>,
+    // The names are of fields of a paper, not of arguments.
+    fields: bool,
     names: &HashMap<String, String>,
-    out: &mut Vec<(String, String)>,
+    out: &mut Vec<(Phrase, Phrase)>,
 ) {
     for (key, value) in map {
         match value {
             Value::Null => {}
             _ if skip == Some(key.as_str()) => {}
             // Such as the `fields` of `update_item`: each field is its own line.
-            Value::Object(inner) if !inner.is_empty() => add_details(inner, None, names, out),
+            Value::Object(inner) if !inner.is_empty() => {
+                add_details(inner, None, key == "fields", names, out);
+            }
             _ => {
-                let label = match key.as_str() {
+                let english = match key.as_str() {
                     "key" | "keys" | "itemKey" | "itemKeys" => "For".to_owned(),
                     "parentKey" => "Under".to_owned(),
                     "op" => "Action".to_owned(),
                     "markdown" | "html" => "Text".to_owned(),
                     other => words(other.trim_end_matches("Key")),
                 };
-                let names = holds_keys(key).then_some(names);
-                out.push((label, clip(&plain(value, names))));
+                let name = key.clone();
+                let label = match fields {
+                    true => Phrase::Field { name, english },
+                    false => Phrase::Argument { name, english },
+                };
+                let value = match value {
+                    Value::Bool(true) => Phrase::Yes,
+                    Value::Bool(false) => Phrase::No,
+                    value => Phrase::As(clip(&plain(value, holds_keys(key).then_some(names)))),
+                };
+                out.push((label, value));
             }
         }
     }
@@ -686,7 +708,7 @@ mod tests {
         });
         assert_eq!(keys_in(&args), ["ABCD1234"]);
         let names = HashMap::from([("ABCD1234".to_owned(), "A paper".to_owned())]);
-        let mut lines = details(&def("update_item", false, true), &args, &names);
+        let mut lines = in_english(&details(&def("update_item", false, true), &args, &names));
         lines.sort();
         let expected = [
             ("DOI", "10.1/x"),
@@ -698,6 +720,23 @@ mod tests {
         assert_eq!(lines, expected.map(|(a, b)| (a.to_owned(), b.to_owned())));
     }
 
+    /// The English of a phrase of a library change.
+    fn english(phrase: &Phrase) -> String {
+        match phrase {
+            Phrase::As(text) => text.clone(),
+            Phrase::Yes => "yes".to_owned(),
+            Phrase::No => "no".to_owned(),
+            Phrase::Tool { english, .. }
+            | Phrase::Argument { english, .. }
+            | Phrase::Field { english, .. } => english.clone(),
+            other => format!("{other:?}"),
+        }
+    }
+
+    fn in_english(lines: &[(Phrase, Phrase)]) -> Vec<(String, String)> {
+        lines.iter().map(|(a, b)| (english(a), english(b))).collect()
+    }
+
     #[test]
     fn a_change_is_described_with_names_from_the_library_and_reading_is_none() {
         let db = zn_db::db::rusqlite_backend::RusqliteBackend::open_library(":memory:").unwrap();
@@ -705,8 +744,8 @@ mod tests {
         let args = json!({ "collectionKey": "COLL0001" });
         let (title, details) =
             change_to_allow(&db, &def("add_to_collection", false, false), &args).unwrap();
-        assert_eq!(title, "Add to collection");
-        assert_eq!(details, [("Collection".to_owned(), "Thesis".to_owned())]);
+        assert_eq!(english(&title), "Add to collection");
+        assert_eq!(in_english(&details), [("Collection".to_owned(), "Thesis".to_owned())]);
         assert!(change_to_allow(&db, &def("get_item", true, false), &args).is_none());
         // What a plugin says about its tool does not come from here: no hints, so it asks.
         assert!(change_to_allow(&db, &json!({ "name": "some_plugin__read" }), &json!({})).is_some());
@@ -716,14 +755,14 @@ mod tests {
     fn title_says_what_the_call_does() {
         let notes = def("manage_notes", false, true);
         let args = json!({ "op": "create", "markdown": "Hello" });
-        assert_eq!(title(&notes, &args), "Create a note");
+        assert_eq!(english(&title(&notes, &args)), "Create a note");
         let lines = details(&notes, &args, &HashMap::new());
-        assert_eq!(lines, [("Text".to_owned(), "Hello".to_owned())]);
+        assert_eq!(in_english(&lines), [("Text".to_owned(), "Hello".to_owned())]);
         // An action without its own title stays visible.
         let args = json!({ "op": "other" });
-        assert_eq!(title(&notes, &args), "Manage notes");
+        assert_eq!(english(&title(&notes, &args)), "Manage notes");
         let lines = details(&notes, &args, &HashMap::new());
-        assert_eq!(lines, [("Action".to_owned(), "other".to_owned())]);
+        assert_eq!(in_english(&lines), [("Action".to_owned(), "other".to_owned())]);
     }
 
     #[derive(Debug, Default)]
@@ -748,7 +787,7 @@ mod tests {
         let other: SessionId = serde_json::from_value(json!("sess_other")).unwrap();
         let ask = |tool: &str| {
             queue
-                .add(&me, tool, json!({}), "Add tags".into(), Vec::new(), false)
+                .add(&me, tool, json!({}), Phrase::As("Add tags".into()), Vec::new(), false)
                 .unwrap()
         };
 

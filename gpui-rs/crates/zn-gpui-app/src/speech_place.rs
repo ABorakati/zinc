@@ -1,7 +1,7 @@
 //! Where Read Aloud starts and stops when an assistant is asked to read part of a paper: a
 //! section, a page or lines, as words of the PDF.
 
-use zn_chat_broker::{PlaceRequest, SpeechPlace};
+use zn_chat_broker::{PlaceRequest, SpeechFrom, SpeechPlace};
 use zn_ui_reader::{PaperMarkdown, PaperSectionEntry, PaperWordRef};
 
 const NO_TEXT: &str = "This PDF has no text Zinc can read aloud: it may be a scan. Look at its \
@@ -40,7 +40,7 @@ pub(crate) fn find(pm: &PaperMarkdown, at: &PlaceRequest) -> Result<SpeechPlace,
             .fold(found.end_line, usize::max);
         let start = first(found.start_line, to).ok_or_else(|| NO_TEXT.to_owned())?;
         return Ok(SpeechPlace {
-            from: format!("the section \u{201c}{}\u{201d}", found.title),
+            from: SpeechFrom::Section(found.title.clone()),
             start,
             end: last(found.start_line, to),
         });
@@ -54,7 +54,7 @@ pub(crate) fn find(pm: &PaperMarkdown, at: &PlaceRequest) -> Result<SpeechPlace,
             .map(word)
             .ok_or_else(|| format!("There is no text on page {page} or after it."))?;
         return Ok(SpeechPlace {
-            from: format!("page {page}"),
+            from: SpeechFrom::Page(page),
             start,
             end: None,
         });
@@ -63,10 +63,9 @@ pub(crate) fn find(pm: &PaperMarkdown, at: &PlaceRequest) -> Result<SpeechPlace,
     let start = first(from, all).ok_or_else(|| format!("There is no text from line {from} on."))?;
     let end = at.to_line.and_then(|to| last(from, to as usize));
     Ok(SpeechPlace {
-        from: match (at.from_line, at.to_line) {
-            (Some(from), Some(to)) => format!("lines {from}\u{2013}{to}"),
-            (Some(from), None) => format!("line {from}"),
-            _ => "the beginning".to_owned(),
+        from: match at.from_line {
+            Some(from) => SpeechFrom::Lines(from, at.to_line),
+            None => SpeechFrom::Beginning,
         },
         start,
         end,
@@ -91,7 +90,7 @@ fn labelled_paragraph(pm: &PaperMarkdown, name: &str) -> Option<SpeechPlace> {
         .filter_map(|l| l.words.last())
         .next_back();
     Some(SpeechPlace {
-        from: format!("the {name}"),
+        from: SpeechFrom::Paragraph(name),
         start: line.words.first().map(word)?,
         end: end.map(word),
     })
@@ -189,7 +188,7 @@ mod tests {
         .expect("the section");
         let end = place.end.expect("an end");
         assert!(place.start < end, "{place:?}");
-        assert!(place.from.contains(&heading.title), "{place:?}");
+        assert_eq!(place.from, SpeechFrom::Section(heading.title.clone()), "{place:?}");
         let first = &pm.lines[heading.start_line - 1].words[0];
         assert_eq!(place.start, (first.page_index, first.word_index));
 

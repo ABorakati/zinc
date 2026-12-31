@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use crate::error::BrokerError;
 use crate::host::{HostError, HostReadPort, PlaceRequest, SpeechPlace};
 use crate::library_tools::{ChangeQueue, host_message, text_result};
+use crate::phrase::Phrase;
 use crate::sanitize::untrusted_meta;
 use crate::scope::{LibraryId, ResourceTarget};
 use crate::token::SessionId;
@@ -298,18 +299,6 @@ fn pages_text(n: u32) -> String {
     }
 }
 
-fn thousands(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
-}
-
 impl Looking {
     fn title(&self, item: &str) -> String {
         self.read_port
@@ -398,56 +387,34 @@ impl Looking {
                 let range = last - first + 1;
                 let again = shown + batch > ASK_AGAIN_AT_PAGES;
                 let tokens = u64::from(range) * TOKENS_PER_PAGE;
-                let mut details = vec![("Paper".to_owned(), title.clone())];
-                let mut pages = match first == last {
-                    true => first.to_string(),
-                    false => format!("{first}\u{2013}{last}"),
-                };
-                if total > 0 {
-                    pages.push_str(&format!(" of {total}"));
-                }
-                details.push(("Pages".to_owned(), pages));
-                if shown > 0 {
-                    details.push(("Looked at so far".to_owned(), pages_text(shown)));
-                }
-                let whose = match &by {
-                    Some(name) => {
-                        details.push(("Looked at by".to_owned(), name.clone()));
-                        "that assistant's"
-                    }
-                    None => "your assistant's",
-                };
-                details.push((
-                    "Cost".to_owned(),
-                    format!(
-                        "About {} tokens of {whose} allowance: pictures cost much more than text.",
-                        thousands(tokens)
+                let mut details = vec![
+                    (Phrase::Paper, Phrase::As(title.clone())),
+                    (
+                        Phrase::Pages,
+                        Phrase::PageRange { first, last, total },
                     ),
-                ));
-                if by.is_none()
+                ];
+                if shown > 0 {
+                    details.push((Phrase::LookedAtSoFar, Phrase::PageCount(shown)));
+                }
+                if let Some(name) = &by {
+                    details.push((Phrase::LookedAtBy, Phrase::As(name.clone())));
+                }
+                let own = by.is_none();
+                details.push((Phrase::Cost, Phrase::PictureCost { tokens, own }));
+                if own
                     && let Some(room) = self.papers.with(&self.session, |s| s.room)
                     && tokens > room
                 {
-                    details.push((
-                        "Too much?".to_owned(),
-                        format!(
-                            "Probably: the assistant has room for about {} tokens more.",
-                            thousands(room)
-                        ),
-                    ));
+                    details.push((Phrase::TooMuch, Phrase::Room(room)));
                 }
                 if !again && shown + range > ASK_AGAIN_AT_PAGES {
-                    details.push((
-                        "Later".to_owned(),
-                        format!("Zinc asks again after {ASK_AGAIN_AT_PAGES} pages."),
-                    ));
+                    details.push((Phrase::Later, Phrase::AsksAgain(ASK_AGAIN_AT_PAGES)));
                 }
-                let more = match (again, range) {
-                    (false, _) => pages_text(range),
-                    (true, 1) => "1 more page".to_owned(),
-                    (true, _) => format!("{range} more pages"),
+                let question = Phrase::LookAtPages {
+                    pages: range,
+                    more: again,
                 };
-                let question = format!("Look at {more} as pictures?");
                 let asked_title = title.clone();
                 let id = self.changes.ask(
                     &self.session,
@@ -558,15 +525,12 @@ impl Looking {
         let refused = no.clone();
         let id = self.changes.ask(
             &self.session,
-            "Read aloud with an online voice?".to_owned(),
+            Phrase::ReadAloudOnline,
             vec![
-                ("Paper".to_owned(), title),
-                ("From".to_owned(), from),
-                ("Voice".to_owned(), name),
-                (
-                    "Cost".to_owned(),
-                    "The text is sent to the voice's provider, which may charge for it.".to_owned(),
-                ),
+                (Phrase::Paper, Phrase::As(title)),
+                (Phrase::From, Phrase::Place(from)),
+                (Phrase::Voice, Phrase::As(name)),
+                (Phrase::Cost, Phrase::ProviderCharges),
             ],
             Box::new(move |allow| {
                 if !allow {

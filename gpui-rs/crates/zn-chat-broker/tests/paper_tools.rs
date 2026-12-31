@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 use zn_chat_broker::{
     AttachmentKey, BrokerConfig, ChatBroker, CommitOutcome, CommitRequest, HostCommitPort,
     HostError, HostReadOutput, HostReadPort, LibraryId, LibraryTools, PlaceRequest, ReadTool,
-    ReadingVoice, ResolvedResource, ResourceLookup, ResourceTarget, ResourceVersion,
-    ScopedReadRequest, SessionHandle, SessionScope, SpeechPlace,
+    Phrase, ReadingVoice, ResolvedResource, ResourceLookup, ResourceTarget, ResourceVersion,
+    ScopedReadRequest, SessionHandle, SessionScope, SpeechFrom, SpeechPlace,
 };
 
 const PAGES: u32 = 100;
@@ -84,9 +84,9 @@ impl HostReadPort for Host {
         }
         Ok(SpeechPlace {
             from: match (&at.section, at.from_line) {
-                (Some(section), _) => section.clone(),
-                (None, Some(line)) => format!("line {line} to {:?}", at.to_line),
-                (None, None) => "the beginning".to_owned(),
+                (Some(section), _) => SpeechFrom::Section(section.clone()),
+                (None, Some(line)) => SpeechFrom::Lines(line, at.to_line),
+                (None, None) => SpeechFrom::Beginning,
             },
             start: (0, 3),
             end: Some((1, 9)),
@@ -192,7 +192,7 @@ impl Chat {
     }
 
     /// Answers the one question that waits, and returns what the assistant then gets.
-    fn answer(&self, allow: bool) -> (BTreeMap<String, String>, Vec<Value>) {
+    fn answer(&self, allow: bool) -> (BTreeMap<Phrase, Phrase>, Vec<Value>) {
         let queue = Arc::clone(self.broker.changes());
         let waiting = queue.waiting(&self.session.session_id);
         let [card] = waiting.as_slice() else {
@@ -287,8 +287,9 @@ fn more_than_fifteen_pages_ask_first_and_again_after_sixty() {
     let first = chat.text("look_at_pages", pages(1, 100));
     assert!(first.contains("has not answered"), "{first}");
     let (details, content) = chat.answer(true);
-    assert_eq!(details["Pages"], "1\u{2013}100 of 100");
-    assert!(details["Cost"].contains("180,000 tokens"), "{details:?}");
+    assert_eq!(details[&Phrase::Pages], Phrase::PageRange { first: 1, last: 100, total: 100 });
+    let cost = Phrase::PictureCost { tokens: 180_000, own: true };
+    assert_eq!(details[&Phrase::Cost], cost);
     assert_eq!(pictures(&content).len(), 5);
 
     // The allowed range goes on without a card, up to sixty pages.
@@ -302,8 +303,8 @@ fn more_than_fifteen_pages_ask_first_and_again_after_sixty() {
     let at_sixty = chat.text("look_at_pages", pages(61, 100));
     assert!(at_sixty.contains("has not answered"), "{at_sixty}");
     let (details, content) = chat.answer(false);
-    assert_eq!(details["Looked at so far"], "60 pages");
-    assert!(details["Too much?"].contains("20,000"), "{details:?}");
+    assert_eq!(details[&Phrase::LookedAtSoFar], Phrase::PageCount(60));
+    assert_eq!(details[&Phrase::TooMuch], Phrase::Room(20_000));
     assert!(content[0]["text"].as_str().unwrap().contains("60 pages you saw"));
     // Refused once: the assistant is not sent back to the user for it.
     assert!(chat.text("look_at_pages", pages(66, 100)).contains("did not allow"));
@@ -337,7 +338,7 @@ fn lines_are_taken_as_read_paper_spells_them() {
     let chat = Chat::new();
     let args = json!({ "key": "ATT00001", "fromLine": "4", "toLine": "7" });
     let said = chat.text("read_aloud", args);
-    assert!(said.contains("line 4 to Some(7)"), "{said}");
+    assert!(said.contains("lines 4\u{2013}7"), "{said}");
 }
 
 #[test]
@@ -350,7 +351,7 @@ fn an_online_voice_is_asked_about_once_in_a_conversation() {
     assert!(asked.contains("has not answered"), "{asked}");
     assert!(chat.broker.papers().take_readings(session).is_empty());
     let (details, content) = chat.answer(true);
-    assert_eq!(details["Voice"], "alloy \u{2013} OpenAI");
+    assert_eq!(details[&Phrase::Voice], Phrase::As("alloy \u{2013} OpenAI".to_owned()));
     assert!(content[0]["text"].as_str().unwrap().contains("reading"));
     assert_eq!(chat.broker.papers().take_readings(session).len(), 1);
 
@@ -396,7 +397,7 @@ fn a_model_chosen_for_pictures_looks_and_the_chat_gets_its_words() {
     let asked = chat.text("look_at_pages", pages(1, 40));
     assert!(asked.contains("has not answered"), "{asked}");
     let (details, _) = chat.answer(false);
-    assert_eq!(details["Looked at by"], "Other (small)");
+    assert_eq!(details[&Phrase::LookedAtBy], Phrase::As("Other (small)".to_owned()));
 
     chat.ask_again(ReadingVoice::Free);
     chat.broker.papers().set_looker(
@@ -448,7 +449,7 @@ fn one_more_page_is_asked_about_as_one_page() {
     }
     chat.text("look_at_pages", json!({ "key": "ATT00001", "first": 16, "last": 16 }));
     let waiting = chat.broker.changes().waiting(&chat.session.session_id);
-    assert_eq!(waiting[0].title, "Look at 1 page as pictures?");
+    assert_eq!(waiting[0].title, Phrase::LookAtPages { pages: 1, more: false });
 }
 
 #[test]

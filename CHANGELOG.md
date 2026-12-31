@@ -34,6 +34,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ### Fixed
 
 - **AI Chat right after Zinc starts:** a chat opened while Zinc was still starting said that the assistant could not add, organise or export anything. The chat now waits until Zinc has started, and the assistant gets all tools.
+- **The questions of AI Chat are in your language:** what Zinc asks before the assistant changes your library, looks at many pages as pictures or reads with an online voice was in English also with Zinc set to Chinese or Arabic. Names and values stay as they are, and what the assistant is told stays in English.
 - **The key of your own speech server is kept after a restart:** with an API key for an **OpenAI-compatible server**, Read Aloud stopped sending it once Zinc was closed, so a server that asks for it refused to speak until you entered the key again. This was so since Read Aloud arrived in 0.4.15.
 - **Long documents are read to the end:** AI Chat and Reading View stopped after page 120 of a long document without saying so. Now they have all pages, up to 2,000. For a longer document, both say which pages are missing.
 - **Arabic, Persian and Hebrew PDFs:** in many of these files each word came out backwards, so Find did not find it, and copied text, Read Aloud, Reading View and AI Chat were wrong. Words now have their letters in the right order, also beside Latin words and numbers. Find treats the Arabic and Persian forms of the same letter alike and ignores vowel signs.

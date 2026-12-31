@@ -38,6 +38,7 @@ mod assistants;
 use crate::chat_addon::{AddonInstall, Progress as AddonProgress};
 use crate::chat_context::{Carried, Chips, Limit, outside_limit_line, prompt_parts};
 use crate::chat_questions;
+use crate::question_words;
 use crate::chat_tools::{KnownTools, ServerTools};
 use zn_base::traits::SqlValue;
 use zn_ui_state::types::ChosenOptions;
@@ -1369,8 +1370,8 @@ fn statuses_to_descriptors(
 fn change_view(change: WaitingChange) -> PendingChangeView {
     PendingChangeView {
         id: change.id,
-        title: change.title,
-        details: change.details,
+        title: question_words::say(&change.title),
+        details: question_words::say_lines(&change.details),
         destructive: change.destructive,
         alone: change.alone,
     }
@@ -2482,6 +2483,8 @@ pub struct ChatController {
     seen_looks: u64,
     /// The changes of this session that wait for the user.
     waiting: Vec<PendingChangeView>,
+    /// The [`zn_i18n::active_generation`] the questions are worded for.
+    language: u64,
     applied_changes: u64,
     agent_takes_images: bool,
     catalog: Option<assistants::Catalog>,
@@ -2620,6 +2623,7 @@ impl ChatController {
             question_seq: 0,
             seen_looks: 0,
             waiting: Vec::new(),
+            language: 0,
             applied_changes: 0,
             agent_takes_images: false,
             catalog: None,
@@ -2813,11 +2817,15 @@ impl ChatController {
             Some(scope) => changes.waiting(&scope.session_id),
             None => Vec::new(),
         };
-        if waiting
-            .iter()
-            .map(|c| &c.id)
-            .ne(self.waiting.iter().map(|c| &c.id))
+        // Also worded again when the user changes the language.
+        let language = zn_i18n::active_generation();
+        if language != self.language
+            || waiting
+                .iter()
+                .map(|c| &c.id)
+                .ne(self.waiting.iter().map(|c| &c.id))
         {
+            self.language = language;
             self.waiting = waiting.into_iter().map(change_view).collect();
             self.dirty = true;
         }

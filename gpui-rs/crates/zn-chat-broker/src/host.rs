@@ -135,11 +135,36 @@ pub struct PlaceRequest {
     pub to_line: Option<u32>,
 }
 
+/// Where reading starts. As text it reads in English, for the assistant.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SpeechFrom {
+    Beginning,
+    /// The section with this heading.
+    Section(String),
+    Page(u32),
+    /// A line, or the lines up to the second one.
+    Lines(u32, Option<u32>),
+    /// The paragraph that starts with this word, such as "abstract".
+    Paragraph(String),
+}
+
+impl std::fmt::Display for SpeechFrom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Beginning => f.write_str("the beginning"),
+            Self::Section(title) => write!(f, "the section \u{201c}{title}\u{201d}"),
+            Self::Page(page) => write!(f, "page {page}"),
+            Self::Lines(line, None) => write!(f, "line {line}"),
+            Self::Lines(first, Some(last)) => write!(f, "lines {first}\u{2013}{last}"),
+            Self::Paragraph(word) => write!(f, "the {word}"),
+        }
+    }
+}
+
 /// A place in a PDF for Read Aloud: words as `(page, word)`, both from 0.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpeechPlace {
-    /// In words for the user, such as "page 3" or "the section Methods".
-    pub from: String,
+    pub from: SpeechFrom,
     pub start: (u32, u32),
     /// The last word to read, `None` to read on.
     pub end: Option<(u32, u32)>,

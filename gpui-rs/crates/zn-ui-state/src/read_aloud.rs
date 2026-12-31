@@ -158,7 +158,7 @@ impl AppState {
             }
             _ => false,
         };
-        (!free).then(|| self.read_aloud_voice_label() + " \u{2013} " + kind.label())
+        (!free).then(|| self.read_aloud_voice_label() + " \u{2013} " + &provider_label(kind))
     }
 
     /// Save a provider's API key in the keychain (an empty key removes it) and use it now.

@@ -1536,6 +1536,7 @@ fn security_surfaces_use_only_critical_messages() {
     // 1. Whole-file security prompt surfaces.
     for rel in [
         "zn-gpui-app/src/prompt_window.rs",
+        "zn-gpui-app/src/question_words.rs",
         "zn-ui-chrome/src/question.rs",
         "zn-ui-chrome/src/overlays/plugin_install.rs",
         "zn-ui-chrome/src/overlays/trash_confirm_dialog.rs",
@@ -3423,5 +3424,91 @@ fn capture_first_start_and_notice_shots() {
             win,
             &out_dir.join(format!("{locale}_read_aloud_settings.png")),
         );
+    }
+}
+
+/// Every question Zinc asks before the assistant does something is worded in the user's
+/// language, with names and values as they are. A new tool or argument of Zinc's that has no
+/// translation fails here.
+#[test]
+fn the_questions_of_ai_chat_are_translated() {
+    use zn_chat_broker::{Phrase, SpeechFrom, change_to_allow};
+    use zn_gpui_app::question_words::say;
+
+    let _reset = LocaleResetGuard::enter();
+    let db = zn_db::db::rusqlite_backend::RusqliteBackend::open_library(":memory:").expect("db");
+    let mut phrases = Vec::new();
+    for def in zn_mcp::mcp::tools::builtin_tool_defs() {
+        let def = serde_json::to_value(def).expect("a tool");
+        let properties = def["inputSchema"]["properties"].as_object().cloned();
+        let mut args: serde_json::Map<String, serde_json::Value> = properties
+            .iter()
+            .flat_map(|p| p.keys())
+            .map(|name| (name.clone(), "kept".into()))
+            .collect();
+        if args.contains_key("fields") {
+            let fields = serde_json::json!({ "title": "kept", "publicationTitle": true });
+            args.insert("fields".to_owned(), fields);
+        }
+        let actions = def["inputSchema"]["properties"]["op"]["enum"].as_array();
+        for action in actions.map_or_else(|| vec![serde_json::Value::Null], Clone::clone) {
+            args.insert("op".to_owned(), action);
+            if let Some((title, details)) = change_to_allow(&db, &def, &args.clone().into()) {
+                phrases.push(title);
+                phrases.extend(details.into_iter().flat_map(|(label, value)| [label, value]));
+            }
+        }
+    }
+    assert!(phrases.len() > 100, "the tools that change something: {}", phrases.len());
+    phrases.extend([
+        Phrase::LookAtPages { pages: 20, more: false },
+        Phrase::LookAtPages { pages: 5, more: true },
+        Phrase::ReadAloudOnline,
+        Phrase::Paper,
+        Phrase::Pages,
+        Phrase::LookedAtSoFar,
+        Phrase::LookedAtBy,
+        Phrase::Cost,
+        Phrase::TooMuch,
+        Phrase::Later,
+        Phrase::From,
+        Phrase::Voice,
+        Phrase::PageRange { first: 1, last: 20, total: 20 },
+        Phrase::PageCount(60),
+        Phrase::PictureCost { tokens: 36_000, own: true },
+        Phrase::PictureCost { tokens: 36_000, own: false },
+        Phrase::Room(20_000),
+        Phrase::AsksAgain(60),
+        Phrase::Place(SpeechFrom::Beginning),
+        Phrase::Place(SpeechFrom::Section("kept".to_owned())),
+        Phrase::Place(SpeechFrom::Page(3)),
+        Phrase::Place(SpeechFrom::Lines(4, Some(7))),
+        Phrase::Place(SpeechFrom::Paragraph("kept".to_owned())),
+        Phrase::ProviderCharges,
+        Phrase::More,
+        Phrase::MoreDetails(2),
+    ]);
+
+    let english: Vec<String> = phrases.iter().map(say).collect();
+    for (phrase, said) in phrases.iter().zip(&english) {
+        if let Phrase::Tool { english, .. }
+        | Phrase::Argument { english, .. }
+        | Phrase::Field { english, .. } = phrase
+        {
+            assert_eq!(said, english, "English stays as it was");
+        }
+    }
+    for language in ["zh-Hans", "ar"] {
+        zn_i18n::set_locale_preference(Some(language));
+        for (phrase, english) in phrases.iter().zip(&english) {
+            let said = say(phrase);
+            match phrase {
+                Phrase::As(value) => assert_eq!(&said, value),
+                _ => assert_ne!(&said, english, "{language}: {phrase:?}"),
+            }
+            if english.contains("kept") {
+                assert!(said.contains("kept"), "{language}: {phrase:?} {said}");
+            }
+        }
     }
 }

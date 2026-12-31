@@ -620,10 +620,19 @@ fn ask_before_command(
         .find(|def| def.name == tool)
         .and_then(|def| serde_json::to_value(def).ok())
         .unwrap_or_else(|| serde_json::json!({ "name": tool }));
-    match zn_chat_broker::change_to_allow(db, &def, args) {
-        Some((title, details)) => zn_engine_ctl::assistant_command::ask(&title, &details),
-        None => Ok(()),
-    }
+    let Some((title, details)) = zn_chat_broker::change_to_allow(db, &def, args) else {
+        return Ok(());
+    };
+    // The question is in the user's language; what goes back to the assistant is not.
+    let language = zn_ui_state::backend::prefs_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str::<zn_ui_state::PersistedPrefs>(&s).ok())
+        .and_then(|p| p.ui_locale);
+    zn_i18n::init_from_os(language.as_deref());
+    let title = crate::question_words::say(&title);
+    let details = crate::question_words::say_lines(&details);
+    zn_i18n::set_locale_preference(None);
+    zn_engine_ctl::assistant_command::ask(&title, &details)
 }
 
 /// Things besides open requests that keep an on-demand engine running.
