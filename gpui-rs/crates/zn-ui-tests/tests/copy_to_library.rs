@@ -238,6 +238,21 @@ fn copy_to_asks_for_the_place_and_for_the_notes(cx: &mut TestAppContext) {
     let copied = items(&fixture, GROUP);
     assert_eq!((copied.len(), copied.iter().filter(|item| *item == "attachment AGENTS.md").count()), (6, 1), "{copied:?}");
     assert_eq!(last_toast(&state, cx).1, "Notes left out: 1");
+
+    // Both panels ask only about what the paper has.
+    fn boxes(cx: &mut VisualTestContext) -> [bool; 2] {
+        ["copy-to-notes", "copy-to-ai-notes"].map(|name| cx.debug_bounds(name).is_some())
+    }
+    for (gone, left) in [("FILE0002", [true, false]), ("NOTE0001", [false, false])] {
+        fixture.open_db().unwrap().execute("UPDATE items SET deleted = 1 WHERE key = ?", &[SqlValue::Text(gone.into())]).unwrap();
+        copy_to(cx);
+        assert_eq!(boxes(cx), left, "without {gone}");
+        click(cx, "copy-to-place-0");
+        click(cx, "copy-to-copy");
+        assert!(cx.debug_bounds("copy-exists-merge").is_some());
+        assert_eq!(boxes(cx), left, "without {gone}");
+        click(cx, "copy-exists-cancel");
+    }
 }
 
 /// The rows of the panel: name, text of the copy, text of the original.
@@ -411,7 +426,7 @@ fn both_sides_of_a_difference_can_be_looked_at(cx: &mut TestAppContext) {
     click(cx, "copy-take-new-show-0");
     assert_eq!(shown(cx), (1, "PAPER001".into(), None));
 
-    // "Continue" only shows the panel: nothing was merged so far. "Cancel" in the bar forgets it.
+    // "Back to Merge" only shows the panel: nothing was merged so far. "Cancel" in the bar forgets it.
     assert!(items(&fixture, GROUP).contains(&"journalArticle A paper".to_owned()));
     click(cx, "copy-waiting-cancel");
     assert!(cx.debug_bounds("copy-waiting-continue").is_none());

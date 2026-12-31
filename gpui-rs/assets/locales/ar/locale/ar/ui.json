@@ -5392,6 +5392,6 @@
       "many": "{count} اختلافًا بانتظار قرارك",
       "other": "{count} اختلاف بانتظار قرارك"
     },
-    "copy_to.continue": "متابعة"
+    "copy_to.back_to_merge": "العودة إلى الدمج"
   }
 }

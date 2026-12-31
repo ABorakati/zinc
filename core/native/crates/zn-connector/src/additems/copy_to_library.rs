@@ -114,6 +114,21 @@ fn sources(db: &dyn SqlBackend, condition: &str, key: &str) -> CoreResult<Vec<So
     .collect()
 }
 
+/// Which choices these items need: whether there are notes among them or on them, and agent files.
+pub fn options_for(db: &dyn SqlBackend, keys: &[String]) -> CoreResult<CopyOptions> {
+    let mut found = CopyOptions::default();
+    for key in keys {
+        for item in sources(db, "?1 IN (i.key, i.parent_key)", key)? {
+            found.notes |= item.item_type == "note";
+            found.agent_files |= item.is_agent_file();
+        }
+        if found.notes && found.agent_files {
+            break;
+        }
+    }
+    Ok(found)
+}
+
 fn key_of(detail: &ItemDetail) -> CoreResult<String> {
     let key = detail.data.get("key").and_then(Value::as_str);
     key.map(str::to_owned).ok_or_else(|| CoreError::Sql("the copy has no key".into()))

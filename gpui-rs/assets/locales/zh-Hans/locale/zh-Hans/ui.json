@@ -4688,6 +4688,6 @@
     "copy_to.changed_meanwhile": "期间有内容发生了变化。尚未合并任何内容：请重新检查列表。",
     "copy_to.show": "显示",
     "copy_to.waiting": "{count} 处差异待决定",
-    "copy_to.continue": "继续"
+    "copy_to.back_to_merge": "返回合并"
   }
 }

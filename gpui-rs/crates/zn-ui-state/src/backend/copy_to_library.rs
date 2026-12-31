@@ -2,7 +2,7 @@
 
 use gpui::Context;
 use zn_connector::additems::copy_to_library::existing::{Keep, PartKind, Update};
-use zn_connector::additems::copy_to_library::{CopyOptions, CopyTarget};
+use zn_connector::additems::copy_to_library::{CopyOptions, CopyTarget, options_for};
 use zn_db::db::collections::{Collection, list_collections_without_counts};
 use zn_db::db::libraries::USER_LIBRARY;
 use zn_i18n::MsgId;
@@ -17,6 +17,8 @@ pub struct CopyToPrompt {
     pub places: Vec<CopyPlace>,
     pub selected: Option<usize>,
     pub options: CopyOptions,
+    /// The choices to show: only for what the items have.
+    pub offered: CopyOptions,
 }
 
 /// A library, or one of its collections `depth` levels down.
@@ -33,6 +35,8 @@ pub struct CopyExistsPrompt {
     pub keys: Vec<String>,
     pub target: CopyTarget,
     pub options: CopyOptions,
+    /// The choices to show: only for what the items have.
+    pub offered: CopyOptions,
     /// The names of the library with the copies and of the one with the originals.
     pub library: String,
     pub source: String,
@@ -97,6 +101,10 @@ impl AppState {
         shown.filter(|&id| self.can_copy_to(id)).collect()
     }
 
+    fn offered_options(&self, keys: &[String]) -> CopyOptions {
+        options_for(&*self.db, keys).unwrap_or(CopyOptions { notes: true, agent_files: true })
+    }
+
     pub fn open_copy_dialog(&mut self, keys: Vec<String>, cx: &mut Context<Self>) {
         let mut places = Vec::new();
         for library_id in self.copy_targets() {
@@ -105,7 +113,7 @@ impl AppState {
             let collections = list_collections_without_counts(&*self.db, library_id).unwrap_or_default();
             add_collections(&mut places, &collections, library_id, None, 1);
         }
-        let prompt = CopyToPrompt { keys, places, selected: None, options: CopyOptions::default() };
+        let prompt = CopyToPrompt { offered: self.offered_options(&keys), keys, places, selected: None, options: CopyOptions::default() };
         self.open_dialog =
             Some(ActiveDialog::AddItems(AddItemsDialog { prompt: AddItemsPrompt::CopyTo(prompt), rest: Vec::new() }));
         cx.notify();
@@ -443,6 +451,7 @@ mod job {
                     }
                     if ask {
                         let prompt = CopyExistsPrompt {
+                            offered: state.offered_options(&report.existing),
                             keys: report.existing,
                             target: place,
                             options,

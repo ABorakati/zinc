@@ -369,7 +369,7 @@ define_messages! {
     CopyChangedMeanwhile => { key: "copy_to.changed_meanwhile", en: "Something changed in the meantime. Nothing was merged yet: please check the list again." },
     CopyShow => { key: "copy_to.show", en: "Show" },
     CopyWaiting => { key: "copy_to.waiting", en: "{count} difference to decide", en_other: "{count} differences to decide", args: ["count"] },
-    CopyContinue => { key: "copy_to.continue", en: "Continue" },
+    CopyBackToMerge => { key: "copy_to.back_to_merge", en: "Back to Merge" },
     ItemMenuMergeItems => { key: "item_menu.merge_items", en: "Merge Items…" },
     ItemMenuExportItem => { key: "item_menu.export_item", en: "Export Item…" },
     ItemMenuExportItems => { key: "item_menu.export_items", en: "Export {count} Items…", args: ["count"] },

@@ -259,9 +259,9 @@ The **Duplicate Items** merge works inside one library; items are never merged a
 Drag items from the list onto a group or onto **My Library** in the sidebar. Zinc copies them there, and the originals stay where they are. To put them into a collection of the other library, right-click them, choose **Copy to…** and pick the collection.
 
 - **What is copied:** the item with its tags, files, links and annotations. Each copy has its own file, so a later change in one library does not appear in the other.
-- **Notes** and [AI notes](mcp.md#ai-notes) are left out, because everyone in a group can read them. **Copy to…** has a box for each of them.
+- **Notes** and [AI notes](mcp.md#ai-notes) are left out, because everyone in a group can read them. When an item has some, **Copy to…** has a box to include them.
 - **Copying an item again** makes no second copy. Zinc finds the one that is there, also when Zotero made it, and asks what to do with it:
-  - **Merge** adds the files, links, notes, annotations and tags that the copy does not have, and fills in empty fields. Where a field, note or file differs, Zinc shows both sides, and you choose which one to keep. You can also keep both files or notes. **Show** opens one side in its library, and a bar at the bottom brings you back to your choices with **Continue**.
+  - **Merge** adds the files, links, notes, annotations and tags that the copy does not have, and fills in empty fields. Where a field, note or file differs, Zinc shows both sides, and you choose which one to keep. You can also keep both files or notes. **Show** opens one side in its library, and a bar at the bottom brings you back to your choices with **Back to Merge**.
   - **Overwrite** makes the copy like the original. Its other files and notes go to the Trash. Without the box for notes or AI notes, those stay as they are. Annotations that you made in Zinc on a PDF that is the same on both sides stay too.
 - **Groups:** you can copy into groups that you may edit. From a read-only group, you can copy an item into My Library and change it there. If a group does not allow files, the item is copied without them.
 

@@ -4943,6 +4943,6 @@
       "one": "{count} difference to decide",
       "other": "{count} differences to decide"
     },
-    "copy_to.continue": "Continue"
+    "copy_to.back_to_merge": "Back to Merge"
   }
 }

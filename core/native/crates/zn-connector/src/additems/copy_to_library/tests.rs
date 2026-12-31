@@ -141,9 +141,22 @@ fn a_paper_goes_to_a_group_with_its_pdf_link_annotations_and_tags() {
 fn notes_and_agent_files_come_along_only_when_asked() {
     let rig = Rig::new();
     let paper = rig.paper();
-    rig.item(json!({ "itemType": "note", "note": "<p>private</p>", "parentItem": paper }));
-    rig.file(Some(&paper), "AGENTS.md", "text/markdown", "imported_file");
+    let options = |keys: &[&String]| {
+        let keys: Vec<String> = keys.iter().map(|key| key.to_string()).collect();
+        let found = options_for(&rig.db, &keys).unwrap();
+        (found.notes, found.agent_files)
+    };
     rig.file(Some(&paper), "data.md", "text/markdown", "imported_file");
+    assert_eq!(options(&[&paper]), (false, false));
+    let with_note = rig.item(json!({ "itemType": "book", "title": "With a note" }));
+    let in_trash = rig.item(json!({ "itemType": "note", "note": "<p>private</p>", "parentItem": with_note }));
+    assert_eq!(options(&[&paper, &with_note]), (true, false));
+    rig.db.execute("UPDATE items SET deleted = 1 WHERE key = ?", &[SqlValue::Text(in_trash)]).unwrap();
+    assert_eq!(options(&[&paper, &with_note]), (false, false), "a note in the trash is not copied");
+    rig.file(Some(&paper), "AGENTS.md", "text/markdown", "imported_file");
+    assert_eq!(options(&[&with_note, &paper]), (false, true));
+    rig.item(json!({ "itemType": "note", "note": "<p>private</p>", "parentItem": paper }));
+    assert_eq!(options(&[&paper]), (true, true));
     let kinds = |report: &CopyReport| {
         let children = rig.children(&report.keys[0]);
         (children.iter().any(|c| c.item_type == "note"), children.iter().any(Source::is_agent_file), children.len())
@@ -161,6 +174,7 @@ fn notes_and_agent_files_come_along_only_when_asked() {
 
     // A note on its own follows the same rule.
     let note = rig.item(json!({ "itemType": "note", "note": "<p>private</p>" }));
+    assert_eq!(options(&[&note]), (true, false));
     let report = rig.copy(&note, &rig.group(1, true, true), CopyOptions::default());
     assert_eq!((report.keys.len(), report.notes_left_out), (0, 1));
     let report = rig.copy(&note, &rig.group(1, true, true), ALL);

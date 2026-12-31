@@ -52,13 +52,14 @@ fn waiting_text(waiting: usize) -> String {
     .to_string()
 }
 
-/// The boxes for notes and AI notes.
+/// The boxes for notes and AI notes, each only when the items have some.
 fn copy_options(
+    offered: CopyOptions,
     options: CopyOptions,
     theme: &ThemeTokens,
     cx: &mut Context<OverlayHostView>,
     update: fn(&mut AppState, fn(&mut CopyOptions), &mut Context<AppState>),
-) -> Div {
+) -> Option<Div> {
     let option = |id: &'static str, label: MsgId, ticked: bool, toggle: fn(&mut CopyOptions)| {
         div()
             .id(id)
@@ -74,14 +75,11 @@ fn copy_options(
             .child(check_box(ticked, theme))
             .child(tr(label))
     };
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(8.))
-        .child(option("copy-to-notes", MsgId::CopyIncludeNotes, options.notes, |o| o.notes = !o.notes))
-        .child(option("copy-to-ai-notes", MsgId::CopyIncludeAiNotes, options.agent_files, |o| {
-            o.agent_files = !o.agent_files;
-        }))
+    let notes = offered.notes.then(|| option("copy-to-notes", MsgId::CopyIncludeNotes, options.notes, |o| o.notes = !o.notes));
+    let agent_files = offered.agent_files.then(|| {
+        option("copy-to-ai-notes", MsgId::CopyIncludeAiNotes, options.agent_files, |o| o.agent_files = !o.agent_files)
+    });
+    (offered != CopyOptions::default()).then(|| div().flex().flex_col().gap(px(8.)).children(notes).children(agent_files))
 }
 
 impl OverlayHostView {
@@ -580,7 +578,9 @@ impl OverlayHostView {
             );
         }
 
-let options = copy_options(p.options, theme, cx, |st, change, cx| st.update_copy_dialog(|p| change(&mut p.options), cx));
+        let options = copy_options(p.offered, p.options, theme, cx, |st, change, cx| {
+            st.update_copy_dialog(|p| change(&mut p.options), cx);
+        });
 
         let cancel = button("copy-to-cancel", tr(MsgId::CommonCancel), None, ButtonVariant::Outline, 30., theme)
             .debug_selector(|| "copy-to-cancel".into())
@@ -599,7 +599,7 @@ let options = copy_options(p.options, theme, cx, |st, change, cx| st.update_copy
             .child(dialog_title(tr(MsgId::CopyToTitle).as_ref(), theme))
             .child(dialog_description(tr(MsgId::CopyToDesc), theme))
             .child(list)
-            .child(options)
+            .children(options)
             .child(div().mt(px(4.)).flex().items_center().justify_end().gap(px(8.)).child(cancel).child(copy))
             .into_any_element()
     }
@@ -610,8 +610,9 @@ let options = copy_options(p.options, theme, cx, |st, change, cx| st.update_copy
             p.keys.len() as u64,
             &[("count", Arg::Int(p.keys.len() as i64)), ("library", Arg::Text(&p.library))],
         );
-        let options =
-            copy_options(p.options, theme, cx, |st, change, cx| st.update_copy_exists_dialog(|p| change(&mut p.options), cx));
+        let options = copy_options(p.offered, p.options, theme, cx, |st, change, cx| {
+            st.update_copy_exists_dialog(|p| change(&mut p.options), cx);
+        });
         let overwrite = button("copy-exists-overwrite", tr(MsgId::CopyOverwrite), None, ButtonVariant::Danger, 30., theme)
             .debug_selector(|| "copy-exists-overwrite".into())
             .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |st, cx| st.answer_copy_exists(true, cx))));
@@ -622,7 +623,7 @@ let options = copy_options(p.options, theme, cx, |st, change, cx| st.update_copy
             .w_full()
             .child(dialog_title(title.as_ref(), theme))
             .child(dialog_description(tr(MsgId::CopyExistsDesc), theme))
-            .child(options)
+            .children(options)
             .child(self.copy_exists_buttons(theme, cx, Some(overwrite.into_any_element())))
             .into_any_element()
     }
@@ -643,7 +644,7 @@ let options = copy_options(p.options, theme, cx, |st, change, cx| st.update_copy
         let close = button("copy-waiting-cancel", tr(MsgId::CommonCancel), None, ButtonVariant::Ghost, 28., theme)
             .debug_selector(|| "copy-waiting-cancel".into())
             .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |st, cx| st.leave_copy_panel(false, cx))));
-        let reopen = button("copy-waiting-continue", tr(MsgId::CopyContinue), None, ButtonVariant::Primary, 28., theme)
+        let reopen = button("copy-waiting-continue", tr(MsgId::CopyBackToMerge), None, ButtonVariant::Primary, 28., theme)
             .debug_selector(|| "copy-waiting-continue".into())
             .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |st, cx| st.leave_copy_panel(true, cx))));
         let bar = div()
