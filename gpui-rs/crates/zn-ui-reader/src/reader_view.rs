@@ -12465,6 +12465,7 @@ mod evidence_jump_tests {
             outline: Vec::new(),
             annotations: Vec::new(),
             later_words: Default::default(),
+            rules: Default::default(),
         });
         let pm = build_paper_markdown(&doc);
         let repeated_lines: Vec<_> = pm

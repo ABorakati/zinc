@@ -2087,6 +2087,7 @@ mod tests {
             outline: Vec::new(),
             annotations: Vec::new(),
             later_words: Default::default(),
+            rules: Default::default(),
         }
     }
 
@@ -2243,6 +2244,7 @@ mod tests {
             outline: Vec::new(),
             annotations: Vec::new(),
             later_words: Default::default(),
+            rules: Default::default(),
         };
 
         let figs = extract_figures_from_pdf(&doc);

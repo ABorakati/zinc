@@ -85,7 +85,7 @@ use zn_chat_ui::{
 use zn_mcp::mcp::pdf_tools::{inspect_pdf_file_for_chat, render_pdf_file_page_for_chat};
 use zn_ui_reader::PdfDocumentData;
 use zn_ui_reader::paper_markdown::{
-    DEFAULT_WINDOW_MAX_CHARS, DEFAULT_WINDOW_MAX_LINES, MAX_FIGURE_IMAGE_DIM, PaperMarkdown,
+    DEFAULT_WINDOW_MAX_CHARS, DEFAULT_WINDOW_MAX_LINES, MAX_FIGURE_IMAGE_DIM, PaperLine, PaperMarkdown,
     build_paper_markdown, format_figure_citation, format_line_citation, render_figure_png,
 };
 use zn_wasm_runtime::{
@@ -488,7 +488,7 @@ impl PdfBackend for ZincPdfBackend {
                 page_label: l.page_label.clone(),
                 kind: l.kind.as_str().to_owned(),
                 section: l.section.clone(),
-                text: l.text.clone(),
+                text: with_table_hint(pm, l),
                 citation: Some(format_line_citation(cite_key, l.number, l.number)),
             })
             .collect();
@@ -546,7 +546,7 @@ impl PdfBackend for ZincPdfBackend {
                 page_label: m.line.page_label.clone(),
                 kind: m.line.kind.as_str().to_owned(),
                 section: m.line.section.clone(),
-                text: m.line.text.clone(),
+                text: with_table_hint(pm, &m.line),
                 citation: Some(format_line_citation(cite_key, m.line.number, m.line.number)),
             })
             .collect();
@@ -1433,6 +1433,15 @@ fn scan_notice(needs_ocr: bool, notice: Option<&str>) -> Option<String> {
         Some(notice) => format!("{notice} {hint}"),
         None => hint.to_owned(),
     })
+}
+
+/// The text of a line for the assistant: at the caption of a table that could not be read, with
+/// where to look instead.
+fn with_table_hint(pm: &PaperMarkdown, line: &PaperLine) -> String {
+    match pm.table_hint(line) {
+        Some(hint) => format!("{} {hint}", line.text),
+        None => line.text.clone(),
+    }
 }
 
 /// The id of the menu Zinc draws for an assistant that reports only session modes.

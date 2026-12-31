@@ -23,6 +23,7 @@ use crate::pdf_engine::{
 };
 use crate::rtl;
 use crate::spacing::{self, word_count};
+use crate::tables;
 use crate::reading_selection::{
     ReadingBlockRegistry, ReadingSelection, ReadingTextBlock, merge_selection_highlight,
     register_block, snap_to_char_boundary,
@@ -1066,6 +1067,31 @@ impl AnalyzedPageLayout {
 
     pub(crate) fn has_two_col(&self) -> bool {
         self.has_two_col
+    }
+
+    /// This page without the lines made of the words `taken`. Nothing when a line has such words
+    /// and others.
+    fn without_words(&self, taken: &[bool]) -> Option<Self> {
+        let mut flow_lines: Vec<FlowLine> = Vec::with_capacity(self.flow_lines.len());
+        let mut force_break = false;
+        for line in &self.flow_lines {
+            let count = line.word_indices.iter().filter(|&&i| taken[i]).count();
+            if count == 0 {
+                let mut line = line.clone();
+                line.force_break |= std::mem::take(&mut force_break);
+                flow_lines.push(line);
+            } else if count == line.word_indices.len() {
+                force_break = true;
+            } else {
+                return None;
+            }
+        }
+        Some(Self {
+            flow_lines,
+            speech_lines: Vec::new(),
+            has_two_col: self.has_two_col,
+            multi_region: self.multi_region,
+        })
     }
 }
 
@@ -4326,6 +4352,9 @@ pub(crate) struct ProvenancedBlock {
     pub(crate) y_top: f32,
     pub(crate) y_bottom: f32,
     pub(crate) flow: Option<Flow>,
+    /// For a table whose words are known: the words (indexes on its page) of every cell, row by
+    /// row, the header first.
+    pub(crate) cells: Vec<Vec<Vec<usize>>>,
 }
 
 /// Where a paragraph stands in the text of its page, to tell whether the next one goes on with it.
@@ -4441,6 +4470,88 @@ fn build_grid_from_flow_lines(rows: &[&FlowLine]) -> Option<(Vec<String>, Vec<Ve
     Some((headers, grid))
 }
 
+/// Whether a level rule stands close over these lines and one close under them, about as long as
+/// they are.
+fn is_between_rules(lines: &[FlowLine], rules: &[[f32; 3]], page: (f32, f32)) -> bool {
+    let left = lines.iter().map(|l| l.x_start).fold(f32::MAX, f32::min) * page.0;
+    let right = lines.iter().map(|l| l.x_end).fold(0.0, f32::max) * page.0;
+    let top = lines.iter().map(|l| l.y).fold(f32::MAX, f32::min) * page.1;
+    let bottom = lines.iter().map(|l| l.y + l.h).fold(0.0, f32::max) * page.1;
+    let line = lines.iter().map(|l| l.h).fold(0.0, f32::max) * page.1;
+    // A rule can be drawn cell by cell.
+    let ruled = |from: f32, to: f32| {
+        let covered = rules.iter().filter(|r| r[2] >= from && r[2] <= to);
+        let covered: f32 = covered.map(|r| (r[1].min(right) - r[0].max(left)).max(0.0)).sum();
+        covered >= 0.8 * (right - left)
+    };
+    ruled(top - 2.0 * line, top + 0.3 * line) && ruled(bottom - 0.3 * line, bottom + 2.0 * line)
+}
+
+/// The captions of a page, for the search for tables.
+fn captions_of(lines: &[FlowLine]) -> Vec<tables::Caption> {
+    (lines.iter())
+        .filter_map(|line| {
+            let (label, _) = parse_figure_callout(&line.text)?;
+            Some(tables::Caption {
+                table: label.starts_with("Table").then_some(label),
+                x: (line.x_start, line.x_end),
+                y: (line.y, line.y + line.h),
+            })
+        })
+        .collect()
+}
+
+/// Put the tables found on a page in the place of their captions. Their words are not in the
+/// other blocks.
+fn place_tables(
+    page_index: usize,
+    words: &[TextWord],
+    found: Vec<tables::FoundTable>,
+    blocks: &mut Vec<ProvenancedBlock>,
+    from: usize,
+) {
+    for table in found {
+        let text = |cell: &Vec<usize>| {
+            spacing::join_words(cell.iter().map(|&i| words[i].text.as_str()))
+        };
+        let mut texts = table.cells.iter().map(|row| row.iter().map(text).collect());
+        let caption_at = (from..blocks.len()).find(|&at| {
+            matches!(&blocks[at].block, ReflowBlock::FigureCallout { label, .. } if *label == table.label)
+        });
+        let caption = caption_at.map(|at| blocks.remove(at));
+        let (caption, runs, y_top, y_bottom) = match caption {
+            Some(ProvenancedBlock {
+                block: ReflowBlock::FigureCallout { caption, .. },
+                runs,
+                y_top,
+                y_bottom,
+                ..
+            }) => (
+                Some(caption).filter(|text| !text.is_empty()),
+                runs,
+                y_top.min(table.y.0),
+                y_bottom.max(table.y.1),
+            ),
+            _ => (None, Vec::new(), table.y.0, table.y.1),
+        };
+        let block = ProvenancedBlock {
+            block: ReflowBlock::Table {
+                page_index,
+                label: Some(table.label),
+                caption,
+                headers: texts.next().unwrap_or_default(),
+                rows: texts.collect(),
+            },
+            runs,
+            y_top,
+            y_bottom,
+            flow: None,
+            cells: table.cells,
+        };
+        blocks.insert(caption_at.unwrap_or(blocks.len()), block);
+    }
+}
+
 fn try_consume_table_rows(
     lines: &[FlowLine],
     start_idx: usize,
@@ -4514,6 +4625,7 @@ fn push_classified_block(
                 y_top,
                 y_bottom,
                 flow: None,
+                cells: Vec::new(),
             });
             return;
         }
@@ -4530,6 +4642,7 @@ fn push_classified_block(
             y_top,
             y_bottom,
             flow: None,
+            cells: Vec::new(),
         });
         return;
     }
@@ -4548,6 +4661,7 @@ fn push_classified_block(
             y_top,
             y_bottom,
             flow: None,
+            cells: Vec::new(),
         });
         return;
     }
@@ -4593,6 +4707,7 @@ fn push_classified_block(
             y_top,
             y_bottom,
             flow: None,
+            cells: Vec::new(),
         });
         return;
     }
@@ -4615,6 +4730,7 @@ fn push_classified_block(
                 y_top,
                 y_bottom,
                 flow: None,
+                cells: Vec::new(),
             });
         } else {
             let idx = refs.next_index;
@@ -4630,6 +4746,7 @@ fn push_classified_block(
                 y_top,
                 y_bottom,
                 flow: None,
+                cells: Vec::new(),
             });
         }
         return;
@@ -4647,6 +4764,7 @@ fn push_classified_block(
         y_top,
         y_bottom,
         flow,
+        cells: Vec::new(),
     });
 }
 
@@ -5081,6 +5199,7 @@ fn flush_reference_list(
             y_top,
             y_bottom,
             flow: None,
+            cells: Vec::new(),
         });
     }
 }
@@ -5164,6 +5283,29 @@ fn build_blocks_for_page_internal(
             &owned_layout
         }
     };
+    // Tables are read on their own, and the rest of the page as if they were not there.
+    let rules = doc.rules.of_page(page_index);
+    let page_size = doc.page_dims.get(page_index).copied().unwrap_or((612.0, 792.0));
+    // Nothing that goes wrong with a table may take the rest of the document with it.
+    let captions = captions_of(&layout.flow_lines);
+    let find = std::panic::AssertUnwindSafe(|| tables::find(words, &rules, &captions, page_size));
+    let found = std::panic::catch_unwind(find).unwrap_or_default();
+    let without_tables;
+    let layout = if found.is_empty() {
+        layout
+    } else {
+        let mut in_table = vec![false; words.len()];
+        for &i in found.iter().flat_map(|table| table.cells.iter().flatten().flatten()) {
+            in_table[i] = true;
+        }
+        without_tables = layout.without_words(&in_table).unwrap_or_else(|| {
+            let mut rest = words.to_vec();
+            rest.iter_mut().zip(&in_table).for_each(|(word, taken)| word.style.hidden |= taken);
+            analyze_page_layout(page_index, &rest)
+        });
+        &without_tables
+    };
+    let first_block = out.len();
     let has_references = refs.in_references
         || layout.flow_lines.iter().any(|l| is_references_heading(&l.text));
     let joined = has_references
@@ -5171,6 +5313,7 @@ fn build_blocks_for_page_internal(
         .flatten();
     let flow_lines = joined.as_deref().unwrap_or(&layout.flow_lines);
     if flow_lines.is_empty() {
+        place_tables(page_index, words, found, out, first_block);
         return;
     }
 
@@ -5314,6 +5457,7 @@ fn build_blocks_for_page_internal(
                             y_top: tbl_y_top,
                             y_bottom: tbl_y_bottom,
                             flow: None,
+                            cells: Vec::new(),
                         });
                         if let Some(last_tbl) = flow_lines.get(next_idx.saturating_sub(1)) {
                             prev_bottom = last_tbl.y + last_tbl.h;
@@ -5327,15 +5471,14 @@ fn build_blocks_for_page_internal(
             }
 
             // Case 2: Standalone aligned multi-column table block (>= 3 rows, e.g. caption below).
+            // Without a caption it is as likely a formula or a figure, so it must stand between
+            // two rules.
             if line_looks_tabular_candidate(line, body_h, page_index) {
-                if let Some((next_idx, headers, rows)) = try_consume_table_rows(
-                    flow_lines,
-                    i,
-                    body_h,
-                    page_index,
-                    3,
-                    running,
-                ) {
+                if let Some((next_idx, headers, rows)) =
+                    try_consume_table_rows(flow_lines, i, body_h, page_index, 3, running).filter(
+                        |(next_idx, ..)| is_between_rules(&flow_lines[i..*next_idx], &rules, page_size),
+                    )
+                {
                     if !cur_text.trim().is_empty() {
                         let text = std::mem::take(&mut cur_text);
                         let runs = std::mem::take(&mut cur_runs);
@@ -5370,6 +5513,7 @@ fn build_blocks_for_page_internal(
                         y_top: tbl_y_top,
                         y_bottom: tbl_y_bottom,
                         flow: None,
+                        cells: Vec::new(),
                     });
                     if let Some(last_tbl) = flow_lines.get(next_idx.saturating_sub(1)) {
                         prev_bottom = last_tbl.y + last_tbl.h;
@@ -5521,6 +5665,7 @@ fn build_blocks_for_page_internal(
             out,
         );
     }
+    place_tables(page_index, words, found, out, first_block);
 }
 
 /// Returns `true` when `prev_text` on page `N` did not finish a sentence and should be stitched
@@ -7279,6 +7424,7 @@ fn interleave_unmatched_figures<'a>(
             y_top: 0.0,
             y_bottom: 1.0,
             flow: None,
+            cells: Vec::new(),
         })
         .collect();
     interleave_unmatched_figures_provenanced(prov, figures)
@@ -8843,6 +8989,7 @@ fn build_reading_doc_model(
             y_top: 0.0,
             y_bottom: 1.0,
             flow: None,
+            cells: Vec::new(),
         });
     }
     let link_candidates = doc
@@ -11157,6 +11304,7 @@ mod tests {
             outline: Vec::new(),
             annotations: Vec::new(),
             later_words: Default::default(),
+            rules: Default::default(),
         }
     }
 
@@ -12406,6 +12554,7 @@ mod tests {
             outline: Vec::new(),
             annotations: Vec::new(),
             later_words: Default::default(),
+            rules: Default::default(),
         };
         let links_by_page = vec![
             vec![

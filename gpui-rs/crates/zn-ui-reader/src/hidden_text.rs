@@ -8,7 +8,7 @@
 
 use hayro::hayro_interpret::{BlendMode, DrawMode, Paint};
 use crate::spacing::word_count;
-use hayro::kurbo::{Affine, BezPath, PathEl, Point, Rect};
+use hayro::kurbo::{self, Affine, BezPath, PathEl, Point, Rect};
 
 /// Letters lower than this, in points, cannot be read on any screen or print.
 const TINY: f32 = 1.0;
@@ -57,6 +57,8 @@ pub(crate) struct Canvas {
     /// Shapes too small for that, which can be letters drawn as shapes.
     small: Vec<Rect>,
     pictures: Vec<Rect>,
+    /// Level lines, for tables: drawn as lines or as flat shapes.
+    rules: Vec<Rect>,
     clips: Vec<Clip>,
     /// For every open group whether it paints as if it were none, and whether it shows nothing.
     groups: Vec<(bool, bool)>,
@@ -123,6 +125,7 @@ impl Canvas {
         see_through: bool,
         mode: &DrawMode,
     ) {
+        self.rule(path, transform, paint, mode);
         let inflate = match mode {
             DrawMode::Fill(_) | DrawMode::FillAndStroke(..) => 0.0,
             DrawMode::Stroke(stroke) => {
@@ -160,6 +163,44 @@ impl Canvas {
                 solid: false,
             }),
         }
+    }
+
+    /// Keep the level lines of a path.
+    fn rule(&mut self, path: &BezPath, transform: Affine, paint: &Paint<'_>, mode: &DrawMode) {
+        const MOST: usize = 4000;
+        /// As thick as a rule can be, and as short, in points.
+        const THICK: f64 = 3.0;
+        const SHORT: f64 = 8.0;
+        let (color, alpha) = plain_color(paint);
+        let unseen = alpha <= 0.02 || color.is_some_and(|c| same_color(c, [255; 3]));
+        if unseen || matches!(mode, DrawMode::Invisible) || self.rules.len() >= MOST {
+            return;
+        }
+        let clip = self.clips.last().map(|clip| clip.rect.inflate(1.0, 1.0));
+        let mut keep = |rect: Rect| {
+            let rect = clip.map_or(rect, |clip| clip.intersect(rect));
+            if rect.width() >= SHORT && rect.height() <= THICK {
+                self.rules.push(rect);
+            }
+        };
+        if matches!(mode, DrawMode::Stroke(_)) {
+            for segment in path.segments() {
+                if let kurbo::PathSeg::Line(line) = segment {
+                    let line = transform * line;
+                    if (line.p0.y - line.p1.y).abs() < 0.5 {
+                        keep(Rect::from_points(line.p0, line.p1));
+                    }
+                }
+            }
+        } else if let Some(rects) = rectangles(path, transform) {
+            rects.into_iter().for_each(keep);
+        }
+    }
+
+    /// The level lines of the page, each as its left end, right end and height on the page.
+    pub(crate) fn rules(&self) -> Vec<[f32; 3]> {
+        let rule = |r: &Rect| [r.x0 as f32, r.x1 as f32, r.center().y as f32];
+        self.rules.iter().map(rule).collect()
     }
 
     /// Whether a word at `rect` with letters `height` points high cannot be seen on a page of

@@ -513,6 +513,35 @@ pub struct PdfDocumentData {
     /// The words of the pages from [`OPEN_WORD_PAGES`] on, once
     /// [`Self::read_later_pages`] has read them.
     pub later_words: OnceLock<Vec<Vec<TextWord>>>,
+    /// The level lines of the pages read so far.
+    pub rules: PageRules,
+}
+
+/// The level lines drawn on the pages of a document: left end, right end and height, in points
+/// from the top left corner.
+#[derive(Debug, Default)]
+pub struct PageRules(Mutex<HashMap<usize, Vec<[f32; 3]>>>);
+
+impl PageRules {
+    fn set(&self, page: usize, rules: Vec<[f32; 3]>) {
+        if !rules.is_empty()
+            && let Ok(mut pages) = self.0.lock()
+        {
+            pages.insert(page, rules);
+        }
+    }
+
+    pub(crate) fn of_page(&self, page: usize) -> Vec<[f32; 3]> {
+        (self.0.lock().ok())
+            .and_then(|pages| pages.get(&page).cloned())
+            .unwrap_or_default()
+    }
+}
+
+impl Clone for PageRules {
+    fn clone(&self) -> Self {
+        Self(Mutex::new(self.0.lock().map(|pages| pages.clone()).unwrap_or_default()))
+    }
 }
 
 impl Drop for PdfDocumentData {
@@ -585,7 +614,10 @@ impl PdfDocumentData {
             let words = match self.words(idx) {
                 known if !known.is_empty() => known.to_vec(),
                 _ => match catch_unwind(AssertUnwindSafe(|| extract_page_words(page, &cache))) {
-                    Ok(w) => w,
+                    Ok((w, rules)) => {
+                        self.rules.set(idx, rules);
+                        w
+                    }
                     Err(_) => {
                         cache = InterpreterCache::new();
                         Vec::new()
@@ -637,6 +669,7 @@ impl PdfDocumentData {
             outline: self.outline.clone(),
             annotations: self.annotations.clone(),
             later_words: OnceLock::new(),
+            rules: self.rules.clone(),
         }
     }
 
@@ -801,13 +834,17 @@ impl PdfDocumentData {
         let mut page_words = Vec::with_capacity(pages.len());
         let mut page_texts = Vec::with_capacity(pages.len());
         let mut interp_cache = InterpreterCache::new();
+        let rules = PageRules::default();
         for (idx, page) in pages.iter().enumerate() {
             // Limit deep text extraction on massive books to keep open latency instant.
             if idx < OPEN_WORD_PAGES {
                 let words = match catch_unwind(AssertUnwindSafe(|| {
                     extract_page_words(page, &interp_cache)
                 })) {
-                    Ok(w) => w,
+                    Ok((w, lines)) => {
+                        rules.set(idx, lines);
+                        w
+                    }
                     Err(_) => {
                         interp_cache = InterpreterCache::new();
                         Vec::new()
@@ -875,6 +912,7 @@ impl PdfDocumentData {
             outline,
             annotations,
             later_words: OnceLock::new(),
+            rules,
         })
     }
 
@@ -954,6 +992,7 @@ impl PdfDocumentData {
                 outline,
                 annotations: Vec::new(),
                 later_words: OnceLock::new(),
+            rules: PageRules::default(),
             });
         }
         Ok(Self::build_demo(title))
@@ -1008,6 +1047,7 @@ impl PdfDocumentData {
                     outline: self.outline.clone(),
                     annotations: self.annotations.clone(),
                     later_words: OnceLock::new(),
+                    rules: self.rules.clone(),
                 };
                 return (unchanged, None);
             }
@@ -1017,12 +1057,16 @@ impl PdfDocumentData {
         let mut page_words = Vec::with_capacity(page_count);
         let mut page_texts = Vec::with_capacity(page_count);
         let mut interp_cache = InterpreterCache::new();
+        let rules = PageRules::default();
         for (idx, page) in pages.iter().enumerate() {
             if idx < OPEN_WORD_PAGES {
                 let words = match catch_unwind(AssertUnwindSafe(|| {
                     extract_page_words(page, &interp_cache)
                 })) {
-                    Ok(w) => w,
+                    Ok((w, lines)) => {
+                        rules.set(idx, lines);
+                        w
+                    }
                     Err(_) => {
                         interp_cache = InterpreterCache::new();
                         Vec::new()
@@ -1088,6 +1132,7 @@ impl PdfDocumentData {
             outline,
             annotations,
             later_words: OnceLock::new(),
+            rules,
         };
         (enriched, rows)
     }
@@ -1127,6 +1172,7 @@ impl PdfDocumentData {
             outline,
             annotations: Vec::new(),
             later_words: OnceLock::new(),
+            rules: PageRules::default(),
         }
     }
 
@@ -1170,6 +1216,7 @@ impl PdfDocumentData {
                 outline: Vec::new(),
                 annotations: Vec::new(),
                 later_words: OnceLock::new(),
+                rules: PageRules::default(),
             }
         });
 
@@ -3392,10 +3439,10 @@ fn put_rtl_lines_from_left(glyphs: &mut Vec<GlyphBox>) -> Option<RtlLines> {
 fn extract_page_words<'a>(
     page: &hayro::hayro_syntax::page::Page<'a>,
     cache: &InterpreterCache<'a>,
-) -> Vec<TextWord> {
+) -> (Vec<TextWord>, Vec<[f32; 3]>) {
     let (pw, ph) = page.render_dimensions();
     if pw <= 0.0 || ph <= 0.0 {
-        return Vec::new();
+        return Default::default();
     }
     let initial = page.initial_transform(true).to_kurbo();
     let mut ctx = InterpretContext::new(
@@ -3590,7 +3637,7 @@ fn extract_page_words<'a>(
         }
     }
 
-    raw_words
+    let words = raw_words
         .into_iter()
         .map(|w| TextWord {
             text: w.text,
@@ -3602,7 +3649,8 @@ fn extract_page_words<'a>(
             vertical: w.vertical,
             style: w.style,
         })
-        .collect()
+        .collect();
+    (words, col.canvas.rules())
 }
 
 fn words_to_plain_text(words: &[TextWord]) -> String {
@@ -3637,7 +3685,7 @@ fn extract_fallback_text_from_pdf(pdf: &Pdf, max_pages: usize, max_chars: usize)
     for page in pages.iter().skip(start_page).take(max_pages) {
         let page_text = catch_unwind(AssertUnwindSafe(|| {
             let cache = InterpreterCache::new();
-            let words = extract_page_words(page, &cache);
+            let (words, _) = extract_page_words(page, &cache);
             let text = words_to_plain_text(&words);
             if !text.trim().is_empty() {
                 return text;

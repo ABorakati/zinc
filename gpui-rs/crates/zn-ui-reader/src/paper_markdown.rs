@@ -364,9 +364,23 @@ pub struct PaperMarkdown {
     pub needs_ocr: bool,
     pub notice: Option<String>,
     figure_by_key: HashMap<String, usize>,
+    /// The lines with the captions of tables whose rows and columns are not certain, and whether
+    /// `get_figure` has a picture of the table.
+    unread_tables: Vec<(usize, bool)>,
 }
 
 impl PaperMarkdown {
+    /// What the assistant is told at the caption of a table that could not be read: where to see
+    /// it. Not part of the paper's text.
+    pub fn table_hint(&self, line: &PaperLine) -> Option<String> {
+        let (_, has_picture) = self.unread_tables.iter().find(|(number, _)| *number == line.number)?;
+        let look = match line.label.as_deref().filter(|_| *has_picture) {
+            Some(label) => format!("Look at it with get_figure, label \"{label}\"."),
+            None => format!("Look at page {} with look_at_pages.", line.page_index + 1),
+        };
+        Some(format!("[Zinc: this table could not be read reliably. {look}]"))
+    }
+
     /// Total number of numbered lines.
     pub fn line_count(&self) -> usize {
         self.lines.len()
@@ -790,14 +804,20 @@ pub fn build_paper_markdown(doc: &PdfDocumentData) -> PaperMarkdown {
             needs_ocr: true,
             notice: Some(NO_TEXT_LAYER_NOTICE.to_owned()),
             figure_by_key: HashMap::new(),
+            unread_tables: Vec::new(),
         };
     }
 
     let cache = SharedPageLayoutCache::new();
     let (blocks, _) = build_provenanced_blocks_cached(doc, &cache);
 
-    let extracted_rects: HashMap<String, NormalizedRect> = extract_figures_from_pdf(doc)
-        .into_iter()
+    let extracted = extract_figures_from_pdf(doc);
+    // `get_figure` shows the first table with a label, so a part on another page has none.
+    let has_picture = |label: &str, page: usize| {
+        let key = canonical_figure_key(label);
+        extracted.iter().find(|ef| canonical_figure_key(&ef.id) == key).is_some_and(|ef| ef.page_index == page)
+    };
+    let extracted_rects: HashMap<String, NormalizedRect> = (extracted.iter())
         .filter_map(|ef| Some((canonical_figure_key(&ef.id)?, ef.rect)))
         .collect();
 
@@ -806,6 +826,7 @@ pub fn build_paper_markdown(doc: &PdfDocumentData) -> PaperMarkdown {
     let mut figures: Vec<PaperFigureEntry> = Vec::new();
     let mut figure_by_key: HashMap<String, usize> = HashMap::new();
     let mut current_section: Option<String> = None;
+    let mut unread_tables: Vec<(usize, bool)> = Vec::new();
 
     let close_last_section = |sections: &mut Vec<PaperSectionEntry>, last_line: usize| {
         if let Some(sec) = sections.last_mut() {
@@ -917,6 +938,9 @@ pub fn build_paper_markdown(doc: &PdfDocumentData) -> PaperMarkdown {
                 let number = lines.len() + 1;
                 let page_label = (page_index + 1).to_string();
                 let words = runs_to_word_refs(&pb.runs);
+                if canonical.as_deref().is_some_and(|key| key.starts_with("table ")) {
+                    unread_tables.push((number, has_picture(label_clean, page_index)));
+                }
                 lines.push(PaperLine {
                     number,
                     page_index,
@@ -971,6 +995,23 @@ pub fn build_paper_markdown(doc: &PdfDocumentData) -> PaperMarkdown {
                 let canonical = label_clean.and_then(canonical_figure_key);
                 let page_label = (page_index + 1).to_string();
                 let words = runs_to_word_refs(&pb.runs);
+                // The words of a row and where it stands, for citations. The header is row 0.
+                let of_row = |row: usize| {
+                    let refs: Vec<PaperWordRef> = (pb.cells.get(row).into_iter().flatten().flatten())
+                        .map(|&word| PaperWordRef {
+                            page_index: page_index as u32,
+                            word_index: word as u32,
+                        })
+                        .collect();
+                    let page = doc.words(page_index);
+                    let bounds = (refs.iter().filter_map(|word| page.get(word.word_index as usize)))
+                        .map(|word| (word.y, word.y + word.h))
+                        .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
+                    (refs, bounds.and_then(|(top, bottom)| valid_y_bounds(top, bottom)).or(y_bounds))
+                };
+                if let Some(label) = label_clean.filter(|_| pb.cells.is_empty()) {
+                    unread_tables.push((lines.len() + 1, has_picture(label, page_index)));
+                }
                 let first_line_number = lines.len() + 1;
                 let mut md_rows: Vec<String> = Vec::new();
 
@@ -1006,6 +1047,7 @@ pub fn build_paper_markdown(doc: &PdfDocumentData) -> PaperMarkdown {
                 if col_count > 0 {
                     if !headers.is_empty() {
                         let row_md = format_markdown_table_row(&headers, col_count);
+                        let (words, y_bounds) = of_row(0);
                         lines.push(PaperLine {
                             number: lines.len() + 1,
                             page_index,
@@ -1017,7 +1059,7 @@ pub fn build_paper_markdown(doc: &PdfDocumentData) -> PaperMarkdown {
                             label: label_clean.map(str::to_owned),
                             markdown: row_md.clone(),
                             text: row_md.clone(),
-                            words: words.clone(),
+                            words,
                             y_bounds,
                         });
                         md_rows.push(row_md);
@@ -1044,8 +1086,9 @@ pub fn build_paper_markdown(doc: &PdfDocumentData) -> PaperMarkdown {
                         });
                         md_rows.push(sep);
                     }
-                    for r in &rows {
+                    for (at, r) in rows.iter().enumerate() {
                         let row_md = format_markdown_table_row(r, col_count);
+                        let (words, y_bounds) = of_row(at + 1);
                         lines.push(PaperLine {
                             number: lines.len() + 1,
                             page_index,
@@ -1057,7 +1100,7 @@ pub fn build_paper_markdown(doc: &PdfDocumentData) -> PaperMarkdown {
                             label: label_clean.map(str::to_owned),
                             markdown: row_md.clone(),
                             text: row_md.clone(),
-                            words: words.clone(),
+                            words,
                             y_bounds,
                         });
                         md_rows.push(row_md);
@@ -1140,6 +1183,7 @@ pub fn build_paper_markdown(doc: &PdfDocumentData) -> PaperMarkdown {
         needs_ocr: false,
         notice: document_notice(doc),
         figure_by_key,
+        unread_tables,
     }
 }
 
@@ -1631,6 +1675,7 @@ mod tests {
             outline: Vec::new(),
             annotations: Vec::new(),
             later_words: Default::default(),
+            rules: Default::default(),
         }
     }
 

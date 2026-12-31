@@ -3040,6 +3040,7 @@ mod tests {
             outline: Vec::new(),
             annotations: Vec::new(),
             later_words: Default::default(),
+            rules: Default::default(),
         }
     }
 

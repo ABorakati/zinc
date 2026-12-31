@@ -44,6 +44,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Headings in Reading View and AI Chat:** lines of text are no longer shown as headings, long titles are one heading instead of several, and bold headings in the size of the text are found.
 - **Hyphens at the end of a line:** "open-domain" became "opendomain" when a line ended after the hyphen. Zinc now looks at how the document writes the word elsewhere and keeps hyphens that belong to it.
 - **Chinese and Japanese PDFs:** spaces between the characters of stretched lines ("乙 炔 雌 醇") are gone from Reading View, AI Chat and copied text, and Find finds such words.
+- **Tables in Reading View and AI Chat:** many more tables with a caption and lines are now read with their rows and columns, and a source in an AI answer marks the row it means. Formulas and figures are no longer shown as tables. Where a table cannot be read with certainty, the assistant is told to look at its picture.
 - **Links to a passage of a long book:** opening one from AI Chat no longer stops the window while Zinc reads the book.
 - **Tools made for Zotero 10 can add papers through the local address:** `pyzotero` and Zotero MCP servers refused to write to Zinc, or said that a paper was not added when it was. Zinc now sends the `Zotero-Server-ID` and the list of new keys that they look for.
 - **Keys in the log:** with the most detailed log level (`ZN_LOG=trace`), Zinc wrote whole requests, with their keys, into its log file. It no longer does.
