@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value, json};
 use zn_base::error::CoreResult;
 use zn_base::traits::{SqlBackend, SqlValue};
+use zn_db::db::attachments::{agent_file_name, is_new_agent_file_in_group};
 
 use crate::error::BrokerError;
 use crate::host::HostError;
@@ -21,6 +22,7 @@ use crate::token::SessionId;
 
 /// The tool an assistant calls again when the user needs longer than one call may take.
 pub const WAIT_TOOL: &str = "wait_for_approval";
+
 /// Assistants give up on a tool after about a minute.
 pub const DEFAULT_APPROVAL_WAIT: Duration = Duration::from_secs(45);
 const MAX_WAITING: usize = 20;
@@ -447,6 +449,8 @@ pub(crate) fn needs_approval(def: &Value, args: &Value) -> bool {
         "manage_collections" => !preview,
         // They can save a citation style, which is not part of the library.
         "format_bibliography" | "format_document" => false,
+        // The user's own AI notes need no question. The broker asks about a new file in a group.
+        "create_agent_file" | "agent_file_changed" => false,
         _ => true,
     }
 }
@@ -459,12 +463,31 @@ pub fn change_to_allow(
     def: &Value,
     args: &Value,
 ) -> Option<(Phrase, Vec<(Phrase, Phrase)>)> {
-    if !needs_approval(def, args) {
+    let shared = agent_file_to_create(def_name(def).unwrap_or_default(), args)
+        .is_some_and(|(place, file)| is_new_agent_file_in_group(db, &place, &file).unwrap_or(true));
+    if !shared && !needs_approval(def, args) {
         return None;
     }
     // Without the names, the lines show the keys.
     let names = names_of(db, &keys_in(args)).unwrap_or_default();
-    Some((title(def, args), details(def, args, &names)))
+    let mut details = details(def, args, &names);
+    if shared {
+        describe_shared_file(&mut details);
+    }
+    Some((title(def, args), details))
+}
+
+/// The collection or paper, and the file name, that a call of `create_agent_file` names.
+pub(crate) fn agent_file_to_create(tool: &str, args: &Value) -> Option<(String, String)> {
+    let text = |key: &str| args.get(key).and_then(Value::as_str).filter(|v| !v.is_empty());
+    let place = text("collectionKey").or(text("itemKey")).filter(|_| tool == "create_agent_file")?;
+    Some((place.to_owned(), agent_file_name(text("name"))))
+}
+
+/// Says who gets the file, and leaves out its text, which can be several pages long.
+pub(crate) fn describe_shared_file(details: &mut Vec<(Phrase, Phrase)>) {
+    details.retain(|(label, _)| !matches!(label, Phrase::Argument { name, .. } if name == "text"));
+    details.push((Phrase::Group, Phrase::EveryoneInGroup));
 }
 
 /// Titles of papers and names of collections.
@@ -714,6 +737,7 @@ mod tests {
                 json!({ "op": "delete", "confirm": false }),
             ),
             ("format_bibliography", json!({})),
+            ("create_agent_file", json!({ "itemKey": "ABCD1234" })),
         ] {
             assert!(!asks(name, args.clone()), "{name} {args}");
         }
@@ -769,6 +793,16 @@ mod tests {
         assert_eq!(english(&title), "Add to collection");
         assert_eq!(in_english(&details), [("Collection".to_owned(), "Thesis".to_owned())]);
         assert!(change_to_allow(&db, &def("get_item", true, false), &args).is_none());
+        let notes = |args: Value| change_to_allow(&db, &def("create_agent_file", false, false), &args);
+        assert!(notes(args.clone()).is_none(), "the user's own AI notes");
+        db.execute_batch(
+            "INSERT INTO libraries(id, type, group_id, name) VALUES(2, 'group', 7, 'Ours');
+             INSERT INTO collections(key, name, library_id) VALUES('GROUP001', 'Shared papers', 2);",
+        )
+        .unwrap();
+        let (_, details) = notes(json!({ "collectionKey": "GROUP001", "text": "Long." })).unwrap();
+        let expected = [("Collection", "Shared papers"), ("Group", "EveryoneInGroup")];
+        assert_eq!(in_english(&details), expected.map(|(a, b)| (a.to_owned(), b.to_owned())));
         // What a plugin says about its tool does not come from here: no hints, so it asks.
         assert!(change_to_allow(&db, &json!({ "name": "some_plugin__read" }), &json!({})).is_some());
     }

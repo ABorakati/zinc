@@ -1078,6 +1078,7 @@ fn sample_snapshot(state: &str) -> (ChatSidebarSnapshot, bool, bool) {
                     request_id: 7,
                     tool_call_id: "tc-7".into(),
                     title: "Ready to code?".into(),
+                    note: None,
                     options: [
                         ("auto", "Yes, and auto-accept edits", PermissionChoiceKind::Allow),
                         ("ask", "Yes, and ask before each edit", PermissionChoiceKind::Allow),

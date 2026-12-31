@@ -11836,6 +11836,7 @@ dependencies = [
  "serde",
  "serde_json",
  "zn-base",
+ "zn-connector",
  "zn-core-workspace-hack",
  "zn-db",
  "zn-notes",

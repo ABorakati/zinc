@@ -717,6 +717,9 @@ impl ItemPaneView {
             *self.multi_select_cache.borrow_mut() = None;
         }
         self.last_observe_snapshot = next_snapshot;
+        if revision_changed {
+            self.attachment_previews.recheck_cards();
+        }
 
         if revision_changed && self.related_tab != related_discovery::RelatedSubTab::Linked {
             let (item_key, doi, items) = {

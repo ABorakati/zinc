@@ -24,7 +24,9 @@ use futures::future::{BoxFuture, FutureExt as _};
 use futures::io::{AsyncRead, AsyncWrite};
 use futures::stream::{FuturesUnordered, StreamExt as _};
 
-use crate::client::{AcpClient, map_session_update, resolve_permission_decision, tool_identity};
+use crate::client::{
+    AcpClient, map_session_update, named_paths, resolve_permission_decision, tool_identity,
+};
 use crate::error::{AcpError, AcpResult, error_message};
 use crate::policy::{AuthKind, PermissionPolicy, build_auth_guidance, filter_auth_methods};
 use crate::question::{QuestionAnswer, parse_question};
@@ -683,6 +685,7 @@ where
                                 let tool_call_id = req.tool_call.tool_call_id.0.to_string();
                                 let (tool_name, tool_kind) = tool_identity(&req.tool_call);
                                 let title = req.tool_call.fields.title.clone();
+                                let paths = named_paths(&req.tool_call.fields);
                                 let options = req
                                     .options
                                     .iter()
@@ -703,6 +706,7 @@ where
                                             tool_name,
                                             tool_kind,
                                             title,
+                                            paths,
                                             options,
                                             decision: Some(effective),
                                         });
@@ -730,6 +734,7 @@ where
                                             tool_name,
                                             tool_kind,
                                             title,
+                                            paths,
                                             options,
                                             decision: None,
                                         });

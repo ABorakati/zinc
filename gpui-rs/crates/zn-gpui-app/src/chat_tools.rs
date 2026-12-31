@@ -12,7 +12,9 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use zn_chat_broker::{HostError, LibraryTools, WAIT_TOOL};
+use zn_chat_ui::sanitize_display_text;
 use zn_engine_ctl::{DEFAULT_API_PORT, DEFAULT_CONNECTOR_PORT, configured_api_port};
+use zn_i18n::MsgId;
 use zn_mcp::mcp::tools::{BUILTIN_TOOL_NAMES, builtin_tool_defs};
 
 use crate::chat_plugin_tools::HostTools;
@@ -208,6 +210,23 @@ pub(crate) struct KnownTools {
     titles: Mutex<HashMap<String, String>>,
     /// Plugin tools the user offers to the chat. They never come from the server.
     pub(crate) plugins: Arc<HostTools>,
+    /// What the assistant did to agent files, for a line in the chat.
+    agent_file_lines: Mutex<Vec<String>>,
+}
+
+/// The line for a call that made or changed an agent file, from the call's answer.
+fn agent_file_line(name: &str, answer: &Value) -> Option<String> {
+    let (flag, line) = match name {
+        "create_agent_file" => ("created", MsgId::ChatAgentFileCreated),
+        "agent_file_changed" => ("updated", MsgId::ChatAgentFileUpdated),
+        _ => return None,
+    };
+    let text = answer.pointer("/content/0/text")?.as_str()?;
+    let file: Value = serde_json::from_str(text).ok()?;
+    (file.get(flag)? == true).then_some(())?;
+    // Someone else in a group can have chosen the title.
+    let title = sanitize_display_text(file.get("title")?.as_str()?, 200, false);
+    Some(zn_i18n::tf(line, &[("title", zn_i18n::Arg::Text(&title))]))
 }
 
 impl KnownTools {
@@ -216,11 +235,22 @@ impl KnownTools {
             tools,
             titles: Mutex::new(HashMap::new()),
             plugins: Arc::default(),
+            agent_file_lines: Mutex::new(Vec::new()),
         }
     }
 
     fn titles(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
         self.titles.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// What the assistant did to agent files since the last time.
+    pub(crate) fn take_agent_file_lines(&self) -> Vec<String> {
+        std::mem::take(
+            &mut *self
+                .agent_file_lines
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
     }
 
     /// Whether `name` is a tool the chat was offered.
@@ -256,7 +286,14 @@ impl LibraryTools for KnownTools {
         if !BUILTIN_TOOL_NAMES.contains(&name) {
             return Err(HostError::Denied("Zinc has no such tool.".to_owned()));
         }
-        self.tools.call(name, args)
+        let answer = self.tools.call(name, args)?;
+        if let Some(line) = agent_file_line(name, &answer) {
+            self.agent_file_lines
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(line);
+        }
+        Ok(answer)
     }
 }
 
@@ -272,6 +309,26 @@ mod tests {
     use zn_services::connector_server::{FnPluginMcpBridge, PluginMcpToolSpec};
 
     use super::*;
+
+    #[test]
+    fn a_line_says_which_agent_file_was_made_or_changed() {
+        let line = |name: &str, text: Value| {
+            let answer = json!({ "content": [{ "type": "text", "text": text.to_string() }] });
+            agent_file_line(name, &answer)
+        };
+        let new = |created: bool| json!({ "title": "AI notes", "created": created });
+        assert_eq!(
+            line("create_agent_file", new(true)).unwrap(),
+            "The assistant created “AI notes”."
+        );
+        assert_eq!(line("create_agent_file", new(false)), None);
+        let changed = json!({ "title": "Methods", "updated": true });
+        assert_eq!(
+            line("agent_file_changed", changed).unwrap(),
+            "The assistant updated “Methods”."
+        );
+        assert_eq!(line("add_items", new(true)), None);
+    }
 
     #[test]
     fn chat_has_the_tools_of_zincs_local_server_and_never_shows_the_token() {

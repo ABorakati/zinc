@@ -669,6 +669,11 @@ pub trait HostReadPort: Send + Sync {
         Err(HostError::Unavailable("Zinc cannot read aloud here.".to_owned()))
     }
 
+    /// Whether the agent file `_file` would be new in this collection or on this paper, and in a group library.
+    fn is_new_agent_file_in_group(&self, _place: String, _file: String) -> Result<bool, HostError> {
+        Ok(false)
+    }
+
     /// Execute a validated scoped read request and return a positive typed projection.
     fn execute_read(&self, req: &ScopedReadRequest) -> Result<HostReadOutput, HostError>;
 

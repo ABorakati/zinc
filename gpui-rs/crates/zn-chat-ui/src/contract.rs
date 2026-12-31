@@ -1010,6 +1010,9 @@ pub struct PendingPermissionRequest {
     pub request_id: u64,
     pub tool_call_id: String,
     pub title: String,
+    /// What the user should know before the answer.
+    #[serde(default)]
+    pub note: Option<String>,
     /// The assistant's own choices, in its order.
     pub options: Vec<PermissionChoiceView>,
 }

@@ -828,6 +828,12 @@ impl AttachmentPreviews {
         !self.pending.contains(att_key) && (!self.entries.contains_key(att_key) || self.recheck.contains(att_key))
     }
 
+    /// Look at the files without a preview again: only their size is shown, and it may have changed.
+    pub(crate) fn recheck_cards(&mut self) {
+        let cards = self.entries.iter().filter(|(_, state)| matches!(state, PreviewState::Card { .. }));
+        self.recheck.extend(cards.map(|(key, _)| key.clone()));
+    }
+
     /// Called when another item is selected: forget "not found" answers (the file may be back
     /// by the time the item is shown again), look at the other files again when they are shown (they
     /// may be gone or replaced by then), keep the cache small, route any evicted page bitmaps

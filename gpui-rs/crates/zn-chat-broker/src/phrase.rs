@@ -45,6 +45,9 @@ pub enum Phrase {
     AsksAgain(u32),
     Place(SpeechFrom),
     ProviderCharges,
+    Group,
+    /// Everyone in the group gets the file that the assistant makes.
+    EveryoneInGroup,
     /// Whether a plugin's tool may run once.
     RunPluginTool,
     Plugin,

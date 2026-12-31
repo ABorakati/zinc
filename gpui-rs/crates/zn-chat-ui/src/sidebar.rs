@@ -5074,6 +5074,13 @@ impl ChatSidebarView {
                                     )),
                             ),
                     )
+                    .children(req.note.as_ref().map(|note| {
+                        div()
+                            .debug_selector(|| "permission-note".into())
+                            .text_size(theme.text_size(TextSize::Xs))
+                            .text_color(colors.fg)
+                            .child(note.clone())
+                    }))
                     .child(choices),
             );
         }

@@ -2,10 +2,51 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::files::storage::path_basename;
 use zn_base::error::{CoreError, CoreResult};
-use zn_base::traits::{FsBackend, SqlBackend, SqlValue};
+use zn_base::traits::{FsBackend, SqlBackend, SqlRow, SqlValue};
 
 pub const RELATIVE_PREFIX: &str = "attachments:";
+
+/// The name of an attachment's file, for queries with `items i` and `attachments a`. See [`row_file_name`].
+pub const FILE_NAME_COLUMN: &str = "coalesce(json_extract(i.data, '$.filename'), a.path) AS file_name";
+
+/// The file name in a row with [`FILE_NAME_COLUMN`].
+pub fn row_file_name(row: &SqlRow) -> &str {
+    path_basename(row.get_str("file_name").unwrap_or_default())
+}
+
+/// Whether a file name is that of a file in which assistants keep their notes: `AGENTS.md` or `AGENTS-<name>.md`.
+pub fn is_agent_file(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name == "agents.md" || (name.starts_with("agents-") && name.ends_with(".md"))
+}
+
+pub fn agent_file_name(name: Option<&str>) -> String {
+    name.map_or("AGENTS.md".to_owned(), |name| format!("AGENTS-{name}.md"))
+}
+
+/// Whether `place`, a collection or a paper, is in a group library and has no agent file with the name `file`.
+pub fn is_new_agent_file_in_group(db: &dyn SqlBackend, place: &str, file: &str) -> CoreResult<bool> {
+    let place = [SqlValue::Text(place.to_owned())];
+    let group = db.query_rows(
+        "SELECT 1 FROM libraries WHERE type = 'group' AND id IN (
+             SELECT library_id FROM items WHERE key = ?1 UNION ALL SELECT library_id FROM collections WHERE key = ?1)",
+        &place,
+    )?;
+    if group.is_empty() {
+        return Ok(false);
+    }
+    let files = db.query_rows(
+        &format!(
+            "SELECT {FILE_NAME_COLUMN} FROM items i JOIN attachments a ON a.item_key = i.key
+             WHERE i.deleted = 0 AND (i.parent_key = ?1 OR (i.parent_key IS NULL
+                 AND i.key IN (SELECT item_key FROM collection_items WHERE collection_key = ?1)))"
+        ),
+        &place,
+    )?;
+    Ok(!files.iter().any(|row| row_file_name(row).eq_ignore_ascii_case(file)))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttachmentRow {
@@ -261,6 +302,27 @@ mod tests {
             pick_primary(&[("A1", Some("text/plain"))]),
             None
         );
+    }
+
+    #[test]
+    fn an_agent_file_is_new_until_the_place_in_the_group_has_it() {
+        assert_eq!(agent_file_name(None), "AGENTS.md");
+        assert_eq!(agent_file_name(Some("methods")), "AGENTS-methods.md");
+
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        db.execute_batch(
+            "INSERT INTO libraries(id, type, group_id, name) VALUES(2, 'group', 7, 'Ours');
+             INSERT INTO items(key, item_type, parent_key, title, data, date_added, date_modified, library_id)
+             VALUES('PAPERAA1', 'journalArticle', NULL, 'Mine', '{}', '2026-01-01', '2026-01-01', 1),
+                   ('PAPERAA2', 'journalArticle', NULL, 'Ours', '{}', '2026-01-01', '2026-01-01', 2),
+                   ('NOTESAA2', 'attachment', 'PAPERAA2', 'AI notes', '{}', '2026-01-01', '2026-01-01', 2);
+             INSERT INTO attachments(item_key, link_mode, path) VALUES('NOTESAA2', 'imported_file', 'AGENTS.md');",
+        )
+        .unwrap();
+        let is_new = |place: &str, file: &str| is_new_agent_file_in_group(&db, place, file).unwrap();
+        assert!(!is_new("PAPERAA2", "AGENTS.md"), "it is there");
+        assert!(is_new("PAPERAA2", "AGENTS-methods.md"));
+        assert!(!is_new("PAPERAA1", "AGENTS.md"), "not in a group");
     }
 
     #[test]

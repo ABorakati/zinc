@@ -1244,7 +1244,14 @@ impl ChatBroker {
         let Some(def) = find(&known).or_else(|| find(&self.fetch_library_defs()?)) else {
             return Ok(None);
         };
-        if !library_tools::needs_approval(&def, args) {
+        let read_only = scope.library_access != LibraryAccess::AskBeforeChanges;
+        // Everyone in a group gets the file, so the user decides. Also when Zinc cannot find out.
+        let shared = library_tools::agent_file_to_create(name, args)
+            .is_some_and(|(place, file)| self.read_port.is_new_agent_file_in_group(place, file).unwrap_or(true));
+        if !library_tools::needs_approval(&def, args)
+            && !shared
+            && !(read_only && matches!(name, "create_agent_file" | "agent_file_changed"))
+        {
             let mut result = tools
                 .call(name, args)
                 .unwrap_or_else(|e| text_result(&library_tools::host_message(&e), true));
@@ -1253,7 +1260,7 @@ impl ChatBroker {
             }
             return Ok(Some(result));
         }
-        if scope.library_access != LibraryAccess::AskBeforeChanges {
+        if read_only {
             return Ok(Some(text_result(
                 "The user set this conversation to read only, so nothing was changed.",
                 true,
@@ -1264,12 +1271,16 @@ impl ChatBroker {
             .read_port
             .names(library_tools::keys_in(args))
             .unwrap_or_default();
+        let mut details = library_tools::details(&def, args, &names);
+        if shared {
+            library_tools::describe_shared_file(&mut details);
+        }
         let id = self.changes.add(
             session_id,
             name,
             args.clone(),
             library_tools::title(&def, args),
-            library_tools::details(&def, args, &names),
+            details,
             library_tools::is_destructive(&def, args),
         )?;
         self.changes.result(session_id, &id, wait).map(Some)

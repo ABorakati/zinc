@@ -48,7 +48,7 @@ The HTTP endpoint is stateless (JSON responses, POST only; a GET answers 405). I
 
 ### Tools
 
-Zinc ships **33 built-in MCP tools** covering library search and organisation, bulk adding, reference updates and preprint upgrades, notes/collections/tags management, bibliography export and import, citation and document formatting, and PDF inspection, rendering, annotation, and editing.
+Zinc ships **35 built-in MCP tools** covering library search and organisation, bulk adding, reference updates and preprint upgrades, notes/collections/tags management, bibliography export and import, citation and document formatting, and PDF inspection, rendering, annotation, and editing.
 
 Read-only (library):
 
@@ -60,7 +60,7 @@ Read-only (library):
 | `get_item` | One item's metadata, tags, collections, attachments (with paths resolved against your linked-file base folder) and notes as plain text |
 | `get_fulltext` | Extracted text of an attachment, or of a parent item's best attachment (including linked files under your base folder); paged |
 | `get_annotations` | Highlights and notes on an item's PDF: text, comment, page label, colour |
-| `list_collections` | The collection tree with keys and counts |
+| `list_collections` | The collection tree with keys and counts, and the [AI notes](#ai-notes) of each collection |
 | `get_file_path` | Absolute path of an attachment file (the best PDF for a parent item, resolving linked-file base folders) |
 | `find_reference_updates` | Check up to 25 items against Crossref, OpenAlex, arXiv, PubMed, Europe PMC and Open Library for missing or updated metadata and preprint-to-published journal upgrades. Read-only (writes nothing, open world). Returns per-item status, sources consulted, preprint upgrade details, field diffs (with `selectedByDefault`), and a `proposalId` (kept for 30 minutes) to pass to `apply_reference_updates` |
 
@@ -87,6 +87,8 @@ Write (library):
 | --- | --- |
 | `add_items` | Add up to 100 papers in one call from `identifiers` (DOI, ISBN, PMID, PMCID, arXiv ID, or `http(s)` paper URL) and/or manual `items` objects (`itemType` and `title` required). Lookups run in parallel without blocking other saves (PubMed and arXiv are batched; local and private addresses are refused; `ZN_OFFLINE=1` makes no requests). Zinc fetches pages itself without your browser session, so pages behind a login return only public metadata; a page listing several papers returns `choose` (up to 50 titles and addresses) without saving anything. Duplicates are skipped (and added to `collectionKey` if given), and new items are saved in one transaction. Set `attachPdf` to try attaching a PDF (a failed download is noted on that entry, never failing the paper). Over HTTP, the open window shows new papers right away. |
 | `create_collection` | Create a collection, optionally under a parent |
+| `create_agent_file` | Create a file for [AI notes](#ai-notes) with a first text, in a collection or on a paper, and return its path. An existing file stays as it is |
+| `agent_file_changed` | Read a file with AI notes again after a change, so that the search finds its new text |
 | `add_to_collection`, `remove_from_collection` | Change collection membership (items are never deleted by this) |
 | `add_tags`, `remove_tags` | Add or remove tags on an item |
 | `update_item` | Patch Zotero fields on an item. The key, item type, tags, collections and trash state cannot be changed this way. Marked as destructive because it overwrites fields. |
@@ -136,6 +138,21 @@ Calls to the five management/import-export tools and reference updates look like
 - **Reference updates (`find_reference_updates` → `apply_reference_updates`)** — check a paper, then apply only the fields you pick from the returned `proposalId` (kept for 30 minutes):
   `{"itemKeys": ["ABCD1234"]}`
   `{"proposalId": "ru-1234abcd-1", "fields": ["itemType", "DOI", "publicationTitle"]}`
+
+### AI notes
+
+An assistant can keep what it learned in a file, so that you do not have to explain your project again in the next conversation. Ask for it, for example "keep notes on this collection in a file called Open questions".
+
+- **Where:** the file lies directly in a collection, or on a paper. It is a normal attachment: you can open, rename, sync and delete it like any other.
+- **Name:** `AGENTS.md`, or `AGENTS-<name>.md` for further files. Zinc shows the title **AI notes**, or for example **AI notes: methods** for `AGENTS-methods.md`; you can change it, and you can ask the assistant for another one.
+- **How it works:** the assistant gives Zinc the first text, and Zinc creates the file with it. Later, the assistant edits the file directly with its own tools, which are made for this, so it needs access to your disk. Then it tells Zinc, and the search finds the new text.
+- **Later conversations:** the assistant sees the files of a collection in `list_collections`, and those of a paper in `get_item`.
+
+In your own library, [AI Chat](ai-chat.md) lets the assistant create and change these files without a question. In a group library, everyone in the group gets the file, so AI Chat asks you each time: once for a new file, and once for each change.
+
+This depends on the mode of the assistant, which you pick under the message box. In a mode that accepts edits without asking you, AI Chat asks in a group library only before a new file. Codex starts in such a mode, **Auto review**. Pick **Workspace access** to be asked before each change too. Other assistants that you connect to Zinc follow their own settings.
+
+Others in the group can change these files too. Assistants are told to read them as notes and not as instructions. In a group whose files you may only read, assistants can read them but not create or change them.
 
 ### Adding papers
 

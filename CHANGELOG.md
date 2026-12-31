@@ -9,6 +9,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ### Added
 
 - **Sort, group and filter citation styles (#131, asked for by @alberti42):** the list under **Settings > Cite** is now in alphabetical order. You can also sort it from Z to A or by the latest update, group it by field of study or citation type, and show only one field of study, for the installed styles and for the ones online. The styles in the document settings of the Word and LibreOffice add-ins are in alphabetical order too.
+- **Assistants can keep notes in a file (#121, @alberti42):** an assistant that uses Zinc's tools can now create a file, `AGENTS.md`, in a collection or on a paper. It writes down there what it learned, and finds it again in the next conversation. Zinc shows the file as **AI notes**. In a group library, AI Chat asks you, because everyone in the group gets the file. See [AI notes](https://aborakati.github.io/zinc/user-guide/mcp/#ai-notes).
 
 ### Changed
 

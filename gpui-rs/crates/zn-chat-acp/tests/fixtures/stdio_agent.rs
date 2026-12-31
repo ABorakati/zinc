@@ -568,14 +568,14 @@ fn main() {
                         continue;
                     }
                     if let Some(rest) = prompt_text.strip_prefix("ask-perm:") {
-                        let (title, kind, name) = if let Some(spec) = rest.strip_prefix("struct|") {
-                            let mut parts = spec.splitn(3, '|');
+                        let (title, kind, name, path) = if let Some(spec) = rest.strip_prefix("struct|") {
+                            let mut parts = spec.splitn(4, '|');
                             let t = parts.next().unwrap_or("");
                             let k = parts.next().unwrap_or("other");
                             let n = parts.next().unwrap_or("");
-                            (t, Some(k), if n.is_empty() { None } else { Some(n) })
+                            (t, Some(k), if n.is_empty() { None } else { Some(n) }, parts.next())
                         } else {
-                            (rest, None, None)
+                            (rest, None, None, None)
                         };
                         let perm_id = 9001;
                         let mut tool_call = json!({
@@ -588,6 +588,9 @@ fn main() {
                         if let Some(n) = name {
                             tool_call["name"] = json!(n);
                         }
+                        if let Some(p) = path {
+                            tool_call["locations"] = json!([{ "path": p }]);
+                        }
                         write_json(
                             &mut out,
                             &json!({
@@ -599,6 +602,7 @@ fn main() {
                                     "toolCall": tool_call,
                                     "options": [
                                         { "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" },
+                                        { "optionId": "allow_always", "name": "Always allow", "kind": "allow_always" },
                                         { "optionId": "reject_once", "name": "Reject", "kind": "reject_once" }
                                     ]
                                 }

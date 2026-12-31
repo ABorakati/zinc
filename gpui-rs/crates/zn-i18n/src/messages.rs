@@ -3732,6 +3732,9 @@ define_messages! {
     ChatToolSuggestedHighlight => { key: "chat.tool.suggested_highlight", en: "Suggested highlight" },
     ChatToolSuggestingHighlight => { key: "chat.tool.suggesting_highlight", en: "Suggesting highlight" },
     ChatToolSuggestedNote => { key: "chat.tool.suggested_note", en: "Suggested note" },
+    ChatSharedFilesNote => { key: "chat.perm.shared_files_note", en: "{files}: Everyone in the group will see this file.", args: ["files"], security: Critical },
+    ChatAgentFileCreated => { key: "chat.agent_file.created", en: "The assistant created “{title}”.", args: ["title"] },
+    ChatAgentFileUpdated => { key: "chat.agent_file.updated", en: "The assistant updated “{title}”.", args: ["title"] },
     ChatToolSuggestingNote => { key: "chat.tool.suggesting_note", en: "Suggesting note" },
     ChatToolUsedOwnFiles => { key: "chat.tool.used_own_files", en: "Used its own files" },
     ReaderPdfOnlyTitle => { key: "reader.pdf_only.title", en: "{action} works only with PDF files", args: ["action"] },
@@ -4720,6 +4723,7 @@ define_messages! {
     AskRestoreItem => { key: "ask.tool.restore_item", en: "Restore item", security: Critical },
     AskScanCitations => { key: "ask.tool.scan_document_citations", en: "Scan document citations", security: Critical },
     AskAnnotatePdf => { key: "ask.tool.pdf_annotate", en: "Annotate PDF", security: Critical },
+    AskCreateAiNotes => { key: "ask.tool.create_agent_file", en: "Create AI notes", security: Critical },
     AskEditPdf => { key: "ask.tool.pdf_edit", en: "Edit PDF", security: Critical },
     AskManageNotes => { key: "ask.tool.manage_notes", en: "Manage notes", security: Critical },
     AskManageCollections => { key: "ask.tool.manage_collections", en: "Manage collections", security: Critical },
@@ -4829,6 +4833,8 @@ define_messages! {
     AskPlaceLine => { key: "ask.place.line", en: "line {line}", args: ["line"], security: Critical },
     AskPlaceLines => { key: "ask.place.lines", en: "lines {first}–{last}", args: ["first", "last"], security: Critical },
     AskPlaceParagraph => { key: "ask.place.paragraph", en: "the {name}", args: ["name"], security: Critical },
+    AskGroup => { key: "ask.group", en: "Group", security: Critical },
+    AskEveryoneInGroup => { key: "ask.everyone_in_group", en: "Everyone in the group will see this file.", security: Critical },
     AskProviderCharges => { key: "ask.provider_charges", en: "The text is sent to the voice's provider, which may charge for it.", security: Critical },
 }
 

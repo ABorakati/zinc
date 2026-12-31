@@ -3442,6 +3442,7 @@ fn a_permission_card_offers_every_choice_by_its_name(cx: &mut TestAppContext) {
             request_id: 4,
             tool_call_id: "tc".into(),
             title: "Ready to code?".into(),
+            note: Some("Everyone in the group will see this file.".into()),
             options: vec![
                 choice("auto", PermissionChoiceKind::Allow),
                 choice("ask", PermissionChoiceKind::Allow),
@@ -3451,7 +3452,7 @@ fn a_permission_card_offers_every_choice_by_its_name(cx: &mut TestAppContext) {
         ..connected_snapshot(Some("claude-code"))
     };
     let (cx, view, _) = open_hosted(cx, snapshot);
-    for selector in ["permission-option-0", "permission-option-2"] {
+    for selector in ["permission-note", "permission-option-0", "permission-option-2"] {
         assert!(cx.debug_bounds(selector).is_some(), "{selector}");
     }
     let chosen = |cx: &mut VisualTestContext| -> Vec<_> {

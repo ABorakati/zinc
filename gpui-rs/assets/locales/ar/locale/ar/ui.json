@@ -5303,11 +5303,17 @@
     "ask.place.line": "السطر {line}",
     "ask.place.lines": "الأسطر {first}–{last}",
     "ask.place.paragraph": "فقرة «{name}»",
+    "ask.tool.create_agent_file": "إنشاء ملاحظات الذكاء الاصطناعي",
+    "ask.group": "المجموعة",
+    "ask.everyone_in_group": "سيرى كل من في المجموعة هذا الملف.",
     "ask.provider_charges": "يُرسَل النص إلى مزوّد الصوت، وقد يتقاضى مقابلًا على ذلك.",
     "list.child.main_file": "الملف الرئيسي",
     "list.child.main_label": "رئيسي",
     "card.child_order": "ملفات الورقة وملاحظاتها",
     "card.child_order.date": "حسب التاريخ",
-    "card.child_order.title": "حسب العنوان"
+    "card.child_order.title": "حسب العنوان",
+    "chat.perm.shared_files_note": "{files}: سيرى كل من في المجموعة هذا الملف.",
+    "chat.agent_file.created": "أنشأ المساعد «{title}».",
+    "chat.agent_file.updated": "حدّث المساعد «{title}»."
   }
 }
