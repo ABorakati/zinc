@@ -8304,6 +8304,12 @@ impl ReaderView {
         .detach();
     }
 
+    /// Whether the current page is drawn at full resolution. Until then, its thumbnail can stand in for it.
+    pub fn shows_page(&self) -> bool {
+        let page = self.raw_page_index(self.current_page);
+        self.rendered_pages.keys().any(|key| key.page == page)
+    }
+
     fn cached_page(&self, raw_page: usize, render_scale: f32) -> Option<Arc<RenderImage>> {
         let rot = self.effective_page_rotation(raw_page);
         let exact = RenderKey {

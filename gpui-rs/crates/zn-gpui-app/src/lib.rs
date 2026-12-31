@@ -25,6 +25,8 @@ pub mod prompt_window;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod link_inbox;
 #[cfg(not(target_arch = "wasm32"))]
+mod scripted;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod single_instance;
 #[cfg(not(target_arch = "wasm32"))]
 mod stall_monitor;

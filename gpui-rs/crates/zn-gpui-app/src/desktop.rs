@@ -2081,6 +2081,8 @@ struct StartupLaunchContext {
     first_picture_drawn: Option<extern "C" fn()>,
     /// `zinc://` links to open: the one Zinc was started with, and those macOS sends later.
     links: std::sync::Arc<LinkInbox>,
+    /// `zinc-bench` presses the keys, see [`crate::scripted`].
+    scripted: bool,
 }
 
 /// Logs how long ago the user started Zinc. Unlike the other marks, this counts loading the program.
@@ -2219,6 +2221,7 @@ fn finish_startup_with_state(
         source_app,
         first_picture_drawn,
         links,
+        scripted,
     } = ctx;
 
     // Register only the bundled fonts needed for the active UI font choice + heading
@@ -2784,6 +2787,7 @@ fn finish_startup_with_state(
             let app_entity_poll = window
                 .update(cx, |_view, _window, cx| cx.entity())
                 .expect("ZincApp entity available");
+            let scripted_app = app_entity_poll.clone();
             // Mount the docked right-edge citation handle on initial startup when enabled.
             {
                 let _span = telemetry::TraceSpan::start("edge_cite_init", "")
@@ -2940,6 +2944,9 @@ fn finish_startup_with_state(
                 eprintln!("[zinc-gpui] warm open ready in {warm_ms}ms");
                 log::info!("[zinc-gpui] warm open ready in {warm_ms}ms");
                 telemetry::trace_mark("warm_open_ready", &format!("{warm_ms}ms"));
+            }
+            if scripted {
+                crate::scripted::start(window.into(), scripted_app, app_state, cx);
             }
             on_first_window(cx);
         },
@@ -3113,6 +3120,7 @@ pub fn run(first_picture_drawn: Option<extern "C" fn()>) {
     } else {
         resolve_default_db_path(launch.db_path.clone(), launch.demo)
     };
+    let scripted = crate::scripted::requested(resolved_db_path.as_deref());
 
     // One main window per library. A second start raises the first one and ends here, before it
     // touches the log or the crash marker the running app owns.
@@ -3296,6 +3304,7 @@ pub fn run(first_picture_drawn: Option<extern "C" fn()>) {
                 source_app,
                 first_picture_drawn,
                 links,
+                scripted,
             };
             let library = StartupLibrary {
                 resolved_db_path,

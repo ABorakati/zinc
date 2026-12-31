@@ -806,6 +806,19 @@ impl ItemPaneView {
         cx.notify();
     }
 
+    /// Whether the pane was drawn with this item and the preview of its PDF at the top.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn shows_preview_of(&self, item_key: &str, cx: &gpui::App) -> bool {
+        self.last_item_key.as_deref() == Some(item_key)
+            && !self.behind_selection
+            && self.drawn_since_wait
+            && self.state.read(cx).selected_detail.as_ref().is_some_and(|detail| {
+                previews::header_preview_attachment(detail)
+                    .is_some_and(|att| self.attachment_previews.header_page_image(&att.key, 0).is_some())
+                    && self.header_preview_is_there(detail, cx)
+            })
+    }
+
     /// A part of the preview arrived: draw the pane, unless it waits for the rest. While the selection moves on
     /// quickly, it can be the preview of an earlier item: the pane is drawn when the selection stops.
     #[cfg(not(target_arch = "wasm32"))]

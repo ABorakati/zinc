@@ -1381,7 +1381,7 @@ impl ZincApp {
         &self.settings_view
     }
 
-    /// Test hook: active PDF [`ReaderView`], if a PDF tab is currently selected.
+    /// The PDF on screen, for tests and [`crate::scripted`].
     #[doc(hidden)]
     pub fn active_reader_for_test(&self, cx: &App) -> Option<Entity<ReaderView>> {
         match &self.state.read(cx).active_tab {
@@ -5698,6 +5698,22 @@ impl ZincApp {
         for note in self.note_tab_views.values() {
             note.update(cx, |note, cx| note.flush_pending(cx));
         }
+    }
+
+    /// Gives the keys to the list of papers, as a click on it does.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn focus_list(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.items_pane.read(cx).focus_handle(cx), cx);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn list_has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.items_pane.read(cx).focus_handle(cx).is_focused(window)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn startup_error(&self) -> Option<&StartupError> {
+        self.startup_error.as_ref()
     }
 
     /// Say why no library is shown, until the person chooses one.
