@@ -761,7 +761,7 @@ impl OverlayHostView {
         }
         if let Some(href) = safe_url {
             card = card.child(
-                div().flex().justify_end().child(
+                div().flex().flex_wrap().justify_end().child(
                     button(
                         SharedString::from(format!("pdlg-embed-open-{nid}")),
                         zn_ui_theme::tr(zn_i18n::MsgId::PluginViewOpenInTab),

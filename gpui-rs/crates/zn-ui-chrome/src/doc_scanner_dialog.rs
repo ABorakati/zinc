@@ -1022,6 +1022,7 @@ impl Render for DocumentScannerDialog {
         let mut actions = div()
             .flex()
             .items_center()
+            .flex_wrap()
             .justify_end()
             .gap(px(8.))
             .pt(px(4.))

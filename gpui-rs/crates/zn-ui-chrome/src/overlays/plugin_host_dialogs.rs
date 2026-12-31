@@ -2282,7 +2282,7 @@ impl PluginHostDialogs {
                 .text_color(theme.muted_foreground)
                 .child(text)
         };
-        let actions = || div().flex().justify_end().gap(px(8.));
+        let actions = || div().flex().flex_wrap().justify_end().gap(px(8.));
         let mut body = div().flex().flex_col().gap(px(12.)).w_full();
         let (card_role, card_label) = match self.surface.request.as_ref() {
             Some(action) => question_a11y_role_and_label(action),

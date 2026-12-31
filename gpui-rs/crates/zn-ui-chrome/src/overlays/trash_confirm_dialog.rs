@@ -35,6 +35,7 @@ impl OverlayHostView {
                     .flex()
                     .flex_row_dir(theme.dir)
                     .items_center()
+                    .flex_wrap()
                     .justify_end()
                     .gap(px(8.))
                     .child(

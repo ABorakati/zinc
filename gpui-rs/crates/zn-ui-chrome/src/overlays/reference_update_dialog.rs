@@ -92,7 +92,7 @@ impl OverlayHostView {
                 .child(dialog_title(zn_ui_theme::tr(zn_i18n::MsgId::ChromeRefUpdateTitle).as_ref(), theme))
                 .child(dialog_description(zn_ui_theme::tr(zn_i18n::MsgId::ChromeRefUpdateNoActive).as_ref(), theme))
                 .child(
-                    div().flex().justify_end().child(
+                    div().flex().flex_wrap().justify_end().child(
                         button(
                             "ref-updates-empty-close",
                             zn_ui_theme::tr(zn_i18n::MsgId::CommonClose),
@@ -435,6 +435,7 @@ impl OverlayHostView {
             div()
                 .flex()
                 .items_center()
+                .flex_wrap()
                 .justify_between()
                 .gap(px(8.))
                 .child(

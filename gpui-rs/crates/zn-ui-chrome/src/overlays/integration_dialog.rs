@@ -4396,6 +4396,7 @@ impl IntegrationDialogView {
                     })
                     .flex()
                     .items_center()
+                    .flex_wrap()
                     .justify_end()
                     .gap(px(8.))
                     .child(
@@ -4572,6 +4573,7 @@ impl IntegrationDialogView {
                 })
                 .flex()
                 .items_center()
+                .flex_wrap()
                 .justify_end()
                 .gap(px(8.))
                 .child(
@@ -4627,6 +4629,7 @@ impl IntegrationDialogView {
                     .mt(px(4.))
                     .flex()
                     .items_center()
+                    .flex_wrap()
                     .justify_end()
                     .child(
                         button(

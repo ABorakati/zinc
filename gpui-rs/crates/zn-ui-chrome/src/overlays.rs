@@ -2806,6 +2806,7 @@ impl OverlayHostView {
                 .flex()
                 .flex_row_dir(theme.dir)
                 .items_center()
+                .flex_wrap()
                 .justify_end()
                 .gap(px(8.))
                 .child(
@@ -2932,6 +2933,7 @@ impl OverlayHostView {
                     .mt(px(4.))
                     .flex()
                     .items_center()
+                    .flex_wrap()
                     .justify_end()
                     .gap(px(8.))
                     .child(
@@ -3524,6 +3526,7 @@ impl OverlayHostView {
                             .mt(px(4.))
                             .flex()
                             .items_center()
+                            .flex_wrap()
                             .justify_end()
                             .gap(px(8.))
                             .child(
@@ -3598,6 +3601,7 @@ impl OverlayHostView {
                     .flex()
                     .flex_row_dir(theme.dir)
                     .items_center()
+                    .flex_wrap()
                     .justify_end()
                     .gap(px(8.))
                     .child(
@@ -3649,6 +3653,7 @@ impl OverlayHostView {
                     .flex()
                     .flex_row_dir(theme.dir)
                     .items_center()
+                    .flex_wrap()
                     .justify_end()
                     .gap(px(8.))
                     .child(
@@ -4007,6 +4012,7 @@ impl OverlayHostView {
                     .mt(px(4.))
                     .flex_row_dir(theme.dir)
                     .items_center()
+                    .flex_wrap()
                     .justify_end()
                     .gap(px(8.))
                     .child(
@@ -4217,6 +4223,7 @@ impl OverlayHostView {
                     .mt(px(4.))
                     .flex()
                     .items_center()
+                    .flex_wrap()
                     .justify_end()
                     .gap(px(8.))
                     .child(
@@ -4371,6 +4378,7 @@ impl OverlayHostView {
                     .mt(px(4.))
                     .flex()
                     .items_center()
+                    .flex_wrap()
                     .justify_end()
                     .gap(px(8.))
                     .child(
@@ -4795,6 +4803,7 @@ impl OverlayHostView {
                 div()
                     .mt(px(4.))
                     .flex()
+                    .flex_wrap()
                     .justify_end()
                     .child(
                         button(
@@ -4892,6 +4901,7 @@ impl OverlayHostView {
                     .mt(px(4.))
                     .flex()
                     .items_center()
+                    .flex_wrap()
                     .justify_end()
                     .gap(px(8.))
                     .child(
@@ -5025,6 +5035,7 @@ impl OverlayHostView {
                 div()
                     .mt(px(4.))
                     .flex()
+                    .flex_wrap()
                     .justify_end()
                     .child(
                         button(
@@ -5215,6 +5226,7 @@ impl OverlayHostView {
                     .mt(px(4.))
                     .flex()
                     .items_center()
+                    .flex_wrap()
                     .justify_between()
                     .gap(px(8.))
                     .child(
@@ -5766,6 +5778,7 @@ impl OverlayHostView {
                     .mt(px(4.))
                     .flex()
                     .items_center()
+                    .flex_wrap()
                     .justify_between()
                     .gap(px(8.))
                     .child(
@@ -5869,6 +5882,7 @@ impl OverlayHostView {
                 div()
                     .mt(px(4.))
                     .flex()
+                    .flex_wrap()
                     .justify_end()
                     .child(
                         button(
@@ -6516,6 +6530,7 @@ impl OverlayHostView {
                 .mt(px(4.))
                 .flex()
                 .items_center()
+                .flex_wrap()
                 .justify_end()
                 .child(
                     button(
@@ -6724,6 +6739,7 @@ impl OverlayHostView {
                     .mt(px(4.))
                     .flex()
                     .items_center()
+                    .flex_wrap()
                     .justify_end()
                     .gap(px(8.))
                     .child(

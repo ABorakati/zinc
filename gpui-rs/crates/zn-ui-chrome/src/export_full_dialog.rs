@@ -572,6 +572,7 @@ impl Render for ExportFullDialog {
                     .mt(px(4.))
                     .flex()
                     .items_center()
+                    .flex_wrap()
                     .justify_end()
                     .gap(px(8.))
                     .child(

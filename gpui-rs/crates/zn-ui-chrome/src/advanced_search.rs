@@ -3110,7 +3110,6 @@ pub fn render(
                 .flex_col()
                 .gap(px(6.))
                 .flex_1()
-                .min_w_0()
                 .child(toggle_row(
                     "ss-opt-parents",
                     zn_ui_theme::tr(zn_i18n::MsgId::AdvSearchOptParents),
@@ -3173,8 +3172,9 @@ pub fn render(
     let show_name = st.show_name_field();
     let has_active_adv = state.read(cx).active_advanced_search.is_some();
 
-    let mut left_btns = div()
+    let add_btns = div()
         .flex()
+        .flex_wrap()
         .items_center()
         .gap(px(6.))
         .child(
@@ -3206,6 +3206,7 @@ pub fn render(
             })),
         );
 
+    let mut left_btns = div().flex().items_center().gap(px(6.));
     if is_edit {
         left_btns = left_btns.child(
             button(
@@ -3213,7 +3214,7 @@ pub fn render(
                 zn_ui_theme::tr(zn_i18n::MsgId::CommonSearch),
                 Some("search"),
                 ButtonVariant::Outline,
-                28.,
+                30.,
                 theme,
             )
             .debug_selector(|| "dialog-ss-run".into())
@@ -3228,7 +3229,7 @@ pub fn render(
                 zn_ui_theme::tr(zn_i18n::MsgId::CommonReset),
                 Some("rotate-ccw"),
                 ButtonVariant::Outline,
-                28.,
+                30.,
                 theme,
             )
             .debug_selector(|| "dialog-ss-reset".into())
@@ -3244,15 +3245,17 @@ pub fn render(
         );
     }
 
+    // The buttons that end the dialog go to a second line when they do not all fit in one.
     let mut footer = div()
         .mt(px(4.))
         .flex()
+        .flex_wrap()
         .items_center()
         .justify_between()
         .gap(px(8.))
         .child(left_btns);
 
-    let mut right_btns = div().flex().items_center().gap(px(8.)).child(
+    let mut right_btns = div().flex().flex_wrap().flex_grow(1.).justify_end().items_center().gap(px(8.)).child(
         button(
             "dialog-ss-cancel",
             zn_ui_theme::tr(zn_i18n::MsgId::CommonCancel),
@@ -3416,6 +3419,7 @@ pub fn render(
         .child(level_bar)
         .child(match_row)
         .child(rows_list)
+        .child(add_btns)
         .child(options_block)
         .child(results)
         .child(footer)
