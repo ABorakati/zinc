@@ -10,6 +10,10 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 - **Less memory:** Zinc keeps the previews it prepared in much less memory, and reserves less for drawing PDFs. On Linux it also returns memory that it no longer needs. Previews appear as quickly as before.
 
+### Fixed
+
+- **Folded sections stay folded (@alberti42):** **Saved Searches** and **Group Libraries** in the sidebar were open again after each start. Zinc now remembers them, as it does for the other sections.
+
 ## [0.9.7] - 2026-12-30
 
 ### Added

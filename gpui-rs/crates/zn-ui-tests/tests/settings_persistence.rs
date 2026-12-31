@@ -156,6 +156,8 @@ fn a_preferences_file_from_an_older_version_keeps_the_old_behaviour(cx: &mut Tes
                 "show_menubar",
                 "library_section_open",
                 "collections_section_open",
+                "searches_section_open",
+                "groups_section_open",
                 "tags_section_open",
                 "show_auto_tags",
                 "reader_default_zoom",
@@ -180,6 +182,7 @@ fn a_preferences_file_from_an_older_version_keeps_the_old_behaviour(cx: &mut Tes
             assert!(s.auto_attach_pdfs && s.auto_tag);
             assert!(s.openurl_resolver.is_empty());
             assert!(s.library_section_open && s.collections_section_open && s.show_auto_tags);
+            assert!(s.searches_section_open && s.groups_section_open);
             assert!(!s.show_menubar);
         },
     );

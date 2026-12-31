@@ -286,6 +286,8 @@ impl AppState {
                 custom_titlebar: self.custom_titlebar,
                 library_section_open: self.library_section_open,
                 collections_section_open: self.collections_section_open,
+                searches_section_open: self.searches_section_open,
+                groups_section_open: self.groups_section_open,
                 tags_section_open: self.tags_section_open,
                 show_auto_tags: self.show_auto_tags,
                 elastic_scrolling: self.elastic_scrolling,

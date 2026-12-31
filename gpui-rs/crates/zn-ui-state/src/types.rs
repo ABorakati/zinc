@@ -1463,6 +1463,10 @@ pub struct PersistedPrefs {
     #[serde(default = "default_true")]
     pub collections_section_open: bool,
     #[serde(default = "default_true")]
+    pub searches_section_open: bool,
+    #[serde(default = "default_true")]
+    pub groups_section_open: bool,
+    #[serde(default = "default_true")]
     pub tags_section_open: bool,
     #[serde(default = "default_true")]
     pub show_auto_tags: bool,
@@ -1672,6 +1676,8 @@ impl Default for PersistedPrefs {
             custom_titlebar: true,
             library_section_open: true,
             collections_section_open: true,
+            searches_section_open: true,
+            groups_section_open: true,
             tags_section_open: true,
             show_auto_tags: true,
             elastic_scrolling: true,

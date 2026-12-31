@@ -91,8 +91,6 @@ pub struct SidebarView {
     state: Entity<AppState>,
     focus_handle: FocusHandle,
     tag_filter_input: Entity<ZnTextInput>,
-    searches_section_open: bool,
-    groups_section_open: bool,
     split_drag: Option<(f32, f32)>,
     /// Live collections/tags split fraction during a drag; committed to `AppState` on release.
     drag_collections_fraction: Option<f32>,
@@ -216,8 +214,6 @@ impl SidebarView {
             state,
             focus_handle,
             tag_filter_input,
-            searches_section_open: true,
-            groups_section_open: true,
             split_drag: None,
             drag_collections_fraction: None,
             scroll: ScrollHandle::new(),
@@ -241,7 +237,7 @@ impl SidebarView {
                     targets.push(SidebarNavTarget::Special(LibraryView::Trash));
                     targets.push(SidebarNavTarget::Special(LibraryView::Duplicates));
                 }
-                SidebarSection::SavedSearches if self.searches_section_open => {
+                SidebarSection::SavedSearches if st.searches_section_open => {
                     for s in &st.saved_searches {
                         targets.push(SidebarNavTarget::SavedSearch(s.key.clone()));
                     }
@@ -271,7 +267,7 @@ impl SidebarView {
                         }
                     }
                 }
-                SidebarSection::GroupLibraries if self.groups_section_open && st.libraries.len() > 1 => {
+                SidebarSection::GroupLibraries if st.groups_section_open && st.libraries.len() > 1 => {
                     for lib in &st.libraries {
                         if lib.id != 1 && !lib.removed {
                             targets.push(SidebarNavTarget::GroupLibrary(lib.id));
@@ -771,6 +767,8 @@ impl SidebarView {
                 section_order: st.shown_sidebar_sections(),
                 library_section_open: st.library_section_open,
                 collections_section_open: st.collections_section_open,
+                searches_section_open: st.searches_section_open,
+                groups_section_open: st.groups_section_open,
                 tags_section_open: st.tags_section_open,
                 tags_loading: st.tags_loading,
                 collections_fraction: self
@@ -1027,22 +1025,17 @@ impl SidebarView {
     }
 
     fn toggle_section(&mut self, section: SidebarSection, cx: &mut Context<Self>) {
-        match section {
-            SidebarSection::SavedSearches => self.searches_section_open = !self.searches_section_open,
-            SidebarSection::GroupLibraries => self.groups_section_open = !self.groups_section_open,
-            SidebarSection::Library | SidebarSection::Collections => {
-                self.state.update(cx, |st, cx| {
-                    let open = if section == SidebarSection::Library {
-                        &mut st.library_section_open
-                    } else {
-                        &mut st.collections_section_open
-                    };
-                    *open = !*open;
-                    st.save_prefs_now();
-                    cx.notify();
-                });
-            }
-        }
+        self.state.update(cx, |st, cx| {
+            let open = match section {
+                SidebarSection::Library => &mut st.library_section_open,
+                SidebarSection::SavedSearches => &mut st.searches_section_open,
+                SidebarSection::Collections => &mut st.collections_section_open,
+                SidebarSection::GroupLibraries => &mut st.groups_section_open,
+            };
+            *open = !*open;
+            st.save_prefs_now();
+            cx.notify();
+        });
         cx.notify();
     }
 
@@ -1331,13 +1324,13 @@ impl SidebarView {
 
         sec = sec.child(self.movable_section_header(
             SidebarSection::SavedSearches,
-            self.searches_section_open,
+            snap.searches_section_open,
             Some(add_search_btn),
             theme,
             cx,
         ));
 
-        if self.searches_section_open {
+        if snap.searches_section_open {
             if searches.is_empty() {
                 sec = sec.child(
                     div()
@@ -2236,13 +2229,13 @@ impl SidebarView {
 
         sec = sec.child(self.movable_section_header(
             SidebarSection::GroupLibraries,
-            self.groups_section_open,
+            snap.groups_section_open,
             None,
             theme,
             cx,
         ));
 
-        if self.groups_section_open {
+        if snap.groups_section_open {
             let group_ids: Rc<[i64]> = group_libs.iter().map(|l| l.id).collect::<Vec<_>>().into();
             for (idx, lib) in group_libs.iter().enumerate() {
                 let selected = snap.is_view_selected(lib.id, &LibraryView::MyLibrary);
@@ -2835,6 +2828,8 @@ struct SidebarSnapshot {
     section_order: Vec<SidebarSection>,
     library_section_open: bool,
     collections_section_open: bool,
+    searches_section_open: bool,
+    groups_section_open: bool,
     tags_section_open: bool,
     tags_loading: bool,
     collections_fraction: f32,
@@ -2874,6 +2869,8 @@ struct SidebarObserveSnapshot {
     section_order: Vec<SidebarSection>,
     library_section_open: bool,
     collections_section_open: bool,
+    searches_section_open: bool,
+    groups_section_open: bool,
     tags_section_open: bool,
     tags_loading: bool,
     tags_loaded: bool,
@@ -2949,6 +2946,8 @@ impl SidebarObserveSnapshot {
             section_order: st.shown_sidebar_sections(),
             library_section_open: st.library_section_open,
             collections_section_open: st.collections_section_open,
+            searches_section_open: st.searches_section_open,
+            groups_section_open: st.groups_section_open,
             tags_section_open: st.tags_section_open,
             tags_loading: st.tags_loading,
             tags_loaded: st.tags_loaded,
