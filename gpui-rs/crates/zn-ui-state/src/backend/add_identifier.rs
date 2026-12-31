@@ -997,12 +997,12 @@ impl AppState {
                     _ => None,
                 };
                 if !joined.trim().is_empty() && dispatch(&joined, col) {
-                    self.toast("Looking up identifier…", None, ToastKind::Info, cx);
+                    self.toast(zn_i18n::t(zn_i18n::MsgId::ToastLookingUpIdentifier).to_string(), None, ToastKind::Info, cx);
                     return;
                 }
             }
             self.toast(
-                "Online identifier lookup is not available in the browser app",
+                zn_i18n::t(zn_i18n::MsgId::ToastOnlineLookupNoBrowserApp).to_string(),
                 None,
                 ToastKind::Info,
                 cx,
@@ -1068,8 +1068,8 @@ impl AppState {
         if identifiers.is_empty() {
             if !not_found.is_empty() {
                 self.toast(
-                    "No items added",
-                    Some(format!("Not found: {}", not_found.join(", "))),
+                    zn_i18n::t(zn_i18n::MsgId::ToastNoItemsAdded).to_string(),
+                    Some(zn_i18n::tf(zn_i18n::MsgId::ToastNotFoundList, &[("items", zn_i18n::Arg::Text(&not_found.join(", ")))])),
                     ToastKind::Info,
                     cx,
                 );

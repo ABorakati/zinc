@@ -28,7 +28,7 @@ impl AppState {
             }
             Err(e) => {
                 self.toast(
-                    "Could not create collection",
+                    zn_i18n::t(zn_i18n::MsgId::ToastCreateCollErr).to_string(),
                     Some(e.to_string()),
                     ToastKind::Error,
                     cx,
@@ -51,7 +51,7 @@ impl AppState {
                 self.reload_after_write(cx);
             }
             Err(e) => self.toast(
-                "Could not rename collection",
+                zn_i18n::t(zn_i18n::MsgId::ToastRenameCollErr).to_string(),
                 Some(e.to_string()),
                 ToastKind::Error,
                 cx,
@@ -102,7 +102,7 @@ impl AppState {
         }
         if let Err(e) = delete_collection(&*self.db, key) {
             self.toast(
-                "Could not delete collection",
+                zn_i18n::t(zn_i18n::MsgId::ToastDeleteCollectionErr).to_string(),
                 Some(e.to_string()),
                 ToastKind::Error,
                 cx,
@@ -126,7 +126,7 @@ impl AppState {
         }
         self.reload_after_write(cx);
         self.sync_services_selection();
-        self.toast("Deleted collection", None, ToastKind::Success, cx);
+        self.toast(zn_i18n::t(zn_i18n::MsgId::ToastDeletedCollection).to_string(), None, ToastKind::Success, cx);
     }
 
     pub fn delete_collection_and_items(&mut self, key: &str, cx: &mut Context<Self>) {
@@ -157,8 +157,8 @@ impl AppState {
             };
             let Some(keys) = list_every_key(&*self.db, &mut opts) else {
                 self.toast(
-                    "Could not delete collection",
-                    Some("Its items could not be read, so nothing was changed.".to_owned()),
+                    zn_i18n::t(zn_i18n::MsgId::ToastDeleteCollectionErr).to_string(),
+                    Some(zn_i18n::t(zn_i18n::MsgId::ToastCollItemsUnreadable).to_string().to_owned()),
                     ToastKind::Error,
                     cx,
                 );
@@ -172,8 +172,8 @@ impl AppState {
             Ok(changes) => changes,
             Err(e) => {
                 self.toast(
-                    "Could not delete collection",
-                    Some(format!("Its items could not be moved to Trash: {e}")),
+                    zn_i18n::t(zn_i18n::MsgId::ToastDeleteCollectionErr).to_string(),
+                    Some(zn_i18n::tf(zn_i18n::MsgId::ToastCollItemsTrashErr, &[("err", zn_i18n::Arg::Text(&e.to_string()))])),
                     ToastKind::Error,
                     cx,
                 );
@@ -185,8 +185,8 @@ impl AppState {
         if let Err(e) = delete_collection(&*self.db, key) {
             self.reload_after_write(cx);
             self.toast(
-                "Could not delete collection",
-                Some(format!("Its items are in Trash. {e}")),
+                zn_i18n::t(zn_i18n::MsgId::ToastDeleteCollectionErr).to_string(),
+                Some(zn_i18n::tf(zn_i18n::MsgId::ToastCollItemsInTrashErr, &[("err", zn_i18n::Arg::Text(&e.to_string()))])),
                 ToastKind::Error,
                 cx,
             );
@@ -205,8 +205,8 @@ impl AppState {
         self.reload_after_write(cx);
         self.sync_services_selection();
         self.toast(
-            "Deleted collection and items",
-            Some(format!("Moved {} item(s) to Trash", changes.len())),
+            zn_i18n::t(zn_i18n::MsgId::ToastDeletedCollectionAndItems).to_string(),
+            Some(zn_i18n::tf(zn_i18n::MsgId::ToastMovedItemsToTrash, &[("count", zn_i18n::Arg::Ltr(&changes.len().to_string()))])),
             ToastKind::Success,
             cx,
         );
@@ -231,7 +231,7 @@ impl AppState {
         if let Some(target_parent) = new_parent_key {
             if target_parent == key || self.is_descendant_collection(key, target_parent) {
                 self.toast(
-                    "Cannot move collection into itself",
+                    zn_i18n::t(zn_i18n::MsgId::ToastMoveCollIntoSelf).to_string(),
                     None,
                     ToastKind::Error,
                     cx,
@@ -264,7 +264,7 @@ impl AppState {
             }
             Err(e) => {
                 self.toast(
-                    "Could not move collection",
+                    zn_i18n::t(zn_i18n::MsgId::ToastMoveCollErr).to_string(),
                     Some(e.to_string()),
                     ToastKind::Error,
                     cx,
@@ -318,8 +318,8 @@ impl AppState {
         if let Some(sec) = section {
             if self.collection_styles.group != CollectionGroupKey::Section {
                 self.toast(
-                    format!("Moved to section \"{sec}\""),
-                    Some("Group collections \"By section\" to see it.".into()),
+                    zn_i18n::tf(zn_i18n::MsgId::ToastMovedToSection, &[("sec", zn_i18n::Arg::Text(sec))]),
+                    Some(zn_i18n::t(zn_i18n::MsgId::ToastGroupBySectionHint).to_string().into()),
                     ToastKind::Info,
                     cx,
                 );
@@ -359,7 +359,7 @@ impl AppState {
             cx.notify();
         } else {
             self.toast(
-                format!("A section named \"{clean}\" already exists"),
+                zn_i18n::tf(zn_i18n::MsgId::ToastSectionAlreadyExists, &[("name", zn_i18n::Arg::Text(clean))]),
                 None,
                 ToastKind::Error,
                 cx,
@@ -371,8 +371,8 @@ impl AppState {
         self.collection_styles.delete_section(name);
         let _ = self.collection_styles.save_atomic();
         self.toast(
-            format!("Deleted section \"{name}\""),
-            Some("Collections moved back to the default group.".into()),
+            zn_i18n::tf(zn_i18n::MsgId::ToastDeletedSection, &[("name", zn_i18n::Arg::Text(name))]),
+            Some(zn_i18n::t(zn_i18n::MsgId::ToastCollsMovedDefaultGroup).to_string().into()),
             ToastKind::Info,
             cx,
         );

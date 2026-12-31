@@ -501,8 +501,8 @@ impl AppState {
                 bibliography_updated: false,
             };
             self.toast(
-                "Clipboard is empty",
-                Some("Select & copy text with citations (Ctrl+A, Ctrl+C), then click Refresh.".into()),
+                zn_i18n::t(zn_i18n::MsgId::ToastClipboardEmpty).to_string(),
+                Some(zn_i18n::t(zn_i18n::MsgId::ToastClipboardRefreshHint).to_string().into()),
                 ToastKind::Info,
                 cx,
             );
@@ -531,8 +531,8 @@ impl AppState {
 
         if result.citations_found == 0 {
             self.toast(
-                "No citations found in clipboard",
-                Some("Copy text with Zinc citations or [@key] markers (Ctrl+A, Ctrl+C) first.".into()),
+                zn_i18n::t(zn_i18n::MsgId::ToastNoCitationsInClipboard).to_string(),
+                Some(zn_i18n::t(zn_i18n::MsgId::ToastCopyCiteMarkersHint).to_string().into()),
                 ToastKind::Info,
                 cx,
             );
@@ -558,7 +558,7 @@ impl AppState {
             )
         };
         self.toast(
-            "Clipboard citations refreshed",
+            zn_i18n::t(zn_i18n::MsgId::ToastClipboardCitesRefreshed).to_string(),
             Some(detail),
             ToastKind::Success,
             cx,
@@ -628,9 +628,9 @@ impl AppState {
             let _ = this.update(cx, |st, cx| match outcome {
                 Ok(None) => {
                     st.toast(
-                        "Clipboard is empty",
+                        zn_i18n::t(zn_i18n::MsgId::ToastClipboardEmpty).to_string(),
                         Some(
-                            "Select & copy text with citations (Ctrl+A, Ctrl+C), then click Refresh."
+                            zn_i18n::t(zn_i18n::MsgId::ToastClipboardRefreshHint).to_string()
                                 .into(),
                         ),
                         ToastKind::Info,
@@ -639,9 +639,9 @@ impl AppState {
                 }
                 Ok(Some((result, _))) if result.citations_found == 0 => {
                     st.toast(
-                        "No citations found in clipboard",
+                        zn_i18n::t(zn_i18n::MsgId::ToastNoCitationsInClipboard).to_string(),
                         Some(
-                            "Copy text with Zinc citations or [@key] markers (Ctrl+A, Ctrl+C) first."
+                            zn_i18n::t(zn_i18n::MsgId::ToastCopyCiteMarkersHint).to_string()
                                 .into(),
                         ),
                         ToastKind::Info,
@@ -664,7 +664,7 @@ impl AppState {
                         )
                     };
                     st.toast(
-                        "Clipboard citations refreshed",
+                        zn_i18n::t(zn_i18n::MsgId::ToastClipboardCitesRefreshed).to_string(),
                         Some(detail),
                         ToastKind::Success,
                         cx,
@@ -673,7 +673,7 @@ impl AppState {
                 }
                 Err(err) => {
                     st.toast(
-                        "Clipboard refresh failed",
+                        zn_i18n::t(zn_i18n::MsgId::ToastClipboardRefreshFailed).to_string(),
                         Some(format!("{err:#}")),
                         ToastKind::Error,
                         cx,
@@ -837,9 +837,9 @@ impl AppState {
             watch.scan_now(source_path);
         }
         self.toast(
-            format!("Watching {label} on save"),
+            zn_i18n::tf(zn_i18n::MsgId::ToastWatchingOnSave, &[("label", zn_i18n::Arg::Text(&label))]),
             Some(
-                "Citations and bibliography refresh after each save, also while the Zinc window is closed."
+                zn_i18n::t(zn_i18n::MsgId::ToastWatchOnSaveDesc).to_string()
                     .into(),
             ),
             ToastKind::Success,
@@ -902,7 +902,7 @@ impl AppState {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Choose a folder of Markdown notes, such as an Obsidian vault".into()),
+            prompt: Some(zn_ui_theme::tr(zn_i18n::MsgId::StatePromptChooseMarkdownFolder)),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await
@@ -1022,7 +1022,7 @@ impl AppState {
             if let Some(why) = &status.stopped
                 && self.cite_watch_status.stopped.is_none()
             {
-                self.toast("Citations are not being updated", Some(why.clone()), ToastKind::Error, cx);
+                self.toast(zn_i18n::t(zn_i18n::MsgId::ToastCitationsNotUpdated).to_string(), Some(why.clone()), ToastKind::Error, cx);
             }
             self.cite_watch_status = status;
         }
@@ -1033,11 +1033,14 @@ impl AppState {
                 .and_then(|s| s.to_str())
                 .unwrap_or("document");
             self.toast(
-                format!("Auto-formatted {name}"),
-                Some(format!(
-                    "{} of {} citation(s) refreshed",
-                    update.matched, update.total
-                )),
+                zn_i18n::tf(zn_i18n::MsgId::ToastAutoFormattedDoc, &[("name", zn_i18n::Arg::Text(&name))]),
+                Some(zn_i18n::tf(
+                        zn_i18n::MsgId::ToastCitationsRefreshedOfTotal,
+                        &[
+                            ("matched", zn_i18n::Arg::Int(update.matched as i64)),
+                            ("total", zn_i18n::Arg::Int(update.total as i64)),
+                        ],
+                    )),
                 ToastKind::Success,
                 cx,
             );

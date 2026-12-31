@@ -20,7 +20,7 @@ use zn_ui_chrome::{DragTabGhost, DragTabPayload, OverlayHostView, SidebarView, T
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_chrome::{
     EDGE_CITE_HANDLE_H, EDGE_CITE_HANDLE_W, EdgeCiteHandleView, EdgeCiteSidebarView,
-    IntegrationDialogView, integration_dialog_window_spec,
+    IntegrationDialogView, integration_dialog_window_spec, integration_dialog_window_title,
 };
 use zn_ui_itempane::{ItemPaneView, NoteTabView};
 use zn_ui_list::{ItemsPaneView, NewTabView};
@@ -33,9 +33,10 @@ use zn_ui_state::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_theme::telemetry::TraceSpan;
+use zn_i18n::{Arg, MsgId};
 use zn_ui_theme::{
-    ButtonVariant, CloseWindow, ThemeTokens, WorkStrip, button, format_number, hot_call, icon,
-    mix_hsla, window_frame, with_alpha,
+    ButtonVariant, CloseWindow, DirExt, LogicalStyled, ThemeTokens, WorkStrip, button, hot_call,
+    icon, mix_hsla, tf, tp, tr, window_frame, with_alpha,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -308,7 +309,7 @@ fn pane_drag_source(
         PaneSlot::Section(section) => el.on_drag(
             DragSectionPayload {
                 section,
-                label: section.label().into(),
+                label: section.label_tr(),
             },
             move |payload: &DragSectionPayload, _pos, _w, cx| {
                 let dragged = payload.section;
@@ -322,7 +323,7 @@ fn pane_drag_source(
         _ => el.on_drag(
             DragPanePayload {
                 slot,
-                label: slot.label().to_owned(),
+                label: slot.label_tr().to_string(),
             },
             move |payload: &DragPanePayload, _pos, _w, cx| {
                 let dragged = payload.slot;
@@ -355,7 +356,7 @@ fn is_epub_attachment(content_type: &str, file_path: Option<&str>) -> bool {
 
 fn tab_icon_and_title(tab: &ActiveTab, st: &AppState) -> (&'static str, SharedString) {
     match tab {
-        ActiveTab::Library => ("library", SharedString::from("Library")),
+        ActiveTab::Library => ("library", zn_ui_theme::tr(zn_i18n::MsgId::TabLibrary)),
         ActiveTab::Reader(id) => {
             let info = st.reader_tabs.iter().find(|t| t.id == *id);
             let tab_icon = info
@@ -375,7 +376,7 @@ fn tab_icon_and_title(tab: &ActiveTab, st: &AppState) -> (&'static str, SharedSt
                 .map(|t| t.title.trim())
                 .filter(|s| !s.is_empty())
                 .map(|s| SharedString::from(s.to_owned()))
-                .unwrap_or_else(|| SharedString::from("Reader"));
+                .unwrap_or_else(|| zn_ui_theme::tr(zn_i18n::MsgId::SettingsSecReader));
             (tab_icon, title)
         }
         ActiveTab::Note(id) => {
@@ -386,11 +387,11 @@ fn tab_icon_and_title(tab: &ActiveTab, st: &AppState) -> (&'static str, SharedSt
                 .map(|n| n.title.trim())
                 .filter(|s| !s.is_empty())
                 .map(|s| SharedString::from(s.to_owned()))
-                .unwrap_or_else(|| SharedString::from("Untitled Note"));
+                .unwrap_or_else(|| zn_ui_theme::tr(zn_i18n::MsgId::ChromeSwitcherUntitledNote));
             ("file-pen", title)
         }
-        ActiveTab::NewTab(_) => ("sparkles", SharedString::from("New Tab")),
-        ActiveTab::Settings => ("settings", SharedString::from("Settings")),
+        ActiveTab::NewTab(_) => ("sparkles", zn_ui_theme::tr(zn_i18n::MsgId::TabNewTab)),
+        ActiveTab::Settings => ("settings", zn_ui_theme::tr(zn_i18n::MsgId::SettingsTitle)),
     }
 }
 
@@ -519,6 +520,12 @@ pub struct ZincApp {
     widest_item_pane: f32,
     /// `AppState::shortcuts_revision` the key bindings were last built for.
     applied_shortcuts_revision: u64,
+    /// `zn_i18n::active_generation()` the native menus were last built for.
+    #[cfg_attr(
+        not(target_os = "macos"),
+        allow(dead_code, reason = "only macOS rebuilds native OS menus on locale change")
+    )]
+    applied_locale_generation: u64,
     /// Cached key skipping `sync_reader_views` when unrelated state (e.g. sidebar toggles) changes.
     last_reader_sync_key: Option<ReaderSyncKey>,
     /// Last `(dark, canvas, foreground, border)` tuple pushed to `sync_native_window_theme`,
@@ -1027,7 +1034,8 @@ pub fn open_integration_dialog_window_with_view(
         let pinned = kind == zn_ui_state::UNIVERSAL_CITE_DIALOG_KIND && st.universal_picker_pinned;
         (flags, pinned)
     };
-    let (title, width, height) = integration_dialog_window_spec(kind, editing_existing, is_note);
+    let (_, width, height) = integration_dialog_window_spec(kind, editing_existing, is_note);
+    let title = integration_dialog_window_title(kind, editing_existing, is_note);
     let bounds = gpui::WindowBounds::Windowed(gpui::Bounds::centered(
         None,
         gpui::size(px(width), px(height)),
@@ -1036,7 +1044,7 @@ pub fn open_integration_dialog_window_with_view(
     let make_options = |window_kind: gpui::WindowKind| gpui::WindowOptions {
         window_bounds: Some(bounds),
         titlebar: Some(gpui::TitlebarOptions {
-            title: Some(title.into()),
+            title: Some(title.clone()),
             appears_transparent: false,
             traffic_light_position: None,
         }),
@@ -1487,6 +1495,14 @@ impl ZincApp {
                     #[cfg(target_os = "macos")]
                     cx.set_menus(crate::desktop::build_app_menus());
                 }
+                #[cfg(target_os = "macos")]
+                {
+                    let locale_gen = zn_i18n::active_generation();
+                    if locale_gen != this.applied_locale_generation {
+                        this.applied_locale_generation = locale_gen;
+                        cx.set_menus(crate::desktop::build_app_menus());
+                    }
+                }
                 this.sync_reader_views(&state, cx);
                 if !state.read(cx).pending_section_moves.is_empty() {
                     this.sync_section_state(cx);
@@ -1598,7 +1614,7 @@ impl ZincApp {
                                     let msg = format!("{err:#}");
                                     state.update(cx, |st, cx| {
                                         st.toast(
-                                            "Could not open new window",
+                                            zn_ui_theme::tr(zn_i18n::MsgId::AppToastOpenWindowErr),
                                             Some(msg),
                                             ToastKind::Error,
                                             cx,
@@ -1626,7 +1642,7 @@ impl ZincApp {
                     {
                         state.update(cx, |st, cx| {
                             st.toast(
-                                "Multiple windows are available in the desktop app.",
+                                zn_ui_theme::tr(zn_i18n::MsgId::AppToastMultiWindowDesktop),
                                 None,
                                 ToastKind::Info,
                                 cx,
@@ -1688,6 +1704,7 @@ impl ZincApp {
             widest_sidebar: SIDEBAR_MIN_W,
             widest_item_pane: ITEM_PANE_MIN_W,
             applied_shortcuts_revision: shortcuts_revision,
+            applied_locale_generation: zn_i18n::active_generation(),
             last_reader_sync_key: None,
             last_synced_theme_key: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -2354,11 +2371,17 @@ impl ZincApp {
         self.state.update(cx, |s, _| s.dragging_section = None);
         if self.dock_layout.apply_drop(dragged, target) {
             self.sync_section_state(cx);
-            let label = dragged.label();
+            let label = dragged.label_tr();
             self.state.update(cx, |s, cx| {
                 let undo = s.shortcuts.display("layout.undo");
                 s.toast(
-                    format!("Moved {label} — press {undo} or Undo to revert"),
+                    zn_i18n::tf(
+                        zn_i18n::MsgId::AppToastMovedPane,
+                        &[
+                            ("label", zn_i18n::Arg::Text(label.as_ref())),
+                            ("undo", zn_i18n::Arg::Ltr(&undo)),
+                        ],
+                    ),
                     None,
                     ToastKind::Info,
                     cx,
@@ -2377,11 +2400,17 @@ impl ZincApp {
 
     fn move_pane_left(&mut self, slot: PaneSlot, cx: &mut Context<Self>) {
         if self.dock_layout.move_left(slot) {
-            let label = slot.label();
+            let label = slot.label_tr();
             self.state.update(cx, |s, cx| {
                 let undo = s.shortcuts.display("layout.undo");
                 s.toast(
-                    format!("Moved {label} — press {undo} or Undo to revert"),
+                    zn_i18n::tf(
+                        zn_i18n::MsgId::AppToastMovedPane,
+                        &[
+                            ("label", zn_i18n::Arg::Text(label.as_ref())),
+                            ("undo", zn_i18n::Arg::Ltr(&undo)),
+                        ],
+                    ),
                     None,
                     ToastKind::Info,
                     cx,
@@ -2393,11 +2422,17 @@ impl ZincApp {
 
     fn move_pane_right(&mut self, slot: PaneSlot, cx: &mut Context<Self>) {
         if self.dock_layout.move_right(slot) {
-            let label = slot.label();
+            let label = slot.label_tr();
             self.state.update(cx, |s, cx| {
                 let undo = s.shortcuts.display("layout.undo");
                 s.toast(
-                    format!("Moved {label} — press {undo} or Undo to revert"),
+                    zn_i18n::tf(
+                        zn_i18n::MsgId::AppToastMovedPane,
+                        &[
+                            ("label", zn_i18n::Arg::Text(label.as_ref())),
+                            ("undo", zn_i18n::Arg::Ltr(&undo)),
+                        ],
+                    ),
                     None,
                     ToastKind::Info,
                     cx,
@@ -2720,7 +2755,7 @@ impl ZincApp {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Select a .bib file to open".into()),
+            prompt: Some(zn_ui_theme::tr(zn_i18n::MsgId::AppSelectBibFile)),
         });
         cx.spawn(
             async move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
@@ -2733,16 +2768,17 @@ impl ZincApp {
                             .and_then(|e| e.to_str())
                             .is_some_and(|e| e.eq_ignore_ascii_case("bib"));
                         if !is_bib {
+                            let path_str = path.display().to_string();
                             this.state.update(cx, |st, cx| {
                                 st.toast(
-                                "Not a .bib file",
-                                Some(format!(
-                                    "Please select a BibTeX/BibLaTeX (.bib) file instead of {}.",
-                                    path.display()
-                                )),
-                                ToastKind::Error,
-                                cx,
-                            );
+                                    zn_ui_theme::tr(zn_i18n::MsgId::AppToastNotBibTitle),
+                                    Some(zn_i18n::tf(
+                                        zn_i18n::MsgId::AppToastNotBibDesc,
+                                        &[("path", zn_i18n::Arg::Ltr(&path_str))],
+                                    )),
+                                    ToastKind::Error,
+                                    cx,
+                                );
                             });
                             return;
                         }
@@ -2844,7 +2880,7 @@ impl ZincApp {
                     .child(
                         button(
                             "standalone-bib-save-btn",
-                            "Save",
+                            zn_ui_theme::tr(zn_i18n::MsgId::CommonSave),
                             Some("save"),
                             save_variant,
                             24.,
@@ -2859,7 +2895,7 @@ impl ZincApp {
                     .child(
                         button(
                             "standalone-bib-close-btn",
-                            "Return to Library",
+                            zn_ui_theme::tr(zn_i18n::MsgId::AppReturnToLibrary),
                             Some("arrow-left"),
                             ButtonVariant::Outline,
                             24.,
@@ -2937,7 +2973,7 @@ impl ZincApp {
                                 theme.foreground
                             })
                             .whitespace_nowrap()
-                            .child(preset.label()),
+                            .child(preset.label_tr()),
                     ),
             );
         }
@@ -2974,7 +3010,10 @@ impl ZincApp {
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.primary_deep)
                                 .whitespace_nowrap()
-                                .child(format!("Show {}", slot.label())),
+                                .child(zn_ui_theme::tf(
+                                    MsgId::AppLayoutShowSlot,
+                                    &[("slot", zn_i18n::Arg::Text(slot.label_tr().as_ref()))],
+                                )),
                         ),
                 );
             }
@@ -3022,7 +3061,7 @@ impl ZincApp {
                                             .text_size(px(12.5 * theme.scale))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.primary_deep)
-                                            .child("Editing layout: drag any pane by its header to move, stack as tabs, or split above/below."),
+                                            .child(tr(MsgId::AppLayoutEditingBanner)),
                                     ),
                             )
                             .child(
@@ -3057,7 +3096,7 @@ impl ZincApp {
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(theme.primary_deep)
                                                         .whitespace_nowrap()
-                                                        .child("Undo"),
+                                                        .child(tr(MsgId::AppLayoutUndo)),
                                                 ),
                                         )
                                     })
@@ -3086,7 +3125,7 @@ impl ZincApp {
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(theme.foreground)
                                                     .whitespace_nowrap()
-                                                    .child("Reset"),
+                                                    .child(tr(MsgId::CommonReset)),
                                             ),
                                     )
                                     .child(
@@ -3114,7 +3153,7 @@ impl ZincApp {
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(theme.primary_foreground)
                                                     .whitespace_nowrap()
-                                                    .child("Done"),
+                                                    .child(tr(MsgId::AppLayoutDone)),
                                             ),
                                     ),
                             ),
@@ -3139,7 +3178,7 @@ impl ZincApp {
                                             .text_size(px(11. * theme.scale))
                                             .text_color(theme.muted_foreground)
                                             .whitespace_nowrap()
-                                            .child("Presets:"),
+                                            .child(tr(MsgId::AppLayoutPresets)),
                                     )
                                     .child(presets_row),
                             )
@@ -3320,7 +3359,7 @@ impl ZincApp {
                             .text_size(px(12. * theme.scale))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.foreground)
-                            .child(slot.label()),
+                            .child(slot.label_tr()),
                     ),
                 );
             } else {
@@ -3389,7 +3428,7 @@ impl ZincApp {
                                     theme.muted_foreground
                                 })
                                 .whitespace_nowrap()
-                                .child(tab_slot.label()),
+                                .child(tab_slot.label_tr()),
                         ),
                     );
                 }
@@ -3478,11 +3517,13 @@ impl ZincApp {
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.muted_foreground)
                                 .whitespace_nowrap()
-                                .child(if matches!(active_slot, PaneSlot::Section(_)) {
-                                    "Back to item pane"
-                                } else {
-                                    "Hide"
-                                }),
+                                .child(zn_ui_theme::tr(
+                                    if matches!(active_slot, PaneSlot::Section(_)) {
+                                        zn_i18n::MsgId::AppPaneBackToItemPane
+                                    } else {
+                                        zn_i18n::MsgId::BulkHide
+                                    },
+                                )),
                         ),
                 );
             }
@@ -3570,7 +3611,7 @@ impl ZincApp {
                                     theme.muted_foreground
                                 })
                                 .whitespace_nowrap()
-                                .child(tab_slot.label()),
+                                .child(tab_slot.label_tr()),
                         ),
                 );
             }
@@ -3616,13 +3657,18 @@ impl ZincApp {
                         return None;
                     }
 
-                    let active_label = stack.active.label();
+                    let active_label_ss = stack.active.label_tr();
+                    let active_label = active_label_ss.as_ref();
 
                     let top_band = can_top.then(|| {
                         div().flex().flex_none().h(px(46.)).w_full().child(
                             self.render_drop_zone_band(
                                 SharedString::from(format!("drop-top-{col_idx}-{stack_idx}")),
-                                format!("Place above {active_label}"),
+                                zn_ui_theme::tr_args(
+                                    zn_i18n::MsgId::AppDockPlaceAbove,
+                                    &[("label", active_label)],
+                                )
+                                .to_string(),
                                 top_target,
                                 theme,
                                 cx,
@@ -3634,7 +3680,11 @@ impl ZincApp {
                         div().flex().flex_none().h(px(46.)).w_full().child(
                             self.render_drop_zone_band(
                                 SharedString::from(format!("drop-bottom-{col_idx}-{stack_idx}")),
-                                format!("Place below {active_label}"),
+                                zn_ui_theme::tr_args(
+                                    zn_i18n::MsgId::AppDockPlaceBelow,
+                                    &[("label", active_label)],
+                                )
+                                .to_string(),
                                 bottom_target,
                                 theme,
                                 cx,
@@ -3646,7 +3696,7 @@ impl ZincApp {
                         div().flex().flex_none().w(px(86.)).h_full().child(
                             self.render_drop_zone_band(
                                 SharedString::from(format!("drop-left-{col_idx}-{stack_idx}")),
-                                "Move left".to_owned(),
+                                zn_ui_theme::tr(zn_i18n::MsgId::AppDockMoveLeft).to_string(),
                                 left_target,
                                 theme,
                                 cx,
@@ -3662,7 +3712,11 @@ impl ZincApp {
                             .h_full()
                             .child(self.render_drop_zone_band(
                                 SharedString::from(format!("drop-center-{col_idx}-{stack_idx}")),
-                                format!("Stack with {active_label} as a tab"),
+                                zn_ui_theme::tr_args(
+                                    zn_i18n::MsgId::AppDockStackAsTab,
+                                    &[("label", active_label)],
+                                )
+                                .to_string(),
                                 center_target,
                                 theme,
                                 cx,
@@ -3673,7 +3727,7 @@ impl ZincApp {
                         div().flex().flex_none().w(px(86.)).h_full().child(
                             self.render_drop_zone_band(
                                 SharedString::from(format!("drop-right-{col_idx}-{stack_idx}")),
-                                "Move right".to_owned(),
+                                zn_ui_theme::tr(zn_i18n::MsgId::AppDockMoveRight).to_string(),
                                 right_target,
                                 theme,
                                 cx,
@@ -3776,17 +3830,21 @@ impl ZincApp {
         let show_conn_label = eff_w >= 560.0;
         let tight = eff_w < 500.0;
 
-        let count_text = {
-            let item_word = if total_items == 1 { "item" } else { "items" };
-            if selected_count > 0 {
-                format!(
-                    "{} {item_word} · {} selected",
-                    format_number(total_items),
-                    format_number(selected_count as i64)
-                )
-            } else {
-                format!("{} {item_word}", format_number(total_items))
-            }
+        let count_text = if selected_count > 0 {
+            tp(
+                MsgId::StatusItemsSelected,
+                total_items,
+                &[
+                    ("total", Arg::Int(total_items)),
+                    ("selected", Arg::Int(selected_count as i64)),
+                ],
+            )
+        } else {
+            tp(
+                MsgId::StatusItemsCount,
+                total_items,
+                &[("total", Arg::Int(total_items))],
+            )
         };
 
         let conn_dot_color = if services_connected {
@@ -3797,20 +3855,20 @@ impl ZincApp {
         // This is about the server on this computer only, not the network or sync.
         let (conn_label, conn_hint) = if services_connected {
             (
-                "Browser & Word ready",
-                "The browser connector and word processors can reach Zinc.",
+                tr(MsgId::StatusConnectorReady),
+                tr(MsgId::StatusConnectorReadyHint),
             )
         } else {
             (
-                "Browser & Word unavailable",
-                "The browser connector and word processors cannot reach Zinc.",
+                tr(MsgId::StatusConnectorUnavailable),
+                tr(MsgId::StatusConnectorUnavailableHint),
             )
         };
 
         let mut conn_pill = div()
             .id("status-connector-pill")
             .debug_selector(|| "status-connector-pill".into())
-            .flex()
+            .flex_row_dir(theme.dir)
             .h(px(18.))
             .items_center()
             .gap(px(5.))
@@ -3818,7 +3876,7 @@ impl ZincApp {
             .px(px(if show_conn_label { 7. } else { 5. }))
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
-            .tooltip(move |_window, cx| cx.new(|_| StatusTooltip(conn_hint.into())).into())
+            .tooltip(move |_window, cx| cx.new(|_| StatusTooltip(conn_hint.clone())).into())
             .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
                 this.state.update(cx, |s, cx| {
                     s.open_settings(Some("integrations"), cx);
@@ -3840,6 +3898,7 @@ impl ZincApp {
             .percent()
             .filter(|_| show_conn_label)
             .map(|percent| {
+                let update_hint = tr(MsgId::StatusUpdatingLibraryHint);
                 div()
                     .id("status-library-update")
                     .debug_selector(|| "status-library-update".into())
@@ -3847,17 +3906,13 @@ impl ZincApp {
                     .text_size(px(11. * theme.scale))
                     .text_color(theme.muted_foreground)
                     .whitespace_nowrap()
-                    .tooltip(|_window, cx| {
-                        cx.new(|_| {
-                            StatusTooltip(
-                                "Zinc is creating citation keys for new and changed items. \
-                                 You can keep working."
-                                    .into(),
-                            )
-                        })
-                        .into()
+                    .tooltip(move |_window, cx| {
+                        cx.new(|_| StatusTooltip(update_hint.clone())).into()
                     })
-                    .child(format!("Updating library… {percent}%"))
+                    .child(tf(
+                        MsgId::StatusUpdatingLibrary,
+                        &[("percent", Arg::Int(i64::from(percent)))],
+                    ))
             });
 
         let sync_progress = self.state.read(cx).web_sync.progress().cloned();
@@ -3865,20 +3920,25 @@ impl ZincApp {
         let sync_pill = match sync_status {
             SyncState::Syncing => {
                 let label = match sync_progress.as_ref().and_then(|p| p.percent) {
-                    Some(percent) => format!("Syncing… {percent}%"),
-                    None => "Syncing…".to_owned(),
+                    Some(percent) => tf(
+                        MsgId::StatusSyncingPercent,
+                        &[("percent", Arg::Int(i64::from(percent)))],
+                    ),
+                    None => tr(MsgId::StatusSyncing),
                 };
                 Some((label, theme.primary_deep))
             }
-            SyncState::Error(_) if offline => Some(("Offline".to_owned(), theme.muted_foreground)),
-            SyncState::Error(_) => Some(("Sync error".to_owned(), theme.destructive)),
+            SyncState::Error(_) if offline => {
+                Some((tr(MsgId::StatusOffline), theme.muted_foreground))
+            }
+            SyncState::Error(_) => Some((tr(MsgId::StatusSyncError), theme.destructive)),
             SyncState::Idle | SyncState::Synced(_) => None,
         }
         .map(|(sync_label, sync_color)| {
             let mut pill = div()
                 .id("status-sync-pill")
                 .debug_selector(|| "status-sync-pill".into())
-                .flex()
+                .flex_row_dir(theme.dir)
                 .h(px(18.))
                 .items_center()
                 .gap(px(4.))
@@ -3938,12 +3998,12 @@ impl ZincApp {
                     .text_size(px(11. * theme.scale))
                     .text_color(theme.destructive)
                     .whitespace_nowrap()
-                    .child("Citations not updated")
+                    .child(tr(MsgId::StatusCitationsStopped))
             });
 
         let mut layout_btn = div()
             .id("status-customize-layout")
-            .flex()
+            .flex_row_dir(theme.dir)
             .h(px(18.))
             .items_center()
             .gap(px(4.))
@@ -3979,17 +4039,18 @@ impl ZincApp {
                         theme.muted_foreground
                     })
                     .whitespace_nowrap()
-                    .child("Customize Layout"),
+                    .child(tr(MsgId::StatusCustomizeLayout)),
             );
         }
 
         #[cfg(not(target_arch = "wasm32"))]
         let chat_toggle_btn = if self.state.read(cx).ai_chat.enabled {
             let chat_open = self.chat_sidebar.open;
+            let chat_hint = tr(MsgId::StatusAiChatHint);
             let mut btn = div()
                 .id("status-chat-toggle")
                 .debug_selector(|| "status-chat-toggle".into())
-                .flex()
+                .flex_row_dir(theme.dir)
                 .h(px(18.))
                 .items_center()
                 .gap(px(4.))
@@ -3998,9 +4059,8 @@ impl ZincApp {
                 .cursor_pointer()
                 .when(chat_open, |d| d.bg(with_alpha(theme.primary, 0.14)))
                 .when(!chat_open, |d| d.hover(move |s| s.bg(hover_bg)))
-                .tooltip(|_window, cx| {
-                    cx.new(|_| StatusTooltip("Toggle AI Chat sidebar".into()))
-                        .into()
+                .tooltip(move |_window, cx| {
+                    cx.new(|_| StatusTooltip(chat_hint.clone())).into()
                 })
                 .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
                     this.toggle_chat_sidebar(cx);
@@ -4029,7 +4089,7 @@ impl ZincApp {
                             theme.muted_foreground
                         })
                         .whitespace_nowrap()
-                        .child("AI Chat"),
+                        .child(tr(MsgId::StatusAiChat)),
                 );
             }
             Some(btn)
@@ -4042,7 +4102,7 @@ impl ZincApp {
         div()
             .id("zinc-status-bar")
             .debug_selector(|| "zinc-status-bar".into())
-            .flex()
+            .flex_row_dir(theme.dir)
             .flex_none()
             .h(px(24.))
             .w_full()
@@ -4055,24 +4115,25 @@ impl ZincApp {
             .bg(with_alpha(theme.muted, 0.45))
             .px(px(if tight { 8. } else { 12. }))
             .gap(px(if tight { 6. } else { 10. }))
-            // Left: item count & selection summary
+            // Start: item count & selection summary
             .child(
                 div()
                     .min_w_0()
                     .flex_1()
                     .overflow_hidden()
                     .truncate()
+                    .text_start(theme.dir)
                     .text_size(px(11. * theme.scale))
                     .text_color(theme.muted_foreground)
                     // With an id, screen readers get this text too.
-                    .child(gpui::Text::new("status-item-count".into(), count_text.into())),
+                    .child(gpui::Text::new("status-item-count".into(), count_text)),
             )
-            // Right: Integrations status, active Sync state, Notifications, Customize Layout, Shortcut Help (?)
+            // End: Integrations status, active Sync state, Notifications, Customize Layout, Shortcut Help (?)
             .child(
                 div()
                     .id("zinc-status-bar-right")
                     .debug_selector(|| "zinc-status-bar-right".into())
-                    .flex()
+                    .flex_row_dir(theme.dir)
                     .flex_none()
                     .items_center()
                     .gap(px(if tight { 4. } else { 6. }))
@@ -4353,7 +4414,7 @@ impl ZincApp {
         let active_for_top = active_tab.clone();
         let active_for_bottom = active_tab.clone();
 
-        let make_pill = |label: &'static str| {
+        let make_pill = |label: SharedString| {
             div()
                 .flex()
                 .items_center()
@@ -4407,7 +4468,7 @@ impl ZincApp {
                     });
                 },
             ))
-            .child(make_pill("Split Left"));
+            .child(make_pill(tr(MsgId::AppLayoutSplitLeft)));
 
         let right_zone = div()
             .id("split-drop-right")
@@ -4446,7 +4507,7 @@ impl ZincApp {
                     });
                 },
             ))
-            .child(make_pill("Split Right"));
+            .child(make_pill(tr(MsgId::AppLayoutSplitRight)));
 
         let top_zone = div()
             .id("split-drop-top")
@@ -4486,7 +4547,7 @@ impl ZincApp {
                     });
                 },
             ))
-            .child(make_pill("Split Top"));
+            .child(make_pill(tr(MsgId::AppLayoutSplitTop)));
 
         let bottom_zone = div()
             .id("split-drop-bottom")
@@ -4525,7 +4586,7 @@ impl ZincApp {
                     });
                 },
             ))
-            .child(make_pill("Split Bottom"));
+            .child(make_pill(tr(MsgId::AppLayoutSplitBottom)));
 
         div()
             .absolute()
@@ -4616,7 +4677,7 @@ impl ZincApp {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(badge_fg)
                     .shadow(theme.raised_shadow())
-                    .child("Swap or Replace"),
+                    .child(tr(MsgId::AppLayoutSwapOrReplace)),
             )
     }
 
@@ -4650,8 +4711,8 @@ impl ZincApp {
         let ((primary_icon, primary_title), (secondary_icon, secondary_title)) = split_headers
             .unwrap_or_else(|| {
                 (
-                    ("file-text", SharedString::from("Tab")),
-                    ("file-text", SharedString::from("Tab")),
+                    ("file-text", zn_ui_theme::tr(zn_i18n::MsgId::AppTabGeneric)),
+                    ("file-text", zn_ui_theme::tr(zn_i18n::MsgId::AppTabGeneric)),
                 )
             });
 
@@ -5179,19 +5240,18 @@ impl ZincApp {
             let outer_pad = if is_mobile { 6. } else { 12. };
             let mut library_row = div()
                 .relative()
-                .flex()
-                .flex_row()
+                .flex_row_dir(theme.dir)
                 .flex_1()
                 .min_h_0()
                 .w_full()
                 .pt(px(outer_pad))
                 .pb(px(outer_pad))
-                .pl(px(if first_is_flush_sidebar {
+                .ps(theme.dir, px(if first_is_flush_sidebar {
                     0.
                 } else {
                     outer_pad
                 }))
-                .pr(px(if last_is_flush_sidebar { 0. } else { outer_pad }));
+                .pe(theme.dir, px(if last_is_flush_sidebar { 0. } else { outer_pad }));
 
             for (v_idx, vcol) in visible_cols.iter().enumerate() {
                 if v_idx > 0 {
@@ -5205,6 +5265,7 @@ impl ZincApp {
                             (DragTarget::Sidebar, 1.0)
                         }
                     };
+                    let drag_sign = theme.dir.drag_delta_x(sign);
                     library_row = library_row.child(
                         div()
                             .id(("split-handle", v_idx))
@@ -5218,7 +5279,7 @@ impl ZincApp {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
-                                    this.start_split_drag(target, sign, ev, cx);
+                                    this.start_split_drag(target, drag_sign, ev, cx);
                                 }),
                             )
                             .child(
@@ -5305,7 +5366,7 @@ impl ZincApp {
                         .h_full()
                         .w(px(drawer_w))
                         .bg(theme.card)
-                        .border_r_1()
+                        .border_e_1(theme.dir)
                         .border_color(theme.border)
                         .shadow(theme.raised_shadow())
                         .child(self.sidebar.clone()),
@@ -5318,7 +5379,7 @@ impl ZincApp {
                         .h_full()
                         .w(px(drawer_w))
                         .bg(theme.card)
-                        .border_l_1()
+                        .border_s_1(theme.dir)
                         .border_color(theme.border)
                         .shadow(theme.raised_shadow())
                         .child(self.item_pane.clone()),
@@ -5327,8 +5388,7 @@ impl ZincApp {
                     .id("mobile-pane-drawer-layer")
                     .absolute()
                     .inset_0()
-                    .flex()
-                    .flex_row()
+                    .flex_row_dir(theme.dir)
                     .when(!is_left_drawer, |d| d.justify_end())
                     .child(
                         div()
@@ -5555,6 +5615,7 @@ impl ZincApp {
                     },
                 ))
                 .children(self.chat_sidebar.render_panel(&theme));
+            let chat_drag_sign = theme.dir.drag_delta_x(-1.0);
             let resize_handle = div()
                 .id("chat-sidebar-resize-handle")
                 .flex()
@@ -5566,8 +5627,8 @@ impl ZincApp {
                 .cursor(CursorStyle::ResizeLeftRight)
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
-                        this.start_split_drag(DragTarget::ChatSidebar, -1.0, ev, cx);
+                    cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                        this.start_split_drag(DragTarget::ChatSidebar, chat_drag_sign, ev, cx);
                     }),
                 )
                 .child(
@@ -5579,8 +5640,7 @@ impl ZincApp {
                 );
             div()
                 .id("zinc-main-with-chat")
-                .flex()
-                .flex_row()
+                .flex_row_dir(theme.dir)
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
@@ -5629,6 +5689,7 @@ impl ZincApp {
             .size_full()
             .bg(theme.canvas)
             .font_family(theme.font_sans.clone())
+            .with_locale_fallbacks(&theme.font_fallbacks)
             .text_size(px(13. * theme.scale))
             .text_color(theme.foreground)
             .track_focus(&self.focus_handle)
@@ -5750,7 +5811,7 @@ impl ZincApp {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Choose a library file".into()),
+            prompt: Some(zn_ui_theme::tr(zn_i18n::MsgId::AppChooseLibraryFile)),
         });
         let state = self.state.clone();
         cx.spawn(async move |_, cx| {
@@ -5775,7 +5836,7 @@ impl ZincApp {
         let actions = div().flex().flex_wrap().justify_center().gap(px(8.)).child(
             button(
                 "startup-error-choose",
-                "Choose another library…",
+                zn_ui_theme::tr(zn_i18n::MsgId::AppChooseAnotherLibrary),
                 None,
                 ButtonVariant::Primary,
                 30.,
@@ -5789,7 +5850,10 @@ impl ZincApp {
             let path = copy.path.clone();
             button(
                 "startup-error-restore",
-                &format!("Go back to the backup of {}", copy.made),
+                zn_ui_theme::tf(
+                    zn_i18n::MsgId::AppStartupRestoreBackup,
+                    &[("date", zn_i18n::Arg::Ltr(&copy.made))],
+                ),
                 None,
                 ButtonVariant::Outline,
                 30.,
@@ -5806,7 +5870,7 @@ impl ZincApp {
         let actions = actions.child(
             button(
                 "startup-error-log",
-                "Open log",
+                zn_ui_theme::tr(zn_i18n::MsgId::AppOpenLog),
                 None,
                 ButtonVariant::Outline,
                 30.,
@@ -5834,7 +5898,15 @@ impl ZincApp {
                 div()
                     .text_size(px(18. * theme.scale))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(error.title),
+                    .child(match error.title {
+                        s if s == zn_i18n::MsgId::AppDesktopOpenError.english() => {
+                            zn_ui_theme::tr(zn_i18n::MsgId::AppDesktopOpenError)
+                        }
+                        s if s == zn_i18n::MsgId::AppDesktopAlreadyOpen.english() => {
+                            zn_ui_theme::tr(zn_i18n::MsgId::AppDesktopAlreadyOpen)
+                        }
+                        other => SharedString::from(other),
+                    }),
             )
             .child(line(error.path.clone()).text_color(theme.muted_foreground))
             .child(line(error.reason.clone()))
@@ -6100,12 +6172,17 @@ impl ZincApp {
                 } else {
                     let updated = handle.update(cx, |view, win, cx| {
                         if !same_id {
-                            let (title, w, h) = integration_dialog_window_spec(
+                            let (_, w, h) = integration_dialog_window_spec(
                                 &pending.kind,
                                 editing_existing,
                                 is_note,
                             );
-                            win.set_window_title(title);
+                            let title = integration_dialog_window_title(
+                                &pending.kind,
+                                editing_existing,
+                                is_note,
+                            );
+                            win.set_window_title(title.as_ref());
                             if kind_changed
                                 || pending.kind == "citation"
                                 || pending.kind == zn_ui_state::UNIVERSAL_CITE_DIALOG_KIND
@@ -6492,7 +6569,7 @@ impl ZincApp {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("Attach".into()),
+            prompt: Some(zn_ui_theme::tr(zn_i18n::MsgId::AppAttachLabel)),
         });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = chosen.await else {
@@ -6529,7 +6606,9 @@ impl ZincApp {
                         .ai_chat
                         .custom_name
                         .clone()
-                        .unwrap_or_else(|| "Custom assistant".to_owned()),
+                        .unwrap_or_else(|| {
+                            zn_i18n::t(zn_i18n::MsgId::AppChatCustomAssistant).to_string()
+                        }),
                     executable: exe.clone(),
                     args: st.ai_chat.custom_args.clone(),
                     env: st.ai_chat.custom_env.clone(),
@@ -6941,7 +7020,7 @@ impl ZincApp {
             if let Err(err) = v.apply_snapshot(snap, window, cx) {
                 log::error!("AI Chat snapshot rejected: {err}");
                 v.set_status_banner(
-                    Some("Could not refresh chat view. Try starting a new chat.".to_owned()),
+                    Some(zn_ui_theme::tr(zn_i18n::MsgId::AppChatRefreshFailed).to_string()),
                     cx,
                 );
             }

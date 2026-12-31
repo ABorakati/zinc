@@ -91,13 +91,19 @@ impl Limit<'_> {
 /// The line for attached papers that a limited chat cannot open.
 pub(crate) fn outside_limit_line<'a>(mut titles: impl Iterator<Item = &'a str>) -> Option<String> {
     let first = short(titles.next()?, MAX_LABEL_CHARS);
-    let more = match titles.count() {
-        0 => String::new(),
-        n => format!(" and {n} more"),
-    };
-    Some(format!(
-        "This chat is limited to some papers, so the assistant cannot open \u{201c}{first}\u{201d}{more}. Press Change below and choose Whole library to allow it."
-    ))
+    match titles.count() {
+        0 => Some(zn_i18n::tf(
+            zn_i18n::MsgId::AppChatScopeLimitedOne,
+            &[("first", zn_i18n::Arg::Text(&first))],
+        )),
+        n => Some(zn_i18n::tf(
+            zn_i18n::MsgId::AppChatScopeLimitedMore,
+            &[
+                ("first", zn_i18n::Arg::Text(&first)),
+                ("count", zn_i18n::Arg::Int(n as i64)),
+            ],
+        )),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -521,8 +527,9 @@ impl Chips {
             return None;
         }
         if self.attached.len() >= MAX_ATTACHED {
-            return Some(format!(
-                "You can attach up to {MAX_ATTACHED} things to one question."
+            return Some(zn_i18n::tf(
+                zn_i18n::MsgId::AppChatAttachLimit,
+                &[("max", zn_i18n::Arg::Int(MAX_ATTACHED as i64))],
             ));
         }
         self.next_id += 1;
@@ -558,12 +565,16 @@ impl Chips {
         for path in paths {
             let name = file_name(&path);
             let next = match std::fs::metadata(&path) {
-                Ok(meta) if meta.is_dir() => Some(format!(
-                    "\u{201c}{name}\u{201d} is a folder. Attach the files in it."
+                Ok(meta) if meta.is_dir() => Some(zn_i18n::tf(
+                    zn_i18n::MsgId::AppChatAttachIsFolder,
+                    &[("name", zn_i18n::Arg::Text(&name))],
                 )),
-                Ok(meta) if meta.len() > MAX_FILE_BYTES => Some(format!(
-                    "\u{201c}{name}\u{201d} is too large. Attached files can be up to {} MB.",
-                    MAX_FILE_BYTES / 1024 / 1024
+                Ok(meta) if meta.len() > MAX_FILE_BYTES => Some(zn_i18n::tf(
+                    zn_i18n::MsgId::AppChatAttachTooLarge,
+                    &[
+                        ("name", zn_i18n::Arg::Text(&name)),
+                        ("mb", zn_i18n::Arg::Int((MAX_FILE_BYTES / 1024 / 1024) as i64)),
+                    ],
                 )),
                 Ok(meta) => {
                     if image_mime(&path).is_some() && meta.len() <= MAX_IMAGE_BYTES {

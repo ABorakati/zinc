@@ -508,7 +508,7 @@ impl AnnotationStore {
                 });
             if let Err(error) = &result {
                 state.toast(
-                    "Could not save annotations",
+                    zn_ui_theme::tr(zn_i18n::MsgId::ReaderToastSaveAnnotsErr),
                     Some(error.clone()),
                     zn_ui_state::ToastKind::Error,
                     cx,

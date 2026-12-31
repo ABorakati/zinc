@@ -8,6 +8,7 @@ license.workspace = true
 gpui.workspace = true
 serde_json.workspace = true
 zn-ui-theme = { path = "../zn-ui-theme" }
+zn-i18n = { path = "../zn-i18n" }
 zn-ui-state = { path = "../zn-ui-state" }
 zn-plugin-sup.workspace = true
 zn-engine-ctl = { path = "../zn-engine-ctl" }

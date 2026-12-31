@@ -215,7 +215,7 @@ impl StandaloneStylePickerState {
         cx: &mut Context<V>,
     ) -> Self {
         let style_search_input = cx.new(|cx| {
-            ZnTextInput::new("Search installed & 2,800+ Zotero styles…", cx)
+            ZnTextInput::new(zn_ui_theme::tr(zn_i18n::MsgId::ChromeCiteSearchStyles), cx)
                 .with_bordered()
                 .with_font_size(12.)
         });
@@ -346,8 +346,11 @@ impl StandaloneStylePickerState {
                             st.refresh_cite_preview(cx);
                             st.save_prefs_now();
                             st.toast(
-                                format!("Installed \"{chosen_title}\""),
-                                Some("Now active for citations and previews.".into()),
+                                zn_ui_theme::tf(
+                                    zn_i18n::MsgId::CiteToastInstalledStyle,
+                                    &[("title", zn_i18n::Arg::Text(&chosen_title))],
+                                ),
+                                Some(zn_ui_theme::tr(zn_i18n::MsgId::CiteToastInstalledStyleDesc).to_string()),
                                 ToastKind::Success,
                                 cx,
                             );
@@ -358,7 +361,10 @@ impl StandaloneStylePickerState {
                     Err(err) => {
                         state.update(cx, |st, cx| {
                             st.toast(
-                                format!("Could not install \"{style_title}\""),
+                                zn_ui_theme::tf(
+                                    zn_i18n::MsgId::CiteToastInstallStyleErr,
+                                    &[("title", zn_i18n::Arg::Text(&style_title))],
+                                ),
                                 Some(err),
                                 ToastKind::Error,
                                 cx,
@@ -374,14 +380,14 @@ impl StandaloneStylePickerState {
 }
 
 /// Compact 1-line description shown inside the Citation Manager format dropdown.
-fn format_dropdown_hint(fmt: UniversalCiteFormat) -> &'static str {
+fn format_dropdown_hint(fmt: UniversalCiteFormat) -> SharedString {
     match fmt {
-        UniversalCiteFormat::PlainText => "In-text plain text (no links)",
-        UniversalCiteFormat::Formatted => "In-text rich HTML + Refresh",
-        UniversalCiteFormat::Bibliography => "Full reference entry",
-        UniversalCiteFormat::Latex => "\\cite{key}",
-        UniversalCiteFormat::Pandoc => "[@key]",
-        UniversalCiteFormat::Scannable => "{Author, Year}",
+        UniversalCiteFormat::PlainText => zn_ui_theme::tr(zn_i18n::MsgId::CiteFmtPlainDesc),
+        UniversalCiteFormat::Formatted => zn_ui_theme::tr(zn_i18n::MsgId::CiteFmtFormattedDesc),
+        UniversalCiteFormat::Bibliography => zn_ui_theme::tr(zn_i18n::MsgId::CiteFmtBibDesc),
+        UniversalCiteFormat::Latex => SharedString::from("\\cite{key}"),
+        UniversalCiteFormat::Pandoc => SharedString::from("[@key]"),
+        UniversalCiteFormat::Scannable => SharedString::from("{Author, Year}"),
     }
 }
 
@@ -411,19 +417,22 @@ fn render_style_picker_panel<V: 'static>(
     let browse_repo = style_picker.browse_repo;
     let browse_btn_id: SharedString = format!("{id_prefix}-browse-repo-btn").into();
     let browse_btn_label: SharedString = match &style_picker.repo_state {
-        StandaloneRepoState::Loading => "Loading repository…".into(),
+        StandaloneRepoState::Loading => zn_ui_theme::tr(zn_i18n::MsgId::CiteRepoLoading),
         StandaloneRepoState::Loaded(entries) => {
             if browse_repo {
-                "Hide repository".into()
+                zn_ui_theme::tr(zn_i18n::MsgId::CiteRepoHide)
             } else {
-                format!("Browse repository ({})", entries.len()).into()
+                zn_ui_theme::tf(
+                    zn_i18n::MsgId::CiteRepoBrowseCount,
+                    &[("count", zn_i18n::Arg::Int(entries.len() as i64))],
+                )
             }
         }
         StandaloneRepoState::Idle | StandaloneRepoState::Error(_) => {
             if browse_repo {
-                "Hide repository".into()
+                zn_ui_theme::tr(zn_i18n::MsgId::CiteRepoHide)
             } else {
-                "Browse repository".into()
+                zn_ui_theme::tr(zn_i18n::MsgId::CiteRepoBrowse)
             }
         }
     };
@@ -439,7 +448,7 @@ fn render_style_picker_panel<V: 'static>(
                 .text_size(px(11. * theme.scale))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.muted_foreground)
-                .child("Citation Style"),
+                .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeCiteStyleTitle)),
         )
         .child(
             div()
@@ -749,7 +758,7 @@ fn render_style_picker_panel<V: 'static>(
                                         .text_size(px(11. * theme.scale))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.primary_deep)
-                                        .child("Search 2,800+ Zotero Style Repository styles…"),
+                                        .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeCiteSearchRepo)),
                                 ),
                         )
                         .child(icon("download", 11., theme.primary_deep)),
@@ -766,7 +775,7 @@ fn render_style_picker_panel<V: 'static>(
                         .text_size(px(11. * theme.scale))
                         .text_color(theme.muted_foreground)
                         .child(icon("loader", 12., theme.muted_foreground))
-                        .child("Loading Zotero Style Repository…"),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeCiteLoadingRepo)),
                 );
             }
             StandaloneRepoState::Error(err_msg) => {
@@ -789,9 +798,10 @@ fn render_style_picker_panel<V: 'static>(
                                 .text_ellipsis()
                                 .text_size(px(10.5 * theme.scale))
                                 .text_color(theme.muted_foreground)
-                                .child(SharedString::from(format!(
-                                    "Repository offline: {err_short}"
-                                ))),
+                                .child(zn_ui_theme::tf(
+                                    zn_i18n::MsgId::CiteRepoOffline,
+                                    &[("err", zn_i18n::Arg::Text(&err_short))],
+                                )),
                         )
                         .child(
                             div()
@@ -811,7 +821,7 @@ fn render_style_picker_panel<V: 'static>(
                                 .text_size(px(10.5 * theme.scale))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.foreground)
-                                .child("Retry"),
+                                .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeCiteRetry)),
                         ),
                 );
             }
@@ -830,7 +840,7 @@ fn render_style_picker_panel<V: 'static>(
                             .text_size(px(10. * theme.scale))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.muted_foreground)
-                            .child("Zotero Style Repository"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::CiteRepoHeading)),
                     );
                     for (idx, entry) in repo_hits.into_iter().enumerate() {
                         let is_installing =
@@ -944,13 +954,13 @@ fn render_style_picker_panel<V: 'static>(
                                                 .text_color(theme.primary_deep)
                                                 .whitespace_nowrap()
                                                 .child(if is_installing {
-                                                    "Installing…"
+                                                    zn_ui_theme::tr(zn_i18n::MsgId::FirstRunInstallingEllipsis)
                                                 } else if is_active {
-                                                    "Active"
+                                                    zn_ui_theme::tr(zn_i18n::MsgId::SettingsStatusActive)
                                                 } else if is_installed {
-                                                    "Use"
+                                                    zn_ui_theme::tr(zn_i18n::MsgId::SettingsBtnUse)
                                                 } else {
-                                                    "Install"
+                                                    zn_ui_theme::tr(zn_i18n::MsgId::CommonInstall)
                                                 }),
                                         ),
                                 ),
@@ -963,7 +973,7 @@ fn render_style_picker_panel<V: 'static>(
                             .py(px(10.))
                             .text_size(px(11. * theme.scale))
                             .text_color(theme.muted_foreground)
-                            .child("No matching citation styles found."),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeCiteNoMatchingStyles)),
                     );
                 }
             }
@@ -975,7 +985,7 @@ fn render_style_picker_panel<V: 'static>(
                 .py(px(10.))
                 .text_size(px(11. * theme.scale))
                 .text_color(theme.muted_foreground)
-                .child("No installed styles match your search."),
+                .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeCiteNoInstalledMatch)),
         );
     }
 
@@ -1089,7 +1099,7 @@ pub(super) fn render_standalone_cite_settings<V: 'static>(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
                         .whitespace_nowrap()
-                        .child("Back to Citation Manager"),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeCiteBackToManager)),
                 ),
         )
         .child(
@@ -1099,17 +1109,36 @@ pub(super) fn render_standalone_cite_settings<V: 'static>(
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.foreground)
                 .whitespace_nowrap()
-                .child("Citation Manager Settings"),
+                .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeCiteManagerSettings)),
         );
 
     // 1. Citation Engine selector
-    let engines: &[(&'static str, CiteEngine, &'static str, &'static str)] = &[
-        ("rs", CiteEngine::CiteprocRs, "citeproc-rs", "Recommended"),
-        ("js", CiteEngine::Citeproc, "citeproc-js", "Zotero"),
-        ("hayagriva", CiteEngine::Hayagriva, "Hayagriva", "Quick"),
+    let engines: &[(&'static str, CiteEngine, &'static str, SharedString)] = &[
+        (
+            "rs",
+            CiteEngine::CiteprocRs,
+            "citeproc-rs",
+            zn_ui_theme::tr(zn_i18n::MsgId::CiteEngineRecommended),
+        ),
+        (
+            "js",
+            CiteEngine::Citeproc,
+            "citeproc-js",
+            SharedString::from("Zotero"),
+        ),
+        (
+            "hayagriva",
+            CiteEngine::Hayagriva,
+            "Hayagriva",
+            zn_ui_theme::tr(zn_i18n::MsgId::CiteEngineQuick),
+        ),
     ];
     let mut engine_row = div().flex().flex_row().gap(px(6.)).w_full();
-    for &(slug, engine, title, sub) in engines {
+    for (slug, engine, title, sub) in engines {
+        let slug = *slug;
+        let engine = *engine;
+        let title = *title;
+        let sub = sub.clone();
         let is_active = cite_engine == engine;
         let st_click = state.clone();
         let btn_id: SharedString = format!("{id_prefix}-engine-{slug}").into();
@@ -1170,7 +1199,7 @@ pub(super) fn render_standalone_cite_settings<V: 'static>(
         );
     }
 
-    let engine_section = settings_section("Citation Engine", theme).child(engine_row);
+    let engine_section = settings_section(zn_ui_theme::tr(zn_i18n::MsgId::ChromeCiteEngine), theme).child(engine_row);
 
     // 2. Full Searchable Citation Style Picker (Installed + Zotero Style Repository)
     let style_section = render_style_picker_panel(
@@ -1230,7 +1259,7 @@ pub(super) fn render_standalone_cite_settings<V: 'static>(
                             theme.muted_foreground
                         })
                         .whitespace_nowrap()
-                        .child(sample.label()),
+                        .child(sample.label_tr()),
                 ),
         );
     }
@@ -1252,9 +1281,9 @@ pub(super) fn render_standalone_cite_settings<V: 'static>(
             .text_size(px(11.5 * theme.scale))
             .text_color(theme.muted_foreground)
             .child(if cite_preview_pending {
-                "Formatting…"
+                zn_ui_theme::tr(zn_i18n::MsgId::ChromeCiteFormatting)
             } else {
-                "Preview pending…"
+                zn_ui_theme::tr(zn_i18n::MsgId::CitePreviewPending)
             })
             .into_any_element()
     } else {
@@ -1275,7 +1304,7 @@ pub(super) fn render_standalone_cite_settings<V: 'static>(
                     .font_family(theme.font_title.clone())
                     .text_size(px(12. * theme.scale))
                     .text_color(theme.muted_foreground)
-                    .child("This style has no bibliography."),
+                    .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeCiteNoBib)),
             );
         } else {
             for line in bib_lines {
@@ -1303,7 +1332,7 @@ pub(super) fn render_standalone_cite_settings<V: 'static>(
                             .text_size(px(10.5 * theme.scale))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.muted_foreground)
-                            .child("In-text"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeCiteInText)),
                     )
                     .child(
                         div()
@@ -1314,7 +1343,7 @@ pub(super) fn render_standalone_cite_settings<V: 'static>(
                                 theme.foreground
                             })
                             .child(if cit_empty {
-                                SharedString::from("No in-text citation for this style.")
+                                zn_ui_theme::tr(zn_i18n::MsgId::CiteNoInText)
                             } else {
                                 SharedString::from(cit_raw)
                             }),
@@ -1331,7 +1360,7 @@ pub(super) fn render_standalone_cite_settings<V: 'static>(
                             .text_size(px(10.5 * theme.scale))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.muted_foreground)
-                            .child("Bibliography"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeCiteBibliography)),
                     )
                     .child(bib_col),
             )
@@ -1348,7 +1377,7 @@ pub(super) fn render_standalone_cite_settings<V: 'static>(
                 .text_size(px(11. * theme.scale))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.muted_foreground)
-                .child("Live Preview"),
+                .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeCiteLivePreview)),
         )
         .when(cite_preview_pending, |d| {
             d.child(
@@ -1359,7 +1388,7 @@ pub(super) fn render_standalone_cite_settings<V: 'static>(
                     .bg(theme.muted)
                     .text_size(px(10. * theme.scale))
                     .text_color(theme.muted_foreground)
-                    .child("Formatting…"),
+                    .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeCiteFormatting)),
             )
         });
 
@@ -1435,7 +1464,7 @@ pub(super) fn render_standalone_cite_settings<V: 'static>(
         );
     }
 
-    let format_section = settings_section("Default Copy Format", theme)
+    let format_section = settings_section(zn_ui_theme::tr(zn_i18n::MsgId::CiteSetDefaultCopyFmt), theme)
         .child(fmt_pills)
         .child(
             div()
@@ -1450,7 +1479,7 @@ pub(super) fn render_standalone_cite_settings<V: 'static>(
     let st_edge = state.clone();
 
     let hotkey_subtitle = if hotkey_label.trim().is_empty() {
-        "Global keyboard shortcut".to_owned()
+        zn_ui_theme::tr(zn_i18n::MsgId::CiteSetGlobalShortcutDesc).to_string()
     } else {
         hotkey_label
     };
@@ -1468,7 +1497,7 @@ pub(super) fn render_standalone_cite_settings<V: 'static>(
         .bg(theme.card_surface_bg())
         .px(px(10.))
         .child(settings_toggle_row(
-            "Global shortcut",
+            zn_ui_theme::tr(zn_i18n::MsgId::CiteSetGlobalShortcut),
             &hotkey_subtitle,
             false,
             toggle_switch(hotkey_toggle_id, hotkey_enabled, theme)
@@ -1483,8 +1512,8 @@ pub(super) fn render_standalone_cite_settings<V: 'static>(
             theme,
         ))
         .child(settings_toggle_row(
-            "Pin always on top",
-            "Keep open after copying a citation",
+            zn_ui_theme::tr(zn_i18n::MsgId::CiteSetPinOnTop),
+            zn_ui_theme::tr(zn_i18n::MsgId::CiteSetPinOnTopDesc).as_ref(),
             false,
             toggle_switch(pin_toggle_id, pinned, theme)
                 .debug_selector(move || format!("{id_prefix}-toggle-pin"))
@@ -1498,8 +1527,8 @@ pub(super) fn render_standalone_cite_settings<V: 'static>(
             theme,
         ))
         .child(settings_toggle_row(
-            "Always-on right-edge tab",
-            "Show docked citation pull tab",
+            zn_ui_theme::tr(zn_i18n::MsgId::CiteSetRightEdgeTab),
+            zn_ui_theme::tr(zn_i18n::MsgId::CiteSetRightEdgeTabDesc).as_ref(),
             true,
             toggle_switch(edge_toggle_id, edge_tab_enabled, theme)
                 .debug_selector(move || format!("{id_prefix}-toggle-edge-tab"))
@@ -1513,7 +1542,7 @@ pub(super) fn render_standalone_cite_settings<V: 'static>(
             theme,
         ));
 
-    let behavior_section = settings_section("Standalone & Window", theme).child(behavior_card);
+    let behavior_section = settings_section(zn_ui_theme::tr(zn_i18n::MsgId::ChromeCiteStandaloneWindow), theme).child(behavior_card);
 
     let scroll_id: SharedString = format!("{id_prefix}-settings-scroll").into();
     let scroll_body = div()
@@ -1560,7 +1589,8 @@ pub(super) fn render_standalone_cite_settings<V: 'static>(
         .into_any_element()
 }
 
-fn settings_section(title: &'static str, theme: &ThemeTokens) -> gpui::Div {
+fn settings_section(title: impl Into<SharedString>, theme: &ThemeTokens) -> gpui::Div {
+    let title = title.into();
     div().flex().flex_col().gap(px(6.)).w_full().child(
         div()
             .text_size(px(11. * theme.scale))
@@ -1571,7 +1601,7 @@ fn settings_section(title: &'static str, theme: &ThemeTokens) -> gpui::Div {
 }
 
 fn settings_toggle_row(
-    label: &'static str,
+    label: impl Into<SharedString>,
     subtitle: &str,
     last: bool,
     control: AnyElement,
@@ -1596,7 +1626,7 @@ fn settings_toggle_row(
                         .text_size(px(12. * theme.scale))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
-                        .child(label),
+                        .child(label.into()),
                 )
                 .child(
                     div()
@@ -1732,7 +1762,7 @@ impl EdgeCiteSidebarView {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         let search_input = cx.new(|cx| {
-            ZnTextInput::new("Search library to cite…", cx)
+            ZnTextInput::new(zn_ui_theme::tr(zn_i18n::MsgId::ChromeCiteSearchLibrary), cx)
                 .with_bordered()
                 .with_font_size(12.5)
         });
@@ -2249,15 +2279,21 @@ impl EdgeCiteSidebarView {
             UniversalCiteFormat::Latex => format_latex_cluster(&items, latex_command),
             UniversalCiteFormat::Pandoc => format_pandoc_cluster(&items),
             UniversalCiteFormat::Scannable => format_scannable_cluster(&items),
-            UniversalCiteFormat::PlainText => {
-                format!("Plain text in-text citation ({style} style)")
-            }
-            UniversalCiteFormat::Formatted => {
-                format!("Rich HTML + plain text in-text citation ({style} style)")
-            }
-            UniversalCiteFormat::Bibliography => {
-                format!("Rich HTML + plain text bibliography entry ({style} style)")
-            }
+            UniversalCiteFormat::PlainText => zn_ui_theme::tf(
+                zn_i18n::MsgId::CiteFmtDetailPlain,
+                &[("style", zn_i18n::Arg::Text(&style))],
+            )
+            .to_string(),
+            UniversalCiteFormat::Formatted => zn_ui_theme::tf(
+                zn_i18n::MsgId::CiteFmtDetailRich,
+                &[("style", zn_i18n::Arg::Text(&style))],
+            )
+            .to_string(),
+            UniversalCiteFormat::Bibliography => zn_ui_theme::tf(
+                zn_i18n::MsgId::CiteFmtDetailBib,
+                &[("style", zn_i18n::Arg::Text(&style))],
+            )
+            .to_string(),
         })
     }
 
@@ -2330,7 +2366,7 @@ impl EdgeCiteSidebarView {
             Err(err) => {
                 self.state.update(cx, |st, cx| {
                     st.toast(
-                        "Citation insert failed",
+                        zn_ui_theme::tr(zn_i18n::MsgId::CiteToastInsertFailed),
                         Some(err.to_string()),
                         ToastKind::Error,
                         cx,
@@ -2431,7 +2467,7 @@ impl EdgeCiteSidebarView {
             Err(err) => {
                 self.state.update(cx, |st, cx| {
                     st.toast(
-                        "Citation copy failed",
+                        zn_ui_theme::tr(zn_i18n::MsgId::CiteToastCopyFailed),
                         Some(err.to_string()),
                         zn_ui_state::ToastKind::Error,
                         cx,
@@ -2529,8 +2565,7 @@ impl Render for EdgeCiteSidebarView {
             let resize_handle = div()
                 .id("edge-cite-resize-handle")
                 .debug_selector(|| "edge-cite-resize-handle".into())
-                .tooltip(cite_settings_tooltip(
-                    "Drag to resize · Double-click to reset width",
+                .tooltip(cite_settings_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ChromeEdgeTipResize),
                 ))
                 .absolute()
                 .top_0()
@@ -2626,7 +2661,7 @@ impl Render for EdgeCiteSidebarView {
             let refresh_btn = div()
                 .id("edge-cite-refresh-clipboard-btn")
                 .debug_selector(|| "edge-cite-refresh-clipboard-btn".into())
-                .tooltip(cite_settings_tooltip("Refresh citations from clipboard"))
+                .tooltip(cite_settings_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ChromeCiteRefreshClipboardTip)))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -2652,14 +2687,14 @@ impl Render for EdgeCiteSidebarView {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
                             .whitespace_nowrap()
-                            .child("Refresh"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeCiteRefresh)),
                     )
                 });
 
             let pin_tooltip = if pinned {
-                "Pinned: stays open. Click to unpin"
+                zn_ui_theme::tr(zn_i18n::MsgId::CitePinTipPinned)
             } else {
-                "Keep open when you click elsewhere"
+                zn_ui_theme::tr(zn_i18n::MsgId::CitePinTipUnpinned)
             };
             let pin_btn = div()
                 .id("edge-cite-pin-btn")
@@ -2695,15 +2730,18 @@ impl Render for EdgeCiteSidebarView {
                             })
                             .text_color(pin_fg)
                             .whitespace_nowrap()
-                            .child(if pinned { "Pinned" } else { "Pin" }),
+                            .child(if pinned {
+                        zn_ui_theme::tr(zn_i18n::MsgId::ItemMenuPinned)
+                    } else {
+                        zn_ui_theme::tr(zn_i18n::MsgId::ChromeCitePin)
+                    }),
                     )
                 });
 
             let width_btn = div()
                 .id("edge-cite-width-btn")
                 .debug_selector(|| "edge-cite-width-btn".into())
-                .tooltip(cite_settings_tooltip(
-                    "Cycle sidebar width (380 · 480 · 620 px)",
+                .tooltip(cite_settings_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ChromeEdgeTipCycleWidth),
                 ))
                 .flex()
                 .size(px(26.))
@@ -2744,7 +2782,7 @@ impl Render for EdgeCiteSidebarView {
                             div()
                                 .id("edge-cite-collapse-btn")
                                 .debug_selector(|| "edge-cite-collapse-btn".into())
-                                .tooltip(cite_settings_tooltip("Collapse to edge tab"))
+                                .tooltip(cite_settings_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ChromeCiteCollapseEdge)))
                                 .flex_none()
                                 .flex()
                                 .size(px(26.))
@@ -2771,7 +2809,7 @@ impl Render for EdgeCiteSidebarView {
                                 .text_size(px(13.5 * theme.scale))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.foreground)
-                                .child("Citation Manager"),
+                                .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeCiteManager)),
                         ),
                 )
                 .child(
@@ -2787,7 +2825,7 @@ impl Render for EdgeCiteSidebarView {
                             div()
                                 .id("edge-cite-settings-btn")
                                 .debug_selector(|| "edge-cite-settings-btn".into())
-                                .tooltip(cite_settings_tooltip("Citation Manager settings"))
+                                .tooltip(cite_settings_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ChromeCiteManagerSettingsTip)))
                                 .flex()
                                 .size(px(26.))
                                 .items_center()
@@ -2807,7 +2845,7 @@ impl Render for EdgeCiteSidebarView {
                             div()
                                 .id("edge-cite-disable-btn")
                                 .debug_selector(|| "edge-cite-disable-btn".into())
-                                .tooltip(cite_settings_tooltip("Hide citation manager"))
+                                .tooltip(cite_settings_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ChromeCiteHideManager)))
                                 .flex()
                                 .size(px(26.))
                                 .items_center()
@@ -2865,9 +2903,9 @@ impl Render for EdgeCiteSidebarView {
             let format_dropdown_btn = div()
                 .id("edge-cite-format-dropdown-btn")
                 .debug_selector(|| "edge-cite-format-dropdown-btn".into())
-                .tooltip(cite_settings_tooltip(format!(
-                    "Output format ({}+1–6 or Tab to cycle)",
-                    alt_key_name()
+                .tooltip(cite_settings_tooltip(zn_ui_theme::tf(
+                    zn_i18n::MsgId::CiteFormatTip,
+                    &[("alt", zn_i18n::Arg::Ltr(alt_key_name()))],
                 )))
                 .flex_1()
                 .min_w_0()
@@ -2926,8 +2964,7 @@ impl Render for EdgeCiteSidebarView {
             let active_style_btn = div()
                 .id("edge-cite-active-style-btn")
                 .debug_selector(|| "edge-cite-active-style-btn".into())
-                .tooltip(cite_settings_tooltip(
-                    "Switch citation style (installed & 2,800+ Zotero styles)",
+                .tooltip(cite_settings_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ChromeEdgeTipSwitchStyle),
                 ))
                 .flex_1()
                 .min_w_0()
@@ -3192,7 +3229,10 @@ impl Render for EdgeCiteSidebarView {
                                 .text_size(px(11.5 * theme.scale))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.primary_deep)
-                                .child(SharedString::from(format!("Copied! — {copied_preview}"))),
+                                .child(zn_ui_theme::tf(
+                        zn_i18n::MsgId::ChromeCiteCopiedPreview,
+                        &[("preview", zn_i18n::Arg::Text(&copied_preview))],
+                    )),
                         ),
                 );
             }
@@ -3252,11 +3292,11 @@ impl Render for EdgeCiteSidebarView {
                     .clone()
                     .or_else(|| self.live_preview(&cite_style, &latex_cmd));
                 let count = self.cluster.len();
-                let count_label = if count == 1 {
-                    "1 item in cluster".to_owned()
-                } else {
-                    format!("{count} items in cluster")
-                };
+                let count_label = zn_ui_theme::tr_plural(
+                    zn_i18n::MsgId::CiteClusterCount,
+                    count as u64,
+                    &[("count", zn_i18n::Arg::Int(count as i64))],
+                );
 
                 let cluster_header = div()
                     .flex()
@@ -3292,7 +3332,10 @@ impl Render for EdgeCiteSidebarView {
                                     .text_color(theme.primary_deep)
                                     .whitespace_nowrap()
                                     .child(SharedString::from(zn_ui_state::platform_keys(
-                                        &format!("Copied ({count}) · Ctrl+V"),
+                                        &zn_ui_theme::tf(
+                                            zn_i18n::MsgId::CiteCopiedPaste,
+                                            &[("count", zn_i18n::Arg::Int(count as i64))],
+                                        ),
                                     ))),
                             ),
                     );
@@ -3359,9 +3402,9 @@ impl Render for EdgeCiteSidebarView {
                         .text_size(px(12. * theme.scale))
                         .text_color(theme.muted_foreground)
                         .child(if query.trim().is_empty() {
-                            "No items in the current library view."
+                            zn_ui_theme::tr(zn_i18n::MsgId::CiteEmptyLibView)
                         } else {
-                            "No matching items found."
+                            zn_ui_theme::tr(zn_i18n::MsgId::CiteEmptyMatching)
                         }),
                 );
             } else {
@@ -3489,8 +3532,7 @@ impl Render for EdgeCiteSidebarView {
                                             .debug_selector(move || {
                                                 format!("edge-cite-quick-insert-{idx}")
                                             })
-                                            .tooltip(cite_settings_tooltip(
-                                                "Insert directly into active document",
+                                            .tooltip(cite_settings_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ChromeEdgeTipInsertDoc),
                                             ))
                                             .flex_none()
                                             .flex()
@@ -3515,7 +3557,7 @@ impl Render for EdgeCiteSidebarView {
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(theme.primary_deep)
                                                     .whitespace_nowrap()
-                                                    .child("Insert"),
+                                                    .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeCiteInsert)),
                                             ),
                                     )
                                     .child(
@@ -3524,7 +3566,7 @@ impl Render for EdgeCiteSidebarView {
                                             .debug_selector(move || {
                                                 format!("edge-cite-quick-copy-{idx}")
                                             })
-                                            .tooltip(cite_settings_tooltip("Copy citation"))
+                                            .tooltip(cite_settings_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ChromeCiteCopyCitationTip)))
                                             .flex_none()
                                             .flex()
                                             .items_center()
@@ -3566,11 +3608,19 @@ impl Render for EdgeCiteSidebarView {
 
             let has_copy_target = !self.cluster.is_empty() || !self.cached_matches.is_empty();
             let footer_hint = if !self.cluster.is_empty() {
-                zn_ui_state::platform_keys(&format!("{} selected · Ctrl+Enter", self.cluster.len()))
+                zn_ui_state::platform_keys(&zn_ui_theme::tf(
+                    zn_i18n::MsgId::CiteSelectedConfirm,
+                    &[("count", zn_i18n::Arg::Int(self.cluster.len() as i64))],
+                ))
             } else if let Some(top) = self.cached_matches.first() {
-                format!("Top match: {}", truncate_chars(&top.title, 24))
+                let top_t = truncate_chars(&top.title, 24);
+                zn_ui_theme::tf(
+                    zn_i18n::MsgId::CiteTopMatch,
+                    &[("title", zn_i18n::Arg::Text(&top_t))],
+                )
+                .to_string()
             } else {
-                "Type to search library".to_owned()
+                zn_ui_theme::tr(zn_i18n::MsgId::CiteTypeToSearch).to_string()
             };
             let footer = div()
                 .flex_none()
@@ -3604,7 +3654,7 @@ impl Render for EdgeCiteSidebarView {
                         .child(
                             button(
                                 "edge-cite-copy-btn",
-                                "Copy",
+                                zn_ui_theme::tr(zn_i18n::MsgId::CommonCopy),
                                 Some("copy"),
                                 ButtonVariant::Outline,
                                 28.,
@@ -3619,7 +3669,7 @@ impl Render for EdgeCiteSidebarView {
                         .child(
                             button(
                                 "edge-cite-insert-btn",
-                                "Insert",
+                                zn_ui_theme::tr(zn_i18n::MsgId::ChromeCiteInsert),
                                 Some("check"),
                                 if has_copy_target {
                                     ButtonVariant::Primary

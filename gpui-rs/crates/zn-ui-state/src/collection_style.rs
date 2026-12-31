@@ -54,6 +54,17 @@ impl CollectionSortKey {
         }
     }
 
+    pub fn label_tr(self) -> gpui::SharedString {
+        use zn_i18n::MsgId;
+        zn_ui_theme::tr(match self {
+            Self::NameAsc => MsgId::StateCollSortNameAsc,
+            Self::NameDesc => MsgId::StateCollSortNameDesc,
+            Self::Created => MsgId::StateCollSortCreated,
+            Self::Modified => MsgId::GroupByDateModified,
+            Self::Items => MsgId::StateCollSortItems,
+        })
+    }
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::NameAsc => "Name A–Z",
@@ -103,6 +114,15 @@ impl CollectionGroupKey {
         }
     }
 
+    pub fn label_tr(self) -> gpui::SharedString {
+        use zn_i18n::MsgId;
+        zn_ui_theme::tr(match self {
+            Self::None => MsgId::GroupNone,
+            Self::Colour => MsgId::StateCollGroupColour,
+            Self::Section => MsgId::StateCollGroupSection,
+        })
+    }
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::None => "None",
@@ -138,6 +158,21 @@ pub fn palette_hex(id: &str) -> Option<&'static str> {
         .iter()
         .find(|(cid, _, _)| *cid == id)
         .map(|(_, _, hex)| *hex)
+}
+
+pub fn palette_label_tr(id: &str) -> gpui::SharedString {
+    use zn_i18n::MsgId;
+    match id {
+        "blue" => zn_ui_theme::tr(MsgId::ColorBlue),
+        "sky" => zn_ui_theme::tr(MsgId::StateCollColorSky),
+        "green" => zn_ui_theme::tr(MsgId::ColorGreen),
+        "amber" => zn_ui_theme::tr(MsgId::StateCollColorAmber),
+        "rust" => zn_ui_theme::tr(MsgId::StateCollColorRust),
+        "rose" => zn_ui_theme::tr(MsgId::StateCollColorRose),
+        "violet" => zn_ui_theme::tr(MsgId::ColorViolet),
+        "slate" => zn_ui_theme::tr(MsgId::StateCollColorSlate),
+        other => gpui::SharedString::from(other.to_owned()),
+    }
 }
 
 /// Exact 24 Lucide icons a collection can use (`folder` is the default and not stored).
@@ -839,7 +874,7 @@ pub fn build_collection_rows(
         let collapsed = store.is_collapsed("pinned");
         out.push(CollectionListRow::Header(CollectionHeaderRow {
             id: "pinned".into(),
-            label: "Pinned".into(),
+            label: zn_ui_theme::tr(zn_i18n::MsgId::ItemMenuPinned).to_string(),
             color: None,
             count: pinned.len(),
             collapsed,
@@ -904,7 +939,7 @@ pub fn build_collection_rows(
                 let collapsed = store.is_collapsed("all");
                 out.push(CollectionListRow::Header(CollectionHeaderRow {
                     id: "all".into(),
-                    label: "All collections".into(),
+                    label: zn_ui_theme::tr(zn_i18n::MsgId::StateAllCollections).to_string(),
                     color: None,
                     count: roots.len(),
                     collapsed,
@@ -918,7 +953,7 @@ pub fn build_collection_rows(
             }
         }
         CollectionGroupKey::Colour => {
-            for &(pid, pname, _) in COLLECTION_PALETTE {
+            for &(pid, _pname, _) in COLLECTION_PALETTE {
                 let members: Vec<&Collection> = roots
                     .iter()
                     .copied()
@@ -938,7 +973,7 @@ pub fn build_collection_rows(
                 let collapsed = store.is_collapsed(&id);
                 out.push(CollectionListRow::Header(CollectionHeaderRow {
                     id,
-                    label: pname.into(),
+                    label: palette_label_tr(pid).to_string(),
                     color: Some(pid.into()),
                     count: members.len(),
                     collapsed,
@@ -964,7 +999,7 @@ pub fn build_collection_rows(
                 let collapsed = store.is_collapsed("col-none");
                 out.push(CollectionListRow::Header(CollectionHeaderRow {
                     id: "col-none".into(),
-                    label: "No colour".into(),
+                    label: zn_ui_theme::tr(zn_i18n::MsgId::StateNoColour).to_string(),
                     color: None,
                     count: uncolored.len(),
                     collapsed,
@@ -1025,7 +1060,7 @@ pub fn build_collection_rows(
                 let collapsed = store.is_collapsed("sec-default");
                 out.push(CollectionListRow::Header(CollectionHeaderRow {
                     id: "sec-default".into(),
-                    label: "Collections".into(),
+                    label: zn_ui_theme::tr(zn_i18n::MsgId::SidebarCollections).to_string(),
                     color: None,
                     count: unsectioned.len(),
                     collapsed,

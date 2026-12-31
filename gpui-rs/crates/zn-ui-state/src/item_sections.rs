@@ -74,6 +74,20 @@ impl ItemSection {
         }
     }
 
+    /// Translated pane header / menu label.
+    pub fn label_tr(self) -> gpui::SharedString {
+        use zn_i18n::MsgId;
+        zn_ui_theme::tr(match self {
+            Self::Info => MsgId::ItemPaneTabDetails,
+            Self::Abstract => MsgId::ItemPaneSecAbstract,
+            Self::Notes => MsgId::ItemPaneSecNotes,
+            Self::Attachments => MsgId::ItemPaneSecAttachments,
+            Self::Collections => MsgId::SidebarCollections,
+            Self::Tags => MsgId::ItemPaneSecTags,
+            Self::Related => MsgId::ItemPaneSecRelated,
+        })
+    }
+
     pub const fn icon(self) -> &'static str {
         match self {
             Self::Info => "info",

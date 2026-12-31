@@ -94,7 +94,7 @@ impl AppState {
     pub fn export_full_to_path_async(&mut self, req: ExportFullRequest, cx: &mut Context<Self>) {
         if self.async_ui_ops_ok() {
             if self.export_in_progress {
-                self.toast("Export already in progress", None, ToastKind::Info, cx);
+                self.toast(zn_i18n::t(zn_i18n::MsgId::ToastExportAlreadyRunning).to_string(), None, ToastKind::Info, cx);
                 return;
             }
             self.export_in_progress = true;
@@ -138,7 +138,7 @@ impl AppState {
                             };
                             st.upsert_toast(
                                 Some(progress_toast),
-                                format!("Exported {} item(s)", result.count),
+                                zn_i18n::tf(zn_i18n::MsgId::ToastExportedItems, &[("count", zn_i18n::Arg::Ltr(&result.count.to_string()))]),
                                 Some(description),
                                 ToastKind::Success,
                                 cx,
@@ -170,14 +170,14 @@ impl AppState {
                     result.path.display().to_string()
                 };
                 self.toast(
-                    format!("Exported {} item(s)", result.count),
+                    zn_i18n::tf(zn_i18n::MsgId::ToastExportedItems, &[("count", zn_i18n::Arg::Ltr(&result.count.to_string()))]),
                     Some(description),
                     ToastKind::Success,
                     cx,
                 );
             }
             Err(error) => {
-                self.toast("Export failed", Some(error), ToastKind::Error, cx);
+                self.toast(zn_i18n::t(zn_i18n::MsgId::ToastExportFailed).to_string(), Some(error), ToastKind::Error, cx);
             }
         }
         cx.notify();

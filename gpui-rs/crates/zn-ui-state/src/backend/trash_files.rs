@@ -54,17 +54,17 @@ pub(crate) fn rename_tag_in_app(
             st.after_tag_change(cx);
             st.toast(
                 if report.merged {
-                    format!("Merged \"{old}\" into \"{clean}\"")
+                    zn_i18n::tf(zn_i18n::MsgId::ToastMergedTagInto, &[("old", zn_i18n::Arg::Text(old)), ("new", zn_i18n::Arg::Text(clean))])
                 } else {
-                    format!("Renamed tag \"{old}\" to \"{clean}\"")
+                    zn_i18n::tf(zn_i18n::MsgId::ToastRenamedTagTo, &[("old", zn_i18n::Arg::Text(old)), ("new", zn_i18n::Arg::Text(clean))])
                 },
-                Some(format!("{} updated", items_text(report.items))),
+                Some(zn_i18n::tf(zn_i18n::MsgId::ToastItemsUpdated, &[("items", zn_i18n::Arg::Text(&items_text(report.items)))])),
                 ToastKind::Success,
                 cx,
             );
         }
         Err(e) => st.toast(
-            "Could not rename tag",
+            zn_i18n::t(zn_i18n::MsgId::ToastRenameTagErr).to_string(),
             Some(e.to_string()),
             ToastKind::Error,
             cx,
@@ -93,14 +93,14 @@ pub(crate) fn merge_tag_in_app(
             }
             st.after_tag_change(cx);
             st.toast(
-                format!("Merged \"{source}\" into \"{clean}\""),
-                Some(format!("{} updated", items_text(report.items))),
+                zn_i18n::tf(zn_i18n::MsgId::ToastMergedTagInto, &[("old", zn_i18n::Arg::Text(source)), ("new", zn_i18n::Arg::Text(clean))]),
+                Some(zn_i18n::tf(zn_i18n::MsgId::ToastItemsUpdated, &[("items", zn_i18n::Arg::Text(&items_text(report.items)))])),
                 ToastKind::Success,
                 cx,
             );
         }
         Err(e) => st.toast(
-            "Could not merge the tags",
+            zn_i18n::t(zn_i18n::MsgId::ToastMergeTagsErr).to_string(),
             Some(e.to_string()),
             ToastKind::Error,
             cx,
@@ -119,14 +119,14 @@ pub(crate) fn delete_tag_in_app(st: &mut AppState, tag: &str, cx: &mut Context<A
             st.tag_filter.retain(|t| t != tag);
             st.after_tag_change(cx);
             st.toast(
-                format!("Deleted tag \"{tag}\""),
-                Some(format!("Removed from {}", items_text(report.items))),
+                zn_i18n::tf(zn_i18n::MsgId::ToastDeletedTagNamed, &[("tag", zn_i18n::Arg::Text(tag))]),
+                Some(zn_i18n::tf(zn_i18n::MsgId::ToastRemovedFromItems, &[("items", zn_i18n::Arg::Text(&items_text(report.items)))])),
                 ToastKind::Success,
                 cx,
             );
         }
         Err(e) => st.toast(
-            "Could not delete tag",
+            zn_i18n::t(zn_i18n::MsgId::ToastDeleteTagErr).to_string(),
             Some(e.to_string()),
             ToastKind::Error,
             cx,
@@ -235,14 +235,27 @@ pub enum TrashConfirm {
 impl TrashConfirm {
     pub fn title(&self) -> String {
         match self {
-            Self::DeletePermanently { items, .. } => {
-                format!("Permanently delete {}?", items_text(*items))
+            Self::DeletePermanently { items, .. } => zn_i18n::tp(
+                zn_i18n::MsgId::TrashConfirmDeletePermTitle,
+                *items as i64,
+                &[("count", zn_i18n::Arg::Int(*items as i64))],
+            ),
+            Self::MoveToTrash(keys) => zn_i18n::tp(
+                zn_i18n::MsgId::TrashConfirmMoveTitle,
+                keys.len() as i64,
+                &[("count", zn_i18n::Arg::Int(keys.len() as i64))],
+            ),
+            Self::RemoveFromCollection { name, keys, .. } => zn_i18n::tp(
+                zn_i18n::MsgId::TrashConfirmRemoveColTitle,
+                keys.len() as i64,
+                &[
+                    ("count", zn_i18n::Arg::Int(keys.len() as i64)),
+                    ("name", zn_i18n::Arg::Text(name)),
+                ],
+            ),
+            Self::DeleteAutomaticTags(_) => {
+                zn_i18n::t(zn_i18n::MsgId::TrashConfirmDeleteAutoTagsTitle).to_string()
             }
-            Self::MoveToTrash(keys) => format!("Move {} to the Trash?", items_text(keys.len())),
-            Self::RemoveFromCollection { name, keys, .. } => {
-                format!("Remove {} from \"{name}\"?", items_text(keys.len()))
-            }
-            Self::DeleteAutomaticTags(_) => "Delete automatic tags?".to_owned(),
         }
     }
 
@@ -250,46 +263,49 @@ impl TrashConfirm {
         match self {
             Self::DeletePermanently { items, total, .. } => {
                 let extra = total.saturating_sub(*items);
-                let who = if *items == 1 { "it" } else { "them" };
-                let children = if extra > 0 {
-                    match extra {
-                        1 => format!(
-                            " and 1 attached file, note or annotation set that belongs to {who}"
-                        ),
-                        n => format!(
-                            " and {n} attached files, notes or annotation sets that belong to {who}"
-                        ),
-                    }
+                if extra == 0 {
+                    zn_i18n::tp(
+                        zn_i18n::MsgId::TrashConfirmDeletePermBody,
+                        *items as i64,
+                        &[("count", zn_i18n::Arg::Int(*items as i64))],
+                    )
+                } else if *items == 1 {
+                    zn_i18n::tp(
+                        zn_i18n::MsgId::TrashConfirmDeletePermBodyOneWithChildren,
+                        extra as i64,
+                        &[("extra", zn_i18n::Arg::Int(extra as i64))],
+                    )
                 } else {
-                    String::new()
-                };
-                format!(
-                    "{}{children} will be deleted for good and removed from your Zotero library at the next sync. This cannot be undone.",
-                    items_text(*items)
-                )
-            }
-            Self::MoveToTrash(_) => "You can restore them from the Trash later.".to_owned(),
-            Self::RemoveFromCollection { .. } => {
-                "They stay in your library and in any other collections.".to_owned()
-            }
-            Self::DeleteAutomaticTags(n) => format!(
-                "{} will be removed from all items in your library. Manually added tags are kept.",
-                if *n == 1 {
-                    "1 automatic tag".to_owned()
-                } else {
-                    format!("{n} automatic tags")
+                    zn_i18n::tp(
+                        zn_i18n::MsgId::TrashConfirmDeletePermBodyManyWithChildren,
+                        extra as i64,
+                        &[
+                            ("items", zn_i18n::Arg::Int(*items as i64)),
+                            ("extra", zn_i18n::Arg::Int(extra as i64)),
+                        ],
+                    )
                 }
+            }
+            Self::MoveToTrash(_) => zn_i18n::t(zn_i18n::MsgId::TrashConfirmMoveBody).to_string(),
+            Self::RemoveFromCollection { .. } => {
+                zn_i18n::t(zn_i18n::MsgId::TrashConfirmRemoveColBody).to_string()
+            }
+            Self::DeleteAutomaticTags(n) => zn_i18n::tp(
+                zn_i18n::MsgId::TrashConfirmDeleteAutoTagsBody,
+                *n as i64,
+                &[("count", zn_i18n::Arg::Int(*n as i64))],
             ),
         }
     }
 
-    pub fn confirm_label(&self) -> &'static str {
-        match self {
-            Self::DeletePermanently { .. } => "Delete Permanently",
-            Self::MoveToTrash(_) => "Move to Trash",
-            Self::RemoveFromCollection { .. } => "Remove",
-            Self::DeleteAutomaticTags(_) => "Delete Automatic Tags",
-        }
+    pub fn confirm_label(&self) -> gpui::SharedString {
+        let id = match self {
+            Self::DeletePermanently { .. } => zn_i18n::MsgId::TrashConfirmDeletePermBtn,
+            Self::MoveToTrash(_) => zn_i18n::MsgId::ItemMenuMoveToTrash,
+            Self::RemoveFromCollection { .. } => zn_i18n::MsgId::SecurityRemove,
+            Self::DeleteAutomaticTags(_) => zn_i18n::MsgId::TrashConfirmDeleteAutoTagsBtn,
+        };
+        zn_ui_theme::tr(id)
     }
 
     /// Deleting is irreversible; moving to the Trash and taking items out of a collection are not.
@@ -332,7 +348,7 @@ impl crate::AppState {
         match erased {
             Ok(report) => self.after_erase(None, &report, cx),
             Err(e) => self.toast(
-                "Could not empty the Trash",
+                zn_i18n::t(zn_i18n::MsgId::ToastEmptyTrashErr).to_string(),
                 Some(e.to_string()),
                 ToastKind::Error,
                 cx,
@@ -407,7 +423,7 @@ impl crate::AppState {
             .unwrap_or(0);
         if count == 0 {
             self.toast(
-                "There are no automatic tags in this library",
+                zn_i18n::t(zn_i18n::MsgId::ToastNoAutoTags).to_string(),
                 None,
                 ToastKind::Info,
                 cx,
@@ -443,7 +459,7 @@ impl crate::AppState {
         match erased {
             Ok(report) => self.after_erase(Some(keys), &report, cx),
             Err(e) => self.toast(
-                "Could not delete permanently",
+                zn_i18n::t(zn_i18n::MsgId::ToastDeletePermanentlyErr).to_string(),
                 Some(e.to_string()),
                 ToastKind::Error,
                 cx,
@@ -467,14 +483,14 @@ impl crate::AppState {
             Ok(()) => {
                 self.clear_selection_after_delete(cx);
                 self.toast(
-                    format!("Removed {} from the collection", items_text(keys.len())),
+                    zn_i18n::tf(zn_i18n::MsgId::ToastRemovedFromCollection, &[("items", zn_i18n::Arg::Text(&items_text(keys.len())))]),
                     None,
                     ToastKind::Success,
                     cx,
                 );
             }
             Err(e) => self.toast(
-                "Could not remove from the collection",
+                zn_i18n::t(zn_i18n::MsgId::ToastRemoveFromCollErr).to_string(),
                 Some(e.to_string()),
                 ToastKind::Error,
                 cx,
@@ -497,14 +513,14 @@ impl crate::AppState {
                     format!("{} automatic tags", report.tags)
                 };
                 self.toast(
-                    format!("Deleted {gone}"),
-                    Some(format!("{} updated", items_text(report.items))),
+                    zn_i18n::tf(zn_i18n::MsgId::ToastDeletedNamed, &[("what", zn_i18n::Arg::Text(&gone))]),
+                    Some(zn_i18n::tf(zn_i18n::MsgId::ToastItemsUpdated, &[("items", zn_i18n::Arg::Text(&items_text(report.items)))])),
                     ToastKind::Success,
                     cx,
                 );
             }
             Err(e) => self.toast(
-                "Could not delete automatic tags",
+                zn_i18n::t(zn_i18n::MsgId::ToastDeleteAutoTagsErr).to_string(),
                 Some(e.to_string()),
                 ToastKind::Error,
                 cx,
@@ -621,7 +637,7 @@ impl crate::AppState {
             });
         }
         self.toast(
-            format!("Permanently deleted {}", items_text(report.erased)),
+            zn_i18n::tf(zn_i18n::MsgId::ToastPermanentlyDeleted, &[("items", zn_i18n::Arg::Text(&items_text(report.erased)))]),
             if parts.is_empty() {
                 None
             } else {

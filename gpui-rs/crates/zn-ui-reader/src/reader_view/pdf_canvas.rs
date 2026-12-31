@@ -255,7 +255,7 @@ impl ReaderView {
                         div()
                             .text_size(px(11. * theme.scale))
                             .text_color(theme.muted_foreground)
-                            .child("Sample document — attach a local PDF file to view your own paper"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderSampleDocBanner)),
                     ),
             );
         }
@@ -851,7 +851,10 @@ impl ReaderView {
                         div()
                             .text_size(px(12. * theme.scale))
                             .text_color(self.appearance.reading_muted_color())
-                            .child(format!("Rendering page {}…", p.disp_idx + 1)),
+                            .child(zn_ui_theme::tf(
+                    zn_i18n::MsgId::ReaderRenderingPage,
+                    &[("page", zn_i18n::Arg::Int((p.disp_idx + 1) as i64))],
+                )),
                     ),
             );
         }
@@ -1280,7 +1283,14 @@ impl ReaderView {
                             let (caption, target_page) = matched
                                 .map(|f| (f.caption.clone(), f.page_index))
                                 .unwrap_or_else(|| {
-                                    (format!("{hover_label} in document"), page_idx)
+                                    (
+                                        zn_ui_theme::tr_args(
+                                            zn_i18n::MsgId::ReaderInDocument,
+                                            &[("label", hover_label.as_str())],
+                                        )
+                                        .to_string(),
+                                        page_idx,
+                                    )
                                 });
                             this.schedule_hover_popover(
                                 hover_key.clone(),
@@ -1310,7 +1320,16 @@ impl ReaderView {
                             .find(|f| f.kind == kind && f.number == number);
                         let (caption, target_page) = matched
                             .map(|f| (f.caption.clone(), f.page_index))
-                            .unwrap_or_else(|| (format!("{label} in document"), page_idx));
+                            .unwrap_or_else(|| {
+                                (
+                                    zn_ui_theme::tr_args(
+                                        zn_i18n::MsgId::ReaderInDocument,
+                                        &[("label", label.as_str())],
+                                    )
+                                    .to_string(),
+                                    page_idx,
+                                )
+                            });
                         this.pin_popover(
                             key.clone(),
                             ActiveReaderPopover::FigureMention {
@@ -1879,7 +1898,7 @@ impl ReaderView {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.primary_deep)
                             .whitespace_nowrap()
-                            .child("Cite Quote"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderCiteQuote)),
                     ),
             );
         }
@@ -1929,7 +1948,10 @@ impl ReaderView {
                         .text_size(px(10.5 * theme.scale))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.muted_foreground)
-                        .child(format!("Page {} Operations", self.current_page + 1)),
+                        .child(zn_ui_theme::tf(
+                    zn_i18n::MsgId::ReaderPageNOperations,
+                    &[("page", zn_i18n::Arg::Int((self.current_page + 1) as i64))],
+                )),
                 )
                 .child(
                     div()
@@ -1953,7 +1975,7 @@ impl ReaderView {
                             div()
                                 .text_size(px(12. * theme.scale))
                                 .text_color(theme.foreground)
-                                .child("Rotate Page 90° CW"),
+                                .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderRotate90Cw)),
                         ),
                 )
                 .child(
@@ -1978,7 +2000,7 @@ impl ReaderView {
                             div()
                                 .text_size(px(12. * theme.scale))
                                 .text_color(theme.foreground)
-                                .child("Rotate Page 90° CCW"),
+                                .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderRotate90Ccw)),
                         ),
                 )
                 .child(
@@ -2003,7 +2025,7 @@ impl ReaderView {
                             div()
                                 .text_size(px(12. * theme.scale))
                                 .text_color(theme.foreground)
-                                .child("Extract Current Page"),
+                                .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderExtractPage)),
                         ),
                 )
                 .children(self.can_offer_recognition().then(|| {
@@ -2029,7 +2051,7 @@ impl ReaderView {
                             div()
                                 .text_size(px(12. * theme.scale))
                                 .text_color(theme.foreground)
-                                .child("Recognise Text"),
+                                .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderRecogniseText)),
                         )
                 }))
                 .child(
@@ -2054,7 +2076,7 @@ impl ReaderView {
                             div()
                                 .text_size(px(12. * theme.scale))
                                 .text_color(theme.destructive)
-                                .child("Delete Current Page"),
+                                .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderDeletePage)),
                         ),
                 ),
         )

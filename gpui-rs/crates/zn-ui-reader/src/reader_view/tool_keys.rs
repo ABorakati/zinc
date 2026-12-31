@@ -148,11 +148,11 @@ impl ReaderView {
     pub(super) fn open_page_box(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let current = (self.current_page + 1).to_string();
         let input = cx.new(|cx| {
-            ZnTextInput::new("Page", cx)
+            ZnTextInput::new(zn_ui_theme::tr(zn_i18n::MsgId::ReaderPageShort), cx)
                 .with_value(current)
                 .with_transparent_bg()
                 .with_font_size(11.5)
-                .with_aria_label("Page number")
+                .with_aria_label(zn_ui_theme::tr(zn_i18n::MsgId::ReaderPageNumberAria))
         });
         input.update(cx, |input, cx| input.select_all_text(cx));
         let handle = input.read(cx).focus_handle(cx);

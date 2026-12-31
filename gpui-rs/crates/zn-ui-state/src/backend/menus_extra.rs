@@ -18,6 +18,8 @@ use serde_json::{Map, Value};
 use zn_db::db::collections::Collection;
 use zn_db::db::items::{ItemDetail, ItemSummary, patch_item};
 use zn_db::db::libraries::USER_LIBRARY;
+use zn_i18n::{Arg, MsgId};
+use zn_ui_theme::{tf, tr};
 
 use super::{AppState, CitationCopy};
 use crate::locate::{
@@ -249,7 +251,11 @@ impl AppState {
                 })
         });
         act(
-            if online { "View Online" } else { "Open" },
+            if online {
+                tr(MsgId::LocateViewOnline)
+            } else {
+                tr(MsgId::ItemMenuOpen)
+            },
             "book-open",
             false,
             extra(ExtraAction::OpenItem(item.key.clone())),
@@ -261,7 +267,7 @@ impl AppState {
         let detail = self.extra_detail(&item.key);
         let locate = self.locate_menu_items(detail.as_ref());
         act(
-            "Locate ›",
+            format!("{} ›", tr(MsgId::ItemMenuLocate)),
             "globe",
             false,
             extra(ExtraAction::Enter(locate)),
@@ -277,7 +283,7 @@ impl AppState {
         (keys.len() == 1 && is_regular_type(&item.item_type) && self.view != LibraryView::Trash)
             .then(|| {
                 act(
-                    "References…",
+                    tr(MsgId::ItemMenuReferences),
                     "library",
                     false,
                     extra(ExtraAction::ShowReferences(item.key.clone())),
@@ -294,7 +300,7 @@ impl AppState {
         (keys.len() == 1 && is_regular_type(&item.item_type) && self.view != LibraryView::Trash)
             .then(|| {
                 act(
-                    "Add Note",
+                    tr(MsgId::ItemMenuAddNote),
                     "file-text",
                     self.is_active_library_readonly(),
                     extra(ExtraAction::AddNote(item.key.clone())),
@@ -314,7 +320,7 @@ impl AppState {
         let read_only = self.is_active_library_readonly();
         let choices = vec![
             act(
-                "Attach File…",
+                tr(MsgId::ItemMenuAttachFile),
                 "paperclip",
                 false,
                 extra(ExtraAction::ShowAttachForm(
@@ -323,7 +329,7 @@ impl AppState {
                 )),
             ),
             act(
-                "Link to File…",
+                tr(MsgId::ItemMenuLinkToFile),
                 "file-input",
                 false,
                 extra(ExtraAction::ShowAttachForm(
@@ -332,7 +338,7 @@ impl AppState {
                 )),
             ),
             act(
-                "Attach Link to URI…",
+                tr(MsgId::ItemMenuAttachLinkToUri),
                 "link",
                 false,
                 extra(ExtraAction::ShowAttachForm(
@@ -342,7 +348,7 @@ impl AppState {
             ),
         ];
         Some(act(
-            "Add Attachment ›",
+            format!("{} ›", tr(MsgId::ItemPaneAddAttachment)),
             "paperclip",
             read_only,
             if read_only {
@@ -357,7 +363,7 @@ impl AppState {
     pub fn item_menu_mark_read_entries(&self, keys: &[String]) -> Vec<PopupMenuItem> {
         vec![
             act(
-                "Mark as Read",
+                tr(MsgId::ItemMenuMarkRead),
                 "check",
                 false,
                 extra(ExtraAction::MarkRead {
@@ -366,7 +372,7 @@ impl AppState {
                 }),
             ),
             act(
-                "Mark as Unread",
+                tr(MsgId::ItemMenuMarkUnread),
                 "circle-dot",
                 false,
                 extra(ExtraAction::MarkRead {
@@ -386,7 +392,7 @@ impl AppState {
             .unwrap_or_default();
         let shown = self.collections_in_item(&mine);
         act(
-            "Show in collection… ›",
+            format!("{} ›", tr(MsgId::ItemMenuShowInCollection)),
             "folder-search",
             shown.is_empty(),
             if shown.is_empty() {
@@ -416,7 +422,7 @@ impl AppState {
         let tree = self.collection_tree_menu(keys, &already);
         let disabled = in_trash || read_only;
         act(
-            "Add to collection ›",
+            format!("{} ›", tr(MsgId::ItemMenuAddToCollectionLower)),
             "folder-input",
             disabled,
             if disabled || tree.is_empty() {
@@ -449,7 +455,7 @@ impl AppState {
                 == Some(true);
         Some(if published {
             act(
-                "Remove from My Publications",
+                tr(MsgId::ItemMenuRemoveFromMyPublications),
                 "book-x",
                 read_only,
                 extra(ExtraAction::SetInPublications {
@@ -459,7 +465,7 @@ impl AppState {
             )
         } else {
             act(
-                "Show in My Publications",
+                tr(MsgId::ItemMenuShowInMyPublications),
                 "book-marked",
                 read_only,
                 extra(ExtraAction::SetInPublications {
@@ -473,7 +479,7 @@ impl AppState {
     /// "Create Bibliography from Items…".
     pub fn item_menu_create_bibliography_entry(&self, keys: &[String]) -> PopupMenuItem {
         act(
-            "Create Bibliography from Items…",
+            tr(MsgId::ItemMenuCreateBibliography),
             "book-marked",
             false,
             extra(ExtraAction::CreateBibliography(keys.to_vec())),
@@ -485,9 +491,9 @@ impl AppState {
         let n = keys.len();
         act(
             if n > 1 {
-                format!("Export {n} Items…")
+                tf(MsgId::ItemMenuExportItems, &[("count", Arg::Int(n as i64))])
             } else {
-                "Export Item…".to_owned()
+                tr(MsgId::ItemMenuExportItem)
             },
             "download",
             false,
@@ -511,9 +517,9 @@ impl AppState {
                 let copying = storage.behavior == "copy";
                 return Some(act(
                     if copying {
-                        "Copy to Storage Folder"
+                        tr(MsgId::ItemMenuCopyToStorageFolder)
                     } else {
-                        "Move to Storage Folder"
+                        tr(MsgId::ItemMenuMoveToStorageFolder)
                     },
                     "folder-input",
                     false,
@@ -633,7 +639,7 @@ impl AppState {
             .filter_map(|k| self.collections.iter().find(|c| &c.key == k))
             .collect();
         if !pinned.is_empty() {
-            out.push(PopupMenuItem::Heading("Pinned".to_owned()));
+            out.push(PopupMenuItem::Heading(tr(MsgId::ItemMenuPinned).to_string()));
             out.extend(pinned.iter().map(|c| own(c, keys, has)));
             out.push(PopupMenuItem::Separator);
         }
@@ -658,7 +664,7 @@ impl AppState {
 
     pub fn locate_menu_items(&self, detail: Option<&ItemDetail>) -> Vec<PopupMenuItem> {
         let Some(detail) = detail else {
-            return vec![act("Nothing to look up", "globe", true, MenuAction::Noop)];
+            return vec![act(tr(MsgId::ItemMenuNothingToLookUp), "globe", true, MenuAction::Noop)];
         };
         let (entries, separator) = self.locate_entries_for(detail);
         let mut out = Vec::with_capacity(entries.len() + 1);
@@ -695,7 +701,7 @@ impl AppState {
         match result {
             Ok(()) => true,
             Err(error) => {
-                self.toast("Could not open the link", Some(error), ToastKind::Error, cx);
+                self.toast(tr(MsgId::StateCouldNotOpenLink), Some(error), ToastKind::Error, cx);
                 false
             }
         }
@@ -765,7 +771,7 @@ impl AppState {
         let lower = url.to_ascii_lowercase();
         let http = lower.starts_with("http://") || lower.starts_with("https://");
         if !http || url.chars().any(char::is_whitespace) {
-            self.toast("Enter an http(s) address", None, ToastKind::Error, cx);
+            self.toast(zn_i18n::t(zn_i18n::MsgId::ToastEnterHttpAddress).to_string(), None, ToastKind::Error, cx);
             return;
         }
         if self.extra.locate_adding {
@@ -778,7 +784,7 @@ impl AppState {
         }
         #[cfg(target_arch = "wasm32")]
         self.toast(
-            "Adding engines is not available in the browser version",
+            zn_i18n::t(zn_i18n::MsgId::ToastAddEnginesNoBrowser).to_string(),
             None,
             ToastKind::Info,
             cx,
@@ -839,14 +845,14 @@ impl AppState {
                 upsert_engine(&mut self.extra.locate_engines, engine);
                 self.extra.save();
                 self.toast(
-                    format!("Added {name}"),
-                    Some("It is in the Locate menu now.".to_owned()),
+                    zn_i18n::tf(zn_i18n::MsgId::ToastAddedEngine, &[("name", zn_i18n::Arg::Text(&name))]),
+                    Some(zn_i18n::t(zn_i18n::MsgId::ToastInLocateMenuNow).to_string().to_owned()),
                     ToastKind::Success,
                     cx,
                 );
             }
             Err(error) => self.toast(
-                "Could not add that engine",
+                zn_i18n::t(zn_i18n::MsgId::ToastAddEngineErr).to_string(),
                 Some(error),
                 ToastKind::Error,
                 cx,
@@ -862,7 +868,7 @@ impl AppState {
         {
             let _ = data_dir;
             self.toast(
-                "Importing engines is not available in the browser version",
+                zn_i18n::t(zn_i18n::MsgId::ToastImportEnginesNoBrowser).to_string(),
                 None,
                 ToastKind::Info,
                 cx,
@@ -881,8 +887,8 @@ impl AppState {
                 Ok(text) => text,
                 Err(_) => {
                     self.toast(
-                        "Could not import",
-                        Some(format!("No Zotero engines found at {}", path.display())),
+                        zn_i18n::t(zn_i18n::MsgId::ToastCouldNotImport).to_string(),
+                        Some(zn_i18n::tf(zn_i18n::MsgId::ToastNoZoteroEnginesAt, &[("path", zn_i18n::Arg::Ltr(&path.display().to_string()))])),
                         ToastKind::Error,
                         cx,
                     );
@@ -891,8 +897,8 @@ impl AppState {
             };
             match parse_zotero_engines(&text) {
                 Ok(imported) if imported.is_empty() => self.toast(
-                    "Could not import",
-                    Some("That file holds no usable engines".to_owned()),
+                    zn_i18n::t(zn_i18n::MsgId::ToastCouldNotImport).to_string(),
+                    Some(zn_i18n::t(zn_i18n::MsgId::ToastFileNoUsableEngines).to_string().to_owned()),
                     ToastKind::Error,
                     cx,
                 ),
@@ -900,13 +906,13 @@ impl AppState {
                     let (added, replaced) = merge_engines(&mut self.extra.locate_engines, imported);
                     self.extra.save();
                     self.toast(
-                        "Imported from Zotero",
-                        Some(format!("{added} added, {replaced} replaced.")),
+                        zn_i18n::t(zn_i18n::MsgId::ToastImportedFromZotero).to_string(),
+                        Some(zn_i18n::tf(zn_i18n::MsgId::ToastImportedEnginesSummary, &[("added", zn_i18n::Arg::Int(added as i64)), ("replaced", zn_i18n::Arg::Int(replaced as i64))])),
                         ToastKind::Success,
                         cx,
                     );
                 }
-                Err(error) => self.toast("Could not import", Some(error), ToastKind::Error, cx),
+                Err(error) => self.toast(zn_i18n::t(zn_i18n::MsgId::ToastCouldNotImport).to_string(), Some(error), ToastKind::Error, cx),
             }
         }
     }
@@ -1037,8 +1043,8 @@ impl AppState {
                             cx,
                         ),
                         None => self.toast(
-                            "Choose a storage folder first",
-                            Some("Files & Storage in Settings sets it.".to_owned()),
+                            zn_i18n::t(zn_i18n::MsgId::ToastChooseStorageFolderFirst).to_string(),
+                            Some(zn_i18n::t(zn_i18n::MsgId::ToastFilesStorageInSettings).to_string().to_owned()),
                             ToastKind::Info,
                             cx,
                         ),
@@ -1048,7 +1054,7 @@ impl AppState {
                 {
                     let _ = keys;
                     self.toast(
-                        "File actions are not available in the browser version",
+                        zn_i18n::t(zn_i18n::MsgId::ToastFileActionsNoBrowser).to_string(),
                         None,
                         ToastKind::Info,
                         cx,
@@ -1104,7 +1110,7 @@ impl AppState {
             if text("linkMode") == "linked_url" {
                 let url = text("url");
                 if url.is_empty() {
-                    self.toast("No attachment or link to open", None, ToastKind::Info, cx);
+                    self.toast(zn_i18n::t(zn_i18n::MsgId::StateNoAttachmentToOpen).to_string(), None, ToastKind::Info, cx);
                 } else {
                     self.open_link(&url, cx);
                 }
@@ -1158,7 +1164,7 @@ impl AppState {
             Some(url) => {
                 self.open_link(&url, cx);
             }
-            None => self.toast("No attachment or link to open", None, ToastKind::Info, cx),
+            None => self.toast(zn_i18n::t(zn_i18n::MsgId::StateNoAttachmentToOpen).to_string(), None, ToastKind::Info, cx),
         }
     }
 
@@ -1180,8 +1186,8 @@ impl AppState {
             .map(|c| c.key.clone());
         let Some(att) = pdf else {
             self.toast(
-                "No PDF to read references from",
-                Some("Attach the paper's PDF first.".to_owned()),
+                zn_i18n::t(zn_i18n::MsgId::ToastNoPdfForRefs).to_string(),
+                Some(zn_i18n::t(zn_i18n::MsgId::ToastAttachPaperPdfFirst).to_string().to_owned()),
                 ToastKind::Info,
                 cx,
             );

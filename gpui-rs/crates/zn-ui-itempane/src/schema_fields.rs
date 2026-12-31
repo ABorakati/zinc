@@ -99,6 +99,21 @@ impl InfoField {
 /// last, even for a type that does not name them. Abstract, the creators, the citation key and the
 /// dates added / modified are drawn by other parts of the pane and are not listed here.
 pub fn info_fields(item_type: &str) -> Vec<InfoField> {
+    let english = zn_i18n::is_english();
+    let locale = if english {
+        zn_i18n::SharedText::Static("")
+    } else {
+        zn_i18n::active_locale()
+    };
+    let resolve_label = |field: &str, default: &str| -> String {
+        if english {
+            default.to_owned()
+        } else if locale.as_str().starts_with("qps-") {
+            zn_i18n::pseudolocalize(default, zn_i18n::is_rtl())
+        } else {
+            zn_base::schema_l10n::field_label(&locale, field)
+        }
+    };
     let mut fields: Vec<InfoField> = match get_schema()
         .item_types
         .iter()
@@ -108,24 +123,44 @@ pub fn info_fields(item_type: &str) -> Vec<InfoField> {
             .fields
             .iter()
             .filter(|f| !HIDDEN_FIELDS.contains(&f.field.as_str()))
-            .map(|f| InfoField::new(&f.field, &f.label, f.base_field.clone()))
+            .map(|f| {
+                let lbl = resolve_label(&f.field, &f.label);
+                InfoField::new(&f.field, &lbl, f.base_field.clone())
+            })
             .collect(),
         None => FALLBACK_FIELDS
             .iter()
-            .map(|(field, label)| InfoField::new(field, label, None))
+            .map(|(field, label)| {
+                let lbl = resolve_label(field, label);
+                InfoField::new(field, &lbl, None)
+            })
             .collect(),
     };
     if !fields.iter().any(InfoField::is_title) {
-        fields.insert(0, InfoField::new("title", "Title", None));
+        let lbl = resolve_label("title", "Title");
+        fields.insert(0, InfoField::new("title", &lbl, None));
     }
     if !fields.iter().any(|f| f.field == "extra") {
-        fields.push(InfoField::new("extra", "Extra", None));
+        let lbl = resolve_label("extra", "Extra");
+        fields.push(InfoField::new("extra", &lbl, None));
     }
     fields
 }
 
 /// What an item type is called (`journalArticle` -> `Journal Article`); the id when unknown.
 pub fn item_type_display(item_type: &str) -> String {
+    if !zn_i18n::is_english() {
+        let locale = zn_i18n::active_locale();
+        if locale.as_str().starts_with("qps-") {
+            let en = get_schema()
+                .item_types
+                .iter()
+                .find(|t| t.item_type == item_type)
+                .map_or_else(|| item_type.to_owned(), |t| t.label.clone());
+            return zn_i18n::pseudolocalize(&en, zn_i18n::is_rtl());
+        }
+        return zn_base::schema_l10n::item_type_label(&locale, item_type);
+    }
     get_schema()
         .item_types
         .iter()
@@ -142,11 +177,26 @@ pub fn item_type_changeable(item_type: &str) -> bool {
 /// Item types the user can choose, `(id, label)`, sorted by label. The item's own type is always
 /// listed, even when it is one the user cannot pick.
 pub fn item_type_options(current: &str) -> Vec<(String, String)> {
+    let english = zn_i18n::is_english();
+    let locale = if english {
+        zn_i18n::SharedText::Static("")
+    } else {
+        zn_i18n::active_locale()
+    };
     let mut options: Vec<(String, String)> = get_schema()
         .item_types
         .iter()
         .filter(|t| !FIXED_TYPES.contains(&t.item_type.as_str()))
-        .map(|t| (t.item_type.clone(), t.label.clone()))
+        .map(|t| {
+            let label = if english {
+                t.label.clone()
+            } else if locale.as_str().starts_with("qps-") {
+                zn_i18n::pseudolocalize(&t.label, zn_i18n::is_rtl())
+            } else {
+                zn_base::schema_l10n::item_type_label(&locale, &t.item_type)
+            };
+            (t.item_type.clone(), label)
+        })
         .collect();
     options.sort_by_cached_key(|(_, label)| label.to_lowercase());
     if !current.is_empty() && !options.iter().any(|(id, _)| id == current) {
@@ -354,12 +404,30 @@ pub fn date_parts(raw: &str) -> Option<DateParts> {
 /// `None` when the text has no year, such as `in press`.
 pub fn date_parts_hint(raw: &str) -> Option<String> {
     let p = date_parts(raw)?;
-    let mut parts = vec![format!("Year {}", p.year)];
+    let year_s = p.year.to_string();
+    let mut parts = vec![zn_ui_theme::tr_args(
+        zn_i18n::MsgId::ItemPaneDateYearPart,
+        &[("year", year_s.as_str())],
+    )
+    .to_string()];
     if let Some(m) = p.month {
-        parts.push(format!("Month {}", MONTH_NAMES[m as usize - 1]));
+        parts.push(
+            zn_ui_theme::tr_args(
+                zn_i18n::MsgId::ItemPaneDateMonthPart,
+                &[("month", MONTH_NAMES[m as usize - 1])],
+            )
+            .to_string(),
+        );
     }
     if let Some(d) = p.day {
-        parts.push(format!("Day {d}"));
+        let day_s = d.to_string();
+        parts.push(
+            zn_ui_theme::tr_args(
+                zn_i18n::MsgId::ItemPaneDateDayPart,
+                &[("day", day_s.as_str())],
+            )
+            .to_string(),
+        );
     }
     Some(parts.join(" · "))
 }

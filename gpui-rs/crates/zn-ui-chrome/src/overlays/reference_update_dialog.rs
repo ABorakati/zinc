@@ -45,19 +45,19 @@ fn source_pill(label: &str, theme: &ThemeTokens) -> impl IntoElement {
 fn change_badge(kind: ReferenceUpdateChangeKind, theme: &ThemeTokens) -> impl IntoElement {
     let (label, bg, border, fg) = match kind {
         ReferenceUpdateChangeKind::PreprintUpgrade => (
-            "Upgrade",
+            zn_ui_theme::tr(zn_i18n::MsgId::ChromeRefUpBadgeUpgrade),
             theme.primary_soft,
             theme.primary_line,
             theme.primary_deep,
         ),
         ReferenceUpdateChangeKind::Added => (
-            "Missing",
+            zn_ui_theme::tr(zn_i18n::MsgId::ItemPaneBadgeMissing),
             with_alpha(theme.success, 0.14),
             with_alpha(theme.success, 0.35),
             theme.success,
         ),
         ReferenceUpdateChangeKind::Updated => (
-            "Changed",
+            zn_ui_theme::tr(zn_i18n::MsgId::ChromeRefUpBadgeChanged),
             with_alpha(theme.amber, 0.14),
             with_alpha(theme.amber, 0.35),
             theme.amber,
@@ -89,13 +89,13 @@ impl OverlayHostView {
                 .flex_col()
                 .gap(px(12.))
                 .w_full()
-                .child(dialog_title("Find Reference Updates", theme))
-                .child(dialog_description("No active update check.", theme))
+                .child(dialog_title(zn_ui_theme::tr(zn_i18n::MsgId::ChromeRefUpdateTitle).as_ref(), theme))
+                .child(dialog_description(zn_ui_theme::tr(zn_i18n::MsgId::ChromeRefUpdateNoActive).as_ref(), theme))
                 .child(
                     div().flex().justify_end().child(
                         button(
                             "ref-updates-empty-close",
-                            "Close",
+                            zn_ui_theme::tr(zn_i18n::MsgId::CommonClose),
                             None,
                             ButtonVariant::Outline,
                             30.,
@@ -121,14 +121,23 @@ impl OverlayHostView {
                     .items_center()
                     .gap(px(8.))
                     .child(icon("refresh-cw", 16., theme.primary))
-                    .child(dialog_title("Find Reference Updates", theme)),
+                    .child(dialog_title(zn_ui_theme::tr(zn_i18n::MsgId::ChromeRefUpdateTitle).as_ref(), theme)),
             );
 
         if sess.total > 1 {
             let counter = if sess.entries.is_empty() {
-                format!("Checking 0 of {}", sess.total)
+                zn_ui_theme::tf(
+                    zn_i18n::MsgId::ChromeRefUpCheckingZero,
+                    &[("total", zn_i18n::Arg::Int(sess.total as i64))],
+                )
             } else {
-                format!("Item {} of {}", sess.cursor + 1, sess.total)
+                zn_ui_theme::tf(
+                    zn_i18n::MsgId::ChromeRefUpItemOfTotal,
+                    &[
+                        ("current", zn_i18n::Arg::Int((sess.cursor + 1) as i64)),
+                        ("total", zn_i18n::Arg::Int(sess.total as i64)),
+                    ],
+                )
             };
             let mut nav = div()
                 .flex()
@@ -147,7 +156,7 @@ impl OverlayHostView {
                     .child(
                         button(
                             "ref-updates-prev",
-                            "Prev",
+                            zn_ui_theme::tr(zn_i18n::MsgId::ChromeRefUpdatePrev),
                             None,
                             ButtonVariant::Outline,
                             24.,
@@ -164,7 +173,7 @@ impl OverlayHostView {
                     .child(
                         button(
                             "ref-updates-next-top",
-                            "Next",
+                            zn_ui_theme::tr(zn_i18n::MsgId::CommonNext),
                             None,
                             ButtonVariant::Outline,
                             24.,
@@ -191,12 +200,17 @@ impl OverlayHostView {
                 0.2
             };
             let status_line = if sess.total == 1 {
-                "Checking Crossref, OpenAlex, PubMed, arXiv, and Open Library…".to_owned()
+                zn_ui_theme::tr(zn_i18n::MsgId::ChromeRefUpCheckingSources)
             } else {
-                format!(
-                    "Checking item {} of {}…",
-                    (sess.completed + 1).min(sess.total),
-                    sess.total
+                zn_ui_theme::tf(
+                    zn_i18n::MsgId::ChromeRefUpCheckingItem,
+                    &[
+                        (
+                            "current",
+                            zn_i18n::Arg::Int((sess.completed + 1).min(sess.total) as i64),
+                        ),
+                        ("total", zn_i18n::Arg::Int(sess.total as i64)),
+                    ],
                 )
             };
             let mut progress_box = div()
@@ -241,7 +255,7 @@ impl OverlayHostView {
         if let Some(entry) = sess.current_entry() {
             root = root.child(self.render_reference_update_entry(&sess, entry, theme, cx));
         } else if !sess.active {
-            root = root.child(dialog_description("No items were checked.", theme));
+            root = root.child(dialog_description(zn_ui_theme::tr(zn_i18n::MsgId::ChromeRefUpdateNoItems).as_ref(), theme));
         }
 
         // Footer actions
@@ -261,7 +275,7 @@ impl OverlayHostView {
 
         // Item title + source badges row.
         let title_text = if entry.proposal.item_title.is_empty() {
-            "Untitled reference".to_owned()
+            zn_ui_theme::tr(zn_i18n::MsgId::ChromeRefUpUntitled).to_string()
         } else {
             truncate_preview(&entry.proposal.item_title, 110)
         };
@@ -277,7 +291,7 @@ impl OverlayHostView {
                 div()
                     .text_size(px(11. * theme.scale))
                     .text_color(theme.muted_foreground)
-                    .child("Sources:"),
+                    .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeRefUpdateSources)),
             );
             for src in &entry.proposal.sources {
                 pills = pills.child(source_pill(src, theme));
@@ -292,9 +306,13 @@ impl OverlayHostView {
                 Some(id) if !id.is_empty() => format!("{} ({id})", up.preprint_source),
                 _ => up.preprint_source.clone(),
             };
-            let detail = format!(
-                "{from_desc} → DOI {} · Resolved via {}",
-                up.published_doi, up.resolved_via
+            let detail = zn_ui_theme::tf(
+                zn_i18n::MsgId::ChromeRefUpResolvedVia,
+                &[
+                    ("from_desc", zn_i18n::Arg::Text(&from_desc)),
+                    ("doi", zn_i18n::Arg::Ltr(&up.published_doi)),
+                    ("source", zn_i18n::Arg::Text(&up.resolved_via)),
+                ],
             );
             col = col.child(
                 div()
@@ -319,7 +337,7 @@ impl OverlayHostView {
                                     .text_size(px(12.5 * theme.scale))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.primary_deep)
-                                    .child("Published version found (Preprint → Journal Article)"),
+                                    .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeRefUpdatePublishedFound)),
                             )
                             .child(
                                 div()
@@ -331,7 +349,7 @@ impl OverlayHostView {
                                 div()
                                     .text_size(px(11. * theme.scale))
                                     .text_color(theme.muted_foreground)
-                                    .child("Original preprint identifier will be preserved in Extra."),
+                                    .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeRefUpdatePreprintPreserved)),
                             ),
                     ),
             );
@@ -370,7 +388,7 @@ impl OverlayHostView {
                             .text_size(px(12.5 * theme.scale))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.success)
-                            .child("Updates applied to this reference."),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeRefUpdateApplied)),
                     ),
             );
             return col.into_any_element();
@@ -381,12 +399,12 @@ impl OverlayHostView {
                 UpdateCheckStatus::UpToDate => (
                     "check-circle-2",
                     theme.success,
-                    "This reference is already up to date.",
+                    zn_ui_theme::tr(zn_i18n::MsgId::ChromeRefUpAlreadyCurrent),
                 ),
                 _ => (
                     "alert-circle",
                     theme.muted_foreground,
-                    "No matching record was found in Crossref, OpenAlex, PubMed, arXiv, or Open Library.",
+                    zn_ui_theme::tr(zn_i18n::MsgId::ChromeRefUpNotFound),
                 ),
             };
             col = col.child(
@@ -427,7 +445,7 @@ impl OverlayHostView {
                         .child(
                             button(
                                 "ref-updates-select-all",
-                                "Select All",
+                                zn_ui_theme::tr(zn_i18n::MsgId::MenuSelectAll),
                                 None,
                                 ButtonVariant::Outline,
                                 24.,
@@ -441,7 +459,7 @@ impl OverlayHostView {
                         .child(
                             button(
                                 "ref-updates-fill-missing",
-                                "Fill Missing Only",
+                                zn_ui_theme::tr(zn_i18n::MsgId::ChromeRefUpdateFillMissing),
                                 None,
                                 ButtonVariant::Outline,
                                 24.,
@@ -456,7 +474,7 @@ impl OverlayHostView {
                         .child(
                             button(
                                 "ref-updates-clear",
-                                "Clear",
+                                zn_ui_theme::tr(zn_i18n::MsgId::CommonClear),
                                 None,
                                 ButtonVariant::Ghost,
                                 24.,
@@ -472,9 +490,13 @@ impl OverlayHostView {
                     div()
                         .text_size(px(11.5 * theme.scale))
                         .text_color(theme.muted_foreground)
-                        .child(SharedString::from(format!(
-                            "{selected_count} of {total_diffs} fields selected"
-                        ))),
+                        .child(zn_ui_theme::tf(
+                            zn_i18n::MsgId::ChromeRefUpFieldsSelected,
+                            &[
+                                ("selected", zn_i18n::Arg::Int(selected_count as i64)),
+                                ("total", zn_i18n::Arg::Int(total_diffs as i64)),
+                            ],
+                        )),
                 ),
         );
 
@@ -518,7 +540,7 @@ impl OverlayHostView {
             }
 
             let cur_display = if diff.current.is_empty() {
-                "Empty".to_owned()
+                zn_ui_theme::tr(zn_i18n::MsgId::BulkEmpty).to_string()
             } else {
                 truncate_preview(&diff.current, 140)
             };
@@ -639,7 +661,11 @@ impl OverlayHostView {
                 left = left.child(
                     button(
                         "ref-updates-skip",
-                        if sess.has_next() { "Next Item" } else { "Skip" },
+                        if sess.has_next() {
+                            zn_ui_theme::tr(zn_i18n::MsgId::ChromeRefUpdateNextItem)
+                        } else {
+                            zn_ui_theme::tr(zn_i18n::MsgId::ChromeSkipBtn)
+                        },
                         None,
                         ButtonVariant::Outline,
                         30.,
@@ -654,7 +680,7 @@ impl OverlayHostView {
                 left = left.child(
                     button(
                         "ref-updates-next-footer",
-                        "Next Item",
+                        zn_ui_theme::tr(zn_i18n::MsgId::ChromeRefUpdateNextItem),
                         None,
                         ButtonVariant::Outline,
                         30.,
@@ -670,7 +696,10 @@ impl OverlayHostView {
                 left = left.child(
                     button(
                         "ref-updates-apply-all",
-                        format!("Apply All ({pending_count})"),
+                        zn_ui_theme::tf(
+                            zn_i18n::MsgId::ChromeRefUpApplyAll,
+                            &[("count", zn_i18n::Arg::Int(pending_count as i64))],
+                        ),
                         None,
                         ButtonVariant::Outline,
                         30.,
@@ -687,15 +716,22 @@ impl OverlayHostView {
         }
 
         let apply_label = if selected_count > 0 {
-            format!("Apply Selected ({selected_count})")
+            zn_ui_theme::tf(
+                zn_i18n::MsgId::ChromeRefUpApplySelectedCount,
+                &[("count", zn_i18n::Arg::Int(selected_count as i64))],
+            )
         } else {
-            "Apply Selected".to_owned()
+            zn_ui_theme::tr(zn_i18n::MsgId::ChromeRefUpApplySelected)
         };
 
         let mut right = div().flex().items_center().gap(px(8.)).child(
             button(
                 "ref-updates-close",
-                if sess.active { "Cancel" } else { "Close" },
+                if sess.active {
+                    zn_ui_theme::tr(zn_i18n::MsgId::CommonCancel)
+                } else {
+                    zn_ui_theme::tr(zn_i18n::MsgId::CommonClose)
+                },
                 None,
                 ButtonVariant::Outline,
                 30.,

@@ -259,9 +259,11 @@ impl fmt::Display for PdfLoadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::PasswordRequired => {
-                write!(f, "This PDF is password-protected. Enter the password to open it.")
+                f.write_str(zn_i18n::t(zn_i18n::MsgId::ReaderPdfPasswordRequired).as_str())
             }
-            Self::WrongPassword => write!(f, "Incorrect password. Please try again."),
+            Self::WrongPassword => {
+                f.write_str(zn_i18n::t(zn_i18n::MsgId::ReaderPdfWrongPassword).as_str())
+            }
             Self::Other(msg) | Self::Unreadable(msg) => f.write_str(msg),
         }
     }
@@ -296,13 +298,13 @@ fn map_load_pdf_error(err: LoadPdfError, password: Option<&str>) -> PdfLoadError
             }
         }
         LoadPdfError::Decryption(DecryptionError::UnsupportedAlgorithm) => PdfLoadError::Other(
-            "This PDF uses an unsupported encryption method and cannot be opened.".to_owned(),
+            zn_ui_theme::tr(zn_i18n::MsgId::ReaderUnsupportedEncryption).to_string(),
         ),
         LoadPdfError::Decryption(DecryptionError::InvalidEncryption) => PdfLoadError::Other(
-            "This PDF has invalid encryption metadata and cannot be opened.".to_owned(),
+            zn_i18n::t(zn_i18n::MsgId::ReaderPdfInvalidEncryption).to_string(),
         ),
         LoadPdfError::Invalid => PdfLoadError::Other(
-            "Unable to open this PDF file. It may be damaged or unsupported.".to_owned(),
+            zn_i18n::t(zn_i18n::MsgId::ReaderPdfDamagedUnsupported).to_string(),
         ),
     }
 }
@@ -619,8 +621,13 @@ impl PdfDocumentData {
             }
             #[cfg(not(target_arch = "wasm32"))]
             {
-                let raw = std::fs::read(path)
-                    .map_err(|e| PdfLoadError::Other(format!("Could not read PDF file: {e}")))?;
+                let raw = std::fs::read(path).map_err(|e| {
+                    let err_s = e.to_string();
+                    PdfLoadError::Other(zn_i18n::tf(
+                        zn_i18n::MsgId::ReaderPdfReadErr,
+                        &[("err", zn_i18n::Arg::Text(&err_s))],
+                    ))
+                })?;
                 return Self::from_pdf_bytes_with_password(raw, false, title, password);
             }
             #[cfg(target_arch = "wasm32")]
@@ -712,14 +719,14 @@ impl PdfDocumentData {
             Ok(Err(err)) => return Err(map_load_pdf_error(err, password)),
             Err(_) => {
                 return Err(PdfLoadError::Other(
-                    "Unable to open this PDF file due to an internal parser error.".to_owned(),
+                    zn_i18n::t(zn_i18n::MsgId::ReaderPdfParserErr).to_string(),
                 ));
             }
         };
         let pages = parsed.pages();
         if pages.is_empty() {
             return Err(PdfLoadError::Other(
-                "This PDF file contains no readable pages.".to_owned(),
+                zn_i18n::t(zn_i18n::MsgId::ReaderPdfNoReadablePages).to_string(),
             ));
         }
 
@@ -832,7 +839,11 @@ impl PdfDocumentData {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     std::fs::read(path).map_err(|e| {
-                        PdfLoadError::Other(format!("Could not read PDF file: {e}"))
+                        let err_s = e.to_string();
+                        PdfLoadError::Other(zn_i18n::tf(
+                            zn_i18n::MsgId::ReaderPdfReadErr,
+                            &[("err", zn_i18n::Arg::Text(&err_s))],
+                        ))
                     })?
                 }
                 #[cfg(target_arch = "wasm32")]
@@ -857,14 +868,14 @@ impl PdfDocumentData {
                 Ok(Err(err)) => return Err(map_load_pdf_error(err, password)),
                 Err(_) => {
                     return Err(PdfLoadError::Other(
-                        "Unable to open this PDF file due to an internal parser error.".to_owned(),
+                        zn_i18n::t(zn_i18n::MsgId::ReaderPdfParserErr).to_string(),
                     ));
                 }
             };
             let pages = parsed.pages();
             if pages.is_empty() {
                 return Err(PdfLoadError::Other(
-                    "This PDF file contains no readable pages.".to_owned(),
+                    zn_i18n::t(zn_i18n::MsgId::ReaderPdfNoReadablePages).to_string(),
                 ));
             }
             register_pdf_password(&bytes, password);

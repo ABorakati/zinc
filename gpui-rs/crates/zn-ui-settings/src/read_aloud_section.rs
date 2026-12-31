@@ -13,13 +13,14 @@ use gpui::{
     AppContext, Context, Div, Entity, InteractiveElement, IntoElement,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, Subscription, div, px,
 };
+use zn_i18n::MsgId;
 use zn_ui_state::read_aloud::{
     self as ra, MathReading, ProviderKind, Replacement, SpeechEvent, Speaker,
 };
 use zn_ui_state::{AppState, ToastKind};
 use zn_ui_theme::{
     ButtonVariant, TextInputEvent, ThemeTokens, WhenExt, ZnTextInput, button, icon, spinner,
-    toggle_switch,
+    toggle_switch, tr, tr_args, tr_plural,
 };
 
 use crate::controls::{
@@ -73,9 +74,10 @@ pub(crate) struct ReadAloudUi {
 
 fn make_input(
     cx: &mut Context<SettingsView>,
-    placeholder: &'static str,
+    placeholder: impl Into<SharedString>,
     value: String,
 ) -> Entity<ZnTextInput> {
+    let placeholder: SharedString = placeholder.into();
     cx.new(|cx| {
         ZnTextInput::new(placeholder, cx)
             .with_value(value)
@@ -98,12 +100,12 @@ fn model_placeholder(kind: ProviderKind) -> &'static str {
     }
 }
 
-fn voices_placeholder(kind: ProviderKind) -> &'static str {
+fn voices_placeholder(kind: ProviderKind) -> SharedString {
     match kind {
-        ProviderKind::Kokoro => "af_heart, bf_emma (blank: ask the server)",
-        ProviderKind::Compatible => "alloy, my-voice (blank: ask the server)",
-        ProviderKind::OpenAi => "Extra voices, separated by commas",
-        _ => "",
+        ProviderKind::Kokoro => tr(MsgId::SettingsRaVoicePhKokoro),
+        ProviderKind::Compatible => tr(MsgId::SettingsRaVoicePhCompat),
+        ProviderKind::OpenAi => tr(MsgId::SettingsRaVoicePhOpenAi),
+        _ => SharedString::new_static(""),
     }
 }
 
@@ -120,7 +122,7 @@ impl ReadAloudUi {
                 region: make_input(cx, "westeurope", saved.region.clone()),
                 model: make_input(cx, model_placeholder(kind), saved.model.clone()),
                 voices: make_input(cx, voices_placeholder(kind), saved.voices.clone()),
-                key: make_input(cx, "Paste the API key", String::new()),
+                key: make_input(cx, tr(MsgId::SettingsRaPasteApiKey), String::new()),
             };
             for input in [&inputs.address, &inputs.region, &inputs.model, &inputs.voices] {
                 subs.push(cx.subscribe(input, move |this, _, event: &TextInputEvent, cx| {
@@ -140,8 +142,8 @@ impl ReadAloudUi {
             }));
             providers.push(inputs);
         }
-        let find_input = make_input(cx, "Written as (et al.)", String::new());
-        let say_input = make_input(cx, "Said as (and colleagues)", String::new());
+        let find_input = make_input(cx, tr(MsgId::SettingsRaWrittenAsPh), String::new());
+        let say_input = make_input(cx, tr(MsgId::SettingsRaSaidAsPh), String::new());
         for input in [&find_input, &say_input] {
             subs.push(cx.subscribe(input, |this, _, event: &TextInputEvent, cx| {
                 if let TextInputEvent::Submit(_) = event {
@@ -242,12 +244,12 @@ impl ReadAloudUi {
         self.state.update(cx, |s, cx| {
             match s.set_read_aloud_key(kind, &key, cx) {
                 Ok(()) => s.toast(
-                    format!("{} key saved", kind.label()),
-                    Some("It is kept in your system keychain.".to_owned()),
+                    tr_args(MsgId::SettingsRaKeySaved, &[("provider", kind.label())]),
+                    Some(tr(MsgId::SettingsRaKeyKeychain).to_string()),
                     ToastKind::Success,
                     cx,
                 ),
-                Err(e) => s.toast("Could not save the key", Some(e), ToastKind::Error, cx),
+                Err(e) => s.toast(tr(MsgId::SettingsRaKeySaveErr), Some(e), ToastKind::Error, cx),
             }
         });
     }
@@ -256,7 +258,7 @@ impl ReadAloudUi {
         self.tests.remove(&kind);
         self.state.update(cx, |s, cx| {
             if let Err(e) = s.set_read_aloud_key(kind, "", cx) {
-                s.toast("Could not remove the key", Some(e), ToastKind::Error, cx);
+                s.toast(tr(MsgId::SettingsRaKeyRemoveErr), Some(e), ToastKind::Error, cx);
             }
         });
     }
@@ -289,7 +291,7 @@ impl ReadAloudUi {
         #[cfg(target_arch = "wasm32")]
         self.tests.insert(
             kind,
-            TestState::Failed("Read Aloud is not available in the browser yet.".to_owned()),
+            TestState::Failed(tr(MsgId::SettingsRaBrowserUnavailable).to_string()),
         );
     }
 
@@ -308,7 +310,7 @@ impl ReadAloudUi {
         };
         if let Err(why) = rule.compile() {
             self.state.update(cx, |s, cx| {
-                s.toast("This pronunciation cannot be used", Some(why), ToastKind::Error, cx);
+                s.toast(tr(MsgId::SettingsRaPronunciationErr), Some(why), ToastKind::Error, cx);
             });
             return;
         }
@@ -329,8 +331,8 @@ impl ReadAloudUi {
         let Some(voice) = voice else {
             self.state.update(cx, |s, cx| {
                 s.toast(
-                    "No voice to play",
-                    Some("Set up one of the online or server voices below.".to_owned()),
+                    tr(MsgId::SettingsRaNoVoiceTitle),
+                    Some(tr(MsgId::SettingsRaNoVoiceBody).to_string()),
                     ToastKind::Info,
                     cx,
                 );
@@ -352,7 +354,7 @@ impl ReadAloudUi {
             Ok(u) => u,
             Err(e) => {
                 self.state.update(cx, |s, cx| {
-                    s.toast("Could not play the sample", Some(e.to_string()), ToastKind::Error, cx);
+                    s.toast(tr(MsgId::SettingsRaSampleErr), Some(e.to_string()), ToastKind::Error, cx);
                 });
                 return;
             }
@@ -372,7 +374,7 @@ impl ReadAloudUi {
                             SpeechEvent::Failed { utterance: u, message } if u == utterance => {
                                 state.update(cx, |s, cx| {
                                     s.toast(
-                                        "Could not play the sample",
+                                        tr(MsgId::SettingsRaSampleErr),
                                         Some(message),
                                         ToastKind::Error,
                                         cx,
@@ -421,17 +423,20 @@ pub(crate) fn render_row(
                 },
             )
             .into_any_element();
-            setting_row(meta.label, meta.description, last, ctrl, theme)
+            setting_row(crate::sections::localized_setting_label(meta).as_ref(), crate::sections::localized_setting_description(meta).as_deref(), last, ctrl, theme)
         }
         "read_aloud.math" => {
             let st = state.clone();
+            let lbl_read = tr(MsgId::SettingsRaMathRead);
+            let lbl_eq = tr(MsgId::SettingsRaMathAnnounce);
+            let lbl_skip = tr(MsgId::ChromeSkipBtn);
             let ctrl = segmented(
                 "settings-read-aloud-math",
                 prefs.math,
                 &[
-                    (MathReading::Read, "Read it"),
-                    (MathReading::Announce, "Say \u{201c}Equation\u{201d}"),
-                    (MathReading::Skip, "Skip"),
+                    (MathReading::Read, lbl_read.as_ref()),
+                    (MathReading::Announce, lbl_eq.as_ref()),
+                    (MathReading::Skip, lbl_skip.as_ref()),
                 ],
                 theme,
                 move |v, _window, cx| {
@@ -439,7 +444,7 @@ pub(crate) fn render_row(
                 },
             )
             .into_any_element();
-            setting_row(meta.label, meta.description, last, ctrl, theme)
+            setting_row(crate::sections::localized_setting_label(meta).as_ref(), crate::sections::localized_setting_description(meta).as_deref(), last, ctrl, theme)
         }
         "read_aloud.chemistry" => flag_row(meta, last, "settings-read-aloud-chemistry", prefs.chemistry, &state, theme, |r, v| r.chemistry = v),
         "read_aloud.citations" => flag_row(meta, last, "settings-read-aloud-citations", prefs.skip_citations, &state, theme, |r, v| r.skip_citations = v),
@@ -452,10 +457,10 @@ pub(crate) fn render_row(
         id if id.starts_with("read_aloud.provider.") => {
             match ProviderKind::from_id(id.trim_start_matches("read_aloud.provider.")) {
                 Some(kind) => provider_row(ui, kind, meta, last, theme, cx),
-                None => setting_row(meta.label, meta.description, last, div().into_any_element(), theme),
+                None => setting_row(crate::sections::localized_setting_label(meta).as_ref(), crate::sections::localized_setting_description(meta).as_deref(), last, div().into_any_element(), theme),
             }
         }
-        _ => setting_row(meta.label, meta.description, last, div().into_any_element(), theme),
+        _ => setting_row(crate::sections::localized_setting_label(meta).as_ref(), crate::sections::localized_setting_description(meta).as_deref(), last, div().into_any_element(), theme),
     }
 }
 
@@ -474,7 +479,7 @@ fn flag_row(
             state.update(cx, |s, cx| s.update_read_aloud(cx, |r| set(r, !on)));
         })
         .into_any_element();
-    setting_row(meta.label, meta.description, last, ctrl, theme)
+    setting_row(crate::sections::localized_setting_label(meta).as_ref(), crate::sections::localized_setting_description(meta).as_deref(), last, ctrl, theme)
 }
 
 fn note(text: impl Into<SharedString>, color: gpui::Hsla, theme: &ThemeTokens) -> Div {
@@ -546,11 +551,11 @@ fn voice_row(
         )
     };
     let description = if Speaker::has_system_voices() {
-        meta.description.unwrap_or("").to_owned()
+        crate::sections::localized_setting_description(meta)
+            .map(|s| s.to_string())
+            .unwrap_or_default()
     } else {
-        "Zinc cannot use this computer's own voices yet. Set up one of the online or server \
-         voices below, such as Kokoro, which runs on your computer."
-            .to_owned()
+        tr(MsgId::SettingsRaNoSystemVoices).to_string()
     };
     let provider = place.as_ref().map(|(kind, _)| *kind);
     let language = place.as_ref().map_or(String::new(), |(_, l)| l.clone());
@@ -585,7 +590,7 @@ fn voice_row(
         choice_dropdown_list(
             "settings-read-aloud-provider",
             190.,
-            provider.map_or("Choose\u{2026}", |k| k.label()).into(),
+            provider.map_or_else(|| tr(MsgId::SettingsChooseEllipsis), |k| k.label().into()),
             &options,
             providers.iter().position(|k| Some(*k) == provider),
             ui.open_menu == Some("settings-read-aloud-provider"),
@@ -684,7 +689,7 @@ fn voice_row(
         .child(
             button(
                 "settings-read-aloud-sample",
-                "Play sample",
+                zn_ui_theme::tr(zn_i18n::MsgId::SettingsReadAloudPlaySample),
                 Some("volume"),
                 ButtonVariant::Ghost,
                 28.,
@@ -695,7 +700,7 @@ fn voice_row(
         .child(
             button(
                 "settings-read-aloud-refresh-voices",
-                "Ask for voices again",
+                zn_ui_theme::tr(zn_i18n::MsgId::SettingsReadAloudAskVoices),
                 Some("refresh-cw"),
                 ButtonVariant::Ghost,
                 28.,
@@ -722,7 +727,7 @@ fn voice_row(
                 .items_center()
                 .gap(px(6.))
                 .child(spinner(12., theme.muted_foreground))
-                .child(note("Asking your voice providers for their voices\u{2026}", theme.muted_foreground, theme)),
+                .child(note(zn_ui_theme::tr(zn_i18n::MsgId::SettingsReadAloudAskingVoices).as_ref(), theme.muted_foreground, theme)),
         );
     }
     for problem in problems {
@@ -730,21 +735,24 @@ fn voice_row(
     }
     if no_voices && !loading {
         col = col.child(note(
-            "No voices yet. Set up one of the online or server voices below.",
+            tr(MsgId::SettingsRaNoVoicesYet),
             theme.muted_foreground,
             theme,
         ));
     }
-    setting_row_block(meta.label, Some(description.as_str()), last, col.into_any_element(), theme)
+    setting_row_block(
+        crate::sections::localized_setting_label(meta).as_ref(),
+        Some(description.as_str()),
+        last,
+        col.into_any_element(),
+        theme,
+    )
 }
 
 /// "12 voices", for the voice menus.
 fn voices_count(n: usize) -> String {
-    if n == 1 {
-        "1 voice".to_owned()
-    } else {
-        format!("{n} voices")
-    }
+    let n_s = n.to_string();
+    tr_plural(MsgId::SettingsRaVoiceCount, n as u64, &[("n", n_s.as_str())]).to_string()
 }
 
 fn replacements_row(
@@ -779,21 +787,21 @@ fn replacements_row(
                 div()
                     .text_color(theme.foreground)
                     .child(if rule.say.is_empty() {
-                        "(skipped)".to_owned()
+                        tr(MsgId::SettingsRaSkipped)
                     } else {
-                        format!("\u{201c}{}\u{201d}", rule.say)
+                        SharedString::from(format!("\u{201c}{}\u{201d}", rule.say))
                     }),
             );
         if rule.regex {
-            line = line.child(status_badge("Pattern", BadgeTone::Muted, theme));
+            line = line.child(status_badge(zn_ui_theme::tr(zn_i18n::MsgId::SettingsReadAloudPattern).as_ref(), BadgeTone::Muted, theme));
         }
         if rule.match_case {
-            line = line.child(status_badge("Match case", BadgeTone::Muted, theme));
+            line = line.child(status_badge(zn_ui_theme::tr(zn_i18n::MsgId::SettingsReadAloudMatchCase).as_ref(), BadgeTone::Muted, theme));
         }
         line = line.child(div().flex_1()).child(
             button(
                 SharedString::from(format!("settings-read-aloud-remove-rule-{i}")),
-                "Remove",
+                zn_ui_theme::tr(zn_i18n::MsgId::CommonRemove),
                 None,
                 ButtonVariant::Ghost,
                 24.,
@@ -811,7 +819,7 @@ fn replacements_row(
         );
         col = col.child(line);
     }
-    let check = |id: &'static str, label: &'static str, on: bool, theme: &ThemeTokens| {
+    let check = |id: &'static str, label: SharedString, on: bool, theme: &ThemeTokens| {
         div()
             .id(id)
             .flex()
@@ -833,7 +841,13 @@ fn replacements_row(
         .child(div().w(px(170.)).child(ui.find_input.clone()))
         .child(div().w(px(190.)).child(ui.say_input.clone()))
         .child(
-            check("settings-read-aloud-new-regex", "Pattern", ui.new_regex, theme).on_click(
+            check(
+                "settings-read-aloud-new-regex",
+                tr(MsgId::SettingsReadAloudPattern),
+                ui.new_regex,
+                theme,
+            )
+            .on_click(
                 cx.listener(|this, _ev, _window, cx| {
                     this.read_aloud.new_regex = !this.read_aloud.new_regex;
                     cx.notify();
@@ -841,7 +855,13 @@ fn replacements_row(
             ),
         )
         .child(
-            check("settings-read-aloud-new-case", "Match case", ui.new_match_case, theme).on_click(
+            check(
+                "settings-read-aloud-new-case",
+                tr(MsgId::SettingsReadAloudMatchCase),
+                ui.new_match_case,
+                theme,
+            )
+            .on_click(
                 cx.listener(|this, _ev, _window, cx| {
                     this.read_aloud.new_match_case = !this.read_aloud.new_match_case;
                     cx.notify();
@@ -851,7 +871,7 @@ fn replacements_row(
         .child(
             button(
                 "settings-read-aloud-add-rule",
-                "Add",
+                zn_ui_theme::tr(zn_i18n::MsgId::CommonAdd),
                 Some("plus"),
                 ButtonVariant::Outline,
                 28.,
@@ -859,16 +879,14 @@ fn replacements_row(
             )
             .on_click(cx.listener(|this, _ev, _window, cx| this.read_aloud.add_replacement(cx))),
         );
-    col = col.child(add).child(note(
-        "\u{201c}Pattern\u{201d} treats the text as a regular expression; $1 in the spoken text \
-         repeats the first group in brackets.",
-        theme.muted_foreground,
-        theme,
-    ));
-    setting_row_block(meta.label, meta.description, last, col.into_any_element(), theme)
+    col = col
+        .child(add)
+        .child(note(tr(MsgId::SettingsRaPatternRegexHint), theme.muted_foreground, theme));
+    setting_row_block(crate::sections::localized_setting_label(meta).as_ref(), crate::sections::localized_setting_description(meta).as_deref(), last, col.into_any_element(), theme)
 }
 
-fn field(label: &'static str, input: &Entity<ZnTextInput>, theme: &ThemeTokens) -> Div {
+fn field(label: &str, input: &Entity<ZnTextInput>, theme: &ThemeTokens) -> Div {
+    let label = label.to_owned();
     div()
         .flex()
         .flex_row()
@@ -903,7 +921,7 @@ fn provider_row(
         .cloned()
         .unwrap_or_default();
     let Some(inputs) = ui.inputs(kind) else {
-        return setting_row(meta.label, meta.description, last, div().into_any_element(), theme);
+        return setting_row(crate::sections::localized_setting_label(meta).as_ref(), crate::sections::localized_setting_description(meta).as_deref(), last, div().into_any_element(), theme);
     };
     let state = ui.state.clone();
     let on = saved.enabled;
@@ -923,11 +941,11 @@ fn provider_row(
             });
         });
     let status = if !on {
-        status_badge("Off", BadgeTone::Muted, theme)
+        status_badge(zn_ui_theme::tr(zn_i18n::MsgId::CommonOff).as_ref(), BadgeTone::Muted, theme)
     } else {
         match saved.missing(kind) {
             Some(what) => status_badge(what, BadgeTone::Warning, theme),
-            None => status_badge("Ready", BadgeTone::Success, theme),
+            None => status_badge(zn_ui_theme::tr(zn_i18n::MsgId::ChromeAddIdReady).as_ref(), BadgeTone::Success, theme),
         }
     };
     let mut col = div()
@@ -937,19 +955,19 @@ fn provider_row(
         .w_full()
         .child(div().flex().flex_row().items_center().gap(px(10.)).child(switch).child(status));
     if !on {
-        return setting_row_block(meta.label, meta.description, last, col.into_any_element(), theme);
+        return setting_row_block(crate::sections::localized_setting_label(meta).as_ref(), crate::sections::localized_setting_description(meta).as_deref(), last, col.into_any_element(), theme);
     }
     if kind.has_address() {
-        col = col.child(field("Address", &inputs.address, theme));
+        col = col.child(field(zn_ui_theme::tr(zn_i18n::MsgId::SettingsLabelAddress).as_ref(), &inputs.address, theme));
     }
     if kind == ProviderKind::Azure {
-        col = col.child(field("Region", &inputs.region, theme));
+        col = col.child(field(zn_ui_theme::tr(zn_i18n::MsgId::SettingsLabelRegion).as_ref(), &inputs.region, theme));
     }
     if kind.has_model() {
-        col = col.child(field("Model", &inputs.model, theme));
+        col = col.child(field(zn_ui_theme::tr(zn_i18n::MsgId::SettingsLabelModel).as_ref(), &inputs.model, theme));
     }
     if matches!(kind, ProviderKind::OpenAi | ProviderKind::Kokoro | ProviderKind::Compatible) {
-        col = col.child(field("Voices", &inputs.voices, theme));
+        col = col.child(field(zn_ui_theme::tr(zn_i18n::MsgId::SettingsLabelVoices).as_ref(), &inputs.voices, theme));
     }
     let dirty = ui.provider_dirty(kind, cx);
     if dirty {
@@ -961,7 +979,7 @@ fn provider_row(
                 .child(
                     button(
                         SharedString::from(format!("settings-read-aloud-save-{}", kind.id())),
-                        "Save",
+                        zn_ui_theme::tr(zn_i18n::MsgId::CommonSave),
                         Some("save"),
                         ButtonVariant::Primary,
                         28.,
@@ -975,7 +993,7 @@ fn provider_row(
                 .child(
                     button(
                         SharedString::from(format!("settings-read-aloud-revert-{}", kind.id())),
-                        "Revert",
+                        zn_ui_theme::tr(zn_i18n::MsgId::SettingsBbtRevert),
                         None,
                         ButtonVariant::Outline,
                         28.,
@@ -996,11 +1014,15 @@ fn provider_row(
             .flex_wrap()
             .items_center()
             .gap(px(8.))
-            .child(field("API key", &inputs.key, theme).max_w(px(440.)))
+            .child(field(zn_ui_theme::tr(zn_i18n::MsgId::SettingsLabelApiKey).as_ref(), &inputs.key, theme).max_w(px(440.)))
             .child(
                 button(
                     SharedString::from(format!("settings-read-aloud-key-{}", kind.id())),
-                    if has_key { "Replace key" } else { "Save key" },
+                    if has_key {
+                        tr(MsgId::SettingsReplaceKey)
+                    } else {
+                        tr(MsgId::SettingsSaveKey)
+                    },
                     Some("key-round"),
                     ButtonVariant::Outline,
                     28.,
@@ -1013,11 +1035,11 @@ fn provider_row(
             );
         if has_key {
             key_line = key_line
-                .child(status_badge("Key saved", BadgeTone::Success, theme))
+                .child(status_badge(zn_ui_theme::tr(zn_i18n::MsgId::SettingsStatusKeySaved).as_ref(), BadgeTone::Success, theme))
                 .child(
                     button(
                         SharedString::from(format!("settings-read-aloud-unkey-{}", kind.id())),
-                        "Remove key",
+                        zn_ui_theme::tr(zn_i18n::MsgId::SettingsRemoveKey),
                         None,
                         ButtonVariant::Ghost,
                         28.,
@@ -1035,7 +1057,7 @@ fn provider_row(
     let mut test_line = div().flex().flex_row().items_center().gap(px(8.)).child(
         button(
             SharedString::from(format!("settings-read-aloud-test-{}", kind.id())),
-            "Test",
+            zn_ui_theme::tr(zn_i18n::MsgId::CommonTestBtn),
             Some("zap"),
             ButtonVariant::Outline,
             28.,
@@ -1046,14 +1068,14 @@ fn provider_row(
     test_line = match test {
         Some(TestState::Running) => test_line
             .child(spinner(12., theme.muted_foreground))
-            .child(note("Checking\u{2026}", theme.muted_foreground, theme)),
+            .child(note(zn_ui_theme::tr(zn_i18n::MsgId::SettingsStatusChecking).as_ref(), theme.muted_foreground, theme)),
         #[cfg(not(target_arch = "wasm32"))]
         Some(TestState::Passed(msg)) => test_line.child(note(msg, theme.foreground, theme)),
         Some(TestState::Failed(msg)) => test_line.child(note(msg, theme.destructive, theme)),
         None => test_line,
     };
     col = col.child(test_line);
-    setting_row_block(meta.label, meta.description, last, col.into_any_element(), theme)
+    setting_row_block(crate::sections::localized_setting_label(meta).as_ref(), crate::sections::localized_setting_description(meta).as_deref(), last, col.into_any_element(), theme)
 }
 
 #[cfg(test)]

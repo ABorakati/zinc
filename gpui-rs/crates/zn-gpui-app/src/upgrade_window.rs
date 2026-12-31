@@ -34,7 +34,7 @@ pub struct UpgradeUiState {
 impl Default for UpgradeUiState {
     fn default() -> Self {
         Self {
-            phase: "Preparing your library…".to_owned(),
+            phase: zn_ui_theme::tr(zn_i18n::MsgId::AppUpgradePreparing).to_string(),
             detail: None,
             fraction: None,
             error: None,
@@ -103,7 +103,7 @@ impl Render for LibraryUpgradeView {
                                 .text_size(px(16. * theme.scale))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.foreground)
-                                .child("Could not update your library"),
+                                .child(zn_ui_theme::tr(zn_i18n::MsgId::AppUpgradeFailed)),
                         ),
                 )
                 .child(
@@ -123,7 +123,7 @@ impl Render for LibraryUpgradeView {
                     div().w_full().flex().justify_end().child(
                         button(
                             "upgrade-error-close",
-                            "Close",
+                            zn_ui_theme::tr(zn_i18n::MsgId::CommonClose),
                             None,
                             ButtonVariant::Primary,
                             30.,
@@ -242,7 +242,7 @@ impl Render for LibraryUpgradeView {
                         .text_size(px(16. * theme.scale))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
-                        .child("Updating your Zinc library"),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::AppUpgradeHeading)),
                 ),
         )
         .child(status_block)
@@ -265,7 +265,7 @@ impl Render for LibraryUpgradeView {
                         .text_size(px(11.5 * theme.scale))
                         .text_color(theme.muted_foreground)
                         .child(
-                            "Safe to close: your library is backed up before changes and stays untouched if interrupted.",
+                            zn_ui_theme::tr(zn_i18n::MsgId::AppUpgradeSafeToClose),
                         ),
                 ),
         )
@@ -291,7 +291,7 @@ pub fn open_upgrade_window(
         WindowOptions {
             window_bounds: Some(bounds),
             titlebar: Some(TitlebarOptions {
-                title: Some(UPGRADE_WINDOW_TITLE.into()),
+                title: Some(zn_ui_theme::tr(zn_i18n::MsgId::AppUpgradeWindowTitle)),
                 appears_transparent: false,
                 traffic_light_position: None,
             }),
@@ -337,7 +337,8 @@ fn wire_upgrade_window(
             true
         });
     });
-    crate::win_native::force_show_and_lift_title(UPGRADE_WINDOW_TITLE, false);
+    let title = zn_i18n::t(zn_i18n::MsgId::AppUpgradeWindowTitle);
+    crate::win_native::force_show_and_lift_title(title.as_str(), false);
     crate::win_native::apply_window_icon();
     crate::sync_native_window_theme(cx.global::<ThemeTokens>());
 }

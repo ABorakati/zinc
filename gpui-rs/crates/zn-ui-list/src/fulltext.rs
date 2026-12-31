@@ -52,9 +52,9 @@ pub fn render_fulltext_view(
                         .text_size(px(13. * theme.scale))
                         .text_color(theme.muted_foreground)
                         .child(if has_query {
-                            "No full-text matches"
+                            zn_ui_theme::tr(zn_i18n::MsgId::ListFulltextNoMatches)
                         } else {
-                            "Type to search titles, notes and full text"
+                            zn_ui_theme::tr(zn_i18n::MsgId::ListFulltextPrompt)
                         }),
                 ),
         );
@@ -62,24 +62,24 @@ pub fn render_fulltext_view(
         for (idx, hit) in hits.iter().enumerate() {
             let selected = st.is_selected(&hit.key);
             let title_str = if hit.title.trim().is_empty() {
-                "(untitled)".to_owned()
+                zn_ui_theme::tr(zn_i18n::MsgId::ListUntitled).to_string()
             } else {
                 hit.title.clone()
             };
 
-            let matched_sources: Vec<(&'static str, &'static str)> = hit
+            let matched_sources: Vec<(&'static str, gpui::SharedString)> = hit
                 .matched_in
                 .iter()
                 .map(|m| {
                     let s = format!("{m:?}").to_ascii_lowercase();
                     if s.contains("fulltext") || s.contains("full_text") || s.contains("pdf") {
-                        ("file-text", "PDF full text")
+                        ("file-text", zn_ui_theme::tr(zn_i18n::MsgId::ListFulltextPdfSource))
                     } else if s.contains("note") {
-                        ("sticky-note", "Notes")
+                        ("sticky-note", zn_ui_theme::tr(zn_i18n::MsgId::ColNotes))
                     } else if s.contains("title") {
-                        ("book-open", "Title")
+                        ("book-open", zn_ui_theme::tr(zn_i18n::MsgId::ColTitle))
                     } else {
-                        ("tag", "Metadata")
+                        ("tag", zn_ui_theme::tr(zn_i18n::MsgId::ListFulltextMetadataSource))
                     }
                 })
                 .collect();
@@ -87,7 +87,13 @@ pub fn render_fulltext_view(
             let (raw_plain, raw_mark_ranges) = parse_snippet(&hit.snippet);
             let page_hint = hit
                 .matched_page
-                .map(|p| format!("p. {p}"))
+                .map(|p| {
+                    zn_ui_theme::tf(
+                        zn_i18n::MsgId::ReaderPageAbbr,
+                        &[("page", zn_i18n::Arg::Int(p as i64))],
+                    )
+                    .to_string()
+                })
                 .or_else(|| extract_page_hint(&raw_plain));
             let page_idx = hit
                 .matched_page
@@ -180,11 +186,11 @@ pub fn render_fulltext_view(
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.primary_deep)
                                 .whitespace_nowrap()
-                                .child(if match_count == 1 {
-                                    "1 match".to_owned()
-                                } else {
-                                    format!("{match_count} matches")
-                                }),
+                                .child(zn_ui_theme::tp(
+                                    zn_i18n::MsgId::ListMatchCount,
+                                    match_count as i64,
+                                    &[("count", zn_i18n::Arg::Int(match_count as i64))],
+                                )),
                         ),
                 );
             }
@@ -226,7 +232,7 @@ pub fn render_fulltext_view(
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(open_pdf_fg)
                             .whitespace_nowrap()
-                            .child("Open PDF"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ItemMenuOpenPdf)),
                     ),
             );
 
@@ -371,17 +377,20 @@ pub fn render_fulltext_view(
             div()
                 .text_size(px(12. * theme.scale))
                 .text_color(theme.muted_foreground)
-                .child(format!(
-                    "{} {}",
-                    format_number(total),
-                    if total == 1 { "hit" } else { "hits" }
-                )),
+                .child({
+                    let formatted = format_number(total);
+                    zn_ui_theme::tp(
+                        zn_i18n::MsgId::ListFulltextHitCount,
+                        total as i64,
+                        &[("formatted", zn_i18n::Arg::Ltr(&formatted))],
+                    )
+                }),
         )
         .child(
             div()
                 .text_size(px(11.5 * theme.scale))
                 .text_color(theme.muted_foreground)
-                .child("Double-click or click Open PDF to read"),
+                .child(zn_ui_theme::tr(zn_i18n::MsgId::ListDoubleClickOpenPdf)),
         );
 
     div()
@@ -451,7 +460,13 @@ fn extract_page_hint(snippet: &str) -> Option<String> {
             let after = &snippet[pos + prefix.len()..];
             let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
             if !digits.is_empty() {
-                return Some(format!("p. {digits}"));
+                return Some(
+                    zn_ui_theme::tf(
+                        zn_i18n::MsgId::ReaderPageAbbr,
+                        &[("page", zn_i18n::Arg::Ltr(&digits))],
+                    )
+                    .to_string(),
+                );
             }
         }
     }

@@ -160,7 +160,7 @@ impl AppState {
             if let Err(e) = std::fs::create_dir_all(parent) {
                 let msg = format!("Could not create the library folder ({e}).");
                 self.toast(
-                    "Could not create the library",
+                    zn_i18n::t(zn_i18n::MsgId::ToastCreateLibErr).to_string(),
                     Some(msg.clone()),
                     ToastKind::Error,
                     cx,
@@ -175,7 +175,7 @@ impl AppState {
             }
             Err(e) => {
                 self.toast(
-                    "Could not create the library",
+                    zn_i18n::t(zn_i18n::MsgId::ToastCreateLibErr).to_string(),
                     Some(e.clone()),
                     ToastKind::Error,
                     cx,
@@ -198,7 +198,7 @@ impl AppState {
                 .problem
                 .unwrap_or_else(|| "That file is not a Zinc library.".to_owned());
             self.toast(
-                "Could not open that library",
+                zn_i18n::t(zn_i18n::MsgId::ToastOpenThatLibErr).to_string(),
                 Some(msg.clone()),
                 ToastKind::Error,
                 cx,
@@ -212,7 +212,7 @@ impl AppState {
             }
             Err(e) => {
                 self.toast(
-                    "Could not open that library",
+                    zn_i18n::t(zn_i18n::MsgId::ToastOpenThatLibErr).to_string(),
                     Some(e.clone()),
                     ToastKind::Error,
                     cx,
@@ -230,7 +230,7 @@ impl AppState {
             None => {
                 let msg = "Zotero was not found on this computer.".to_owned();
                 self.toast(
-                    "Zotero was not found",
+                    zn_i18n::t(zn_i18n::MsgId::ToastZoteroNotFound).to_string(),
                     Some(msg.clone()),
                     ToastKind::Error,
                     cx,
@@ -251,7 +251,7 @@ impl AppState {
         if !source.is_file() {
             let msg = format!("There is no Zotero library in {zotero_dir}.");
             self.toast(
-                "Zotero was not found",
+                zn_i18n::t(zn_i18n::MsgId::ToastZoteroNotFound).to_string(),
                 Some(msg.clone()),
                 ToastKind::Error,
                 cx,
@@ -264,7 +264,7 @@ impl AppState {
             if let Err(e) = std::fs::create_dir_all(parent) {
                 let msg = format!("Could not create the library folder ({e}).");
                 self.toast(
-                    "Could not create the library",
+                    zn_i18n::t(zn_i18n::MsgId::ToastCreateLibErr).to_string(),
                     Some(msg.clone()),
                     ToastKind::Error,
                     cx,
@@ -276,7 +276,7 @@ impl AppState {
             Ok(opened) => opened,
             Err(e) => {
                 self.toast(
-                    "Could not create the library",
+                    zn_i18n::t(zn_i18n::MsgId::ToastCreateLibErr).to_string(),
                     Some(e.clone()),
                     ToastKind::Error,
                     cx,
@@ -301,7 +301,7 @@ impl AppState {
         if trimmed.is_empty() {
             let msg = "No import file was selected.".to_owned();
             self.toast(
-                "Could not import library",
+                zn_i18n::t(zn_i18n::MsgId::ToastImportLibErr).to_string(),
                 Some(msg.clone()),
                 ToastKind::Error,
                 cx,
@@ -314,7 +314,7 @@ impl AppState {
             if let Err(e) = std::fs::create_dir_all(parent) {
                 let msg = format!("Could not create the library folder ({e}).");
                 self.toast(
-                    "Could not create the library",
+                    zn_i18n::t(zn_i18n::MsgId::ToastCreateLibErr).to_string(),
                     Some(msg.clone()),
                     ToastKind::Error,
                     cx,
@@ -326,7 +326,7 @@ impl AppState {
             Ok(opened) => opened,
             Err(e) => {
                 self.toast(
-                    "Could not create the library",
+                    zn_i18n::t(zn_i18n::MsgId::ToastCreateLibErr).to_string(),
                     Some(e.clone()),
                     ToastKind::Error,
                     cx,
@@ -345,8 +345,8 @@ impl AppState {
             Ok(next) => {
                 *self = next;
                 self.toast(
-                    "Demo library open",
-                    Some("Nothing is saved: explore freely.".into()),
+                    zn_i18n::t(zn_i18n::MsgId::ToastDemoLibOpen).to_string(),
+                    Some(zn_i18n::t(zn_i18n::MsgId::ToastDemoNothingSaved).to_string().into()),
                     ToastKind::Info,
                     cx,
                 );
@@ -355,7 +355,7 @@ impl AppState {
             Err(e) => {
                 let msg = format!("Could not open the demo library ({e:#}).");
                 self.toast(
-                    "Could not open the demo library",
+                    zn_i18n::t(zn_i18n::MsgId::ToastOpenDemoLibErr).to_string(),
                     Some(msg.clone()),
                     ToastKind::Error,
                     cx,

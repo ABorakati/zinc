@@ -17,6 +17,7 @@ serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
 zn-ui-theme = { path = "../zn-ui-theme" }
+zn-i18n = { path = "../zn-i18n" }
 zn-cite-runtime = { path = "../zn-cite-runtime" }
 zn-cite-format = { path = "../zn-cite-format" }
 zn-doc-cite = { path = "../zn-doc-cite" }

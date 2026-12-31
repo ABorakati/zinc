@@ -155,14 +155,23 @@ impl QuickSearchMode {
         QuickSearchMode::Semantic,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn msg_id(self) -> zn_i18n::MsgId {
+        use zn_i18n::MsgId;
         match self {
-            Self::TitleCreatorYear => "Title, Creator, Year",
-            Self::Fields => "All Fields & Tags",
-            Self::Everything => "Everything",
-            Self::Fulltext => "Full text",
-            Self::Semantic => "Semantic & Hybrid",
+            Self::TitleCreatorYear => MsgId::ListQmodeTitleCreatorYear,
+            Self::Fields => MsgId::ListQmodeFields,
+            Self::Everything => MsgId::ListQmodeEverything,
+            Self::Fulltext => MsgId::ListCompactFulltext,
+            Self::Semantic => MsgId::ListQmodeSemanticHybrid,
         }
+    }
+
+    pub fn display_label(self) -> gpui::SharedString {
+        zn_ui_theme::tr(self.msg_id())
+    }
+
+    pub fn label(self) -> &'static str {
+        self.msg_id().english()
     }
 
     pub fn db_qmode(self) -> Option<&'static str> {
@@ -289,19 +298,28 @@ impl GroupBy {
         GroupBy::Publisher,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn msg_id(self) -> zn_i18n::MsgId {
+        use zn_i18n::MsgId;
         match self {
-            Self::None => "None",
-            Self::Year => "Year",
-            Self::ItemType => "Item type",
-            Self::Publication => "Publication",
-            Self::FirstAuthor => "First author",
-            Self::DateAdded => "Date added",
-            Self::DateModified => "Date modified",
-            Self::HasPdf => "Has PDF",
-            Self::Language => "Language",
-            Self::Publisher => "Publisher",
+            Self::None => MsgId::GroupNone,
+            Self::Year => MsgId::GroupByYear,
+            Self::ItemType => MsgId::GroupByItemType,
+            Self::Publication => MsgId::GroupByPublication,
+            Self::FirstAuthor => MsgId::GroupByAuthor,
+            Self::DateAdded => MsgId::GroupByDateAdded,
+            Self::DateModified => MsgId::GroupByDateModified,
+            Self::HasPdf => MsgId::GroupByHasPdf,
+            Self::Language => MsgId::ColLanguage,
+            Self::Publisher => MsgId::ColPublisher,
         }
+    }
+
+    pub fn display_label(self) -> gpui::SharedString {
+        zn_ui_theme::tr(self.msg_id())
+    }
+
+    pub fn label(self) -> &'static str {
+        self.msg_id().english()
     }
 
     pub fn api_key(self) -> Option<&'static str> {
@@ -389,23 +407,32 @@ impl SortLevel {
         }
     }
 
-    pub fn key_label(key: &str) -> &'static str {
+    pub fn key_msg_id(key: &str) -> zn_i18n::MsgId {
+        use zn_i18n::MsgId;
         match key {
-            "title" => "Title",
-            "creator" => "Creator",
-            "year" => "Year",
-            "publication" | "publicationTitle" => "Publication",
-            "dateAdded" => "Date Added",
-            "dateModified" => "Date Modified",
-            "itemType" => "Item Type",
-            "attachmentCount" => "Attachments",
-            "noteCount" => "Notes",
-            "publisher" => "Publisher",
-            "language" => "Language",
-            "citationKey" => "Citation Key",
-            "DOI" => "DOI",
-            _ => "Field",
+            "title" => MsgId::ColTitle,
+            "creator" => MsgId::ColCreator,
+            "year" => MsgId::ColYear,
+            "publication" | "publicationTitle" => MsgId::ColPublication,
+            "dateAdded" => MsgId::ColDateAdded,
+            "dateModified" => MsgId::ColDateModified,
+            "itemType" => MsgId::ColItemType,
+            "attachmentCount" => MsgId::ColAttachments,
+            "noteCount" => MsgId::ColNotes,
+            "publisher" => MsgId::ColPublisher,
+            "language" => MsgId::ColLanguage,
+            "citationKey" => MsgId::ColCitekey,
+            "DOI" => MsgId::ColDoi,
+            _ => MsgId::StateFieldGeneric,
         }
+    }
+
+    pub fn localized_key_label(key: &str) -> gpui::SharedString {
+        zn_ui_theme::tr(Self::key_msg_id(key))
+    }
+
+    pub fn key_label(key: &str) -> &'static str {
+        Self::key_msg_id(key).english()
     }
 }
 
@@ -420,12 +447,21 @@ pub enum CiteEngine {
 }
 
 impl CiteEngine {
-    pub fn label(self) -> &'static str {
+    pub fn msg_id(self) -> zn_i18n::MsgId {
+        use zn_i18n::MsgId;
         match self {
-            Self::Citeproc => "Zotero's formatter",
-            Self::Hayagriva => "Quick preview",
-            Self::CiteprocRs => "Recommended",
+            Self::Citeproc => MsgId::StateCiteEngineZotero,
+            Self::Hayagriva => MsgId::StateCiteEngineQuick,
+            Self::CiteprocRs => MsgId::StateCiteEngineRecommended,
         }
+    }
+
+    pub fn display_label(self) -> gpui::SharedString {
+        zn_ui_theme::tr(self.msg_id())
+    }
+
+    pub fn label(self) -> &'static str {
+        self.msg_id().english()
     }
 }
 
@@ -752,14 +788,29 @@ impl NotificationEntry {
 /// Human relative time for a millisecond age, e.g. "just now", "2 min ago", "3 h ago", "2 d ago".
 pub fn relative_age_label(age_ms: i64) -> String {
     let secs = age_ms.max(0) / 1000;
+    if zn_i18n::is_english() {
+        if secs < 45 {
+            return "just now".to_owned();
+        } else if secs < 3600 {
+            return format!("{} min ago", (secs / 60).max(1));
+        } else if secs < 2 * 86_400 {
+            return format!("{} h ago", secs / 3600);
+        } else {
+            return format!("{} d ago", secs / 86_400);
+        }
+    }
+    use zn_i18n::{Arg, MsgId};
     if secs < 45 {
-        "just now".to_owned()
+        zn_i18n::t(MsgId::TimeJustNow).to_string()
     } else if secs < 3600 {
-        format!("{} min ago", (secs / 60).max(1))
+        let mins = (secs / 60).max(1);
+        zn_i18n::tp(MsgId::TimeMinutesAgo, mins, &[("count", Arg::Int(mins))])
     } else if secs < 2 * 86_400 {
-        format!("{} h ago", secs / 3600)
+        let hours = secs / 3600;
+        zn_i18n::tp(MsgId::TimeHoursAgo, hours, &[("count", Arg::Int(hours))])
     } else {
-        format!("{} d ago", secs / 86_400)
+        let days = secs / 86_400;
+        zn_i18n::tp(MsgId::TimeDaysAgo, days, &[("count", Arg::Int(days))])
     }
 }
 
@@ -1294,6 +1345,13 @@ impl GraphicsMode {
             Self::Cpu => "CPU only",
         }
     }
+
+    pub fn label_tr(self) -> gpui::SharedString {
+        zn_ui_theme::tr(match self {
+            Self::Auto => zn_i18n::MsgId::ChromeImportAuto,
+            Self::Cpu => zn_i18n::MsgId::StateGraphicsCpuOnly,
+        })
+    }
 }
 
 /// The app that opens a PDF ("Open PDFs with" in Settings > Reader).
@@ -1376,6 +1434,8 @@ pub struct AiChatPrefs {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PersistedPrefs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_locale: Option<String>,
     pub theme_mode: ThemeMode,
     pub color_scheme: ColorSchemeId,
     pub custom_accent: String,
@@ -1655,6 +1715,7 @@ impl PersistedPrefs {
 impl Default for PersistedPrefs {
     fn default() -> Self {
         Self {
+            ui_locale: None,
             theme_mode: ThemeMode::Light,
             color_scheme: ColorSchemeId::Paper,
             custom_accent: "#2f6fdc".into(),

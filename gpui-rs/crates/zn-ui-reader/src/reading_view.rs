@@ -8198,19 +8198,16 @@ fn build_reading_doc_model(
         }
     }
 
-    let meta_text = if has_two_col {
-        format!(
-            "Reading view · {} page{} · 2-column reflow",
-            page_count,
-            if page_count == 1 { "" } else { "s" }
-        )
-    } else {
-        format!(
-            "Reading view · {} page{}",
-            page_count,
-            if page_count == 1 { "" } else { "s" }
-        )
-    };
+    let meta_text = zn_ui_theme::tr_plural(
+        if has_two_col {
+            zn_i18n::MsgId::ReaderReadingViewHeader2Col
+        } else {
+            zn_i18n::MsgId::ReaderReadingViewHeader
+        },
+        page_count as u64,
+        &[("count", zn_i18n::Arg::Int(page_count as i64))],
+    )
+    .to_string();
     let (display_title, title_rtl) = format_bidi_display(title);
 
     let mut render_items = interleave_unmatched_figures_provenanced(blocks, figures);
@@ -9629,7 +9626,7 @@ fn render_inline_figure_block(
                                     .text_color(cite_color)
                                     .whitespace_nowrap()
                                     .child(icon("zoom-in", 12., cite_color))
-                                    .child("Enlarge"),
+                                    .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderReadingViewEnlarge)),
                             )
                         })
                         .when(ai_chat_enabled, |d| {
@@ -9669,7 +9666,7 @@ fn render_inline_figure_block(
                                     .text_color(theme.primary_deep)
                                     .whitespace_nowrap()
                                     .child(icon("sparkles", 11.5, theme.primary))
-                                    .child("Ask AI"),
+                                    .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderAskAi)),
                             )
                         })
                         .child(
@@ -9697,7 +9694,10 @@ fn render_inline_figure_block(
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(cite_color)
                                 .whitespace_nowrap()
-                                .child(format!("Open in PDF p.{}", page_index + 1)),
+                                .child(zn_ui_theme::tf(
+                                    zn_i18n::MsgId::ReaderReadingViewOpenInPdf,
+                                    &[("page", zn_i18n::Arg::Int((page_index + 1) as i64))],
+                                )),
                         ),
                 ),
         );
@@ -10016,7 +10016,7 @@ fn render_inline_table_block(
                                     .text_color(accent)
                                     .whitespace_nowrap()
                                     .child(icon("zoom-in", 12., accent))
-                                    .child("Enlarge"),
+                                    .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderReadingViewEnlarge)),
                             )
                         })
                         .when(ai_chat_enabled, |d| {
@@ -10066,7 +10066,7 @@ fn render_inline_table_block(
                                     .text_color(theme.primary_deep)
                                     .whitespace_nowrap()
                                     .child(icon("sparkles", 11.5, theme.primary))
-                                    .child("Ask AI"),
+                                    .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderAskAi)),
                             )
                         })
                         .child(
@@ -10091,7 +10091,10 @@ fn render_inline_table_block(
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(accent)
                                 .whitespace_nowrap()
-                                .child(format!("Open in PDF p.{}", page_index + 1)),
+                                .child(zn_ui_theme::tf(
+                                    zn_i18n::MsgId::ReaderReadingViewOpenInPdf,
+                                    &[("page", zn_i18n::Arg::Int((page_index + 1) as i64))],
+                                )),
                         ),
                 ),
         );
@@ -10307,28 +10310,28 @@ fn render_typography_bar(
         );
 
     // Measure segmented control: Narrow | Medium | Wide | Full
-    let measure_choices: [(&str, &str, f32, bool); 4] = [
+    let measure_choices: [(&str, SharedString, f32, bool); 4] = [
         (
             "reading-measure-narrow",
-            "Narrow",
+            zn_ui_theme::tr(zn_i18n::MsgId::ReaderWidthNarrow),
             ReadingViewOptions::MEASURE_NARROW,
             !is_full && max_width < 750.0,
         ),
         (
             "reading-measure-medium",
-            "Medium",
+            zn_ui_theme::tr(zn_i18n::MsgId::ReaderWidthMedium),
             ReadingViewOptions::MEASURE_MEDIUM,
             !is_full && (750.0..920.0).contains(&max_width),
         ),
         (
             "reading-measure-wide",
-            "Wide",
+            zn_ui_theme::tr(zn_i18n::MsgId::ReaderWidthWide),
             ReadingViewOptions::MEASURE_WIDE,
             !is_full && (920.0..1400.0).contains(&max_width),
         ),
         (
             "reading-measure-full",
-            "Full",
+            zn_ui_theme::tr(zn_i18n::MsgId::ReaderWidthFull),
             ReadingViewOptions::MEASURE_FULL,
             is_full,
         ),
@@ -10404,7 +10407,10 @@ fn render_typography_bar(
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(ink)
                 .whitespace_nowrap()
-                .child(format!("Jump to PDF p.{}", current_page + 1)),
+                .child(zn_ui_theme::tf(
+                    zn_i18n::MsgId::ReaderReadingViewJumpToPdf,
+                    &[("page", zn_i18n::Arg::Int((current_page + 1) as i64))],
+                )),
         );
 
     div()

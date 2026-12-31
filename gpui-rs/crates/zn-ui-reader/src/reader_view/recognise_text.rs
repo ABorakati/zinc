@@ -69,14 +69,15 @@ enum Unchanged {
 }
 
 impl Unchanged {
-    fn why(self) -> &'static str {
-        match self {
-            Self::Signed => "The PDF is signed",
-            Self::Protected => "The PDF does not allow changes",
-            Self::ReadOnlyFile => "The file is read-only",
-            Self::ReadOnlyLibrary => "This library is read-only",
-            Self::WriteFailed => "The file could not be written",
-        }
+    fn why(self) -> gpui::SharedString {
+        use zn_i18n::MsgId;
+        zn_ui_theme::tr(match self {
+            Self::Signed => MsgId::ReaderOcrReasonSigned,
+            Self::Protected => MsgId::ReaderOcrReasonProtected,
+            Self::ReadOnlyFile => MsgId::ReaderOcrReasonReadOnlyFile,
+            Self::ReadOnlyLibrary => MsgId::ReaderOcrReasonReadOnlyLib,
+            Self::WriteFailed => MsgId::ReaderOcrReasonWriteFailed,
+        })
     }
 }
 
@@ -111,7 +112,7 @@ fn write_layers(
     if *bytes != *doc.bytes
         && pdf_page_sizes_with_password(&bytes, password).as_ref() != Some(&doc.page_dims)
     {
-        return Err("The file changed while its text was being recognised. Try again.".to_owned());
+        return Err(zn_ui_theme::tr(zn_i18n::MsgId::ReaderOcrFileChanged).to_string());
     }
     let Ok(updated) = embed_ocr_text_layers(&bytes, layers, password) else {
         return Ok(Err(Unchanged::WriteFailed));
@@ -325,7 +326,12 @@ impl ReaderView {
     fn recognition_failed(&mut self, error: String, cx: &mut Context<Self>) {
         self.recognition.step = Step::Idle;
         self.state.update(cx, |state, cx| {
-            state.toast("Could not recognise text", Some(error), ToastKind::Error, cx);
+            state.toast(
+                zn_ui_theme::tr(zn_i18n::MsgId::ReaderOcrToastFailed),
+                Some(error),
+                ToastKind::Error,
+                cx,
+            );
         });
         cx.notify();
     }
@@ -393,7 +399,20 @@ impl ReaderView {
                     .await;
                 match page {
                     Ok(page) => found.push(page),
-                    Err(err) => return fail(format!("Page {}: {err}", index + 1), cx),
+                    Err(err) => {
+                        let err_s = err.to_string();
+                        return fail(
+                            zn_ui_theme::tf(
+                                zn_i18n::MsgId::ReaderOcrPageError,
+                                &[
+                                    ("page", zn_i18n::Arg::Int((index + 1) as i64)),
+                                    ("err", zn_i18n::Arg::Text(&err_s)),
+                                ],
+                            )
+                            .to_string(),
+                            cx,
+                        );
+                    }
                 }
             }
             if stop.load(Ordering::Relaxed) {
@@ -431,7 +450,12 @@ impl ReaderView {
             self.recognition.dismissed = true;
             self.persist_session();
             self.state.update(cx, |state, cx| {
-                state.toast("No text was found on these pages", None, ToastKind::Info, cx);
+                state.toast(
+                    zn_ui_theme::tr(zn_i18n::MsgId::ReaderOcrToastNoText),
+                    None,
+                    ToastKind::Info,
+                    cx,
+                );
             });
             cx.notify();
             return;
@@ -508,15 +532,25 @@ impl ReaderView {
                 view.adopt_recognised(next, unchanged.is_none(), cx);
                 view.state.update(cx, |state, cx| {
                     let detail = match unchanged {
-                        None => "The text is now in the PDF file.".to_owned(),
-                        Some(why) => format!(
-                            "{}, so the text was kept for search and this session only.",
-                            why.why()
+                        None => zn_i18n::t(zn_i18n::MsgId::ReaderOcrToastInPdf).to_string(),
+                        Some(why) => zn_i18n::tf(
+                            zn_i18n::MsgId::ReaderOcrToastSessionOnly,
+                            &[("why", zn_i18n::Arg::Text(&why.why()))],
                         ),
                     };
-                    state.toast("Text recognised", Some(detail), ToastKind::Success, cx);
+                    state.toast(
+                        zn_ui_theme::tr(zn_i18n::MsgId::ReaderOcrToastDone),
+                        Some(detail),
+                        ToastKind::Success,
+                        cx,
+                    );
                     if let Err(error) = stored {
-                        state.toast("Search was not updated", Some(error), ToastKind::Error, cx);
+                        state.toast(
+                            zn_ui_theme::tr(zn_i18n::MsgId::ReaderOcrToastSearchNotUpdated),
+                            Some(error),
+                            ToastKind::Error,
+                            cx,
+                        );
                     }
                 });
                 cx.notify();
@@ -560,34 +594,44 @@ impl ReaderView {
             Step::Idle => match self.recognition.scanned.len() {
                 _ if self.recognition.dismissed => return None,
                 0 => return None,
-                1 => "1 page has no text.".to_owned(),
-                count => format!("{count} pages have no text."),
+                count => zn_i18n::tp(
+                    zn_i18n::MsgId::ReaderOcrPagesNoText,
+                    count as i64,
+                    &[("count", zn_i18n::Arg::Int(count as i64))],
+                ),
             },
             Step::Confirm { unchanged, .. } => {
                 let what = match unchanged {
-                    None => "Zinc adds the text to the PDF file as an invisible layer. The pages look the same.".to_owned(),
-                    Some(why) => format!(
-                        "{}, so Zinc keeps the text for search and this session and leaves the file as it is.",
-                        why.why()
+                    None => zn_i18n::t(zn_i18n::MsgId::ReaderOcrConfirmLayer).to_string(),
+                    Some(why) => zn_i18n::tf(
+                        zn_i18n::MsgId::ReaderOcrConfirmReadOnly,
+                        &[("why", zn_i18n::Arg::Text(&why.why()))],
                     ),
                 };
                 if recognition.ready() {
                     what
                 } else {
-                    format!(
-                        "This computer has no text recognition of its own, so Zinc downloads it first ({}). {what}",
-                        recognition.download_size()
+                    zn_i18n::tf(
+                        zn_i18n::MsgId::ReaderOcrConfirmDownload,
+                        &[
+                            ("size", zn_i18n::Arg::Ltr(&recognition.download_size())),
+                            ("what", zn_i18n::Arg::Text(&what)),
+                        ],
                     )
                 }
             }
-            Step::Downloading { .. } => format!(
-                "Downloading text recognition ({})\u{2026}",
-                recognition.download_size()
+            Step::Downloading { .. } => zn_i18n::tf(
+                zn_i18n::MsgId::ReaderOcrDownloading,
+                &[("size", zn_i18n::Arg::Ltr(&recognition.download_size()))],
             ),
-            Step::Running { done, total, .. } => {
-                format!("Recognising text: page {} of {total}", done + 1)
-            }
-            Step::Saving { .. } => "Saving the text\u{2026}".to_owned(),
+            Step::Running { done, total, .. } => zn_i18n::tf(
+                zn_i18n::MsgId::ReaderOcrRunningPage,
+                &[
+                    ("page", zn_i18n::Arg::Int((done + 1) as i64)),
+                    ("total", zn_i18n::Arg::Int(*total as i64)),
+                ],
+            ),
+            Step::Saving { .. } => zn_i18n::t(zn_i18n::MsgId::ReaderOcrSaving).to_string(),
         })
     }
 
@@ -598,12 +642,16 @@ impl ReaderView {
         cx: &mut Context<Self>,
     ) -> Option<gpui::Stateful<Div>> {
         let message = self.recognition_message(cx)?;
-        let action = |id: &'static str, label: &'static str, variant: ButtonVariant| {
+        let action = |id: &'static str, label: SharedString, variant: ButtonVariant| {
             button(id, label, None, variant, 26., theme).debug_selector(move || id.into())
         };
         let cancel = |cx: &mut Context<Self>| {
-            action("reader-recognise-cancel", "Cancel", ButtonVariant::Outline)
-                .on_click(cx.listener(|this, _, _, cx| this.cancel_recognition(cx)))
+            action(
+                "reader-recognise-cancel",
+                zn_ui_theme::tr(zn_i18n::MsgId::SecurityCancel),
+                ButtonVariant::Outline,
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.cancel_recognition(cx)))
         };
         let busy = matches!(
             self.recognition.step,
@@ -642,10 +690,14 @@ impl ReaderView {
             Step::Idle => {
                 bar = bar
                     .child(
-                        action("reader-recognise-start", "Recognise text", ButtonVariant::Outline)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.ask_to_recognise(this.recognition.scanned.clone(), cx);
-                            })),
+                        action(
+                            "reader-recognise-start",
+                            zn_ui_theme::tr(zn_i18n::MsgId::ReaderRecogniseTextLower),
+                            ButtonVariant::Outline,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.ask_to_recognise(this.recognition.scanned.clone(), cx);
+                        })),
                     )
                     .child(
                         icon_button("reader-recognise-dismiss", "x", 26., 13., false, false, theme)
@@ -654,11 +706,11 @@ impl ReaderView {
                     );
             }
             Step::Confirm { .. } => {
-                let go = if self.state.read(cx).text_recognition.ready() {
-                    "Recognise text"
+                let go = zn_ui_theme::tr(if self.state.read(cx).text_recognition.ready() {
+                    zn_i18n::MsgId::ReaderRecogniseTextLower
                 } else {
-                    "Download and recognise"
-                };
+                    zn_i18n::MsgId::ReaderOcrDownloadAndRecognise
+                });
                 bar = bar.child(cancel(cx)).child(
                     action("reader-recognise-confirm", go, ButtonVariant::Primary)
                         .on_click(cx.listener(|this, _, _, cx| this.confirm_recognition(cx))),

@@ -14,8 +14,9 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, px,
 };
 use serde_json::json;
+use zn_i18n::MsgId;
 use zn_ui_state::{AppState, ToastKind};
-use zn_ui_theme::{ButtonVariant, ThemeTokens, button, divider, icon};
+use zn_ui_theme::{ButtonVariant, ThemeTokens, button, divider, icon, tr, tr_args};
 
 use crate::controls::{BadgeTone, filter_chip, setting_row, status_badge};
 use crate::sections::SettingMeta;
@@ -69,15 +70,15 @@ impl McpClient {
         }
     }
 
-    pub(crate) fn transport_badge(self) -> &'static str {
+    pub(crate) fn transport_badge(self) -> SharedString {
         match self {
             Self::ClaudeDesktop
             | Self::ClaudeCode
             | Self::Cursor
             | Self::Antigravity
-            | Self::Pi => "Works while closed",
-            Self::ChatGpt => "While Zinc is open",
-            Self::Codex => "Copy to set up",
+            | Self::Pi => tr(MsgId::SettingsMcpBadgeWorksWhileClosed),
+            Self::ChatGpt => tr(MsgId::SettingsMcpWhileOpen),
+            Self::Codex => tr(MsgId::SettingsMcpCopyToSetUp),
         }
     }
 
@@ -93,13 +94,16 @@ impl McpClient {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn install_button_label(self) -> Option<&'static str> {
+    fn install_button_label(self) -> Option<SharedString> {
         match self {
-            Self::ClaudeDesktop => Some("Add to Claude Desktop"),
-            Self::ClaudeCode => Some("Add to Claude Code"),
-            Self::Cursor => Some("Add to Cursor"),
-            Self::Antigravity => Some("Add to Antigravity"),
-            Self::Pi => Some("Add to Pi"),
+            Self::ClaudeDesktop
+            | Self::ClaudeCode
+            | Self::Cursor
+            | Self::Antigravity
+            | Self::Pi => Some(tr_args(
+                MsgId::SettingsMcpAddToClient,
+                &[("client", self.label())],
+            )),
             Self::ChatGpt | Self::Codex => None,
         }
     }
@@ -108,17 +112,17 @@ impl McpClient {
 /// Complete setup instructions and copyable snippets for one AI client.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ClientSetupSpec {
-    pub summary: &'static str,
+    pub summary: SharedString,
     pub steps: Vec<String>,
-    pub command_label: Option<&'static str>,
+    pub command_label: Option<SharedString>,
     pub command: Option<String>,
-    pub alt_command_label: Option<&'static str>,
+    pub alt_command_label: Option<SharedString>,
     pub alt_command: Option<String>,
     pub config_path_display: Option<String>,
-    pub config_label: Option<&'static str>,
+    pub config_label: Option<SharedString>,
     pub config_snippet: Option<String>,
-    pub copy_config_label: &'static str,
-    pub note: Option<&'static str>,
+    pub copy_config_label: SharedString,
+    pub note: Option<SharedString>,
 }
 
 /// Local Streamable HTTP MCP endpoint served while Zinc is running (respects `ZN_PORT`).
@@ -267,20 +271,27 @@ pub(crate) fn client_setup_spec(
                 }
             }));
             ClientSetupSpec {
-                summary: "Lets Claude Desktop search your library, read PDFs, and format citations, even when Zinc is closed.",
+                summary: tr_args(MsgId::SettingsMcpSummaryStdio, &[("client", "Claude Desktop")]),
                 steps: vec![
-                    "Click Add to Claude Desktop below, or paste the settings into claude_desktop_config.json.".to_owned(),
-                    "Quit and reopen Claude Desktop so it loads Zinc's tools.".to_owned(),
+                    tr_args(
+                        MsgId::SettingsMcpStepClickOrPaste,
+                        &[("client", "Claude Desktop"), ("file", "claude_desktop_config.json")],
+                    )
+                    .to_string(),
+                    tr(MsgId::SettingsMcpStepQuitReopenClaudeDesktop).to_string(),
                 ],
                 command_label: None,
                 command: None,
                 alt_command_label: None,
                 alt_command: None,
                 config_path_display: Some(claude_desktop_display_path().to_owned()),
-                config_label: Some("Settings entry (claude_desktop_config.json)"),
+                config_label: Some(tr_args(
+                    MsgId::SettingsMcpSettingsEntryFile,
+                    &[("file", "claude_desktop_config.json")],
+                )),
                 config_snippet: Some(snippet),
-                copy_config_label: "Copy settings",
-                note: Some("Zinc only adds, updates, or removes its own \"zinc\" entry and leaves your other tools untouched."),
+                copy_config_label: tr(MsgId::SettingsMcpCopySettings),
+                note: Some(tr(MsgId::SettingsMcpNoteLeavesUntouched)),
             }
         }
         McpClient::ClaudeCode => {
@@ -299,20 +310,23 @@ pub(crate) fn client_setup_spec(
                 }
             }));
             ClientSetupSpec {
-                summary: "Lets Claude Code search your library, read PDFs, and format citations, even when Zinc is closed.",
+                summary: tr_args(MsgId::SettingsMcpSummaryStdio, &[("client", "Claude Code")]),
                 steps: vec![
-                    "Click Add to Claude Code below, or run one of the terminal commands.".to_owned(),
-                    "Inside Claude Code, run /mcp to check that Zinc is connected.".to_owned(),
+                    tr(MsgId::SettingsMcpStepClickOrRunCmd).to_string(),
+                    tr(MsgId::SettingsMcpStepCheckClaudeCode).to_string(),
                 ],
-                command_label: Some("Terminal command (works while Zinc is closed)"),
+                command_label: Some(tr(MsgId::SettingsMcpTermCmdClosed)),
                 command: Some(stdio_cmd),
-                alt_command_label: Some("Terminal command (while Zinc is open)"),
+                alt_command_label: Some(tr(MsgId::SettingsMcpTermCmdOpen)),
                 alt_command: Some(http_cmd),
                 config_path_display: Some(claude_code_display_path().to_owned()),
-                config_label: Some("Settings entry (.claude.json)"),
+                config_label: Some(tr_args(
+                    MsgId::SettingsMcpSettingsEntryFile,
+                    &[("file", ".claude.json")],
+                )),
                 config_snippet: Some(snippet),
-                copy_config_label: "Copy settings",
-                note: Some("Zinc only adds, updates, or removes its own \"zinc\" entry in .claude.json and keeps the rest of your Claude Code settings intact."),
+                copy_config_label: tr(MsgId::SettingsMcpCopySettings),
+                note: Some(tr(MsgId::SettingsMcpNoteClaudeJsonIntact)),
             }
         }
         McpClient::Cursor => {
@@ -326,40 +340,48 @@ pub(crate) fn client_setup_spec(
                 }
             }));
             ClientSetupSpec {
-                summary: "Lets Cursor search your library, read PDFs, and format citations, even when Zinc is closed.",
+                summary: tr_args(MsgId::SettingsMcpSummaryStdio, &[("client", "Cursor")]),
                 steps: vec![
-                    format!("Click Add to Cursor below, or paste the settings into {display_path}."),
-                    "Restart Cursor (or reload MCP tools in Cursor Settings) to start using Zinc.".to_owned(),
+                    tr_args(
+                        MsgId::SettingsMcpStepClickOrPaste,
+                        &[("client", "Cursor"), ("file", display_path)],
+                    )
+                    .to_string(),
+                    tr(MsgId::SettingsMcpStepRestartCursor).to_string(),
                 ],
                 command_label: None,
                 command: None,
                 alt_command_label: None,
                 alt_command: None,
                 config_path_display: Some(display_path.to_owned()),
-                config_label: Some("Settings entry (mcp.json)"),
+                config_label: Some(tr_args(
+                    MsgId::SettingsMcpSettingsEntryFile,
+                    &[("file", "mcp.json")],
+                )),
                 config_snippet: Some(snippet),
-                copy_config_label: "Copy settings",
-                note: Some("Zinc only adds, updates, or removes its own \"zinc\" entry in mcp.json and leaves your other tools untouched."),
+                copy_config_label: tr(MsgId::SettingsMcpCopySettings),
+                note: Some(tr_args(
+                    MsgId::SettingsMcpNoteFileUntouched,
+                    &[("file", "mcp.json")],
+                )),
             }
         }
         McpClient::ChatGpt => ClientSetupSpec {
-            summary: "Connect ChatGPT to Zinc while Zinc is open using the local server address.",
+            summary: tr(MsgId::SettingsMcpSummaryChatGpt),
             steps: vec![
-                "Keep Zinc open so the local server is running.".to_owned(),
-                "In ChatGPT, open Settings → Apps & Connectors (or Connectors) → Add MCP server.".to_owned(),
-                "Paste the address below and name the connection Zinc.".to_owned(),
+                tr(MsgId::SettingsMcpStepKeepOpen).to_string(),
+                tr(MsgId::SettingsMcpStepChatGptSettings).to_string(),
+                tr(MsgId::SettingsMcpStepPasteAddr).to_string(),
             ],
             command_label: None,
             command: None,
             alt_command_label: None,
             alt_command: None,
             config_path_display: None,
-            config_label: Some("Server address"),
+            config_label: Some(tr(MsgId::SettingsMcpServerAddress)),
             config_snippet: Some(mcp_url.to_owned()),
-            copy_config_label: "Copy address",
-            note: Some(
-                "This local 127.0.0.1 address works with ChatGPT desktop and local apps. For ChatGPT on the web, expose the local server through a secure HTTPS tunnel first.",
-            ),
+            copy_config_label: tr(MsgId::SettingsMcpCopyAddress),
+            note: Some(tr(MsgId::SettingsMcpNoteChatGptTunnel)),
         },
         McpClient::Codex => {
             let cli_cmd = format!("codex mcp add zinc --url {mcp_url}");
@@ -368,20 +390,23 @@ pub(crate) fn client_setup_spec(
                 "[mcp_servers.zinc]\nurl = \"{mcp_url}\"\n\n# Or run offline while Zinc is closed:\n# [mcp_servers.zinc]\n# command = \"{escaped_exe}\"\n# args = [\"--mcp-stdio\"]"
             );
             ClientSetupSpec {
-                summary: "Add Zinc using the Codex command or by pasting the block below into config.toml.",
+                summary: tr(MsgId::SettingsMcpSummaryCodex),
                 steps: vec![
-                    "Run the Codex command below, or paste the block into your Codex config.toml.".to_owned(),
-                    "Start a new Codex session to use Zinc's library, PDF, and citation tools.".to_owned(),
+                    tr(MsgId::SettingsMcpStepCodexRun).to_string(),
+                    tr(MsgId::SettingsMcpStepCodexSession).to_string(),
                 ],
-                command_label: Some("Codex command"),
+                command_label: Some(tr(MsgId::SettingsMcpCodexCommand)),
                 command: Some(cli_cmd),
                 alt_command_label: None,
                 alt_command: None,
                 config_path_display: Some(codex_display_path().to_owned()),
-                config_label: Some("Settings entry (config.toml)"),
+                config_label: Some(tr_args(
+                    MsgId::SettingsMcpSettingsEntryFile,
+                    &[("file", "config.toml")],
+                )),
                 config_snippet: Some(toml_snippet),
-                copy_config_label: "Copy settings",
-                note: Some("Use the local address while Zinc is open, or uncomment the local command lines to use your library while Zinc is closed."),
+                copy_config_label: tr(MsgId::SettingsMcpCopySettings),
+                note: Some(tr(MsgId::SettingsMcpNoteCodex)),
             }
         }
         McpClient::Antigravity => {
@@ -394,20 +419,30 @@ pub(crate) fn client_setup_spec(
                 }
             }));
             ClientSetupSpec {
-                summary: "Lets Antigravity search your library, read PDFs, and format citations, even when Zinc is closed.",
+                summary: tr_args(MsgId::SettingsMcpSummaryStdio, &[("client", "Antigravity")]),
                 steps: vec![
-                    "Click Add to Antigravity below, or paste the settings into mcp_config.json.".to_owned(),
-                    "Reload Antigravity's MCP servers so Zinc's tools appear.".to_owned(),
+                    tr_args(
+                        MsgId::SettingsMcpStepClickOrPaste,
+                        &[("client", "Antigravity"), ("file", "mcp_config.json")],
+                    )
+                    .to_string(),
+                    tr(MsgId::SettingsMcpStepReloadAntigravity).to_string(),
                 ],
                 command_label: None,
                 command: None,
                 alt_command_label: None,
                 alt_command: None,
                 config_path_display: Some(antigravity_display_path().to_owned()),
-                config_label: Some("Settings entry (mcp_config.json)"),
+                config_label: Some(tr_args(
+                    MsgId::SettingsMcpSettingsEntryFile,
+                    &[("file", "mcp_config.json")],
+                )),
                 config_snippet: Some(snippet),
-                copy_config_label: "Copy settings",
-                note: Some("Zinc only adds, updates, or removes its own \"zinc\" entry in mcp_config.json and leaves your other tools untouched."),
+                copy_config_label: tr(MsgId::SettingsMcpCopySettings),
+                note: Some(tr_args(
+                    MsgId::SettingsMcpNoteFileUntouched,
+                    &[("file", "mcp_config.json")],
+                )),
             }
         }
         McpClient::Pi => {
@@ -421,20 +456,30 @@ pub(crate) fn client_setup_spec(
                 }
             }));
             ClientSetupSpec {
-                summary: "Lets Pi search your library, read PDFs, and format citations, even when Zinc is closed.",
+                summary: tr_args(MsgId::SettingsMcpSummaryStdio, &[("client", "Pi")]),
                 steps: vec![
-                    format!("Click Add to Pi below, or paste the settings into {display_path}."),
-                    "Restart Pi (or reload MCP servers) to start using Zinc.".to_owned(),
+                    tr_args(
+                        MsgId::SettingsMcpStepClickOrPaste,
+                        &[("client", "Pi"), ("file", display_path)],
+                    )
+                    .to_string(),
+                    tr(MsgId::SettingsMcpStepRestartPi).to_string(),
                 ],
                 command_label: None,
                 command: None,
-                alt_command_label: Some("Local address alternative (while Zinc is open)"),
+                alt_command_label: Some(tr(MsgId::SettingsMcpAltAddrOpen)),
                 alt_command: Some(mcp_url.to_owned()),
                 config_path_display: Some(display_path.to_owned()),
-                config_label: Some("Settings entry (mcp.json)"),
+                config_label: Some(tr_args(
+                    MsgId::SettingsMcpSettingsEntryFile,
+                    &[("file", "mcp.json")],
+                )),
                 config_snippet: Some(snippet),
-                copy_config_label: "Copy settings",
-                note: Some("Zinc only adds, updates, or removes its own \"zinc\" entry in mcp.json and leaves your other tools untouched."),
+                copy_config_label: tr(MsgId::SettingsMcpCopySettings),
+                note: Some(tr_args(
+                    MsgId::SettingsMcpNoteFileUntouched,
+                    &[("file", "mcp.json")],
+                )),
             }
         }
     }
@@ -457,10 +502,7 @@ impl std::fmt::Display for McpConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidJson(msg) => write!(f, "{msg}"),
-            Self::NotOwned => write!(
-                f,
-                "This file already has a \"zinc\" entry that Zinc did not add (or that has custom settings), so Zinc left it unchanged."
-            ),
+            Self::NotOwned => write!(f, "{}", tr(MsgId::SettingsMcpErrCustomEntry)),
             Self::Io(msg) => write!(f, "{msg}"),
         }
     }
@@ -610,14 +652,16 @@ pub(crate) fn merge_mcp_server_json(
         serde_json::Map::new()
     } else {
         let parsed: serde_json::Value = serde_json::from_str(existing_raw).map_err(|e| {
-            McpConfigError::InvalidJson(format!("Existing settings file is not valid JSON: {e}"))
+            let err_s = e.to_string();
+            McpConfigError::InvalidJson(
+                tr_args(MsgId::SettingsMcpErrInvalidJson, &[("err", err_s.as_str())]).to_string(),
+            )
         })?;
         match parsed {
             serde_json::Value::Object(map) => map,
             _ => {
                 return Err(McpConfigError::InvalidJson(
-                    "Existing settings file must contain a JSON object at the top level."
-                        .to_owned(),
+                    tr(MsgId::SettingsMcpErrNotJsonObject).to_string(),
                 ));
             }
         }
@@ -628,7 +672,7 @@ pub(crate) fn merge_mcp_server_json(
         .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
     let Some(servers_map) = servers_val.as_object_mut() else {
         return Err(McpConfigError::InvalidJson(
-            "Existing \"mcpServers\" field is not a JSON object.".to_owned(),
+            tr(MsgId::SettingsMcpErrMcpServersNotObj).to_string(),
         ));
     };
 
@@ -643,7 +687,12 @@ pub(crate) fn merge_mcp_server_json(
     servers_map.insert(server_name.to_owned(), server_entry);
 
     let mut formatted = serde_json::to_string_pretty(&serde_json::Value::Object(root))
-        .map_err(|e| McpConfigError::Io(format!("Could not format settings JSON: {e}")))?;
+        .map_err(|e| {
+            let err_s = e.to_string();
+            McpConfigError::Io(
+                tr_args(MsgId::SettingsMcpErrFormatJson, &[("err", err_s.as_str())]).to_string(),
+            )
+        })?;
     formatted.push('\n');
     Ok((formatted, action))
 }
@@ -658,13 +707,16 @@ pub(crate) fn remove_mcp_server_json(
     can_remove: impl FnOnce(&serde_json::Value) -> bool,
 ) -> Result<Option<String>, McpConfigError> {
     let parsed: serde_json::Value = serde_json::from_str(existing_raw).map_err(|e| {
-        McpConfigError::InvalidJson(format!("Existing settings file is not valid JSON: {e}"))
+        let err_s = e.to_string();
+        McpConfigError::InvalidJson(
+            tr_args(MsgId::SettingsMcpErrInvalidJson, &[("err", err_s.as_str())]).to_string(),
+        )
     })?;
     let mut root = match parsed {
         serde_json::Value::Object(map) => map,
         _ => {
             return Err(McpConfigError::InvalidJson(
-                "Existing settings file must contain a JSON object at the top level.".to_owned(),
+                tr(MsgId::SettingsMcpErrNotJsonObject).to_string(),
             ));
         }
     };
@@ -674,7 +726,7 @@ pub(crate) fn remove_mcp_server_json(
     };
     let Some(servers_map) = servers_val.as_object_mut() else {
         return Err(McpConfigError::InvalidJson(
-            "Existing \"mcpServers\" field is not a JSON object.".to_owned(),
+            tr(MsgId::SettingsMcpErrMcpServersNotObj).to_string(),
         ));
     };
 
@@ -687,7 +739,12 @@ pub(crate) fn remove_mcp_server_json(
     servers_map.remove(server_name);
 
     let mut formatted = serde_json::to_string_pretty(&serde_json::Value::Object(root))
-        .map_err(|e| McpConfigError::Io(format!("Could not format settings JSON: {e}")))?;
+        .map_err(|e| {
+            let err_s = e.to_string();
+            McpConfigError::Io(
+                tr_args(MsgId::SettingsMcpErrFormatJson, &[("err", err_s.as_str())]).to_string(),
+            )
+        })?;
     formatted.push('\n');
     Ok(Some(formatted))
 }
@@ -926,10 +983,15 @@ fn resolve_write_target(path: &Path) -> Result<PathBuf, McpConfigError> {
         match std::fs::symlink_metadata(&current) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 let link = std::fs::read_link(&current).map_err(|e| {
-                    McpConfigError::Io(format!(
-                        "Could not follow link {}: {e}",
-                        current.display()
-                    ))
+                    let path_s = current.display().to_string();
+                    let err_s = e.to_string();
+                    McpConfigError::Io(
+                        tr_args(
+                            MsgId::SettingsMcpErrFollowLink,
+                            &[("path", path_s.as_str()), ("err", err_s.as_str())],
+                        )
+                        .to_string(),
+                    )
                 })?;
                 current = if link.is_absolute() {
                     link
@@ -943,17 +1005,26 @@ fn resolve_write_target(path: &Path) -> Result<PathBuf, McpConfigError> {
             Ok(_) => return Ok(current),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(current),
             Err(e) => {
-                return Err(McpConfigError::Io(format!(
-                    "Could not inspect {}: {e}",
-                    current.display()
-                )));
+                let path_s = current.display().to_string();
+                let err_s = e.to_string();
+                return Err(McpConfigError::Io(
+                    tr_args(
+                        MsgId::SettingsMcpErrInspect,
+                        &[("path", path_s.as_str()), ("err", err_s.as_str())],
+                    )
+                    .to_string(),
+                ));
             }
         }
     }
-    Err(McpConfigError::Io(format!(
-        "Too many symbolic links while resolving {}",
-        path.display()
-    )))
+    let path_s = path.display().to_string();
+    Err(McpConfigError::Io(
+        tr_args(
+            MsgId::SettingsMcpErrTooManySymlinks,
+            &[("path", path_s.as_str())],
+        )
+        .to_string(),
+    ))
 }
 
 /// Atomically write `bytes` to `path` via a unique temporary file in the target's own directory,
@@ -966,7 +1037,15 @@ fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<PathBuf, McpConfig
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent).map_err(|e| {
-        McpConfigError::Io(format!("Could not create folder {}: {e}", parent.display()))
+        let path_s = parent.display().to_string();
+        let err_s = e.to_string();
+        McpConfigError::Io(
+            tr_args(
+                MsgId::SettingsMcpErrCreateFolder,
+                &[("path", path_s.as_str()), ("err", err_s.as_str())],
+            )
+            .to_string(),
+        )
     })?;
 
     #[cfg(unix)]
@@ -1001,19 +1080,24 @@ fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<PathBuf, McpConfig
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
-                return Err(McpConfigError::Io(format!(
-                    "Could not create a temporary file in {}: {e}",
-                    parent.display()
-                )));
+                let path_s = parent.display().to_string();
+                let err_s = e.to_string();
+                return Err(McpConfigError::Io(
+                    tr_args(
+                        MsgId::SettingsMcpErrCreateTemp,
+                        &[("path", path_s.as_str()), ("err", err_s.as_str())],
+                    )
+                    .to_string(),
+                ));
             }
         }
     }
 
     let (tmp_path, mut file) = created.ok_or_else(|| {
-        McpConfigError::Io(format!(
-            "Could not create a unique temporary file in {}",
-            parent.display()
-        ))
+        let path_s = parent.display().to_string();
+        McpConfigError::Io(
+            tr_args(MsgId::SettingsMcpErrUniqueTemp, &[("path", path_s.as_str())]).to_string(),
+        )
     })?;
 
     let write_result = (|| -> std::io::Result<()> {
@@ -1030,18 +1114,28 @@ fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<PathBuf, McpConfig
 
     if let Err(e) = write_result {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(McpConfigError::Io(format!(
-            "Could not write {}: {e}",
-            target.display()
-        )));
+        let path_s = target.display().to_string();
+        let err_s = e.to_string();
+        return Err(McpConfigError::Io(
+            tr_args(
+                MsgId::SettingsMcpErrWriteFile,
+                &[("path", path_s.as_str()), ("err", err_s.as_str())],
+            )
+            .to_string(),
+        ));
     }
 
     if let Err(e) = std::fs::rename(&tmp_path, &target) {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(McpConfigError::Io(format!(
-            "Could not update {}: {e}",
-            target.display()
-        )));
+        let path_s = target.display().to_string();
+        let err_s = e.to_string();
+        return Err(McpConfigError::Io(
+            tr_args(
+                MsgId::SettingsMcpErrUpdateFile,
+                &[("path", path_s.as_str()), ("err", err_s.as_str())],
+            )
+            .to_string(),
+        ));
     }
 
     Ok(target)
@@ -1060,19 +1154,25 @@ pub(crate) fn install_mcp_json_to_path(
     let existing = match std::fs::read_to_string(&target) {
         Ok(raw) => {
             if raw.trim().is_empty() {
-                return Err(McpConfigError::InvalidJson(format!(
-                    "{} is empty instead of valid JSON, so Zinc did not change it.",
-                    target.display()
-                )));
+                let path_s = target.display().to_string();
+                return Err(McpConfigError::InvalidJson(
+                    tr_args(MsgId::SettingsMcpErrEmptyFile, &[("path", path_s.as_str())])
+                        .to_string(),
+                ));
             }
             raw
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => {
-            return Err(McpConfigError::Io(format!(
-                "Could not read {}: {e}",
-                target.display()
-            )));
+            let path_s = target.display().to_string();
+            let err_s = e.to_string();
+            return Err(McpConfigError::Io(
+                tr_args(
+                    MsgId::SettingsMcpErrReadFile,
+                    &[("path", path_s.as_str()), ("err", err_s.as_str())],
+                )
+                .to_string(),
+            ));
         }
     };
     let (merged, action) =
@@ -1100,10 +1200,15 @@ pub(crate) fn remove_mcp_json_from_path(
             return Ok(RemoveOutcome::NotFound);
         }
         Err(e) => {
-            return Err(McpConfigError::Io(format!(
-                "Could not read {}: {e}",
-                target.display()
-            )));
+            let path_s = target.display().to_string();
+            let err_s = e.to_string();
+            return Err(McpConfigError::Io(
+                tr_args(
+                    MsgId::SettingsMcpErrReadFile,
+                    &[("path", path_s.as_str()), ("err", err_s.as_str())],
+                )
+                .to_string(),
+            ));
         }
     };
     let Some(updated) = remove_mcp_server_json(&existing, server_name, can_remove)? else {
@@ -1120,16 +1225,14 @@ fn install_client_config(
     exe_path: &str,
 ) -> Result<InstallOutcome, McpConfigError> {
     let path = client_json_config_path(client).ok_or_else(|| {
-        McpConfigError::Io(format!(
-            "Could not find the settings folder for {}.",
-            client.label()
-        ))
+        McpConfigError::Io(
+            tr_args(MsgId::SettingsMcpErrNoFolder, &[("client", client.label())]).to_string(),
+        )
     })?;
     let entry = client_json_server_entry(client, exe_path).ok_or_else(|| {
-        McpConfigError::Io(format!(
-            "{} is set up by copying the settings below.",
-            client.label()
-        ))
+        McpConfigError::Io(
+            tr_args(MsgId::SettingsMcpErrCopyOnly, &[("client", client.label())]).to_string(),
+        )
     })?;
     let old = old_client_json_config_path(client);
     install_entry(client, &path, old.as_deref(), entry, mcp_url)
@@ -1163,10 +1266,9 @@ fn remove_client_config(
     mcp_url: &str,
 ) -> Result<RemoveOutcome, McpConfigError> {
     let path = client_json_config_path(client).ok_or_else(|| {
-        McpConfigError::Io(format!(
-            "Could not find the settings folder for {}.",
-            client.label()
-        ))
+        McpConfigError::Io(
+            tr_args(MsgId::SettingsMcpErrNoFolder, &[("client", client.label())]).to_string(),
+        )
     })?;
     let old = old_client_json_config_path(client);
     remove_entry(client, &path, old.as_deref(), mcp_url)
@@ -1230,10 +1332,10 @@ fn render_code_block(text: &str, theme: &ThemeTokens) -> Div {
 
 struct EndpointRowSpec {
     id: &'static str,
-    title: &'static str,
-    subtitle: &'static str,
+    title: SharedString,
+    subtitle: SharedString,
     value: String,
-    button_label: &'static str,
+    button_label: SharedString,
 }
 
 fn render_endpoint_row(
@@ -1351,11 +1453,11 @@ pub(crate) fn render_mcp_row(
     let stdio_cmd = format_stdio_command(&exe_path);
 
     let (status_label, status_tone) = if cfg!(target_arch = "wasm32") {
-        ("Desktop only", BadgeTone::Muted)
+        (tr(MsgId::SettingsStatusDesktopOnly), BadgeTone::Muted)
     } else if mcp_running {
-        ("Running", BadgeTone::Success)
+        (tr(MsgId::SettingsStatusRunning), BadgeTone::Success)
     } else {
-        ("Available", BadgeTone::Primary)
+        (tr(MsgId::SettingsStatusAvailable), BadgeTone::Primary)
     };
 
     // 1. Server status + connection endpoints card
@@ -1397,13 +1499,13 @@ pub(crate) fn render_mcp_row(
                                         .text_size(px(12.5 * theme.scale))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme.foreground)
-                                        .child("Model Context Protocol (MCP) Server"),
+                                        .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsMcpTitle)),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(11.5 * theme.scale))
                                         .text_color(theme.muted_foreground)
-                                        .child("Let AI assistants search your library, read PDFs, and format citations."),
+                                        .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsMcpSubtitle)),
                                 ),
                         ),
                 )
@@ -1413,10 +1515,10 @@ pub(crate) fn render_mcp_row(
         .child(render_endpoint_row(
             EndpointRowSpec {
                 id: "settings-mcp-copy-http-url",
-                title: "Local HTTP address",
-                subtitle: "Active while Zinc is open",
+                title: zn_ui_theme::tr(zn_i18n::MsgId::SettingsMcpLocalHttp),
+                subtitle: zn_ui_theme::tr(zn_i18n::MsgId::SettingsMcpActiveWhileOpen),
                 value: mcp_url.clone(),
-                button_label: "Copy URL",
+                button_label: zn_ui_theme::tr(zn_i18n::MsgId::SettingsMcpCopyUrl),
             },
             theme,
             cx,
@@ -1451,19 +1553,19 @@ pub(crate) fn render_mcp_row(
                                             .text_size(px(12. * theme.scale))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.foreground)
-                                            .child("Local HTTP access token"),
+                                            .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsMcpLocalToken)),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(11. * theme.scale))
                                             .text_color(theme.muted_foreground)
-                                            .child("Required in the Authorization: Bearer header for local HTTP connections"),
+                                            .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsMcpBearerNote)),
                                     ),
                             )
                             .child(
                                 button(
                                     "settings-mcp-copy-auth-header",
-                                    "Copy Bearer header",
+                                    zn_ui_theme::tr(zn_i18n::MsgId::SettingsMcpCopyBearer),
                                     Some("copy"),
                                     ButtonVariant::Outline,
                                     24.,
@@ -1480,7 +1582,7 @@ pub(crate) fn render_mcp_row(
                                         Err(err) => {
                                             st_tok.update(cx, |s, cx| {
                                                 s.toast(
-                                                    "Could not read access token",
+                                                    tr(MsgId::SettingsMcpErrReadToken),
                                                     Some(err.to_string()),
                                                     ToastKind::Error,
                                                     cx,
@@ -1513,10 +1615,10 @@ pub(crate) fn render_mcp_row(
         .child(render_endpoint_row(
             EndpointRowSpec {
                 id: "settings-mcp-copy-stdio-cmd",
-                title: "Local command (stdio)",
-                subtitle: "Works even while Zinc is closed",
+                title: zn_ui_theme::tr(zn_i18n::MsgId::SettingsMcpLocalStdio),
+                subtitle: zn_ui_theme::tr(zn_i18n::MsgId::SettingsMcpWorksWhileClosed),
                 value: stdio_cmd,
-                button_label: "Copy command",
+                button_label: zn_ui_theme::tr(zn_i18n::MsgId::SettingsMcpCopyCommand),
             },
             theme,
             cx,
@@ -1534,7 +1636,7 @@ pub(crate) fn render_mcp_row(
                     div()
                         .text_size(px(11.5 * theme.scale))
                         .text_color(theme.muted_foreground)
-                        .child("Connecting AI assistants is available in the Zinc desktop app. You can still view and copy the setup below."),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsMcpDesktopOnly)),
                 ),
         );
     }
@@ -1621,7 +1723,7 @@ pub(crate) fn render_mcp_row(
                         .text_size(px(11.5 * theme.scale))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.muted_foreground)
-                        .child("Settings file:"),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsMcpSettingsFile)),
                 )
                 .child(
                     div()
@@ -1663,7 +1765,11 @@ pub(crate) fn render_mcp_row(
                                 .text_size(px(11.5 * theme.scale))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.muted_foreground)
-                                .child(spec.command_label.unwrap_or("Command")),
+                                .child(
+                                    spec.command_label
+                                        .clone()
+                                        .unwrap_or_else(|| tr(MsgId::SettingsMcpCommandLabel)),
+                                ),
                         )
                         .child(
                             button(
@@ -1671,7 +1777,7 @@ pub(crate) fn render_mcp_row(
                                     "settings-mcp-copy-cmd-{}",
                                     selected_client.id()
                                 )),
-                                "Copy command",
+                                zn_ui_theme::tr(zn_i18n::MsgId::SettingsMcpCopyCommand),
                                 Some("copy"),
                                 copy_cmd_variant,
                                 24.,
@@ -1693,9 +1799,9 @@ pub(crate) fn render_mcp_row(
     if let Some(ref alt_cmd) = spec.alt_command {
         let alt_copy = alt_cmd.clone();
         let copy_btn_label = if alt_cmd.starts_with("http://") || alt_cmd.starts_with("https://") {
-            "Copy URL"
+            tr(MsgId::SettingsMcpCopyUrl)
         } else {
-            "Copy command"
+            tr(MsgId::SettingsMcpCopyCommand)
         };
         client_body = client_body.child(
             div()
@@ -1715,7 +1821,11 @@ pub(crate) fn render_mcp_row(
                                 .text_size(px(11.5 * theme.scale))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.muted_foreground)
-                                .child(spec.alt_command_label.unwrap_or("Alternative")),
+                                .child(
+                                    spec.alt_command_label
+                                        .clone()
+                                        .unwrap_or_else(|| tr(MsgId::SettingsMcpAlternativeLabel)),
+                                ),
                         )
                         .child(
                             button(
@@ -1754,7 +1864,11 @@ pub(crate) fn render_mcp_row(
                         .text_size(px(11.5 * theme.scale))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.muted_foreground)
-                        .child(spec.config_label.unwrap_or("Settings entry")),
+                        .child(
+                            spec.config_label
+                                .clone()
+                                .unwrap_or_else(|| tr(MsgId::SettingsMcpSettingsEntryLabel)),
+                        ),
                 )
                 .child(render_code_block(snippet, theme)),
         );
@@ -1787,26 +1901,40 @@ pub(crate) fn render_mcp_row(
             .on_click(cx.listener(move |_this, _ev, _window, cx| {
                 match install_client_config(selected_client, &url_for_install, &exe_for_install) {
                     Ok(InstallOutcome::Added(written_path)) => {
+                        let path_s = written_path.display().to_string();
                         st_add.update(cx, |s, cx| {
                             s.toast(
-                                format!("Added Zinc to {client_name}"),
-                                Some(format!(
-                                    "Saved to {}. Restart {client_name} to use Zinc.",
-                                    written_path.display()
-                                )),
+                                tr_args(
+                                    MsgId::SettingsMcpToastAddedTitle,
+                                    &[("client", client_name)],
+                                ),
+                                Some(
+                                    tr_args(
+                                        MsgId::SettingsMcpToastAddedBody,
+                                        &[("path", path_s.as_str()), ("client", client_name)],
+                                    )
+                                    .to_string(),
+                                ),
                                 ToastKind::Success,
                                 cx,
                             );
                         });
                     }
                     Ok(InstallOutcome::Updated(written_path)) => {
+                        let path_s = written_path.display().to_string();
                         st_add.update(cx, |s, cx| {
                             s.toast(
-                                format!("Updated Zinc in {client_name}"),
-                                Some(format!(
-                                    "Updated {}. Restart {client_name} to apply.",
-                                    written_path.display()
-                                )),
+                                tr_args(
+                                    MsgId::SettingsMcpToastUpdatedTitle,
+                                    &[("client", client_name)],
+                                ),
+                                Some(
+                                    tr_args(
+                                        MsgId::SettingsMcpToastUpdatedBody,
+                                        &[("path", path_s.as_str()), ("client", client_name)],
+                                    )
+                                    .to_string(),
+                                ),
                                 ToastKind::Success,
                                 cx,
                             );
@@ -1815,11 +1943,11 @@ pub(crate) fn render_mcp_row(
                     Err(McpConfigError::NotOwned) => {
                         st_add.update(cx, |s, cx| {
                             s.toast(
-                                format!("{client_name} already has a different \"zinc\" entry"),
-                                Some(
-                                    "Zinc left the file unchanged because that \"zinc\" entry was not added by Zinc or has custom settings."
-                                        .to_owned(),
+                                tr_args(
+                                    MsgId::SettingsMcpToastConflictTitle,
+                                    &[("client", client_name)],
                                 ),
+                                Some(tr(MsgId::SettingsMcpToastConflictBody).to_string()),
                                 ToastKind::Error,
                                 cx,
                             );
@@ -1828,10 +1956,17 @@ pub(crate) fn render_mcp_row(
                     Err(McpConfigError::InvalidJson(detail)) => {
                         st_add.update(cx, |s, cx| {
                             s.toast(
-                                format!("Could not read {client_name}'s settings file"),
-                                Some(format!(
-                                    "{detail} Fix the file first and try again; Zinc did not change it."
-                                )),
+                                tr_args(
+                                    MsgId::SettingsMcpToastReadErrTitle,
+                                    &[("client", client_name)],
+                                ),
+                                Some(
+                                    tr_args(
+                                        MsgId::SettingsMcpToastReadErrFix,
+                                        &[("detail", detail.as_str())],
+                                    )
+                                    .to_string(),
+                                ),
                                 ToastKind::Error,
                                 cx,
                             );
@@ -1840,7 +1975,10 @@ pub(crate) fn render_mcp_row(
                     Err(err) => {
                         st_add.update(cx, |s, cx| {
                             s.toast(
-                                format!("Could not add Zinc to {client_name}"),
+                                tr_args(
+                                    MsgId::SettingsMcpToastAddFailed,
+                                    &[("client", client_name)],
+                                ),
                                 Some(err.to_string()),
                                 ToastKind::Error,
                                 cx,
@@ -1856,7 +1994,7 @@ pub(crate) fn render_mcp_row(
         actions = actions.child(
             button(
                 SharedString::from(format!("settings-mcp-remove-{}", selected_client.id())),
-                "Remove",
+                zn_ui_theme::tr(zn_i18n::MsgId::CommonRemove),
                 Some("trash-2"),
                 ButtonVariant::Outline,
                 26.,
@@ -1865,13 +2003,20 @@ pub(crate) fn render_mcp_row(
             .on_click(cx.listener(move |_this, _ev, _window, cx| {
                 match remove_client_config(selected_client, &url_for_remove) {
                     Ok(RemoveOutcome::Removed(written_path)) => {
+                        let path_s = written_path.display().to_string();
                         st_remove.update(cx, |s, cx| {
                             s.toast(
-                                format!("Removed Zinc from {client_name}"),
-                                Some(format!(
-                                    "Updated {}. Restart {client_name} to apply.",
-                                    written_path.display()
-                                )),
+                                tr_args(
+                                    MsgId::SettingsMcpToastRemovedTitle,
+                                    &[("client", client_name)],
+                                ),
+                                Some(
+                                    tr_args(
+                                        MsgId::SettingsMcpToastUpdatedBody,
+                                        &[("path", path_s.as_str()), ("client", client_name)],
+                                    )
+                                    .to_string(),
+                                ),
                                 ToastKind::Success,
                                 cx,
                             );
@@ -1880,8 +2025,11 @@ pub(crate) fn render_mcp_row(
                     Ok(RemoveOutcome::NotFound) => {
                         st_remove.update(cx, |s, cx| {
                             s.toast(
-                                format!("Zinc is not set up in {client_name}"),
-                                Some("Nothing to remove.".to_owned()),
+                                tr_args(
+                                    MsgId::SettingsMcpToastNotSetUpTitle,
+                                    &[("client", client_name)],
+                                ),
+                                Some(tr(MsgId::SettingsMcpToastNothingToRemove).to_string()),
                                 ToastKind::Info,
                                 cx,
                             );
@@ -1890,11 +2038,11 @@ pub(crate) fn render_mcp_row(
                     Err(McpConfigError::NotOwned) => {
                         st_remove.update(cx, |s, cx| {
                             s.toast(
-                                format!("Kept the existing \"zinc\" entry in {client_name}"),
-                                Some(
-                                    "Zinc left the file unchanged because that \"zinc\" entry was not added by Zinc or has custom settings."
-                                        .to_owned(),
+                                tr_args(
+                                    MsgId::SettingsMcpToastKeptTitle,
+                                    &[("client", client_name)],
                                 ),
+                                Some(tr(MsgId::SettingsMcpToastConflictBody).to_string()),
                                 ToastKind::Error,
                                 cx,
                             );
@@ -1903,8 +2051,17 @@ pub(crate) fn render_mcp_row(
                     Err(McpConfigError::InvalidJson(detail)) => {
                         st_remove.update(cx, |s, cx| {
                             s.toast(
-                                format!("Could not read {client_name}'s settings file"),
-                                Some(format!("{detail} Zinc did not change the file.")),
+                                tr_args(
+                                    MsgId::SettingsMcpToastReadErrTitle,
+                                    &[("client", client_name)],
+                                ),
+                                Some(
+                                    tr_args(
+                                        MsgId::SettingsMcpToastReadErrNoChange,
+                                        &[("detail", detail.as_str())],
+                                    )
+                                    .to_string(),
+                                ),
                                 ToastKind::Error,
                                 cx,
                             );
@@ -1913,7 +2070,10 @@ pub(crate) fn render_mcp_row(
                     Err(err) => {
                         st_remove.update(cx, |s, cx| {
                             s.toast(
-                                format!("Could not remove Zinc from {client_name}"),
+                                tr_args(
+                                    MsgId::SettingsMcpToastRemoveFailed,
+                                    &[("client", client_name)],
+                                ),
                                 Some(err.to_string()),
                                 ToastKind::Error,
                                 cx,
@@ -1960,7 +2120,7 @@ pub(crate) fn render_mcp_row(
             div()
                 .text_size(px(11. * theme.scale))
                 .text_color(theme.muted_foreground)
-                .child("One-click setup is available in the Zinc desktop app."),
+                .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsMcpOneClickDesktopOnly)),
         );
     }
 
@@ -2038,13 +2198,13 @@ pub(crate) fn render_mcp_row(
                         .text_size(px(12.5 * theme.scale))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
-                        .child("Connect an AI assistant"),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsMcpConnectTitle)),
                 )
                 .child(
                     div()
                         .text_size(px(11.5 * theme.scale))
                         .text_color(theme.muted_foreground)
-                        .child("Pick your assistant to add or remove Zinc in one click, or copy the setup details."),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsMcpConnectDesc)),
                 ),
         )
         .child(pills_row)

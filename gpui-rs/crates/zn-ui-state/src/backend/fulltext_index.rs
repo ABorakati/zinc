@@ -37,14 +37,14 @@ impl AppState {
             Ok(()) => {
                 self.services.acknowledge_db_self_write();
                 self.toast(
-                    "Saved indexing limits",
-                    Some("Rebuild the search index to apply these limits to files already indexed.".into()),
+                    zn_i18n::t(zn_i18n::MsgId::ToastSavedIndexingLimits).to_string(),
+                    Some(zn_i18n::t(zn_i18n::MsgId::ToastRebuildIndexApplyLimits).to_string().into()),
                     ToastKind::Success,
                     cx,
                 );
             }
             Err(error) => self.toast(
-                "Could not save indexing limits",
+                zn_i18n::t(zn_i18n::MsgId::ToastSaveIndexingLimitsErr).to_string(),
                 Some(error.to_string()),
                 ToastKind::Error,
                 cx,
@@ -63,10 +63,10 @@ impl AppState {
             match rebuild_search_index(&*self.db) {
                 Ok(()) => {
                     self.reload_items_sync();
-                    self.toast("Search index rebuilt", None, ToastKind::Success, cx);
+                    self.toast(zn_i18n::t(zn_i18n::MsgId::ToastSearchIndexRebuilt).to_string(), None, ToastKind::Success, cx);
                 }
                 Err(error) => self.toast(
-                    "Could not rebuild the search index",
+                    zn_i18n::t(zn_i18n::MsgId::ToastRebuildSearchIndexErr).to_string(),
                     Some(error.to_string()),
                     ToastKind::Error,
                     cx,
@@ -262,7 +262,7 @@ mod native {
             cx: &mut Context<Self>,
         ) {
             if self.fulltext_index_progress.is_some() {
-                self.toast("The search index is already being updated", self.fulltext_index_status(), ToastKind::Info, cx);
+                self.toast(zn_i18n::t(zn_i18n::MsgId::ToastSearchIndexAlreadyUpdating).to_string(), self.fulltext_index_status(), ToastKind::Info, cx);
                 return;
             }
             let progress = Arc::new(IndexProgress::default());
@@ -319,13 +319,13 @@ mod native {
                     state.dismiss_notification(toast, cx);
                     match result {
                         Ok(report) => state.toast(
-                            if rebuild { "Search index rebuilt" } else { "Finished indexing missing files" },
+                            if rebuild { zn_i18n::t(zn_i18n::MsgId::ToastSearchIndexRebuilt).to_string() } else { zn_i18n::t(zn_i18n::MsgId::ToastFinishedIndexingMissing).to_string() },
                             Some(report.summary()),
                             if report.failed == 0 && report.locked == 0 { ToastKind::Success } else { ToastKind::Info },
                             cx,
                         ),
                         Err(error) => state.toast(
-                            "Could not update the search index",
+                            zn_i18n::t(zn_i18n::MsgId::ToastUpdateSearchIndexErr).to_string(),
                             Some(error.to_string()),
                             ToastKind::Error,
                             cx,

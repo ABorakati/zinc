@@ -34,6 +34,9 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::mem::discriminant;
 use std::path::Path;
+use gpui::SharedString;
+use zn_i18n::{Arg, MsgId};
+use zn_ui_theme::{tf, tr};
 use std::rc::Rc;
 
 use gpui::{
@@ -312,32 +315,32 @@ impl ItemPaneView {
     fn build(state: Entity<AppState>, only_section: Option<ItemSection>, cx: &mut Context<Self>) -> Self {
         let field_input = cx.new(|cx| ZnTextInput::new("", cx).with_transparent_bg());
         let tag_input = cx.new(|cx| {
-            ZnTextInput::new("Add tag…", cx)
+            ZnTextInput::new(zn_ui_theme::tr(zn_i18n::MsgId::ItemPanePlaceholderAddTag), cx)
                 .with_bordered()
                 .with_font_size(12.0)
         });
         let note_input = cx.new(|cx| {
-            ZnTextInput::new("Write a note (Markdown or Zotero HTML)…", cx)
+            ZnTextInput::new(zn_ui_theme::tr(zn_i18n::MsgId::ItemPanePlaceholderNote), cx)
                 .with_transparent_bg()
                 .with_font_size(13.0)
         });
         let attach_path_input = cx.new(|cx| {
-            ZnTextInput::new("Path or URL…", cx)
+            ZnTextInput::new(zn_ui_theme::tr(zn_i18n::MsgId::ItemPanePlaceholderPathOrUrl), cx)
                 .with_bordered()
                 .with_font_size(12.0)
         });
         let attach_title_input = cx.new(|cx| {
-            ZnTextInput::new("Optional title…", cx)
+            ZnTextInput::new(zn_ui_theme::tr(zn_i18n::MsgId::ItemPanePlaceholderOptionalTitle), cx)
                 .with_bordered()
                 .with_font_size(12.0)
         });
         let related_search_input = cx.new(|cx| {
-            ZnTextInput::new("Search library items to relate…", cx)
+            ZnTextInput::new(zn_ui_theme::tr(zn_i18n::MsgId::ItemPanePlaceholderRelateSearch), cx)
                 .with_bordered()
                 .with_font_size(12.0)
         });
         let collection_search_input = cx.new(|cx| {
-            ZnTextInput::new("Add to collection…", cx)
+            ZnTextInput::new(zn_ui_theme::tr(zn_i18n::MsgId::ItemPanePlaceholderAddToCollection), cx)
                 .with_bordered()
                 .with_font_size(12.0)
         });
@@ -345,13 +348,13 @@ impl ItemPaneView {
             hot_call(|| this.on_collection_input_event(input.clone(), event, cx))
         });
         let bulk_tag_input = cx.new(|cx| {
-            ZnTextInput::new("Add tag to all selected…", cx)
+            ZnTextInput::new(zn_ui_theme::tr(zn_i18n::MsgId::ItemPanePlaceholderBulkTag), cx)
                 .with_bordered()
                 .with_font_size(12.0)
         });
 
         let link_input = cx.new(|cx| {
-            ZnTextInput::new("Paste or type a web address…", cx)
+            ZnTextInput::new(zn_ui_theme::tr(zn_i18n::MsgId::ItemPanePlaceholderWebAddress), cx)
                 .with_transparent_bg()
                 .with_font_size(12.0)
         });
@@ -359,7 +362,7 @@ impl ItemPaneView {
             hot_call(|| this.on_link_input_event(input.clone(), event, cx))
         });
         let creator_first_input = cx.new(|cx| {
-            ZnTextInput::new("First name", cx)
+            ZnTextInput::new(zn_ui_theme::tr(zn_i18n::MsgId::ItemPanePlaceholderFirstName), cx)
                 .with_transparent_bg()
                 .with_font_size(13.0)
         });
@@ -1044,10 +1047,10 @@ impl ItemPaneView {
         }
 
         let placeholder = match field {
-            "date" => "e.g. 2024-05, Spring 2020, c. 1890…",
-            "creator:new" => "First Last or Last, First…",
-            f if f.starts_with("creator:") => "Creator name…",
-            _ => "",
+            "date" => tr(MsgId::ItemPanePhDate),
+            "creator:new" => tr(MsgId::ItemPanePhCreatorNew),
+            f if f.starts_with("creator:") => tr(MsgId::ItemPanePhCreatorName),
+            _ => SharedString::from(""),
         };
 
         if field.starts_with("header:") {
@@ -1233,7 +1236,14 @@ impl ItemPaneView {
         self.field_input.update(cx, |inp, cx| {
             inp.set_multiline(false, cx);
             inp.font_size = 13.0;
-            inp.set_placeholder(if two_field { "Last name" } else { "Name" }, cx);
+            inp.set_placeholder(
+                if two_field {
+                    zn_ui_theme::tr(zn_i18n::MsgId::ItemPanePlaceholderLastName)
+                } else {
+                    zn_ui_theme::tr(zn_i18n::MsgId::ItemPanePlaceholderName)
+                },
+                cx,
+            );
             inp.set_text(last, cx);
         });
         self.creator_first_input.update(cx, |inp, cx| {
@@ -1512,13 +1522,13 @@ impl ItemPaneView {
             .collect();
         items.push(PopupMenuItem::Separator);
         let last_index = creators.len().saturating_sub(1);
-        for (label, icon, target, disabled) in [
-            ("Move up", "arrow-up", index.saturating_sub(1), index == 0),
-            ("Move down", "arrow-down", index + 1, index >= last_index),
-            ("Move to top", "chevron-up", 0, index == 0),
+        for (label_id, icon, target, disabled) in [
+            (MsgId::ItemPaneMoveUp, "arrow-up", index.saturating_sub(1), index == 0),
+            (MsgId::ItemPaneMoveDown, "arrow-down", index + 1, index >= last_index),
+            (MsgId::ItemPaneMoveToTop, "chevron-up", 0, index == 0),
         ] {
             items.push(PopupMenuItem::Action {
-                label: label.to_owned(),
+                label: tr(label_id).to_string(),
                 icon: Some(icon.to_owned()),
                 shortcut: None,
                 checked: false,
@@ -2065,8 +2075,8 @@ impl ItemPaneView {
         let keep_text = is_file(form) && self.attach_form.is_some_and(is_file);
         self.attach_form = Some(form);
         let path_ph = match form {
-            AttachForm::StoredFile | AttachForm::LinkedFile => "Full path to local file (e.g. C:\\Papers\\study.pdf)…",
-            AttachForm::WebLink => "https://example.org/paper.pdf",
+            AttachForm::StoredFile | AttachForm::LinkedFile => tr(MsgId::ItemPanePhLocalFile),
+            AttachForm::WebLink => SharedString::from("https://example.org/paper.pdf"),
         };
         self.attach_path_input.update(cx, |inp, cx| {
             inp.set_placeholder(path_ph, cx);
@@ -2097,7 +2107,7 @@ impl ItemPaneView {
         if raw_target.is_empty() {
             self.state.update(cx, |s, cx| {
                 s.toast(
-                    "Enter a file path or URL",
+                    tr(MsgId::ItemPaneErrEnterPath),
                     None,
                     ToastKind::Info,
                     cx,
@@ -2156,12 +2166,23 @@ impl ItemPaneView {
                             let desc = if exists {
                                 raw_target.clone()
                             } else if is_demo {
-                                format!("Attached in demo mode: {raw_target}")
+                                tf(
+                                    MsgId::ItemPaneToastDemoAttach,
+                                    &[("target", Arg::Ltr(&raw_target))],
+                                )
+                                .to_string()
                             } else {
-                                format!("Linked (file not yet found on disk): {raw_target}")
+                                tf(
+                                    MsgId::ItemPaneToastLinkedMissing,
+                                    &[("target", Arg::Ltr(&raw_target))],
+                                )
+                                .to_string()
                             };
                             s.toast(
-                                format!("Attached \"{title}\""),
+                                tf(
+                                    MsgId::ItemPaneToastAttached,
+                                    &[("title", Arg::Text(&title))],
+                                ),
                                 Some(desc),
                                 ToastKind::Success,
                                 cx,
@@ -2169,7 +2190,7 @@ impl ItemPaneView {
                         }
                         Err(e) => {
                             s.toast(
-                                "Could not attach file",
+                                tr(MsgId::ItemPaneErrAttachFile),
                                 Some(e.to_string()),
                                 ToastKind::Error,
                                 cx,
@@ -2211,7 +2232,7 @@ impl ItemPaneView {
                         }
                         Err(e) => {
                             s.toast(
-                                "Could not attach link",
+                                tr(MsgId::ItemPaneErrAttachLink),
                                 Some(e.to_string()),
                                 ToastKind::Error,
                                 cx,
@@ -2244,7 +2265,7 @@ impl ItemPaneView {
                 }
                 Err(e) => {
                     s.toast(
-                        "Could not link related item",
+                        tr(MsgId::ItemPaneErrLinkRelated),
                         Some(e.to_string()),
                         ToastKind::Error,
                         cx,
@@ -2273,7 +2294,7 @@ impl ItemPaneView {
                 }
                 Err(e) => {
                     s.toast(
-                        "Could not unlink related item",
+                        tr(MsgId::ItemPaneErrUnlinkRelated),
                         Some(e.to_string()),
                         ToastKind::Error,
                         cx,
@@ -2316,8 +2337,8 @@ impl ItemPaneView {
                     .as_ref()
                     .and_then(|d| d.data.get("title").and_then(Value::as_str))
                     .filter(|t| !t.trim().is_empty())
-                    .unwrap_or("PDF Reader")
-                    .to_owned();
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| tr(MsgId::ItemPanePdfReader).to_string());
                 st.open_attachment_tab(&ak, &tab_title, &target_item, cx);
             } else {
                 st.run_menu_action(MenuAction::OpenItemPrimary(target_item.clone()), cx);
@@ -3841,6 +3862,7 @@ fn hash_theme_sig(st: &AppState, theme: Option<&ThemeTokens>) -> u64 {
         t.radius_lg.to_bits().hash(&mut h);
         t.font_sans.hash(&mut h);
         t.font_title.hash(&mut h);
+        t.locale_generation.hash(&mut h);
     }
     h.finish()
 }

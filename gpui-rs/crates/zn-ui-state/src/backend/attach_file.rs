@@ -14,7 +14,7 @@ impl AppState {
         _title: Option<String>,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.toast("File actions are not available in the browser version", None, ToastKind::Info, cx);
+        self.toast(zn_i18n::t(zn_i18n::MsgId::ToastFileActionsNoBrowser).to_string(), None, ToastKind::Info, cx);
         false
     }
 }
@@ -80,15 +80,15 @@ mod native {
                 return false;
             }
             if self.db_path.is_empty() || self.db_path == ":memory:" {
-                self.toast("Open a library to add files", None, ToastKind::Error, cx);
+                self.toast(zn_i18n::t(zn_i18n::MsgId::ToastOpenLibToAddFiles).to_string(), None, ToastKind::Error, cx);
                 return false;
             }
             if !Path::new(&path).is_file() {
-                self.toast("There is no file at this path", Some(path), ToastKind::Error, cx);
+                self.toast(zn_i18n::t(zn_i18n::MsgId::ToastNoFileAtPath).to_string(), Some(path), ToastKind::Error, cx);
                 return false;
             }
             if let Err(e) = check_new_file(&*self.db, &parent_key, &path) {
-                self.toast("Could not attach file", Some(e.to_string()), ToastKind::Error, cx);
+                self.toast(zn_i18n::t(zn_i18n::MsgId::ItemPaneErrAttachFile).to_string(), Some(e.to_string()), ToastKind::Error, cx);
                 return false;
             }
             let db_path = self.db_path.clone();
@@ -112,7 +112,7 @@ mod native {
                             Some((key, typed, state.services.begin_db_self_write()))
                         }
                         Err(e) => {
-                            state.toast("Could not attach file", Some(e.to_string()), ToastKind::Error, cx);
+                            state.toast(zn_i18n::t(zn_i18n::MsgId::ItemPaneErrAttachFile).to_string(), Some(e.to_string()), ToastKind::Error, cx);
                             None
                         }
                     }

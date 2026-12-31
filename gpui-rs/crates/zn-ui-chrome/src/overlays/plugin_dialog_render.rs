@@ -222,7 +222,7 @@ impl OverlayHostView {
         let label = mj_prop(val, "label")
             .or_else(|| mj_prop(val, "text"))
             .and_then(mj_text)
-            .unwrap_or_else(|| "Run".into());
+            .unwrap_or_else(|| zn_ui_theme::tr(zn_i18n::MsgId::ChromePluginDlgRun).to_string());
         let action_id = mj_event_handler(val, &["press", "click", "activate"])
             .unwrap_or_else(|| label.to_ascii_lowercase());
         let disabled = mj_prop(val, "disabled")
@@ -280,7 +280,7 @@ impl OverlayHostView {
         let label = mj_prop(val, "label")
             .or_else(|| mj_prop(val, "text"))
             .and_then(mj_text)
-            .unwrap_or_else(|| "Option".into());
+            .unwrap_or_else(|| zn_ui_theme::tr(zn_i18n::MsgId::ChromePluginDlgOption).to_string());
         let initial = mj_prop(val, "checked")
             .or_else(|| mj_prop(val, "on"))
             .or_else(|| mj_prop(val, "value"))
@@ -617,8 +617,8 @@ impl OverlayHostView {
         let lang = mj_prop(val, "language")
             .or_else(|| mj_prop(val, "lang"))
             .and_then(MiniJson::as_str)
-            .unwrap_or("Code")
-            .to_owned();
+            .map(str::to_owned)
+            .unwrap_or_else(|| zn_ui_theme::tr(zn_i18n::MsgId::PluginViewCode).to_string());
         let hover_bg = with_alpha(theme.foreground, 0.08);
         let src_copy = source.clone();
 
@@ -682,7 +682,7 @@ impl OverlayHostView {
                                 div()
                                     .text_size(px(10.5 * theme.scale))
                                     .text_color(theme.muted_foreground)
-                                    .child("Copy"),
+                                    .child(zn_ui_theme::tr(zn_i18n::MsgId::CommonCopy)),
                             ),
                     ),
             )
@@ -709,7 +709,7 @@ impl OverlayHostView {
         let title = mj_prop(val, "title")
             .or_else(|| mj_prop(val, "label"))
             .and_then(mj_text)
-            .unwrap_or_else(|| "Embedded View".into());
+            .unwrap_or_else(|| zn_ui_theme::tr(zn_i18n::MsgId::ChromePluginDlgEmbeddedView).to_string());
         let summary = mj_prop(val, "summary")
             .or_else(|| mj_prop(val, "description"))
             .and_then(mj_text);
@@ -764,7 +764,7 @@ impl OverlayHostView {
                 div().flex().justify_end().child(
                     button(
                         SharedString::from(format!("pdlg-embed-open-{nid}")),
-                        "Open in Tab",
+                        zn_ui_theme::tr(zn_i18n::MsgId::PluginViewOpenInTab),
                         Some("external-link"),
                         ButtonVariant::Primary,
                         26.,
@@ -774,7 +774,7 @@ impl OverlayHostView {
                         if let Err(err) = open_browser_url(&href, cx) {
                             this.state.update(cx, |st, cx| {
                                 st.toast(
-                                    "Could not open page",
+                                    zn_ui_theme::tr(zn_i18n::MsgId::ChromePluginDlgOpenPageErr),
                                     Some(err),
                                     ToastKind::Error,
                                     cx,
@@ -797,7 +797,7 @@ impl OverlayHostView {
     ) -> AnyElement {
         let label = mj_prop(val, "label")
             .and_then(mj_text)
-            .unwrap_or_else(|| "Value".into());
+            .unwrap_or_else(|| zn_ui_theme::tr(zn_i18n::MsgId::PluginViewValue).to_string());
         let min = mj_prop(val, "min").and_then(MiniJson::as_f64).unwrap_or(0.0) as f32;
         let max = mj_prop(val, "max")
             .and_then(MiniJson::as_f64)
@@ -902,7 +902,7 @@ impl OverlayHostView {
         let title = mj_prop(val, "title")
             .or_else(|| mj_prop(val, "label"))
             .and_then(mj_text)
-            .unwrap_or_else(|| "Details".into());
+            .unwrap_or_else(|| zn_ui_theme::tr(zn_i18n::MsgId::ItemPaneTabDetails).to_string());
         let default_open = mj_prop(val, "open")
             .or_else(|| mj_prop(val, "expanded"))
             .and_then(MiniJson::as_bool)
@@ -1019,7 +1019,7 @@ impl OverlayHostView {
             .or_else(|| mj_prop(val, "text"))
             .and_then(mj_text)
             .or_else(|| url.clone())
-            .unwrap_or_else(|| "Open link".into());
+            .unwrap_or_else(|| zn_ui_theme::tr(zn_i18n::MsgId::ChromePluginDlgOpenLink).to_string());
         let fg = theme.primary;
         let hover_fg = theme.primary_deep;
         div()
@@ -1039,8 +1039,8 @@ impl OverlayHostView {
                     } else {
                         this.state.update(cx, |st, cx| {
                             st.toast(
-                                "Blocked unsafe link",
-                                Some("Only http and https links can be opened.".into()),
+                                zn_ui_theme::tr(zn_i18n::MsgId::ChromePluginDlgBlockedUnsafe),
+                                Some(zn_ui_theme::tr(zn_i18n::MsgId::ChromePluginDlgOnlyHttp).to_string()),
                                 ToastKind::Error,
                                 cx,
                             );
@@ -1187,7 +1187,7 @@ fn render_plugin_node_progress(val: &MiniJson, theme: &ThemeTokens) -> AnyElemen
     let label = mj_prop(val, "label")
         .or_else(|| mj_prop(val, "text"))
         .and_then(mj_text)
-        .unwrap_or_else(|| "Progress".into());
+        .unwrap_or_else(|| zn_ui_theme::tr(zn_i18n::MsgId::PluginViewProgress).to_string());
     let (_, _, tone_fg) = mj_tone_colors(
         mj_prop(val, "tone").and_then(MiniJson::as_str),
         theme,
@@ -1199,7 +1199,7 @@ fn render_plugin_node_progress(val: &MiniJson, theme: &ThemeTokens) -> AnyElemen
     };
     let pct = match frac {
         Some(v) => format!("{}%", (v * 100.0).round() as u32),
-        None => "In progress".into(),
+        None => zn_ui_theme::tr(zn_i18n::MsgId::ChromePluginDlgInProgress).to_string(),
     };
     let track = match frac {
         Some(v) => div()
@@ -1575,7 +1575,7 @@ fn render_plugin_node_empty_state(val: &MiniJson, theme: &ThemeTokens) -> AnyEle
     let title = mj_prop(val, "title")
         .or_else(|| mj_prop(val, "heading"))
         .and_then(mj_text)
-        .unwrap_or_else(|| "Nothing to show".into());
+        .unwrap_or_else(|| zn_ui_theme::tr(zn_i18n::MsgId::ChromePluginDlgNothingToShow).to_string());
     let sub = mj_prop(val, "subtitle")
         .or_else(|| mj_prop(val, "description"))
         .and_then(mj_text);

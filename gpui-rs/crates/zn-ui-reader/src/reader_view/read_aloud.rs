@@ -312,11 +312,13 @@ struct VoiceMenuData {
 
 /// "12 voices", for the voice menus.
 fn voices_count(n: usize) -> String {
-    if n == 1 {
-        "1 voice".to_owned()
-    } else {
-        format!("{n} voices")
-    }
+    let n_s = n.to_string();
+    zn_ui_theme::tr_plural(
+        zn_i18n::MsgId::ReaderReadAloudVoicesCount,
+        n as u64,
+        &[("count", n_s.as_str())],
+    )
+    .to_string()
 }
 
 /// What one round of making pages into sentences produced, off the UI thread.
@@ -1206,12 +1208,14 @@ impl ReaderView {
             }
             ra.playing = false;
             if doc.sentences.is_empty() && !ra.saw_words {
-                ra.error = Some(if ra.first_page == 0 {
-                    "This PDF has no text Zinc can read. Scanned pages need text recognition first."
-                        .to_owned()
-                } else {
-                    "There is no text to read from this page on.".to_owned()
-                });
+                ra.error = Some(
+                    zn_ui_theme::tr(if ra.first_page == 0 {
+                        zn_i18n::MsgId::ReaderReadAloudNoText
+                    } else {
+                        zn_i18n::MsgId::ReaderReadAloudNoTextFromPage
+                    })
+                    .to_string(),
+                );
             } else {
                 ra.reached_end = true;
             }
@@ -1221,10 +1225,7 @@ impl ReaderView {
         }
         let Some(voice) = voice else {
             ra.playing = false;
-            ra.error = Some(
-                "No voice yet. Set up an online or server voice in Settings \u{203a} Read Aloud."
-                    .to_owned(),
-            );
+            ra.error = Some(zn_ui_theme::tr(zn_i18n::MsgId::ReaderReadAloudNoVoiceSetup).to_string());
             cx.notify();
             return;
         };
@@ -1711,28 +1712,50 @@ impl ReaderView {
             return (e.clone(), true);
         }
         let Some(doc) = ra.document() else {
-            return ("Preparing the text\u{2026}".to_owned(), false);
+            return (
+                zn_ui_theme::tr(zn_i18n::MsgId::ReaderReadAloudPreparingText).to_string(),
+                false,
+            );
         };
         if ra.reached_end {
-            return ("Finished. Press play to start again.".to_owned(), false);
+            return (
+                zn_ui_theme::tr(zn_i18n::MsgId::ReaderReadAloudFinished).to_string(),
+                false,
+            );
         }
         let Some(sentence) = doc.sentences.get(ra.sentence) else {
-            return ("Preparing the next page\u{2026}".to_owned(), false);
+            return (
+                zn_ui_theme::tr(zn_i18n::MsgId::ReaderReadAloudPreparingNext).to_string(),
+                false,
+            );
         };
         if ra.playing && ra.utterance.is_some() && !ra.started {
-            return ("Getting the voice ready\u{2026}".to_owned(), false);
+            return (
+                zn_ui_theme::tr(zn_i18n::MsgId::ReaderReadAloudGettingVoice).to_string(),
+                false,
+            );
         }
-        let kind = match sentence.kind {
-            SentenceKind::Heading => " \u{b7} heading",
-            SentenceKind::Equation => " \u{b7} equation",
-            SentenceKind::Text => "",
-        };
         let page = ra
             .start_word()
             .and_then(|w| self.display_page_for_raw(w.page))
             .map_or(1, |p| p + 1);
         let pages = self.page_count();
-        (format!("Page {page} of {pages}{kind}"), false)
+        let msg_id = match sentence.kind {
+            SentenceKind::Heading => zn_i18n::MsgId::ReaderReadAloudPageOfHeading,
+            SentenceKind::Equation => zn_i18n::MsgId::ReaderReadAloudPageOfEquation,
+            SentenceKind::Text => zn_i18n::MsgId::ReaderReadAloudPageOf,
+        };
+        (
+            zn_ui_theme::tf(
+                msg_id,
+                &[
+                    ("page", zn_i18n::Arg::Int(page as i64)),
+                    ("pages", zn_i18n::Arg::Int(pages as i64)),
+                ],
+            )
+            .to_string(),
+            false,
+        )
     }
 
     /// The bar under the toolbar.
@@ -1826,7 +1849,10 @@ impl ReaderView {
 
         let provider_name = place
             .as_ref()
-            .map_or_else(|| "Voice".to_owned(), |(kind, _)| kind.label().to_owned());
+            .map_or_else(
+                || zn_ui_theme::tr(zn_i18n::MsgId::SettingsGrpVoice).to_string(),
+                |(kind, _)| kind.label().to_owned(),
+            );
         let language_name = place
             .as_ref()
             .filter(|_| has_languages)
@@ -1953,7 +1979,7 @@ impl ReaderView {
                     div()
                         .text_size(px(11.5 * theme.scale))
                         .text_color(if follow { theme.foreground } else { theme.muted_foreground })
-                        .child("Autoscroll"),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderAutoscroll)),
                 )
             });
 
@@ -2004,7 +2030,7 @@ impl ReaderView {
             .children((is_error && !ra.saw_words && self.can_offer_recognition()).then(|| {
                 zn_ui_theme::button(
                     "reader-read-aloud-recognise",
-                    "Recognise text",
+                    zn_ui_theme::tr(zn_i18n::MsgId::ReaderRecogniseTextLower),
                     None,
                     zn_ui_theme::ButtonVariant::Outline,
                     26.,
@@ -2072,7 +2098,7 @@ impl ReaderView {
         };
         if data.loading {
             list = list.child(note(
-                "Asking your voice providers\u{2026}".to_owned(),
+                zn_i18n::t(zn_i18n::MsgId::ReaderReadAloudAskingVoices).to_string(),
                 theme.muted_foreground,
             ));
         }
@@ -2130,7 +2156,7 @@ impl ReaderView {
         }
         if empty && !data.loading {
             list = list.child(note(
-                "No voices yet. Set up an online or server voice in Settings.".to_owned(),
+                zn_i18n::t(zn_i18n::MsgId::ReaderReadAloudNoVoices).to_string(),
                 theme.muted_foreground,
             ));
         }
@@ -2153,7 +2179,7 @@ impl ReaderView {
                         this.state
                             .update(cx, |s, cx| s.open_settings(Some("read-aloud"), cx));
                     }))
-                    .child("Set up more voices\u{2026}"),
+                    .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderSetupMoreVoices)),
             );
         }
         list

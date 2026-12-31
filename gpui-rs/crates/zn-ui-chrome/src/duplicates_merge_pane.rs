@@ -17,8 +17,12 @@ use zn_ui_state::{AppState, DuplicateMergeSession};
 use zn_ui_theme::{button, divider, icon, with_alpha, ButtonVariant, ThemeTokens};
 
 /// Visible text of a field value, or `"Empty"` so an empty version can still be picked.
-fn value_text(text: &str) -> &str {
-    if text.is_empty() { "Empty" } else { text }
+fn value_text(text: &str) -> gpui::SharedString {
+    if text.is_empty() {
+        zn_ui_theme::tr(zn_i18n::MsgId::BulkEmpty)
+    } else {
+        gpui::SharedString::from(text.to_owned())
+    }
 }
 
 /// Short added date (`2026-04-12T10:00:00Z` -> `2026-04-12 10:00`).
@@ -107,7 +111,7 @@ impl DuplicatesMergePane {
 
     fn empty_state(&self, theme: &ThemeTokens, rows: &mut RowList, cx: &mut Context<Self>) {
         rows.push(
-            "Choose a duplicate set above, or select two or more items and choose Merge Items…",
+            zn_ui_theme::tr(zn_i18n::MsgId::DupPaneEmptyHint),
             div()
                 .flex()
                 .flex_col()
@@ -126,20 +130,20 @@ impl DuplicatesMergePane {
                         .text_size(px(12.5 * theme.scale))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
-                        .child("No duplicate set selected"),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeDupNoSetSelected)),
                 )
                 .child(
                     div()
                         .text_size(px(11.5 * theme.scale))
                         .text_color(theme.muted_foreground)
-                        .child("Pick a set on the left to review its versions and merge them."),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeDupPickLeft)),
                 ),
         );
         rows.push(
             "Close",
             button(
                 "dialog-dup-pane-close",
-                "Close",
+                zn_ui_theme::tr(zn_i18n::MsgId::CommonClose),
                 None,
                 ButtonVariant::Primary,
                 30.,
@@ -163,7 +167,13 @@ impl DuplicatesMergePane {
         let click_key = key.clone();
         let title = item.title.clone();
         let date = short_date(&item.date_added);
-        let counts = format!("{} attachments · {} notes", item.attachments, item.notes);
+        let counts = zn_ui_theme::tf(
+            zn_i18n::MsgId::DupPaneCounts,
+            &[
+                ("attachments", zn_i18n::Arg::Int(item.attachments as i64)),
+                ("notes", zn_i18n::Arg::Int(item.notes as i64)),
+            ],
+        );
         let hover_bg = with_alpha(theme.foreground, 0.04);
         let row = div()
             .id(("dup-pane-version", index))
@@ -209,7 +219,14 @@ impl DuplicatesMergePane {
                         div()
                             .text_size(px(11. * theme.scale))
                             .text_color(theme.muted_foreground)
-                            .child(format!("{counts} · Added: {date} · {key}")),
+                            .child(zn_ui_theme::tf(
+                                zn_i18n::MsgId::DupPaneItemMeta,
+                                &[
+                                    ("counts", zn_i18n::Arg::Text(counts.as_ref())),
+                                    ("date", zn_i18n::Arg::Ltr(&date)),
+                                    ("key", zn_i18n::Arg::Ltr(&key)),
+                                ],
+                            )),
                     ),
             )
             .child(if is_master {
@@ -222,14 +239,14 @@ impl DuplicatesMergePane {
                     .text_size(px(10.5 * theme.scale))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.primary_foreground)
-                    .child("Master")
+                    .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeDupMaster))
                     .into_any_element()
             } else {
                 div()
                     .flex_none()
                     .text_size(px(11. * theme.scale))
                     .text_color(theme.muted_foreground)
-                    .child("Keep")
+                    .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeDupKeep))
                     .into_any_element()
             });
         row.into_any_element()
@@ -295,7 +312,10 @@ impl DuplicatesMergePane {
                     .flex_none()
                     .text_size(px(10.5 * theme.scale))
                     .text_color(theme.muted_foreground)
-                    .child(format!("{label} · master"))
+                    .child(zn_ui_theme::tf(
+                        zn_i18n::MsgId::DupPaneMasterSuffix,
+                        &[("label", zn_i18n::Arg::Text(label))],
+                    ))
                     .into_any_element()
             } else {
                 div()
@@ -333,16 +353,13 @@ impl Render for DuplicatesMergePane {
                     .text_size(px(15. * theme.scale))
                     .font_weight(FontWeight::BOLD)
                     .text_color(theme.foreground)
-                    .child("Merge Items"),
+                    .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeMergeItemsTitle)),
             )
             .child(
                 div()
                     .text_size(px(12. * theme.scale))
                     .text_color(theme.muted_foreground)
-                    .child(
-                        "Pick the version to keep. The other versions move to the Trash and pass \
-                         their children, tags and collections to the kept version.",
-                    ),
+                    .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeDupKeepVersionHelp)),
             );
 
         let Some(session) = session else {
@@ -394,7 +411,11 @@ impl Render for DuplicatesMergePane {
                     .py(px(2.))
                     .text_size(px(10.5 * theme.scale))
                     .text_color(theme.muted_foreground)
-                    .child(format!("{} versions", session.items.len())),
+                    .child(zn_ui_theme::tp(
+                        zn_i18n::MsgId::ChromeDupVersions,
+                        session.items.len() as i64,
+                        &[("count", zn_i18n::Arg::Int(session.items.len() as i64))],
+                    )),
             );
         if session.items.len() > 1
             && session
@@ -411,52 +432,47 @@ impl Render for DuplicatesMergePane {
                     .py(px(2.))
                     .text_size(px(10.5 * theme.scale))
                     .text_color(theme.muted_foreground)
-                    .child("Oldest is kept by default"),
+                    .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeDupOldestDefault)),
             );
         }
         col = col.child(details);
 
         rows.push(
-            "MASTER ITEM (KEPT)",
-            Self::heading("MASTER ITEM (KEPT)", &theme),
+            zn_ui_theme::tr(zn_i18n::MsgId::DupPaneMasterHeading),
+            Self::heading(zn_ui_theme::tr(zn_i18n::MsgId::DupPaneMasterHeading), &theme),
         );
         for (index, item) in session.items.iter().enumerate() {
-            let label = format!("Keep {}", item.title);
+            let label = zn_ui_theme::tf(
+                zn_i18n::MsgId::DupPaneKeepVersion,
+                &[("title", zn_i18n::Arg::Text(&item.title))],
+            );
             let is_master = item.key == session.master_key;
             let element = self.version_row(index, item, is_master, &theme, cx);
             rows.push(label, element);
         }
         if let Some(master) = master.as_ref() {
-            rows.push(
-                format!("Kept version: {}", master.title),
-                Self::meta(format!("Kept version: {}", master.title), &theme),
+            let kept = zn_ui_theme::tf(
+                zn_i18n::MsgId::DupPaneKeptVersion,
+                &[("title", zn_i18n::Arg::Text(&master.title))],
             );
+            rows.push(kept.clone(), Self::meta(kept, &theme));
         }
 
         if session.fields.is_empty() {
-            rows.push(
-                "All metadata fields are identical",
-                Self::meta("All metadata fields are identical", &theme),
-            );
+            let ident = zn_ui_theme::tr(zn_i18n::MsgId::DupPaneAllIdentical);
+            rows.push(ident.clone(), Self::meta(ident, &theme));
         } else {
-            rows.push(
-                format!(
-                    "DIFFERING FIELDS ({}): CLICK A VALUE TO KEEP",
-                    session.fields.len()
-                ),
-                Self::heading(
-                    format!(
-                        "DIFFERING FIELDS ({}): CLICK A VALUE TO KEEP",
-                        session.fields.len()
-                    ),
-                    &theme,
-                ),
+            let diff_hdr = zn_ui_theme::tf(
+                zn_i18n::MsgId::DupPaneDifferingHeading,
+                &[("count", zn_i18n::Arg::Int(session.fields.len() as i64))],
             );
+            rows.push(diff_hdr.clone(), Self::heading(diff_hdr, &theme));
             for field in &session.fields {
-                rows.push(
-                    format!("Field {}", field.label),
-                    Self::heading(format!("Field {}", field.label), &theme),
+                let fld_hdr = zn_ui_theme::tf(
+                    zn_i18n::MsgId::DupPaneFieldHeading,
+                    &[("label", zn_i18n::Arg::Text(&field.label))],
                 );
+                rows.push(fld_hdr.clone(), Self::heading(fld_hdr, &theme));
                 let chosen_key = session
                     .choice_for(&field.field)
                     .unwrap_or(session.master_key.as_str())
@@ -470,7 +486,7 @@ impl Render for DuplicatesMergePane {
                         "{}: {}",
                         field.label,
                         if value.text.is_empty() {
-                            "Empty".to_owned()
+                            zn_ui_theme::tr(zn_i18n::MsgId::BulkEmpty).to_string()
                         } else {
                             value.text.clone()
                         }
@@ -494,66 +510,52 @@ impl Render for DuplicatesMergePane {
         }
 
         let union = &session.union;
-        rows.push(
-            "Combined on merge",
-            Self::heading("COMBINED ON MERGE", &theme),
+        let combined_hdr = zn_ui_theme::tr(zn_i18n::MsgId::DupPaneCombinedHeading);
+        rows.push(combined_hdr.clone(), Self::heading(combined_hdr, &theme));
+        let none_lbl = zn_ui_theme::tr(zn_i18n::MsgId::GroupNone);
+        let tags_joined = if union.tags.is_empty() {
+            none_lbl.to_string()
+        } else {
+            union.tags.join(", ")
+        };
+        let tags_text = zn_ui_theme::tf(
+            zn_i18n::MsgId::DupPaneTagsList,
+            &[
+                ("count", zn_i18n::Arg::Int(union.tags.len() as i64)),
+                ("list", zn_i18n::Arg::Text(&tags_joined)),
+            ],
         );
-        rows.push(
-            format!("Tags: {}", union.tags.len()),
-            Self::meta(
-                format!(
-                    "Tags ({}): {}",
-                    union.tags.len(),
-                    if union.tags.is_empty() {
-                        "None".to_owned()
-                    } else {
-                        union.tags.join(", ")
-                    }
-                ),
-                &theme,
-            ),
+        rows.push(tags_text.clone(), Self::meta(tags_text, &theme));
+        let cols_joined = if union.collections.is_empty() {
+            none_lbl.to_string()
+        } else {
+            union.collections.join(", ")
+        };
+        let cols_text = zn_ui_theme::tf(
+            zn_i18n::MsgId::DupPaneCollectionsList,
+            &[
+                ("count", zn_i18n::Arg::Int(union.collections.len() as i64)),
+                ("list", zn_i18n::Arg::Text(&cols_joined)),
+            ],
         );
-        rows.push(
-            format!("Collections: {}", union.collections.len()),
-            Self::meta(
-                format!(
-                    "Collections ({}): {}",
-                    union.collections.len(),
-                    if union.collections.is_empty() {
-                        "None".to_owned()
-                    } else {
-                        union.collections.join(", ")
-                    }
-                ),
-                &theme,
-            ),
+        rows.push(cols_text.clone(), Self::meta(cols_text, &theme));
+        let children_text = zn_ui_theme::tf(
+            zn_i18n::MsgId::DupPaneChildrenMove,
+            &[("count", zn_i18n::Arg::Int(union.children as i64))],
         );
-        rows.push(
-            format!("Children: {}", union.children),
-            Self::meta(
-                format!(
-                    "Notes and attachments ({}) move to the kept version",
-                    union.children
-                ),
-                &theme,
-            ),
+        rows.push(children_text.clone(), Self::meta(children_text, &theme));
+        let related_text = zn_ui_theme::tf(
+            zn_i18n::MsgId::DupPaneRelatedMove,
+            &[("count", zn_i18n::Arg::Int(union.related as i64))],
         );
-        rows.push(
-            format!("Related: {}", union.related),
-            Self::meta(
-                format!("Related items: {} plus “replaces” links", union.related),
-                &theme,
-            ),
-        );
+        rows.push(related_text.clone(), Self::meta(related_text, &theme));
 
         if !session.identical.is_empty() {
-            rows.push(
-                format!("Identical fields ({})", session.identical.len()),
-                Self::heading(
-                    format!("IDENTICAL FIELDS ({})", session.identical.len()),
-                    &theme,
-                ),
+            let ident_hdr = zn_ui_theme::tf(
+                zn_i18n::MsgId::DupPaneIdenticalHeading,
+                &[("count", zn_i18n::Arg::Int(session.identical.len() as i64))],
             );
+            rows.push(ident_hdr.clone(), Self::heading(ident_hdr, &theme));
             for (label, value) in &session.identical {
                 rows.push(
                     format!("{label}: {value}"),
@@ -563,10 +565,10 @@ impl Render for DuplicatesMergePane {
         }
 
         rows.push(
-            "Close",
+            zn_ui_theme::tr(zn_i18n::MsgId::CommonClose),
             button(
                 "dialog-dup-pane-cancel",
-                "Close",
+                zn_ui_theme::tr(zn_i18n::MsgId::CommonClose),
                 None,
                 ButtonVariant::Outline,
                 30.,
@@ -577,10 +579,10 @@ impl Render for DuplicatesMergePane {
             })),
         );
         rows.push(
-            "Not Duplicates",
+            zn_ui_theme::tr(zn_i18n::MsgId::ChromeNotDuplicates),
             button(
                 "dialog-dup-pane-not-duplicates",
-                "Not Duplicates",
+                zn_ui_theme::tr(zn_i18n::MsgId::ChromeNotDuplicates),
                 None,
                 ButtonVariant::Outline,
                 30.,
@@ -592,11 +594,15 @@ impl Render for DuplicatesMergePane {
                 });
             })),
         );
+        let merge_lbl = zn_ui_theme::tf(
+            zn_i18n::MsgId::DupPaneMergeBtn,
+            &[("count", zn_i18n::Arg::Int(session.items.len() as i64))],
+        );
         rows.push(
-            format!("Merge {} items", session.items.len()),
+            merge_lbl.clone(),
             button(
                 "dialog-dup-pane-merge",
-                format!("Merge {} items", session.items.len()),
+                merge_lbl,
                 Some("git-merge"),
                 ButtonVariant::Primary,
                 30.,

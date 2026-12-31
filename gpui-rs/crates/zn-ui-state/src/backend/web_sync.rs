@@ -48,6 +48,18 @@ pub enum WebSyncPhase {
 }
 
 impl WebSyncPhase {
+    pub fn label_tr(self) -> gpui::SharedString {
+        use zn_i18n::MsgId;
+        zn_ui_theme::tr(match self {
+            Self::Starting => MsgId::StateWebSyncStarting,
+            Self::CheckingAccount => MsgId::StateWebSyncCheckingAccount,
+            Self::Receiving => MsgId::StateWebSyncReceiving,
+            Self::Sending => MsgId::StateWebSyncSending,
+            Self::Files => MsgId::StateWebSyncFiles,
+            Self::CheckingStorage => MsgId::StateWebSyncCheckingStorage,
+        })
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Starting => "Starting sync…",
@@ -81,7 +93,7 @@ impl WebSyncProgress {
         Self {
             phase,
             requests,
-            label: phase.label().to_owned(),
+            label: phase.label_tr().to_string(),
             percent: None,
             waiting: false,
         }
@@ -97,31 +109,39 @@ impl WebSyncProgress {
             return self;
         }
         if matches!(step, SyncStep::BackingUp) {
-            self.label = "Backing up your library…".to_owned();
+            self.label = zn_i18n::t(zn_i18n::MsgId::StateUpgradeBackingUp).to_string();
             self.percent = None;
             return self;
         }
         // Emitted before the first file HTTP request, so the phase may still be Receiving/Sending.
         if matches!(step, SyncStep::CheckingFiles) {
             self.phase = WebSyncPhase::Files;
-            self.label = "Looking for changed attachment files…".to_owned();
+            self.label = zn_i18n::t(zn_i18n::MsgId::StateWebSyncLookingFiles).to_string();
             self.percent = None;
             return self;
         }
         let count = |n: usize| format_number(i64::try_from(n).unwrap_or(i64::MAX));
         let (phase, text, counts) = match step {
-            SyncStep::ReceivingLibrary { done, total } => {
-                (WebSyncPhase::Receiving, "Getting your library from Zotero", Some((done, total)))
-            }
-            SyncStep::DownloadingFiles { done, total } => {
-                (WebSyncPhase::Files, "Downloading attachment files", Some((done, total)))
-            }
-            SyncStep::UploadingFiles { done, total } => {
-                (WebSyncPhase::Files, "Uploading attachment files", Some((done, total)))
-            }
-            SyncStep::SavingLibrary { .. } => {
-                (WebSyncPhase::Receiving, "Saving what Zotero sent…", None)
-            }
+            SyncStep::ReceivingLibrary { done, total } => (
+                WebSyncPhase::Receiving,
+                zn_i18n::t(zn_i18n::MsgId::StateWebSyncGettingLibrary),
+                Some((done, total)),
+            ),
+            SyncStep::DownloadingFiles { done, total } => (
+                WebSyncPhase::Files,
+                zn_i18n::t(zn_i18n::MsgId::StateWebSyncDownloadingFiles),
+                Some((done, total)),
+            ),
+            SyncStep::UploadingFiles { done, total } => (
+                WebSyncPhase::Files,
+                zn_i18n::t(zn_i18n::MsgId::StateWebSyncUploadingFiles),
+                Some((done, total)),
+            ),
+            SyncStep::SavingLibrary { .. } => (
+                WebSyncPhase::Receiving,
+                zn_i18n::t(zn_i18n::MsgId::StateWebSyncSavingSent),
+                None,
+            ),
             SyncStep::BackingUp | SyncStep::CheckingFiles | SyncStep::LibrarySaved => return self,
         };
         if self.phase != phase {
@@ -129,7 +149,7 @@ impl WebSyncProgress {
         }
         match counts {
             Some((done, total)) => {
-                self.label = format!("{text}: {} of {}", count(done), count(total));
+                self.label = format!("{}: {} of {}", text.as_str(), count(done), count(total));
                 self.percent = done
                     .min(total)
                     .saturating_mul(100)
@@ -137,7 +157,7 @@ impl WebSyncProgress {
                     .and_then(|p| u8::try_from(p.min(100)).ok());
             }
             None => {
-                self.label = text.to_owned();
+                self.label = text.to_string();
                 self.percent = None;
             }
         }
@@ -251,12 +271,13 @@ impl WebSyncTracker {
             return None;
         }
         let line = progress.label.trim_end_matches('…');
-        if line == "Saving what Zotero sent" {
-            Some("Saving what Zotero sent. Your items will appear here in a moment.".to_owned())
+        let saving_sent = zn_i18n::t(zn_i18n::MsgId::StateWebSyncSavingSent);
+        if line == "Saving what Zotero sent" || line == saving_sent.as_str().trim_end_matches('…') {
+            Some(zn_i18n::t(zn_i18n::MsgId::StateWebSyncSavingAppear).to_string())
         } else {
-            Some(format!(
-                "{line}. Your items appear here when all of them have arrived. \
-                 Keep Zinc open until then."
+            Some(zn_i18n::tf(
+                zn_i18n::MsgId::StateWebSyncFirstArriving,
+                &[("line", zn_i18n::Arg::Text(line))],
             ))
         }
     }
@@ -345,7 +366,7 @@ impl AppState {
     /// conflicts are queued in `sync_conflicts`, and the lists reload.
     pub fn start_web_sync(&mut self, config: ZoteroSyncConfig, cx: &mut Context<Self>) -> bool {
         if self.web_sync.running {
-            self.toast("Sync is already running", None, ToastKind::Info, cx);
+            self.toast(zn_i18n::t(zn_i18n::MsgId::ToastSyncAlreadyRunning).to_string(), None, ToastKind::Info, cx);
             return false;
         }
         if let Err(error) = precheck(&config, &self.db_path, self.is_demo) {
@@ -400,13 +421,16 @@ impl AppState {
         #[cfg(not(target_arch = "wasm32"))]
         let folder = Some(self.zotero_local_view())
             .filter(|v| v.folder_found && !v.data_dir.is_empty())
-            .map(|v| format!(" ({})", v.data_dir))
-            .unwrap_or_default();
+            .map(|v| v.data_dir);
         #[cfg(target_arch = "wasm32")]
-        let folder = "";
-        let backup = format!(
-            "Make a backup first: close Zotero, then copy the whole Zotero data folder{folder} to another place."
-        );
+        let folder: Option<String> = None;
+        let backup = match folder.as_deref() {
+            Some(dir) => zn_i18n::tf(
+                zn_i18n::MsgId::DialogFirstSyncBackupWithDir,
+                &[("folder", zn_i18n::Arg::Ltr(dir))],
+            ),
+            None => zn_i18n::t(zn_i18n::MsgId::DialogFirstSyncBackupNoDir).to_string(),
+        };
         match partner {
             SyncPartner::ZoteroOrg => {
                 let waiting = self
@@ -416,22 +440,30 @@ impl AppState {
                     .ok()
                     .and_then(|rows| rows.first()?.get_i64("n"))
                     .unwrap_or(0);
-                let sends = if !self.zotero_sync_account().settings.push {
-                    "Sending is off, so for now this only changes your library in Zinc.".to_owned()
+                if !self.zotero_sync_account().settings.push {
+                    zn_i18n::tf(
+                        zn_i18n::MsgId::DialogFirstSyncZoteroOrgNoPush,
+                        &[("backup", zn_i18n::Arg::Text(&backup))],
+                    )
+                } else if waiting <= 0 {
+                    zn_i18n::tf(
+                        zn_i18n::MsgId::DialogFirstSyncZoteroOrgPush,
+                        &[("backup", zn_i18n::Arg::Text(&backup))],
+                    )
                 } else {
-                    let now = match waiting {
-                        0 => String::new(),
-                        1 => " 1 change made in Zinc is waiting and will be sent now.".to_owned(),
-                        n => format!(" {n} changes made in Zinc are waiting and will be sent now."),
-                    };
-                    format!("What you change or delete in Zinc is also changed or deleted on zotero.org, and then in Zotero on all your computers. This includes your group libraries, where it changes for the other members too.{now}")
-                };
-                format!(
-                    "{sends}\n\nZinc copies its own library before it syncs, but going back to that copy does not undo changes on zotero.org.\n\n{backup}"
-                )
+                    zn_i18n::tp(
+                        zn_i18n::MsgId::DialogFirstSyncZoteroOrgPushWaiting,
+                        waiting,
+                        &[
+                            ("count", zn_i18n::Arg::Int(waiting)),
+                            ("backup", zn_i18n::Arg::Text(&backup)),
+                        ],
+                    )
+                }
             }
-            SyncPartner::LocalZotero => format!(
-                "Changes and deletions made in Zotero will also be made in your library in Zinc. Zinc copies its library first, so you can go back.\n\nZinc only reads Zotero's library. Writing into it is a separate switch, and it starts off.\n\n{backup}"
+            SyncPartner::LocalZotero => zn_i18n::tf(
+                zn_i18n::MsgId::DialogFirstSyncLocalZoteroBody,
+                &[("backup", zn_i18n::Arg::Text(&backup))],
             ),
         }
     }
@@ -451,7 +483,7 @@ impl AppState {
                 SyncPartner::LocalZotero => set_state(&*self.db, "enabled", None),
             });
             if let Err(e) = saved {
-                self.toast("Could not start syncing", Some(e.to_string()), ToastKind::Error, cx);
+                self.toast(zn_i18n::t(zn_i18n::MsgId::ToastStartSyncErr).to_string(), Some(e.to_string()), ToastKind::Error, cx);
                 return;
             }
             match partner {
@@ -489,7 +521,7 @@ impl AppState {
         };
         cancel.store(true, Ordering::Relaxed);
         if let Some(progress) = self.web_sync.progress.as_mut() {
-            progress.label = "Stopping sync…".to_owned();
+            progress.label = zn_i18n::t(zn_i18n::MsgId::StateWebSyncStopping).to_string();
             progress.percent = None;
         }
         cx.notify();
@@ -567,6 +599,7 @@ mod native {
 
     /// How often the UI thread looks for news from the sync thread.
     const POLL_INTERVAL: Duration = Duration::from_millis(150);
+    #[cfg(test)]
     const WAITING_LABEL: &str = "Zotero asked us to wait a moment…";
 
     fn state_value(db: &dyn SqlBackend, name: &str) -> Option<String> {
@@ -654,7 +687,7 @@ mod native {
             drop(seen);
             let mut progress = WebSyncProgress::new(phase, requests);
             if waiting {
-                progress.label = WAITING_LABEL.to_owned();
+                progress.label = zn_i18n::t(zn_i18n::MsgId::StateWebSyncWaitMoment).to_string();
                 progress.waiting = true;
             }
             let _ = self.tx.send(Msg::Progress(progress));
@@ -662,7 +695,11 @@ mod native {
 
         fn explain(&self, error: &anyhow::Error) -> WebSyncError {
             if self.cancel.load(Ordering::Relaxed) {
-                return WebSyncError::new(WebSyncErrorKind::Cancelled, "Sync stopped", None);
+                return WebSyncError::new(
+                    WebSyncErrorKind::Cancelled,
+                    zn_i18n::t(zn_i18n::MsgId::StateWebSyncStopped).as_str(),
+                    None,
+                );
             }
             let seen = self.seen();
             if seen.transport_failed {
@@ -807,7 +844,7 @@ mod native {
             parts.push("attachment syncing did not finish".to_owned());
         }
         let mut text = if parts.is_empty() {
-            "Your library is up to date".to_owned()
+            zn_i18n::t(zn_i18n::MsgId::StateWebSyncUpToDate).to_string()
         } else {
             let joined = parts.join(", ");
             let mut chars = joined.chars();
@@ -857,7 +894,11 @@ mod native {
         let steps = tx.clone();
         let stopped = || job.cancel.load(Ordering::Relaxed);
         let Some(turn) = wait_for_turn(stopped) else {
-            return Err(WebSyncError::new(WebSyncErrorKind::Cancelled, "Sync stopped", None));
+            return Err(WebSyncError::new(
+                WebSyncErrorKind::Cancelled,
+                zn_i18n::t(zn_i18n::MsgId::StateWebSyncStopped).as_str(),
+                None,
+            ));
         };
         let turn = Arc::new(turn);
         let held = Arc::clone(&turn);
@@ -1051,7 +1092,7 @@ mod native {
                 .is_some_and(|c| c.load(Ordering::Relaxed));
             self.web_sync.progress = Some(if stopping {
                 WebSyncProgress {
-                    label: "Stopping sync…".to_owned(),
+                    label: zn_ui_theme::tr(zn_i18n::MsgId::StateStoppingSync).to_string(),
                     percent: None,
                     ..progress
                 }
@@ -1127,8 +1168,11 @@ mod native {
                     let incomplete = missing.is_some();
                     self.web_sync.last_summary = Some(summary);
                     let (title, details) = match missing {
-                        Some((title, why)) => (title, format!("{text}. {why}")),
-                        None => ("Library synced", text),
+                        Some((title, why)) => (title.to_owned(), format!("{text}. {why}")),
+                        None => (
+                            zn_i18n::t(zn_i18n::MsgId::StateWebSyncLibrarySynced).to_string(),
+                            text,
+                        ),
                     };
                     if same_library {
                         self.show_zotero_local_problem();
@@ -1177,7 +1221,7 @@ mod native {
                 Err(error) => {
                     self.sync_status = SyncState::Error(error.to_string());
                     self.toast(
-                        "Could not sync with Zotero",
+                        zn_i18n::t(zn_i18n::MsgId::ToastSyncZoteroErr).to_string(),
                         Some(error.to_string()),
                         ToastKind::Error,
                         cx,

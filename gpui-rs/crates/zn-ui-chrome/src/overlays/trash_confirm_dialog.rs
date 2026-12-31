@@ -6,7 +6,7 @@
 use gpui::prelude::*;
 use gpui::{div, px, Context, IntoElement, ParentElement, Styled};
 use zn_ui_state::TrashConfirm;
-use zn_ui_theme::{button, ButtonVariant, ThemeTokens};
+use zn_ui_theme::{button, ButtonVariant, LogicalStyled, ThemeTokens};
 
 use super::{dialog_description, dialog_title, OverlayHostView};
 
@@ -33,13 +33,14 @@ impl OverlayHostView {
                 div()
                     .mt(px(4.))
                     .flex()
+                    .flex_row_dir(theme.dir)
                     .items_center()
                     .justify_end()
                     .gap(px(8.))
                     .child(
                         button(
                             "dialog-cancel-btn",
-                            "Cancel",
+                            zn_ui_theme::tr(zn_i18n::MsgId::SecurityCancel),
                             None,
                             ButtonVariant::Outline,
                             30.,
@@ -50,7 +51,7 @@ impl OverlayHostView {
                     .child(
                         button(
                             "dialog-confirm-action",
-                            confirm_label.to_owned(),
+                            confirm_label,
                             None,
                             if danger {
                                 ButtonVariant::Danger

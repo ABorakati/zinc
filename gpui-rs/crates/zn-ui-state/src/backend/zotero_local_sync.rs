@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use gpui::{AsyncApp, Context, SharedString, WeakEntity};
+use gpui::{AsyncApp, Context, WeakEntity};
 use zn_base::error::{CoreError, CoreResult};
 use zn_base::traits::{SqlBackend, SqlValue};
 use zn_base::wake_signal::WakeSignal;
@@ -299,7 +299,7 @@ fn short_time(iso: &str) -> String {
 /// "Zotero library: 12,419 items, last modified …" or why the folder cannot be read.
 pub fn describe_data_dir(info: &DataDirInfo) -> String {
     if !info.has_database {
-        return "No Zotero library (zotero.sqlite) in this folder.".to_owned();
+        return zn_i18n::t(zn_i18n::MsgId::StateZoteroLocalNoDb).to_string();
     }
     let modified = info
         .last_modified
@@ -308,9 +308,15 @@ pub fn describe_data_dir(info: &DataDirInfo) -> String {
         .unwrap_or_else(|| "unknown".to_owned());
     if !info.readable {
         let size = info.size_bytes.map(human_bytes).unwrap_or_default();
-        return format!(
-            "zotero.sqlite found ({size}). {}",
-            info.error.as_deref().unwrap_or("It could not be read.")
+        return zn_i18n::tf(
+            zn_i18n::MsgId::StateZoteroLocalFound,
+            &[
+                ("size", zn_i18n::Arg::Text(&size)),
+                (
+                    "storage",
+                    zn_i18n::Arg::Text(info.error.as_deref().unwrap_or("It could not be read.")),
+                ),
+            ],
         )
         .trim()
         .to_owned();
@@ -329,9 +335,9 @@ fn check_from(info: &DataDirInfo) -> ZoteroFolderCheck {
             plural(info.collection_count.unwrap_or(0), "collection"),
             info.size_bytes.map(human_bytes).unwrap_or_default(),
             if info.has_storage_folder {
-                "has a storage folder"
+                zn_i18n::t(zn_i18n::MsgId::StateZoteroLocalHasStorage).to_string()
             } else {
-                "no storage folder"
+                zn_i18n::t(zn_i18n::MsgId::StateZoteroLocalNoStorage).to_string()
             }
         )
     });
@@ -407,7 +413,7 @@ pub fn check_zotero_folder(dir: &str) -> ZoteroFolderCheck {
 fn friendly_error(raw: &str) -> String {
     let lower = raw.to_lowercase();
     if lower.contains("locked") || lower.contains("busy") {
-        "Zotero has its database locked. Close Zotero to let Zinc write changes into it.".to_owned()
+        zn_i18n::t(zn_i18n::MsgId::StateZoteroLocalLocked).to_string()
     } else {
         raw.strip_prefix("unsupported: ").unwrap_or(raw).to_owned()
     }
@@ -1102,8 +1108,8 @@ impl AppState {
     pub fn set_zotero_local_sync(&mut self, on: bool, cx: &mut Context<Self>) {
         if self.zotero_local_db_file().is_none() {
             self.toast(
-                "Open a saved library to sync with Zotero",
-                Some("The demo library has no file to keep in step with Zotero.".to_owned()),
+                zn_i18n::t(zn_i18n::MsgId::ToastOpenSavedLibSyncZotero).to_string(),
+                Some(zn_i18n::t(zn_i18n::MsgId::ToastDemoNoSyncFile).to_string().to_owned()),
                 ToastKind::Info,
                 cx,
             );
@@ -1129,7 +1135,7 @@ impl AppState {
         };
         if let Err(e) = saved {
             self.toast(
-                "Could not change the Zotero sync setting",
+                zn_i18n::t(zn_i18n::MsgId::ToastChangeZoteroSyncErr).to_string(),
                 Some(e.to_string()),
                 ToastKind::Error,
                 cx,
@@ -1149,7 +1155,7 @@ impl AppState {
                     .to_owned();
             }
             self.toast(
-                "Syncing with Zotero on this computer",
+                zn_i18n::t(zn_i18n::MsgId::ToastSyncingZoteroLocal).to_string(),
                 Some(note),
                 ToastKind::Info,
                 cx,
@@ -1164,7 +1170,7 @@ impl AppState {
                 self.sync_status = SyncState::Idle;
             }
             self.toast(
-                "Stopped syncing with Zotero on this computer",
+                zn_i18n::t(zn_i18n::MsgId::ToastStoppedZoteroLocal).to_string(),
                 None,
                 ToastKind::Info,
                 cx,
@@ -1177,7 +1183,7 @@ impl AppState {
     pub fn set_zotero_local_write(&mut self, on: bool, cx: &mut Context<Self>) {
         let Some(worker) = self.zotero_local.worker.as_ref() else {
             self.toast(
-                "Turn on syncing with Zotero first",
+                zn_i18n::t(zn_i18n::MsgId::ToastTurnOnZoteroSyncFirst).to_string(),
                 None,
                 ToastKind::Info,
                 cx,
@@ -1215,7 +1221,7 @@ impl AppState {
         };
         if let Err(e) = done {
             self.toast(
-                "Could not dismiss the conflict",
+                zn_i18n::t(zn_i18n::MsgId::ToastDismissConflictErr).to_string(),
                 Some(e.to_string()),
                 ToastKind::Error,
                 cx,
@@ -1290,7 +1296,7 @@ impl AppState {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some(SharedString::from("Choose the Zotero data folder")),
+            prompt: Some(zn_ui_theme::tr(zn_i18n::MsgId::StatePromptChooseZoteroFolder)),
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let chosen = match rx.await {
@@ -1316,8 +1322,8 @@ impl AppState {
             && !Path::new(d).join("zotero.sqlite").exists()
         {
             self.toast(
-                "That folder has no Zotero library",
-                Some(format!("There is no zotero.sqlite in {d}.")),
+                zn_i18n::t(zn_i18n::MsgId::ToastFolderNoZoteroLib).to_string(),
+                Some(zn_i18n::tf(zn_i18n::MsgId::ToastNoZoteroSqliteIn, &[("dir", zn_i18n::Arg::Ltr(&d))])),
                 ToastKind::Error,
                 cx,
             );
@@ -1332,7 +1338,7 @@ impl AppState {
         );
         if let Err(e) = saved {
             self.toast(
-                "Could not save the Zotero folder",
+                zn_i18n::t(zn_i18n::MsgId::ToastSaveZoteroFolderErr).to_string(),
                 Some(e.to_string()),
                 ToastKind::Error,
                 cx,
@@ -1409,7 +1415,7 @@ impl AppState {
             return;
         }
         if let Err(e) = set_sync_mode(&*self.db, SyncModeName::ZoteroOrg) {
-            self.toast("Could not change the sync setting", Some(e.to_string()), ToastKind::Error, cx);
+            self.toast(zn_i18n::t(zn_i18n::MsgId::ToastChangeSyncSettingErr).to_string(), Some(e.to_string()), ToastKind::Error, cx);
             return;
         }
         self.sync_with_zotero_org(cx);
@@ -1439,7 +1445,7 @@ impl AppState {
             if self.zotero_local.error_shown.as_deref() != Some(fatal.as_str()) {
                 self.zotero_local.error_shown = Some(fatal.clone());
                 self.toast(
-                    "Syncing with Zotero stopped",
+                    zn_i18n::t(zn_i18n::MsgId::ToastZoteroLocalStopped).to_string(),
                     Some(fatal),
                     ToastKind::Error,
                     cx,
@@ -1475,7 +1481,7 @@ impl AppState {
         } else if let Some(err) = &status.last_error {
             SyncState::Error(err.clone())
         } else {
-            SyncState::Synced("Zotero library is up to date".to_owned())
+            SyncState::Synced(zn_i18n::t(zn_i18n::MsgId::StateZoteroLocalUpToDate).to_string())
         };
         self.show_zotero_local_state(shown, had_problem);
 
@@ -1485,7 +1491,7 @@ impl AppState {
                 if self.zotero_local.error_shown.as_deref() != Some(err.as_str()) {
                     self.zotero_local.error_shown = Some(err.clone());
                     self.toast(
-                        "Syncing with Zotero ran into a problem",
+                        zn_i18n::t(zn_i18n::MsgId::ToastZoteroLocalProblem).to_string(),
                         Some(err.clone()),
                         ToastKind::Error,
                         cx,
@@ -1502,20 +1508,23 @@ impl AppState {
             if status.last_error.is_none() {
                 let (title, note) = match (status.state, status.write_enabled, status.pending) {
                     (ZoteroLocalState::Running, true, n) if n > 0 => (
-                        "Zotero library read",
+                        "Zotero library read".to_owned(),
                         Some(format!(
                             "{} wait until you close Zotero.",
                             plural(n, "change")
                         )),
                     ),
                     (_, _, n) if n > 0 && !status.write_enabled => (
-                        "Zotero library read",
+                        "Zotero library read".to_owned(),
                         Some(format!(
                             "{} here are not written into Zotero (writing is off).",
                             plural(n, "change")
                         )),
                     ),
-                    _ => ("Zotero library is up to date", None),
+                    _ => (
+                        zn_i18n::t(zn_i18n::MsgId::StateZoteroLocalUpToDate).to_string(),
+                        None,
+                    ),
                 };
                 self.toast(title, note, ToastKind::Success, cx);
             }
@@ -1546,7 +1555,7 @@ impl AppState {
                 format!("{sentence}.")
             };
             self.toast(
-                "Synced with Zotero",
+                zn_i18n::t(zn_i18n::MsgId::ToastSyncedWithZotero).to_string(),
                 Some(detail),
                 ToastKind::Success,
                 cx,

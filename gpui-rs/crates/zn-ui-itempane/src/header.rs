@@ -11,11 +11,12 @@ use gpui::{
     StyledText, Task, Window, canvas, div, fill, img, point, prelude::*, px, size,
 };
 use web_time::Instant;
+use zn_i18n::MsgId;
 use zn_ui_state::{AttachmentKind, ItemDetail, ItemSection, MenuAction, PopupMenuItem};
 use zn_ui_theme::bidi::{bidi_isolate, field_direction, Dir};
 use zn_ui_theme::{
-    ScrollEdges, ScrollInertia, ThemeTokens, glow_layer, icon, inertia_listener, item_type_icon,
-    item_type_label, mix_hsla, with_alpha,
+    LogicalStyled, ScrollEdges, ScrollInertia, ThemeTokens, glow_layer, icon, inertia_listener,
+    item_type_icon, localized_item_type_label, mix_hsla, tr, with_alpha,
 };
 
 use crate::pdf_pages::{PdfPages, render_pages};
@@ -26,7 +27,7 @@ use crate::previews::{
 use crate::sections::pane_pad_x;
 use crate::util::{
     container_venue, data_str, has_pdf_attachment, header_authors, primary_attachment,
-    reader_button_icon, reader_button_label, venue_rest_parts, MAX_HEADER_AUTHORS,
+    reader_button_icon, venue_rest_parts, MAX_HEADER_AUTHORS,
 };
 use crate::ItemPaneView;
 
@@ -47,7 +48,7 @@ pub fn item_copy_menu_items(detail: &ItemDetail) -> Vec<PopupMenuItem> {
         return Vec::new();
     }
     let mut out = vec![PopupMenuItem::Action {
-        label: "Duplicate Item".into(),
+        label: tr(MsgId::ItemMenuDuplicateItem).to_string(),
         icon: Some("copy".into()),
         shortcut: None,
         checked: false,
@@ -57,7 +58,7 @@ pub fn item_copy_menu_items(detail: &ItemDetail) -> Vec<PopupMenuItem> {
     }];
     if matches!(item_type, "attachment" | "note") {
         out.push(PopupMenuItem::Action {
-            label: "Create Parent Item…".into(),
+            label: tr(MsgId::ItemMenuCreateParentItem).to_string(),
             icon: Some("corner-left-up".into()),
             shortcut: None,
             checked: false,
@@ -89,7 +90,7 @@ pub(crate) fn note_more_button(
         .bg(theme.background)
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
-        .tooltip(text_tooltip("More actions"))
+        .tooltip(text_tooltip(tr(MsgId::ItemPaneMoreActions)))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, ev: &MouseDownEvent, _window: &mut Window, cx| {
@@ -154,7 +155,7 @@ pub fn render_header(
     let item_key = data_str(detail, "key").to_owned();
     let item_type = data_str(detail, "itemType");
     let type_icon = item_type_icon(item_type);
-    let type_label = item_type_label(item_type).to_uppercase();
+    let type_label = localized_item_type_label(item_type).to_uppercase();
 
     let title = data_str(detail, "title").to_owned();
     let doi = data_str(detail, "DOI").trim().to_owned();
@@ -305,7 +306,7 @@ pub fn render_header(
                                     .text_size(px(11.5 * theme.scale))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.primary_foreground)
-                                    .child("Save"),
+                                    .child(tr(MsgId::CommonSave)),
                             ),
                     )
                     .child(
@@ -331,7 +332,7 @@ pub fn render_header(
                                 div()
                                     .text_size(px(11.5 * theme.scale))
                                     .text_color(theme.muted_foreground)
-                                    .child("Cancel"),
+                                    .child(tr(MsgId::CommonCancel)),
                             ),
                     ),
             )
@@ -341,7 +342,7 @@ pub fn render_header(
         let title_dir = field_direction("title", None, item_lang).resolve(&title);
         let title_is_rtl = !title.is_empty() && title_dir == Dir::Rtl;
         let display_title = if title.is_empty() {
-            "Untitled".to_owned()
+            tr(MsgId::ItemPaneUntitled).to_string()
         } else if title_is_rtl {
             bidi_isolate(&title, Dir::Rtl)
         } else {
@@ -413,16 +414,23 @@ pub fn render_header(
 
         let more_pill = if extra > 0 {
             let pill_label = if header_expanded {
-                "Show fewer".to_owned()
+                tr(MsgId::ItemPaneShowFewer).to_string()
             } else {
-                format!("+{extra} more")
+                zn_ui_theme::tf(
+                    MsgId::ListPlusMore,
+                    &[("count", zn_i18n::Arg::Int(extra as i64))],
+                )
+                .to_string()
             };
             let tooltip_text = if header_expanded {
-                "Show fewer authors".to_owned()
-            } else if extra == 1 {
-                "1 more author".to_owned()
+                tr(MsgId::ItemPaneShowFewerAuthors).to_string()
             } else {
-                format!("{extra} more authors")
+                zn_ui_theme::tp(
+                    MsgId::ItemPaneMoreAuthors,
+                    extra as i64,
+                    &[("count", zn_i18n::Arg::Int(extra as i64))],
+                )
+                .to_string()
             };
             *view.rendered_header_more_label.borrow_mut() = Some(pill_label.clone());
             let hover_bg = theme.primary_tint;
@@ -569,14 +577,14 @@ pub fn render_header(
     let row_gap = if very_narrow { 5.0 } else { 6.0 };
 
     let open_reader_btn = reader_att.map(|att| {
-        let label = reader_button_label(&att);
+        let label = crate::util::reader_button_label_tr(&att);
         let att_key = att.key.clone();
         let tab_title = if !title.is_empty() {
             title.clone()
         } else if !att.title.is_empty() {
             att.title.clone()
         } else {
-            "Reader".to_owned()
+            tr(MsgId::SettingsSecReader).to_string()
         };
         let parent_key = item_key.clone();
         let hover_bg = with_alpha(theme.primary, 0.92);
@@ -617,7 +625,7 @@ pub fn render_header(
         let hover_bg = theme.muted;
         div()
             .id("ip-action-cite")
-            .flex()
+            .flex_row_dir(theme.dir)
             .flex_none()
             .h(px(theme.fixed_height(30.)))
             .items_center()
@@ -642,7 +650,7 @@ pub fn render_header(
                     .text_size(px(12. * theme.scale))
                     .text_color(theme.foreground)
                     .whitespace_nowrap()
-                    .child("Cite"),
+                    .child(tr(MsgId::A11yCite)),
             )
     };
 
@@ -652,7 +660,7 @@ pub fn render_header(
 
         div()
             .id("ip-action-locate")
-            .flex()
+            .flex_row_dir(theme.dir)
             .flex_none()
             .h(px(theme.fixed_height(30.)))
             .items_center()
@@ -687,7 +695,7 @@ pub fn render_header(
                     .text_size(px(12. * theme.scale))
                     .text_color(theme.foreground)
                     .whitespace_nowrap()
-                    .child("Locate"),
+                    .child(tr(MsgId::ItemMenuLocate)),
             )
             .child(icon("chevron-down", 11., theme.muted_foreground))
     };
@@ -697,7 +705,7 @@ pub fn render_header(
         let hover_bg = theme.primary_tint;
         div()
             .id("ip-action-find-fulltext")
-            .flex()
+            .flex_row_dir(theme.dir)
             .flex_none()
             .h(px(theme.fixed_height(30.)))
             .items_center()
@@ -722,7 +730,7 @@ pub fn render_header(
                     .text_size(px(12. * theme.scale))
                     .text_color(theme.primary_deep)
                     .whitespace_nowrap()
-                    .child("Find full text"),
+                    .child(tr(MsgId::ItemMenuFindFullText)),
             )
     });
 
@@ -745,7 +753,7 @@ pub fn render_header(
             .bg(theme.background)
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
-            .tooltip(text_tooltip("More actions"))
+            .tooltip(text_tooltip(tr(MsgId::ItemPaneMoreActions)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, _window: &mut Window, cx| {
@@ -753,7 +761,7 @@ pub fn render_header(
                     let mut menu_items = Vec::new();
                     if is_retrievable_pdf {
                         menu_items.push(PopupMenuItem::Action {
-                            label: "Retrieve Metadata for PDF".into(),
+                            label: tr(MsgId::ItemMenuRetrieveMetadata).to_string(),
                             icon: Some("wand-sparkles".into()),
                             shortcut: None,
                             checked: false,
@@ -764,7 +772,7 @@ pub fn render_header(
                         menu_items.push(PopupMenuItem::Separator);
                     } else if let Some(ref att_key) = sparse_parent_pdf {
                         menu_items.push(PopupMenuItem::Action {
-                            label: "Retrieve Metadata from PDF".into(),
+                            label: tr(MsgId::ItemMenuRetrieveMetadataFromPdf).to_string(),
                             icon: Some("wand-sparkles".into()),
                             shortcut: None,
                             checked: false,
@@ -779,7 +787,7 @@ pub fn render_header(
                     }
                     menu_items.extend([
                         PopupMenuItem::Action {
-                            label: "Copy Bibliography".into(),
+                            label: tr(MsgId::ItemMenuCopyBibliography).to_string(),
                             icon: Some("list".into()),
                             shortcut: None,
                             checked: false,
@@ -788,7 +796,7 @@ pub fn render_header(
                             action: MenuAction::CopyBibliography(more_key.clone()),
                         },
                         PopupMenuItem::Action {
-                            label: "Copy DOI".into(),
+                            label: tr(MsgId::ItemMenuCopyDoi).to_string(),
                             icon: Some("copy".into()),
                             shortcut: None,
                             checked: false,
@@ -797,7 +805,7 @@ pub fn render_header(
                             action: MenuAction::CopyDoi(more_doi.clone()),
                         },
                         PopupMenuItem::Action {
-                            label: "Find Full Text".into(),
+                            label: tr(MsgId::ItemPaneFindFullText).to_string(),
                             icon: Some("file-search".into()),
                             shortcut: None,
                             checked: false,
@@ -808,7 +816,7 @@ pub fn render_header(
                     ]);
                     #[cfg(not(target_arch = "wasm32"))]
                     menu_items.push(PopupMenuItem::Action {
-                        label: "Find Reference Updates…".into(),
+                        label: tr(MsgId::MenuFindReferenceUpdates).to_string(),
                         icon: Some("refresh-cw".into()),
                         shortcut: None,
                         checked: false,
@@ -823,7 +831,7 @@ pub fn render_header(
                     #[cfg(not(target_arch = "wasm32"))]
                     if this.state.read(cx).can_find_pdf_via_library(&more_key) {
                         menu_items.push(PopupMenuItem::Action {
-                            label: "Find PDF via library sign-in".into(),
+                            label: tr(MsgId::ItemMenuFindPdfViaLibrary).to_string(),
                             icon: Some("shield".into()),
                             shortcut: None,
                             checked: false,
@@ -836,9 +844,9 @@ pub fn render_header(
                         PopupMenuItem::Separator,
                         PopupMenuItem::Action {
                             label: if is_starred {
-                                "Remove Star".into()
+                                tr(MsgId::ItemMenuRemoveStar).to_string()
                             } else {
-                                "Star Item".into()
+                                tr(MsgId::ItemMenuStarItem).to_string()
                             },
                             icon: Some("star".into()),
                             shortcut: None,
@@ -849,7 +857,7 @@ pub fn render_header(
                         },
                         PopupMenuItem::Separator,
                         PopupMenuItem::Action {
-                            label: "Move to Trash".into(),
+                            label: tr(MsgId::ItemMenuMoveToTrash).to_string(),
                             icon: Some("trash-2".into()),
                             shortcut: None,
                             checked: false,
@@ -877,9 +885,8 @@ pub fn render_header(
         .flex_none()
         .w_full()
         .min_w_0()
-        .flex()
+        .flex_row_dir(theme.dir)
         .flex_wrap()
-        .flex_row()
         .items_center()
         .gap(px(row_gap))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -894,7 +901,7 @@ pub fn render_header(
     if let Some(find_btn) = find_fulltext_btn {
         actions_row = actions_row.child(locate_btn).child(
             div()
-                .flex()
+                .flex_row_dir(theme.dir)
                 .flex_1()
                 .min_w_0()
                 .items_center()
@@ -906,7 +913,7 @@ pub fn render_header(
     } else {
         actions_row = actions_row.child(
             div()
-                .flex()
+                .flex_row_dir(theme.dir)
                 .flex_1()
                 .min_w_0()
                 .items_center()
@@ -1077,8 +1084,12 @@ pub(crate) fn is_double_click(ev: &gpui::ClickEvent) -> bool {
 }
 
 /// The icon and the tip of the button that switches a preview with `columns` pages in a row.
-pub(crate) fn two_pages_button(columns: usize) -> (&'static str, &'static str) {
-    if columns > 1 { ("file", "Show one page") } else { ("columns-2", "Show two pages side by side") }
+pub(crate) fn two_pages_button(columns: usize) -> (&'static str, SharedString) {
+    if columns > 1 {
+        ("file", tr(MsgId::ItemPaneShowOnePage))
+    } else {
+        ("columns-2", tr(MsgId::ItemPaneShowTwoPages))
+    }
 }
 
 /// "3 / 9" for one page, "3–4 / 9" for two.
@@ -1150,7 +1161,7 @@ pub(crate) fn page_arrows(
                         .items_center()
                         .justify_center()
                         .rounded_full()
-                        .tooltip(text_tooltip("Previous page"))
+                        .tooltip(text_tooltip(tr(MsgId::ItemPanePreviousPage)))
                         .when(can_prev, |d| {
                             d.cursor_pointer().hover(move |s| s.bg(hover_bg))
                         })
@@ -1181,7 +1192,7 @@ pub(crate) fn page_arrows(
                         .items_center()
                         .justify_center()
                         .rounded_full()
-                        .tooltip(text_tooltip("Next page"))
+                        .tooltip(text_tooltip(tr(MsgId::ItemPaneNextPage)))
                         .when(can_next, |d| {
                             d.cursor_pointer().hover(move |s| s.bg(hover_bg))
                         })
@@ -1279,7 +1290,7 @@ fn render_header_preview_stage(
                 } else if !att.title.trim().is_empty() {
                     att.title.clone()
                 } else {
-                    "Reader".to_owned()
+                    tr(MsgId::SettingsSecReader).to_string()
                 };
                 let parent_key = item_key.to_owned();
                 let expanded = view.header_preview_expanded;
@@ -1387,7 +1398,7 @@ fn render_header_preview_stage(
                                 .shadow(theme.sm_shadow())
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(expand_hover))
-                                .tooltip(text_tooltip("Fit height to page"))
+                                .tooltip(text_tooltip(tr(MsgId::ItemPaneFitHeightToPage)))
                                 .on_click(cx.listener(|this, _ev, _window, cx| {
                                     cx.stop_propagation();
                                     this.fit_height_to_page(cx);
@@ -1442,9 +1453,9 @@ fn render_header_preview_stage(
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(expand_hover))
                                     .tooltip(text_tooltip(if expanded {
-                                        "Collapse preview"
+                                        tr(MsgId::ItemPaneCollapsePreview)
                                     } else {
-                                        "Expand preview"
+                                        tr(MsgId::ItemPaneExpandPreview)
                                     }))
                                     .on_click(cx.listener(|this, _ev, _window, cx| {
                                         cx.stop_propagation();
@@ -1540,7 +1551,7 @@ fn render_header_preview_stage(
                                         div()
                                             .text_size(px(10.5 * theme.scale))
                                             .text_color(theme.muted_foreground)
-                                            .child("Loading PDF preview…"),
+                                            .child(tr(MsgId::ItemPaneLoadingPdfPreview)),
                                     ),
                             ),
                         );
@@ -1551,7 +1562,7 @@ fn render_header_preview_stage(
                         let open_title = tab_title.clone();
                         let open_parent = parent_key.clone();
                         let subtitle = if matches!(state, PreviewState::Missing) {
-                            "File not found on disk".to_owned()
+                            tr(MsgId::ItemPaneFileNotFound).to_string()
                         } else {
                             att.title.clone()
                         };
@@ -1576,7 +1587,7 @@ fn render_header_preview_stage(
                                     .p(px(8.))
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(hover_bg))
-                                    .tooltip(text_tooltip("Double-click to open"))
+                                    .tooltip(text_tooltip(tr(MsgId::ItemPaneDoubleClickToOpen)))
                                     .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
                                         cx.stop_propagation();
                                         if !is_double_click(ev) {
@@ -1641,7 +1652,7 @@ fn render_header_preview_stage(
                                 .py(px(9.))
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(hover_bg))
-                                .tooltip(text_tooltip("Double-click to open"))
+                                .tooltip(text_tooltip(tr(MsgId::ItemPaneDoubleClickToOpen)))
                                 .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
                                     cx.stop_propagation();
                                     if !is_double_click(ev) {
@@ -1680,7 +1691,7 @@ fn render_header_preview_stage(
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(theme.foreground)
                                                 .truncate()
-                                                .child("PDF Attachment"),
+                                                .child(tr(MsgId::ListPdfAttachment)),
                                         )
                                         .child(
                                             div()
@@ -1815,7 +1826,7 @@ fn render_header_preview_stage(
                 );
                 let domain_label = host_opt
                     .clone()
-                    .unwrap_or_else(|| "Saved web page".to_owned());
+                    .unwrap_or_else(|| tr(MsgId::ItemPaneSavedWebPage).to_string());
                 let excerpt = {
                     let abs = data_str(detail, "abstractNote").trim();
                     if !abs.is_empty() {
@@ -1851,7 +1862,7 @@ fn render_header_preview_stage(
                         .bg(theme.muted)
                         .p(px(8.))
                         .cursor_pointer()
-                        .tooltip(text_tooltip("Double-click to open the snapshot"))
+                        .tooltip(text_tooltip(tr(MsgId::ItemPaneDoubleClickSnapshot)))
                         .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
                             cx.stop_propagation();
                             if !is_double_click(ev) {
@@ -1906,7 +1917,7 @@ fn render_header_preview_stage(
                                                 .text_size(px(10. * theme.scale))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(theme.primary_deep)
-                                                .child("Snapshot"),
+                                                .child(tr(MsgId::ListSnapshot)),
                                         ),
                                 )
                                 // Mini page preview body
@@ -1973,7 +1984,7 @@ fn render_header_preview_stage(
     };
     let domain_label = host_opt.unwrap_or_else(|| {
         if url_opt.is_some() {
-            "Web link".to_owned()
+            tr(MsgId::ItemPaneWebLink).to_string()
         } else {
             "doi.org".to_owned()
         }
@@ -2018,7 +2029,10 @@ fn render_header_preview_stage(
             .py(px(8.))
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
-            .tooltip(text_tooltip(format!("Double-click to open {domain_label}")))
+            .tooltip(text_tooltip(zn_ui_theme::tf(
+                MsgId::ItemPaneDoubleClickOpenDomain,
+                &[("domain", zn_i18n::Arg::Ltr(&domain_label))],
+            )))
             .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
                 cx.stop_propagation();
                 if !is_double_click(ev) {
@@ -2572,9 +2586,30 @@ pub fn render_section_tabs(
         .filter_map(|s| SECTIONS.iter().copied().find(|(id, _, _)| *id == s.id()))
         .collect();
 
+    let tab_display_label = |id: &str, default_en: &'static str| -> SharedString {
+        if zn_i18n::is_english() {
+            return SharedString::from(default_en);
+        }
+        match id {
+            "info" => tr(MsgId::ItemPaneSecInfo),
+            "abstract" => tr(MsgId::ItemPaneSecAbstract),
+            "notes" => tr(MsgId::ItemPaneSecNotes),
+            "attachments" => tr(MsgId::ItemPaneSecAttachments),
+            "collections" => tr(MsgId::ItemPaneSecLibrariesCollections),
+            "tags" => tr(MsgId::ItemPaneSecTags),
+            "related" => tr(MsgId::ItemPaneSecRelated),
+            _ => SharedString::from(default_en),
+        }
+    };
+
     *view.rendered_tab_labels.borrow_mut() = visible_tabs
         .iter()
-        .map(|&(id, label, _)| (id.to_owned(), show_labels.then(|| label.to_owned())))
+        .map(|&(id, label, _)| {
+            (
+                id.to_owned(),
+                show_labels.then(|| tab_display_label(id, label).to_string()),
+            )
+        })
         .collect();
 
     let hover_fg = theme.foreground;
@@ -2583,7 +2618,7 @@ pub fn render_section_tabs(
     div()
         .id("ip-section-tabs")
         .debug_selector(|| "ip-section-tabs".into())
-        .flex()
+        .flex_row_dir(theme.dir)
         .flex_none()
         .w_full()
         .h(px(40.))
@@ -2597,6 +2632,7 @@ pub fn render_section_tabs(
             let active = active_section == id;
             let cnt = count_for(id);
             let has_count = !matches!(id, "info" | "abstract");
+            let disp_label = tab_display_label(id, label);
             let border_color = if active {
                 theme.primary
             } else {
@@ -2608,16 +2644,16 @@ pub fn render_section_tabs(
                 theme.muted_foreground
             };
             let tooltip_text = if cnt > 0 {
-                format!("{label} ({cnt})")
+                format!("{disp_label} ({cnt})")
             } else {
-                label.to_owned()
+                disp_label.to_string()
             };
 
             div()
                 .id(SharedString::from(format!("ip-tab-{id}")))
                 .debug_selector(move || format!("ip-tab-{id}"))
                 .relative()
-                .flex()
+                .flex_row_dir(theme.dir)
                 .h(px(40.))
                 .items_center()
                 .justify_center()
@@ -2650,7 +2686,7 @@ pub fn render_section_tabs(
                             })
                             .text_color(fg)
                             .whitespace_nowrap()
-                            .child(label),
+                            .child(disp_label),
                     )
                 })
                 // A number never moves the icons: it is drawn to the right of its icon, or has a place of its own after the label.

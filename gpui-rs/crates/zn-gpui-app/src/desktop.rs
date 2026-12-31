@@ -20,12 +20,14 @@ use zn_ui_state::{
     ActiveDialog, AppState, MenuAction, ToastKind, ViewMode,
     window_frame::{LaunchRequest, window_frame_disabled},
 };
+use zn_i18n::MsgId;
 use zn_ui_theme::{
     ThemeMode, ZincAssets, bind_text_input_keys, platform, register_initial_bundled_fonts,
     telemetry,
     text_input::{
         Copy as TextCopy, Cut as TextCut, Paste as TextPaste, SelectAll as TextSelectAll,
     },
+    tr,
 };
 #[cfg(all(debug_assertions, feature = "hot-reload"))]
 use zn_ui_theme::register_hot_reload_handler;
@@ -54,56 +56,56 @@ actions!(
 pub(crate) fn build_app_menus() -> Vec<Menu> {
     vec![
         Menu::new("Zinc").items(vec![
-            MenuItem::action("Settings…", OpenSettings),
+            MenuItem::action(tr(MsgId::MenuSettingsEllipsis), OpenSettings),
             MenuItem::separator(),
-            MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::os_submenu(tr(MsgId::MenuServices), SystemMenuType::Services),
             MenuItem::separator(),
-            MenuItem::action("Hide Zinc", HideApp),
-            MenuItem::action("Hide Others", HideOtherApps),
-            MenuItem::action("Show All", ShowAllApps),
+            MenuItem::action(tr(MsgId::MenuHideZinc), HideApp),
+            MenuItem::action(tr(MsgId::MenuHideOthers), HideOtherApps),
+            MenuItem::action(tr(MsgId::MenuShowAll), ShowAllApps),
             MenuItem::separator(),
-            MenuItem::action("Quit Zinc", Quit),
+            MenuItem::action(tr(MsgId::MenuQuitZinc), Quit),
         ]),
-        Menu::new("File").items(vec![
-            MenuItem::action("New Item…", NewItem),
-            MenuItem::action("Add Item by Identifier…", AddByIdentifier),
-            MenuItem::action("New Collection…", NewCollection),
+        Menu::new(tr(MsgId::MenuFile)).items(vec![
+            MenuItem::action(tr(MsgId::MenuNewItemEllipsis), NewItem),
+            MenuItem::action(tr(MsgId::MenuAddByIdentifier), AddByIdentifier),
+            MenuItem::action(tr(MsgId::MenuNewCollection), NewCollection),
             MenuItem::separator(),
-            MenuItem::action("Import…", ImportLibrary),
-            MenuItem::action("Open .bib File…", OpenBibFile),
-            MenuItem::action("Export Library…", ExportLibrary),
+            MenuItem::action(tr(MsgId::MenuImportShort), ImportLibrary),
+            MenuItem::action(tr(MsgId::MenuOpenBibFile), OpenBibFile),
+            MenuItem::action(tr(MsgId::MenuExportLibrary), ExportLibrary),
             MenuItem::separator(),
-            MenuItem::action("Sync Now", SyncNow),
+            MenuItem::action(tr(MsgId::MenuSyncNow), SyncNow),
             MenuItem::separator(),
-            MenuItem::action("Close Window", CloseActiveWindow),
+            MenuItem::action(tr(MsgId::MenuCloseWindow), CloseActiveWindow),
         ]),
-        Menu::new("Edit").items(vec![
-            MenuItem::os_action("Cut", TextCut, OsAction::Cut),
-            MenuItem::os_action("Copy", TextCopy, OsAction::Copy),
-            MenuItem::os_action("Paste", TextPaste, OsAction::Paste),
+        Menu::new(tr(MsgId::MenuEdit)).items(vec![
+            MenuItem::os_action(tr(MsgId::MenuCut), TextCut, OsAction::Cut),
+            MenuItem::os_action(tr(MsgId::MenuCopy), TextCopy, OsAction::Copy),
+            MenuItem::os_action(tr(MsgId::MenuPaste), TextPaste, OsAction::Paste),
             MenuItem::separator(),
-            MenuItem::os_action("Select All", TextSelectAll, OsAction::SelectAll),
+            MenuItem::os_action(tr(MsgId::MenuSelectAll), TextSelectAll, OsAction::SelectAll),
         ]),
-        Menu::new("View").items(vec![
-            MenuItem::action("Toggle Sidebar", ToggleSidebar),
-            MenuItem::action("Toggle Item Pane", ToggleItemPane),
-            MenuItem::action("Toggle Menu Bar", ToggleMenubar),
+        Menu::new(tr(MsgId::MenuView)).items(vec![
+            MenuItem::action(tr(MsgId::MenuToggleSidebar), ToggleSidebar),
+            MenuItem::action(tr(MsgId::MenuToggleItemPane), ToggleItemPane),
+            MenuItem::action(tr(MsgId::MenuToggleMenuBar), ToggleMenubar),
             MenuItem::separator(),
-            MenuItem::action("Customize Layout", ToggleLayoutEdit),
+            MenuItem::action(tr(MsgId::MenuCustomizeLayout), ToggleLayoutEdit),
         ]),
-        Menu::new("Tools").items(vec![
-            MenuItem::action("Sync Status…", OpenSyncStatus),
-            MenuItem::action("Merge Duplicates…", OpenDuplicates),
+        Menu::new(tr(MsgId::MenuTools)).items(vec![
+            MenuItem::action(tr(MsgId::MenuSyncStatus), OpenSyncStatus),
+            MenuItem::action(tr(MsgId::MenuMergeDuplicates), OpenDuplicates),
             MenuItem::separator(),
-            MenuItem::action("Plugins…", OpenPluginManager),
+            MenuItem::action(tr(MsgId::MenuPluginsEllipsis), OpenPluginManager),
         ]),
-        Menu::new("Window").items(vec![
-            MenuItem::action("Minimize", MinimizeActiveWindow),
-            MenuItem::action("Zoom", ZoomActiveWindow),
+        Menu::new(tr(MsgId::MenuWindow)).items(vec![
+            MenuItem::action(tr(MsgId::MenuMinimize), MinimizeActiveWindow),
+            MenuItem::action(tr(MsgId::MenuZoom), ZoomActiveWindow),
         ]),
-        Menu::new("Help").items(vec![
-            MenuItem::action("Keyboard Shortcuts", OpenShortcutHelp),
-            MenuItem::action("What's New…", OpenWhatsNew),
+        Menu::new(tr(MsgId::MenuHelp)).items(vec![
+            MenuItem::action(tr(MsgId::MenuKeyboardShortcuts), OpenShortcutHelp),
+            MenuItem::action(tr(MsgId::MenuWhatsNew), OpenWhatsNew),
         ]),
     ]
 }
@@ -1693,7 +1695,7 @@ fn open_library_state(
             let state = AppState::open_fast(Some(":memory:".to_owned()), false)
                 .expect("failed to initialize Zinc library state");
             let error = StartupError {
-                title: "Zinc could not open your library",
+                title: zn_i18n::MsgId::AppDesktopOpenError.english(),
                 path: shown,
                 reason: format!("{err:#}"),
                 offer_backup: true,
@@ -1716,8 +1718,8 @@ fn follow_library_claim(
             Ok(true) => {}
             Ok(false) => state.update(cx, |st, cx| {
                 st.toast(
-                    "This library is open in another Zinc window",
-                    Some("Changes made in one can undo the other's. Close one of them.".into()),
+                    zn_i18n::t(zn_i18n::MsgId::AppDesktopAnotherWindowToast).as_ref(),
+                    Some(zn_i18n::t(zn_i18n::MsgId::AppDesktopAnotherWindowDetail).to_string()),
                     ToastKind::Error,
                     cx,
                 );
@@ -2148,6 +2150,16 @@ fn load_initial_upgrade_theme(
         .and_then(|path| std::fs::read_to_string(path).ok())
         .and_then(|raw| serde_json::from_str::<zn_ui_state::PersistedPrefs>(&raw).ok())
         .unwrap_or_default();
+    if prefs.ui_locale.is_some() {
+        if let Some(dir) = zn_wasm_runtime::plugins::default_user_plugins_dir() {
+            if dir.is_dir() {
+                let _ = zn_wasm_runtime::plugins::load_enabled_language_packs_from_dir(&dir);
+            }
+        }
+    }
+    // Keeps prompt and upgrade windows in English when no language was explicitly chosen, while
+    // respecting an explicit saved choice (`"system"` or a locale tag).
+    zn_i18n::init_from_os(prefs.ui_locale.as_deref());
     let mode = mode_override.unwrap_or(prefs.theme_mode);
     let appearance = zn_ui_theme::ThemeAppearance {
         base_palette: prefs.base_palette,
@@ -2181,14 +2193,17 @@ fn apply_launch_state_overrides(
     bib_open_error: Option<(PathBuf, String)>,
     cx: &mut gpui::Context<AppState>,
 ) {
+    // Initialise UI language from saved preference or OS language list.
+    st.init_ui_locale_from_os(cx);
     // Nothing added to the stand-in state would survive, so nothing may be added.
     if startup_error.is_some() {
         st.library_read_only = true;
-        st.library_read_only_reason = Some("No library is open.".to_owned());
+        st.library_read_only_reason =
+            Some(zn_i18n::t(zn_i18n::MsgId::AppDesktopNoLibraryOpen).to_string());
     }
     if let Some((bib_path, err)) = bib_open_error {
         st.toast(
-            "Could not open .bib file",
+            zn_ui_theme::tr(zn_i18n::MsgId::AppDesktopOpenBibErr),
             Some(format!("{}: {err}", bib_path.display())),
             ToastKind::Error,
             cx,
@@ -2523,13 +2538,19 @@ fn finish_startup_with_state(
                                             .and_then(serde_json::Value::as_bool)
                                             .unwrap_or(false);
                                         let _ = dialog_win.update(cx, |view, win, cx| {
-                                            let (title, w, h) =
+                                            let (_, w, h) =
                                                 zn_ui_chrome::integration_dialog_window_spec(
                                                     &pending.kind,
                                                     editing_existing,
                                                     is_note,
                                                 );
-                                            win.set_window_title(title);
+                                            let title =
+                                                zn_ui_chrome::integration_dialog_window_title(
+                                                    &pending.kind,
+                                                    editing_existing,
+                                                    is_note,
+                                                );
+                                            win.set_window_title(title.as_ref());
                                             if kind_changed || pending.kind == "citation" {
                                                 win.resize(size(px(w), px(h)));
                                             }
@@ -2926,8 +2947,8 @@ fn finish_startup_with_state(
             if !launch.demo && had_prev_crash {
                 app_state.update(cx, |st, cx| {
                     st.toast(
-                        "Zinc closed unexpectedly last time",
-                        Some("Open Help → Diagnostic Report to view the saved log.".into()),
+                        zn_ui_theme::tr(zn_i18n::MsgId::AppDesktopPrevCrashTitle),
+                        Some(zn_i18n::t(zn_i18n::MsgId::AppDesktopPrevCrashDesc).to_string()),
                         ToastKind::Info,
                         cx,
                     );
@@ -3202,11 +3223,10 @@ pub fn run(first_picture_drawn: Option<extern "C" fn()>) {
                     Ok(Claim::NotResponding) if launch.tray => return,
                     Ok(Claim::NotResponding) => {
                         already_open = Some(StartupError {
-                            title: "Zinc is already open with this library",
+                            title: zn_i18n::MsgId::AppDesktopAlreadyOpen.english(),
                             path: library.to_owned(),
-                            reason: "It did not answer. Close it (check the system tray), then \
-                                     start Zinc again."
-                                .to_owned(),
+                            reason: zn_i18n::t(zn_i18n::MsgId::AppDesktopAlreadyOpenReason)
+                                .to_string(),
                             offer_backup: false,
                         });
                         instance = Some(Instance::new(dir));
@@ -3530,7 +3550,7 @@ fn upgrade_library_then_open(
                         let fallback = AppState::open_fast(Some(":memory:".to_owned()), false)
                             .expect("failed to initialize Zinc library state");
                         let error = StartupError {
-                            title: "Zinc could not open your library",
+                            title: zn_i18n::MsgId::AppDesktopOpenError.english(),
                             path: shown_path.clone(),
                             reason: format!("{err:#}"),
                             offer_backup: true,
@@ -3546,7 +3566,7 @@ fn upgrade_library_then_open(
                     let fallback = AppState::open_fast(Some(":memory:".to_owned()), false)
                         .expect("failed to initialize Zinc library state");
                     let error = StartupError {
-                        title: "Zinc could not open your library",
+                        title: zn_i18n::MsgId::AppDesktopOpenError.english(),
                         path: shown_path.clone(),
                         reason: err_msg,
                         offer_backup: true,

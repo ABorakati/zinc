@@ -385,7 +385,12 @@ pub(crate) fn open_note_link(state: &Entity<AppState>, url: &str, cx: &mut App) 
     match open_external_url_in_app(url, cx) {
         Ok(()) => {}
         Err(err) => state.update(cx, |s, cx| {
-            s.toast("Could not open link", Some(err), ToastKind::Error, cx);
+            s.toast(
+                zn_ui_theme::tr(zn_i18n::MsgId::NoteErrOpenLink),
+                Some(err),
+                ToastKind::Error,
+                cx,
+            );
         }),
     }
 }
@@ -417,7 +422,7 @@ pub(crate) fn open_cited_item(
         if fallback_copy_text.is_none() {
             state.update(cx, |s, cx| {
                 s.toast(
-                    "Cited item not found in this library",
+                    zn_ui_theme::tr(zn_i18n::MsgId::NoteErrCitedMissing),
                     None,
                     ToastKind::Info,
                     cx,
@@ -428,7 +433,7 @@ pub(crate) fn open_cited_item(
     } else if fallback_copy_text.is_none() {
         state.update(cx, |s, cx| {
             s.toast(
-                "This citation has no linked item",
+                zn_ui_theme::tr(zn_i18n::MsgId::NoteErrCitationNoItem),
                 None,
                 ToastKind::Info,
                 cx,
@@ -476,7 +481,7 @@ pub(crate) fn open_annotation_backlink(
                     .filter(|t| !t.is_empty())
                     .map(str::to_owned)
             })
-            .unwrap_or_else(|| "PDF Reader".to_owned());
+            .unwrap_or_else(|| zn_ui_theme::tr(zn_i18n::MsgId::ItemPanePdfReader).to_string());
 
         if let Some(ak) = resolved_att {
             if let Some(page) = page_index {
@@ -485,7 +490,7 @@ pub(crate) fn open_annotation_backlink(
             st.open_attachment_tab(&ak, &tab_title, parent_key, cx);
         } else {
             st.toast(
-                "No linked PDF attachment found",
+                zn_ui_theme::tr(zn_i18n::MsgId::NoteErrNoLinkedPdf),
                 None,
                 ToastKind::Info,
                 cx,
@@ -501,12 +506,25 @@ pub(crate) fn report_unsaved<T: 'static>(
     cx: &mut Context<T>,
 ) {
     let detail = if closing {
-        format!("{reason} Your latest changes to this note were not kept.")
+        zn_ui_theme::tf(
+            zn_i18n::MsgId::NoteSaveLostDetail,
+            &[("reason", zn_i18n::Arg::Text(reason))],
+        )
+        .to_string()
     } else {
-        format!("{reason} Your changes are still in the editor.")
+        zn_ui_theme::tf(
+            zn_i18n::MsgId::NoteSaveStillInEditor,
+            &[("reason", zn_i18n::Arg::Text(reason))],
+        )
+        .to_string()
     };
     state.update(cx, |s, cx| {
-        s.toast("Your note could not be saved", Some(detail), ToastKind::Error, cx);
+        s.toast(
+            zn_ui_theme::tr(zn_i18n::MsgId::NoteSaveErrTitle),
+            Some(detail),
+            ToastKind::Error,
+            cx,
+        );
     });
 }
 
@@ -531,12 +549,8 @@ fn write_note<T: 'static>(
             Ok(copy) => {
                 state.update(cx, |s, cx| {
                     s.toast(
-                        "This note was changed somewhere else",
-                        Some(
-                            "Your edits were saved as a separate note next to it, so both \
-                             versions are kept."
-                                .to_owned(),
-                        ),
+                        zn_ui_theme::tr(zn_i18n::MsgId::NoteChangedElsewhere),
+                        Some(zn_ui_theme::tr(zn_i18n::MsgId::NoteChangedElsewhereDesc).to_string()),
                         ToastKind::Info,
                         cx,
                     );
@@ -658,9 +672,9 @@ impl NoteSession {
                 let image_resolver = build_image_resolver(&doc, cx, resolve_attachment);
                 let read_only = read_only_requested || newer;
                 let placeholder = if read_only {
-                    "This note is empty."
+                    zn_ui_theme::tr(zn_i18n::MsgId::NoteEmptySentence)
                 } else {
-                    "Start writing…"
+                    zn_ui_theme::tr(zn_i18n::MsgId::NoteStartWriting)
                 };
 
                 let editor = if reuse_editor {
@@ -741,12 +755,13 @@ impl NoteSession {
         labels: HashMap<String, String>,
         image_resolver: Option<ImageResolver>,
         read_only: bool,
-        placeholder: &'static str,
+        placeholder: impl Into<gpui::SharedString>,
         on_event: impl Fn(&mut V, &Entity<RichTextEditor>, &RichTextEvent, &mut Window, &mut Context<V>)
             + 'static,
         window: &mut Window,
         cx: &mut Context<V>,
     ) -> Entity<RichTextEditor> {
+        let placeholder = placeholder.into();
         let editor = cx.new(|cx| {
             let mut ed = RichTextEditor::new(doc, window, cx);
             ed.set_placeholder(placeholder, cx);
@@ -827,9 +842,9 @@ impl NoteSession {
             return false;
         }
         let placeholder = if read_only {
-            "This note is empty."
+            zn_ui_theme::tr(zn_i18n::MsgId::NoteEmptySentence)
         } else {
-            "Start writing…"
+            zn_ui_theme::tr(zn_i18n::MsgId::NoteStartWriting)
         };
         editor.update(cx, |ed, cx| {
             ed.set_read_only(read_only, cx);
@@ -857,12 +872,8 @@ impl NoteSession {
             self.newer_notice_due = false;
             state.update(cx, |s, cx| {
                 s.toast(
-                    "This note can only be viewed",
-                    Some(
-                        "It was saved by a newer version of Zotero. To keep everything in it safe, \
-                         it can't be edited here yet."
-                            .to_owned(),
-                    ),
+                    zn_ui_theme::tr(zn_i18n::MsgId::NoteViewOnly),
+                    Some(zn_ui_theme::tr(zn_i18n::MsgId::NoteViewOnlyNewerDesc).to_string()),
                     ToastKind::Info,
                     cx,
                 );
@@ -872,8 +883,8 @@ impl NoteSession {
             self.failed_notice_due = false;
             state.update(cx, |s, cx| {
                 s.toast(
-                    "Opened as text",
-                    Some("This note has content the rich editor cannot show yet.".to_owned()),
+                    zn_ui_theme::tr(zn_i18n::MsgId::NoteToastOpenedAsText),
+                    Some(zn_ui_theme::tr(zn_i18n::MsgId::NoteToastRichCannotShow).to_string()),
                     ToastKind::Info,
                     cx,
                 );
@@ -956,10 +967,10 @@ impl NoteSession {
                 return NoteFlush::Nothing;
             }
             if self.newer_schema {
-                let reason = "It was saved by a newer version of Zotero, so it can't be changed here yet.";
-                report_unsaved(state, reason, closing, cx);
-                self.save_error = Some(reason.to_owned());
-                return NoteFlush::Failed(reason.to_owned());
+                let reason = zn_i18n::t(zn_i18n::MsgId::ItemPaneNoteNewerZoteroSchema);
+                report_unsaved(state, reason.as_str(), closing, cx);
+                self.save_error = Some(reason.to_string());
+                return NoteFlush::Failed(reason.to_string());
             }
             let html = note_html_from_source(&text, self.source_is_html);
             (html, Some(text))

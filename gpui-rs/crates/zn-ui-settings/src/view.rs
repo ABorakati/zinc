@@ -32,23 +32,27 @@ use zn_ui_state::{BaseDirInfo, StoragePatch, StorageView};
 use zn_ui_theme::{
     BasePalette, ButtonVariant, CardSurfaceStyle, ColorSchemeId, ContrastLevel, CornerStyle,
     CustomThemeOverrides, ElasticScroll, FontChoice, ItemHeaderStyle, JournalColorStyle,
-    ScrollEdges, SectionHeaderStyle, TextInputEvent, ThemeMode, ThemeTokens, TitleFontChoice,
-    WhenExt, ZnTextInput, button, divider, elastic_viewport, focus_ring_shadows, format_number,
-    hot_call, icon, icon_button, is_tab_key, parse_hex_color, scroll_thumb_overlay, toggle_switch,
-    v_divider, with_alpha,
+    LogicalStyled, ScrollEdges, SectionHeaderStyle, TextInputEvent, ThemeMode, ThemeTokens,
+    TitleFontChoice, WhenExt, ZnTextInput, button, divider, elastic_viewport, focus_ring_shadows,
+    format_number, hot_call, icon, icon_button, is_tab_key, parse_hex_color, scroll_thumb_overlay,
+    tf, toggle_switch, tr, tr_args, tr_plural, v_divider, with_alpha,
 };
+use zn_i18n::{Arg, MsgId};
 
 use crate::controls::{
     BadgeTone, filter_chip, group_heading, kbd_chord, segmented, setting_row, status_badge,
 };
 use crate::sections::{
-    ALL_SECTIONS, SectionId, SettingMeta, matching_commands, matching_settings_for_section,
-    matching_shortcuts, query_tokens, section_match_count, section_meta, total_match_count,
+    ALL_SECTIONS, SectionId, SettingMeta, localized_group_label, localized_section_description,
+    localized_section_label, localized_setting_description, localized_setting_label,
+    matching_commands,
+    matching_settings_for_section, matching_shortcuts, query_tokens, section_match_count,
+    section_meta, total_match_count,
 };
 use gpui::{FocusHandle, KeyDownEvent};
 use zn_ui_state::{
     CiteColumns, CitePreviewSample, OnlineStylePreview, OnlineStylePreviewStatus,
-    SPEED_SAMPLE_NOTE, cite_columns_for_pane, cite_preview_column_width, format_duration_ms,
+    cite_columns_for_pane, cite_preview_column_width, format_duration_ms,
     settings_pane_width, speed_vs_citeproc_js, timing_sentence,
 };
 
@@ -107,26 +111,6 @@ const TOUCHPAD_SCROLL_OPTIONS: &[(f32, &'static str)] = &[
     (12.0, "12"),
 ];
 
-const READER_ZOOM_OPTIONS: &[(&'static str, &'static str, Option<&'static str>)] = &[
-    ("fit-width", "Fit width", Some("Fill viewer width")),
-    ("fit-page", "Fit page", Some("Entire page visible")),
-    ("100", "100%", Some("Actual size")),
-    ("125", "125%", None),
-    ("150", "150%", None),
-];
-
-const READER_APPEARANCE_OPTIONS: &[(&'static str, &'static str)] =
-    &[("normal", "Normal"), ("dark", "Dark"), ("sepia", "Sepia")];
-
-const READER_SCROLL_OPTIONS: &[(&'static str, &'static str)] = &[
-    ("vertical", "Vertical"),
-    ("horizontal", "Horizontal"),
-    ("wrapped", "Wrapped"),
-];
-
-const READER_SPREAD_OPTIONS: &[(&'static str, &'static str)] =
-    &[("none", "None"), ("odd", "Odd"), ("even", "Even")];
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UpdateChannel {
     Stable,
@@ -149,10 +133,10 @@ impl UpdateChannel {
         }
     }
 
-    fn label(self) -> &'static str {
+    fn label(self) -> SharedString {
         match self {
-            Self::Stable => "Stable",
-            Self::Beta => "Beta",
+            Self::Stable => tr(MsgId::SettingsUpdateChannelStable),
+            Self::Beta => tr(MsgId::SettingsUpdateChannelBeta),
         }
     }
 }
@@ -185,24 +169,34 @@ enum UpdateUiState {
 /// "Zinc 0.3.0" for a packaged copy (from its version.txt), "Zinc (development build)" otherwise.
 pub(crate) fn zinc_version_label() -> String {
     match zn_updater::updater::installed_version() {
-        Some(stamp) => format!("Zinc {}", zn_updater::updater::display_version(stamp)),
-        None => "Zinc (development build)".to_owned(),
+        Some(stamp) => {
+            let ver = zn_updater::updater::display_version(stamp);
+            tr_args(MsgId::SettingsUpdateZincVersion, &[("version", ver.as_str())]).to_string()
+        }
+        None => tr(MsgId::SettingsUpdateZincDevBuild).to_string(),
     }
 }
 
 /// "Downloading Zinc 0.3.2… 42% · 17.0 of 40.0 MB": the Updates row while an update downloads.
 fn download_label(version: &str, received: u64, total: u64) -> String {
     if total == 0 {
-        return format!("Downloading Zinc {version}…");
+        return tr_args(MsgId::SettingsUpdateDownloadingVer, &[("version", version)]).to_string();
     }
     let received = received.min(total);
     let mb = |b: u64| b as f64 / 1_048_576.0;
-    format!(
-        "Downloading Zinc {version}… {}% · {:.1} of {:.1} MB",
-        received * 100 / total,
-        mb(received),
-        mb(total)
+    let pct_s = (received * 100 / total).to_string();
+    let done_s = format!("{:.1}", mb(received));
+    let total_s = format!("{:.1}", mb(total));
+    tr_args(
+        MsgId::SettingsUpdateDownloadingProgress,
+        &[
+            ("version", version),
+            ("pct", pct_s.as_str()),
+            ("done", done_s.as_str()),
+            ("total", total_s.as_str()),
+        ],
     )
+    .to_string()
 }
 
 /// A thin bar under the Updates row that fills as the update downloads.
@@ -226,11 +220,9 @@ pub(crate) fn friendly_update_error(raw: &str) -> String {
         || lower.contains("offline")
         || lower.contains("io error")
     {
-        "Couldn't connect to check for updates. Check your internet connection and try again."
-            .to_owned()
+        tr(MsgId::SettingsUpdateErrConnect).to_string()
     } else if lower.contains("minimum") || lower.contains("manually") {
-        "A newer version of Zinc is available, but it needs to be downloaded from the Zinc website."
-            .to_owned()
+        tr(MsgId::SettingsUpdateErrManual).to_string()
     } else if lower.contains("signature")
         || lower.contains("sha")
         || lower.contains("hash")
@@ -239,9 +231,9 @@ pub(crate) fn friendly_update_error(raw: &str) -> String {
         || lower.contains("too large")
         || lower.contains("exceeded")
     {
-        "The update file could not be verified safely. Please try again later.".to_owned()
+        tr(MsgId::SettingsUpdateErrVerify).to_string()
     } else if lower.contains("development build") {
-        "Automatic updates aren't available for this preview build.".to_owned()
+        tr(MsgId::SettingsUpdateErrPreview).to_string()
     } else if lower.contains("installer")
         || lower.contains("velopack")
         || lower.contains("microsoft word")
@@ -254,7 +246,7 @@ pub(crate) fn friendly_update_error(raw: &str) -> String {
         // Installer and replacement errors are already plain sentences that say what to do.
         raw.trim().to_owned()
     } else {
-        "Couldn't check for updates right now. Please try again later.".to_owned()
+        tr(MsgId::SettingsUpdateErrGeneric).to_string()
     }
 }
 
@@ -353,11 +345,11 @@ struct CslStyleItem {
 }
 
 impl CslStyleItem {
-    fn category_label(&self) -> &'static str {
+    fn category_label(&self) -> SharedString {
         match self.category.as_str() {
-            "numeric" => "Numeric",
-            "note" => "Note",
-            _ => "Author-Date",
+            "numeric" => tr(MsgId::IntStyleNumeric),
+            "note" => tr(MsgId::ListChildNote),
+            _ => tr(MsgId::IntStyleAuthorDate),
         }
     }
 
@@ -584,11 +576,11 @@ const BUILTIN_CSL_CATALOG: &[(&'static str, &'static str, &'static str, &'static
     ),
 ];
 
-const CSL_CATEGORIES: &[(&'static str, &'static str)] = &[
-    ("all", "All"),
-    ("author-date", "Author-Date"),
-    ("numeric", "Numeric"),
-    ("note", "Note"),
+const CSL_CATEGORIES: &[(&'static str, MsgId)] = &[
+    ("all", MsgId::ListCompactAll),
+    ("author-date", MsgId::IntStyleAuthorDate),
+    ("numeric", MsgId::IntStyleNumeric),
+    ("note", MsgId::ListChildNote),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -607,30 +599,27 @@ enum RepoIndexState {
 
 const CSL_PAGE_SIZE: usize = 60;
 
-const BUILT_IN_CAPABILITIES: &[(&'static str, &'static str)] = &[
+const BUILT_IN_CAPABILITIES: &[(MsgId, MsgId)] = &[
     (
-        "Library Storage",
-        "Local storage for your references, collections, tags, and attachments",
+        MsgId::SettingsCapLibraryStorage,
+        MsgId::SettingsCapLibraryStorageDesc,
     ),
     (
-        "Instant Search",
-        "Fast full-text indexing across metadata, notes, and saved searches",
+        MsgId::SettingsCapInstantSearch,
+        MsgId::SettingsCapInstantSearchDesc,
     ),
     (
-        "Citation Formatter",
-        "Built-in academic citation and bibliography formatting",
+        MsgId::SettingsCapCitationFormatter,
+        MsgId::SettingsCapCitationFormatterDesc,
     ),
     (
-        "Notes & Links",
-        "Rich-text notes with Markdown support and item links",
+        MsgId::SettingsCapNotesLinks,
+        MsgId::SettingsCapNotesLinksDesc,
     ),
+    (MsgId::ItemPanePdfReader, MsgId::SettingsCapPdfReaderDesc),
     (
-        "PDF Reader",
-        "Fast built-in PDF viewing with smooth page navigation",
-    ),
-    (
-        "PDF Annotations",
-        "Highlights, underlines, and sticky notes stored alongside your papers",
+        MsgId::SettingsCapPdfAnnotations,
+        MsgId::SettingsCapPdfAnnotationsDesc,
     ),
 ];
 
@@ -703,6 +692,9 @@ pub(crate) struct SettingsSnapshot {
 
     settings_section: SectionId,
     settings_query: String,
+    ui_locale: Option<String>,
+    #[allow(dead_code, reason = "compared in PartialEq to invalidate snapshot on locale switch")]
+    locale_generation: u64,
     theme_mode: ThemeMode,
     base_palette: BasePalette,
     color_scheme: ColorSchemeId,
@@ -860,6 +852,8 @@ impl SettingsSnapshot {
             group_by: s.group_by,
             settings_section: SectionId::from_str_or_default(&s.settings_section),
             settings_query: s.settings_query.clone(),
+            ui_locale: s.ui_locale.clone(),
+            locale_generation: zn_i18n::active_generation(),
             theme_mode: s.theme_mode,
             base_palette: s.base_palette,
             color_scheme: s.color_scheme,
@@ -1048,13 +1042,25 @@ impl SettingsView {
         };
 
         let search_input = cx.new(|cx| {
-            ZnTextInput::new("Search settings", cx)
+            let ph = tr(MsgId::SettingsSearchPlaceholder);
+            ZnTextInput::new(ph.clone(), cx)
                 .with_value(initial_query)
                 .with_transparent_bg()
                 .with_font_size(13.0)
                 .with_search_role()
-                .with_aria_label("Search settings")
+                .with_aria_label(ph)
         });
+        let search_for_locale = search_input.clone();
+        let mut last_search_locale_gen = zn_i18n::active_generation();
+        cx.observe(&state, move |_this, _st, cx| {
+            let cur_gen = zn_i18n::active_generation();
+            if cur_gen != last_search_locale_gen {
+                last_search_locale_gen = cur_gen;
+                let ph = tr(MsgId::SettingsSearchPlaceholder);
+                search_for_locale.update(cx, |inp, cx| inp.set_placeholder(ph, cx));
+            }
+        })
+        .detach();
         let accent_input = cx.new(|cx| {
             ZnTextInput::new("#rrggbb", cx)
                 .with_value(initial_accent)
@@ -1080,14 +1086,13 @@ impl SettingsView {
                 .with_font_size(12.5)
         });
         let csl_search_input = cx.new(|cx| {
-            ZnTextInput::new(
-                "Search installed styles (APA, Nature, NEJM, OSCOLA, IEEE…)",
+            ZnTextInput::new(zn_ui_theme::tr(zn_i18n::MsgId::SettingsSearchInstalledStylesPh),
                 cx,
             )
             .with_transparent_bg()
             .with_font_size(12.5)
             .with_search_role()
-            .with_aria_label("Search citation styles")
+            .with_aria_label(tr(MsgId::SettingsSearchStylesAria))
         });
         let csl_install_input = cx.new(|cx| {
             let ph = if cfg!(target_os = "windows") {
@@ -1100,8 +1105,7 @@ impl SettingsView {
                 .with_font_size(12.5)
         });
         let shortcuts_filter_input = cx.new(|cx| {
-            ZnTextInput::new(
-                "Filter shortcuts by action, group, or key (e.g. Reader, Ctrl+F, 1–9)",
+            ZnTextInput::new(zn_ui_theme::tr(zn_i18n::MsgId::SettingsFilterShortcutsPh),
                 cx,
             )
             .with_transparent_bg()
@@ -1356,7 +1360,7 @@ impl SettingsView {
         let watched_folders =
             crate::watched_folders_section::WatchedFoldersSection::new(state.clone());
         let zotero_key_input = cx.new(|cx| {
-            ZnTextInput::new("Paste your zotero.org API key", cx)
+            ZnTextInput::new(zn_ui_theme::tr(zn_i18n::MsgId::SettingsPasteZoteroKeyPh), cx)
                 .with_bordered()
                 .with_font_size(12.5)
         });
@@ -1364,21 +1368,21 @@ impl SettingsView {
         let webdav_address_input = cx.new(|cx| {
             ZnTextInput::new("https://cloud.example.com/remote.php/dav/files/ada", cx)
                 .with_value(sync_settings.webdav_url)
-                .with_aria_label("WebDAV address")
+                .with_aria_label(zn_ui_theme::tr(zn_i18n::MsgId::SettingsWebdavAddressAria))
                 .with_bordered()
                 .with_font_size(12.5)
         });
         let webdav_user_input = cx.new(|cx| {
-            ZnTextInput::new("User name", cx)
+            ZnTextInput::new(tr(MsgId::SettingsLabelUserName), cx)
                 .with_value(sync_settings.webdav_user)
-                .with_aria_label("WebDAV user name")
+                .with_aria_label(zn_ui_theme::tr(zn_i18n::MsgId::SettingsWebdavUserAria))
                 .with_bordered()
                 .with_font_size(12.5)
         });
         let webdav_password_input = cx.new(|cx| {
-            ZnTextInput::new("Password", cx)
+            ZnTextInput::new(tr(MsgId::SettingsLabelPassword), cx)
                 .with_password()
-                .with_aria_label("WebDAV password")
+                .with_aria_label(zn_ui_theme::tr(zn_i18n::MsgId::SettingsWebdavPassAria))
                 .with_bordered()
                 .with_font_size(12.5)
         });
@@ -1562,7 +1566,9 @@ impl SettingsView {
     /// The command being recorded, and any message shown for a command (for tests).
     pub fn shortcut_edit_status(&self) -> (Option<&'static str>, Option<String>) {
         let note = self.shortcut_notice.as_ref().map(|(_, n)| match n {
-            ShortcutNotice::InUse { other, .. } => format!("in use: {}", other.id),
+            ShortcutNotice::InUse { other, .. } => {
+                tr_args(MsgId::SettingsShortcutsInUse, &[("other", other.id)]).to_string()
+            }
             ShortcutNotice::Message(m) => m.clone(),
         });
         (self.shortcut_capture, note)
@@ -1614,11 +1620,14 @@ impl SettingsView {
             .state
             .update(cx, |s, cx| s.set_shortcut(id, &chord, true, cx));
         if matches!(lost, Ok(Some(_))) {
-            let label = other.label;
+            let label = Self::shortcut_command_label_tr(other.id, other.label);
             self.state.update(cx, |s, cx| {
                 s.toast(
-                    format!("\u{201c}{label}\u{201d} no longer has a shortcut"),
-                    Some("Choose new keys for it any time.".to_owned()),
+                    tr_args(
+                        MsgId::SettingsShortcutsClearedTitle,
+                        &[("label", label.as_ref())],
+                    ),
+                    Some(tr(MsgId::SettingsShortcutsClearedChoose).to_string()),
                     ToastKind::Info,
                     cx,
                 );
@@ -1632,11 +1641,14 @@ impl SettingsView {
         self.cancel_shortcut_edit(cx);
         let displaced = self.state.update(cx, |s, cx| s.reset_shortcut(id, cx));
         if let Some(first) = displaced.first() {
-            let label = first.label;
+            let label = Self::shortcut_command_label_tr(first.id, first.label);
             self.state.update(cx, |s, cx| {
                 s.toast(
-                    format!("\u{201c}{label}\u{201d} no longer has a shortcut"),
-                    Some("Its keys went back to another command.".to_owned()),
+                    tr_args(
+                        MsgId::SettingsShortcutsClearedTitle,
+                        &[("label", label.as_ref())],
+                    ),
+                    Some(tr(MsgId::SettingsShortcutsClearedReassigned).to_string()),
                     ToastKind::Info,
                     cx,
                 );
@@ -1676,14 +1688,14 @@ impl SettingsView {
         &mut self,
         files: bool,
         directories: bool,
-        prompt: &'static str,
+        prompt: SharedString,
         cx: &mut Context<Self>,
     ) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files,
             directories,
             multiple: false,
-            prompt: Some(prompt.into()),
+            prompt: Some(prompt),
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             if let Ok(Ok(Some(paths))) = rx.await {
@@ -1706,7 +1718,7 @@ impl SettingsView {
             self.browse_install_plugin_with_options(
                 true,
                 true,
-                "Select a Zinc plugin package (.znplugin, .zip) or plugin folder",
+                tr(MsgId::ChromePluginPickBoth),
                 cx,
             );
         } else {
@@ -1718,13 +1730,13 @@ impl SettingsView {
         self.browse_install_plugin_with_options(
             true,
             false,
-            "Select a Zinc plugin package (.znplugin, .zip)",
+            tr(MsgId::ChromePluginPickPackage),
             cx,
         );
     }
 
     pub(crate) fn browse_install_plugin_folder(&mut self, cx: &mut Context<Self>) {
-        self.browse_install_plugin_with_options(false, true, "Select a Zinc plugin folder", cx);
+        self.browse_install_plugin_with_options(false, true, tr(MsgId::ChromePluginPickFolder), cx);
     }
 
     fn toggle_dropdown(&mut self, id: &'static str, cx: &mut Context<Self>) {
@@ -1755,8 +1767,8 @@ impl SettingsView {
         } else {
             self.state.update(cx, |s, cx| {
                 s.toast(
-                    "Invalid hex colour",
-                    Some("Enter a 6-digit hex colour such as #2f6fdc.".into()),
+                    tr(MsgId::SettingsThemeInvalidHex),
+                    Some(tr(MsgId::SettingsThemeHexHintPrimary).to_string()),
                     ToastKind::Error,
                     cx,
                 );
@@ -1783,8 +1795,8 @@ impl SettingsView {
         } else {
             self.state.update(cx, |s, cx| {
                 s.toast(
-                    "Invalid hex colour",
-                    Some("Enter a 6-digit hex colour such as #0e7c7b.".into()),
+                    tr(MsgId::SettingsThemeInvalidHex),
+                    Some(tr(MsgId::SettingsThemeHexHintSecondary).to_string()),
                     ToastKind::Error,
                     cx,
                 );
@@ -1796,7 +1808,7 @@ impl SettingsView {
         let json = self.state.read(cx).export_current_theme_json();
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(json));
         self.custom_theme_status =
-            Some(("Copied current theme JSON to clipboard".to_owned(), false));
+            Some((tr(MsgId::SettingsThemeCopiedJson).to_string(), false));
         cx.notify();
     }
 
@@ -1804,14 +1816,14 @@ impl SettingsView {
         let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
             self.custom_theme_open = true;
             self.custom_theme_status =
-                Some(("Clipboard does not contain theme JSON.".to_owned(), true));
+                Some((tr(MsgId::SettingsThemeClipboardNotJson).to_string(), true));
             cx.notify();
             return;
         };
         if text.trim().is_empty() {
             self.custom_theme_open = true;
             self.custom_theme_status =
-                Some(("Clipboard does not contain theme JSON.".to_owned(), true));
+                Some((tr(MsgId::SettingsThemeClipboardNotJson).to_string(), true));
             cx.notify();
             return;
         }
@@ -1832,7 +1844,7 @@ impl SettingsView {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Import Zinc theme JSON".into()),
+            prompt: Some(zn_ui_theme::tr(zn_i18n::MsgId::SettingsImportThemeJson)),
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let Ok(Ok(Some(paths))) = rx.await else {
@@ -1852,7 +1864,14 @@ impl SettingsView {
                         Ok(msg) => (msg, false),
                         Err(err) => (err, true),
                     },
-                    Err(err) => (format!("Could not read theme file: {err}"), true),
+                    Err(err) => {
+                        let err_s = err.to_string();
+                        (
+                            tr_args(MsgId::SettingsThemeReadErr, &[("err", err_s.as_str())])
+                                .to_string(),
+                            true,
+                        )
+                    }
                 });
                 cx.notify();
             });
@@ -1876,9 +1895,19 @@ impl SettingsView {
                             .file_name()
                             .and_then(|n| n.to_str())
                             .unwrap_or("zinc-theme.json");
-                        (format!("Exported theme JSON to {name}"), false)
+                        (
+                            tr_args(MsgId::SettingsThemeExported, &[("name", name)]).to_string(),
+                            false,
+                        )
                     }
-                    Err(err) => (format!("Could not write theme file: {err}"), true),
+                    Err(err) => {
+                        let err_s = err.to_string();
+                        (
+                            tr_args(MsgId::SettingsThemeWriteErr, &[("err", err_s.as_str())])
+                                .to_string(),
+                            true,
+                        )
+                    }
                 });
                 cx.notify();
             });
@@ -1888,7 +1917,8 @@ impl SettingsView {
 
     fn clear_custom_theme(&mut self, cx: &mut Context<Self>) {
         self.state.update(cx, |s, cx| s.clear_custom_theme(cx));
-        self.custom_theme_status = Some(("Cleared custom theme overrides.".to_owned(), false));
+        self.custom_theme_status =
+            Some((tr(MsgId::SettingsThemeClearedOverrides).to_string(), false));
         cx.notify();
     }
 
@@ -1901,8 +1931,8 @@ impl SettingsView {
         if !ProxyRule::is_valid_scheme(&scheme) {
             self.state.update(cx, |s, cx| {
                 s.toast(
-                    "That proxy address does not look right",
-                    Some("Use %h for the site and %p for the page, for example %h.ezproxy.example.edu/%p.".into()),
+                    tr(MsgId::SettingsProxyBadAddr),
+                    Some(tr(MsgId::SettingsProxyAddrHint).to_string()),
                     ToastKind::Error,
                     cx,
                 );
@@ -1913,7 +1943,7 @@ impl SettingsView {
         if cfg.proxies.iter().any(|p| p.scheme == scheme) {
             self.state.update(cx, |s, cx| {
                 s.toast(
-                    "That proxy is already in the list",
+                    tr(MsgId::SettingsProxyAlreadyListed),
                     None,
                     ToastKind::Info,
                     cx,
@@ -2000,8 +2030,8 @@ impl SettingsView {
         self.state.update(cx, |s, cx| s.clear_style_preview(cx));
         self.csl_visible_limit = CSL_PAGE_SIZE;
         let placeholder = match tab {
-            CslPickerTab::Installed => "Search installed styles (APA, Nature, NEJM, OSCOLA, IEEE…)",
-            CslPickerTab::Online => "Search ~10,000 styles online (Lancet, Nature, BMJ, Oxford…)",
+            CslPickerTab::Installed => tr(MsgId::SettingsSearchInstalledStylesPh),
+            CslPickerTab::Online => tr(MsgId::SettingsCiteSearchOnlinePh),
         };
         self.csl_search_input
             .update(cx, |inp, cx| inp.set_placeholder(placeholder, cx));
@@ -2080,8 +2110,11 @@ impl SettingsView {
                             s.refresh_cite_preview(cx);
                             s.save_prefs_now();
                             s.toast(
-                                format!("Installed \"{chosen_title}\""),
-                                Some("Now active for citations and bibliography previews.".into()),
+                                tr_args(
+                                    MsgId::SettingsCiteInstalledTitle,
+                                    &[("title", chosen_title.as_str())],
+                                ),
+                                Some(tr(MsgId::SettingsCiteNowActive).to_string()),
                                 ToastKind::Success,
                                 cx,
                             );
@@ -2090,7 +2123,10 @@ impl SettingsView {
                     Err(err) => {
                         view.state.update(cx, |s, cx| {
                             s.toast(
-                                format!("Could not install \"{style_title}\""),
+                                tr_args(
+                                    MsgId::SettingsCiteInstallErrTitle,
+                                    &[("title", style_title.as_str())],
+                                ),
                                 Some(err),
                                 ToastKind::Error,
                                 cx,
@@ -2163,7 +2199,7 @@ impl SettingsView {
         if let Err(err) = open_external_url(url, cx) {
             self.state.update(cx, |s, cx| {
                 s.toast(
-                    "Could not open Zotero Style Repository",
+                    tr(MsgId::SettingsCiteOpenRepoErr),
                     Some(err),
                     ToastKind::Error,
                     cx,
@@ -2177,10 +2213,8 @@ impl SettingsView {
         if cleaned.is_empty() {
             self.state.update(cx, |s, cx| {
                 s.toast(
-                    "Choose a .csl style file",
-                    Some(
-                        "Browse for or enter the path to a local .csl citation style file.".into(),
-                    ),
+                    tr(MsgId::SettingsCiteChooseCslTitle),
+                    Some(tr(MsgId::SettingsCiteChooseCslBody).to_string()),
                     ToastKind::Error,
                     cx,
                 );
@@ -2197,13 +2231,20 @@ impl SettingsView {
                     .update(cx, |inp, cx| inp.set_text("", cx));
                 let style_id = installed.id.clone();
                 let style_title = installed.title.clone();
+                let target_s = target_dir.display().to_string();
                 self.state.update(cx, |s, cx| {
                     s.cite_style = style_id;
                     s.refresh_cite_preview(cx);
                     s.save_prefs_now();
                     s.toast(
-                        format!("Installed \"{style_title}\""),
-                        Some(format!("Copied to {}", target_dir.display())),
+                        tr_args(
+                            MsgId::SettingsCiteInstalledTitle,
+                            &[("title", style_title.as_str())],
+                        ),
+                        Some(
+                            tr_args(MsgId::SettingsCiteCopiedTo, &[("path", target_s.as_str())])
+                                .to_string(),
+                        ),
                         ToastKind::Success,
                         cx,
                     );
@@ -2213,7 +2254,7 @@ impl SettingsView {
             Err(err) => {
                 self.state.update(cx, |s, cx| {
                     s.toast(
-                        "Could not install .csl style",
+                        tr(MsgId::SettingsCiteInstallCslErr),
                         Some(err),
                         ToastKind::Error,
                         cx,
@@ -2279,7 +2320,7 @@ impl SettingsView {
                 self.state.update(cx, |s, cx| {
                     s.toast(
                         zinc_version_label(),
-                        Some("A development build does not update itself.".into()),
+                        Some(tr(MsgId::SettingsUpdateDevNoSelfUpdate).to_string()),
                         ToastKind::Info,
                         cx,
                     );
@@ -2313,12 +2354,20 @@ impl SettingsView {
                     zn_updater::updater::UpdateCheckOutcome::UpToDate => {
                         view.update_state = UpdateUiState::UpToDate;
                         if !quiet {
+                        let ver = zinc_version_label();
                         view.state.update(cx, |s, cx| {
                             s.toast(
-                                format!("You're up to date ({})", zinc_version_label()),
-                                Some(format!(
-                                    "You already have the newest version on the {channel_label} channel."
-                                )),
+                                tr_args(
+                                    MsgId::SettingsUpdateUpToDateVer,
+                                    &[("version", ver.as_str())],
+                                ),
+                                Some(
+                                    tr_args(
+                                        MsgId::SettingsUpdateNewestOnChannel,
+                                        &[("channel", channel_label.as_ref())],
+                                    )
+                                    .to_string(),
+                                ),
                                 ToastKind::Success,
                                 cx,
                             );
@@ -2347,8 +2396,11 @@ impl SettingsView {
                         }
                         view.state.update(cx, |s, cx| {
                             s.update_notification_with_phase(
-                                format!("Update available: Zinc {ver}"),
-                                Some("Download now or review release notes in Settings.".into()),
+                                tr_args(
+                                    MsgId::SettingsUpdateAvailableVer,
+                                    &[("version", ver.as_str())],
+                                ),
+                                Some(tr(MsgId::SettingsUpdateAvailableBody).to_string()),
                                 ToastKind::Info,
                                 Some(UpdateNotificationPhase::Available {
                                     version: ver.clone(),
@@ -2367,7 +2419,7 @@ impl SettingsView {
                         view.state.update(cx, |s, cx| {
                             s.toast(
                                 zinc_version_label(),
-                                Some("Automatic updates aren't turned on for this copy of Zinc.".into()),
+                                Some(tr(MsgId::SettingsUpdateOffCopy).to_string()),
                                 ToastKind::Info,
                                 cx,
                             );
@@ -2380,7 +2432,7 @@ impl SettingsView {
                         if !quiet {
                         view.state.update(cx, |s, cx| {
                             s.toast(
-                                "Couldn't check for updates",
+                                tr(MsgId::SettingsUpdateCheckErr),
                                 Some(friendly),
                                 ToastKind::Error,
                                 cx,
@@ -2436,8 +2488,11 @@ impl SettingsView {
         };
         self.state.update(cx, |s, cx| {
             s.update_notification_with_phase(
-                format!("Downloading Zinc {display_ver}"),
-                Some("Downloading update…".into()),
+                tr_args(
+                    MsgId::SettingsUpdateDownloadingTitle,
+                    &[("version", display_ver.as_str())],
+                ),
+                Some(tr(MsgId::SettingsUpdateDownloadingBody).to_string()),
                 ToastKind::Info,
                 Some(UpdateNotificationPhase::Downloading {
                     version: display_ver.clone(),
@@ -2520,13 +2575,12 @@ impl SettingsView {
                             )
                         };
                         #[cfg(target_arch = "wasm32")]
-                        let manual_reason = Some(
-                            "Automatic updates are not available in the browser edition.".to_owned(),
-                        );
+                        let manual_reason =
+                            Some(tr(MsgId::SettingsUpdateBrowserUnavailable).to_string());
                         let detail = if manual_reason.is_some() {
-                            "Open the downloads folder and install it by hand."
+                            tr(MsgId::SettingsUpdateManualInstallHint)
                         } else {
-                            "Restart Zinc to finish updating."
+                            tr(MsgId::SettingsUpdateRestartToFinish)
                         };
                         let is_manual = manual_reason.is_some();
                         view.update_state = UpdateUiState::Downloaded {
@@ -2538,8 +2592,11 @@ impl SettingsView {
                         };
                         view.state.update(cx, |s, cx| {
                             s.update_notification_with_phase(
-                                format!("Zinc {display_ver} is ready"),
-                                Some(detail.into()),
+                                tr_args(
+                                    MsgId::SettingsUpdateReadyVer,
+                                    &[("version", display_ver.as_str())],
+                                ),
+                                Some(detail.to_string()),
                                 ToastKind::Success,
                                 Some(UpdateNotificationPhase::ReadyToRestart {
                                     version: display_ver.clone(),
@@ -2554,7 +2611,7 @@ impl SettingsView {
                         view.update_state = UpdateUiState::Error(friendly.clone());
                         view.state.update(cx, |s, cx| {
                             s.toast(
-                                "Couldn't download update",
+                                tr(MsgId::SettingsUpdateDownloadErr),
                                 Some(friendly),
                                 ToastKind::Error,
                                 cx,
@@ -2613,7 +2670,7 @@ impl SettingsView {
             Err(err) => {
                 self.state.update(cx, |s, cx| {
                     s.toast(
-                        "Could not open folder",
+                        tr(MsgId::SettingsErrOpenFolder),
                         Some(format!("{}: {err}", dir.display())),
                         ToastKind::Error,
                         cx,
@@ -2630,7 +2687,7 @@ impl SettingsView {
             Err(err) => {
                 self.state.update(cx, |s, cx| {
                     s.toast(
-                        "Could not open Zotero Connector page",
+                        tr(MsgId::SettingsErrOpenConnectorPage),
                         Some(err.to_string()),
                         ToastKind::Error,
                         cx,
@@ -2658,11 +2715,19 @@ impl SettingsView {
                         let mut magic = [0u8; 16];
                         match f.read_exact(&mut magic) {
                             Ok(()) if &magic == b"SQLite format 3\0" => Ok(Some(size)),
-                            Ok(()) => Err("Library file format could not be verified".to_owned()),
-                            Err(e) => Err(format!("Could not read library file: {e}")),
+                            Ok(()) => Err(tr(MsgId::SettingsDbVerifyFormatErr).to_string()),
+                            Err(e) => {
+                                let err_s = e.to_string();
+                                Err(tr_args(MsgId::SettingsDbReadErr, &[("err", err_s.as_str())])
+                                    .to_string())
+                            }
                         }
                     }
-                    Err(e) => Err(format!("Could not open library file: {e}")),
+                    Err(e) => {
+                        let err_s = e.to_string();
+                        Err(tr_args(MsgId::SettingsDbOpenErr, &[("err", err_s.as_str())])
+                            .to_string())
+                    }
                 }
             }
             #[cfg(target_arch = "wasm32")]
@@ -2679,33 +2744,50 @@ impl SettingsView {
                     cx.notify();
                     counts
                 });
+                let items_s = format_number(items);
+                let cols_s = format_number(cols as i64);
+                let tags_s = format_number(tags as i64);
                 let summary = match file_bytes {
                     Some(bytes) => {
-                        let kb = (bytes as f64) / 1024.0;
-                        format!("Verified · {} items · {:.1} KB", format_number(items), kb)
+                        let kb_s = format!("{:.1}", (bytes as f64) / 1024.0);
+                        tr_args(
+                            MsgId::SettingsDbVerifiedSummary,
+                            &[("items", items_s.as_str()), ("kb", kb_s.as_str())],
+                        )
+                        .to_string()
                     }
-                    None => format!("Verified (demo) · {} items", format_number(items)),
+                    None => tr_args(
+                        MsgId::SettingsDbVerifiedDemoSummary,
+                        &[("items", items_s.as_str())],
+                    )
+                    .to_string(),
                 };
                 self.db_verify_status = Some((true, summary));
                 self.state.update(cx, |s, cx| {
                     s.toast(
-                        "Library verified",
-                        Some(format!(
-                            "{} items, {} collections, {} tags intact.",
-                            format_number(items),
-                            format_number(cols as i64),
-                            format_number(tags as i64),
-                        )),
+                        tr(MsgId::SettingsDbVerifiedTitle),
+                        Some(
+                            tr_args(
+                                MsgId::SettingsDbVerifiedBody,
+                                &[
+                                    ("items", items_s.as_str()),
+                                    ("collections", cols_s.as_str()),
+                                    ("tags", tags_s.as_str()),
+                                ],
+                            )
+                            .to_string(),
+                        ),
                         ToastKind::Success,
                         cx,
                     );
                 });
             }
             Err(err) => {
-                self.db_verify_status = Some((false, "Integrity check failed".to_owned()));
+                self.db_verify_status =
+                    Some((false, tr(MsgId::SettingsDbIntegrityFailed).to_string()));
                 self.state.update(cx, |s, cx| {
                     s.toast(
-                        "Library verification failed",
+                        tr(MsgId::SettingsDbVerificationFailed),
                         Some(err),
                         ToastKind::Error,
                         cx,
@@ -2770,7 +2852,7 @@ impl SettingsView {
         let mut root = div()
             .id("settings-root")
             .role(Role::Region)
-            .aria_label("Settings")
+            .aria_label(tr(MsgId::SettingsTitle))
             .on_key_down(cx.listener(|_this, ev: &KeyDownEvent, window, cx| {
                 if let Some(reverse) = is_tab_key(&ev.keystroke) {
                     cx.stop_propagation();
@@ -2783,11 +2865,12 @@ impl SettingsView {
             }))
             .relative()
             .flex()
-            .flex_row()
+            .flex_row_dir(theme.dir)
             .size_full()
             .min_w_0()
             .bg(theme.background)
             .font_family(theme.font_sans.clone())
+            .with_locale_fallbacks(&theme.font_fallbacks)
             .text_color(theme.foreground);
 
         if !is_narrow {
@@ -2814,7 +2897,7 @@ impl SettingsView {
                     .absolute()
                     .inset_0()
                     .flex()
-                    .flex_row()
+                    .flex_row_dir(theme.dir)
                     .child(
                         div()
                             .id("settings-mobile-nav-backdrop")
@@ -2857,14 +2940,14 @@ impl SettingsView {
         let mut nav = div()
             .id("settings-left-nav")
             .role(Role::TabList)
-            .aria_label("Settings sections")
+            .aria_label(tr(MsgId::SettingsSectionsAria))
             .w(px(236.))
             .flex_none()
             .h_full()
             .flex()
             .flex_col()
             .gap(px(2.))
-            .border_r_1()
+            .border_e_1(theme.dir)
             .border_color(theme.border)
             .bg(theme.card)
             .p(px(8.))
@@ -2875,7 +2958,8 @@ impl SettingsView {
                         .text_size(px(12. * theme.scale))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.muted_foreground)
-                        .child("SETTINGS"),
+                        .text_start(theme.dir)
+                        .child(tr(MsgId::SettingsTitle).to_uppercase()),
                 ),
             );
 
@@ -2891,6 +2975,7 @@ impl SettingsView {
             let active = !searching && snap.settings_section == sec.id;
             let section_id = sec.id;
             let nav_ring = focus_ring_shadows(theme);
+            let sec_label = localized_section_label(sec.id);
 
             let mut item = div()
                 .id(SharedString::from(format!(
@@ -2898,10 +2983,10 @@ impl SettingsView {
                     sec.id.as_str()
                 )))
                 .role(Role::Tab)
-                .aria_label(sec.label)
+                .aria_label(sec_label.clone())
                 .aria_selected(active)
                 .flex()
-                .flex_row()
+                .flex_row_dir(theme.dir)
                 .items_center()
                 .gap(px(8.))
                 .rounded(px(theme.radius_md))
@@ -2950,7 +3035,8 @@ impl SettingsView {
                         } else {
                             theme.muted_foreground
                         })
-                        .child(sec.label),
+                        .text_start(theme.dir)
+                        .child(sec_label),
                 );
 
             if let Some(c) = count.filter(|&n| n > 0) {
@@ -2995,7 +3081,7 @@ impl SettingsView {
 
         let mut search_box = div()
             .flex()
-            .flex_row()
+            .flex_row_dir(theme.dir)
             .items_center()
             .gap(px(8.))
             .max_w(px(560.))
@@ -3013,7 +3099,7 @@ impl SettingsView {
         if has_query {
             search_box = search_box.child(
                 icon_button("settings-search-clear", "x", 22., 13., false, false, theme)
-                    .aria_label("Clear settings search")
+                    .aria_label(tr(MsgId::SettingsClearSearchAria))
                     .on_click(cx.listener(|this, _ev, _window, cx| {
                         this.clear_search(cx);
                     })),
@@ -3022,7 +3108,7 @@ impl SettingsView {
 
         let mut bar = div()
             .flex()
-            .flex_row()
+            .flex_row_dir(theme.dir)
             .flex_none()
             .items_center()
             .gap(px(if is_narrow { 8. } else { 12. }))
@@ -3039,7 +3125,10 @@ impl SettingsView {
                     .id("settings-mobile-nav-toggle")
                     .tab_index(0)
                     .role(Role::Button)
-                    .aria_label(format!("Settings section: {}", active_meta.label))
+                    .aria_label(zn_ui_theme::tf(
+                MsgId::SettingsSectionAria,
+                &[("section", zn_i18n::Arg::Text(&localized_section_label(active_meta.id)))],
+            ))
                     .aria_expanded(self.mobile_nav_open)
                     .flex()
                     .flex_none()
@@ -3068,7 +3157,7 @@ impl SettingsView {
                             .text_size(px(12. * theme.scale))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
-                            .child(active_meta.label),
+                            .child(localized_section_label(active_meta.id)),
                     ),
             );
         }
@@ -3076,11 +3165,12 @@ impl SettingsView {
         bar = bar.child(search_box);
 
         if searching {
-            let label = if total_matches == 1 {
-                "1 setting".to_owned()
-            } else {
-                format!("{total_matches} settings")
-            };
+            let n_s = total_matches.to_string();
+            let label = tr_plural(
+                MsgId::SettingsMatchCount,
+                total_matches as u64,
+                &[("n", n_s.as_str())],
+            );
             bar = bar.child(
                 div()
                     .text_size(px(12. * theme.scale))
@@ -3132,15 +3222,15 @@ impl SettingsView {
                         div()
                             .text_size(px(14. * theme.scale))
                             .text_color(theme.foreground)
-                            .child(format!(
-                                "No settings match \"{}\"",
-                                snap.settings_query.trim()
+                            .child(tf(
+                                MsgId::SettingsNoMatches,
+                                &[("query", Arg::Text(snap.settings_query.trim()))],
                             )),
                     )
                     .child(
                         button(
                             "settings-clear-empty",
-                            "Clear search",
+                            zn_ui_theme::tr(zn_i18n::MsgId::ListClearSearch),
                             None,
                             ButtonVariant::Outline,
                             28.,
@@ -3157,7 +3247,8 @@ impl SettingsView {
                 if rows.is_empty() {
                     continue;
                 }
-                let meta = section_meta(sec_id);
+                let sec_title = localized_section_label(sec_id);
+                let sec_desc = localized_section_description(sec_id);
                 let card = self.render_section_card(&rows, snap, theme, cx);
 
                 let mut sec_col = div()
@@ -3170,18 +3261,22 @@ impl SettingsView {
                             .text_size(px(16. * theme.scale))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.foreground)
-                            .child(meta.label),
+                            .text_start(theme.dir)
+                            .child(sec_title),
                     )
                     .child(
                         div()
                             .mt(px(2.))
                             .text_size(px(12. * theme.scale))
                             .text_color(theme.muted_foreground)
-                            .child(meta.description),
+                            .text_start(theme.dir)
+                            .child(sec_desc),
                     );
                 let moved = match sec_id {
                     _ if searching => None,
-                    SectionId::General => Some("Search by meaning (semantic search) is now on the"),
+                    SectionId::General => {
+                        Some("Search by meaning (semantic search) is now on the")
+                    }
                     SectionId::Integrations => {
                         Some("AI Chat and the tools for other AI apps are now on the")
                     }
@@ -3237,7 +3332,7 @@ impl SettingsView {
         div()
             .mt(px(8.))
             .flex()
-            .flex_row()
+            .flex_row_dir(theme.dir)
             .flex_wrap()
             .items_center()
             .gap_x(px(4.))
@@ -3286,7 +3381,8 @@ impl SettingsView {
         for (idx, meta) in rows.iter().enumerate() {
             if meta.group != last_group {
                 if let Some(group_name) = meta.group {
-                    card = card.child(group_heading(group_name, theme));
+                    let g_lbl = localized_group_label(group_name);
+                    card = card.child(group_heading(g_lbl.as_ref(), theme));
                 }
                 last_group = meta.group;
             }
@@ -3392,14 +3488,18 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> Div {
         let state = self.state.clone();
+        let l_teal = tr(MsgId::SettingsChoiceTeal);
+        let l_accent = tr(MsgId::SettingsChoiceAccent);
+        let l_muted = tr(MsgId::SettingsChoiceMuted);
+        let l_custom = tr(MsgId::SettingsCustom);
         let seg = segmented(
             "settings-journal-color",
             snap.journal_color_style,
             &[
-                (JournalColorStyle::Teal, "Teal"),
-                (JournalColorStyle::Accent, "Accent"),
-                (JournalColorStyle::Muted, "Muted"),
-                (JournalColorStyle::Custom, "Custom"),
+                (JournalColorStyle::Teal, l_teal.as_ref()),
+                (JournalColorStyle::Accent, l_accent.as_ref()),
+                (JournalColorStyle::Muted, l_muted.as_ref()),
+                (JournalColorStyle::Custom, l_custom.as_ref()),
             ],
             theme,
             move |style, _window, cx| {
@@ -3439,7 +3539,7 @@ impl SettingsView {
                 input_row = input_row.child(
                     button(
                         "settings-journal-apply",
-                        "Apply",
+                        zn_ui_theme::tr(zn_i18n::MsgId::CommonApply),
                         None,
                         ButtonVariant::Outline,
                         28.,
@@ -3467,21 +3567,23 @@ impl SettingsView {
 
         let badge = match &snap.custom_theme {
             Some(ct) => {
+                let default_name = tr(MsgId::SettingsThemeCustomJson);
                 let name = ct
                     .name
                     .as_deref()
                     .map(str::trim)
                     .filter(|n| !n.is_empty())
-                    .unwrap_or("Custom JSON");
+                    .unwrap_or(default_name.as_ref());
                 let count = ct.override_count();
-                let label = if count == 1 {
-                    format!("{name} · 1 override")
-                } else {
-                    format!("{name} · {count} overrides")
-                };
+                let count_s = count.to_string();
+                let label = tr_plural(
+                    MsgId::SettingsThemeOverridesBadge,
+                    count as u64,
+                    &[("name", name), ("n", count_s.as_str())],
+                );
                 status_badge(label, BadgeTone::Primary, theme)
             }
-            None => status_badge("No custom overrides active", BadgeTone::Muted, theme),
+            None => status_badge(tr(MsgId::SettingsNoCustomOverrides).as_ref(), BadgeTone::Muted, theme),
         };
 
         let toggle = div()
@@ -3525,7 +3627,7 @@ impl SettingsView {
                             .text_size(px(12.5 * theme.scale))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
-                            .child("Theme JSON overrides"),
+                            .child(tr(MsgId::SettingsThemeJsonOverrides)),
                     ),
             )
             .child(badge);
@@ -3542,7 +3644,7 @@ impl SettingsView {
                 .child(
                     button(
                         "settings-custom-theme-copy",
-                        "Copy JSON",
+                        zn_ui_theme::tr(zn_i18n::MsgId::SettingsCopyJson),
                         Some("copy"),
                         ButtonVariant::Outline,
                         28.,
@@ -3555,7 +3657,7 @@ impl SettingsView {
                 .child(
                     button(
                         "settings-custom-theme-paste",
-                        "Paste JSON",
+                        zn_ui_theme::tr(zn_i18n::MsgId::SettingsPasteJson),
                         Some("clipboard"),
                         ButtonVariant::Outline,
                         28.,
@@ -3572,7 +3674,7 @@ impl SettingsView {
                     .child(
                         button(
                             "settings-custom-theme-import",
-                            "Import file…",
+                            zn_ui_theme::tr(zn_i18n::MsgId::SettingsImportFileEllipsis),
                             Some("upload"),
                             ButtonVariant::Outline,
                             28.,
@@ -3585,7 +3687,7 @@ impl SettingsView {
                     .child(
                         button(
                             "settings-custom-theme-export",
-                            "Export file…",
+                            zn_ui_theme::tr(zn_i18n::MsgId::SettingsExportFileEllipsis),
                             Some("download"),
                             ButtonVariant::Outline,
                             28.,
@@ -3601,7 +3703,7 @@ impl SettingsView {
                 actions = actions.child(
                     button(
                         "settings-custom-theme-clear",
-                        "Clear",
+                        zn_ui_theme::tr(zn_i18n::MsgId::CommonClear),
                         Some("x"),
                         ButtonVariant::Outline,
                         28.,
@@ -3690,7 +3792,7 @@ impl SettingsView {
                     .ml(px(2.))
                     .text_size(px(12. * theme.scale))
                     .text_color(theme.muted_foreground)
-                    .child("Custom"),
+                    .child(tr(MsgId::SettingsCustom)),
             );
 
         let mut col = div().flex().flex_col().gap(px(8.)).child(swatch_row);
@@ -3710,7 +3812,7 @@ impl SettingsView {
                 input_row = input_row.child(
                     button(
                         "settings-accent-apply",
-                        "Apply",
+                        tr(MsgId::CommonApply).as_ref(),
                         None,
                         ButtonVariant::Outline,
                         28.,
@@ -3728,9 +3830,9 @@ impl SettingsView {
             div()
                 .text_size(px(12. * theme.scale))
                 .text_color(theme.muted_foreground)
-                .child(format!(
-                    "{} · accent applied live to buttons, selection, and focus rings.",
-                    active_scheme.label()
+                .child(zn_ui_theme::tf(
+                    MsgId::SettingsAccentLiveHint,
+                    &[("scheme", zn_i18n::Arg::Text(active_scheme.label()))],
                 )),
         )
     }
@@ -3772,7 +3874,7 @@ impl SettingsView {
                     .whitespace_nowrap()
                     .text_size(px(13. * theme.scale))
                     .text_color(theme.foreground)
-                    .child(snap.font_choice.label()),
+                    .child(snap.font_choice.localized_label()),
             )
             .child(icon("chevrons-up-down", 14., theme.muted_foreground));
 
@@ -3833,7 +3935,7 @@ impl SettingsView {
                                 })
                                 .text_color(theme.popover_foreground)
                                 .whitespace_nowrap()
-                                .child(choice.label()),
+                                .child(choice.localized_label()),
                         ),
                 );
             }
@@ -3876,11 +3978,11 @@ impl SettingsView {
 
         let make_card =
             |id: &'static str,
-             title: &'static str,
+             title: SharedString,
              engine_name: &'static str,
-             badge_text: &'static str,
+             badge_text: SharedString,
              badge_tone: BadgeTone,
-             summary: &'static str,
+             summary: SharedString,
              active: bool,
              on_select: Box<dyn Fn(&mut Window, &mut App) + 'static>| {
                 div()
@@ -3989,19 +4091,19 @@ impl SettingsView {
             })
             .child(icon("info", 14., theme.muted_foreground))
             .child(if info_open {
-                "Hide details"
+                tr(MsgId::SettingsCiteHideDetails)
             } else {
-                "How do these differ?"
+                tr(MsgId::SettingsCiteHowDiffer)
             });
 
         let (citeproc_card_badge, citeproc_card_tone) = if snap.citeproc_js_installing {
-            ("Downloading…", BadgeTone::Primary)
+            (tr(MsgId::SettingsStatusDownloading), BadgeTone::Primary)
         } else if snap.disk.citeproc_js_status.installed {
-            ("Slower · Installed", BadgeTone::Primary)
+            (tr(MsgId::SettingsCiteSlowerInstalled), BadgeTone::Primary)
         } else if citeproc_js_has_no_download() {
-            ("Optional", BadgeTone::Muted)
+            (tr(MsgId::FirstRunBadgeOptional), BadgeTone::Muted)
         } else {
-            ("Optional · Download", BadgeTone::Muted)
+            (tr(MsgId::SettingsCiteOptionalDownload), BadgeTone::Muted)
         };
 
         let cards = div()
@@ -4011,11 +4113,11 @@ impl SettingsView {
             .w_full()
             .child(make_card(
                 "settings-cite-engine-citeproc-rs",
-                "Recommended",
+                tr(MsgId::StateCiteEngineRecommended),
                 "citeproc-rs",
-                "Default",
+                tr(MsgId::ChromeDefault),
                 BadgeTone::Success,
-                "Fast, and gives the same result as Zotero for almost every style. Works the same on desktop and in the browser.",
+                tr(MsgId::SettingsCiteEngineRsDesc),
                 is_citeproc_rs,
                 Box::new(move |_window, cx| {
                     state_citeproc_rs.update(cx, |s, cx| {
@@ -4025,11 +4127,11 @@ impl SettingsView {
             ))
             .child(make_card(
                 "settings-cite-engine-citeproc",
-                "Zotero's formatter",
+                tr(MsgId::StateCiteEngineZotero),
                 "citeproc-js",
                 citeproc_card_badge,
                 citeproc_card_tone,
-                "The same formatter Zotero uses. Choose this if a citation looks different from Zotero.",
+                tr(MsgId::SettingsCiteEngineZoteroDesc),
                 is_citeproc,
                 Box::new(move |_window, cx| {
                     state_citeproc.update(cx, |s, cx| {
@@ -4039,11 +4141,11 @@ impl SettingsView {
             ))
             .child(make_card(
                 "settings-cite-engine-hayagriva",
-                "Quick preview",
+                tr(MsgId::StateCiteEngineQuick),
                 "Hayagriva",
-                "Basic",
+                tr(MsgId::SettingsCiteEngineBasic),
                 BadgeTone::Muted,
-                "The fastest, but it handles fewer style details. Good for very large libraries.",
+                tr(MsgId::SettingsCiteEngineHayagrivaDesc),
                 is_hayagriva,
                 Box::new(move |_window, cx| {
                     state_hayagriva.update(cx, |s, cx| {
@@ -4054,7 +4156,7 @@ impl SettingsView {
 
         let citeproc_panel = self.render_citeproc_js_installer_panel(snap, theme);
 
-        let detail = |name: &'static str, plain: &'static str, body: &'static str| {
+        let detail = |name: &'static str, plain: SharedString, body: SharedString| {
             div()
                 .flex()
                 .flex_col()
@@ -4111,24 +4213,24 @@ impl SettingsView {
                         .shadow(theme.raised_shadow())
                         .child(detail(
                             "citeproc-rs",
-                            "Recommended",
-                            "A rewrite in Rust of citeproc-js, Zotero's formatter, built into Zinc. A document with 1,000 citations formats in about a second, against about 8 seconds with citeproc-js. In our Word tests it gave exactly Zotero's result for all 84 citations and reference lists checked, in six common styles. Across all 2,867 official styles, 97.8% of 5,728 test citations and reference lists came out exactly as Zotero's formatter makes them; the rest are known mistakes in Zotero's formatter that citeproc-rs does not copy. For exactly what Zotero prints, mistakes included, switch to Zotero's formatter.",
+                            tr(MsgId::StateCiteEngineRecommended),
+                            tr(MsgId::SettingsCiteDetailRs),
                         ))
                         .child(detail(
                             "citeproc-js",
-                            "Zotero's formatter",
-                            "The formatter Zotero itself uses, running inside Zinc. It gives Zotero's result for every style, but it is slower and uses more memory.",
+                            tr(MsgId::StateCiteEngineZotero),
+                            tr(MsgId::SettingsCiteDetailZotero),
                         ))
                         .child(detail(
                             "Hayagriva",
-                            "Quick preview",
-                            "A separate formatter written for the Typst typesetting system. It reads the same style files but was written independently, so details can differ from Zotero: telling apart works by the same author in the same year (2020a, 2020b), name parts such as \"van\" or \"de\", when \"et al.\" starts, capitals in titles, and punctuation next to quotation marks. It is the fastest, which suits instant previews in very large libraries.",
+                            tr(MsgId::StateCiteEngineQuick),
+                            tr(MsgId::SettingsCiteDetailHayagriva),
                         ))
                         .child(
                             div()
                                 .text_size(px(12. * theme.scale))
                                 .text_color(theme.muted_foreground)
-                                .child("Microsoft Word and LibreOffice use the formatter chosen here (other editors can paste formatted citations via the clipboard). When Quick preview is chosen they use Recommended instead, so citations in your documents always match Zotero's."),
+                                .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsCiteFormatterNote)),
                         ),
                 )
             })
@@ -4157,9 +4259,9 @@ impl SettingsView {
             if !status.installed && status.source != CiteprocJsSource::EnvDisabled && !no_download {
                 let st_dl = self.state.clone();
                 let btn_label = if busy {
-                    "Downloading…"
+                    tr(MsgId::SettingsStatusDownloading)
                 } else {
-                    "Download citeproc-js"
+                    tr(MsgId::SettingsCiteDownloadCiteprocJs)
                 };
                 action_buttons = action_buttons.child(
                     button(
@@ -4190,7 +4292,7 @@ impl SettingsView {
                 action_buttons = action_buttons.child(
                     button(
                         "settings-open-citeproc-js-dir",
-                        "Open Folder",
+                        zn_ui_theme::tr(zn_i18n::MsgId::SettingsOpenFolder),
                         Some("folder-open"),
                         ButtonVariant::Outline,
                         26.,
@@ -4203,7 +4305,7 @@ impl SettingsView {
                         st_open.update(cx, |s, cx| match res {
                             Ok(_) => {}
                             Err(err) => s.toast(
-                                "Could not open vendor folder",
+                                tr(MsgId::SettingsCiteOpenVendorErr),
                                 Some(err),
                                 ToastKind::Error,
                                 cx,
@@ -4218,7 +4320,7 @@ impl SettingsView {
                 action_buttons = action_buttons.child(
                     button(
                         "settings-remove-citeproc-js",
-                        "Remove",
+                        zn_ui_theme::tr(zn_i18n::MsgId::SecurityRemove),
                         Some("trash-2"),
                         ButtonVariant::Danger,
                         26.,
@@ -4237,8 +4339,7 @@ impl SettingsView {
 
         #[cfg(target_arch = "wasm32")]
         {
-            action_buttons = action_buttons.child(status_badge(
-                "Desktop only",
+            action_buttons = action_buttons.child(status_badge(zn_ui_theme::tr(zn_i18n::MsgId::SettingsStatusDesktopOnly),
                 BadgeTone::Muted,
                 theme,
             ));
@@ -4289,11 +4390,11 @@ impl SettingsView {
                                         .text_size(px(12.5 * theme.scale))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme.foreground)
-                                        .child("citeproc-js runtime"),
+                                        .child(tr(MsgId::SettingsCiteRuntimeTitle)),
                                 )
                                 .child(status_badge(badge_label, badge_tone, theme))
                                 .child(status_badge(
-                                    "Optional · CPAL-1.0 / AGPL-3.0 · Not bundled",
+                                    zn_ui_theme::tr(zn_i18n::MsgId::SettingsBadgeOptionalCpalAgpl),
                                     BadgeTone::Muted,
                                     theme,
                                 )),
@@ -4350,7 +4451,7 @@ impl SettingsView {
                         div()
                             .text_size(px(11.5 * theme.scale))
                             .text_color(theme.foreground)
-                            .child(format!("Download failed: {err}")),
+                            .child(tr_args(MsgId::SettingsCiteDownloadFailed, &[("err", err)])),
                     ),
             );
         }
@@ -4385,12 +4486,14 @@ impl SettingsView {
         let visible_limit = self.csl_visible_limit.max(CSL_PAGE_SIZE);
 
         let view_tab = cx.entity();
+        let l_installed = tr(MsgId::ChromeInstalled);
+        let l_online = tr(MsgId::SettingsCiteTabOnline);
         let mode_toggle = segmented(
             "settings-csl-mode-toggle",
             active_tab,
             &[
-                (CslPickerTab::Installed, "Installed"),
-                (CslPickerTab::Online, "Get More Styles (Online)"),
+                (CslPickerTab::Installed, l_installed.as_ref()),
+                (CslPickerTab::Online, l_online.as_ref()),
             ],
             theme,
             move |tab, _window, cx| {
@@ -4442,7 +4545,7 @@ impl SettingsView {
 
         let browse_link = button(
             "settings-csl-browse-online",
-            "Browse zotero.org/styles ↗",
+            zn_ui_theme::tr(zn_i18n::MsgId::SettingsBrowseZoteroStyles),
             Some("external-link"),
             ButtonVariant::Ghost,
             24.,
@@ -4521,7 +4624,7 @@ impl SettingsView {
                     .flex_wrap()
                     .items_center()
                     .gap(px(6.));
-                for &(cat_id, cat_label) in CSL_CATEGORIES {
+                for &(cat_id, cat_label_id) in CSL_CATEGORIES {
                     let count = if cat_id == "all" {
                         query_matched.len()
                     } else {
@@ -4532,9 +4635,10 @@ impl SettingsView {
                     };
                     let is_active = active_cat == cat_id;
                     let view_handle = cx.entity();
+                    let cat_label = tr(cat_label_id);
                     chips = chips.child(filter_chip(
                         SharedString::from(format!("settings-csl-cat-{cat_id}")),
-                        cat_label,
+                        cat_label.as_ref(),
                         Some(count),
                         is_active,
                         theme,
@@ -4550,9 +4654,17 @@ impl SettingsView {
 
                 let total = filtered.len();
                 let summary = if total == all_styles.len() {
-                    format!("{} installed", all_styles.len())
+                    let count_s = all_styles.len().to_string();
+                    tr_args(MsgId::SettingsExtInstalledCount, &[("count", count_s.as_str())])
+                        .to_string()
                 } else {
-                    format!("{} of {} installed", total, all_styles.len())
+                    let shown_s = total.to_string();
+                    let total_s = all_styles.len().to_string();
+                    tr_args(
+                        MsgId::SettingsCiteInstalledOf,
+                        &[("shown", shown_s.as_str()), ("total", total_s.as_str())],
+                    )
+                    .to_string()
                 };
 
                 if filtered.is_empty() {
@@ -4569,12 +4681,12 @@ impl SettingsView {
                                 div()
                                     .text_size(px(12.5 * theme.scale))
                                     .text_color(theme.muted_foreground)
-                                    .child("No installed styles match your search."),
+                                    .child(tr(MsgId::ChromeCiteNoInstalledMatch)),
                             )
                             .child(
                                 button(
                                     "settings-csl-empty-try-online",
-                                    "Search Zotero Style Repository Online",
+                                    zn_ui_theme::tr(zn_i18n::MsgId::SettingsSearchZoteroRepo),
                                     Some("globe"),
                                     ButtonVariant::Outline,
                                     26.,
@@ -4609,7 +4721,7 @@ impl SettingsView {
                             .gap(px(6.));
                         if style.is_custom {
                             badges =
-                                badges.child(status_badge("Custom", BadgeTone::Success, theme));
+                                badges.child(status_badge(tr(MsgId::SettingsCustom).as_ref(), BadgeTone::Success, theme));
                         }
                         #[cfg(not(target_arch = "wasm32"))]
                         {
@@ -4747,11 +4859,17 @@ impl SettingsView {
                                         .text_size(px(12. * theme.scale))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.primary)
-                                        .child(format!(
-                                            "Showing {} of {} · Show more",
-                                            format_number(shown as i64),
-                                            format_number(total as i64),
-                                        )),
+                                        .child({
+                                            let shown_s = format_number(shown as i64);
+                                            let total_s = format_number(total as i64);
+                                            tr_args(
+                                                MsgId::SettingsCiteShowingShowMore,
+                                                &[
+                                                    ("shown", shown_s.as_str()),
+                                                    ("total", total_s.as_str()),
+                                                ],
+                                            )
+                                        }),
                                 ),
                         );
                     }
@@ -4766,12 +4884,13 @@ impl SettingsView {
                     .flex_wrap()
                     .items_center()
                     .gap(px(6.));
-                for &(cat_id, cat_label) in CSL_CATEGORIES {
+                for &(cat_id, cat_label_id) in CSL_CATEGORIES {
                     let is_active = active_cat == cat_id;
                     let view_handle = cx.entity();
+                    let cat_label = tr(cat_label_id);
                     chips = chips.child(filter_chip(
                         SharedString::from(format!("settings-csl-online-cat-{cat_id}")),
-                        cat_label,
+                        cat_label.as_ref(),
                         None,
                         is_active,
                         theme,
@@ -4800,10 +4919,10 @@ impl SettingsView {
                                     div()
                                         .text_size(px(12.5 * theme.scale))
                                         .text_color(theme.muted_foreground)
-                                        .child("Loading styles from the Zotero Style Repository…"),
+                                        .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsLoadingZoteroStyles)),
                                 ),
                         );
-                        "Loading…".to_owned()
+                        tr(MsgId::RelatedLoading).to_string()
                     }
                     RepoIndexState::Error(err) => {
                         let err_msg = err.clone();
@@ -4823,7 +4942,7 @@ impl SettingsView {
                                             .text_size(px(12.5 * theme.scale))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.foreground)
-                                            .child("Could not reach the Zotero Style Repository"),
+                                            .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsCouldNotReachRepo)),
                                     )
                                     .child(
                                         div()
@@ -4841,7 +4960,7 @@ impl SettingsView {
                                             .child(
                                                 button(
                                                     "settings-csl-repo-retry",
-                                                    "Try again",
+                                                    zn_ui_theme::tr(zn_i18n::MsgId::SettingsTryAgain),
                                                     Some("refresh-cw"),
                                                     ButtonVariant::Outline,
                                                     26.,
@@ -4853,7 +4972,7 @@ impl SettingsView {
                                             ),
                                     ),
                             );
-                        "Offline".to_owned()
+                        tr(MsgId::StatusOffline).to_string()
                     }
                     RepoIndexState::Loaded(entries) => {
                         let cat_filter = if active_cat == "all" {
@@ -4884,7 +5003,7 @@ impl SettingsView {
                                         div()
                                             .text_size(px(12.5 * theme.scale))
                                             .text_color(theme.muted_foreground)
-                                            .child("No styles in the Zotero repository match your search."),
+                                            .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsNoRepoStylesMatch)),
                                     ),
                             );
                         } else {
@@ -4927,7 +5046,7 @@ impl SettingsView {
                                 let subtitle = subtitle_parts.join(" · ");
 
                                 let right_action = if is_active {
-                                    status_badge("In use", BadgeTone::Success, theme)
+                                    status_badge(tr(MsgId::SettingsStatusInUse).as_ref(), BadgeTone::Success, theme)
                                         .into_any_element()
                                 } else if is_installed {
                                     let st = self.state.clone();
@@ -4938,13 +5057,13 @@ impl SettingsView {
                                         .flex_none()
                                         .items_center()
                                         .gap(px(6.))
-                                        .child(status_badge("Installed", BadgeTone::Success, theme))
+                                        .child(status_badge(tr(MsgId::ChromeInstalled).as_ref(), BadgeTone::Success, theme))
                                         .child(
                                             button(
                                                 SharedString::from(format!(
                                                     "settings-csl-repo-use-{idx}"
                                                 )),
-                                                "Use",
+                                                zn_ui_theme::tr(zn_i18n::MsgId::SettingsBtnUse),
                                                 None,
                                                 ButtonVariant::Outline,
                                                 24.,
@@ -4973,9 +5092,9 @@ impl SettingsView {
                                             "settings-csl-repo-install-{idx}"
                                         )),
                                         if is_installing {
-                                            "Installing…"
+                                            tr(MsgId::FirstRunInstallingEllipsis)
                                         } else {
-                                            "Install & Use"
+                                            tr(MsgId::SettingsCiteInstallAndUse)
                                         },
                                         Some("download"),
                                         ButtonVariant::Primary,
@@ -5100,24 +5219,37 @@ impl SettingsView {
                                                 .text_size(px(12. * theme.scale))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(theme.primary)
-                                                .child(format!(
-                                                    "Showing {} of {} · Show more",
-                                                    format_number(shown as i64),
-                                                    format_number(total_matches as i64),
-                                                )),
+                                                .child({
+                                                    let shown_s = format_number(shown as i64);
+                                                    let total_s = format_number(total_matches as i64);
+                                                    tr_args(
+                                                        MsgId::SettingsCiteShowingShowMore,
+                                                        &[
+                                                            ("shown", shown_s.as_str()),
+                                                            ("total", total_s.as_str()),
+                                                        ],
+                                                    )
+                                                }),
                                         ),
                                 );
                             }
                         }
 
                         if total_matches == total_repo {
-                            format!("{} styles online", format_number(total_repo as i64))
-                        } else {
-                            format!(
-                                "{} of {} styles",
-                                format_number(total_matches as i64),
-                                format_number(total_repo as i64),
+                            let count_s = format_number(total_repo as i64);
+                            tr_args(
+                                MsgId::SettingsCiteStylesOnlineCount,
+                                &[("count", count_s.as_str())],
                             )
+                            .to_string()
+                        } else {
+                            let shown_s = format_number(total_matches as i64);
+                            let total_s = format_number(total_repo as i64);
+                            tr_args(
+                                MsgId::SettingsCiteStylesOfTotal,
+                                &[("shown", shown_s.as_str()), ("total", total_s.as_str())],
+                            )
+                            .to_string()
                         }
                     }
                 };
@@ -5209,9 +5341,9 @@ impl SettingsView {
                     div()
                         .text_size(px(12. * theme.scale))
                         .text_color(theme.muted_foreground)
-                        .child("Installing local .csl style files from disk is available in the Zinc desktop app."),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsInstallLocalCslDesktopOnly)),
                 )
-                .child(status_badge("Desktop only", BadgeTone::Muted, theme))
+                .child(status_badge(tr(MsgId::SettingsStatusDesktopOnly).as_ref(), BadgeTone::Muted, theme))
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -5239,7 +5371,7 @@ impl SettingsView {
                         .child(
                             button(
                                 "settings-csl-browse-btn",
-                                "Browse .csl…",
+                                zn_ui_theme::tr(zn_i18n::MsgId::SettingsBrowseCsl),
                                 Some("folder-open"),
                                 ButtonVariant::Outline,
                                 28.,
@@ -5251,7 +5383,7 @@ impl SettingsView {
                                         files: true,
                                         directories: false,
                                         multiple: false,
-                                        prompt: Some("Select a .csl citation style file".into()),
+                                        prompt: Some(zn_ui_theme::tr(zn_i18n::MsgId::SettingsSelectCslFile)),
                                     });
                                     cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                                         if let Ok(Ok(Some(paths))) = rx.await {
@@ -5273,7 +5405,7 @@ impl SettingsView {
                         .child(
                             button(
                                 "settings-csl-install-btn",
-                                "Install style",
+                                zn_ui_theme::tr(zn_i18n::MsgId::SettingsInstallStyle),
                                 Some("upload"),
                                 ButtonVariant::Outline,
                                 28.,
@@ -5291,7 +5423,10 @@ impl SettingsView {
                         .font_family(theme.font_mono.clone())
                         .text_size(px(11. * theme.scale))
                         .text_color(theme.muted_foreground)
-                        .child(format!("Personal styles folder: {}", styles_dir.display())),
+                        .child({
+                            let path_s = styles_dir.display().to_string();
+                            tr_args(MsgId::SettingsCitePersonalFolder, &[("path", path_s.as_str())])
+                        }),
                 )
         }
     }
@@ -5359,7 +5494,7 @@ impl SettingsView {
                     .text_color(theme.muted_foreground)
                     .mr(px(2.))
                     .whitespace_nowrap()
-                    .child("Preview as"),
+                    .child(tr(MsgId::SettingsCitePreviewAs)),
             );
 
         let choices = snap
@@ -5420,7 +5555,7 @@ impl SettingsView {
     /// Render a single or multi-line bibliography as clean, scannable entry rows.
     fn render_bibliography_entries(
         bibliography: &str,
-        empty_placeholder: &'static str,
+        empty_placeholder: impl Into<SharedString>,
         font_size: f32,
         theme: &ThemeTokens,
     ) -> Div {
@@ -5434,7 +5569,7 @@ impl SettingsView {
                 .font_family(theme.font_title.clone())
                 .text_size(px(font_size * theme.scale))
                 .text_color(theme.muted_foreground)
-                .child(empty_placeholder);
+                .child(empty_placeholder.into());
         }
         if lines.len() == 1 {
             return div()
@@ -5466,9 +5601,12 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> Div {
         let heading = if sel.installed {
-            format!("Preview: {}", sel.title)
+            tr_args(MsgId::SettingsCitePreviewTitle, &[("title", sel.title.as_str())])
         } else {
-            format!("Preview: {} (not installed)", sel.title)
+            tr_args(
+                MsgId::SettingsCitePreviewNotInstalled,
+                &[("title", sel.title.as_str())],
+            )
         };
         let is_installing = self.repo_installing_id.as_deref() == Some(sel.id.as_str());
         let id = sel.id.clone();
@@ -5478,7 +5616,7 @@ impl SettingsView {
         let action = if sel.installed {
             button(
                 "settings-csl-preview-use",
-                "Use this style",
+                zn_ui_theme::tr(zn_i18n::MsgId::SettingsUseThisStyle),
                 None,
                 ButtonVariant::Primary,
                 24.,
@@ -5501,9 +5639,9 @@ impl SettingsView {
             button(
                 "settings-csl-preview-install",
                 if is_installing {
-                    "Installing…"
+                    tr(MsgId::FirstRunInstallingEllipsis)
                 } else {
-                    "Install & Use"
+                    tr(MsgId::SettingsCiteInstallAndUse)
                 },
                 Some("download"),
                 ButtonVariant::Primary,
@@ -5518,7 +5656,7 @@ impl SettingsView {
 
         let back = button(
             "settings-csl-preview-back",
-            "Back to current style",
+            zn_ui_theme::tr(zn_i18n::MsgId::SettingsBackToCurrentStyle),
             None,
             ButtonVariant::Ghost,
             24.,
@@ -5529,7 +5667,9 @@ impl SettingsView {
         }));
 
         let body: Div = match &sel.status {
-            OnlineStylePreviewStatus::Loading => preview_note("Loading preview…", theme),
+            OnlineStylePreviewStatus::Loading => {
+                preview_note(tr(MsgId::SettingsCiteLoadingPreview).as_ref(), theme)
+            }
             OnlineStylePreviewStatus::Failed(msg) => {
                 let retry_id = sel.id.clone();
                 let retry_title = sel.title.clone();
@@ -5552,7 +5692,7 @@ impl SettingsView {
                         div().flex().flex_row().child(
                             button(
                                 "settings-csl-preview-retry",
-                                "Try again",
+                                zn_ui_theme::tr(zn_i18n::MsgId::SettingsTryAgain),
                                 Some("refresh-cw"),
                                 ButtonVariant::Outline,
                                 24.,
@@ -5573,7 +5713,7 @@ impl SettingsView {
                 .flex()
                 .flex_col()
                 .gap(px(8.))
-                .child(Self::preview_texts(out, "Citation", theme))
+                .child(Self::preview_texts(out, tr(MsgId::SettingsCiteCitation).as_ref(), theme))
                 .child(
                     div()
                         .text_size(px(11. * theme.scale))
@@ -5619,9 +5759,10 @@ impl SettingsView {
     /// The sample in-text citation and reference-list entry of a finished preview.
     fn preview_texts(
         out: &EnginePreviewOutput,
-        citation_heading: &'static str,
+        citation_heading: &str,
         theme: &ThemeTokens,
     ) -> Div {
+        let citation_heading = citation_heading.to_owned();
         let citation_empty = out.citation.trim().is_empty();
         let bibliography_entry_count = out
             .bibliography
@@ -5629,14 +5770,14 @@ impl SettingsView {
             .filter(|line| !line.trim().is_empty())
             .count();
         let citation_text = if citation_empty {
-            "This style gave no in-text citation for this item.".to_owned()
+            tr(MsgId::SettingsCiteNoInText).to_string()
         } else {
             out.citation.clone()
         };
         let bibliography_heading = if bibliography_entry_count > 1 {
-            "Bibliography"
+            tr(MsgId::ChromeCiteBibliography)
         } else {
-            "Bibliography entry"
+            tr(MsgId::SettingsCiteBibEntry)
         };
         div()
             .flex()
@@ -5679,7 +5820,7 @@ impl SettingsView {
                     )
                     .child(Self::render_bibliography_entries(
                         &out.bibliography,
-                        "This style has no bibliography.",
+                        tr(MsgId::ChromeCiteNoBib),
                         13.,
                         theme,
                     )),
@@ -5731,9 +5872,9 @@ impl SettingsView {
                     )
                     .child(status_badge(
                         match style_category {
-                            "numeric" => "Numeric",
-                            "note" => "Note",
-                            _ => "Author-Date",
+                            "numeric" => tr(MsgId::IntStyleNumeric),
+                            "note" => tr(MsgId::ListChildNote),
+                            _ => tr(MsgId::IntStyleAuthorDate),
                         },
                         match style_category {
                             "numeric" => BadgeTone::Primary,
@@ -5743,16 +5884,16 @@ impl SettingsView {
                         theme,
                     ))
                     .when(updating, |d| {
-                        d.child(status_badge("Updating…", BadgeTone::Muted, theme))
+                        d.child(status_badge(tr(MsgId::SettingsStatusUpdating).as_ref(), BadgeTone::Muted, theme))
                     }),
             )
             .child(
                 button(
                     "settings-cite-preview-mode-toggle",
                     if compare_all {
-                        "Comparing all three"
+                        tr(MsgId::SettingsCiteComparingAll)
                     } else {
-                        "Compare all three"
+                        tr(MsgId::SettingsCiteCompareAll)
                     },
                     None,
                     if compare_all {
@@ -5773,14 +5914,14 @@ impl SettingsView {
             );
 
         let citation_heading = if style_category == "note" {
-            "Footnote citation"
+            tr(MsgId::SettingsCiteFootnoteCitation)
         } else {
-            "In-text citation"
+            tr(MsgId::SettingsCiteInTextCitation)
         };
 
         let body: Div = if compare_all {
             if snap.cite_preview_pending && snap.cite_preview_comparison.is_none() {
-                preview_note("Formatting with all three…", theme)
+                preview_note(tr(MsgId::SettingsCiteFormattingAll).as_ref(), theme)
             } else if let Some(cmp) = &snap.cite_preview_comparison {
                 let js_ms = cmp
                     .citeproc_js
@@ -5805,7 +5946,7 @@ impl SettingsView {
                                 &cmp.citeproc_rs,
                                 CiteEngine::CiteprocRs,
                                 snap.cite_engine == CiteEngine::CiteprocRs,
-                                citation_heading,
+                                citation_heading.as_ref(),
                                 js_ms,
                                 theme,
                             ))
@@ -5814,7 +5955,7 @@ impl SettingsView {
                                 &cmp.citeproc_js,
                                 CiteEngine::Citeproc,
                                 snap.cite_engine == CiteEngine::Citeproc,
-                                citation_heading,
+                                citation_heading.as_ref(),
                                 js_ms,
                                 theme,
                             ))
@@ -5823,7 +5964,7 @@ impl SettingsView {
                                 &cmp.hayagriva,
                                 CiteEngine::Hayagriva,
                                 snap.cite_engine == CiteEngine::Hayagriva,
-                                citation_heading,
+                                citation_heading.as_ref(),
                                 js_ms,
                                 theme,
                             )),
@@ -5832,7 +5973,7 @@ impl SettingsView {
                         div()
                             .text_size(px(11. * theme.scale))
                             .text_color(theme.muted_foreground)
-                            .child(SPEED_SAMPLE_NOTE),
+                            .child(zn_ui_state::speed_sample_note()),
                     )
             } else {
                 let state_run = self.state.clone();
@@ -5851,12 +5992,12 @@ impl SettingsView {
                         div()
                             .text_size(px(12. * theme.scale))
                             .text_color(theme.muted_foreground)
-                            .child("See this style written out by all three side by side."),
+                            .child(tr(MsgId::SettingsCiteCompareAllThree)),
                     )
                     .child(
                         button(
                             "settings-cite-run-3way-preview",
-                            "Run Preview",
+                            zn_ui_theme::tr(zn_i18n::MsgId::SettingsRunPreview),
                             None,
                             ButtonVariant::Primary,
                             26.,
@@ -5877,9 +6018,11 @@ impl SettingsView {
                 .filter(|o| o.engine == cite_runtime_engine(snap.cite_engine));
 
             let (active_badge_text, active_badge_tone) = match snap.cite_engine {
-                CiteEngine::Citeproc => ("Zotero's formatter · Live", BadgeTone::Primary),
-                CiteEngine::CiteprocRs => ("Recommended · Live", BadgeTone::Success),
-                CiteEngine::Hayagriva => ("Quick preview · Live", BadgeTone::Muted),
+                CiteEngine::Citeproc => (tr(MsgId::SettingsCiteLiveZotero), BadgeTone::Primary),
+                CiteEngine::CiteprocRs => {
+                    (tr(MsgId::SettingsCiteLiveRecommended), BadgeTone::Success)
+                }
+                CiteEngine::Hayagriva => (tr(MsgId::SettingsCiteLiveQuick), BadgeTone::Muted),
             };
 
             let mut single_header = div()
@@ -5891,7 +6034,7 @@ impl SettingsView {
                 .child(status_badge(active_badge_text, active_badge_tone, theme));
             if snap.cite_preview_pending {
                 single_header =
-                    single_header.child(status_badge("Formatting…", BadgeTone::Muted, theme));
+                    single_header.child(status_badge(tr(MsgId::ChromeCiteFormatting).as_ref(), BadgeTone::Muted, theme));
             }
 
             let mut single = div()
@@ -5907,7 +6050,7 @@ impl SettingsView {
 
             match active_out {
                 None if snap.cite_preview_pending => {
-                    single = single.child(preview_note("Formatting the preview…", theme));
+                    single = single.child(preview_note(tr(MsgId::SettingsCiteFormattingPreview).as_ref(), theme));
                 }
                 None => {
                     let state_run = self.state.clone();
@@ -5918,11 +6061,11 @@ impl SettingsView {
                             .items_center()
                             .justify_between()
                             .gap(px(10.))
-                            .child(preview_note("No preview yet.", theme))
+                            .child(preview_note(tr(MsgId::SettingsCiteNoPreviewYet).as_ref(), theme))
                             .child(
                                 button(
                                     "settings-cite-run-single-preview",
-                                    "Run Preview",
+                                    zn_ui_theme::tr(zn_i18n::MsgId::SettingsRunPreview),
                                     None,
                                     ButtonVariant::Primary,
                                     26.,
@@ -5951,7 +6094,7 @@ impl SettingsView {
                 }
                 Some(out) => {
                     single = single
-                        .child(Self::preview_texts(out, citation_heading, theme))
+                        .child(Self::preview_texts(out, citation_heading.as_ref(), theme))
                         .child(
                             div()
                                 .text_size(px(11. * theme.scale))
@@ -5988,20 +6131,20 @@ impl SettingsView {
         out: &EnginePreviewOutput,
         target_engine: CiteEngine,
         is_active: bool,
-        citation_heading: &'static str,
+        citation_heading: &str,
         js_ms: Option<u64>,
         theme: &ThemeTokens,
     ) -> Div {
         let state_use = self.state.clone();
         let (parity_label, parity_tone) = if out.error.is_some() {
-            ("Error", BadgeTone::Error)
+            (tr(MsgId::ChromeSyncStateError), BadgeTone::Error)
         } else if out.engine == CiteRuntimeEngine::CiteprocJs {
-            ("Same as Zotero", BadgeTone::Primary)
+            (tr(MsgId::SettingsCiteSameAsZotero), BadgeTone::Primary)
         } else {
             match out.matches_js {
-                Some(true) => ("Matches Zotero", BadgeTone::Success),
-                Some(false) => ("Differs", BadgeTone::Warning),
-                None => ("Live", BadgeTone::Primary),
+                Some(true) => (tr(MsgId::SettingsCiteMatchesZotero), BadgeTone::Success),
+                Some(false) => (tr(MsgId::SettingsCiteDiffers), BadgeTone::Warning),
+                None => (tr(MsgId::SettingsCiteLive), BadgeTone::Primary),
             }
         };
 
@@ -6059,9 +6202,9 @@ impl SettingsView {
                             ),
                     )
                     .child(if is_active {
-                        status_badge("Active", BadgeTone::Primary, theme).into_any_element()
+                        status_badge(tr(MsgId::SettingsStatusActive).as_ref(), BadgeTone::Primary, theme).into_any_element()
                     } else {
-                        button(use_btn_id, "Use", None, ButtonVariant::Outline, 22., theme)
+                        button(use_btn_id, tr(MsgId::SettingsBtnUse).as_ref(), None, ButtonVariant::Outline, 22., theme)
                             .on_click(move |_ev, _window, cx| {
                                 state_use.update(cx, |s, cx| {
                                     s.cite_engine = target_engine;
@@ -6086,18 +6229,19 @@ impl SettingsView {
         if out.error.is_none() {
             let speed_text = match (out.engine, js_ms) {
                 (CiteRuntimeEngine::CiteprocJs, _) => {
-                    Some("The baseline for this comparison".to_owned())
+                    Some(tr(MsgId::SettingsCiteBaselineNote).to_string())
                 }
                 (_, Some(js)) => Some(speed_vs_citeproc_js(out.elapsed_ms, js)),
                 (_, None) => None,
             };
+            let dur_s = format_duration_ms(out.elapsed_ms);
             let mut timing = div().flex().flex_col().gap(px(2.)).child(
                 div()
                     .text_size(px(11. * theme.scale))
                     .text_color(theme.muted_foreground)
-                    .child(format!(
-                        "Formatted in {}",
-                        format_duration_ms(out.elapsed_ms)
+                    .child(tr_args(
+                        MsgId::SettingsCiteFormattedIn,
+                        &[("time", dur_s.as_str())],
                     )),
             );
             if let Some(text) = speed_text {
@@ -6142,7 +6286,7 @@ impl SettingsView {
                                 .text_size(px(10.5 * theme.scale))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.muted_foreground)
-                                .child(citation_heading),
+                                .child(citation_heading.to_owned()),
                         )
                         .child(
                             div()
@@ -6162,11 +6306,11 @@ impl SettingsView {
                                 .text_size(px(10.5 * theme.scale))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.muted_foreground)
-                                .child("Bibliography"),
+                                .child(tr(MsgId::ChromeCiteBibliography)),
                         )
                         .child(Self::render_bibliography_entries(
                             &out.bibliography,
-                            "No bibliography for this style.",
+                            tr(MsgId::SettingsCiteNoBibForStyle),
                             12.,
                             theme,
                         )),
@@ -6236,7 +6380,7 @@ impl SettingsView {
             .child(
                 button(
                     "settings-open-shortcut-overlay",
-                    "Open Shortcut Overlay",
+                    zn_ui_theme::tr(zn_i18n::MsgId::SettingsOpenShortcutOverlay),
                     Some("keyboard"),
                     ButtonVariant::Outline,
                     28.,
@@ -6252,7 +6396,7 @@ impl SettingsView {
             .child(
                 button(
                     "settings-reset-all-shortcuts",
-                    "Reset all shortcuts",
+                    zn_ui_theme::tr(zn_i18n::MsgId::SettingsResetAllShortcuts),
                     Some("rotate-ccw"),
                     ButtonVariant::Outline,
                     28.,
@@ -6274,10 +6418,7 @@ impl SettingsView {
                 div()
                     .text_size(px(12. * theme.scale))
                     .text_color(theme.muted_foreground)
-                    .child(
-                        "To change a shortcut, choose Change, then press the keys you want. \
-                         Press Esc to cancel. Shortcuts marked Fixed cannot be changed.",
-                    ),
+                    .child(tr(MsgId::SettingsShortcutsHelpLine)),
             );
 
         if matched.is_empty() && matched_commands.is_empty() {
@@ -6298,21 +6439,21 @@ impl SettingsView {
                         div()
                             .text_size(px(12.5 * theme.scale))
                             .text_color(theme.muted_foreground)
-                            .child("No shortcuts match your filter."),
+                            .child(tr(MsgId::SettingsShortcutsNoMatch)),
                     ),
             );
         }
 
-        let groups = [
-            "Library",
-            "Navigation",
-            "Tags 1–9",
-            "Reader",
-            "Notes",
-            "Window / Layout",
+        let groups: &[(&str, MsgId)] = &[
+            ("Library", MsgId::SidebarLibrary),
+            ("Navigation", MsgId::ShortcutGroupNavigation),
+            ("Tags 1–9", MsgId::SettingsShortcutsGroupTags),
+            ("Reader", MsgId::SettingsSecReader),
+            ("Notes", MsgId::A11yNotes),
+            ("Window / Layout", MsgId::ShortcutGroupWindow),
         ];
 
-        for group_name in groups {
+        for &(group_name, group_msg) in groups {
             let group_rows: Vec<_> = matched
                 .iter()
                 .copied()
@@ -6337,7 +6478,7 @@ impl SettingsView {
                 .bg(theme.background)
                 .px(px(12.))
                 .pb(px(4.))
-                .child(group_heading(group_name, theme));
+                .child(group_heading(tr(group_msg).as_ref(), theme));
 
             let len = group_commands.len() + group_rows.len();
             for (idx, def) in group_commands.iter().copied().enumerate() {
@@ -6364,7 +6505,7 @@ impl SettingsView {
                                 .min_w_0()
                                 .text_size(px(12.5 * theme.scale))
                                 .text_color(theme.foreground)
-                                .child(entry.label),
+                                .child(Self::fixed_shortcut_label_tr(entry.label)),
                         )
                         .child(
                             div()
@@ -6379,7 +6520,7 @@ impl SettingsView {
                                         .w(px(56.))
                                         .text_size(px(11. * theme.scale))
                                         .text_color(theme.muted_foreground)
-                                        .child("Fixed"),
+                                        .child(tr(MsgId::SettingsShortcutsFixed)),
                                 ),
                         ),
                 );
@@ -6395,7 +6536,77 @@ impl SettingsView {
         container
     }
 
-    /// One changeable shortcut: name, current keys, Change / Cancel, Reset, and (when needed) a
+    fn fixed_shortcut_label_tr(label: &'static str) -> SharedString {
+        match label {
+            "Open item PDF or primary attachment" => tr(MsgId::SettingsFixedScOpenPdf),
+            "Move selected items to Trash" => tr(MsgId::ChromeShortcutsMoveTrash),
+            "Mark selected items read or unread" => tr(MsgId::SettingsFixedScReadUnread),
+            "Move through items or sidebar rows" => tr(MsgId::SettingsFixedScMoveRows),
+            "Extend item selection" => tr(MsgId::SettingsFixedScExtendSel),
+            "Collapse / expand attachments or collection" => tr(MsgId::SettingsFixedScToggleExpand),
+            "Open / close all attachments or collections" => {
+                tr(MsgId::SettingsFixedScToggleExpandAll)
+            }
+            "Jump to first / last row" => tr(MsgId::SettingsFixedScJumpFirstLast),
+            "Rename the selected collection or saved search" => tr(MsgId::SettingsFixedScRenameColl),
+            "Go to tab 1–9 (9 is the last tab)" => tr(MsgId::SettingsFixedScGotoTab),
+            "Search open and recently closed tabs" => tr(MsgId::SettingsFixedScSearchTabs),
+            "Toggle coloured tag at position 1–9" => tr(MsgId::SettingsFixedScToggleTag),
+            "Clear active search or tag filter" => tr(MsgId::SettingsFixedScClearSearch),
+            "Zoom PDF in / out" => tr(MsgId::SettingsFixedScZoomPdf),
+            "Fit PDF to page width" => tr(MsgId::SettingsFixedScFitWidth),
+            "Scroll the document by most of a screen" => tr(MsgId::SettingsFixedScScrollScreen),
+            "Bold / italic in note editor" => tr(MsgId::SettingsFixedScBoldItalic),
+            "Undo / redo" => tr(MsgId::SettingsFixedScUndoRedo),
+            "Reopen the last closed tab" => tr(MsgId::SettingsFixedScReopenTab),
+            "Open a new window" => tr(MsgId::SettingsFixedScNewWindow),
+            "Hide Zinc / hide the other apps" => tr(MsgId::SettingsFixedScHideApps),
+            "Hide Zinc" => tr(MsgId::MenuHideZinc),
+            "Minimize the window" => tr(MsgId::SettingsFixedScMinimize),
+            _ => SharedString::new_static(label),
+        }
+    }
+
+    fn shortcut_command_label_tr(id: &str, fallback: &'static str) -> SharedString {
+    match id {
+        "library.select_all" => tr(MsgId::ShortcutSelectAll),
+        "library.copy_citation" => tr(MsgId::ShortcutCopyCitation),
+        "library.copy_bibliography" => tr(MsgId::ShortcutCopyBibliography),
+        "library.advanced_search" => tr(MsgId::ShortcutAdvancedSearch),
+        "library.focus_search" => tr(MsgId::ShortcutFocusSearch),
+        "library.new_item" => tr(MsgId::ShortcutNewItem),
+        "library.add_by_identifier" => tr(MsgId::ShortcutAddByIdentifier),
+        "library.new_note" => tr(MsgId::ShortcutNewNote),
+        "library.import" => tr(MsgId::ShortcutImportFiles),
+        "library.import_clipboard" => tr(MsgId::ShortcutImportClipboard),
+        "tabs.next" => tr(MsgId::ShortcutNextTab),
+        "tabs.previous" => tr(MsgId::ShortcutPrevTab),
+        "tabs.new" => tr(MsgId::ShortcutNewTab),
+        "tabs.close" => tr(MsgId::ShortcutCloseTab),
+        "app.settings" => tr(MsgId::ShortcutOpenSettings),
+        "app.shortcut_help" => tr(MsgId::ShortcutShowHelp),
+        "nav.next_pane" => tr(MsgId::ShortcutNextPane),
+        "nav.previous_pane" => tr(MsgId::ShortcutPrevPane),
+        "app.focus_sidebar" => tr(MsgId::ShortcutFocusSidebar),
+        "reader.find" => tr(MsgId::ShortcutReaderFind),
+        "reader.read_aloud" => tr(MsgId::ShortcutReadAloud),
+        "reader.read_aloud_next" => tr(MsgId::ShortcutReadAloudNext),
+        "reader.read_aloud_previous" => tr(MsgId::ShortcutReadAloudPrev),
+        "reader.read_aloud_next_paragraph" => tr(MsgId::ShortcutReadAloudNextPara),
+        "reader.read_aloud_previous_paragraph" => tr(MsgId::ShortcutReadAloudPrevPara),
+        "app.toggle_sidebar" => tr(MsgId::ShortcutToggleSidebar),
+        "app.toggle_item_pane" => tr(MsgId::ShortcutToggleItemPane),
+        "app.toggle_menubar" => tr(MsgId::ShortcutToggleMenubar),
+        "app.layout_edit" => tr(MsgId::ShortcutLayoutEdit),
+        "layout.undo" => tr(MsgId::ShortcutLayoutUndo),
+        "app.sync_now" => tr(MsgId::ShortcutSyncNow),
+        "app.sync_status" => tr(MsgId::ShortcutSyncStatus),
+        "app.quit" => tr(MsgId::ShortcutQuit),
+        _ => SharedString::from(fallback),
+    }
+}
+
+/// One changeable shortcut: name, current keys, Change / Cancel, Reset, and (when needed) a
     /// plain message or a question about keys that another command already uses.
     fn render_shortcut_command_row(
         &self,
@@ -6421,13 +6632,13 @@ impl SettingsView {
                 .bg(with_alpha(theme.primary, 0.08))
                 .text_size(px(11.5 * theme.scale))
                 .text_color(theme.primary)
-                .child("Press the new keys\u{2026}")
+                .child(tr(MsgId::SettingsShortcutsPressKeys))
                 .into_any_element()
         } else if display == "Not set" {
             div()
                 .text_size(px(11.5 * theme.scale))
                 .text_color(theme.muted_foreground)
-                .child("No shortcut")
+                .child(tr(MsgId::SettingsShortcutsNone))
                 .into_any_element()
         } else {
             div()
@@ -6443,7 +6654,7 @@ impl SettingsView {
         let change_btn: AnyElement = if editing {
             button(
                 SharedString::from(format!("shortcut-cancel-{id}")),
-                "Cancel",
+                zn_ui_theme::tr(zn_i18n::MsgId::CommonCancel),
                 None,
                 ButtonVariant::Ghost,
                 24.,
@@ -6454,7 +6665,7 @@ impl SettingsView {
         } else {
             button(
                 SharedString::from(format!("shortcut-change-{id}")),
-                "Change",
+                zn_ui_theme::tr(zn_i18n::MsgId::SettingsChangeBtn),
                 Some("pencil"),
                 ButtonVariant::Ghost,
                 24.,
@@ -6476,7 +6687,7 @@ impl SettingsView {
             controls = controls.child(
                 button(
                     SharedString::from(format!("shortcut-reset-{id}")),
-                    "Reset",
+                    zn_ui_theme::tr(zn_i18n::MsgId::CommonReset),
                     Some("rotate-ccw"),
                     ButtonVariant::Ghost,
                     24.,
@@ -6502,7 +6713,7 @@ impl SettingsView {
                         .min_w_0()
                         .text_size(px(12.5 * theme.scale))
                         .text_color(theme.foreground)
-                        .child(def.label),
+                        .child(Self::shortcut_command_label_tr(def.id, def.label)),
                 )
                 .child(controls),
         );
@@ -6530,14 +6741,17 @@ impl SettingsView {
                 };
                 row = row.child(match notice {
                     ShortcutNotice::Message(message) => boxed.child(text(message.clone())),
-                    ShortcutNotice::InUse { chord, other } => boxed
-                        .child(text(format!(
-                            "{} is already used for \u{201c}{}\u{201d}. If you use it here, \
-                             \u{201c}{}\u{201d} will have no shortcut.",
-                            chord.display(),
-                            other.label,
-                            other.label,
-                        )))
+                    ShortcutNotice::InUse { chord, other } => {
+                        let keys_s = chord.display();
+                        let other_s = Self::shortcut_command_label_tr(other.id, other.label);
+                        boxed
+                        .child(text(
+                            tr_args(
+                                MsgId::SettingsShortcutsConflictDetail,
+                                &[("keys", keys_s.as_str()), ("other", other_s.as_ref())],
+                            )
+                            .to_string(),
+                        ))
                         .child(
                             div()
                                 .flex()
@@ -6546,7 +6760,7 @@ impl SettingsView {
                                 .child(
                                     button(
                                         SharedString::from(format!("shortcut-replace-{id}")),
-                                        "Use these keys here",
+                                        zn_ui_theme::tr(zn_i18n::MsgId::SettingsUseKeysHere),
                                         None,
                                         ButtonVariant::Primary,
                                         26.,
@@ -6561,7 +6775,7 @@ impl SettingsView {
                                 .child(
                                     button(
                                         SharedString::from(format!("shortcut-keep-{id}")),
-                                        "Keep the old one",
+                                        zn_ui_theme::tr(zn_i18n::MsgId::SettingsKeepOldShortcut),
                                         None,
                                         ButtonVariant::Outline,
                                         26.,
@@ -6573,7 +6787,8 @@ impl SettingsView {
                                         },
                                     )),
                                 ),
-                        ),
+                        )
+                    }
                 });
             }
         }
@@ -6613,7 +6828,7 @@ impl SettingsView {
                                     .text_size(px(12. * theme.scale))
                                     .text_color(theme.muted_foreground)
                                     .child(
-                                        "No plugins installed yet. Install a plugin package or folder to extend Zinc.",
+                                        zn_ui_theme::tr(zn_i18n::MsgId::SettingsPluginsEmpty),
                                     ),
                             ),
                     ),
@@ -6650,13 +6865,13 @@ impl SettingsView {
                 ));
 
             if plugin.aot_cached {
-                title_row = title_row.child(status_badge("Verified", BadgeTone::Primary, theme));
+                title_row = title_row.child(status_badge(tr(MsgId::SettingsStatusVerified).as_ref(), BadgeTone::Primary, theme));
             }
             if let Some(entry) = blocked {
                 let (label, tone) = if entry.hard {
-                    ("Blocked", BadgeTone::Error)
+                    (tr(MsgId::SettingsPluginBadgeBlocked), BadgeTone::Error)
                 } else {
-                    ("Warning", BadgeTone::Warning)
+                    (tr(MsgId::SettingsPluginBadgeWarning), BadgeTone::Warning)
                 };
                 title_row = title_row.child(
                     status_badge(label, tone, theme)
@@ -6670,7 +6885,7 @@ impl SettingsView {
                     .child(
                         button(
                             ("settings-plugin-confirm-uninstall", idx),
-                            "Confirm Uninstall",
+                            zn_ui_theme::tr(zn_i18n::MsgId::ChromePluginConfirmUninstall),
                             None,
                             ButtonVariant::Danger,
                             24.,
@@ -6690,7 +6905,7 @@ impl SettingsView {
                     .child(
                         button(
                             ("settings-plugin-cancel-uninstall", idx),
-                            "Cancel",
+                            zn_ui_theme::tr(zn_i18n::MsgId::SecurityCancel),
                             None,
                             ButtonVariant::Outline,
                             24.,
@@ -6706,7 +6921,7 @@ impl SettingsView {
                     .child(
                         button(
                             ("settings-plugin-uninstall", idx),
-                            "Uninstall",
+                            zn_ui_theme::tr(zn_i18n::MsgId::ChromePluginUninstall),
                             None,
                             ButtonVariant::Ghost,
                             24.,
@@ -6823,7 +7038,7 @@ impl SettingsView {
                     reason_row = reason_row.child(
                         button(
                             ("settings-plugin-block-details", idx),
-                            "Details",
+                            zn_ui_theme::tr(zn_i18n::MsgId::ItemPaneTabDetails),
                             Some("external-link"),
                             ButtonVariant::Ghost,
                             22.,
@@ -6833,7 +7048,7 @@ impl SettingsView {
                             if let Err(err) = open_external_url(&url_owned, cx) {
                                 state_for_url.update(cx, |s, cx| {
                                     s.toast(
-                                        "Could not open plugin advisory",
+                                        tr(MsgId::SettingsPluginOpenAdvisoryErr),
                                         Some(err),
                                         ToastKind::Error,
                                         cx,
@@ -6905,9 +7120,9 @@ impl SettingsView {
                     .text_color(theme.foreground)
                     .whitespace_nowrap()
                     .child(if indexing {
-                        "Rebuilding…"
+                        tr(MsgId::SettingsSemanticRebuilding)
                     } else {
-                        "Rebuild Index"
+                        tr(MsgId::SettingsSemanticRebuildIndex)
                     }),
             );
 
@@ -6992,17 +7207,17 @@ impl SettingsView {
                     .items_center()
                     .gap_x(px(20.))
                     .gap_y(px(8.))
-                    .child(stat_pill("Model", model_label.to_owned()))
-                    .child(stat_pill("Engine", backend_value))
+                    .child(stat_pill(tr(MsgId::SettingsLabelModel).as_ref(), model_label.to_owned()))
+                    .child(stat_pill(tr(MsgId::SettingsLabelEngine).as_ref(), backend_value))
                     .child(stat_pill(
-                        "Indexed items",
+                        tr(MsgId::SettingsSemanticIndexedItems).as_ref(),
                         format_number(snap.semantic_indexed_items as i64),
                     ))
                     .child(stat_pill(
-                        "Total chunks",
+                        tr(MsgId::SettingsSemanticTotalChunks).as_ref(),
                         format_number(snap.semantic_indexed_chunks as i64),
                     ))
-                    .child(stat_pill("Index size", size_label)),
+                    .child(stat_pill(tr(MsgId::SettingsLabelIndexSize).as_ref(), size_label)),
             )
             .child(
                 div()
@@ -7035,11 +7250,11 @@ impl SettingsView {
                                         .text_color(theme.primary_deep)
                                         .whitespace_nowrap()
                                         .child(if downloading {
-                                            "Downloading…"
+                                            tr(MsgId::SettingsStatusDownloading)
                                         } else if snap.semantic_legacy_model_needs_redownload {
-                                            "Download Update (~202 MB)"
+                                            tr(MsgId::SettingsSemanticDownloadUpdate)
                                         } else {
-                                            "Download Model (~202 MB)"
+                                            tr(MsgId::SettingsSemanticDownloadModel)
                                         }),
                                 );
                             if downloading {
@@ -7067,15 +7282,15 @@ impl SettingsView {
             .flex_col()
             .pb(px(4.))
             .child(setting_row(
-                meta.label,
-                meta.description,
+                localized_setting_label(meta).as_ref(),
+                localized_setting_description(meta).as_deref(),
                 false,
                 enable_ctrl,
                 theme,
             ))
             .child(setting_row(
-                "Include PDF full-text chunks",
-                Some("Embeds titles, abstracts & notes by default (~0.3 MB / 1k papers); enable to also chunk PDFs"),
+                tr(MsgId::SettingsSemanticIncludePdfTitle).as_ref(),
+                Some(tr(MsgId::SettingsSemanticIncludePdfDesc).as_ref()),
                 false,
                 pdf_ctrl,
                 theme,
@@ -7102,13 +7317,13 @@ impl SettingsView {
                                     .text_size(px(12.5 * theme.scale))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.foreground)
-                                    .child("One-time model update needed"),
+                                    .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsModelUpdateNeededTitle)),
                             )
                             .child(
                                 div()
                                     .text_size(px(12. * theme.scale))
                                     .text_color(theme.muted_foreground)
-                                    .child("Your existing AI search index is kept. Download the updated local model once (about 202 MB) to resume updating it; old model files will be deleted automatically afterwards."),
+                                    .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsModelUpdateNeededBody)),
                             ),
                     )
                 },
@@ -7120,8 +7335,8 @@ impl SettingsView {
         let svc = &snap.service_status;
         let (connector_desc, connector_badge, connector_tone) = if cfg!(target_arch = "wasm32") {
             (
-                "Local browser connector runs in the Zinc desktop app".into(),
-                "Desktop only".into(),
+                tr(MsgId::SettingsSvcBrowserDesktopOnly).to_string(),
+                tr(MsgId::SettingsStatusDesktopOnly).to_string(),
                 BadgeTone::Muted,
             )
         } else {
@@ -7129,38 +7344,39 @@ impl SettingsView {
         };
         let (wp_desc, wp_badge, wp_tone) = if cfg!(target_arch = "wasm32") {
             (
-                "Local connection for LibreOffice and WordCraft citations".into(),
-                "Desktop only".into(),
+                tr(MsgId::SettingsSvcWordDesktopOnly).to_string(),
+                tr(MsgId::SettingsStatusDesktopOnly).to_string(),
                 BadgeTone::Muted,
             )
         } else {
             crate::zotero_port_section::word_processor_service_row_summary(svc)
         };
 
-        let rows: Vec<(&str, String, String, BadgeTone)> = vec![
+        let trans_count_s = format_number(svc.translator_count as i64);
+        let rows: Vec<(SharedString, String, String, BadgeTone)> = vec![
             (
-                "Browser Connector Port (Official Zotero & Zinc)",
+                tr(MsgId::SettingsSvcBrowserPortTitle),
                 connector_desc,
                 connector_badge,
                 connector_tone,
             ),
             (
-                "Word Processor Port (LibreOffice & WordCraft)",
+                tr(MsgId::SettingsSvcWordPortTitle),
                 wp_desc,
                 wp_badge,
                 wp_tone,
             ),
             (
-                "Other AI apps (MCP server)",
+                SharedString::from("Other AI apps (MCP server)"),
                 "Lets AI apps you connected, such as Claude Code, use your library".into(),
                 if cfg!(target_arch = "wasm32") {
-                    "Desktop only".into()
+                    tr(MsgId::SettingsStatusDesktopOnly).to_string()
                 } else if !snap.other_ai_apps {
-                    "Off".into()
+                    tr(MsgId::CommonOff).to_string()
                 } else if svc.mcp_enabled {
-                    "Running".into()
+                    tr(MsgId::SettingsStatusRunning).to_string()
                 } else {
-                    "Available".into()
+                    tr(MsgId::SettingsStatusAvailable).to_string()
                 },
                 if cfg!(target_arch = "wasm32") || !snap.other_ai_apps {
                     BadgeTone::Muted
@@ -7171,9 +7387,13 @@ impl SettingsView {
                 },
             ),
             (
-                "Site Importers",
-                "Web, import, and export translators for saving articles".into(),
-                format!("{} available", format_number(svc.translator_count as i64)),
+                tr(MsgId::SettingsSvcSiteImportersTitle),
+                tr(MsgId::SettingsSvcSiteImportersDesc).to_string(),
+                tr_args(
+                    MsgId::SettingsSvcCountAvailable,
+                    &[("count", trans_count_s.as_str())],
+                )
+                .to_string(),
                 if svc.translator_count > 0 {
                     BadgeTone::Primary
                 } else {
@@ -7184,19 +7404,19 @@ impl SettingsView {
                 let (cite_badge, cite_tone) =
                     citation_formatter_service_badge(snap.cite_engine, svc.citeproc_ready);
                 (
-                    "Citation Formatter",
-                    "Built-in citation and bibliography formatting".into(),
+                    tr(MsgId::SettingsCapCitationFormatter),
+                    tr(MsgId::SettingsSvcCiteFormatterDesc).to_string(),
                     cite_badge,
                     cite_tone,
                 )
             },
             (
-                "Plugin Sandbox",
-                "Isolated security environment for installed plugins".into(),
+                tr(MsgId::SettingsSvcPluginSandboxTitle),
+                tr(MsgId::SettingsSvcPluginSandboxDesc).to_string(),
                 if svc.wasmtime_ready {
-                    "Ready".into()
+                    tr(MsgId::ChromeAddIdReady).to_string()
                 } else {
-                    "Standby".into()
+                    tr(MsgId::SettingsSvcStandby).to_string()
                 },
                 if svc.wasmtime_ready {
                     BadgeTone::Success
@@ -7266,58 +7486,65 @@ impl SettingsView {
 
         let chrome_installed = int_status.chrome.host_installed;
         let chrome_available = int_status.chrome.available;
+        let port_s = port.to_string();
         let (chrome_badge, chrome_tone, chrome_desc) = if cfg!(target_arch = "wasm32") {
             (
-                "Desktop only",
+                tr(MsgId::SettingsStatusDesktopOnly),
                 BadgeTone::Muted,
-                "Install the desktop app to connect Zinc's browser extension directly to your local library.".to_owned(),
+                tr(MsgId::SettingsIntBrowserDesktopDesc).to_string(),
             )
         } else if chrome_installed {
             (
-                "Installed",
+                tr(MsgId::ChromeInstalled),
                 BadgeTone::Success,
                 if running {
-                    format!("Zinc native messaging host registered · local port :{port} is also active.")
+                    tr_args(
+                        MsgId::SettingsIntNativeHostPort,
+                        &[("port", port_s.as_str())],
+                    )
+                    .to_string()
                 } else {
-                    "Zinc native messaging host registered — saves work even while Zinc is closed.".to_owned()
+                    tr(MsgId::SettingsIntNativeHostClosed).to_string()
                 },
             )
         } else if !snap.integrations_loaded {
             (
-                "Checking…",
+                tr(MsgId::SettingsStatusChecking),
                 BadgeTone::Muted,
-                "Checking Zinc Browser Connector host registration…".to_owned(),
+                tr(MsgId::SettingsIntCheckingConnector).to_string(),
             )
         } else if cfg!(target_os = "windows") {
             (
-                "Not installed",
+                tr(MsgId::SettingsStatusNotInstalled),
                 BadgeTone::Warning,
-                "Zinc's own browser extension and native messaging host. Saves papers straight into Zinc — even while Zinc is closed.".to_owned(),
+                tr(MsgId::SettingsIntConnectorDesc).to_string(),
             )
         } else {
             (
-                "Not installed",
+                tr(MsgId::SettingsStatusNotInstalled),
                 BadgeTone::Warning,
-                "Zinc's own browser extension (native host not registered). Download Zinc's extension from GitHub Releases to use Zinc-specific features.".to_owned(),
+                tr(MsgId::SettingsIntConnectorUnregisteredDesc).to_string(),
             )
         };
 
         let (official_zotero_badge, official_zotero_tone, official_zotero_desc) =
             if cfg!(target_arch = "wasm32") {
                 (
-                    "Desktop only".to_owned(),
+                    tr(MsgId::SettingsStatusDesktopOnly).to_string(),
                     BadgeTone::Muted,
-                    "Install the desktop app to connect the official Zotero Connector extension.".to_owned(),
+                    tr(MsgId::SettingsIntZoteroDesktopDesc).to_string(),
                 )
             } else {
                 let (_, badge, tone) =
                     crate::zotero_port_section::connector_service_row_summary(&snap.service_status);
                 let desc = if running {
-                    format!(
-                        "Works out of the box over local port :{port} — no Zinc native host needed while Zinc (or its background service) is running."
+                    tr_args(
+                        MsgId::SettingsIntZoteroPortWorks,
+                        &[("port", port_s.as_str())],
                     )
+                    .to_string()
                 } else {
-                    "Enable Zotero's HTTP port (23119) above to let the official Zotero Connector save straight into Zinc.".to_owned()
+                    tr(MsgId::SettingsIntZoteroEnablePort).to_string()
                 };
                 (badge, tone, desc)
             };
@@ -7327,38 +7554,38 @@ impl SettingsView {
         let word_running = int_status.word.word_running;
         let (word_badge, word_tone, word_desc) = if cfg!(target_arch = "wasm32") {
             (
-                "Desktop only",
+                tr(MsgId::SettingsStatusDesktopOnly),
                 BadgeTone::Muted,
-                "Desktop word processor integrations require the native Zinc app.".to_owned(),
+                tr(MsgId::SettingsIntWordDesktopDesc).to_string(),
             )
         } else if cfg!(target_os = "windows") {
             if !snap.integrations_loaded {
                 (
-                    "Checking…",
+                    tr(MsgId::SettingsStatusChecking),
                     BadgeTone::Muted,
-                    "Checking Microsoft Word add-in installation…".to_owned(),
+                    tr(MsgId::SettingsIntCheckingWord).to_string(),
                 )
             } else if word_installed {
                 (
-                    "Installed",
+                    tr(MsgId::ChromeInstalled),
                     BadgeTone::Success,
                     if word_running {
-                        "Installed in Microsoft Word. Close Word before reinstalling or uninstalling.".to_owned()
+                        tr(MsgId::SettingsIntWordCloseReinstall).to_string()
                     } else {
-                        "Installed in Microsoft Word — look for the Zinc tab on the ribbon.".to_owned()
+                        tr(MsgId::SettingsIntWordInstalledRibbon).to_string()
                     },
                 )
             } else if word_running {
                 (
-                    "Not installed",
+                    tr(MsgId::SettingsStatusNotInstalled),
                     BadgeTone::Warning,
-                    "Close Microsoft Word first, then click Install Microsoft Word add-in.".to_owned(),
+                    tr(MsgId::SettingsIntWordCloseFirst).to_string(),
                 )
             } else {
                 (
-                    "Not installed",
+                    tr(MsgId::SettingsStatusNotInstalled),
                     BadgeTone::Warning,
-                    "Insert Zotero-compatible citations and bibliographies directly in Microsoft Word.".to_owned(),
+                    tr(MsgId::SettingsIntWordNotInstalledDesc).to_string(),
                 )
             }
         } else {
@@ -7368,7 +7595,7 @@ impl SettingsView {
             (
                 wp_label,
                 wp_tone,
-                "LibreOffice Writer (official Zotero plugin) and WordCraft connect automatically over port 23116. The native Microsoft Word COM add-in is Windows-only.".to_owned(),
+                tr(MsgId::SettingsIntWordOtherOsDesc).to_string(),
             )
         };
 
@@ -7383,9 +7610,9 @@ impl SettingsView {
         {
             if !chrome_installed {
                 let label = if busy_chrome {
-                    "Installing…"
+                    tr(MsgId::FirstRunInstallingEllipsis)
                 } else {
-                    "Install Zinc Connector"
+                    tr(MsgId::ChromeNoticeInstallConnector)
                 };
                 let can_click = !any_busy && chrome_available;
                 browser_actions = browser_actions.child(
@@ -7410,8 +7637,16 @@ impl SettingsView {
                     })),
                 );
             } else {
-                let reinstall_label = if busy_chrome { "Working…" } else { "Reinstall" };
-                let uninstall_label = if busy_chrome { "Working…" } else { "Uninstall" };
+                let reinstall_label = if busy_chrome {
+                    tr(MsgId::ReaderWorking)
+                } else {
+                    tr(MsgId::CommonReinstall)
+                };
+                let uninstall_label = if busy_chrome {
+                    tr(MsgId::ReaderWorking)
+                } else {
+                    tr(MsgId::ChromePluginUninstall)
+                };
                 let can_reinstall = !any_busy && chrome_available;
                 let can_uninstall = !any_busy;
                 browser_actions = browser_actions
@@ -7458,7 +7693,7 @@ impl SettingsView {
             .child(
                 button(
                     "settings-connector-open-extensions",
-                    "Get Zinc Extension",
+                    zn_ui_theme::tr(zn_i18n::MsgId::SettingsGetZincExtension),
                     Some("external-link"),
                     if !cfg!(target_arch = "wasm32") && chrome_available && !chrome_installed {
                         ButtonVariant::Outline
@@ -7475,7 +7710,7 @@ impl SettingsView {
             .child(
                 button(
                     "settings-connector-refresh",
-                    "Refresh",
+                    zn_ui_theme::tr(zn_i18n::MsgId::CommonRefresh),
                     Some("refresh-cw"),
                     ButtonVariant::Outline,
                     26.,
@@ -7519,7 +7754,7 @@ impl SettingsView {
                                     .text_size(px(12.5 * theme.scale))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.foreground)
-                                    .child("Zinc Browser Connector (Chrome / Edge / Firefox)"),
+                                    .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsZincBrowserConnector)),
                             )
                             .child(
                                 div()
@@ -7536,7 +7771,7 @@ impl SettingsView {
                     div()
                         .text_size(px(11. * theme.scale))
                         .text_color(theme.muted_foreground)
-                        .child(AppState::BROWSER_EXTENSION_STEPS),
+                        .child(AppState::browser_extension_steps()),
                 )
             });
 
@@ -7550,7 +7785,7 @@ impl SettingsView {
             .child(
                 button(
                     "settings-zotero-connector-download",
-                    "Zotero Connector Page",
+                    zn_ui_theme::tr(zn_i18n::MsgId::SettingsZoteroConnectorPage),
                     Some("external-link"),
                     ButtonVariant::Outline,
                     26.,
@@ -7565,7 +7800,7 @@ impl SettingsView {
             official_zotero_actions = official_zotero_actions.child(
                 button(
                     "settings-connector-copy-url",
-                    "Copy Connection Address",
+                    zn_ui_theme::tr(zn_i18n::MsgId::SettingsCopyConnectionAddress),
                     Some("copy"),
                     ButtonVariant::Outline,
                     26.,
@@ -7608,7 +7843,7 @@ impl SettingsView {
                                     .text_size(px(12.5 * theme.scale))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.foreground)
-                                    .child("Official Zotero Connector (Chrome / Edge / Firefox / Safari)"),
+                                    .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsOfficialZoteroConnector)),
                             )
                             .child(
                                 div()
@@ -7667,9 +7902,9 @@ impl SettingsView {
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.foreground)
                                     .child(if cfg!(target_os = "windows") {
-                                        "Microsoft Word Add-in"
+                                        tr(MsgId::SettingsIntWordAddinTitle)
                                     } else {
-                                        "Word Processor Integration"
+                                        tr(MsgId::SettingsIntWordIntegrationTitle)
                                     }),
                             )
                             .child(
@@ -7693,9 +7928,9 @@ impl SettingsView {
 
             if !word_installed {
                 let label = if busy_word {
-                    "Installing…"
+                    tr(MsgId::FirstRunInstallingEllipsis)
                 } else {
-                    "Install Microsoft Word add-in"
+                    tr(MsgId::SettingsIntInstallWordBtn)
                 };
                 let can_click = !any_busy && word_available && !word_running;
                 word_actions = word_actions.child(
@@ -7720,8 +7955,16 @@ impl SettingsView {
                     })),
                 );
             } else {
-                let reinstall_label = if busy_word { "Working…" } else { "Reinstall" };
-                let uninstall_label = if busy_word { "Working…" } else { "Uninstall" };
+                let reinstall_label = if busy_word {
+                    tr(MsgId::ReaderWorking)
+                } else {
+                    tr(MsgId::CommonReinstall)
+                };
+                let uninstall_label = if busy_word {
+                    tr(MsgId::ReaderWorking)
+                } else {
+                    tr(MsgId::ChromePluginUninstall)
+                };
                 let can_reinstall = !any_busy && word_available && !word_running;
                 let can_uninstall = !any_busy && !word_running;
                 word_actions = word_actions
@@ -7764,7 +8007,7 @@ impl SettingsView {
             word_actions = word_actions.child(
                 button(
                     "settings-word-refresh",
-                    "Refresh",
+                    zn_ui_theme::tr(zn_i18n::MsgId::CommonRefresh),
                     Some("refresh-cw"),
                     ButtonVariant::Outline,
                     26.,
@@ -7804,7 +8047,7 @@ impl SettingsView {
                     .child(
                         button(
                             "settings-word-setup-guide",
-                            "LibreOffice & WordCraft Guide",
+                            zn_ui_theme::tr(zn_i18n::MsgId::SettingsLibreOfficeGuide),
                             Some("external-link"),
                             ButtonVariant::Outline,
                             26.,
@@ -7815,7 +8058,7 @@ impl SettingsView {
                             if let Err(err) = open_external_url(url, cx) {
                                 this.state.update(cx, |s, cx| {
                                     s.toast(
-                                        "Could not open setup guide",
+                                        tr(MsgId::SettingsIntOpenGuideErr),
                                         Some(err.to_string()),
                                         ToastKind::Error,
                                         cx,
@@ -7852,14 +8095,14 @@ impl SettingsView {
                             .text_size(px(12.5 * theme.scale))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
-                            .child("Notify on startup if Zinc connectors are not installed"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsNotifyMissingConnectors)),
                     )
                     .child(
                         div()
                             .text_size(px(11.5 * theme.scale))
                             .text_color(theme.muted_foreground)
                             .child(
-                                "Show a reminder when Zinc's Word add-in or Zinc Browser Connector is missing (never prompts for the official Zotero Connector). Re-enable here if you previously clicked Never ask again.",
+                                zn_ui_theme::tr(zn_i18n::MsgId::SettingsConnectorsReminderDesc),
                             ),
                     ),
             )
@@ -7886,7 +8129,9 @@ impl SettingsView {
 
     fn render_engines_list(&self, theme: &ThemeTokens) -> Div {
         let mut grid = div().flex().flex_col().gap(px(6.)).w_full();
-        for &(name, summary) in BUILT_IN_CAPABILITIES {
+        for &(name_id, summary_id) in BUILT_IN_CAPABILITIES {
+            let name = tr(name_id);
+            let summary = tr(summary_id);
             grid = grid.child(
                 div()
                     .flex()
@@ -7924,7 +8169,7 @@ impl SettingsView {
                                     .child(summary),
                             ),
                     )
-                    .child(status_badge("Active", BadgeTone::Success, theme)),
+                    .child(status_badge(tr(MsgId::SettingsStatusActive).as_ref(), BadgeTone::Success, theme)),
             );
         }
         grid
@@ -7976,7 +8221,7 @@ fn render_appearance_preview(theme: &ThemeTokens) -> Div {
                                 .text_size(px(10.5 * theme.scale))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.primary_deep)
-                                .child("Journal Article"),
+                                .child(zn_ui_theme::localized_item_type_label("journalArticle")),
                         )
                         .child(
                             div()
@@ -7984,7 +8229,7 @@ fn render_appearance_preview(theme: &ThemeTokens) -> Div {
                                 .text_size(px(11.5 * theme.scale))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.foreground)
-                                .child("Item pane header"),
+                                .child(tr(MsgId::SetRowAppearanceItemHeaderLbl)),
                         ),
                 )
                 .child(
@@ -7992,7 +8237,7 @@ fn render_appearance_preview(theme: &ThemeTokens) -> Div {
                         .font_family(theme.font_sans.clone())
                         .text_size(px(10.5 * theme.scale))
                         .text_color(theme.muted_foreground)
-                        .child("Preview"),
+                        .child(tr(MsgId::SettingsPreviewLabel)),
                 ),
         )
         .child(
@@ -8027,7 +8272,11 @@ fn render_appearance_preview(theme: &ThemeTokens) -> Div {
                         .font_family(theme.font_sans.clone())
                         .text_size(px(11. * theme.scale))
                         .text_color(theme.muted_foreground)
-                        .child("3 items"),
+                        .child(zn_ui_theme::tp(
+                            MsgId::SettingsPreviewItemCount,
+                            3,
+                            &[("count", zn_i18n::Arg::Int(3))],
+                        )),
                 ),
         )
         .child(
@@ -8048,7 +8297,7 @@ fn render_appearance_preview(theme: &ThemeTokens) -> Div {
                             .text_size(px(13.5 * theme.scale))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.foreground)
-                            .child("The quick brown fox jumps over the lazy dog"),
+                            .child(tr(MsgId::SettingsPreviewSampleTitle)),
                     )
                     .child(
                         div()
@@ -8400,24 +8649,37 @@ fn install_local_csl_to_dir(path: &Path, target_dir: &Path) -> Result<CslStyleIt
     #[cfg(target_arch = "wasm32")]
     {
         let _ = (path, target_dir);
-        Err("Installing local .csl files is not available in the browser build.".to_owned())
+        Err(tr(MsgId::SettingsCslErrBrowser).to_string())
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
         if !path.exists() {
-            return Err(format!("CSL file not found: {}", path.display()));
+            let path_s = path.display().to_string();
+            return Err(
+                tr_args(MsgId::SettingsCslErrNotFound, &[("path", path_s.as_str())]).to_string(),
+            );
         }
         if !path.is_file() {
-            return Err(format!("Path is not a file: {}", path.display()));
+            let path_s = path.display().to_string();
+            return Err(
+                tr_args(MsgId::SettingsCslErrNotFile, &[("path", path_s.as_str())]).to_string(),
+            );
         }
-        let xml = fs::read_to_string(path)
-            .map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
+        let xml = fs::read_to_string(path).map_err(|e| {
+            let path_s = path.display().to_string();
+            let err_s = e.to_string();
+            tr_args(
+                MsgId::SettingsCslErrRead,
+                &[("path", path_s.as_str()), ("err", err_s.as_str())],
+            )
+            .to_string()
+        })?;
         let trimmed = xml.trim();
         if !trimmed.contains("<style") || !trimmed.contains("</style>") {
-            return Err("This file does not appear to be a valid .csl citation style.".to_owned());
+            return Err(tr(MsgId::SettingsCslErrInvalid).to_string());
         }
         if !trimmed.contains("<info") && !trimmed.contains("<citation") {
-            return Err("This .csl file is missing required style metadata.".to_owned());
+            return Err(tr(MsgId::SettingsCslErrMissingMeta).to_string());
         }
 
         let fallback_stem = path
@@ -8431,16 +8693,31 @@ fn install_local_csl_to_dir(path: &Path, target_dir: &Path) -> Result<CslStyleIt
             .unwrap_or(fallback_stem);
         let slug = sanitize_csl_slug(raw_id);
         if slug.is_empty() {
-            return Err("Could not derive a valid style ID from the .csl file".to_owned());
+            return Err(tr(MsgId::SettingsCslErrNoId).to_string());
         }
         let title =
             extract_xml_tag_in_info(&xml, "title").unwrap_or_else(|| fallback_stem.to_owned());
         let category = extract_csl_category(&xml);
 
-        fs::create_dir_all(target_dir)
-            .map_err(|e| format!("Failed to create '{}': {e}", target_dir.display()))?;
+        fs::create_dir_all(target_dir).map_err(|e| {
+            let path_s = target_dir.display().to_string();
+            let err_s = e.to_string();
+            tr_args(
+                MsgId::SettingsCslErrCreateDir,
+                &[("path", path_s.as_str()), ("err", err_s.as_str())],
+            )
+            .to_string()
+        })?;
         let dest = target_dir.join(format!("{slug}.csl"));
-        fs::write(&dest, &xml).map_err(|e| format!("Failed to write '{}': {e}", dest.display()))?;
+        fs::write(&dest, &xml).map_err(|e| {
+            let path_s = dest.display().to_string();
+            let err_s = e.to_string();
+            tr_args(
+                MsgId::SettingsCslErrWrite,
+                &[("path", path_s.as_str()), ("err", err_s.as_str())],
+            )
+            .to_string()
+        })?;
 
         Ok(CslStyleItem {
             keywords: format!("{} custom user", slug.replace('-', " ")),
@@ -8824,23 +9101,23 @@ mod tests {
         );
         assert_eq!(
             word_addin_status_badge(SettingsPlatform::MacOs, true, false),
-            Some(("Word (Office.js)", BadgeTone::Muted))
+            Some((SharedString::from("Word (Office.js)"), BadgeTone::Muted))
         );
         assert_eq!(
             word_addin_status_badge(SettingsPlatform::Linux, true, false),
-            Some(("Word Unavailable", BadgeTone::Muted))
+            Some((SharedString::from("Word Unavailable"), BadgeTone::Muted))
         );
         assert_eq!(
             word_addin_status_badge(SettingsPlatform::Windows, false, false),
-            Some(("Word Checking…", BadgeTone::Muted))
+            Some((SharedString::from("Word Checking…"), BadgeTone::Muted))
         );
         assert_eq!(
             word_addin_status_badge(SettingsPlatform::Windows, true, false),
-            Some(("Word Not Installed", BadgeTone::Warning))
+            Some((SharedString::from("Word Not Installed"), BadgeTone::Warning))
         );
         assert_eq!(
             word_addin_status_badge(SettingsPlatform::Windows, true, true),
-            Some(("Word Ready", BadgeTone::Success))
+            Some((SharedString::from("Word Ready"), BadgeTone::Success))
         );
     }
 
@@ -8903,20 +9180,20 @@ fn word_addin_status_badge(
     platform: SettingsPlatform,
     integrations_loaded: bool,
     word_installed: bool,
-) -> Option<(&'static str, BadgeTone)> {
+) -> Option<(SharedString, BadgeTone)> {
     match platform {
         SettingsPlatform::Wasm => None,
         SettingsPlatform::Windows => {
             if !integrations_loaded {
-                Some(("Word Checking…", BadgeTone::Muted))
+                Some((tr(MsgId::SettingsWordBadgeChecking), BadgeTone::Muted))
             } else if word_installed {
-                Some(("Word Ready", BadgeTone::Success))
+                Some((tr(MsgId::SettingsWordBadgeReady), BadgeTone::Success))
             } else {
-                Some(("Word Not Installed", BadgeTone::Warning))
+                Some((tr(MsgId::SettingsWordBadgeNotInstalled), BadgeTone::Warning))
             }
         }
-        SettingsPlatform::MacOs => Some(("Word (Office.js)", BadgeTone::Muted)),
-        SettingsPlatform::Linux => Some(("Word Unavailable", BadgeTone::Muted)),
+        SettingsPlatform::MacOs => Some((tr(MsgId::SettingsWordBadgeOfficeJs), BadgeTone::Muted)),
+        SettingsPlatform::Linux => Some((tr(MsgId::SettingsWordBadgeUnavailable), BadgeTone::Muted)),
     }
 }
 
@@ -8928,13 +9205,18 @@ fn citation_formatter_service_badge(
     citeproc_js_ready: bool,
 ) -> (String, BadgeTone) {
     match engine {
-        CiteEngine::Citeproc if citeproc_js_ready => {
-            ("Ready (citeproc-js)".to_owned(), BadgeTone::Success)
-        }
-        CiteEngine::Citeproc | CiteEngine::CiteprocRs => {
-            ("Ready (citeproc-rs)".to_owned(), BadgeTone::Success)
-        }
-        CiteEngine::Hayagriva => ("Ready (Hayagriva)".to_owned(), BadgeTone::Success),
+        CiteEngine::Citeproc if citeproc_js_ready => (
+            tr(MsgId::SettingsCiteBadgeReadyJs).to_string(),
+            BadgeTone::Success,
+        ),
+        CiteEngine::Citeproc | CiteEngine::CiteprocRs => (
+            tr(MsgId::SettingsCiteBadgeReadyRs).to_string(),
+            BadgeTone::Success,
+        ),
+        CiteEngine::Hayagriva => (
+            tr(MsgId::SettingsCiteBadgeReadyHayagriva).to_string(),
+            BadgeTone::Success,
+        ),
     }
 }
 
@@ -8958,52 +9240,51 @@ fn citeproc_js_status_presentation(
 ) -> (String, BadgeTone, String) {
     if installing {
         return (
-            "Downloading…".to_owned(),
+            tr(MsgId::SettingsStatusDownloading).to_string(),
             BadgeTone::Primary,
-            format!(
-                "Downloading citeproc-js {} worker and verifying SHA-256…",
-                zn_cite_runtime::CITEPROC_JS_VERSION
-            ),
+            tr_args(
+                MsgId::SettingsCiteDownloadingWorker,
+                &[("version", zn_cite_runtime::CITEPROC_JS_VERSION)],
+            )
+            .to_string(),
         );
     }
 
     match status.source {
         CiteprocJsSource::UserVendor => {
             let label = match status.version.as_deref().filter(|v| !v.is_empty()) {
-                Some(v) => format!("Installed · {v}"),
-                None => "Installed".to_owned(),
+                Some(v) => tr_args(MsgId::SettingsCiteInstalledVer, &[("version", v)]).to_string(),
+                None => tr(MsgId::ChromeInstalled).to_string(),
             };
             (
                 label,
                 BadgeTone::Success,
-                "Installed in Zinc's user vendor folder. Active immediately across Desktop, Word, and LibreOffice (and rich-clipboard citations for other editors) with no restart.".to_owned(),
+                tr(MsgId::SettingsCiteInstalledVendorDesc).to_string(),
             )
         }
         CiteprocJsSource::EnvOverride => (
-            "Custom (ZN_CITEPROC_WORKER)".to_owned(),
+            tr(MsgId::SettingsCiteCustomEnv).to_string(),
             BadgeTone::Success,
-            "Loaded from the ZN_CITEPROC_WORKER environment variable.".to_owned(),
+            tr(MsgId::SettingsCiteCustomEnvDesc).to_string(),
         ),
         CiteprocJsSource::External => (
-            "Installed".to_owned(),
+            tr(MsgId::ChromeInstalled).to_string(),
             BadgeTone::Success,
-            "Loaded from an external vendor folder on disk.".to_owned(),
+            tr(MsgId::SettingsCiteExternalVendorDesc).to_string(),
         ),
         CiteprocJsSource::EnvDisabled => (
-            "Disabled by env".to_owned(),
+            tr(MsgId::SettingsCiteDisabledEnv).to_string(),
             BadgeTone::Muted,
-            "Disabled because ZN_CITEPROC_WORKER (or ZN_CITEPROC_JS) is set to off/0/none. Unset it to enable citeproc-js."
-                .to_owned(),
+            tr(MsgId::SettingsCiteDisabledEnvDesc).to_string(),
         ),
         CiteprocJsSource::NotInstalled => (
-            "Not installed".to_owned(),
+            tr(MsgId::SettingsStatusNotInstalled).to_string(),
             BadgeTone::Muted,
             if no_download {
-                "There is no download for this type of computer yet. Zinc uses its built-in formatter."
+                tr(MsgId::SettingsCiteNoDownloadArch).to_string()
             } else {
-                "Not bundled with Zinc's Apache-2.0 release. Download automatically (~3 MB) to enable Zotero's exact citation formatter immediately — no restart needed."
-            }
-            .to_owned(),
+                tr(MsgId::SettingsCiteNotBundledDesc).to_string()
+            },
         ),
     }
 }
@@ -9017,9 +9298,9 @@ fn cite_runtime_engine(engine: CiteEngine) -> CiteRuntimeEngine {
 }
 
 /// A muted one-line note inside the citation preview (formatting, nothing to show yet).
-fn preview_note(text: &'static str, theme: &ThemeTokens) -> Div {
+fn preview_note(text: &str, theme: &ThemeTokens) -> Div {
     div()
         .text_size(px(12. * theme.scale))
         .text_color(theme.muted_foreground)
-        .child(text)
+        .child(text.to_owned())
 }

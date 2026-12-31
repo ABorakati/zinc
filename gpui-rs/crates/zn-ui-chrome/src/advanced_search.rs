@@ -37,30 +37,30 @@ const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(180);
 const MAX_GROUP_DEPTH: usize = 16;
 
 /// Values for the `annotationType` field (mirrors `zn_search::searches::catalogue::ANNOTATION_TYPES`).
-const ANNOTATION_TYPES: &[(&str, &str)] = &[
-    ("highlight", "Highlight"),
-    ("note", "Note"),
-    ("image", "Image"),
-    ("ink", "Ink"),
-    ("underline", "Underline"),
+const ANNOTATION_TYPES: &[(&str, zn_i18n::MsgId)] = &[
+    ("highlight", zn_i18n::MsgId::NoteHighlight),
+    ("note", zn_i18n::MsgId::ListChildNote),
+    ("image", zn_i18n::MsgId::AdvSearchAnnotImage),
+    ("ink", zn_i18n::MsgId::AdvSearchAnnotInk),
+    ("underline", zn_i18n::MsgId::AdvSearchAnnotUnderline),
 ];
 
 /// Values for the `attachmentStorageType` field (mirrors `zn_search::searches::catalogue::STORAGE_TYPES`).
-const STORAGE_TYPES: &[(&str, &str)] = &[
-    ("stored", "Stored file"),
-    ("linked", "Linked file"),
+const STORAGE_TYPES: &[(&str, zn_i18n::MsgId)] = &[
+    ("stored", zn_i18n::MsgId::AdvSearchStorageStored),
+    ("linked", zn_i18n::MsgId::AdvSearchStorageLinked),
 ];
 
 /// Preset annotation highlight colors offered as swatch chips for `annotationColor`.
-const ANNOTATION_COLORS: &[(&str, &str)] = &[
-    ("#ffd400", "Yellow"),
-    ("#ff6666", "Red"),
-    ("#5fb236", "Green"),
-    ("#2ea8e5", "Blue"),
-    ("#a28ae5", "Purple"),
-    ("#e56eee", "Magenta"),
-    ("#f19837", "Orange"),
-    ("#aaaaaa", "Gray"),
+const ANNOTATION_COLORS: &[(&str, zn_i18n::MsgId)] = &[
+    ("#ffd400", zn_i18n::MsgId::ColorYellow),
+    ("#ff6666", zn_i18n::MsgId::ColorRed),
+    ("#5fb236", zn_i18n::MsgId::ColorGreen),
+    ("#2ea8e5", zn_i18n::MsgId::ColorBlue),
+    ("#a28ae5", zn_i18n::MsgId::ColorPurple),
+    ("#e56eee", zn_i18n::MsgId::ColorMagenta),
+    ("#f19837", zn_i18n::MsgId::ColorOrange),
+    ("#aaaaaa", zn_i18n::MsgId::ColorGray),
 ];
 
 /// Entity level returned by the Advanced Search builder.
@@ -103,13 +103,14 @@ impl ResultLevel {
         }
     }
 
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::TopLevelItems => "Top-level items",
-            Self::Attachments => "Attachments",
-            Self::Annotations => "Annotations",
-            Self::Notes => "Notes",
-        }
+    pub fn label(self) -> SharedString {
+        use zn_i18n::MsgId;
+        zn_ui_theme::tr(match self {
+            Self::TopLevelItems => MsgId::AdvSearchLevelTopItems,
+            Self::Attachments => MsgId::ItemPaneSecAttachments,
+            Self::Annotations => MsgId::ReaderTabAnnotations,
+            Self::Notes => MsgId::ItemPaneSecNotes,
+        })
     }
 
     const fn icon_name(self) -> &'static str {
@@ -130,38 +131,26 @@ impl ResultLevel {
         }
     }
 
-    const fn noun(self, count: i64) -> &'static str {
-        let singular = count == 1;
-        match self {
-            Self::TopLevelItems => {
-                if singular {
-                    "item"
-                } else {
-                    "items"
-                }
-            }
-            Self::Attachments => {
-                if singular {
-                    "attachment"
-                } else {
-                    "attachments"
-                }
-            }
-            Self::Annotations => {
-                if singular {
-                    "annotation"
-                } else {
-                    "annotations"
-                }
-            }
-            Self::Notes => {
-                if singular {
-                    "note"
-                } else {
-                    "notes"
-                }
-            }
-        }
+    fn count_label(self, count: i64) -> SharedString {
+        use zn_i18n::MsgId;
+        let id = match self {
+            Self::TopLevelItems => MsgId::AdvSearchCountItems,
+            Self::Attachments => MsgId::AdvSearchCountAttachments,
+            Self::Annotations => MsgId::AdvSearchCountAnnotations,
+            Self::Notes => MsgId::AdvSearchCountNotes,
+        };
+        zn_ui_theme::tr_plural(id, count.max(0) as u64, &[("count", zn_i18n::Arg::Int(count))])
+    }
+
+    fn matching_label(self, count: i64) -> SharedString {
+        use zn_i18n::MsgId;
+        let id = match self {
+            Self::TopLevelItems => MsgId::AdvSearchMatchingItems,
+            Self::Attachments => MsgId::AdvSearchMatchingAttachments,
+            Self::Annotations => MsgId::AdvSearchMatchingAnnotations,
+            Self::Notes => MsgId::AdvSearchMatchingNotes,
+        };
+        zn_ui_theme::tr_plural(id, count.max(0) as u64, &[("count", zn_i18n::Arg::Int(count))])
     }
 }
 
@@ -774,7 +763,7 @@ impl AdvancedSearchState {
 
     fn suggested_name(&self, cx: &Context<OverlayHostView>) -> String {
         let Some(first) = self.draft_tree(cx).active_leaves().into_iter().next() else {
-            return "Untitled Saved Search".to_owned();
+            return zn_ui_theme::tr(zn_i18n::MsgId::AdvSearchUntitled).to_string();
         };
         let label = saved_search_full::field_label(&first.field);
         let operator = saved_search_full::operator_label(&first.operator);
@@ -1565,6 +1554,7 @@ fn pick_operator(
     operator: saved_search_full::Operator,
     cx: &mut Context<OverlayHostView>,
 ) {
+    let fallback_ph = zn_ui_theme::tr(zn_i18n::MsgId::AdvSearchMatchValuePh);
     let hint = this
         .advanced_search
         .root_group
@@ -1575,7 +1565,7 @@ fn pick_operator(
                 operator,
             )
         })
-        .unwrap_or("Match value…");
+        .unwrap_or(fallback_ph.as_ref());
     if let Some(row) = this.advanced_search.root_group.find_row_mut(row_id) {
         row.operator = operator.as_str().to_owned();
         row.input.update(cx, |input, cx| {
@@ -1669,7 +1659,7 @@ fn remove_condition_row(
             row.field = "title".into();
             row.operator = "contains".into();
             row.input.update(cx, |input, cx| {
-                input.set_placeholder("Match value…", cx);
+                input.set_placeholder(zn_ui_theme::tr(zn_i18n::MsgId::AdvSearchMatchValuePh), cx);
                 input.set_text("", cx);
             });
         }
@@ -1720,12 +1710,12 @@ fn open_result(this: &mut OverlayHostView, key: String, cx: &mut Context<Overlay
 
 // ------------------------------------------------------------------ UI building blocks
 
-fn dialog_title(title: &str, theme: &ThemeTokens) -> impl IntoElement {
+fn dialog_title(title: impl Into<SharedString>, theme: &ThemeTokens) -> impl IntoElement {
     div()
         .text_size(px(15. * theme.scale))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme.popover_foreground)
-        .child(SharedString::from(title.to_owned()))
+        .child(title.into())
 }
 
 fn name_field(label: &str, theme: &ThemeTokens, input: Entity<ZnTextInput>) -> impl IntoElement {
@@ -1850,7 +1840,7 @@ fn swatch_chip(
 
 fn toggle_row(
     id: &'static str,
-    label: &'static str,
+    label: impl Into<SharedString>,
     checked: bool,
     theme: &ThemeTokens,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
@@ -1864,7 +1854,7 @@ fn toggle_row(
             div()
                 .text_size(px(12. * theme.scale))
                 .text_color(theme.popover_foreground)
-                .child(label),
+                .child(label.into()),
         )
         .child(toggle_switch(id, checked, theme).on_click(on_click))
 }
@@ -1889,14 +1879,14 @@ fn scroll_box(
     boxed
 }
 
-fn section_label(text: &'static str, theme: &ThemeTokens) -> AnyElement {
+fn section_label(text: impl Into<SharedString>, theme: &ThemeTokens) -> AnyElement {
     div()
         .w_full()
         .pt(px(4.))
         .text_size(px(10. * theme.scale))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme.muted_foreground)
-        .child(text)
+        .child(text.into())
         .into_any_element()
 }
 
@@ -1997,7 +1987,7 @@ fn result_level_selector(
                 .text_size(px(11. * theme.scale))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.muted_foreground)
-                .child("Search for"),
+                .child(zn_ui_theme::tr(zn_i18n::MsgId::AdvSearchSearchFor)),
         )
         .child(bar)
         .into_any_element()
@@ -2025,14 +2015,19 @@ fn field_picker(
         groups[cat].push((fidx, field));
     }
 
-    let section_titles = ["Item fields", "Annotations", "Attachments", "Counts"];
+    let section_titles = [
+        zn_i18n::MsgId::AdvSearchSecItemFields,
+        zn_i18n::MsgId::ReaderTabAnnotations,
+        zn_i18n::MsgId::ItemPaneSecAttachments,
+        zn_i18n::MsgId::AdvSearchSecCounts,
+    ];
     let mut block = div().flex().flex_col().gap(px(4.)).w_full();
     for (cat, title) in section_titles.iter().enumerate() {
         if groups[cat].is_empty() {
             continue;
         }
         if cat > 0 {
-            block = block.child(section_label(title, theme));
+            block = block.child(section_label(zn_ui_theme::tr(*title), theme));
         }
         let mut wrap = div().flex().flex_wrap().gap(px(4.)).w_full();
         for &(fidx, field) in &groups[cat] {
@@ -2075,9 +2070,9 @@ fn field_picker(
                     .text_size(px(11. * theme.scale))
                     .text_color(theme.muted_foreground)
                     .child(if more_open {
-                        "Fewer fields"
+                        zn_ui_theme::tr(zn_i18n::MsgId::AdvSearchFewerFields)
                     } else {
-                        "More fields…"
+                        zn_ui_theme::tr(zn_i18n::MsgId::AdvSearchMoreFields)
                     }),
             ),
     );
@@ -2186,13 +2181,14 @@ fn typed_controls(
 
     if kind == saved_search_full::FieldKind::AnnotationColor {
         let mut swatches = div().flex().flex_wrap().items_center().gap(px(4.)).w_full();
-        for (cidx, (hex, label)) in ANNOTATION_COLORS.iter().copied().enumerate() {
+        for (cidx, (hex, label_id)) in ANNOTATION_COLORS.iter().copied().enumerate() {
             let active = current.trim().eq_ignore_ascii_case(hex);
             let value = hex.to_owned();
+            let label = zn_ui_theme::tr(label_id);
             swatches = swatches.child(swatch_chip(
                 ("ss-color", (rid << 4) | cidx),
                 hex,
-                label,
+                label.as_ref(),
                 active,
                 theme,
                 hover_border,
@@ -2212,11 +2208,11 @@ fn typed_controls(
             .collect(),
         saved_search_full::FieldKind::AnnotationType => ANNOTATION_TYPES
             .iter()
-            .map(|(id, label)| ((*id).to_owned(), (*label).to_owned()))
+            .map(|(id, label)| ((*id).to_owned(), zn_ui_theme::tr(*label).to_string()))
             .collect(),
         saved_search_full::FieldKind::AttachmentStorageType => STORAGE_TYPES
             .iter()
-            .map(|(id, label)| ((*id).to_owned(), (*label).to_owned()))
+            .map(|(id, label)| ((*id).to_owned(), zn_ui_theme::tr(*label).to_string()))
             .collect(),
         saved_search_full::FieldKind::Collection => {
             let app = state.read(cx);
@@ -2335,7 +2331,7 @@ fn match_toggle(
                     FontWeight::NORMAL
                 })
                 .text_color(theme.foreground)
-                .child("ALL"),
+                .child(zn_ui_theme::tr(zn_i18n::MsgId::AdvSearchMatchAll)),
         );
 
     let any_base = if is_root {
@@ -2370,7 +2366,7 @@ fn match_toggle(
                     FontWeight::NORMAL
                 })
                 .text_color(theme.foreground)
-                .child("ANY"),
+                .child(zn_ui_theme::tr(zn_i18n::MsgId::AdvSearchMatchAny)),
         );
 
     div()
@@ -2569,7 +2565,7 @@ fn render_leaf_row(
                 div()
                     .text_size(px(11.5 * theme.scale))
                     .text_color(theme.muted_foreground)
-                    .child("No value needed"),
+                    .child(zn_ui_theme::tr(zn_i18n::MsgId::AdvSearchNoValueNeeded)),
             )
             .into_any_element()
     } else if kind == saved_search_full::FieldKind::AnnotationColor {
@@ -2650,7 +2646,7 @@ fn render_leaf_row(
 
 fn small_group_btn(
     id: (&'static str, usize),
-    label: &'static str,
+    label: impl Into<SharedString>,
     icon_name: &'static str,
     theme: &ThemeTokens,
     hover_bg: Hsla,
@@ -2675,7 +2671,7 @@ fn small_group_btn(
             div()
                 .text_size(px(11. * theme.scale))
                 .text_color(theme.secondary_foreground)
-                .child(label),
+                .child(label.into()),
         )
         .into_any_element()
 }
@@ -2713,14 +2709,14 @@ fn render_group(
                         div()
                             .text_size(px(11.5 * theme.scale))
                             .text_color(theme.popover_foreground)
-                            .child("Match"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::AdvSearchMatch)),
                     )
                     .child(match_toggle(group_id, false, group.match_all, theme, hover_bg, cx))
                     .child(
                         div()
                             .text_size(px(11.5 * theme.scale))
                             .text_color(theme.muted_foreground)
-                            .child("of the following"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::AdvSearchOfFollowing)),
                     ),
             )
             .child(
@@ -2774,7 +2770,7 @@ fn render_group(
     if !is_root {
         let mut actions = div().flex().items_center().gap(px(6.)).child(small_group_btn(
             ("ss-group-add-cond", gid),
-            "Condition",
+            zn_ui_theme::tr(zn_i18n::MsgId::AdvSearchCondition),
             "plus",
             theme,
             hover_bg,
@@ -2785,7 +2781,7 @@ fn render_group(
         if can_nest {
             actions = actions.child(small_group_btn(
                 ("ss-group-add-group", gid),
-                "Group",
+                zn_ui_theme::tr(zn_i18n::MsgId::ToolbarGroup),
                 "group",
                 theme,
                 hover_bg,
@@ -2832,24 +2828,26 @@ fn results_block(
     hover_bg: Hsla,
     cx: &mut Context<OverlayHostView>,
 ) -> AnyElement {
-    let noun = st.result_level.noun(st.preview.total);
     let headline = if st.preview_loading && st.preview.items.is_empty() {
-        "Searching…".to_owned()
+        zn_ui_theme::tr(zn_i18n::MsgId::SettingsSearchingEllipsis).to_string()
     } else if let Some(error) = st.preview.error.as_deref() {
         error.to_owned()
     } else if active_count == 0 {
-        "Enter a value to search".to_owned()
+        zn_ui_theme::tr(zn_i18n::MsgId::AdvSearchEnterToSearch).to_string()
     } else if st.preview.total == 0 {
-        format!("0 {}", st.result_level.noun(0))
+        st.result_level.count_label(0).to_string()
     } else if (st.preview.total as usize) > st.preview.items.len() {
-        format!(
-            "{} {} (showing {})",
-            st.preview.total,
-            noun,
-            st.preview.items.len()
+        let base = st.result_level.count_label(st.preview.total);
+        zn_ui_theme::tf(
+            zn_i18n::MsgId::AdvSearchCountShowing,
+            &[
+                ("base", zn_i18n::Arg::Text(base.as_ref())),
+                ("shown", zn_i18n::Arg::Int(st.preview.items.len() as i64)),
+            ],
         )
+        .to_string()
     } else {
-        format!("{} {noun}", st.preview.total)
+        st.result_level.count_label(st.preview.total).to_string()
     };
     let failed = !st.preview_loading && st.preview.error.is_some();
 
@@ -2966,7 +2964,7 @@ fn results_block(
             div()
                 .text_size(px(10.5 * theme.scale))
                 .text_color(theme.muted_foreground)
-                .child("Previewing top-level items"),
+                .child(zn_ui_theme::tr(zn_i18n::MsgId::AdvSearchPreviewTopItems)),
         );
     }
 
@@ -3000,7 +2998,6 @@ pub fn render(
     let total_leaves = st.root_group.leaf_count();
     let is_simplified_preview =
         !st.root_group.is_flat() || st.result_level != ResultLevel::TopLevelItems;
-    let noun = st.result_level.noun(st.preview.total);
 
     let level_bar = result_level_selector(st.result_level, theme, hover_bg, cx);
 
@@ -3018,7 +3015,7 @@ pub fn render(
                     div()
                         .text_size(px(12.5 * theme.scale))
                         .text_color(theme.popover_foreground)
-                        .child("Match"),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::AdvSearchMatch)),
                 )
                 .child(match_toggle(
                     root_id,
@@ -3032,7 +3029,7 @@ pub fn render(
                     div()
                         .text_size(px(12.5 * theme.scale))
                         .text_color(theme.muted_foreground)
-                        .child("of the following conditions:"),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::AdvSearchOfFollowingConds)),
                 ),
         )
         .child(
@@ -3074,11 +3071,11 @@ pub fn render(
                         })
                         .whitespace_nowrap()
                         .child(if active_count == 0 {
-                            "Enter a value to preview".to_owned()
+                            zn_ui_theme::tr(zn_i18n::MsgId::AdvSearchEnterToPreview)
                         } else if st.preview_loading && st.preview.items.is_empty() {
-                            "Searching…".to_owned()
+                            zn_ui_theme::tr(zn_i18n::MsgId::SettingsSearchingEllipsis)
                         } else {
-                            format!("{} matching {noun}", st.preview.total)
+                            st.result_level.matching_label(st.preview.total)
                         }),
                 ),
         );
@@ -3116,7 +3113,7 @@ pub fn render(
                 .min_w_0()
                 .child(toggle_row(
                     "ss-opt-parents",
-                    "Include parent and child items of matches",
+                    zn_ui_theme::tr(zn_i18n::MsgId::AdvSearchOptParents),
                     st.options.include_parents_and_children,
                     theme,
                     cx.listener(|this, _, _, cx| {
@@ -3128,7 +3125,7 @@ pub fn render(
                 ))
                 .child(toggle_row(
                     "ss-opt-top",
-                    "Show only top-level items",
+                    zn_ui_theme::tr(zn_i18n::MsgId::AdvSearchOptTopOnly),
                     st.options.top_level_only,
                     theme,
                     cx.listener(|this, _, _, cx| {
@@ -3148,7 +3145,7 @@ pub fn render(
                 .min_w_0()
                 .child(toggle_row(
                     "ss-opt-subcollections",
-                    "Search subcollections",
+                    zn_ui_theme::tr(zn_i18n::MsgId::AdvSearchOptSubcols),
                     st.options.search_subcollections,
                     theme,
                     cx.listener(|this, _, _, cx| {
@@ -3160,7 +3157,7 @@ pub fn render(
                 ))
                 .child(toggle_row(
                     "ss-opt-trash",
-                    "Include items in the trash",
+                    zn_ui_theme::tr(zn_i18n::MsgId::AdvSearchOptTrash),
                     st.options.include_trash,
                     theme,
                     cx.listener(|this, _, _, cx| {
@@ -3183,7 +3180,7 @@ pub fn render(
         .child(
             button(
                 "dialog-ss-add-cond",
-                "Add condition",
+                zn_ui_theme::tr(zn_i18n::MsgId::AdvSearchAddCond),
                 Some("plus"),
                 ButtonVariant::Outline,
                 28.,
@@ -3197,7 +3194,7 @@ pub fn render(
         .child(
             button(
                 "dialog-ss-add-group",
-                "Add group",
+                zn_ui_theme::tr(zn_i18n::MsgId::AdvSearchAddGroup),
                 Some("group"),
                 ButtonVariant::Outline,
                 28.,
@@ -3213,7 +3210,7 @@ pub fn render(
         left_btns = left_btns.child(
             button(
                 "dialog-ss-run",
-                "Search",
+                zn_ui_theme::tr(zn_i18n::MsgId::CommonSearch),
                 Some("search"),
                 ButtonVariant::Outline,
                 28.,
@@ -3228,7 +3225,7 @@ pub fn render(
         left_btns = left_btns.child(
             button(
                 "dialog-ss-reset",
-                "Reset",
+                zn_ui_theme::tr(zn_i18n::MsgId::CommonReset),
                 Some("rotate-ccw"),
                 ButtonVariant::Outline,
                 28.,
@@ -3258,7 +3255,7 @@ pub fn render(
     let mut right_btns = div().flex().items_center().gap(px(8.)).child(
         button(
             "dialog-ss-cancel",
-            "Cancel",
+            zn_ui_theme::tr(zn_i18n::MsgId::CommonCancel),
             None,
             ButtonVariant::Outline,
             30.,
@@ -3273,7 +3270,7 @@ pub fn render(
             .child(
                 button(
                     "dialog-ss-save-new",
-                    "Save as New",
+                    zn_ui_theme::tr(zn_i18n::MsgId::AdvSearchSaveAsNew),
                     Some("save"),
                     ButtonVariant::Outline,
                     30.,
@@ -3306,7 +3303,7 @@ pub fn render(
             .child(
                 button(
                     "dialog-ss-create",
-                    "Save Changes",
+                    zn_ui_theme::tr(zn_i18n::MsgId::AdvSearchSaveChanges),
                     Some("save"),
                     ButtonVariant::Primary,
                     30.,
@@ -3323,7 +3320,7 @@ pub fn render(
             .child(
                 button(
                     "dialog-ss-run",
-                    "Search",
+                    zn_ui_theme::tr(zn_i18n::MsgId::CommonSearch),
                     Some("search"),
                     ButtonVariant::Outline,
                     30.,
@@ -3337,7 +3334,7 @@ pub fn render(
             .child(
                 button(
                     "dialog-ss-create",
-                    "Save Search",
+                    zn_ui_theme::tr(zn_i18n::MsgId::AdvSearchSaveSearch),
                     Some("save"),
                     ButtonVariant::Primary,
                     30.,
@@ -3354,7 +3351,7 @@ pub fn render(
             .child(
                 button(
                     "dialog-ss-save-toggle",
-                    "Save Search…",
+                    zn_ui_theme::tr(zn_i18n::MsgId::AdvSearchSaveSearchEllipsis),
                     Some("save"),
                     ButtonVariant::Outline,
                     30.,
@@ -3370,7 +3367,7 @@ pub fn render(
             .child(
                 button(
                     "dialog-ss-run",
-                    "Search",
+                    zn_ui_theme::tr(zn_i18n::MsgId::CommonSearch),
                     Some("search"),
                     ButtonVariant::Primary,
                     30.,
@@ -3400,15 +3397,19 @@ pub fn render(
         )
         .child(dialog_title(
             if is_edit {
-                "Edit Saved Search"
+                zn_ui_theme::tr(zn_i18n::MsgId::DialogA11yEditSavedSearch)
             } else {
-                "Advanced Search"
+                zn_ui_theme::tr(zn_i18n::MsgId::DialogA11yAdvancedSearch)
             },
             theme,
         ));
 
     if show_name {
-        content = content.child(name_field("Name", theme, name_input.clone()));
+        content = content.child(name_field(
+            zn_ui_theme::tr(zn_i18n::MsgId::ItemPanePlaceholderName).as_ref(),
+            theme,
+            name_input.clone(),
+        ));
     }
 
     content

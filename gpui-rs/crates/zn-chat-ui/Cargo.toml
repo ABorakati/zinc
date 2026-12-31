@@ -30,6 +30,7 @@ regex = "1"
 pulldown-cmark = { version = "0.13", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
+zn-i18n = { path = "../zn-i18n" }
 zn-ui-theme = { path = "../zn-ui-theme" }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

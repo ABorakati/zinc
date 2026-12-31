@@ -6,6 +6,7 @@ use gpui::{
     Context, Div, EntityId, Focusable, FontWeight, KeyDownEvent, MouseButton, SharedString, div,
     prelude::*, px,
 };
+use zn_i18n::{Arg, MsgId};
 use zn_ui_state::{
     ActiveDialog, AppState, BulkFieldEditMode, CitationCopy, Collection, ItemDetail, ItemSummary,
     LibraryView, MenuAction, SharedFieldValue,
@@ -13,7 +14,7 @@ use zn_ui_state::{
 use zn_ui_theme::bidi::{auto_bidi, is_rtl};
 use zn_ui_theme::{
     ButtonVariant, ThemeTokens, button, collection_folder_color, format_number, icon, icon_button,
-    item_type_icon, item_type_label, parse_hex_color, with_alpha,
+    item_type_icon, item_type_label, parse_hex_color, tf, tr, with_alpha,
 };
 
 use crate::note_session::note_html_from_source;
@@ -23,19 +24,19 @@ use crate::util::{collection_path, data_str, first_note_title};
 use crate::note_toolbar::render_note_toolbar;
 use crate::{ItemPaneView, NoteColorPanel, NoteFormatAction, NoteViewMode};
 
-const HIGHLIGHT_SWATCHES: &[(&str, &str)] = &[
-    ("Yellow", "#ffd400"),
-    ("Green", "#5fb236"),
-    ("Blue", "#2ea8e5"),
-    ("Pink", "#e56eee"),
+const HIGHLIGHT_SWATCHES: &[(MsgId, &str)] = &[
+    (MsgId::ColorYellow, "#ffd400"),
+    (MsgId::ColorGreen, "#5fb236"),
+    (MsgId::ColorBlue, "#2ea8e5"),
+    (MsgId::ColorPink, "#e56eee"),
 ];
 
-const TEXT_SWATCHES: &[(&str, &str)] = &[
-    ("Ink", "#23221F"),
-    ("Blue", "#2B5FA8"),
-    ("Teal", "#1F7A62"),
-    ("Crimson", "#C0532E"),
-    ("Violet", "#6A4FC8"),
+const TEXT_SWATCHES: &[(MsgId, &str)] = &[
+    (MsgId::AdvSearchAnnotInk, "#23221F"),
+    (MsgId::ColorBlue, "#2B5FA8"),
+    (MsgId::ColorTeal, "#1F7A62"),
+    (MsgId::ColorCrimson, "#C0532E"),
+    (MsgId::ColorViolet, "#6A4FC8"),
 ];
 
 /// What a section panel shows when there is no single regular item to show it for.
@@ -44,10 +45,17 @@ pub fn render_section_panel_hint(
     several_selected: bool,
     theme: &ThemeTokens,
 ) -> Div {
+    let sec_lower = section.label().to_lowercase();
     let text = if several_selected {
-        format!("Select one item to see its {}.", section.label().to_lowercase())
+        tf(
+            MsgId::ItemPaneSelectOneToSee,
+            &[("section", Arg::Text(&sec_lower))],
+        )
     } else {
-        format!("Select an item to see its {}.", section.label().to_lowercase())
+        tf(
+            MsgId::ItemPaneSelectItemToSee,
+            &[("section", Arg::Text(&sec_lower))],
+        )
     };
     div()
         .flex()
@@ -85,7 +93,7 @@ pub fn render_empty_state(theme: &ThemeTokens) -> Div {
                 .text_size(px(13. * theme.scale))
                 .text_color(theme.muted_foreground)
                 .text_center()
-                .child("Select an item to view its details"),
+                .child(tr(MsgId::ItemPaneEmptyTitle)),
         )
 }
 
@@ -174,7 +182,11 @@ pub fn render_note_editor_box(
                             theme.muted_foreground
                         })
                         .whitespace_nowrap()
-                        .child(if native_mode { "View" } else { "Rich" }),
+                        .child(if native_mode {
+                                zn_ui_theme::tr(zn_i18n::MsgId::ListMenuViewHeading)
+                            } else {
+                                zn_ui_theme::tr(zn_i18n::MsgId::NoteModeRich)
+                            }),
                 ),
         )
         .child(
@@ -215,7 +227,11 @@ pub fn render_note_editor_box(
                             theme.muted_foreground
                         })
                         .whitespace_nowrap()
-                        .child(if native_mode { "Edit" } else { "Split" }),
+                        .child(if native_mode {
+                                zn_ui_theme::tr(zn_i18n::MsgId::CommonEdit)
+                            } else {
+                                zn_ui_theme::tr(zn_i18n::MsgId::NoteModeSplit)
+                            }),
                 ),
         )
         .when(!native_mode, |toggle| toggle.child(
@@ -258,7 +274,7 @@ pub fn render_note_editor_box(
                             theme.muted_foreground
                         })
                         .whitespace_nowrap()
-                        .child("Source"),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::NoteModeSource)),
                 ),
         ));
 
@@ -284,7 +300,7 @@ pub fn render_note_editor_box(
                         .text_size(px(11. * theme.scale))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.primary_foreground)
-                        .child("Save"),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::CommonSave)),
                 ),
         )
     } else {
@@ -321,7 +337,7 @@ pub fn render_note_editor_box(
                     div()
                         .text_size(px(11. * theme.scale))
                         .text_color(theme.muted_foreground)
-                        .child("Close"),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::CommonClose)),
                 ),
         )
     } else {
@@ -349,21 +365,21 @@ pub fn render_note_editor_box(
             .as_ref()
             .map(|_| render_note_toolbar(view, note_key, theme, cx))
     } else if is_editing {
-        const FMT_BTNS: &[(&str, &str, &str, NoteFormatAction)] = &[
-            ("h1", "H1", "heading-1", NoteFormatAction::H1),
-            ("h2", "H2", "heading-2", NoteFormatAction::H2),
-            ("bold", "B", "bold", NoteFormatAction::Bold),
-            ("italic", "I", "italic", NoteFormatAction::Italic),
-            ("underline", "U", "underline", NoteFormatAction::Underline),
-            ("strike", "S", "strikethrough", NoteFormatAction::Strike),
-            ("ul", "Bullets", "list", NoteFormatAction::BulletList),
-            ("ol", "Numbered", "list-ordered", NoteFormatAction::OrderedList),
-            ("quote", "Quote", "quote", NoteFormatAction::Quote),
-            ("code", "Code", "code", NoteFormatAction::Code),
-            ("table", "Table", "table", NoteFormatAction::Table),
-            ("math", "Math", "sigma", NoteFormatAction::Math),
-            ("link", "Link", "link", NoteFormatAction::Link),
-            ("cite", "Citation", "book-open", NoteFormatAction::Citation),
+        let fmt_btns: &[(&str, SharedString, &str, NoteFormatAction)] = &[
+            ("h1", SharedString::from("H1"), "heading-1", NoteFormatAction::H1),
+            ("h2", SharedString::from("H2"), "heading-2", NoteFormatAction::H2),
+            ("bold", SharedString::from("B"), "bold", NoteFormatAction::Bold),
+            ("italic", SharedString::from("I"), "italic", NoteFormatAction::Italic),
+            ("underline", SharedString::from("U"), "underline", NoteFormatAction::Underline),
+            ("strike", SharedString::from("S"), "strikethrough", NoteFormatAction::Strike),
+            ("ul", tr(MsgId::NoteBtnBullets), "list", NoteFormatAction::BulletList),
+            ("ol", tr(MsgId::NoteBtnNumbered), "list-ordered", NoteFormatAction::OrderedList),
+            ("quote", tr(MsgId::NoteBtnQuote), "quote", NoteFormatAction::Quote),
+            ("code", tr(MsgId::PluginViewCode), "code", NoteFormatAction::Code),
+            ("table", tr(MsgId::ChatWidgetTabTable), "table", NoteFormatAction::Table),
+            ("math", tr(MsgId::NoteStyleMath), "sigma", NoteFormatAction::Math),
+            ("link", tr(MsgId::NoteLink), "link", NoteFormatAction::Link),
+            ("cite", tr(MsgId::IntChipFallback), "book-open", NoteFormatAction::Citation),
         ];
 
         let fmt_hover = with_alpha(theme.foreground, 0.06);
@@ -384,7 +400,9 @@ pub fn render_note_editor_box(
             .px(px(8.))
             .py(px(5.));
 
-        for &(slug, label, ic, action) in FMT_BTNS {
+        for (slug, label, ic, action) in fmt_btns {
+            let (slug, ic, action) = (*slug, *ic, *action);
+            let label = label.clone();
             let cite = cite_token.clone();
             bar = bar.child(
                 div()
@@ -456,7 +474,7 @@ pub fn render_note_editor_box(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
                         .whitespace_nowrap()
-                        .child("Highlight"),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::NoteHighlight)),
                 ),
         );
 
@@ -500,7 +518,7 @@ pub fn render_note_editor_box(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
                         .whitespace_nowrap()
-                        .child("Text Color"),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::NoteTextColor)),
                 ),
         );
 
@@ -526,10 +544,15 @@ pub fn render_note_editor_box(
                     div()
                         .text_size(px(10.5 * theme.scale))
                         .text_color(theme.muted_foreground)
-                        .child(if is_hl { "Highlight:" } else { "Text color:" }),
+                        .child(if is_hl {
+                        zn_ui_theme::tr(zn_i18n::MsgId::NoteHighlightColon)
+                    } else {
+                        zn_ui_theme::tr(zn_i18n::MsgId::NoteTextColorColon)
+                    }),
                 );
 
-            for &(name, hex) in swatches {
+            for &(name_id, hex) in swatches {
+                let name = tr(name_id);
                 let swatch_color = parse_hex_color(hex).unwrap_or(theme.primary);
                 let action = if is_hl {
                     NoteFormatAction::HighlightColor(hex)
@@ -539,8 +562,9 @@ pub fn render_note_editor_box(
                 swatch_row = swatch_row.child(
                     div()
                         .id(SharedString::from(format!(
-                            "ip-note-swatch-{}-{name}-{note_key}",
-                            if is_hl { "hl" } else { "tc" }
+                            "ip-note-swatch-{}-{}-{note_key}",
+                            if is_hl { "hl" } else { "tc" },
+                            name_id.key()
                         )))
                         .flex()
                         .items_center()
@@ -631,7 +655,7 @@ pub fn render_note_editor_box(
                                     .text_size(px(10. * theme.scale))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.muted_foreground)
-                                    .child("LIVE PREVIEW"),
+                                    .child(zn_ui_theme::tr(zn_i18n::MsgId::NoteLivePreview)),
                             ),
                     )
                     .child(
@@ -659,7 +683,7 @@ pub fn render_note_editor_box(
                     .text_size(px(11. * theme.scale))
                     .text_color(theme.muted_foreground)
                     .child(
-                        "Supports Markdown & rich formatting (underline, colors, math, tables, citations) · Enter to save",
+                        zn_ui_theme::tr(zn_i18n::MsgId::ItemPaneRichNoteHint),
                     ),
             );
         }
@@ -830,7 +854,7 @@ fn render_mixed_values_pill(theme: &ThemeTokens) -> Div {
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.warning_foreground)
         .whitespace_nowrap()
-        .child("<Mixed values>")
+        .child(zn_ui_theme::tr(zn_i18n::MsgId::BulkMixedValues))
 }
 
 fn render_shared_value_badge(val: &SharedFieldValue, theme: &ThemeTokens) -> Div {
@@ -863,7 +887,7 @@ fn render_shared_value_badge(val: &SharedFieldValue, theme: &ThemeTokens) -> Div
             .italic()
             .text_size(px(11.5 * theme.scale))
             .text_color(with_alpha(theme.muted_foreground, 0.78))
-            .child("Empty"),
+            .child(zn_ui_theme::tr(zn_i18n::MsgId::BulkEmpty)),
     }
 }
 
@@ -906,7 +930,7 @@ fn render_batch_edit_section(
                         .text_size(px(11.5 * theme.scale))
                         .text_color(theme.muted_foreground)
                         .whitespace_nowrap()
-                        .child("Item Type"),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::ColItemType)),
                 )
                 .child(render_shared_value_badge(&item_type_summary, theme)),
         );
@@ -942,7 +966,7 @@ fn render_batch_edit_section(
                 this.field_input.update(cx, |inp, cx| {
                     inp.set_multiline(is_multiline, cx);
                     inp.font_size = 12.0;
-                    inp.set_placeholder("Enter value…", cx);
+                    inp.set_placeholder(zn_ui_theme::tr(zn_i18n::MsgId::BulkEnterValue), cx);
                     inp.set_text(initial, cx);
                 });
                 let fh = this.field_input.read(cx).focus_handle(cx);
@@ -970,8 +994,9 @@ fn render_batch_edit_section(
                         false,
                         theme,
                     )
-                    .tooltip(crate::header::text_tooltip(format!(
-                        "Clear {label} across selected items"
+                    .tooltip(crate::header::text_tooltip(tf(
+                        MsgId::ItemPaneBulkClearField,
+                        &[("label", Arg::Text(label))],
                     )))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _ev, _window, cx| {
@@ -1047,7 +1072,7 @@ fn render_batch_edit_section(
                             .child(
                                 button(
                                     SharedString::from(format!("ip-batch-set-{field_key}")),
-                                    "Set",
+                                    zn_ui_theme::tr(zn_i18n::MsgId::ItemPaneBulkSet),
                                     Some("check"),
                                     ButtonVariant::Primary,
                                     24.,
@@ -1066,7 +1091,7 @@ fn render_batch_edit_section(
                             .child(
                                 button(
                                     SharedString::from(format!("ip-batch-append-{field_key}")),
-                                    "Append",
+                                    zn_ui_theme::tr(zn_i18n::MsgId::ItemPaneBulkAppend),
                                     Some("plus"),
                                     ButtonVariant::Outline,
                                     24.,
@@ -1085,7 +1110,7 @@ fn render_batch_edit_section(
                             .child(
                                 button(
                                     SharedString::from(format!("ip-batch-clear-btn-{field_key}")),
-                                    "Clear",
+                                    zn_ui_theme::tr(zn_i18n::MsgId::CommonClear),
                                     Some("x"),
                                     ButtonVariant::Outline,
                                     24.,
@@ -1105,7 +1130,7 @@ fn render_batch_edit_section(
                             .child(
                                 button(
                                     SharedString::from(format!("ip-batch-cancel-{field_key}")),
-                                    "Cancel",
+                                    zn_ui_theme::tr(zn_i18n::MsgId::CommonCancel),
                                     None,
                                     ButtonVariant::Ghost,
                                     24.,
@@ -1143,7 +1168,7 @@ fn render_batch_edit_section(
                         .text_size(px(11. * theme.scale))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.muted_foreground)
-                        .child("BATCH EDIT METADATA"),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::BulkEditMetadata)),
                 )
                 .when(show_undo_hint, |d| {
                     d.child(
@@ -1155,7 +1180,10 @@ fn render_batch_edit_section(
                             .text_size(px(10.5 * theme.scale))
                             .text_color(theme.muted_foreground)
                             .child(icon("rotate-ccw", 10., theme.muted_foreground))
-                            .child(zn_ui_state::platform_keys("Undo with Ctrl+Z")),
+                            .child(zn_ui_theme::tf(
+                        zn_i18n::MsgId::BulkUndoHint,
+                        &[("shortcut", zn_i18n::Arg::Ltr(&zn_ui_state::platform_keys("Ctrl+Z")))],
+                    )),
                     )
                 }),
         )
@@ -1196,7 +1224,7 @@ fn compute_multi_select_summary(state: &AppState) -> Rc<MultiSelectSummary> {
                 }
                 (at < LISTED_ITEMS).then(|| {
                     let title = if item.title.trim().is_empty() {
-                        "Untitled".to_owned()
+                        tr(MsgId::ItemPaneUntitled).to_string()
                     } else {
                         item.title.clone()
                     };
@@ -1356,7 +1384,7 @@ pub fn render_multi_select(
                 .text_size(px(11. * theme.scale))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.muted_foreground)
-                .child("BULK ADD TAG"),
+                .child(zn_ui_theme::tr(zn_i18n::MsgId::BulkAddTag)),
         )
         .child(
             div()
@@ -1368,7 +1396,7 @@ pub fn render_multi_select(
                 .child(
                     button(
                         "ip-multi-tag-submit",
-                        "Tag All",
+                        zn_ui_theme::tr(zn_i18n::MsgId::ItemPaneBulkTagAll),
                         Some("tag"),
                         ButtonVariant::Outline,
                         30.,
@@ -1399,7 +1427,7 @@ pub fn render_multi_select(
                             .text_size(px(11. * theme.scale))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.muted_foreground)
-                            .child("ADD ALL TO COLLECTION"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::BulkAddAllToCollection)),
                     )
                     .child(
                         div()
@@ -1421,7 +1449,11 @@ pub fn render_multi_select(
                                 div()
                                     .text_size(px(11. * theme.scale))
                                     .text_color(theme.primary_deep)
-                                    .child(if col_picker_open { "Hide" } else { "Browse" }),
+                                    .child(if col_picker_open {
+                                zn_ui_theme::tr(zn_i18n::MsgId::BulkHide)
+                            } else {
+                                zn_ui_theme::tr(zn_i18n::MsgId::BulkBrowse)
+                            }),
                             )
                             .child(icon(
                                 if col_picker_open {
@@ -1440,7 +1472,7 @@ pub fn render_multi_select(
                 div()
                     .text_size(px(12. * theme.scale))
                     .text_color(theme.muted_foreground)
-                    .child("No collections in this library"),
+                    .child(zn_ui_theme::tr(zn_i18n::MsgId::BulkNoCollections)),
             );
         } else {
             let limit = if col_picker_open {
@@ -1521,7 +1553,7 @@ pub fn render_multi_select(
                 .text_size(px(11. * theme.scale))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.muted_foreground)
-                .child("BULK ACTIONS"),
+                .child(zn_ui_theme::tr(zn_i18n::MsgId::BulkActions)),
         )
         .child(
             div()
@@ -1532,7 +1564,7 @@ pub fn render_multi_select(
                 .child(
                     button(
                         "ip-multi-copy-citations",
-                        "Copy Citations",
+                        zn_ui_theme::tr(zn_i18n::MsgId::ItemPaneBulkCopyCitations),
                         Some("quote"),
                         ButtonVariant::Outline,
                         32.,
@@ -1544,7 +1576,12 @@ pub fn render_multi_select(
                         this.state.update(cx, |s, cx| {
                             s.copy_citations(
                                 CitationCopy {
-                                    toast_title: format!("Copied {} citations", keys.len()),
+                                    toast_title: zn_ui_theme::tp(
+                        zn_i18n::MsgId::ListCopiedCitations,
+                        keys.len() as i64,
+                        &[("count", zn_i18n::Arg::Int(keys.len() as i64))],
+                    )
+                    .to_string(),
                                     keys,
                                     bibliography: false,
                                     start_drag: false,
@@ -1557,7 +1594,7 @@ pub fn render_multi_select(
                 .child(
                     button(
                         "ip-multi-copy-bib",
-                        "Copy Bib",
+                        zn_ui_theme::tr(zn_i18n::MsgId::ItemPaneBulkCopyBib),
                         Some("list"),
                         ButtonVariant::Outline,
                         32.,
@@ -1569,7 +1606,12 @@ pub fn render_multi_select(
                         this.state.update(cx, |s, cx| {
                             s.copy_citations(
                                 CitationCopy {
-                                    toast_title: format!("Copied bibliography ({} items)", keys.len()),
+                                    toast_title: zn_ui_theme::tp(
+                        zn_i18n::MsgId::BulkCopiedBibItems,
+                        keys.len() as i64,
+                        &[("count", zn_i18n::Arg::Int(keys.len() as i64))],
+                    )
+                    .to_string(),
                                     keys,
                                     bibliography: true,
                                     start_drag: false,
@@ -1589,7 +1631,11 @@ pub fn render_multi_select(
                 .child(
                     button(
                         "ip-multi-star-toggle",
-                        if all_starred { "Unstar All" } else { "Star All" },
+                        if all_starred {
+                            tr(MsgId::ItemPaneBulkUnstarAll)
+                        } else {
+                            tr(MsgId::ItemPaneBulkStarAll)
+                        },
                         Some("star"),
                         ButtonVariant::Outline,
                         32.,
@@ -1609,7 +1655,11 @@ pub fn render_multi_select(
                 .child(
                     button(
                         "ip-multi-read-toggle",
-                        if all_read { "Mark Unread" } else { "Mark Read" },
+                        if all_read {
+                            tr(MsgId::ItemPaneBulkMarkUnread)
+                        } else {
+                            tr(MsgId::ItemPaneBulkMarkRead)
+                        },
                         Some(if all_read { "mail" } else { "check-circle-2" }),
                         ButtonVariant::Outline,
                         32.,
@@ -1634,7 +1684,7 @@ pub fn render_multi_select(
                 .child(
                     button(
                         "ip-multi-relate",
-                        "Relate Selected",
+                        zn_ui_theme::tr(zn_i18n::MsgId::ItemPaneBulkRelateSelected),
                         Some("link"),
                         ButtonVariant::Outline,
                         32.,
@@ -1651,7 +1701,7 @@ pub fn render_multi_select(
                 .child(
                     button(
                         "ip-multi-unrelate",
-                        "Unrelate",
+                        zn_ui_theme::tr(zn_i18n::MsgId::ItemPaneBulkUnrelate),
                         Some("x"),
                         ButtonVariant::Outline,
                         32.,
@@ -1675,7 +1725,7 @@ pub fn render_multi_select(
                 .child(
                     button(
                         "ip-multi-export",
-                        "Export Selected…",
+                        zn_ui_theme::tr(zn_i18n::MsgId::ItemPaneBulkExportSelected),
                         Some("download"),
                         ButtonVariant::Outline,
                         32.,
@@ -1695,9 +1745,9 @@ pub fn render_multi_select(
                     button(
                         "ip-multi-trash",
                         if in_trash {
-                            "Restore All"
+                            tr(MsgId::ItemPaneBulkRestoreAll)
                         } else {
-                            "Move to Trash"
+                            tr(MsgId::ItemMenuMoveToTrash)
                         },
                         Some(if in_trash { "rotate-ccw" } else { "trash-2" }),
                         if in_trash {
@@ -1723,7 +1773,7 @@ pub fn render_multi_select(
         .child(
             button(
                 "ip-multi-clear",
-                "Clear Selection",
+                zn_ui_theme::tr(zn_i18n::MsgId::ItemPaneBulkClearSelection),
                 Some("x"),
                 ButtonVariant::Ghost,
                 28.,
@@ -1769,7 +1819,11 @@ pub fn render_multi_select(
                         .text_size(px(15. * theme.scale))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
-                        .child(format!("{count} items selected")),
+                        .child(zn_ui_theme::tp(
+                        zn_i18n::MsgId::BulkItemsSelected,
+                        count as i64,
+                        &[("count", zn_i18n::Arg::Int(count as i64))],
+                    )),
                 )
                 .child(summary_pills),
         )
@@ -1803,7 +1857,7 @@ pub fn render_multi_select(
                                 .text_size(px(11. * theme.scale))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.muted_foreground)
-                                .child("SELECTED ITEMS"),
+                                .child(zn_ui_theme::tr(zn_i18n::MsgId::BulkSelectedItemsHeading)),
                         )
                         .children(selected_items.iter().map(|(k, ty, title)| {
                             let rtl = is_rtl(title);
@@ -1840,9 +1894,12 @@ pub fn render_multi_select(
                                     .py(px(5.))
                                     .text_size(px(12. * theme.scale))
                                     .text_color(theme.muted_foreground)
-                                    .child(format!(
-                                        "and {} more",
-                                        format_number((count - LISTED_ITEMS) as i64)
+                                    .child(tf(
+                                        MsgId::ItemPaneBulkAndMore,
+                                        &[(
+                                            "count",
+                                            Arg::Text(&format_number((count - LISTED_ITEMS) as i64)),
+                                        )],
                                     )),
                             )
                         }),
@@ -1907,7 +1964,7 @@ pub fn render_note_pane(
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme.primary_deep)
                                         .whitespace_nowrap()
-                                        .child("NOTE"),
+                                        .child(zn_ui_theme::tr(zn_i18n::MsgId::NoteBadgeUpper)),
                                 ),
                         )
                         .when(!note_menu.is_empty(), |d| {

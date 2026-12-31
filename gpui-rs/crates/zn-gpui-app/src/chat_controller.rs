@@ -149,22 +149,22 @@ fn friendly_tool_label(raw: &str, tools: &KnownTools) -> String {
         })
         .unwrap_or(trimmed);
     match bare {
-        WAIT_TOOL => "Waiting for your answer".to_owned(),
-        "search_passages" => "Searched your papers".to_owned(),
-        "search_library" => "Searched library".to_owned(),
-        "read_paper" => "Read paper".to_owned(),
-        "find_in_paper" => "Searched inside paper".to_owned(),
-        "get_figure" => "Viewed figure".to_owned(),
-        "get_item" => "Read paper details".to_owned(),
-        "get_fulltext" => "Read full text".to_owned(),
-        "get_annotations" => "Read annotations".to_owned(),
-        "pdf_inspect" => "Inspected PDF".to_owned(),
-        "pdf_render_page" => "Viewed PDF page".to_owned(),
-        "propose_add_tags" => "Suggested tags".to_owned(),
-        "propose_remove_tags" => "Suggested tag removal".to_owned(),
-        "propose_update_item" => "Suggested item edit".to_owned(),
-        "propose_create_annotation" => "Suggested highlight".to_owned(),
-        "propose_add_note" => "Suggested note".to_owned(),
+        WAIT_TOOL => zn_i18n::t(zn_i18n::MsgId::ChatWaitingForAnswer).to_string(),
+        "search_passages" => zn_i18n::t(zn_i18n::MsgId::ChatToolSearchedPapers).to_string(),
+        "search_library" => zn_i18n::t(zn_i18n::MsgId::ChatToolSearchedLibrary).to_string(),
+        "read_paper" => zn_i18n::t(zn_i18n::MsgId::ChatToolReadPaper).to_string(),
+        "find_in_paper" => zn_i18n::t(zn_i18n::MsgId::ChatToolSearchedInsidePaper).to_string(),
+        "get_figure" => zn_i18n::t(zn_i18n::MsgId::ChatToolViewedFigure).to_string(),
+        "get_item" => zn_i18n::t(zn_i18n::MsgId::ChatToolReadPaperDetails).to_string(),
+        "get_fulltext" => zn_i18n::t(zn_i18n::MsgId::ChatToolReadFullText).to_string(),
+        "get_annotations" => zn_i18n::t(zn_i18n::MsgId::ChatToolReadAnnotations).to_string(),
+        "pdf_inspect" => zn_i18n::t(zn_i18n::MsgId::ChatToolInspectedPdf).to_string(),
+        "pdf_render_page" => zn_i18n::t(zn_i18n::MsgId::ChatToolViewedPdfPage).to_string(),
+        "propose_add_tags" => zn_i18n::t(zn_i18n::MsgId::ChatToolSuggestedTags).to_string(),
+        "propose_remove_tags" => zn_i18n::t(zn_i18n::MsgId::ChatToolSuggestedTagRemoval).to_string(),
+        "propose_update_item" => zn_i18n::t(zn_i18n::MsgId::ChatToolSuggestedItemEdit).to_string(),
+        "propose_create_annotation" => zn_i18n::t(zn_i18n::MsgId::ChatToolSuggestedHighlight).to_string(),
+        "propose_add_note" => zn_i18n::t(zn_i18n::MsgId::ChatToolSuggestedNote).to_string(),
         _ if tools.contains(bare) || bare != trimmed => tools.title(bare).unwrap_or_else(|| {
             let mut words = bare.replace('_', " ");
             if let Some(first) = words.get_mut(0..1) {
@@ -177,7 +177,7 @@ fn friendly_tool_label(raw: &str, tools: &KnownTools) -> String {
             .iter()
             .any(|p| raw.contains(p)) =>
         {
-            "Used its own files".to_owned()
+            zn_i18n::t(zn_i18n::MsgId::ChatToolUsedOwnFiles).to_string()
         }
         _ => raw.to_owned(),
     }
@@ -1269,7 +1269,7 @@ fn statuses_to_descriptors(
                     true,
                     false,
                     AgentAuthStatus::Unavailable {
-                        reason: "Adapter required".to_owned(),
+                        reason: zn_i18n::t(zn_i18n::MsgId::AppChatAdapterRequired).to_string(),
                     },
                     None,
                     Some(action.clone()),
@@ -1818,7 +1818,7 @@ fn resolve_citations_on_bg(
             let short_label = citation_title_label(&note_title);
             let section = parent_title
                 .clone()
-                .or_else(|| Some("Standalone note".to_owned()));
+                .or_else(|| Some(zn_i18n::t(zn_i18n::MsgId::AppChatStandaloneNote).to_string()));
             out.insert(
                 uri,
                 CitationPreview {
@@ -1943,9 +1943,13 @@ fn spawn_broker_thread(
                         ttl_ms,
                     } => {
                         if let Err(e) = ensure_service() {
+                            let err_s = e.to_string();
                             let _ = out_tx.send(BrokerOutcome::SessionOpenFailed {
                                 attempt_id,
-                                message: format!("Could not start local tool bridge: {e}"),
+                                message: zn_i18n::tf(
+                                    zn_i18n::MsgId::AppChatToolBridgeErr,
+                                    &[("err", zn_i18n::Arg::Text(&err_s))],
+                                ),
                             });
                             continue;
                         }
@@ -1960,7 +1964,10 @@ fn spawn_broker_thread(
                             Err(msg) => {
                                 let _ = out_tx.send(BrokerOutcome::SessionOpenFailed {
                                     attempt_id,
-                                    message: format!("Could not read selected papers: {msg}"),
+                                    message: zn_i18n::tf(
+                                        zn_i18n::MsgId::AppChatReadSelectedErr,
+                                        &[("err", zn_i18n::Arg::Text(&msg))],
+                                    ),
                                 });
                                 continue;
                             }
@@ -1973,14 +1980,14 @@ fn spawn_broker_thread(
                         if !whole && allowed_items.is_empty() && allowed_notes.is_empty() {
                             let _ = out_tx.send(BrokerOutcome::SessionOpenFailed {
                                 attempt_id,
-                                message: "Select at least one paper before connecting.".to_owned(),
+                                message: zn_i18n::t(zn_i18n::MsgId::ChatSelectPaperFirst).to_string(),
                             });
                             continue;
                         }
                         let Ok(lib_id) = LibraryId::new(library_id) else {
                             let _ = out_tx.send(BrokerOutcome::SessionOpenFailed {
                                 attempt_id,
-                                message: "Invalid library identifier.".to_owned(),
+                                message: zn_i18n::t(zn_i18n::MsgId::ChatInvalidLibraryId).to_string(),
                             });
                             continue;
                         };
@@ -2065,9 +2072,13 @@ fn spawn_broker_thread(
                                 });
                             }
                             Err(e) => {
+                                let err_s = e.to_string();
                                 let _ = out_tx.send(BrokerOutcome::SessionOpenFailed {
                                     attempt_id,
-                                    message: format!("Could not start scoped session: {e}"),
+                                    message: zn_i18n::tf(
+                                        zn_i18n::MsgId::AppChatScopedSessionErr,
+                                        &[("err", zn_i18n::Arg::Text(&err_s))],
+                                    ),
                                 });
                             }
                         }
@@ -2112,10 +2123,14 @@ fn spawn_broker_thread(
                                         }
                                         Err(e) => {
                                             let msg = if matches!(e, BrokerError::StaleVersion) {
-                                                "This paper changed since the edit was suggested."
-                                                    .to_owned()
+                                                zn_i18n::t(zn_i18n::MsgId::ChatProposalStaleDetail)
+                                                    .to_string()
                                             } else {
-                                                format!("Could not apply edit: {e}")
+                                                let err_s = e.to_string();
+                                                zn_i18n::tf(
+                                                    zn_i18n::MsgId::AppChatCouldNotApplyEdit,
+                                                    &[("err", zn_i18n::Arg::Text(&err_s))],
+                                                )
                                             };
                                             let _ = out_tx.send(BrokerOutcome::ProposalActionError {
                                                 message: msg,
@@ -2131,8 +2146,12 @@ fn spawn_broker_thread(
                                     }
                                 }
                                 Err(e) => {
+                                    let err_s = e.to_string();
                                     let _ = out_tx.send(BrokerOutcome::ProposalActionError {
-                                        message: format!("Could not approve edit: {e}"),
+                                        message: zn_i18n::tf(
+                                            zn_i18n::MsgId::AppChatCouldNotApproveEdit,
+                                            &[("err", zn_i18n::Arg::Text(&err_s))],
+                                        ),
                                     });
                                     if let Ok(props) = svc.list_proposals(None) {
                                         let _ = out_tx.send(BrokerOutcome::ProposalsUpdated {
@@ -2152,8 +2171,12 @@ fn spawn_broker_thread(
                             if let Err(e) =
                                 svc.reject_proposal(&proposal_id, &reason, now_epoch_ms())
                             {
+                                let err_s = e.to_string();
                                 let _ = out_tx.send(BrokerOutcome::ProposalActionError {
-                                    message: format!("Could not reject edit: {e}"),
+                                    message: zn_i18n::tf(
+                                        zn_i18n::MsgId::AppChatCouldNotRejectEdit,
+                                        &[("err", zn_i18n::Arg::Text(&err_s))],
+                                    ),
                                 });
                             }
                             if let Ok(props) = svc.list_proposals(None) {
@@ -2176,8 +2199,12 @@ fn spawn_broker_thread(
                                     });
                                 }
                                 Err(e) => {
+                                    let err_s = e.to_string();
                                     let _ = out_tx.send(BrokerOutcome::ProposalActionError {
-                                        message: format!("Could not apply edit: {e}"),
+                                        message: zn_i18n::tf(
+                                            zn_i18n::MsgId::AppChatCouldNotApplyEdit,
+                                            &[("err", zn_i18n::Arg::Text(&err_s))],
+                                        ),
                                     });
                                     if let Ok(props) = svc.list_proposals(None) {
                                         let _ = out_tx.send(BrokerOutcome::ProposalsUpdated {
@@ -2742,18 +2769,19 @@ impl ChatController {
             _ => PathBuf::from(typed),
         };
         let problem = if !folder.is_absolute() {
-            Some("Type the full path of a folder, such as ~/.local/bin.")
+            Some(zn_i18n::t(zn_i18n::MsgId::AppChatFolderFullPathHint).to_string())
         } else if !folder.is_dir() {
-            Some("There is no such folder.")
+            Some(zn_i18n::t(zn_i18n::MsgId::AppChatNoSuchFolder).to_string())
         } else if std::env::join_paths([&folder]).is_err() {
-            Some("Zinc cannot use this folder, because of a character in its name.")
+            Some(zn_i18n::t(zn_i18n::MsgId::AppChatBadFolderChar).to_string())
         } else {
             None
         };
-        self.search_folder_problem = problem.map(str::to_owned);
+        let has_problem = problem.is_some();
+        self.search_folder_problem = problem;
         self.dirty = true;
         let folder = folder.to_string_lossy().into_owned();
-        if problem.is_none() && !self.search_folders.contains(&folder) {
+        if !has_problem && !self.search_folders.contains(&folder) {
             self.search_folders.push(folder);
             self.search_folders_changed();
         }
@@ -3195,10 +3223,8 @@ impl ChatController {
                         || matches!(self.connection, AgentConnectionState::Connecting)
                     {
                         self.disconnect_agent_only("permission posture changed");
-                        self.status_banner = Some(
-                            "Permission policy changed. Previous session was closed; reconnect to continue."
-                                .to_owned(),
-                        );
+                        self.status_banner =
+                            Some(zn_i18n::t(zn_i18n::MsgId::AppChatPermissionChanged).to_string());
                     }
                     self.dirty = true;
                 }
@@ -3401,13 +3427,13 @@ impl ChatController {
 
     fn start_connect(&mut self, agent_id: String) -> bool {
         if !self.enabled {
-            self.status_banner = Some("Turn on AI Chat in Settings before connecting.".to_owned());
+            self.status_banner = Some(zn_i18n::t(zn_i18n::MsgId::AppChatTurnOnInSettings).to_string());
             self.dirty = true;
             return false;
         }
         let Some(mut command) = self.commands.get(&agent_id).cloned() else {
             self.connection = AgentConnectionState::Error {
-                message: "This assistant is not ready to connect.".to_owned(),
+                message: zn_i18n::t(zn_i18n::MsgId::ChatAssistantNotReady).to_string(),
             };
             self.dirty = true;
             return false;
@@ -3464,7 +3490,8 @@ impl ChatController {
             && matches!(self.connection, AgentConnectionState::Connected { .. });
         if !connected && !matches!(self.connection, AgentConnectionState::Connecting) {
             let Some(agent_id) = self.selected_agent_id.clone() else {
-                self.status_banner = Some("Pick an assistant before asking.".to_owned());
+                self.status_banner =
+                    Some(zn_i18n::t(zn_i18n::MsgId::AppChatPickAssistantFirst).to_string());
                 self.dirty = true;
                 return;
             };
@@ -3515,7 +3542,12 @@ impl ChatController {
             }
             shown.push('*');
         }
-        let mut user_msg = ChatMessageSpec::new(user_id, ChatRole::User, "You", shown);
+        let mut user_msg = ChatMessageSpec::new(
+            user_id,
+            ChatRole::User,
+            zn_i18n::t(zn_i18n::MsgId::AppChatRoleYou).to_string(),
+            shown,
+        );
         user_msg.quotes = quotes.to_vec();
         self.messages.push(user_msg);
         let agent_label = self
@@ -3628,7 +3660,11 @@ impl ChatController {
         );
         let sent = worker.prompt_parts(parts);
         if !unreadable.is_empty() {
-            self.status_banner = Some(format!("Could not read {}.", unreadable.join(", ")));
+            let joined = unreadable.join(", ");
+            self.status_banner = Some(zn_i18n::tf(
+                zn_i18n::MsgId::AppChatCouldNotRead,
+                &[("items", zn_i18n::Arg::Text(&joined))],
+            ));
         }
         match sent {
             Ok(()) => {
@@ -3636,7 +3672,13 @@ impl ChatController {
                     turn.phase = TurnPhase::Thinking;
                 }
             }
-            Err(err) => self.finish_active_turn_error(format!("Could not send question: {err}")),
+            Err(err) => {
+                let err_s = err.to_string();
+                self.finish_active_turn_error(zn_i18n::tf(
+                    zn_i18n::MsgId::AppChatCouldNotSend,
+                    &[("err", zn_i18n::Arg::Text(&err_s))],
+                ));
+            }
         }
         self.dirty = true;
     }
@@ -3689,14 +3731,17 @@ impl ChatController {
                 let outcome = chat_questions::answered(&question, &content);
                 (QuestionAnswer::Accept(content), outcome)
             }
-            QuestionReply::Dismiss => (QuestionAnswer::Cancel, "You dismissed it.".to_owned()),
+            QuestionReply::Dismiss => (
+                QuestionAnswer::Cancel,
+                zn_i18n::t(zn_i18n::MsgId::AppChatQuestionDismissed).to_string(),
+            ),
             // Words the form has no field for must not be sent as a value it forbids:
             // the question is declined and they go as the next message.
             QuestionReply::OwnAnswer { text } => {
                 self.follow_ups.push(text);
                 (
                     QuestionAnswer::Decline,
-                    "You answer in your own words.".to_owned(),
+                    zn_i18n::t(zn_i18n::MsgId::AppChatQuestionOwnWords).to_string(),
                 )
             }
         };
@@ -3748,7 +3793,8 @@ impl ChatController {
     /// The questions of a session that ended: it answered them itself.
     fn drop_questions(&mut self) {
         for (_, question) in std::mem::take(&mut self.pending_questions) {
-            self.add_note(chat_questions::question_line(&question, "Not answered."));
+            let na = zn_i18n::t(zn_i18n::MsgId::AppChatQuestionNotAnswered);
+            self.add_note(chat_questions::question_line(&question, na.as_str()));
         }
     }
 
@@ -3771,7 +3817,10 @@ impl ChatController {
     /// The turn was stopped or failed: keep the user's words where they can be seen.
     fn drop_follow_ups(&mut self) {
         for text in std::mem::take(&mut self.follow_ups) {
-            self.add_note(format!("Not sent: {text}"));
+            self.add_note(zn_i18n::tf(
+                zn_i18n::MsgId::AppChatQuestionNotSent,
+                &[("text", zn_i18n::Arg::Text(&text))],
+            ));
         }
     }
 
@@ -3820,12 +3869,10 @@ impl ChatController {
                 .connect_started_at
                 .is_some_and(|t| t.elapsed() >= self.connect_timeout)
         {
-            let message = "Could not connect to the assistant in time. Check that it is installed and signed in, then try again.";
-            self.finish_active_turn_error(message.to_owned());
+            let message = zn_i18n::t(zn_i18n::MsgId::AppChatConnectTimeout).to_string();
+            self.finish_active_turn_error(message.clone());
             self.disconnect_agent_only("connection timed out");
-            self.connection = AgentConnectionState::Error {
-                message: message.to_owned(),
-            };
+            self.connection = AgentConnectionState::Error { message };
             self.dirty = true;
         }
     }
@@ -3833,10 +3880,7 @@ impl ChatController {
     /// The user changed what the chat may open: ends the session, so the old access is gone.
     pub fn change_scope(&mut self) {
         self.disconnect_agent_only("source scope changed by user");
-        self.status_banner = Some(
-            "What the chat can open has changed. Your next message starts a new session."
-                .to_owned(),
-        );
+        self.status_banner = Some(zn_i18n::t(zn_i18n::MsgId::AppChatScopeChanged).to_string());
         self.dirty = true;
     }
 
@@ -3847,8 +3891,7 @@ impl ChatController {
             .is_some_and(|s| now_epoch_ms() >= s.expires_at_ms);
         if expired {
             self.disconnect_agent_only("session expired");
-            self.status_banner =
-                Some("Your chat session expired. Reconnect to continue.".to_owned());
+            self.status_banner = Some(zn_i18n::t(zn_i18n::MsgId::AppChatSessionExpired).to_string());
             self.dirty = true;
             return true;
         }
@@ -4081,7 +4124,7 @@ impl ChatController {
                 || !self.pending_questions.is_empty()
             {
                 turn.phase = TurnPhase::WaitingTool {
-                    label: "Waiting for your answer".to_owned(),
+                    label: zn_i18n::t(zn_i18n::MsgId::ChatWaitingForAnswer).to_string(),
                 };
             }
         }
@@ -4208,8 +4251,12 @@ impl ChatController {
                     return;
                 }
                 if let Err(err) = std::fs::create_dir_all(&workspace_dir) {
+                    let err_s = err.to_string();
                     self.connection = AgentConnectionState::Error {
-                        message: format!("Could not prepare assistant workspace folder: {err}"),
+                        message: zn_i18n::tf(
+                            zn_i18n::MsgId::AppChatWorkspaceFolderErr,
+                            &[("err", zn_i18n::Arg::Text(&err_s))],
+                        ),
                     };
                     if let Some(ref tx) = self.broker_tx {
                         let _ = tx.send(BrokerOp::RevokeSession {
@@ -4287,20 +4334,28 @@ impl ChatController {
                         });
                         self.changes = Some(changes);
                         if whole && !all_tools {
-                            let can = if self.permission_posture.allows_proposals() {
-                                "read papers and suggest edits"
+                            let can = zn_i18n::t(if self.permission_posture.allows_proposals() {
+                                zn_i18n::MsgId::AppChatCanReadAndSuggest
                             } else {
-                                "read papers"
-                            };
-                            self.status_banner = Some(format!(
-                                "Zinc's local connection is not running, so the assistant can only {can}. It cannot add, organise or export anything. Restart Zinc to get this back."
+                                zn_i18n::MsgId::AppChatCanReadOnly
+                            });
+                            self.status_banner = Some(zn_i18n::tf(
+                                zn_i18n::MsgId::AppChatLocalConnLimited,
+                                &[("can", zn_i18n::Arg::Text(can.as_str()))],
                             ));
                         }
                         self.preamble_sent_for_session = None;
                         self.connection = AgentConnectionState::Connecting;
                     }
                     Err(err) => {
-                        let message = format!("Could not start {agent_id}: {err}");
+                        let err_s = err.to_string();
+                        let message = zn_i18n::tf(
+                            zn_i18n::MsgId::AppChatCouldNotStartAgent,
+                            &[
+                                ("agent", zn_i18n::Arg::Text(&agent_id)),
+                                ("err", zn_i18n::Arg::Text(&err_s)),
+                            ],
+                        );
                         self.finish_active_turn_error(message.clone());
                         self.pending = None;
                         self.connection = AgentConnectionState::Error { message };
@@ -4368,7 +4423,7 @@ impl ChatController {
                     desc.version = capabilities.agent_version;
                     if capabilities.auth_methods.is_empty() {
                         desc.auth_status = AgentAuthStatus::SignedIn {
-                            method: "Existing sign-in".to_owned(),
+                            method: zn_i18n::t(zn_i18n::MsgId::AppChatExistingSignIn).to_string(),
                         };
                     }
                 }
@@ -4386,7 +4441,7 @@ impl ChatController {
                     && let Some(desc) = self.agents.iter_mut().find(|a| a.id == id)
                 {
                     desc.auth_status = AgentAuthStatus::SignedIn {
-                        method: "Signed in".to_owned(),
+                        method: zn_i18n::t(zn_i18n::MsgId::AppChatSignedIn).to_string(),
                     };
                 }
                 if !config_options
@@ -4583,7 +4638,9 @@ impl ChatController {
                     self.pending_permissions.push(PendingPermissionInternal {
                         request_id,
                         tool_call_id,
-                        title: title.unwrap_or_else(|| "Run an external tool".to_owned()),
+                        title: title.unwrap_or_else(|| {
+                            zn_i18n::t(zn_i18n::MsgId::AppChatRunExternalTool).to_string()
+                        }),
                         options,
                     });
                     self.dirty = true;
@@ -4613,21 +4670,19 @@ impl ChatController {
                     .position(|(worker_id, _)| *worker_id == request_id)
                 {
                     let (_, question) = self.pending_questions.remove(pos);
-                    self.add_note(chat_questions::question_line(&question, "Not answered."));
+                    let na = zn_i18n::t(zn_i18n::MsgId::AppChatQuestionNotAnswered);
+                    self.add_note(chat_questions::question_line(&question, na.as_str()));
                 }
             }
             SessionEvent::QuestionRefused(refusal) => {
                 self.status_banner = Some(
-                    match refusal {
-                        QuestionRefusal::Secret => {
-                            "The assistant asked for a password or a key. Zinc does not send \
-                             those in a question."
-                        }
+                    zn_i18n::t(match refusal {
+                        QuestionRefusal::Secret => zn_i18n::MsgId::AppChatSecretRefused,
                         QuestionRefusal::Unsupported(_) => {
-                            "The assistant asked a question Zinc cannot show."
+                            zn_i18n::MsgId::AppChatQuestionUnsupported
                         }
-                    }
-                    .to_owned(),
+                    })
+                    .to_string(),
                 );
                 self.dirty = true;
             }
@@ -4682,7 +4737,7 @@ impl ChatController {
                             let proposal = ResearchNoteProposal {
                                 proposal_id: None,
                                 target_item,
-                                title: "Research summary".to_owned(),
+                                title: zn_i18n::t(zn_i18n::MsgId::ChatResearchSummary).to_string(),
                                 body_markdown: bt.buffer,
                                 rationale: Some(
                                     "Draft note proposed by authorized research workflow."
@@ -4802,10 +4857,12 @@ impl ChatController {
                 self.drop_questions();
                 self.drop_follow_ups();
                 let crash_msg = report.error.map(|e| self.agent_error(&e)).or_else(|| {
-                    report
-                        .exit_code
-                        .filter(|c| *c != 0)
-                        .map(|c| format!("Assistant stopped unexpectedly (exit code {c})."))
+                    report.exit_code.filter(|c| *c != 0).map(|c| {
+                        zn_i18n::tf(
+                            zn_i18n::MsgId::AppChatStoppedUnexpectedly,
+                            &[("code", zn_i18n::Arg::Int(c as i64))],
+                        )
+                    })
                 });
                 if let Some(msg) = crash_msg {
                     self.fail_active_bridge_turn(ResearchBridgeError::Internal(msg.clone()));
@@ -5029,10 +5086,13 @@ impl ChatController {
     /// A failure as one readable sentence. The full text goes to the log.
     fn agent_error(&self, raw: &str) -> String {
         log::warn!("assistant error: {raw}");
-        format!(
-            "{} reported a problem: {}",
-            self.selected_name(),
-            error_sentence(raw)
+        let err = error_sentence(raw);
+        zn_i18n::tf(
+            zn_i18n::MsgId::AppChatReportedProblem,
+            &[
+                ("name", zn_i18n::Arg::Text(self.selected_name())),
+                ("err", zn_i18n::Arg::Text(&err)),
+            ],
         )
     }
 

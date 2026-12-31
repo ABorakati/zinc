@@ -125,7 +125,7 @@ impl AppState {
         let inputs = resolve_regular_item_keys(self, &item_keys);
         if inputs.is_empty() {
             self.toast(
-                "Select a reference item to check for updates",
+                zn_i18n::t(zn_i18n::MsgId::ToastSelectRefCheckUpdates).to_string(),
                 None,
                 ToastKind::Info,
                 cx,
@@ -420,13 +420,13 @@ impl AppState {
         };
 
         if selected.is_empty() {
-            self.toast("Select at least one field to update", None, ToastKind::Info, cx);
+            self.toast(zn_i18n::t(zn_i18n::MsgId::ToastSelectFieldToUpdate).to_string(), None, ToastKind::Info, cx);
             return false;
         }
 
         let patch = build_update_patch(&current_data, &proposal, &selected);
         if patch.is_empty() {
-            self.toast("No changes to apply", None, ToastKind::Info, cx);
+            self.toast(zn_i18n::t(zn_i18n::MsgId::ToastNoChangesToApply).to_string(), None, ToastKind::Info, cx);
             return false;
         }
 
@@ -434,7 +434,7 @@ impl AppState {
             Ok(detail) => detail,
             Err(err) => {
                 self.toast(
-                    "Could not apply reference updates",
+                    zn_i18n::t(zn_i18n::MsgId::ToastApplyRefUpdatesErr).to_string(),
                     Some(err.to_string()),
                     ToastKind::Error,
                     cx,

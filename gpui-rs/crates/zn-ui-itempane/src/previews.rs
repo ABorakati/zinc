@@ -1378,8 +1378,20 @@ impl ItemPaneView {
     pub(crate) fn reveal_file(&mut self, path: Option<&str>, cx: &mut Context<Self>) {
         let (title, detail, kind) = match path.map(reveal_in_file_manager) {
             Some(Ok(())) => return,
-            Some(Err(e)) => (format!("Could not open {}", file_manager_name()), Some(e), ToastKind::Error),
-            None => ("No local file path on disk".to_owned(), None, ToastKind::Info),
+            Some(Err(e)) => (
+                zn_ui_theme::tf(
+                    zn_i18n::MsgId::PreviewErrOpenFileMgr,
+                    &[("app", zn_i18n::Arg::Text(file_manager_name()))],
+                )
+                .to_string(),
+                Some(e),
+                ToastKind::Error,
+            ),
+            None => (
+                zn_ui_theme::tr(zn_i18n::MsgId::PreviewNoLocalFile).to_string(),
+                None,
+                ToastKind::Info,
+            ),
         };
         self.state.update(cx, |s, cx| s.toast(title, detail, kind, cx));
     }
@@ -1477,7 +1489,7 @@ fn type_label(kind: AttachmentKind, att: &ChildSummary) -> String {
             att.content_type.as_deref().unwrap_or(""),
             Some(&att.title),
         ),
-        AttachmentKind::Image => "Image".to_owned(),
+        AttachmentKind::Image => zn_ui_theme::tr(zn_i18n::MsgId::AdvSearchAnnotImage).to_string(),
         // The icon shows that it is a web page or an e-book.
         AttachmentKind::Web => String::new(),
         AttachmentKind::External => {
@@ -1486,8 +1498,12 @@ fn type_label(kind: AttachmentKind, att: &ChildSummary) -> String {
                 .and_then(|e| e.to_str())
                 .map(|e| e.to_ascii_uppercase());
             match ext {
-                Some(e) if !e.is_empty() && e.len() <= 5 => format!("{e} file"),
-                _ => "File".to_owned(),
+                Some(e) if !e.is_empty() && e.len() <= 5 => zn_ui_theme::tf(
+                    zn_i18n::MsgId::PreviewExtFile,
+                    &[("ext", zn_i18n::Arg::Ltr(&e))],
+                )
+                .to_string(),
+                _ => zn_ui_theme::tr(zn_i18n::MsgId::MenuFile).to_string(),
             }
         }
     }
@@ -1498,11 +1514,14 @@ fn join_meta(kind: &str, size: &str, annotations: i64) -> String {
     let mut parts: Vec<String> =
         [kind, size].into_iter().filter(|part| !part.is_empty()).map(str::to_owned).collect();
     if annotations > 0 {
-        parts.push(if annotations == 1 {
-            "1 annotation".to_owned()
-        } else {
-            format!("{annotations} annotations")
-        });
+        parts.push(
+            zn_ui_theme::tr_plural(
+                zn_i18n::MsgId::PreviewAnnotCount,
+                annotations as u64,
+                &[("count", zn_i18n::Arg::Int(annotations))],
+            )
+            .to_string(),
+        );
     }
     parts.join(" · ")
 }
@@ -1524,7 +1543,7 @@ fn attachment_heading(
     let (path, _) = resolve_attachment_path_and_url(view, &att.key, cx);
     let missing = is_missing(view, att, &path);
 
-    let badge = |text: &'static str, bg: gpui::Hsla, color: gpui::Hsla| {
+    let badge = |text: SharedString, bg: gpui::Hsla, color: gpui::Hsla| {
         div()
             .flex_none()
             .rounded(px(theme.radius_sm))
@@ -1565,8 +1584,8 @@ fn attachment_heading(
                 .when(missing, |d| d.line_through())
                 .child(title),
         )
-        .when(is_linked, |d| d.child(badge("Linked File", theme.muted, theme.muted_foreground)))
-        .when(missing, |d| d.child(badge("Missing", theme.warning, theme.warning_foreground)))
+        .when(is_linked, |d| d.child(badge(zn_ui_theme::tr(zn_i18n::MsgId::ItemPaneBadgeLinkedFile), theme.muted, theme.muted_foreground)))
+        .when(missing, |d| d.child(badge(zn_ui_theme::tr(zn_i18n::MsgId::ItemPaneBadgeMissing), theme.warning, theme.warning_foreground)))
         .when(!meta.is_empty(), |d| {
             d.child(
                 div()
@@ -1587,7 +1606,10 @@ fn attachment_heading(
                     d.child(
                         button("reveal", "folder-open")
                             .debug_selector(|| format!("ip-att-reveal-{}", att.key))
-                            .tooltip(text_tooltip(format!("Show in {}", file_manager_name())))
+                            .tooltip(text_tooltip(zn_ui_theme::tf(
+                                zn_i18n::MsgId::ItemMenuShowInFileManager,
+                                &[("manager", zn_i18n::Arg::Ltr(file_manager_name()))],
+                            )))
                             .on_click(cx.listener(move |this, _ev, _w, cx| {
                                 cx.stop_propagation();
                                 this.reveal_file(path.as_deref(), cx);
@@ -1597,7 +1619,7 @@ fn attachment_heading(
                 .child(
                     button("more", "ellipsis")
                         .debug_selector(|| format!("ip-att-more-{}", att.key))
-                        .tooltip(text_tooltip("More actions"))
+                        .tooltip(text_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ItemPaneMoreActions)))
                         .on_click(cx.listener(move |this, ev: &ClickEvent, _w, cx| {
                             cx.stop_propagation();
                             let at = ev.position();
@@ -1613,7 +1635,11 @@ fn attachment_heading(
 }
 
 fn attachment_title(att: &ChildSummary) -> String {
-    if att.title.trim().is_empty() { "Attachment".to_owned() } else { att.title.clone() }
+    if att.title.trim().is_empty() {
+        zn_ui_theme::tr(zn_i18n::MsgId::ListChildAttachment).to_string()
+    } else {
+        att.title.clone()
+    }
 }
 
 /// The tooltip of the line with an attachment's name: the whole name, which can be cut off in the line.
@@ -1656,7 +1682,7 @@ pub(crate) fn render_attachment_card(
         Some(PreviewState::Card { kind, size }) => {
             join_meta(&type_label(*kind, att), &size.map(size_text).unwrap_or_default(), att.annotation_count)
         }
-        _ if is_url => "Web Link".to_owned(),
+        _ if is_url => zn_ui_theme::tr(zn_i18n::MsgId::ItemPaneWebLinkTitle).to_string(),
         _ => join_meta("", "", att.annotation_count),
     };
     let heading = attachment_heading(view, att, true, meta, parent, theme, cx);
@@ -1694,7 +1720,7 @@ pub(crate) fn render_attachment_card(
                                 .p(px(6.))
                                 .text_size(px(10.5 * scale))
                                 .text_color(muted)
-                                .child("Preview unavailable")
+                                .child(zn_ui_theme::tr(zn_i18n::MsgId::ItemPanePreviewUnavailable))
                                 .into_any_element()
                         }),
                     ),
@@ -1932,7 +1958,7 @@ fn render_pdf_card(
         cx,
     );
     let button_hover = theme.muted;
-    let button = |id: String, glyph: &'static str, tip: &'static str| {
+    let button = |id: String, glyph: &'static str, tip: SharedString| {
         div()
             .id(SharedString::from(id.clone()))
             .debug_selector(move || id)
@@ -1952,8 +1978,11 @@ fn render_pdf_card(
     };
     let buttons = (show_controls && pages > 1).then(|| {
         let (columns_glyph, columns_tip) = two_pages_button(lay.columns);
-        let (lock_glyph, lock_tip) =
-            if locked { ("lock", "Unlock scrolling") } else { ("lock-open", "Lock scrolling") };
+        let (lock_glyph, lock_tip) = if locked {
+            ("lock", zn_ui_theme::tr(zn_i18n::MsgId::PreviewUnlockScroll))
+        } else {
+            ("lock-open", zn_ui_theme::tr(zn_i18n::MsgId::PreviewLockScroll))
+        };
         let att_key = att.key.clone();
         div()
             .absolute()
@@ -1970,7 +1999,7 @@ fn render_pdf_card(
                     }),
                 ),
             )
-            .child(button(format!("ip-att-preview-lock-{}", att.key), lock_glyph, lock_tip).on_click(cx.listener(
+            .child(button(format!("ip-att-preview-lock-{}", att.key), lock_glyph, SharedString::from(lock_tip)).on_click(cx.listener(
                 move |this, _ev, _w, cx| {
                     cx.stop_propagation();
                     this.set_lock_preview_scrolling(!locked, cx);

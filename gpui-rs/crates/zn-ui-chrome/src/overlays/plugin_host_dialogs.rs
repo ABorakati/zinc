@@ -344,24 +344,25 @@ fn strip_html_preview(html: &str, max_chars: usize) -> String {
 }
 
 /// Plain-language title for a `ui-tree.schema.json` `embed.component` id.
-fn embed_component_title(component: &str) -> &'static str {
-    match component {
-        "note-editor" => "Note Editor",
-        "item-box" => "Item Details",
-        "abstract-box" => "Abstract",
-        "attachments-box" => "Attachments",
-        "notes-box" => "Notes",
-        "tags-box" => "Tags",
-        "related-box" => "Related Items",
-        "libraries-collections-box" => "Libraries and Collections",
-        "attachment-preview" => "Attachment Preview",
-        "attachment-annotations" => "Annotations",
-        "item-picker" => "Item Picker",
-        "collection-picker" => "Collection Picker",
-        "search-builder" => "Search Builder",
-        "style-picker" => "Citation Style Picker",
-        _ => "Embedded Component",
-    }
+fn embed_component_title(component: &str) -> SharedString {
+    use zn_i18n::MsgId;
+    zn_ui_theme::tr(match component {
+        "note-editor" => MsgId::ChromePluginHostNoteEditor,
+        "item-box" => MsgId::ChromePluginHostItemDetails,
+        "abstract-box" => MsgId::ItemPaneSecAbstract,
+        "attachments-box" => MsgId::ItemPaneSecAttachments,
+        "notes-box" => MsgId::ItemPaneSecNotes,
+        "tags-box" => MsgId::ItemPaneSecTags,
+        "related-box" => MsgId::ChromePluginHostRelatedItems,
+        "libraries-collections-box" => MsgId::ItemPaneSecLibrariesCollections,
+        "attachment-preview" => MsgId::ChromePluginHostAttachPreview,
+        "attachment-annotations" => MsgId::ReaderTabAnnotations,
+        "item-picker" => MsgId::ChromePluginHostItemPicker,
+        "collection-picker" => MsgId::ChromePluginHostColPicker,
+        "search-builder" => MsgId::ChromePluginHostSearchBuilder,
+        "style-picker" => MsgId::ChromePluginHostStylePicker,
+        _ => MsgId::ChromePluginHostEmbeddedComp,
+    })
 }
 
 impl PluginHostDialogs {
@@ -704,7 +705,7 @@ impl PluginHostDialogs {
                 if let Err(err) = super::open_browser_url(url, cx) {
                     self.state.update(cx, |st, cx| {
                         st.toast(
-                            "Could not open the link",
+                            zn_ui_theme::tr(zn_i18n::MsgId::StateCouldNotOpenLink),
                             Some(err),
                             zn_ui_state::ToastKind::Error,
                             cx,
@@ -1195,7 +1196,7 @@ impl PluginHostDialogs {
                     .unwrap_or_default();
                 let label = text_of(node, "label");
                 let label = if label.is_empty() {
-                    "Working\u{2026}".to_owned()
+                    zn_ui_theme::tr(zn_i18n::MsgId::ReaderWorking).to_string()
                 } else {
                     label
                 };
@@ -1297,7 +1298,7 @@ impl PluginHostDialogs {
             "web-view" => self.render_web_view(node, path, theme, cx),
             "embed" => self.render_embed(node, theme, cx),
             _ => line(
-                "This part of the plugin's window cannot be shown.".to_owned(),
+                zn_ui_theme::tr(zn_i18n::MsgId::ChromePluginHostCannotShow).to_string(),
                 12.,
                 true,
             )
@@ -1317,7 +1318,7 @@ impl PluginHostDialogs {
         let empty_text = {
             let t = text_of(node, "empty");
             if t.is_empty() {
-                "No items".to_owned()
+                zn_ui_theme::tr(zn_i18n::MsgId::ListEmptyTitle).to_string()
             } else {
                 t
             }
@@ -1424,10 +1425,13 @@ impl PluginHostDialogs {
                 let count = virt.get("count").and_then(Value::as_u64).unwrap_or(0);
                 let msg = if count == 0 {
                     empty_text
-                } else if count == 1 {
-                    "1 item".to_owned()
                 } else {
-                    format!("{count} items")
+                    zn_ui_theme::tr_plural(
+                        zn_i18n::MsgId::ChromePluginHostItemCount,
+                        count,
+                        &[("count", zn_i18n::Arg::Int(count as i64))],
+                    )
+                    .to_string()
                 };
                 box_el = box_el.child(
                     div()
@@ -1547,7 +1551,7 @@ impl PluginHostDialogs {
         let empty_text = {
             let t = text_of(node, "empty");
             if t.is_empty() {
-                "No rows".to_owned()
+                zn_ui_theme::tr(zn_i18n::MsgId::PluginViewNoRows).to_string()
             } else {
                 t
             }
@@ -1666,10 +1670,13 @@ impl PluginHostDialogs {
                 let count = virt.get("count").and_then(Value::as_u64).unwrap_or(0);
                 let msg = if count == 0 {
                     empty_text
-                } else if count == 1 {
-                    "1 row".to_owned()
                 } else {
-                    format!("{count} rows")
+                    zn_ui_theme::tr_plural(
+                        zn_i18n::MsgId::ChromePluginHostRowCount,
+                        count,
+                        &[("count", zn_i18n::Arg::Int(count as i64))],
+                    )
+                    .to_string()
                 };
                 body = body.child(
                     div()
@@ -1964,7 +1971,7 @@ impl PluginHostDialogs {
                     div().flex().child(
                         button(
                             SharedString::from(format!("plugin-webview-open-{path}")),
-                            "Open in Browser",
+                            zn_ui_theme::tr(zn_i18n::MsgId::ChromeOpenInBrowser),
                             Some("external-link"),
                             ButtonVariant::Outline,
                             26.,
@@ -1974,7 +1981,7 @@ impl PluginHostDialogs {
                             if let Err(err) = super::open_browser_url(&target, cx) {
                                 this.state.update(cx, |st, cx| {
                                     st.toast(
-                                        "Could not open the link",
+                                        zn_ui_theme::tr(zn_i18n::MsgId::StateCouldNotOpenLink),
                                         Some(err),
                                         zn_ui_state::ToastKind::Error,
                                         cx,
@@ -1988,7 +1995,7 @@ impl PluginHostDialogs {
         } else if let Some(html) = source.and_then(|s| s.get("html")).and_then(Value::as_str) {
             let preview = strip_html_preview(html, 600);
             let text = if preview.is_empty() {
-                "Empty web content.".to_owned()
+                zn_ui_theme::tr(zn_i18n::MsgId::ChromePluginHostEmptyWeb).to_string()
             } else {
                 preview
             };
@@ -2006,18 +2013,22 @@ impl PluginHostDialogs {
                     div()
                         .text_size(px(11. * theme.scale))
                         .text_color(theme.muted_foreground)
-                        .child("Shown as plain text inside this dialog."),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromePluginPlainText)),
                 );
         } else {
+            let asset_default = zn_ui_theme::tr(zn_i18n::MsgId::ChromePluginHostPluginContent);
             let asset = source
                 .and_then(|s| s.get("asset"))
                 .and_then(Value::as_str)
-                .unwrap_or("plugin content");
+                .unwrap_or(asset_default.as_ref());
             card = card.child(
                 div()
                     .text_size(px(12. * theme.scale))
                     .text_color(theme.muted_foreground)
-                    .child(format!("Web content ({asset}) cannot be embedded in this dialog.")),
+                    .child(zn_ui_theme::tf(
+                    zn_i18n::MsgId::ChromePluginWebCannotEmbed,
+                    &[("asset", zn_i18n::Arg::Ltr(&asset))],
+                )),
             );
         }
         card.into_any_element()
@@ -2048,16 +2059,23 @@ impl PluginHostDialogs {
                             format!("{} — {}", item.title, item.creators_summary)
                         }
                     })
-                    .unwrap_or_else(|| format!("Selected item ({key})")),
+                    .unwrap_or_else(|| {
+                        zn_ui_theme::tf(
+                            zn_i18n::MsgId::ChromePluginHostSelectedItem,
+                            &[("key", zn_i18n::Arg::Ltr(key))],
+                        )
+                        .to_string()
+                    }),
                 ("collection-picker" | "libraries-collections-box", None) => {
                     let count = st.collections.len();
-                    if count == 1 {
-                        "1 collection available".to_owned()
-                    } else {
-                        format!("{count} collections available")
-                    }
+                    zn_ui_theme::tr_plural(
+                        zn_i18n::MsgId::ChromePluginHostColAvailCount,
+                        count as u64,
+                        &[("count", zn_i18n::Arg::Int(count as i64))],
+                    )
+                    .to_string()
                 }
-                _ => "Embedded view is available in the main Zinc window.".to_owned(),
+                _ => zn_ui_theme::tr(zn_i18n::MsgId::ChromePluginHostMainWinOnly).to_string(),
             }
         };
 
@@ -2180,7 +2198,10 @@ impl PluginHostDialogs {
                 div()
                     .text_size(px(11. * theme.scale))
                     .text_color(theme.muted_foreground)
-                    .child(format!("From the plugin {}", self.plugin_name(plugin_id, cx))),
+                    .child(zn_ui_theme::tf(
+                    zn_i18n::MsgId::ChromePluginFrom,
+                    &[("name", zn_i18n::Arg::Text(&self.plugin_name(plugin_id, cx)))],
+                )),
             )
     }
 
@@ -2197,7 +2218,7 @@ impl PluginHostDialogs {
             .child(self.heading(&dialog.title, &dialog.plugin_id, theme, cx))
             .child(
                 icon_button("plugin-dialog-dismiss", "x", 24., 14., false, false, theme)
-                    .aria_label("Close dialog")
+                    .aria_label(zn_ui_theme::tr(zn_i18n::MsgId::ChromeCloseDialogAria))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.close_or_press(instance, None, true, cx);
                     })),
@@ -2265,7 +2286,10 @@ impl PluginHostDialogs {
         let mut body = div().flex().flex_col().gap(px(12.)).w_full();
         let (card_role, card_label) = match self.surface.request.as_ref() {
             Some(action) => question_a11y_role_and_label(action),
-            None => (Role::Dialog, "Plugin dialog".to_owned()),
+            None => (
+                Role::Dialog,
+                zn_ui_theme::tr(zn_i18n::MsgId::A11yPluginDialog).to_string(),
+            ),
         };
         match &self.surface.request {
             Some(UiAction::Alert {
@@ -2291,7 +2315,7 @@ impl PluginHostDialogs {
                         actions().child(
                             button(
                                 "plugin-alert-ok",
-                                "OK",
+                                zn_ui_theme::tr(zn_i18n::MsgId::CommonOk),
                                 None,
                                 ButtonVariant::Primary,
                                 30.,
@@ -2380,7 +2404,7 @@ impl PluginHostDialogs {
                             .child(
                                 button(
                                     "plugin-prompt-cancel",
-                                    "Cancel",
+                                    zn_ui_theme::tr(zn_i18n::MsgId::CommonCancel),
                                     None,
                                     ButtonVariant::Outline,
                                     30.,
@@ -2393,7 +2417,7 @@ impl PluginHostDialogs {
                             .child(
                                 button(
                                     "plugin-prompt-ok",
-                                    "OK",
+                                    zn_ui_theme::tr(zn_i18n::MsgId::CommonOk),
                                     None,
                                     ButtonVariant::Primary,
                                     30.,
@@ -2451,7 +2475,7 @@ impl PluginHostDialogs {
             .track_focus(&self.focus)
             .tab_group()
             .role(Role::Menu)
-            .aria_label("Plugin menu")
+            .aria_label(zn_ui_theme::tr(zn_i18n::MsgId::ChromePluginMenuAria))
             .on_key_down(cx.listener(Self::on_key_down))
             .occlude()
             .absolute()
@@ -2553,8 +2577,14 @@ fn question_a11y_role_and_label(action: &UiAction) -> (Role, String) {
         UiAction::Alert { alert, .. } => (Role::AlertDialog, alert.title.clone()),
         UiAction::Confirm { confirm, .. } => (Role::AlertDialog, confirm.title.clone()),
         UiAction::Prompt { prompt, .. } => (Role::Dialog, prompt.title.clone()),
-        UiAction::PopupMenu { .. } => (Role::Menu, "Plugin menu".to_owned()),
-        _ => (Role::Dialog, "Plugin dialog".to_owned()),
+        UiAction::PopupMenu { .. } => (
+            Role::Menu,
+            zn_ui_theme::tr(zn_i18n::MsgId::ChromePluginMenuAria).to_string(),
+        ),
+        _ => (
+            Role::Dialog,
+            zn_ui_theme::tr(zn_i18n::MsgId::A11yPluginDialog).to_string(),
+        ),
     }
 }
 

@@ -77,18 +77,22 @@ impl Render for LocateSettingsView {
                 div()
                     .text_size(px(12. * theme.scale))
                     .text_color(theme.muted_foreground)
-                    .child("No engines. Add one below or restore the defaults."),
+                    .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsLocateNoEngines)),
             );
         }
         for (i, engine) in engines.iter().enumerate() {
             let state = self.state.clone();
             let enabled = engine.enabled;
             let post = engine.method == zn_ui_state::locate::LocateMethod::Post;
-            let note = format!(
-                "{}{}",
-                site_of(&engine.url_template),
-                if post { " (POST: not supported)" } else { "" }
-            );
+            let note = if post {
+                format!(
+                    "{}{}",
+                    site_of(&engine.url_template),
+                    zn_ui_theme::tr(zn_i18n::MsgId::SettingsLocatePostUnsupported)
+                )
+            } else {
+                site_of(&engine.url_template)
+            };
             let switch = toggle_switch(("settings-locate-enabled", i), enabled, &theme).on_click(
                 move |_ev, _window, cx| {
                     state.update(cx, |st, cx| st.locate_set_enabled(i, !enabled, cx));
@@ -96,7 +100,7 @@ impl Render for LocateSettingsView {
             );
             let mut up = button(
                 ("settings-locate-up", i),
-                "Up",
+                zn_ui_theme::tr(zn_i18n::MsgId::SettingsBtnUp),
                 Some("chevron-up"),
                 ButtonVariant::Ghost,
                 26.,
@@ -111,7 +115,7 @@ impl Render for LocateSettingsView {
             }
             let mut down = button(
                 ("settings-locate-down", i),
-                "Down",
+                zn_ui_theme::tr(zn_i18n::MsgId::SettingsBtnDown),
                 Some("chevron-down"),
                 ButtonVariant::Ghost,
                 26.,
@@ -126,7 +130,7 @@ impl Render for LocateSettingsView {
             }
             let remove = button(
                 ("settings-locate-remove", i),
-                "Remove",
+                zn_ui_theme::tr(zn_i18n::MsgId::CommonRemove),
                 Some("trash-2"),
                 ButtonVariant::Ghost,
                 26.,
@@ -176,7 +180,11 @@ impl Render for LocateSettingsView {
         let address = self.url_input.clone();
         let add_button = button(
             "settings-locate-add",
-            if adding { "Adding…" } else { "Add engine" },
+            if adding {
+                zn_ui_theme::tr(zn_i18n::MsgId::ChromeAddingEllipsis)
+            } else {
+                zn_ui_theme::tr(zn_i18n::MsgId::SettingsLocateAddEngine)
+            },
             None,
             ButtonVariant::Outline,
             28.,
@@ -197,7 +205,7 @@ impl Render for LocateSettingsView {
 
         let import = button(
             "settings-locate-import",
-            "Import from Zotero",
+            zn_ui_theme::tr(zn_i18n::MsgId::SettingsLocateImportZotero),
             None,
             ButtonVariant::Outline,
             28.,
@@ -209,7 +217,7 @@ impl Render for LocateSettingsView {
         }));
         let restore = button(
             "settings-locate-restore",
-            "Restore defaults",
+            zn_ui_theme::tr(zn_i18n::MsgId::SettingsRestoreDefaults),
             None,
             ButtonVariant::Outline,
             28.,
@@ -230,7 +238,7 @@ impl Render for LocateSettingsView {
                 div()
                     .text_size(px(12. * theme.scale))
                     .text_color(theme.muted_foreground)
-                    .child("Add an engine from the address of an OpenSearch description (an XML file a search site publishes)."),
+                    .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsLocateOpenSearchHint)),
             )
             .child(add_row)
             .child(
@@ -246,7 +254,7 @@ impl Render for LocateSettingsView {
                 div()
                     .text_size(px(11.5 * theme.scale))
                     .text_color(theme.muted_foreground)
-                    .child("Import copies the engines from Zotero's data folder (locate/engines.json). An engine with the same name is replaced. Zotero's own list is never changed."),
+                    .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsLocateZoteroHint)),
             )
     }
 }

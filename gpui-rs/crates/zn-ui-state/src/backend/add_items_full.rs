@@ -638,7 +638,7 @@ impl AppState {
             DuplicateChoice::OpenExisting => {
                 if !self.reveal_item_sync(&p.existing.key) {
                     self.toast(
-                        "Could not find that item",
+                        zn_i18n::t(zn_i18n::MsgId::ToastCouldNotFindItem).to_string(),
                         Some(p.existing.title.clone()),
                         ToastKind::Error,
                         cx,
@@ -1009,7 +1009,7 @@ impl AppState {
         });
         let Some(row) = standalone else {
             self.toast(
-                "Only a standalone attachment or note can get a parent item",
+                zn_i18n::t(zn_i18n::MsgId::ToastOnlyStandaloneGetsParent).to_string(),
                 None,
                 ToastKind::Info,
                 cx,
@@ -1038,15 +1038,15 @@ impl AppState {
         let parsed = parse_identifiers(text_input);
         let Some(id) = parsed.ids.first().cloned() else {
             self.toast(
-                "Not a recognised identifier",
-                Some("Enter a DOI, ISBN, PMID, PMCID or arXiv ID.".to_owned()),
+                zn_i18n::t(zn_i18n::MsgId::ToastUnrecognisedIdentifier).to_string(),
+                Some(zn_i18n::t(zn_i18n::MsgId::ToastEnterIdHint).to_string().to_owned()),
                 ToastKind::Error,
                 cx,
             );
             return;
         };
         if parsed.ids.len() > 1 {
-            self.toast("Enter one identifier", None, ToastKind::Error, cx);
+            self.toast(zn_i18n::t(zn_i18n::MsgId::ToastEnterOneIdentifier).to_string(), None, ToastKind::Error, cx);
             return;
         }
         let using_hook = self.metadata_http_hook.is_some();
@@ -1062,7 +1062,7 @@ impl AppState {
         });
         let Some(http) = http else {
             self.toast(
-                "Online lookup is not available in the browser version",
+                zn_i18n::t(zn_i18n::MsgId::ToastOnlineLookupNoBrowserVer).to_string(),
                 None,
                 ToastKind::Info,
                 cx,
@@ -1120,20 +1120,20 @@ impl AppState {
             Ok(Some(data)) => match self.adopt_into_new_parent(item_key, data) {
                 Ok(_) => {}
                 Err(message) => self.toast(
-                    "Could not create the parent item",
+                    zn_i18n::t(zn_i18n::MsgId::ToastCreateParentErr).to_string(),
                     Some(message),
                     ToastKind::Error,
                     cx,
                 ),
             },
             Ok(None) => self.toast(
-                "No record found",
-                Some(format!("Nothing was found for {label}.")),
+                zn_i18n::t(zn_i18n::MsgId::ToastNoRecordFound).to_string(),
+                Some(zn_i18n::tf(zn_i18n::MsgId::ToastNothingFoundFor, &[("label", zn_i18n::Arg::Text(&label))])),
                 ToastKind::Error,
                 cx,
             ),
             Err(message) => self.toast(
-                "Could not reach the metadata lookup service",
+                zn_i18n::t(zn_i18n::MsgId::ToastMetadataLookupUnreachable).to_string(),
                 Some(message),
                 ToastKind::Error,
                 cx,
@@ -1154,7 +1154,7 @@ impl AppState {
         }
         if matches!(item_type, "" | "attachment" | "note" | "annotation") {
             self.toast(
-                "Choose a regular item type for the parent",
+                zn_i18n::t(zn_i18n::MsgId::ToastChooseRegularParentType).to_string(),
                 None,
                 ToastKind::Error,
                 cx,
@@ -1168,7 +1168,7 @@ impl AppState {
         }
         if let Err(message) = self.adopt_into_new_parent(&item_key, data) {
             self.toast(
-                "Could not create the parent item",
+                zn_i18n::t(zn_i18n::MsgId::ToastCreateParentErr).to_string(),
                 Some(message),
                 ToastKind::Error,
                 cx,

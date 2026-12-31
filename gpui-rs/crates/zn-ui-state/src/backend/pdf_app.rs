@@ -8,7 +8,7 @@ use {
     super::get_attachment_with_base,
     crate::attachment_kind::{AttachmentKind, classify_attachment},
     crate::types::{PdfOpenWith, ToastKind},
-    gpui::{AsyncApp, PathPromptOptions, SharedString, WeakEntity},
+    gpui::{AsyncApp, PathPromptOptions, WeakEntity},
     std::path::Path,
     zn_ui_theme::platform::check_app,
 };
@@ -94,7 +94,7 @@ impl AppState {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some(SharedString::from("Choose the app that opens PDFs")),
+            prompt: Some(zn_ui_theme::tr(zn_i18n::MsgId::StatePromptChoosePdfApp)),
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let Ok(Ok(Some(paths))) = chosen.await else {
@@ -111,7 +111,7 @@ impl AppState {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn use_pdf_app(&mut self, app: &Path, cx: &mut Context<Self>) {
         if let Err(why) = check_app(app) {
-            self.toast("Choose another app", Some(why), ToastKind::Error, cx);
+            self.toast(zn_i18n::t(zn_i18n::MsgId::ToastChooseAnotherApp).to_string(), Some(why), ToastKind::Error, cx);
             return;
         }
         self.pdf_app = Some(app.to_string_lossy().into_owned());

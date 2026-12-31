@@ -136,7 +136,11 @@ fn child_id(base: &SharedString, suffix: &str) -> SharedString {
     SharedString::from(format!("{base}-{suffix}"))
 }
 
-fn card_shell(id: SharedString, label: String, cx: &App) -> gpui::Stateful<gpui::Div> {
+fn card_shell(
+    id: SharedString,
+    label: impl Into<SharedString>,
+    cx: &App,
+) -> gpui::Stateful<gpui::Div> {
     let theme = cx.theme();
     let colors = &theme.colors;
     div()
@@ -241,11 +245,11 @@ fn render_papers(id: SharedString, papers: PapersSpec, host: &WidgetHost, cx: &A
         .filter_map(|entry| resolve_trusted_paper(entry, host))
         .collect();
 
-    let count_label = if resolved.len() == 1 {
-        "1 paper".to_owned()
-    } else {
-        format!("{} papers", resolved.len())
-    };
+    let count_label = zn_i18n::tp(
+        zn_i18n::MsgId::ChatWidgetPaperCount,
+        resolved.len() as i64,
+        &[("count", zn_i18n::Arg::Int(resolved.len() as i64))],
+    );
     let aria = format!("{}, {count_label}", papers.title);
     let mut shell = card_shell(id.clone(), aria, cx).child(card_header(
         IconName::BookOpen,
@@ -264,8 +268,17 @@ fn render_papers(id: SharedString, papers: PapersSpec, host: &WidgetHost, cx: &A
         let emit = host.emit.clone();
         let row_id = SharedString::from(format!("{id}-paper-{idx}"));
         let row_aria = match item.byline.as_deref() {
-            Some(by) => format!("Open {}, {by}", item.title),
-            None => format!("Open {}", item.title),
+            Some(by) => zn_ui_theme::tf(
+                zn_i18n::MsgId::A11yChatOpenPaperBy,
+                &[
+                    ("title", zn_i18n::Arg::Text(&item.title)),
+                    ("by", zn_i18n::Arg::Text(by)),
+                ],
+            ),
+            None => zn_ui_theme::tf(
+                zn_i18n::MsgId::A11yChatOpenPaper,
+                &[("title", zn_i18n::Arg::Text(&item.title))],
+            ),
         };
         let row = div()
             .id(row_id)
@@ -390,17 +403,20 @@ fn render_table(
     cx: &App,
 ) -> AnyElement {
     let row_count = table.rows.len();
-    let count_badge = if row_count == 1 {
-        "1 row".to_owned()
-    } else {
-        format!("{row_count} rows")
-    };
+    let count_badge = zn_i18n::tp(
+        zn_i18n::MsgId::ChatWidgetRowCount,
+        row_count as i64,
+        &[("count", zn_i18n::Arg::Int(row_count as i64))],
+    );
     let tsv = table_to_tsv(&table, Some(host), state.sort);
     let copy = CopyButton::new(child_id(&id, "copy-tsv"), tsv);
-    let aria = format!(
-        "{}, {} columns, {count_badge}",
-        table.title,
-        table.columns.len()
+    let aria = zn_ui_theme::tf(
+        zn_i18n::MsgId::A11yChatTableSummary,
+        &[
+            ("title", zn_i18n::Arg::Text(&table.title)),
+            ("columns", zn_i18n::Arg::Int(table.columns.len() as i64)),
+            ("rows", zn_i18n::Arg::Text(&count_badge)),
+        ],
     );
 
     card_shell(id.clone(), aria, cx)
@@ -601,12 +617,24 @@ fn render_table_body(
     let footer = (total_rows > TABLE_FOLD_ROWS).then(|| {
         let toggle_id = id.clone();
         let expanded = state.expanded;
+        let total_s = total_rows.to_string();
+        let shown_s = TABLE_FOLD_ROWS.to_string();
         let status_text = if expanded {
-            format!("Showing all {total_rows} rows")
+            zn_ui_theme::tr_args(
+                zn_i18n::MsgId::ChatWidgetShowingAllRows,
+                &[("total", total_s.as_str())],
+            )
         } else {
-            format!("Showing {TABLE_FOLD_ROWS} of {total_rows} rows")
+            zn_ui_theme::tr_args(
+                zn_i18n::MsgId::ChatWidgetShowingNOfRows,
+                &[("shown", shown_s.as_str()), ("total", total_s.as_str())],
+            )
         };
-        let button_label = if expanded { "Show fewer" } else { "Show all" };
+        let button_label = zn_ui_theme::tr(if expanded {
+            zn_i18n::MsgId::ItemPaneShowFewer
+        } else {
+            zn_i18n::MsgId::ChatWidgetShowAll
+        });
         div()
             .w_full()
             .px_3()
@@ -677,9 +705,18 @@ fn render_sort_header(
         colors.fg_subtle
     };
     let aria = match active_dir {
-        Some(SortDir::Asc) => format!("Sort by {label}, currently ascending"),
-        Some(SortDir::Desc) => format!("Sort by {label}, currently descending"),
-        None => format!("Sort by {label}"),
+        Some(SortDir::Asc) => zn_ui_theme::tf(
+            zn_i18n::MsgId::A11yChatSortAsc,
+            &[("label", zn_i18n::Arg::Text(label))],
+        ),
+        Some(SortDir::Desc) => zn_ui_theme::tf(
+            zn_i18n::MsgId::A11yChatSortDesc,
+            &[("label", zn_i18n::Arg::Text(label))],
+        ),
+        None => zn_ui_theme::tf(
+            zn_i18n::MsgId::A11yChatSortBy,
+            &[("label", zn_i18n::Arg::Text(label))],
+        ),
     };
     let sort_id = widget_id.clone();
 
@@ -872,7 +909,10 @@ fn render_cell_citation(
     let pill = div()
         .id(child_id(&id, "pill"))
         .role(Role::Link)
-        .aria_label(format!("Open {shown}"))
+        .aria_label(zn_ui_theme::tf(
+                zn_i18n::MsgId::ChatOpenLabel,
+                &[("label", zn_i18n::Arg::Text(&shown))],
+            ))
         .tab_index(0)
         .flex_none()
         .px_1p5()
@@ -981,18 +1021,26 @@ fn render_chart(
         ChartData::Pie { .. } => IconName::ChartPie,
         ChartData::Scatter { .. } => IconName::ChartArea,
     };
-    let kind_word = match &chart.data {
-        ChartData::Bar { .. } => "Bar chart",
-        ChartData::Line { .. } => "Line chart",
-        ChartData::Pie { .. } => "Pie chart",
-        ChartData::Scatter { .. } => "Scatter plot",
-    };
+    let kind_word = zn_ui_theme::tr(match &chart.data {
+        ChartData::Bar { .. } => zn_i18n::MsgId::ChatWidgetBarChart,
+        ChartData::Line { .. } => zn_i18n::MsgId::ChatWidgetLineChart,
+        ChartData::Pie { .. } => zn_i18n::MsgId::A11yChatDiagramPie,
+        ChartData::Scatter { .. } => zn_i18n::MsgId::ChatWidgetScatterPlot,
+    });
 
     let selected_tab = if state.show_table { "table" } else { "chart" };
     let toggle_id = id.clone();
     let switcher = SegmentedControl::new(child_id(&id, "chart-mode"), selected_tab)
-        .segment("chart", "Chart", None)
-        .segment("table", "Table", None)
+        .segment(
+            "chart",
+            zn_ui_theme::tr(zn_i18n::MsgId::A11yChatDiagramChart),
+            None,
+        )
+        .segment(
+            "table",
+            zn_ui_theme::tr(zn_i18n::MsgId::ChatWidgetTabTable),
+            None,
+        )
         .size(ControlSize::Sm)
         .on_change(move |value, window, cx| {
             let want_table = value.as_ref() == "table";
@@ -1003,8 +1051,21 @@ fn render_chart(
 
     let copy = CopyButton::new(child_id(&id, "chart-copy"), tsv);
     let aria = match chart.unit.as_deref() {
-        Some(u) => format!("{kind_word}: {}, unit {u}", chart.title),
-        None => format!("{kind_word}: {}", chart.title),
+        Some(u) => zn_ui_theme::tf(
+            zn_i18n::MsgId::A11yChatChartSummaryUnit,
+            &[
+                ("kind", zn_i18n::Arg::Text(&kind_word)),
+                ("title", zn_i18n::Arg::Text(&chart.title)),
+                ("unit", zn_i18n::Arg::Text(u)),
+            ],
+        ),
+        None => zn_ui_theme::tf(
+            zn_i18n::MsgId::A11yChatChartSummary,
+            &[
+                ("kind", zn_i18n::Arg::Text(&kind_word)),
+                ("title", zn_i18n::Arg::Text(&chart.title)),
+            ],
+        ),
     };
 
     let body: AnyElement = if state.show_table {
@@ -1015,7 +1076,12 @@ fn render_chart(
 
     let theme = cx.theme();
     let colors = &theme.colors;
-    let unit_label = chart.unit.as_deref().map(|u| format!("Unit: {u}"));
+    let unit_label = chart.unit.as_deref().map(|u| {
+        zn_ui_theme::tf(
+            zn_i18n::MsgId::ChatWidgetUnitLabel,
+            &[("unit", zn_i18n::Arg::Text(u))],
+        )
+    });
     let toolbar = div()
         .w_full()
         .min_w_0()
@@ -1034,7 +1100,7 @@ fn render_chart(
             div()
                 .text_size(theme.text_size(TextSize::Xs))
                 .text_color(colors.fg_muted)
-                .child(unit_label.unwrap_or_else(|| kind_word.to_owned())),
+                .child(unit_label.unwrap_or(kind_word)),
         )
         .child(
             div()
@@ -1224,11 +1290,13 @@ fn render_chart_canvas(id: &SharedString, chart: &ChartSpec, cx: &App) -> AnyEle
                         .enumerate()
                         .map(|(ix, s)| {
                             let n = s.points.len();
-                            let summary = if n == 1 {
-                                "1 point".to_owned()
-                            } else {
-                                format!("{n} points")
-                            };
+                            let n_s = n.to_string();
+                            let summary = zn_ui_theme::tr_plural(
+                                zn_i18n::MsgId::ChatWidgetPointCount,
+                                n as u64,
+                                &[("count", n_s.as_str())],
+                            )
+                            .to_string();
                             (ix, s.name.clone(), summary)
                         })
                         .collect(),
@@ -1298,9 +1366,16 @@ fn render_series_key(
     let theme = cx.theme();
     let colors = &theme.colors;
     let axis_caption = match (x_label, y_label) {
-        (Some(x), Some(y)) => Some(format!("Axes: {x} vs {y}")),
-        (Some(x), None) => Some(format!("Across: {x}")),
-        (None, Some(y)) => Some(format!("Values: {y}")),
+        (Some(x), Some(y)) => Some(
+            zn_ui_theme::tr_args(zn_i18n::MsgId::ChatWidgetAxesBoth, &[("x", x), ("y", y)])
+                .to_string(),
+        ),
+        (Some(x), None) => Some(
+            zn_ui_theme::tr_args(zn_i18n::MsgId::ChatWidgetAxesAcross, &[("x", x)]).to_string(),
+        ),
+        (None, Some(y)) => Some(
+            zn_ui_theme::tr_args(zn_i18n::MsgId::ChatWidgetAxesValues, &[("y", y)]).to_string(),
+        ),
         (None, None) => None,
     };
 
@@ -1402,12 +1477,18 @@ fn render_choices(
     let theme = cx.theme();
     let colors = theme.colors.clone();
     let multiple = choices.multiple;
-    let mode_hint = if multiple {
-        "Pick one or more"
+    let mode_hint = zn_ui_theme::tr(if multiple {
+        zn_i18n::MsgId::ChatWidgetPickOneOrMore
     } else {
-        "Pick one"
-    };
-    let aria = format!("Question: {}. {mode_hint}", choices.question);
+        zn_i18n::MsgId::ChatWidgetPickOne
+    });
+    let aria = zn_ui_theme::tf(
+        zn_i18n::MsgId::A11yChatChoiceQuestion,
+        &[
+            ("question", zn_i18n::Arg::Text(&choices.question)),
+            ("hint", zn_i18n::Arg::Text(&mode_hint)),
+        ],
+    );
 
     let mut body = div()
         .w_full()
@@ -1488,11 +1569,11 @@ fn render_choices(
     let reply_cb = host.reply.clone();
     let apply_id = id.clone();
 
-    let button_label = if state.applied_reply {
-        "In message box"
+    let button_label = zn_ui_theme::tr(if state.applied_reply {
+        zn_i18n::MsgId::ChatWidgetInMessageBox
     } else {
-        "Add to message"
-    };
+        zn_i18n::MsgId::ChatAddToMessage
+    });
     let button = Button::new(child_id(&id, "apply-choice"), button_label)
         .variant(if state.applied_reply {
             ButtonVariant::Secondary
@@ -1530,11 +1611,11 @@ fn render_choices(
             div()
                 .text_size(theme.text_size(TextSize::Xs))
                 .text_color(colors.fg_subtle)
-                .child(if state.applied_reply {
-                    "Ready to edit or send"
+                .child(zn_ui_theme::tr(if state.applied_reply {
+                    zn_i18n::MsgId::ChatWidgetChoiceReady
                 } else {
-                    "Puts your pick in the message box"
-                }),
+                    zn_i18n::MsgId::ChatWidgetChoiceHint
+                })),
         )
         .child(
             div()

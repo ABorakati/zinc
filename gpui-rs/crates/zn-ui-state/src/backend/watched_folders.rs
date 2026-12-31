@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(not(target_arch = "wasm32"))]
-use gpui::{AsyncApp, SharedString, WeakEntity};
+use gpui::{AsyncApp, WeakEntity};
 #[cfg(not(target_arch = "wasm32"))]
 use serde_json::Value;
 #[cfg(not(target_arch = "wasm32"))]
@@ -588,7 +588,7 @@ impl AppState {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some(SharedString::from("Choose a folder to watch for PDFs & EPUBs")),
+            prompt: Some(zn_ui_theme::tr(zn_i18n::MsgId::StatePromptChooseWatchFolder)),
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let chosen = match rx.await {
@@ -618,7 +618,7 @@ impl AppState {
             .any(|f| f.path.eq_ignore_ascii_case(&cleaned))
         {
             self.toast(
-                "Folder is already watched",
+                zn_i18n::t(zn_i18n::MsgId::ToastFolderAlreadyWatched).to_string(),
                 Some(abbreviate_folder_path(&cleaned)),
                 ToastKind::Info,
                 cx,
@@ -634,10 +634,10 @@ impl AppState {
         self.save_prefs_now();
         self.sync_watched_folders_service();
         self.toast(
-            "Added watched folder",
-            Some(format!(
-                "{} — watching for newly arriving PDFs and EPUBs",
-                abbreviate_folder_path(&cleaned)
+            zn_i18n::t(zn_i18n::MsgId::ToastAddedWatchedFolder).to_string(),
+            Some(zn_i18n::tf(
+                zn_i18n::MsgId::ToastWatchingFolderForDocs,
+                &[("path", zn_i18n::Arg::Ltr(&abbreviate_folder_path(&cleaned)))],
             )),
             ToastKind::Success,
             cx,
@@ -691,7 +691,7 @@ impl AppState {
         {
             if self.is_demo || self.db_path.trim().is_empty() || self.db_path == ":memory:" {
                 self.toast(
-                    "Open a local library to scan watched folders",
+                    zn_i18n::t(zn_i18n::MsgId::ToastOpenLocalLibScanWatched).to_string(),
                     None,
                     ToastKind::Info,
                     cx,
@@ -704,14 +704,14 @@ impl AppState {
                 index_path,
                 folder_id,
             );
-            self.toast("Scanning watched folder…", None, ToastKind::Info, cx);
+            self.toast(zn_i18n::t(zn_i18n::MsgId::ToastScanningWatchedFolder).to_string(), None, ToastKind::Info, cx);
             cx.notify();
         }
         #[cfg(target_arch = "wasm32")]
         {
             let _ = folder_id;
             self.toast(
-                "Watched folders are only available in the desktop app",
+                zn_i18n::t(zn_i18n::MsgId::ToastWatchedFoldersDesktopOnly).to_string(),
                 None,
                 ToastKind::Info,
                 cx,
@@ -824,7 +824,7 @@ impl AppState {
                         timestamp_ms: now_ms(),
                     });
                     state.toast(
-                        format!("Imported '{}' from {short_folder}", outcome.title),
+                        zn_i18n::tf(zn_i18n::MsgId::ToastImportedFromFolder, &[("title", zn_i18n::Arg::Text(&outcome.title)), ("folder", zn_i18n::Arg::Ltr(&short_folder))]),
                         outcome.action_note,
                         ToastKind::Success,
                         cx,
@@ -844,7 +844,7 @@ impl AppState {
                         timestamp_ms: now_ms(),
                     });
                     state.toast(
-                        format!("Could not import '{file_name}'"),
+                        zn_i18n::tf(zn_i18n::MsgId::ToastCouldNotImportFile, &[("name", zn_i18n::Arg::Ltr(&file_name))]),
                         Some(err.to_string()),
                         ToastKind::Error,
                         cx,
@@ -889,7 +889,7 @@ impl AppState {
                             timestamp_ms: now_ms(),
                         });
                         state.toast(
-                            format!("Imported '{display_title}' from {short_folder}"),
+                            zn_i18n::tf(zn_i18n::MsgId::ToastImportedFromFolder, &[("title", zn_i18n::Arg::Text(&display_title)), ("folder", zn_i18n::Arg::Ltr(&short_folder))]),
                             outcome.action_note,
                             ToastKind::Success,
                             cx,
@@ -912,7 +912,7 @@ impl AppState {
                             timestamp_ms: now_ms(),
                         });
                         state.toast(
-                            format!("Imported '{}' from {short_folder}", outcome.title),
+                            zn_i18n::tf(zn_i18n::MsgId::ToastImportedFromFolder, &[("title", zn_i18n::Arg::Text(&outcome.title)), ("folder", zn_i18n::Arg::Ltr(&short_folder))]),
                             outcome.action_note,
                             ToastKind::Success,
                             cx,

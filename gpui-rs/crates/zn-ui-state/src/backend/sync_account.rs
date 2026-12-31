@@ -235,13 +235,21 @@ pub struct ZoteroSyncAccount {
 impl ZoteroSyncAccount {
     /// "Ada Lovelace (user 1234567)", or "unknown user" when zotero.org sent no name.
     pub fn account_label(&self) -> String {
+        let unknown = zn_i18n::t(zn_i18n::MsgId::StateSyncUnknownUser);
         let name = if self.username.trim().is_empty() {
-            "unknown user"
+            unknown.as_str()
         } else {
             self.username.trim()
         };
         if self.user_id > 0 {
-            format!("{name} (user {})", self.user_id)
+            let id_s = self.user_id.to_string();
+            zn_i18n::tf(
+                zn_i18n::MsgId::StateSyncAccountUser,
+                &[
+                    ("name", zn_i18n::Arg::Text(name)),
+                    ("id", zn_i18n::Arg::Ltr(&id_s)),
+                ],
+            )
         } else {
             name.to_owned()
         }
@@ -251,18 +259,14 @@ impl ZoteroSyncAccount {
     pub fn permission_notes(&self) -> Vec<String> {
         let mut notes = Vec::new();
         if self.key_set && !self.can_write {
-            notes.push(
-                "This key can only read the library; sending changes needs write access."
-                    .to_owned(),
-            );
+            notes.push(zn_i18n::t(zn_i18n::MsgId::StateSyncKeyReadOnly).to_string());
         }
         // Files on a WebDAV server do not need the key's file access.
         if self.key_set
             && !self.files_access
             && self.settings.file_storage == SyncFileStorage::Zotero
         {
-            notes
-                .push("This key has no file access; attachment files cannot be synced.".to_owned());
+            notes.push(zn_i18n::t(zn_i18n::MsgId::StateSyncKeyNoFiles).to_string());
         }
         notes
     }
@@ -509,8 +513,8 @@ fn default_webdav_password_store() -> Arc<dyn ZoteroKeyStore> {
 
 /// Why the key is not kept across restarts, when the store in use cannot keep it.
 #[cfg(target_arch = "wasm32")]
-pub fn key_storage_note() -> Option<&'static str> {
-    Some("In the browser, the key is kept until this page is closed.")
+pub fn key_storage_note() -> Option<String> {
+    Some(zn_i18n::t(zn_i18n::MsgId::StateSyncKeyBrowserNote).to_string())
 }
 
 /// Why the key is not kept across restarts, when the store in use cannot keep it.
@@ -518,7 +522,7 @@ pub fn key_storage_note() -> Option<&'static str> {
     not(target_arch = "wasm32"),
     any(target_os = "windows", target_os = "macos")
 ))]
-pub fn key_storage_note() -> Option<&'static str> {
+pub fn key_storage_note() -> Option<String> {
     None
 }
 
@@ -527,10 +531,8 @@ pub fn key_storage_note() -> Option<&'static str> {
     not(target_arch = "wasm32"),
     not(any(target_os = "windows", target_os = "macos"))
 ))]
-pub fn key_storage_note() -> Option<&'static str> {
-    Some(
-        "This build has no system keychain; the key is kept in a file only you can read, in the app's settings folder.",
-    )
+pub fn key_storage_note() -> Option<String> {
+    Some(zn_i18n::t(zn_i18n::MsgId::StateSyncKeyFileNote).to_string())
 }
 
 /// What `sync-account.json` holds; it never holds the key.
@@ -767,8 +769,8 @@ impl AppState {
         let key = api_key.trim().to_owned();
         if key.is_empty() {
             self.toast(
-                "Paste your zotero.org API key",
-                Some(format!("Create one at {ZOTERO_KEYS_URL}.")),
+                zn_i18n::t(zn_i18n::MsgId::SettingsPasteZoteroKeyPh).to_string(),
+                Some(zn_i18n::tf(zn_i18n::MsgId::ToastCreateKeyAtUrl, &[("url", zn_i18n::Arg::Ltr(ZOTERO_KEYS_URL))])),
                 ToastKind::Error,
                 cx,
             );
@@ -781,7 +783,7 @@ impl AppState {
         {
             let _ = (key, switch);
             self.toast(
-                "Signing in to zotero.org is available in the desktop app",
+                zn_i18n::t(zn_i18n::MsgId::ToastZoteroSignInDesktopOnly).to_string(),
                 None,
                 ToastKind::Info,
                 cx,
@@ -855,8 +857,8 @@ impl AppState {
                     self.sync_status = SyncState::Idle;
                 }
                 self.toast(
-                    "Disconnected from zotero.org",
-                    Some("The API key was removed from this computer.".to_owned()),
+                    zn_i18n::t(zn_i18n::MsgId::ToastDisconnectedZoteroOrg).to_string(),
+                    Some(zn_i18n::t(zn_i18n::MsgId::ToastApiKeyRemoved).to_string().to_owned()),
                     ToastKind::Success,
                     cx,
                 );
@@ -865,7 +867,7 @@ impl AppState {
                 self.zotero_sync.account.busy = false;
                 self.zotero_sync.account.error = Some(message.clone());
                 self.toast(
-                    "The API key could not be removed",
+                    zn_i18n::t(zn_i18n::MsgId::ToastApiKeyRemoveErr).to_string(),
                     Some(message),
                     ToastKind::Error,
                     cx,
@@ -983,8 +985,8 @@ impl AppState {
                 settings.webdav_user.clear();
                 self.zotero_sync.save();
                 self.toast(
-                    "The WebDAV server was removed",
-                    Some("Its password was deleted from this computer. The files on the server stay.".to_owned()),
+                    zn_i18n::t(zn_i18n::MsgId::ToastWebDavRemoved).to_string(),
+                    Some(zn_i18n::t(zn_i18n::MsgId::ToastWebDavPasswordDeleted).to_string().to_owned()),
                     ToastKind::Success,
                     cx,
                 );
@@ -1116,7 +1118,7 @@ impl AppState {
             Err(message) => {
                 self.zotero_sync.account.error = Some(message.clone());
                 self.toast(
-                    "Could not connect to zotero.org",
+                    zn_i18n::t(zn_i18n::MsgId::ToastConnectZoteroOrgErr).to_string(),
                     Some(message),
                     ToastKind::Error,
                     cx,
@@ -1155,7 +1157,7 @@ impl AppState {
             let message = format!("The key was not saved: {message}");
             self.zotero_sync.account.error = Some(message.clone());
             self.toast(
-                "Could not save the API key",
+                zn_i18n::t(zn_i18n::MsgId::ToastSaveApiKeyErr).to_string(),
                 Some(message),
                 ToastKind::Error,
                 cx,
@@ -1178,14 +1180,23 @@ impl AppState {
         self.service_status.zotero_username = (!self.zotero_sync.account.username.trim().is_empty())
             .then(|| self.zotero_sync.account.username.clone());
         let label = self.zotero_sync.account.account_label();
-        self.sync_status = SyncState::Synced(format!("Connected as {label}"));
+        let connected_msg = zn_i18n::tf(
+            zn_i18n::MsgId::StateSyncConnectedAs,
+            &[("label", zn_i18n::Arg::Text(&label))],
+        );
+        self.sync_status = SyncState::Synced(connected_msg.clone());
         if switched {
-            let note = "Changes not yet sent go to the new account as new items. Nothing was deleted.";
-            self.toast(format!("Switched to {label}"), Some(note.to_owned()), ToastKind::Success, cx);
-        } else {
-            let note = "Sync settings apply to this account.".to_owned();
+            let note = zn_i18n::t(zn_i18n::MsgId::ToastSwitchedAccountNote).to_string();
             self.toast(
-                format!("Connected as {label}"),
+                zn_i18n::tf(zn_i18n::MsgId::ToastSwitchedAccount, &[("label", zn_i18n::Arg::Text(&label))]),
+                Some(note),
+                ToastKind::Success,
+                cx,
+            );
+        } else {
+            let note = zn_i18n::t(zn_i18n::MsgId::ToastConnectedAccountNote).to_string();
+            self.toast(
+                connected_msg,
                 Some(note),
                 ToastKind::Success,
                 cx,

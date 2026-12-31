@@ -62,7 +62,7 @@ impl AppState {
                         plan.name, plan.version, entry.reason
                     );
                     self.toast(
-                        "Plugin is blocked",
+                        zn_i18n::t(zn_i18n::MsgId::ToastPluginIsBlocked).to_string(),
                         Some(err.clone()),
                         ToastKind::Error,
                         cx,
@@ -74,6 +74,7 @@ impl AppState {
         let host = Arc::clone(&self.plugin_host);
         let path_owned = path.to_path_buf();
         let approved_owned = approved.to_vec();
+        let locale_gen_before = zn_i18n::active_generation();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let install_res = cx
                 .background_executor()
@@ -96,11 +97,14 @@ impl AppState {
                         };
                         st.sync_plugins_ui();
                         st.refresh_plugin_sections_off_lock(cx);
-                        st.toast(format!("Installed {name}"), desc, ToastKind::Success, cx);
+                        if zn_i18n::active_generation() != locale_gen_before {
+                            st.apply_theme(cx);
+                        }
+                        st.toast(zn_i18n::tf(zn_i18n::MsgId::ToastInstalledNamed, &[("name", zn_i18n::Arg::Text(&name))]), desc, ToastKind::Success, cx);
                     }
                     Err(err) => {
                         st.toast(
-                            "Could not install plugin",
+                            zn_i18n::t(zn_i18n::MsgId::ToastInstallPluginErr).to_string(),
                             Some(err),
                             ToastKind::Error,
                             cx,
@@ -144,18 +148,18 @@ impl AppState {
                         st.refresh_plugin_sections_off_lock(cx);
                         if remaining.is_empty() {
                             st.toast(
-                                "Plugin permissions approved",
+                                zn_i18n::t(zn_i18n::MsgId::ToastPluginPermsApproved).to_string(),
                                 Some(id.clone()),
                                 ToastKind::Success,
                                 cx,
                             );
                         } else {
                             st.toast(
-                                "Some permissions were not allowed",
-                                Some(format!(
-                                    "{} permission(s) still need your approval",
-                                    remaining.len()
-                                )),
+                                zn_i18n::t(zn_i18n::MsgId::ToastPluginPermsNotAllowed).to_string(),
+                                Some(zn_i18n::tf(
+                    zn_i18n::MsgId::ToastPermsStillNeedApproval,
+                    &[("count", zn_i18n::Arg::Int(remaining.len() as i64))],
+                )),
                                 ToastKind::Info,
                                 cx,
                             );
@@ -163,7 +167,7 @@ impl AppState {
                     }
                     Err(err) => {
                         st.toast(
-                            "Could not approve plugin permissions",
+                            zn_i18n::t(zn_i18n::MsgId::ToastApprovePluginPermsErr).to_string(),
                             Some(err),
                             ToastKind::Error,
                             cx,
@@ -213,7 +217,7 @@ impl AppState {
                     }
                     Err(err) => {
                         st.toast(
-                            "Could not change the plugin permission",
+                            zn_i18n::t(zn_i18n::MsgId::ToastChangePluginPermErr).to_string(),
                             Some(err),
                             ToastKind::Error,
                             cx,

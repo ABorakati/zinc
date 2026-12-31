@@ -1221,26 +1221,28 @@ pub fn locate_entries(
     let scholar_engine = enabled
         .iter()
         .any(|e| e.name.eq_ignore_ascii_case("google scholar"));
+    use zn_i18n::MsgId;
+    use zn_ui_theme::tr;
     let mut out = vec![
         LocateEntry {
-            label: "View Online".into(),
+            label: tr(MsgId::LocateViewOnline).to_string(),
             icon: "globe",
             target: view_online_url(item).map(LocateTarget::Url),
             hint: None,
         },
         LocateEntry {
-            label: "Library Lookup".into(),
+            label: tr(MsgId::LocateLibraryLookup).to_string(),
             icon: "library",
             target: build_open_url(item, resolver).map(LocateTarget::Url),
             hint: resolver
                 .trim()
                 .is_empty()
-                .then(|| "Set in Settings".to_owned()),
+                .then(|| zn_i18n::t(zn_i18n::MsgId::StateLocateSetInSettings).to_string()),
         },
     ];
     if !scholar_engine {
         out.push(LocateEntry {
-            label: "Search Google Scholar".into(),
+            label: tr(MsgId::LocateGoogleScholar).to_string(),
             icon: "graduation-cap",
             target: google_scholar_url(&item.title).map(LocateTarget::Url),
             hint: None,
@@ -1252,7 +1254,7 @@ pub fn locate_entries(
         && let Some(url) = pubmed_url(item)
     {
         out.push(LocateEntry {
-            label: "View on PubMed".into(),
+            label: tr(MsgId::LocatePubMed).to_string(),
             icon: "globe",
             target: Some(LocateTarget::Url(url)),
             hint: None,
@@ -1264,14 +1266,14 @@ pub fn locate_entries(
         && let Some(url) = pmc_url(item)
     {
         out.push(LocateEntry {
-            label: "View on PubMed Central".into(),
+            label: tr(MsgId::LocatePubMedCentral).to_string(),
             icon: "globe",
             target: Some(LocateTarget::Url(url)),
             hint: None,
         });
     }
     out.push(LocateEntry {
-        label: "Show File".into(),
+        label: tr(MsgId::ItemMenuShowFile).to_string(),
         icon: "folder-open",
         target: file_key.map(|k| LocateTarget::ShowFile(k.to_owned())),
         hint: None,

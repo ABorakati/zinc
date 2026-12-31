@@ -58,6 +58,29 @@ pub fn integration_dialog_window_spec(
     (title, w, h)
 }
 
+/// Localized floating window title for an integration dialog.
+pub fn integration_dialog_window_title(
+    kind: &str,
+    editing_existing: bool,
+    is_note: bool,
+) -> SharedString {
+    zn_ui_theme::tr(match kind {
+        UNIVERSAL_CITE_DIALOG_KIND => zn_i18n::MsgId::IntWinCiteManager,
+        "citation" => {
+            if is_note {
+                zn_i18n::MsgId::IntWinInsertNote
+            } else if editing_existing {
+                zn_i18n::MsgId::IntWinEditCitation
+            } else {
+                zn_i18n::MsgId::IntWinAddCitation
+            }
+        }
+        "prefs" => zn_i18n::MsgId::IntWinDocPrefs,
+        "bibliography" => zn_i18n::MsgId::IntWinEditBib,
+        _ => zn_i18n::MsgId::IntWinWordProc,
+    })
+}
+
 /// Dynamic floating window dimensions `(width, height)` tailored to the active dialog's content
 /// so empty pickers stay compact without dead vertical space and Document Preferences never clips.
 pub fn integration_dialog_desired_size(
@@ -145,9 +168,9 @@ impl AnnotationEntry {
             return c.to_owned();
         }
         match self.ann_type.as_str() {
-            "note" => "(Sticky note)".to_owned(),
-            "image" => "(Image selection)".to_owned(),
-            "ink" => "(Ink annotation)".to_owned(),
+            "note" => zn_ui_theme::tr(zn_i18n::MsgId::IntAnnotStickyNote).to_string(),
+            "image" => zn_ui_theme::tr(zn_i18n::MsgId::IntAnnotImageSel).to_string(),
+            "ink" => zn_ui_theme::tr(zn_i18n::MsgId::IntAnnotInk).to_string(),
             _ => "(Annotation)".to_owned(),
         }
     }
@@ -249,7 +272,7 @@ impl ClusterItem {
         } else if let Some(ref ck) = self.citation_key {
             format!("@{ck}")
         } else {
-            "Citation".to_owned()
+            zn_ui_theme::tr(zn_i18n::MsgId::IntChipFallback).to_string()
         };
         let mut out = if !self.year.trim().is_empty() {
             format!("{base} ({})", self.year.trim())
@@ -323,7 +346,7 @@ pub struct IntegrationDialogView {
     needs_settings_focus: bool,
     settings_open: bool,
     standalone: bool,
-    last_window_title: Option<&'static str>,
+    last_window_title: Option<SharedString>,
     last_window_size: Option<(f32, f32)>,
     /// Set while the screen is too short for the standalone window: the height its content
     /// keeps, and scrolls in.
@@ -657,15 +680,21 @@ impl IntegrationDialogView {
             ),
             UniversalCiteFormat::Pandoc => format_pandoc_cluster(&preview_items),
             UniversalCiteFormat::Scannable => format_scannable_cluster(&preview_items),
-            UniversalCiteFormat::PlainText => {
-                format!("Plain text in-text citation ({style_label} style)")
-            }
-            UniversalCiteFormat::Formatted => {
-                format!("Rich HTML + plain text in-text citation ({style_label} style)")
-            }
-            UniversalCiteFormat::Bibliography => {
-                format!("Rich HTML + plain text bibliography entry ({style_label} style)")
-            }
+            UniversalCiteFormat::PlainText => zn_ui_theme::tf(
+                zn_i18n::MsgId::CiteFmtDetailPlain,
+                &[("style", zn_i18n::Arg::Text(&style_label))],
+            )
+            .to_string(),
+            UniversalCiteFormat::Formatted => zn_ui_theme::tf(
+                zn_i18n::MsgId::CiteFmtDetailRich,
+                &[("style", zn_i18n::Arg::Text(&style_label))],
+            )
+            .to_string(),
+            UniversalCiteFormat::Bibliography => zn_ui_theme::tf(
+                zn_i18n::MsgId::CiteFmtDetailBib,
+                &[("style", zn_i18n::Arg::Text(&style_label))],
+            )
+            .to_string(),
         })
     }
 
@@ -742,13 +771,13 @@ impl Render for IntegrationDialogView {
                     let has_cluster = !self.integration_dialog.cluster.is_empty()
                         || (self.integration_dialog.is_universal() && self.settings_open);
                     let has_bib = !self.integration_dialog.bib_entries.is_empty();
-                    let (title, _, _) = integration_dialog_window_spec(
+                    let title = integration_dialog_window_title(
                         &p.kind,
                         self.integration_dialog.editing_existing,
                         self.integration_dialog.is_note,
                     );
-                    if self.last_window_title != Some(title) {
-                        window.set_window_title(title);
+                    if self.last_window_title.as_ref() != Some(&title) {
+                        window.set_window_title(title.as_ref());
                         self.last_window_title = Some(title);
                     }
                     let (w, h) = integration_dialog_desired_size(&p.kind, has_cluster, has_bib);
@@ -801,7 +830,7 @@ impl Render for IntegrationDialogView {
                             .text_size(px(13. * theme.scale))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.muted_foreground)
-                            .child("Waiting for word processor…"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeIntWaitingWp)),
                     )
                     .into_any_element(),
             };
@@ -1002,17 +1031,17 @@ impl IntegrationDialogState {
         let search_input =
             cx.new(|cx| ZnTextInput::new("", cx).with_bordered().with_font_size(13.));
         let locator_input = cx.new(|cx| {
-            ZnTextInput::new("e.g. 42 or 12-15", cx)
+            ZnTextInput::new(zn_ui_theme::tr(zn_i18n::MsgId::ChromeCitePagePlaceholder), cx)
                 .with_bordered()
                 .with_font_size(12.5)
         });
         let prefix_input = cx.new(|cx| {
-            ZnTextInput::new("e.g. see ", cx)
+            ZnTextInput::new(zn_ui_theme::tr(zn_i18n::MsgId::ChromeCitePrefixPlaceholder), cx)
                 .with_bordered()
                 .with_font_size(12.5)
         });
         let suffix_input = cx.new(|cx| {
-            ZnTextInput::new("e.g. ; ch. 3", cx)
+            ZnTextInput::new(zn_ui_theme::tr(zn_i18n::MsgId::ChromeCiteSuffixPlaceholder), cx)
                 .with_bordered()
                 .with_font_size(12.5)
         });
@@ -1437,7 +1466,7 @@ impl IntegrationDialogState {
                 self.is_new_doc = parsed.is_new;
                 self.extra_styles = parsed.extra_styles;
                 self.search_input.update(cx, |inp, cx| {
-                    inp.set_placeholder("Filter citation styles (APA, Vancouver, IEEE, Chicago…)", cx);
+                    inp.set_placeholder(zn_ui_theme::tr(zn_i18n::MsgId::ChromeIntFilterStyles), cx);
                     inp.set_text("", cx);
                 });
             }
@@ -1466,22 +1495,20 @@ impl IntegrationDialogState {
         }
     }
 
-    fn search_placeholder_for_mode(&self, mode: PickerMode) -> &'static str {
-        match mode {
+    fn search_placeholder_for_mode(&self, mode: PickerMode) -> SharedString {
+        zn_ui_theme::tr(match mode {
             PickerMode::Citations => {
                 if self.kind == UNIVERSAL_CITE_DIALOG_KIND {
-                    "Search library to copy a citation anywhere…"
+                    zn_i18n::MsgId::IntPhCopyAnywhere
                 } else if self.is_note {
-                    "Search notes by title or text…"
+                    zn_i18n::MsgId::IntPhSearchNotes
                 } else {
-                    "Search library by title, author, year, or citation key…"
+                    zn_i18n::MsgId::IntPhSearchLibrary
                 }
             }
-            PickerMode::Annotations => {
-                "Filter annotations by quote, comment, paper title, or page…"
-            }
-            PickerMode::Library => "Filter items in selected library or collection…",
-        }
+            PickerMode::Annotations => zn_i18n::MsgId::IntPhFilterAnnots,
+            PickerMode::Library => zn_i18n::MsgId::IntPhFilterCollection,
+        })
     }
 
     fn set_picker_mode(
@@ -1852,7 +1879,7 @@ impl IntegrationDialogState {
             Err(err) => {
                 state.update(cx, |st, cx| {
                     st.toast(
-                        "Citation insert failed",
+                        zn_ui_theme::tr(zn_i18n::MsgId::CiteToastInsertFailed),
                         Some(err.to_string()),
                         zn_ui_state::ToastKind::Error,
                         cx,
@@ -1939,7 +1966,7 @@ impl IntegrationDialogState {
                 Err(err) => {
                     state.update(cx, |st, cx| {
                         st.toast(
-                            "Citation copy failed",
+                            zn_ui_theme::tr(zn_i18n::MsgId::CiteToastCopyFailed),
                             Some(err.to_string()),
                             zn_ui_state::ToastKind::Error,
                             cx,
@@ -2011,13 +2038,13 @@ impl IntegrationDialogView {
         let settings_open = is_universal && self.settings_open;
         let universal_pinned = self.state.read(cx).universal_picker_pinned;
         let title = if is_universal {
-            "Citation Manager"
+            zn_ui_theme::tr(zn_i18n::MsgId::ChromeCiteManager)
         } else if self.integration_dialog.is_note {
-            "Insert Note"
+            zn_ui_theme::tr(zn_i18n::MsgId::IntTitleInsertNote)
         } else if self.integration_dialog.editing_existing {
-            "Edit Citation"
+            zn_ui_theme::tr(zn_i18n::MsgId::IntTitleEditCitation)
         } else {
-            "Add Citation"
+            zn_ui_theme::tr(zn_i18n::MsgId::IntTitleAddCitation)
         };
 
         let header_el: AnyElement = if is_universal {
@@ -2105,7 +2132,7 @@ impl IntegrationDialogView {
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.foreground)
                                         .whitespace_nowrap()
-                                        .child("Refresh Clipboard"),
+                                        .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeIntRefreshClipboard)),
                                 ),
                         )
                         .child(
@@ -2141,7 +2168,11 @@ impl IntegrationDialogView {
                                         })
                                         .text_color(pin_fg)
                                         .whitespace_nowrap()
-                                        .child(if universal_pinned { "Pinned" } else { "Pin" }),
+                                        .child(if universal_pinned {
+                        zn_ui_theme::tr(zn_i18n::MsgId::ItemMenuPinned)
+                    } else {
+                        zn_ui_theme::tr(zn_i18n::MsgId::ChromeCitePin)
+                    }),
                                 ),
                         )
                         .child(
@@ -2185,14 +2216,14 @@ impl IntegrationDialogView {
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.secondary_foreground)
                                         .whitespace_nowrap()
-                                        .child("Dock"),
+                                        .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeIntDock)),
                                 ),
                         )
                         .child(
                             div()
                                 .id("cite-picker-settings-btn")
                                 .debug_selector(|| "cite-picker-settings-btn".into())
-                                .tooltip(cite_settings_tooltip("Citation Manager settings"))
+                                .tooltip(cite_settings_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ChromeCiteManagerSettingsTip)))
                                 .flex()
                                 .size(px(26.))
                                 .items_center()
@@ -2343,12 +2374,16 @@ impl IntegrationDialogView {
                 style,
             )
         } else if self.integration_dialog.citation_style_label.is_empty() {
-            "Search your library and click items to add them to this citation.".to_owned()
+            zn_ui_theme::tr(zn_i18n::MsgId::IntSubtitleClickAdd).to_string()
         } else {
-            format!(
-                "Search your library to cite ({} style).",
-                self.integration_dialog.citation_style_label
+            zn_ui_theme::tf(
+                zn_i18n::MsgId::IntSubtitleCiteStyle,
+                &[(
+                    "style",
+                    zn_i18n::Arg::Text(&self.integration_dialog.citation_style_label),
+                )],
             )
+            .to_string()
         };
 
         let mut col = div()
@@ -2457,7 +2492,10 @@ impl IntegrationDialogView {
                                 .text_size(px(12. * theme.scale))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.primary_deep)
-                                .child(SharedString::from(format!("Copied! — {copied_preview}"))),
+                                .child(zn_ui_theme::tf(
+                        zn_i18n::MsgId::ChromeCiteCopiedPreview,
+                        &[("preview", zn_i18n::Arg::Text(&copied_preview))],
+                    )),
                         ),
                 );
             }
@@ -2468,15 +2506,25 @@ impl IntegrationDialogView {
             let active_mode = self.integration_dialog.picker_mode;
             let ann_sel_count = self.integration_dialog.selected_annotations.len();
             let mode_hover = with_alpha(theme.primary, 0.08);
-            let tabs: &[(PickerMode, &str, &str, &str)] = &[
-                (PickerMode::Citations, "Citations", "quote", "integration-mode-citations"),
+            let tabs: &[(PickerMode, zn_i18n::MsgId, &str, &str)] = &[
+                (
+                    PickerMode::Citations,
+                    zn_i18n::MsgId::FirstRunStepCitations,
+                    "quote",
+                    "integration-mode-citations",
+                ),
                 (
                     PickerMode::Annotations,
-                    "Annotations",
+                    zn_i18n::MsgId::ReaderTabAnnotations,
                     "highlighter",
                     "integration-mode-annotations",
                 ),
-                (PickerMode::Library, "Library", "library", "integration-mode-library"),
+                (
+                    PickerMode::Library,
+                    zn_i18n::MsgId::TabLibrary,
+                    "library",
+                    "integration-mode-library",
+                ),
             ];
             let mut mode_bar = div()
                 .flex()
@@ -2542,7 +2590,7 @@ impl IntegrationDialogView {
                                 theme.secondary_foreground
                             })
                             .whitespace_nowrap()
-                            .child(tab_label),
+                            .child(zn_ui_theme::tr(tab_label)),
                     );
                 if let Some(n) = badge_count {
                     tab_el = tab_el.child(
@@ -2738,20 +2786,22 @@ impl IntegrationDialogView {
                                 div()
                                     .text_size(px(11. * theme.scale))
                                     .text_color(theme.muted_foreground)
-                                    .child(SharedString::from(format!(
-                                        "{} annotation{} selected — groups by paper & merges pages",
-                                        self.integration_dialog.selected_annotations.len(),
-                                        if self.integration_dialog.selected_annotations.len() == 1 {
-                                            ""
-                                        } else {
-                                            "s"
-                                        }
-                                    ))),
+                                    .child(zn_ui_theme::tr_plural(
+                                        zn_i18n::MsgId::IntAnnotsSelectedGroup,
+                                        self.integration_dialog.selected_annotations.len() as u64,
+                                        &[(
+                                            "count",
+                                            zn_i18n::Arg::Int(
+                                                self.integration_dialog.selected_annotations.len()
+                                                    as i64,
+                                            ),
+                                        )],
+                                    )),
                             )
                             .child(
                                 button(
                                     "integration-convert-annotations-btn",
-                                    "Convert to Citations",
+                                    zn_ui_theme::tr(zn_i18n::MsgId::ChromeConvertToCitations),
                                     Some("arrow-right"),
                                     ButtonVariant::Primary,
                                     24.,
@@ -2901,9 +2951,9 @@ impl IntegrationDialogView {
                             .text_size(px(12.5 * theme.scale))
                             .text_color(theme.muted_foreground)
                             .child(if query.trim().is_empty() {
-                                "No items in the current library view."
+                                zn_ui_theme::tr(zn_i18n::MsgId::CiteEmptyLibView)
                             } else {
-                                "No matching items found."
+                                zn_ui_theme::tr(zn_i18n::MsgId::CiteEmptyMatching)
                             }),
                     );
                 } else {
@@ -3051,9 +3101,9 @@ impl IntegrationDialogView {
                             .text_size(px(12.5 * theme.scale))
                             .text_color(theme.muted_foreground)
                             .child(if query.trim().is_empty() {
-                                "No PDF annotations found in your library yet."
+                                zn_ui_theme::tr(zn_i18n::MsgId::IntEmptyNoPdfAnnots)
                             } else {
-                                "No matching annotations found."
+                                zn_ui_theme::tr(zn_i18n::MsgId::IntEmptyNoMatchAnnots)
                             }),
                     );
                 } else {
@@ -3143,7 +3193,10 @@ impl IntegrationDialogView {
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.secondary_foreground)
                                             .whitespace_nowrap()
-                                            .child(SharedString::from(format!("p. {page_label}"))),
+                                            .child(zn_ui_theme::tf(
+                                                zn_i18n::MsgId::ReaderPageAbbr,
+                                                &[("page", zn_i18n::Arg::Text(&page_label))],
+                                            )),
                                     )
                                 })
                                 .when(is_selected, |d| {
@@ -3202,7 +3255,7 @@ impl IntegrationDialogView {
                         .text_size(px(10. * theme.scale))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.muted_foreground)
-                        .child("LIBRARIES"),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeIntLibrariesUpper)),
                 );
                 for (idx, lib) in self.integration_dialog.ranked_libraries.iter().enumerate() {
                     let is_sel = lib.library_id == selected_lib_id;
@@ -3295,7 +3348,7 @@ impl IntegrationDialogView {
                         .text_size(px(10. * theme.scale))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.muted_foreground)
-                        .child("COLLECTIONS"),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::SidebarHdrCollections)),
                 );
                 let all_selected = selected_col_key.is_none();
                 left_col = left_col.child(
@@ -3328,7 +3381,7 @@ impl IntegrationDialogView {
                                 } else {
                                     theme.secondary_foreground
                                 })
-                                .child("All Items"),
+                                .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeIntAllItems)),
                         )
                         .child(
                             div()
@@ -3480,9 +3533,9 @@ impl IntegrationDialogView {
                             .text_size(px(12. * theme.scale))
                             .text_color(theme.muted_foreground)
                             .child(if query.trim().is_empty() {
-                                "No items in this collection."
+                                zn_ui_theme::tr(zn_i18n::MsgId::IntEmptyNoColItems)
                             } else {
-                                "No matching items in this selection."
+                                zn_ui_theme::tr(zn_i18n::MsgId::IntEmptyNoMatchSel)
                             }),
                     );
                 } else {
@@ -3626,10 +3679,16 @@ impl IntegrationDialogView {
                         .text_size(px(11.5 * theme.scale))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.muted_foreground)
-                        .child(SharedString::from(format!("Options for: {active_name}"))),
+                        .child(zn_ui_theme::tf(
+                        zn_i18n::MsgId::ChromeIntOptionsFor,
+                        &[("name", zn_i18n::Arg::Text(&active_name))],
+                    )),
                 );
             if let Some(sug) = suggested_loc {
-                let label = format!("Use open page (p. {sug})");
+                let label = zn_ui_theme::tf(
+                    zn_i18n::MsgId::IntUseOpenPage,
+                    &[("page", zn_i18n::Arg::Text(&sug))],
+                );
                 options_header = options_header.child(
                     div()
                         .id("integration-suggested-locator-pill")
@@ -3692,17 +3751,17 @@ impl IntegrationDialogView {
                             .gap(px(8.))
                             .w_full()
                             .child(labeled_mini_input(
-                                "Page / Locator",
+                                zn_ui_theme::tr(zn_i18n::MsgId::IntLblLocator).as_ref(),
                                 self.integration_dialog.locator_input.clone(),
                                 theme,
                             ))
                             .child(labeled_mini_input(
-                                "Prefix",
+                                zn_ui_theme::tr(zn_i18n::MsgId::IntLblPrefix).as_ref(),
                                 self.integration_dialog.prefix_input.clone(),
                                 theme,
                             ))
                             .child(labeled_mini_input(
-                                "Suffix",
+                                zn_ui_theme::tr(zn_i18n::MsgId::IntLblSuffix).as_ref(),
                                 self.integration_dialog.suffix_input.clone(),
                                 theme,
                             )),
@@ -3717,7 +3776,7 @@ impl IntegrationDialogView {
                                 div()
                                     .text_size(px(12. * theme.scale))
                                     .text_color(theme.popover_foreground)
-                                    .child("Suppress author"),
+                                    .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeIntSuppressAuthor)),
                             )
                             .child(
                                 toggle_switch(
@@ -3805,7 +3864,7 @@ impl IntegrationDialogView {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.primary_deep)
                                     .whitespace_nowrap()
-                                    .child("Copied · Ready to paste"),
+                                    .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeIntCopiedReady)),
                             ),
                     ),
             );
@@ -3834,7 +3893,7 @@ impl IntegrationDialogView {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.muted_foreground)
                             .whitespace_nowrap()
-                            .child("PREVIEW"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeIntPreviewUpper)),
                     )
                     .child(
                         div()
@@ -3852,9 +3911,9 @@ impl IntegrationDialogView {
         }
 
         let primary_label = if self.integration_dialog.editing_existing {
-            "Update Citation"
+            zn_ui_theme::tr(zn_i18n::MsgId::IntBtnUpdateCitation)
         } else {
-            "Insert Citation"
+            zn_ui_theme::tr(zn_i18n::MsgId::IntBtnInsertCitation)
         };
         // A picker started on its own is all of Zinc there is, so what the main window shows as a
         // toast (the outcome of Refresh Clipboard, a failed copy) has to appear in it.
@@ -3864,24 +3923,34 @@ impl IntegrationDialogView {
         let status_text = if let Some(notice) = notice {
             notice.title.clone()
         } else if mode == PickerMode::Annotations && ann_count > 0 && count == 0 {
-            match ann_count {
-                1 => "1 annotation selected".to_owned(),
-                n => format!("{n} annotations selected"),
-            }
+            zn_ui_theme::tr_plural(
+                zn_i18n::MsgId::IntCountAnnotsSel,
+                ann_count as u64,
+                &[("count", zn_i18n::Arg::Int(ann_count as i64))],
+            )
+            .to_string()
+        } else if count == 0 {
+            zn_ui_theme::tr(zn_i18n::MsgId::IntSelectOneItem).to_string()
+        } else if is_universal {
+            zn_ui_theme::tr_plural(
+                zn_i18n::MsgId::IntCountReadyPaste,
+                count as u64,
+                &[("count", zn_i18n::Arg::Int(count as i64))],
+            )
+            .to_string()
         } else {
-            match count {
-                0 => "Select at least one item".to_owned(),
-                1 if is_universal => "1 item · Ready to paste".to_owned(),
-                n if is_universal => format!("{n} items · Ready to paste"),
-                1 => "1 item selected".to_owned(),
-                n => format!("{n} items selected"),
-            }
+            zn_ui_theme::tr_plural(
+                zn_i18n::MsgId::IntCountItemsSel,
+                count as u64,
+                &[("count", zn_i18n::Arg::Int(count as i64))],
+            )
+            .to_string()
         };
 
         let mut action_buttons = div().flex().items_center().gap(px(8.)).child(
             button(
                 "integration-citation-cancel",
-                "Cancel",
+                zn_ui_theme::tr(zn_i18n::MsgId::CommonCancel),
                 None,
                 ButtonVariant::Outline,
                 30.,
@@ -3895,7 +3964,7 @@ impl IntegrationDialogView {
                 .child(
                     button(
                         "cite-picker-copy-btn",
-                        "Copy",
+                        zn_ui_theme::tr(zn_i18n::MsgId::CommonCopy),
                         Some("copy"),
                         ButtonVariant::Outline,
                         30.,
@@ -3913,7 +3982,7 @@ impl IntegrationDialogView {
                 .child(
                     button(
                         "cite-picker-insert-btn",
-                        "Insert",
+                        zn_ui_theme::tr(zn_i18n::MsgId::ChromeCiteInsert),
                         Some("check"),
                         if can_submit {
                             ButtonVariant::Primary
@@ -4027,7 +4096,7 @@ impl IntegrationDialogView {
                     .py(px(16.))
                     .text_size(px(12.5 * theme.scale))
                     .text_color(theme.muted_foreground)
-                    .child("No citation styles match your filter."),
+                    .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeIntNoStylesMatch)),
             );
         } else {
             for (idx, style) in filtered.iter().enumerate() {
@@ -4158,9 +4227,9 @@ impl IntegrationDialogView {
         let delay_updates = self.integration_dialog.delay_citation_updates;
         let auto_abbr = self.integration_dialog.automatic_journal_abbreviations;
         let prefs_desc = if self.integration_dialog.is_new_doc {
-            "Choose a citation style and language to start citing in this document."
+            zn_ui_theme::tr(zn_i18n::MsgId::IntDocPrefsStart)
         } else {
-            "Choose the citation style and formatting options for this document."
+            zn_ui_theme::tr(zn_i18n::MsgId::IntDocPrefsChange)
         };
 
         let mut col = div()
@@ -4169,7 +4238,7 @@ impl IntegrationDialogView {
             .gap(px(10.))
             .w_full()
             .when(self.standalone, |d| d.flex_1().min_h_0())
-            .child(dialog_title("Document Preferences", theme))
+            .child(dialog_title(zn_ui_theme::tr(zn_i18n::MsgId::ChromeIntDocPrefsTitle).as_ref(), theme))
             .child(dialog_description(prefs_desc, theme))
             .child(self.integration_dialog.search_input.clone())
             .child(style_list)
@@ -4183,7 +4252,7 @@ impl IntegrationDialogView {
                             .text_size(px(11.5 * theme.scale))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.muted_foreground)
-                            .child("Language"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ColLanguage)),
                     )
                     .child(locale_pills),
             );
@@ -4201,7 +4270,7 @@ impl IntegrationDialogView {
                             .text_size(px(12.5 * theme.scale))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.popover_foreground)
-                            .child("Display citations as"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeIntDisplayAs)),
                     )
                     .child(
                         div()
@@ -4237,7 +4306,7 @@ impl IntegrationDialogView {
                                                 FontWeight::NORMAL
                                             })
                                             .text_color(theme.foreground)
-                                            .child("Footnotes"),
+                                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeIntFootnotes)),
                                     ),
                             )
                             .child(
@@ -4266,7 +4335,7 @@ impl IntegrationDialogView {
                                                 FontWeight::NORMAL
                                             })
                                             .text_color(theme.foreground)
-                                            .child("Endnotes"),
+                                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeIntEndnotes)),
                                     ),
                             ),
                     ),
@@ -4284,7 +4353,7 @@ impl IntegrationDialogView {
                         div()
                             .text_size(px(12.5 * theme.scale))
                             .text_color(theme.popover_foreground)
-                            .child("Automatically abbreviate journal titles"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeIntAutoAbbrev)),
                     )
                     .child(
                         toggle_switch("integration-auto-abbr", auto_abbr, theme).on_click(
@@ -4306,7 +4375,7 @@ impl IntegrationDialogView {
                         div()
                             .text_size(px(12.5 * theme.scale))
                             .text_color(theme.popover_foreground)
-                            .child("Delay automatic citation updates"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeIntDelayUpdates)),
                     )
                     .child(
                         toggle_switch("integration-delay-updates", delay_updates, theme).on_click(
@@ -4332,7 +4401,7 @@ impl IntegrationDialogView {
                     .child(
                         button(
                             "integration-prefs-cancel",
-                            "Cancel",
+                            zn_ui_theme::tr(zn_i18n::MsgId::CommonCancel),
                             None,
                             ButtonVariant::Outline,
                             30.,
@@ -4343,7 +4412,7 @@ impl IntegrationDialogView {
                     .child(
                         button(
                             "integration-prefs-save",
-                            "Save Preferences",
+                            zn_ui_theme::tr(zn_i18n::MsgId::ChromeSavePreferences),
                             None,
                             ButtonVariant::Primary,
                             30.,
@@ -4375,16 +4444,21 @@ impl IntegrationDialogView {
         let hover_bg = with_alpha(theme.primary, 0.08);
 
         let desc = if total == 0 {
-            "Confirm updating or inserting the bibliography in your document.".to_owned()
+            zn_ui_theme::tr(zn_i18n::MsgId::IntBibConfirmDesc)
+        } else if omitted_count > 0 {
+            zn_ui_theme::tr_plural(
+                zn_i18n::MsgId::IntBibIncludedWithOmitted,
+                included_count as u64,
+                &[
+                    ("count", zn_i18n::Arg::Int(included_count as i64)),
+                    ("omitted", zn_i18n::Arg::Int(omitted_count as i64)),
+                ],
+            )
         } else {
-            format!(
-                "{included_count} reference{} included{}. Click an entry to omit or restore it.",
-                if included_count == 1 { "" } else { "s" },
-                if omitted_count > 0 {
-                    format!(", {omitted_count} omitted")
-                } else {
-                    String::new()
-                }
+            zn_ui_theme::tr_plural(
+                zn_i18n::MsgId::IntBibIncludedDesc,
+                included_count as u64,
+                &[("count", zn_i18n::Arg::Int(included_count as i64))],
             )
         };
 
@@ -4394,7 +4468,7 @@ impl IntegrationDialogView {
             .gap(px(12.))
             .w_full()
             .when(self.standalone, |d| d.flex_1().min_h_0())
-            .child(dialog_title("Edit Bibliography", theme))
+            .child(dialog_title(zn_ui_theme::tr(zn_i18n::MsgId::ChromeIntEditBibTitle).as_ref(), theme))
             .child(dialog_description(&desc, theme));
 
         if total > 0 {
@@ -4422,7 +4496,11 @@ impl IntegrationDialogView {
                     entry.text.trim().to_owned()
                 };
                 let label = if display_text.is_empty() {
-                    format!("Reference {}", idx + 1)
+                    zn_ui_theme::tf(
+                        zn_i18n::MsgId::IntBibReferenceN,
+                        &[("num", zn_i18n::Arg::Int((idx + 1) as i64))],
+                    )
+                    .to_string()
                 } else {
                     display_text
                 };
@@ -4499,7 +4577,7 @@ impl IntegrationDialogView {
                 .child(
                     button(
                         "integration-bib-cancel",
-                        "Cancel",
+                        zn_ui_theme::tr(zn_i18n::MsgId::CommonCancel),
                         None,
                         ButtonVariant::Outline,
                         30.,
@@ -4510,7 +4588,7 @@ impl IntegrationDialogView {
                 .child(
                     button(
                         "integration-bib-submit",
-                        "Update Bibliography",
+                        zn_ui_theme::tr(zn_i18n::MsgId::ChromeUpdateBibliography),
                         None,
                         ButtonVariant::Primary,
                         30.,
@@ -4536,9 +4614,12 @@ impl IntegrationDialogView {
             .flex_col()
             .gap(px(12.))
             .w_full()
-            .child(dialog_title("Word Processor Request", theme))
+            .child(dialog_title(zn_ui_theme::tr(zn_i18n::MsgId::ChromeIntWpRequestTitle).as_ref(), theme))
             .child(dialog_description(
-                &format!("Unsupported word processor dialog request ({kind})."),
+                zn_ui_theme::tf(
+                    zn_i18n::MsgId::IntUnsupportedReq,
+                    &[("kind", zn_i18n::Arg::Text(kind))],
+                ),
                 theme,
             ))
             .child(
@@ -4550,7 +4631,7 @@ impl IntegrationDialogView {
                     .child(
                         button(
                             "integration-unknown-close",
-                            "Cancel",
+                            zn_ui_theme::tr(zn_i18n::MsgId::CommonCancel),
                             None,
                             ButtonVariant::Outline,
                             30.,
@@ -4577,8 +4658,25 @@ fn universal_format_line(format: UniversalCiteFormat, app: Option<&str>, style: 
     let format = format.label();
     let alt = alt_key_name();
     match app {
-        Some(app) => format!("{format} for {app} · {style} style · Tab or {alt}+1–6 to change"),
-        None => format!("{format}, as last time · {style} style · Tab or {alt}+1–6 to change"),
+        Some(app) => zn_ui_theme::tf(
+            zn_i18n::MsgId::IntFormatForApp,
+            &[
+                ("format", zn_i18n::Arg::Text(format.as_ref())),
+                ("app", zn_i18n::Arg::Text(app)),
+                ("style", zn_i18n::Arg::Text(style)),
+                ("alt", zn_i18n::Arg::Ltr(alt)),
+            ],
+        )
+        .to_string(),
+        None => zn_ui_theme::tf(
+            zn_i18n::MsgId::IntFormatLastTime,
+            &[
+                ("format", zn_i18n::Arg::Text(format.as_ref())),
+                ("style", zn_i18n::Arg::Text(style)),
+                ("alt", zn_i18n::Arg::Ltr(alt)),
+            ],
+        )
+        .to_string(),
     }
 }
 
@@ -4866,9 +4964,13 @@ fn compute_ranked_libraries(
             library_id: lib.id,
             name: if lib.name.trim().is_empty() {
                 if lib.id == 1 {
-                    "My Library".to_owned()
+                    zn_ui_theme::tr(zn_i18n::MsgId::SidebarMyLibrary).to_string()
                 } else {
-                    format!("Group {}", lib.id)
+                    zn_ui_theme::tf(
+                        zn_i18n::MsgId::IntGroupN,
+                        &[("id", zn_i18n::Arg::Int(lib.id))],
+                    )
+                    .to_string()
                 }
             } else {
                 lib.name.clone()
@@ -4879,7 +4981,7 @@ fn compute_ranked_libraries(
     if entries.is_empty() {
         entries.push(LibraryRankEntry {
             library_id: st.library_id,
-            name: "My Library".to_owned(),
+            name: zn_ui_theme::tr(zn_i18n::MsgId::SidebarMyLibrary).to_string(),
             cited_count: counts.get(&st.library_id).copied().unwrap_or(0),
         });
     }
@@ -5261,7 +5363,7 @@ fn preview_author_text(creators: &str, title: &str) -> String {
     if !t.is_empty() {
         truncate_chars(t, 22)
     } else {
-        "Unknown".to_owned()
+        zn_ui_theme::tr(zn_i18n::MsgId::ListGroupUnknown).to_string()
     }
 }
 
@@ -5472,12 +5574,13 @@ pub(crate) fn filter_styles<'a>(styles: &'a [StyleOption], query: &str) -> Vec<&
         .collect()
 }
 
-fn style_category_label(cat: &str) -> &'static str {
-    match cat {
-        "numeric" => "Numeric",
-        "note" => "Note",
-        _ => "Author-Date",
-    }
+fn style_category_label(cat: &str) -> SharedString {
+    use zn_i18n::MsgId;
+    zn_ui_theme::tr(match cat {
+        "numeric" => MsgId::IntStyleNumeric,
+        "note" => MsgId::ListChildNote,
+        _ => MsgId::IntStyleAuthorDate,
+    })
 }
 
 pub(crate) fn parse_citation_payload(json: &str) -> CitationPayload {

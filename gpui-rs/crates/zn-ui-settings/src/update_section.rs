@@ -9,9 +9,10 @@ use std::path::{Path, PathBuf};
 use gpui::prelude::*;
 use gpui::{div, px, Context, Div, Entity, IntoElement, ParentElement, Styled};
 
+use zn_i18n::MsgId;
 use zn_updater::updater::UpdateManifest;
 use zn_ui_state::{AppState, ToastKind};
-use zn_ui_theme::{button, ButtonVariant, ThemeTokens};
+use zn_ui_theme::{button, tr, tr_args, ButtonVariant, ThemeTokens};
 
 use crate::controls::{setting_row_block, status_badge, BadgeTone};
 use crate::sections::SettingMeta;
@@ -48,7 +49,7 @@ pub fn restart_to_update(
                     let friendly = friendly_update_error(&err.to_string());
                     state.update(cx, |s, cx| {
                         s.toast(
-                            "Couldn't install the update",
+                            tr(MsgId::SettingsUpdateInstallErr),
                             Some(friendly.clone()),
                             ToastKind::Error,
                             cx,
@@ -75,7 +76,7 @@ pub fn restart_to_update(
                 let friendly = friendly_update_error(&err.to_string());
                 state.update(cx, |s, cx| {
                     s.toast(
-                        "Couldn't install the update",
+                        tr(MsgId::SettingsUpdateInstallErr),
                         Some(friendly.clone()),
                         ToastKind::Error,
                         cx,
@@ -88,7 +89,7 @@ pub fn restart_to_update(
     #[cfg(target_arch = "wasm32")]
     {
         let _ = (state, manifest, path, cx);
-        Some("Automatic updates are not available in the browser edition.".to_owned())
+        Some(tr(MsgId::SettingsUpdateBrowserUnavailable).to_string())
     }
 }
 
@@ -119,7 +120,7 @@ pub fn downloaded_row(
         .items_center()
         .gap(px(8.))
         .child(status_badge(
-            format!("Downloaded: Zinc {version}"),
+            tr_args(MsgId::SettingsUpdateDownloadedVersion, &[("version", version)]),
             BadgeTone::Success,
             theme,
         ));
@@ -127,7 +128,7 @@ pub fn downloaded_row(
         row = row.child(
             button(
                 "settings-updates-install",
-                "Restart to Update",
+                zn_ui_theme::tr(zn_i18n::MsgId::SettingsRestartToUpdate),
                 Some("rotate-ccw"),
                 ButtonVariant::Primary,
                 28.,
@@ -145,7 +146,7 @@ pub fn downloaded_row(
     row = row.child(
         button(
             "settings-updates-open-folder",
-            "Open Folder",
+            zn_ui_theme::tr(zn_i18n::MsgId::SettingsOpenFolder),
             Some("folder-open"),
             ButtonVariant::Outline,
             28.,
@@ -164,7 +165,7 @@ pub fn downloaded_row(
                 .flex_row()
                 .items_center()
                 .gap(px(8.))
-                .child(status_badge("Update paused", BadgeTone::Warning, theme))
+                .child(status_badge(zn_ui_theme::tr(zn_i18n::MsgId::SettingsStatusUpdatePaused).as_ref(), BadgeTone::Warning, theme))
                 .child(
                     div()
                         .flex_1()
@@ -184,8 +185,8 @@ pub fn downloaded_row(
         );
     }
     setting_row_block(
-        meta.label,
-        meta.description,
+        crate::sections::localized_setting_label(meta).as_ref(),
+        crate::sections::localized_setting_description(meta).as_deref(),
         last,
         panel.into_any_element(),
         theme,

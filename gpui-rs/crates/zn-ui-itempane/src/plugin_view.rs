@@ -649,34 +649,39 @@ fn parse_canvas_command(val: &Value) -> Option<PluginCanvasCommand> {
 }
 
 fn friendly_embed_component_title(component: &str) -> String {
-    match component {
-        "note-editor" => "Note Editor".into(),
-        "item-box" => "Item Details".into(),
-        "abstract-box" => "Abstract".into(),
-        "attachments-box" => "Attachments".into(),
-        "notes-box" => "Notes".into(),
-        "tags-box" => "Tags".into(),
-        "related-box" => "Related Items".into(),
-        "libraries-collections-box" => "Collections".into(),
-        "attachment-preview" => "Attachment Preview".into(),
-        "attachment-annotations" => "Annotations".into(),
-        "item-picker" => "Item Picker".into(),
-        "collection-picker" => "Collection Picker".into(),
-        "search-builder" => "Search Builder".into(),
-        "style-picker" => "Citation Style Picker".into(),
-        other => other
-            .split(['-', '_'])
-            .filter(|w| !w.is_empty())
-            .map(|w| {
-                let mut chars = w.chars();
-                match chars.next() {
-                    Some(c) => format!("{}{}", c.to_uppercase(), chars.as_str()),
-                    None => String::new(),
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" "),
+    use zn_i18n::MsgId;
+    let known = match component {
+        "note-editor" => Some(MsgId::ChromePluginHostNoteEditor),
+        "item-box" => Some(MsgId::ChromePluginHostItemDetails),
+        "abstract-box" => Some(MsgId::ItemPaneSecAbstract),
+        "attachments-box" => Some(MsgId::ItemPaneSecAttachments),
+        "notes-box" => Some(MsgId::ItemPaneSecNotes),
+        "tags-box" => Some(MsgId::ItemPaneSecTags),
+        "related-box" => Some(MsgId::ChromePluginHostRelatedItems),
+        "libraries-collections-box" => Some(MsgId::SidebarCollections),
+        "attachment-preview" => Some(MsgId::ChromePluginHostAttachPreview),
+        "attachment-annotations" => Some(MsgId::ReaderTabAnnotations),
+        "item-picker" => Some(MsgId::ChromePluginHostItemPicker),
+        "collection-picker" => Some(MsgId::ChromePluginHostColPicker),
+        "search-builder" => Some(MsgId::ChromePluginHostSearchBuilder),
+        "style-picker" => Some(MsgId::ChromePluginHostStylePicker),
+        _ => None,
+    };
+    if let Some(id) = known {
+        return zn_ui_theme::tr(id).to_string();
     }
+    component
+        .split(['-', '_'])
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut chars = w.chars();
+            match chars.next() {
+                Some(c) => format!("{}{}", c.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Returns `true` when `url` is a safe `http://` or `https://` URL without control characters.
@@ -819,7 +824,7 @@ pub fn parse_ui_node(val: &Value) -> Option<PluginUiNode> {
             let label = prop(obj, "label")
                 .or_else(|| prop(obj, "text"))
                 .and_then(extract_text_value)
-                .unwrap_or_else(|| "Run".into());
+                .unwrap_or_else(|| zn_ui_theme::tr(zn_i18n::MsgId::ChromePluginDlgRun).to_string());
             let action_id = extract_event_handler(obj, &["press", "click", "activate"])
                 .unwrap_or_else(|| slugify_action(&label));
             let icon_name = prop(obj, "icon").and_then(extract_icon_name);
@@ -860,7 +865,7 @@ pub fn parse_ui_node(val: &Value) -> Option<PluginUiNode> {
             let label = prop(obj, "label")
                 .or_else(|| prop(obj, "text"))
                 .and_then(extract_text_value)
-                .unwrap_or_else(|| "Option".into());
+                .unwrap_or_else(|| zn_ui_theme::tr(zn_i18n::MsgId::ChromePluginDlgOption).to_string());
             let checked = prop(obj, "checked")
                 .or_else(|| prop(obj, "on"))
                 .or_else(|| prop(obj, "value"))
@@ -901,7 +906,7 @@ pub fn parse_ui_node(val: &Value) -> Option<PluginUiNode> {
                 .or_else(|| prop(obj, "text"))
                 .and_then(extract_text_value)
                 .or_else(|| url.clone())
-                .unwrap_or_else(|| "Open link".into());
+                .unwrap_or_else(|| zn_ui_theme::tr(zn_i18n::MsgId::ChromePluginDlgOpenLink).to_string());
             let icon_name = prop(obj, "icon").and_then(extract_icon_name);
             Some(PluginUiNode::Link {
                 label,
@@ -1292,10 +1297,12 @@ pub fn parse_ui_node(val: &Value) -> Option<PluginUiNode> {
                             .split('/')
                             .next()
                             .filter(|h| !h.is_empty())
-                            .unwrap_or("Embedded Page")
-                            .to_owned()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| {
+                                zn_ui_theme::tr(zn_i18n::MsgId::PluginViewEmbeddedPage).to_string()
+                            })
                     } else {
-                        "Embedded View".into()
+                        zn_ui_theme::tr(zn_i18n::MsgId::ChromePluginDlgEmbeddedView).to_string()
                     }
                 });
             let summary = prop(obj, "summary")
@@ -1355,7 +1362,7 @@ pub fn parse_ui_node(val: &Value) -> Option<PluginUiNode> {
                 .or_else(|| prop(obj, "label"))
                 .and_then(extract_text_value)
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "Details".into());
+                .unwrap_or_else(|| zn_ui_theme::tr(zn_i18n::MsgId::ItemPaneTabDetails).to_string());
             let summary = prop(obj, "summary")
                 .and_then(extract_text_value)
                 .filter(|s| !s.trim().is_empty());
@@ -1394,7 +1401,7 @@ pub fn parse_ui_node(val: &Value) -> Option<PluginUiNode> {
                 .or_else(|| prop(obj, "label"))
                 .and_then(extract_text_value)
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "Nothing to show".into());
+                .unwrap_or_else(|| zn_ui_theme::tr(zn_i18n::MsgId::ChromePluginDlgNothingToShow).to_string());
             let subtitle = prop(obj, "subtitle")
                 .or_else(|| prop(obj, "description"))
                 .or_else(|| prop(obj, "message"))
@@ -2012,8 +2019,8 @@ fn render_ui_node(
                         if !is_safe_http_url(href) {
                             this.state.update(cx, |st, cx| {
                                 st.toast(
-                                    "Blocked unsafe link",
-                                    Some("Only web links (http or https) can be opened.".into()),
+                                    zn_ui_theme::tr(zn_i18n::MsgId::ChromePluginDlgBlockedUnsafe),
+                                    Some(zn_ui_theme::tr(zn_i18n::MsgId::PluginViewOnlyWebLinks).to_string()),
                                     ToastKind::Error,
                                     cx,
                                 );
@@ -2025,7 +2032,7 @@ fn render_ui_node(
                             Err(err) => {
                                 this.state.update(cx, |st, cx| {
                                     st.toast(
-                                        "Could not open link",
+                                        zn_ui_theme::tr(zn_i18n::MsgId::NoteErrOpenLink),
                                         Some(err),
                                         ToastKind::Error,
                                         cx,
@@ -2136,7 +2143,7 @@ fn render_ui_node(
             };
             let pct_label = match value {
                 Some(v) => format!("{}%", (v.clamp(0.0, 1.0) * 100.0).round() as u32),
-                None => "In progress".into(),
+                None => zn_ui_theme::tr(zn_i18n::MsgId::ChromePluginDlgInProgress).to_string(),
             };
 
             let track = match value {
@@ -2186,7 +2193,7 @@ fn render_ui_node(
                             .text_size(px(11.5 * theme.scale))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
-                            .child(label.clone().unwrap_or_else(|| "Progress".into())),
+                            .child(label.clone().unwrap_or_else(|| zn_ui_theme::tr(zn_i18n::MsgId::PluginViewProgress).to_string())),
                     )
                     .child(
                         div()
@@ -2495,7 +2502,7 @@ fn render_ui_node(
                         .py(px(10.))
                         .text_size(px(11.5 * theme.scale))
                         .text_color(theme.muted_foreground)
-                        .child(empty.clone().unwrap_or_else(|| "No rows".into())),
+                        .child(empty.clone().unwrap_or_else(|| zn_ui_theme::tr(zn_i18n::MsgId::PluginViewNoRows).to_string())),
                 );
             } else {
                 let col_count = columns
@@ -2579,7 +2586,7 @@ fn render_ui_node(
                         .font_family(theme.font_mono.clone())
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.muted_foreground)
-                        .child(language.clone().unwrap_or_else(|| "Code".into())),
+                        .child(language.clone().unwrap_or_else(|| zn_ui_theme::tr(zn_i18n::MsgId::PluginViewCode).to_string())),
                 );
 
                 if *copyable {
@@ -2607,7 +2614,7 @@ fn render_ui_node(
                                     .text_size(px(10.5 * theme.scale))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.muted_foreground)
-                                    .child("Copy"),
+                                    .child(zn_ui_theme::tr(zn_i18n::MsgId::CommonCopy)),
                             ),
                     );
                 }
@@ -2971,7 +2978,7 @@ fn render_ui_node(
                                     Err(err) => {
                                         this.state.update(cx, |st, cx| {
                                             st.toast(
-                                                "Could not open page",
+                                                zn_ui_theme::tr(zn_i18n::MsgId::ChromePluginDlgOpenPageErr),
                                                 Some(err),
                                                 ToastKind::Error,
                                                 cx,
@@ -2986,7 +2993,7 @@ fn render_ui_node(
                                     .text_size(px(11.5 * theme.scale))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.primary_foreground)
-                                    .child("Open in Tab"),
+                                    .child(zn_ui_theme::tr(zn_i18n::MsgId::PluginViewOpenInTab)),
                             ),
                     ),
                 );
@@ -3030,7 +3037,7 @@ fn render_ui_node(
                         .text_size(px(11.5 * theme.scale))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
-                        .child(label.clone().unwrap_or_else(|| "Value".into())),
+                        .child(label.clone().unwrap_or_else(|| zn_ui_theme::tr(zn_i18n::MsgId::PluginViewValue).to_string())),
                 );
             if *show_value {
                 header = header.child(
@@ -3323,7 +3330,7 @@ fn render_fallback_lines(
             div()
                 .text_size(px(12. * theme.scale))
                 .text_color(theme.muted_foreground)
-                .child("No output from plugin."),
+                .child(zn_ui_theme::tr(zn_i18n::MsgId::PluginViewNoOutput)),
         );
     } else {
         for line in lines {

@@ -529,7 +529,7 @@ fn render_loading_view(
         .justify_center()
         .text_size(small_text)
         .text_color(colors.fg_subtle)
-        .child("Drawing diagram...")
+        .child(zn_ui_theme::tr(zn_i18n::MsgId::ChatDiagramDrawing))
         .into_any_element()
 }
 
@@ -553,7 +553,7 @@ fn render_source_view(
             div()
                 .text_size(small_text)
                 .text_color(colors.fg_muted)
-                .child("Diagram took too long to draw. Showing source instead."),
+                .child(zn_ui_theme::tr(zn_i18n::MsgId::ChatDiagramTimeout)),
         );
     }
     col = col.child(
@@ -604,8 +604,8 @@ fn render_toolbar(
         quiet_button(
             (id.clone(), "btn-open"),
             IconName::Maximize2,
-            "Open larger",
-            "Open diagram larger",
+            zn_ui_theme::tr(zn_i18n::MsgId::ChatDiagramOpenLarger),
+            zn_ui_theme::tr(zn_i18n::MsgId::A11yChatDiagramOpenLarger),
             focus_open,
             move |_, cx| {
                 state_open.update(cx, |s, cx| {
@@ -627,8 +627,12 @@ fn render_toolbar(
             } else {
                 IconName::Copy
             },
-            if copied { "Copied" } else { "Copy source" },
-            "Copy diagram source",
+            zn_ui_theme::tr(if copied {
+                zn_i18n::MsgId::ChatDiagramCopied
+            } else {
+                zn_i18n::MsgId::ChatDiagramCopySource
+            }),
+            zn_ui_theme::tr(zn_i18n::MsgId::A11yChatDiagramCopySource),
             focus_copy,
             move |window, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(source_to_copy.to_string()));
@@ -659,9 +663,17 @@ fn render_toolbar(
     let source_btn = can_toggle_source.then(|| {
         let state_toggle = state.clone();
         let (icon, tip, aria) = if showing_source {
-            (IconName::Eye, "Show diagram", "Show diagram")
+            (
+                IconName::Eye,
+                zn_ui_theme::tr(zn_i18n::MsgId::ChatDiagramShowDiagram),
+                zn_ui_theme::tr(zn_i18n::MsgId::ChatDiagramShowDiagram),
+            )
         } else {
-            (IconName::Code, "Show source", "Show diagram source")
+            (
+                IconName::Code,
+                zn_ui_theme::tr(zn_i18n::MsgId::ChatDiagramShowSource),
+                zn_ui_theme::tr(zn_i18n::MsgId::A11yChatDiagramShowSource),
+            )
         };
         quiet_button(
             (id.clone(), "btn-source"),
@@ -701,8 +713,8 @@ fn render_toolbar(
 fn quiet_button(
     id: (ElementId, &'static str),
     icon: IconName,
-    tip: &'static str,
-    aria: &'static str,
+    tip: SharedString,
+    aria: SharedString,
     focus: FocusHandle,
     action: impl Fn(&mut Window, &mut App) + 'static,
     cx: &App,

@@ -190,10 +190,11 @@ impl AppState {
                             .into_owned()
                     });
                 self.toast(
-                    "File not found",
-                    Some(format!(
-                        "Zinc could not find this file. It should be at: {expected}"
-                    )),
+                    zn_i18n::t(zn_i18n::MsgId::ToastFileNotFound).to_string(),
+                    Some(zn_i18n::tf(
+                    zn_i18n::MsgId::ToastFileShouldBeAt,
+                    &[("path", zn_i18n::Arg::Ltr(&expected))],
+                )),
                     ToastKind::Error,
                     cx,
                 );
@@ -611,7 +612,7 @@ impl AppState {
         if self.new_tabs.iter().any(|t| t == id) {
             self.push_closed_tab(ClosedTabEntry {
                 tab: closed.clone(),
-                title: "New Tab".to_owned(),
+                title: zn_ui_theme::tr(zn_i18n::MsgId::StateTabNewTab).to_string(),
                 reader_info: None,
                 note_info: None,
                 library_info: None,
@@ -989,7 +990,7 @@ impl AppState {
         if self.settings_open {
             self.push_closed_tab(ClosedTabEntry {
                 tab: ActiveTab::Settings,
-                title: "Settings".to_owned(),
+                title: zn_ui_theme::tr(zn_i18n::MsgId::A11ySettings).to_string(),
                 reader_info: None,
                 note_info: None,
                 library_info: None,

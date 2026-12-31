@@ -86,7 +86,7 @@ impl ItemPaneView {
             Err(e) => {
                 self.state.update(cx, |s, cx| {
                     s.toast(
-                        "Could not change the item type",
+                        zn_ui_theme::tr(zn_i18n::MsgId::ItemPaneErrChangeType),
                         Some(e),
                         ToastKind::Error,
                         cx,
@@ -429,7 +429,12 @@ impl ItemPaneView {
     pub(crate) fn open_field_link(&mut self, url: &str, cx: &mut Context<Self>) {
         if let Err(e) = open_external_url_in_app(url, cx) {
             self.state.update(cx, |s, cx| {
-                s.toast("Could not open the link", Some(e), ToastKind::Error, cx);
+                s.toast(
+                    zn_ui_theme::tr(zn_i18n::MsgId::StateCouldNotOpenLink),
+                    Some(e),
+                    ToastKind::Error,
+                    cx,
+                );
             });
         }
     }

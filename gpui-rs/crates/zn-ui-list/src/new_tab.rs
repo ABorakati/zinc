@@ -81,11 +81,13 @@ enum ScopeFilter {
 impl ScopeFilter {
     const ALL: [Self; 3] = [Self::All, Self::Pdfs, Self::Notes];
 
-    const fn label(self) -> &'static str {
+    fn label(self) -> SharedString {
+        use zn_i18n::MsgId;
+        use zn_ui_theme::tr;
         match self {
-            Self::All => "All",
-            Self::Pdfs => "PDFs & Docs",
-            Self::Notes => "Notes",
+            Self::All => tr(MsgId::ListCompactAll),
+            Self::Pdfs => tr(MsgId::NewTabPdfsDocs),
+            Self::Notes => tr(MsgId::ColNotes),
         }
     }
 
@@ -120,24 +122,28 @@ fn item_has_readable_attachment(item: &ItemSummary) -> bool {
     item.primary_attachment.is_some() || item.item_type == "attachment"
 }
 
-fn compact_qmode_label(mode: QuickSearchMode) -> &'static str {
+fn compact_qmode_label(mode: QuickSearchMode) -> SharedString {
+    use zn_i18n::MsgId;
+    use zn_ui_theme::tr;
     match mode {
-        QuickSearchMode::TitleCreatorYear => "Title…",
-        QuickSearchMode::Fields => "Fields",
-        QuickSearchMode::Everything => "All",
-        QuickSearchMode::Fulltext => "Full text",
-        QuickSearchMode::Semantic => "Semantic",
+        QuickSearchMode::TitleCreatorYear => tr(MsgId::ListCompactTitle),
+        QuickSearchMode::Fields => tr(MsgId::ListCompactFields),
+        QuickSearchMode::Everything => tr(MsgId::ListCompactAll),
+        QuickSearchMode::Fulltext => tr(MsgId::ListCompactFulltext),
+        QuickSearchMode::Semantic => tr(MsgId::ListCompactSemantic),
     }
 }
 
-fn search_placeholder_for_mode(mode: QuickSearchMode, narrow: bool) -> &'static str {
+fn search_placeholder_for_mode(mode: QuickSearchMode, narrow: bool) -> SharedString {
+    use zn_i18n::MsgId;
+    use zn_ui_theme::tr;
     match (mode, narrow) {
-        (QuickSearchMode::Fulltext, true) => "Full text…",
-        (QuickSearchMode::Fulltext, false) => "Search full text…",
-        (QuickSearchMode::Semantic, true) => "Semantic…",
-        (QuickSearchMode::Semantic, false) => "Search by meaning or keywords…",
-        (_, true) => "Search…",
-        (_, false) => "Search library or type a title for a new note…",
+        (QuickSearchMode::Fulltext, true) => tr(MsgId::ListSearchPlaceholderFulltextShort),
+        (QuickSearchMode::Fulltext, false) => tr(MsgId::ListSearchPlaceholderFulltext),
+        (QuickSearchMode::Semantic, true) => tr(MsgId::ListSearchPlaceholderSemanticShort),
+        (QuickSearchMode::Semantic, false) => tr(MsgId::ListSearchPlaceholderSemantic),
+        (_, true) => tr(MsgId::ToolbarSearchEllipsis),
+        (_, false) => tr(MsgId::NewTabSearchPlaceholder),
     }
 }
 
@@ -540,7 +546,13 @@ fn extract_page_hint(snippet: &str) -> Option<String> {
             let after = &snippet[pos + prefix.len()..];
             let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
             if !digits.is_empty() {
-                return Some(format!("p. {digits}"));
+                return Some(
+                    zn_ui_theme::tf(
+                        zn_i18n::MsgId::ReaderPageAbbr,
+                        &[("page", zn_i18n::Arg::Ltr(&digits))],
+                    )
+                    .to_string(),
+                );
             }
         }
     }
@@ -1469,7 +1481,7 @@ impl NewTabView {
             .child(
                 button(
                     "new-tab-create-note",
-                    "New Note",
+                    zn_ui_theme::tr(zn_i18n::MsgId::MenuNewNote),
                     Some("plus"),
                     ButtonVariant::Primary,
                     30.,
@@ -1483,7 +1495,7 @@ impl NewTabView {
             .child(
                 button(
                     "new-tab-open-pdf-file",
-                    "Open PDF file…",
+                    zn_ui_theme::tr(zn_i18n::MsgId::NewTabOpenPdfFile),
                     Some("upload"),
                     ButtonVariant::Outline,
                     30.,
@@ -1498,7 +1510,7 @@ impl NewTabView {
             .child(
                 button(
                     "new-tab-open-library",
-                    "Library",
+                    zn_ui_theme::tr(zn_i18n::MsgId::SidebarLibrary),
                     Some("library"),
                     ButtonVariant::Ghost,
                     30.,
@@ -1560,7 +1572,10 @@ impl NewTabView {
             .gap(px(if narrow { 3. } else { 5. }))
             .rounded(px(theme.radius_md))
             .cursor_pointer()
-            .tooltip(tag_tooltip(format!("Search in: {}", qmode.label())))
+            .tooltip(tag_tooltip(zn_ui_theme::tf(
+                    zn_i18n::MsgId::ListSearchInTooltip,
+                    &[("mode", zn_i18n::Arg::Text(&qmode.display_label()))],
+                )))
             .on_click(move |ev: &ClickEvent, _w: &mut Window, cx: &mut App| {
                 state_qm.update(cx, |st, cx| {
                     let items = quick_search_mode_menu(st);
@@ -1588,7 +1603,7 @@ impl NewTabView {
                     .child(if narrow {
                         compact_qmode_label(qmode)
                     } else {
-                        qmode.label()
+                        qmode.display_label()
                     }),
             )
             .child(icon("chevron-down", 12., theme.muted_foreground));
@@ -1733,16 +1748,16 @@ impl NewTabView {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.muted_foreground)
                             .whitespace_nowrap()
-                            .child("Advanced"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ListAdvanced)),
                     ),
             );
 
         if adv.conditions.len() > 1 {
             let state_mode = self.state.clone();
             let mode_label = if adv.match_all {
-                "Match all"
+                zn_ui_theme::tr(zn_i18n::MsgId::ListMatchAll)
             } else {
-                "Match any"
+                zn_ui_theme::tr(zn_i18n::MsgId::ListMatchAny)
             };
             row = row.child(
                 div()
@@ -1774,7 +1789,10 @@ impl NewTabView {
 
         for (idx, cond) in adv.conditions.iter().enumerate() {
             let summary = saved_search_full::format_condition_summary(cond, &collections);
-            let tip = format!("{summary} — click to edit");
+            let tip = zn_ui_theme::tf(
+                zn_i18n::MsgId::ListClickToEditTip,
+                &[("summary", zn_i18n::Arg::Text(&summary))],
+            );
             let state_edit = self.state.clone();
             let state_rm = self.state.clone();
             row = row.child(
@@ -1916,7 +1934,7 @@ impl NewTabView {
                             .text_size(px(chip_font))
                             .font_weight(FontWeight::MEDIUM)
                             .whitespace_nowrap()
-                            .child("Edit"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::CommonEdit)),
                     ),
             )
             .child(
@@ -1939,7 +1957,7 @@ impl NewTabView {
                             .text_size(px(chip_font))
                             .font_weight(FontWeight::MEDIUM)
                             .whitespace_nowrap()
-                            .child("Clear"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ListClear)),
                     ),
             );
 
@@ -1995,7 +2013,7 @@ impl NewTabView {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.muted_foreground)
                             .whitespace_nowrap()
-                            .child("Tagged"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ListTagged)),
                     ),
             );
 
@@ -2090,7 +2108,7 @@ impl NewTabView {
                         .text_size(px(chip_font))
                         .font_weight(FontWeight::MEDIUM)
                         .whitespace_nowrap()
-                        .child("Clear"),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::ListClear)),
                 ),
         );
 
@@ -2202,7 +2220,7 @@ impl NewTabView {
                                 .text_size(px(11.8 * theme.scale))
                                 .text_color(theme.muted_foreground)
                                 .whitespace_nowrap()
-                                .child("Group"),
+                                .child(zn_ui_theme::tr(zn_i18n::MsgId::NewTabGroup)),
                         )
                     }),
             )
@@ -2294,7 +2312,7 @@ impl NewTabView {
                                     .text_size(px(11.8 * theme.scale))
                                     .text_color(theme.muted_foreground)
                                     .whitespace_nowrap()
-                                    .child("Sort"),
+                                    .child(zn_ui_theme::tr(zn_i18n::MsgId::NewTabSort)),
                             )
                         }),
                 )
@@ -2568,7 +2586,7 @@ impl NewTabView {
 
         let row_h = card_row_height(&item, cfg, tier, &m);
         let title_str = if item.title.trim().is_empty() {
-            "(untitled)".to_owned()
+            zn_ui_theme::tr(zn_i18n::MsgId::ListUntitled).to_string()
         } else {
             item.title.clone()
         };
@@ -2862,11 +2880,11 @@ impl NewTabView {
                 let state_note = self.state.clone();
                 let parent_key = item.key.clone();
                 let tab_id_note = self.tab_id.clone();
-                let note_lbl = if item.note_count == 1 {
-                    "1 note".to_owned()
-                } else {
-                    format!("{} notes", format_number(item.note_count))
-                };
+                let note_lbl = zn_ui_theme::tp(
+                    zn_i18n::MsgId::ListNoteCount,
+                    item.note_count,
+                    &[("count", zn_i18n::Arg::Int(item.note_count))],
+                );
                 action_pill(
                     ("new-tab-open-note-chip", row_idx),
                     "sticky-note",
@@ -3223,7 +3241,7 @@ impl NewTabView {
         };
         let query = st.filter_query.trim().to_owned();
         let title_str = if hit.title.trim().is_empty() {
-            "(untitled)".to_owned()
+            zn_ui_theme::tr(zn_i18n::MsgId::ListUntitled).to_string()
         } else {
             hit.title.clone()
         };
@@ -3231,7 +3249,13 @@ impl NewTabView {
         let (raw_plain, raw_mark_ranges) = parse_snippet(&hit.snippet);
         let page_hint = hit
             .matched_page
-            .map(|p| format!("p. {p}"))
+            .map(|p| {
+                zn_ui_theme::tf(
+                    zn_i18n::MsgId::ReaderPageAbbr,
+                    &[("page", zn_i18n::Arg::Int(p as i64))],
+                )
+                .to_string()
+            })
             .or_else(|| extract_page_hint(&raw_plain));
         let page_idx = hit
             .matched_page
@@ -3262,19 +3286,19 @@ impl NewTabView {
             })
             .collect();
 
-        let matched_sources: Vec<(&'static str, &'static str)> = hit
+        let matched_sources: Vec<(&'static str, SharedString)> = hit
             .matched_in
             .iter()
             .map(|m| {
                 let s = format!("{m:?}").to_ascii_lowercase();
                 if s.contains("fulltext") || s.contains("full_text") || s.contains("pdf") {
-                    ("file-text", "PDF full text")
+                    ("file-text", zn_ui_theme::tr(zn_i18n::MsgId::ListFulltextPdfSource))
                 } else if s.contains("note") {
-                    ("sticky-note", "Notes")
+                    ("sticky-note", zn_ui_theme::tr(zn_i18n::MsgId::ColNotes))
                 } else if s.contains("title") {
-                    ("book-open", "Title")
+                    ("book-open", zn_ui_theme::tr(zn_i18n::MsgId::ColTitle))
                 } else {
-                    ("tag", "Metadata")
+                    ("tag", zn_ui_theme::tr(zn_i18n::MsgId::ListFulltextMetadataSource))
                 }
             })
             .collect();
@@ -3342,11 +3366,11 @@ impl NewTabView {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.primary_deep)
                             .whitespace_nowrap()
-                            .child(if match_count == 1 {
-                                "1 match".to_owned()
-                            } else {
-                                format!("{match_count} matches")
-                            }),
+                            .child(zn_ui_theme::tp(
+                                zn_i18n::MsgId::ListMatchCount,
+                                match_count as i64,
+                                &[("count", zn_i18n::Arg::Int(match_count as i64))],
+                            )),
                     ),
             );
         }
@@ -3377,7 +3401,7 @@ impl NewTabView {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(open_fg)
                         .whitespace_nowrap()
-                        .child("Open"),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::ItemMenuOpen)),
                 ),
             theme,
             open_hover,
@@ -3503,7 +3527,7 @@ impl NewTabView {
         };
         let query = st.filter_query.trim().to_owned();
         let title_str = if hit.title.trim().is_empty() {
-            "(untitled)".to_owned()
+            zn_ui_theme::tr(zn_i18n::MsgId::ListUntitled).to_string()
         } else {
             hit.title.clone()
         };
@@ -3516,11 +3540,17 @@ impl NewTabView {
         let rel_pct = (rel * 100.0).round() as u32;
         let (badge_icon, badge_label, badge_accent) =
             match (hit.lexical_rank.is_some(), hit.semantic_score.is_some()) {
-                (true, true) => ("sparkles", "Keyword + Semantic", true),
-                (false, true) => ("sparkles", "Semantic", true),
-                _ => ("search", "Keyword", false),
+                (true, true) => ("sparkles", zn_ui_theme::tr(zn_i18n::MsgId::ListSemanticKeywordHybrid), true),
+                (false, true) => ("sparkles", zn_ui_theme::tr(zn_i18n::MsgId::ListCompactSemantic), true),
+                _ => ("search", zn_ui_theme::tr(zn_i18n::MsgId::ListSemanticKeyword), false),
             };
-        let page_hint = hit.matched_page.map(|p| format!("p. {p}"));
+        let page_hint = hit.matched_page.map(|p| {
+            zn_ui_theme::tf(
+                zn_i18n::MsgId::ReaderPageAbbr,
+                &[("page", zn_i18n::Arg::Int(p as i64))],
+            )
+            .to_string()
+        });
         let page_idx = hit
             .matched_page
             .map(|p| p.saturating_sub(1) as usize)
@@ -3645,7 +3675,7 @@ impl NewTabView {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(open_fg)
                             .whitespace_nowrap()
-                            .child("Open"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ItemMenuOpen)),
                     ),
                 theme,
                 open_hover,
@@ -3818,27 +3848,40 @@ impl NewTabView {
     ) -> AnyElement {
         let trimmed = query.trim();
         let title_text = if in_semantic && !trimmed.is_empty() {
-            format!("No semantic or keyword matches for \"{trimmed}\"")
+            zn_ui_theme::tf(
+                zn_i18n::MsgId::NewTabNoSemanticMatchesFor,
+                &[("query", zn_i18n::Arg::Text(trimmed))],
+            )
         } else if in_fulltext && !trimmed.is_empty() {
-            format!("No full-text matches for \"{trimmed}\"")
+            zn_ui_theme::tf(
+                zn_i18n::MsgId::NewTabNoFulltextMatchesFor,
+                &[("query", zn_i18n::Arg::Text(trimmed))],
+            )
         } else if !trimmed.is_empty() {
-            format!("No matches for \"{trimmed}\"")
+            zn_ui_theme::tf(
+                zn_i18n::MsgId::NewTabNoMatchesFor,
+                &[("query", zn_i18n::Arg::Text(trimmed))],
+            )
         } else {
             match self.scope {
-                ScopeFilter::All => "No items in this view".to_owned(),
-                ScopeFilter::Pdfs => "No PDFs or documents match".to_owned(),
-                ScopeFilter::Notes => "No notes match".to_owned(),
+                ScopeFilter::All => zn_ui_theme::tr(zn_i18n::MsgId::NewTabEmptyView),
+                ScopeFilter::Pdfs => zn_ui_theme::tr(zn_i18n::MsgId::NewTabEmptyPdfs),
+                ScopeFilter::Notes => zn_ui_theme::tr(zn_i18n::MsgId::NewTabEmptyNotes),
             }
         };
         let subtitle_text = if !trimmed.is_empty() {
-            "Start a new full-screen note with this title, or clear your search and filters."
+            zn_ui_theme::tr(zn_i18n::MsgId::NewTabEmptyQueryHint)
         } else {
-            "Create a new full-screen note, import a PDF, or return to the Library."
+            zn_ui_theme::tr(zn_i18n::MsgId::NewTabEmptyDefaultHint)
         };
         let create_label = if !trimmed.is_empty() {
-            format!("Create note \"{}\"", safe_truncate_chars(trimmed, 36))
+            let truncated = safe_truncate_chars(trimmed, 36);
+            zn_ui_theme::tf(
+                zn_i18n::MsgId::NewTabCreateNoteTitled,
+                &[("title", zn_i18n::Arg::Text(&truncated))],
+            )
         } else {
-            "New Note".to_owned()
+            zn_ui_theme::tr(zn_i18n::MsgId::MenuNewNote)
         };
         let note_title = (!trimmed.is_empty()).then(|| trimmed.to_owned());
 
@@ -3866,7 +3909,7 @@ impl NewTabView {
             actions = actions.child(
                 button(
                     "new-tab-empty-clear-filters",
-                    "Clear search / filters",
+                    zn_ui_theme::tr(zn_i18n::MsgId::NewTabClearFilters),
                     Some("x"),
                     ButtonVariant::Outline,
                     32.,
@@ -3881,7 +3924,7 @@ impl NewTabView {
         actions = actions.child(
             button(
                 "new-tab-empty-open-library",
-                "Open Library",
+                zn_ui_theme::tr(zn_i18n::MsgId::NewTabOpenLibrary),
                 Some("library"),
                 ButtonVariant::Ghost,
                 32.,
@@ -4024,9 +4067,9 @@ fn action_pill(
     pressable(el, theme, hover_bg, true)
 }
 
-fn primary_action_look(item: &ItemSummary) -> (&'static str, &'static str, PillTint) {
+fn primary_action_look(item: &ItemSummary) -> (SharedString, &'static str, PillTint) {
     if item.item_type == "note" {
-        return ("Open Note", "file-pen", PillTint::Amber);
+        return (zn_ui_theme::tr(zn_i18n::MsgId::NewTabOpenNote), "file-pen", PillTint::Amber);
     }
     if let Some(ref pa) = item.primary_attachment {
         return (
@@ -4040,9 +4083,9 @@ fn primary_action_look(item: &ItemSummary) -> (&'static str, &'static str, PillT
         return (open_label(&ct), open_icon(&ct), PillTint::Orange);
     }
     if item.note_count > 0 {
-        return ("Open Note", "file-pen", PillTint::Amber);
+        return (zn_ui_theme::tr(zn_i18n::MsgId::NewTabOpenNote), "file-pen", PillTint::Amber);
     }
-    ("Open in Library", "arrow-right", PillTint::Neutral)
+    (zn_ui_theme::tr(zn_i18n::MsgId::NewTabOpenInLibrary), "arrow-right", PillTint::Neutral)
 }
 
 fn open_primary_for_item(

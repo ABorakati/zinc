@@ -1658,13 +1658,13 @@ pub fn render_safe_markdown_ast(
     col.into_any_element()
 }
 
-fn render_streaming_placeholder(id: SharedString, label: &'static str, cx: &App) -> AnyElement {
+fn render_streaming_placeholder(id: SharedString, label: SharedString, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let colors = theme.colors.clone();
     div()
         .id(id)
         .role(Role::Status)
-        .aria_label(label)
+        .aria_label(label.clone())
         .w_full()
         .min_w_0()
         .px(px(10.))
@@ -1789,7 +1789,11 @@ fn render_block(
 
             if is_mermaid_lang(lang.as_deref()) {
                 if !*closed && ctx.streaming {
-                    let placeholder = render_streaming_placeholder(id, "Drawing a diagram…", cx);
+                    let placeholder = render_streaming_placeholder(
+                        id,
+                        zn_ui_theme::tr(zn_i18n::MsgId::ChatDrawingDiagram),
+                        cx,
+                    );
                     return ctx.whole(copy, "", placeholder, cx).w_full().into_any_element();
                 }
                 if *closed
@@ -1799,7 +1803,11 @@ fn render_block(
                 }
             } else if is_widget_lang(lang.as_deref()) {
                 if !*closed && ctx.streaming {
-                    let placeholder = render_streaming_placeholder(id, "Preparing a view…", cx);
+                    let placeholder = render_streaming_placeholder(
+                        id,
+                        zn_ui_theme::tr(zn_i18n::MsgId::ChatPreparingView),
+                        cx,
+                    );
                     return ctx.whole(copy, "", placeholder, cx).w_full().into_any_element();
                 }
                 if *closed
@@ -1867,7 +1875,11 @@ fn render_block(
                             .flex()
                             .items_center()
                             .role(Role::CheckBox)
-                            .aria_label(if done { "Completed item" } else { "Open item" })
+                            .aria_label(if done {
+                    zn_ui_theme::tr(zn_i18n::MsgId::ChatCompletedItem)
+                } else {
+                    zn_ui_theme::tr(zn_i18n::MsgId::ChatOpenItem)
+                })
                             .child(
                                 Icon::new(if done {
                                     IconName::SquareCheck
@@ -2181,7 +2193,7 @@ fn render_inlines(
                         .text_size(text_size)
                         .line_height(line_height)
                         .text_color(colors.fg_subtle)
-                        .tooltip(Tooltip::text("Not found in this paper"))
+                        .tooltip(Tooltip::text(zn_ui_theme::tr(zn_i18n::MsgId::ChatNotFoundInPaper)))
                         .child(shown)
                         .into_any_element()
                 };

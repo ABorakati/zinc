@@ -22,40 +22,40 @@ pub(crate) enum NotePanel {
 
 /// Zotero's note highlight palette (note-editor src/core/schema/colors.js `HIGHLIGHT_COLORS`), in Zotero's order.
 /// Highlights are stored half transparent (`80` alpha), as Zotero writes them, so notes look the same in both apps.
-pub(crate) const HIGHLIGHT_PALETTE: &[(&str, &str)] = &[
-    ("Red", "#ff666680"),
-    ("Orange", "#f1983780"),
-    ("Yellow", "#ffd40080"),
-    ("Green", "#5fb23680"),
-    ("Purple", "#a28ae580"),
-    ("Magenta", "#e56eee80"),
-    ("Blue", "#2ea8e580"),
-    ("Gray", "#aaaaaa80"),
+pub(crate) const HIGHLIGHT_PALETTE: &[(zn_i18n::MsgId, &str)] = &[
+    (zn_i18n::MsgId::ColorRed, "#ff666680"),
+    (zn_i18n::MsgId::ColorOrange, "#f1983780"),
+    (zn_i18n::MsgId::ColorYellow, "#ffd40080"),
+    (zn_i18n::MsgId::ColorGreen, "#5fb23680"),
+    (zn_i18n::MsgId::ColorPurple, "#a28ae580"),
+    (zn_i18n::MsgId::ColorMagenta, "#e56eee80"),
+    (zn_i18n::MsgId::ColorBlue, "#2ea8e580"),
+    (zn_i18n::MsgId::ColorGray, "#aaaaaa80"),
 ];
 
 /// Zotero's note text colours (`TEXT_COLORS` in the same file), in Zotero's order.
-pub(crate) const TEXT_PALETTE: &[(&str, &str)] = &[
-    ("Red", "#ff2020"),
-    ("Orange", "#ff7700"),
-    ("Yellow", "#ffcb00"),
-    ("Green", "#4eb31c"),
-    ("Purple", "#7953e3"),
-    ("Magenta", "#eb52f7"),
-    ("Blue", "#05a2ef"),
-    ("Gray", "#7e8386"),
+pub(crate) const TEXT_PALETTE: &[(zn_i18n::MsgId, &str)] = &[
+    (zn_i18n::MsgId::ColorRed, "#ff2020"),
+    (zn_i18n::MsgId::ColorOrange, "#ff7700"),
+    (zn_i18n::MsgId::ColorYellow, "#ffcb00"),
+    (zn_i18n::MsgId::ColorGreen, "#4eb31c"),
+    (zn_i18n::MsgId::ColorPurple, "#7953e3"),
+    (zn_i18n::MsgId::ColorMagenta, "#eb52f7"),
+    (zn_i18n::MsgId::ColorBlue, "#05a2ef"),
+    (zn_i18n::MsgId::ColorGray, "#7e8386"),
 ];
 
 /// Heading choices shown in the "Text style" panel: (label, `setBlock` type).
-pub(crate) const BLOCK_CHOICES: &[(&str, &str)] = &[
-    ("Paragraph", "paragraph"),
-    ("Heading 1", "heading1"),
-    ("Heading 2", "heading2"),
-    ("Heading 3", "heading3"),
-    ("Heading 4", "heading4"),
-    ("Heading 5", "heading5"),
-    ("Heading 6", "heading6"),
-    ("Code block", "code"),
-    ("Math block", "math"),
+pub(crate) const BLOCK_CHOICES: &[(zn_i18n::MsgId, &str)] = &[
+    (zn_i18n::MsgId::NoteStyleParagraph, "paragraph"),
+    (zn_i18n::MsgId::NoteStyleH1, "heading1"),
+    (zn_i18n::MsgId::NoteStyleH2, "heading2"),
+    (zn_i18n::MsgId::NoteStyleH3, "heading3"),
+    (zn_i18n::MsgId::NoteStyleH4, "heading4"),
+    (zn_i18n::MsgId::NoteStyleH5, "heading5"),
+    (zn_i18n::MsgId::NoteStyleH6, "heading6"),
+    (zn_i18n::MsgId::NoteStyleCodeBlock, "code"),
+    (zn_i18n::MsgId::NoteStyleMathBlock, "math"),
 ];
 
 /// A readable copy of the editor's selection state.
@@ -100,18 +100,19 @@ impl ToolbarState {
     }
 
     /// Short label for the heading button.
-    pub(crate) fn block_label(&self) -> &'static str {
-        match self.block.as_str() {
-            "heading1" => "Heading 1",
-            "heading2" => "Heading 2",
-            "heading3" => "Heading 3",
-            "heading4" => "Heading 4",
-            "heading5" => "Heading 5",
-            "heading6" => "Heading 6",
-            "code" => "Code block",
-            "math" => "Math",
-            _ => "Text style",
-        }
+    pub(crate) fn block_label(&self) -> SharedString {
+        use zn_i18n::MsgId;
+        zn_ui_theme::tr(match self.block.as_str() {
+            "heading1" => MsgId::NoteStyleH1,
+            "heading2" => MsgId::NoteStyleH2,
+            "heading3" => MsgId::NoteStyleH3,
+            "heading4" => MsgId::NoteStyleH4,
+            "heading5" => MsgId::NoteStyleH5,
+            "heading6" => MsgId::NoteStyleH6,
+            "code" => MsgId::NoteStyleCodeBlock,
+            "math" => MsgId::NoteStyleMath,
+            _ => MsgId::NoteStyleTextStyle,
+        })
     }
 }
 
@@ -273,7 +274,7 @@ pub(crate) fn render_note_toolbar(
     let heading_btn = wide_btn(
         format!("ip-nt-heading-{note_key}"),
         "heading",
-        st.block_label(),
+        st.block_label().as_ref(),
         panel == NotePanel::Heading || st.block.starts_with("heading") || matches!(st.block.as_str(), "code" | "math"),
         theme,
     )
@@ -333,19 +334,37 @@ pub(crate) fn render_note_toolbar(
         .child(cmd_btn!("ol", "list-ordered", st.block == "ordered", "toggleOrderedList"))
         .child(cmd_btn!("quote", "quote", st.block == "quote", "toggleQuote"))
         .child(
-            wide_btn(format!("ip-nt-inline-math-{note_key}"), "code", "Inline math", false, theme)
+            wide_btn(
+                format!("ip-nt-inline-math-{note_key}"),
+                "code",
+                zn_ui_theme::tr(zn_i18n::MsgId::NoteBtnInlineMath).as_ref(),
+                false,
+                theme,
+            )
                 .on_click(cx.listener(|this, _ev, window, cx| {
                     this.native_command("insertMath", json!({ "display": false }), window, cx);
                 })),
         )
         .child(
-            wide_btn(format!("ip-nt-table-{note_key}"), "table", "Table", false, theme)
+            wide_btn(
+                format!("ip-nt-table-{note_key}"),
+                "table",
+                zn_ui_theme::tr(zn_i18n::MsgId::ChatWidgetTabTable).as_ref(),
+                false,
+                theme,
+            )
                 .on_click(cx.listener(|this, _ev, window, cx| {
                     this.native_command("insertTable", json!({ "rows": 2, "cols": 2 }), window, cx);
                 })),
         )
         .child(
-            wide_btn(format!("ip-nt-rule-{note_key}"), "minus", "Rule", false, theme)
+            wide_btn(
+                format!("ip-nt-rule-{note_key}"),
+                "minus",
+                zn_ui_theme::tr(zn_i18n::MsgId::NoteBtnRule).as_ref(),
+                false,
+                theme,
+            )
                 .on_click(cx.listener(|this, _ev, window, cx| {
                     this.native_command("insertHorizontalRule", json!({}), window, cx);
                 })),
@@ -372,12 +391,23 @@ pub(crate) fn render_note_toolbar(
         NotePanel::Highlight | NotePanel::Text => {
             let is_hl = panel == NotePanel::Highlight;
             let (palette, current, cmd, label) = if is_hl {
-                (HIGHLIGHT_PALETTE, &st.bg_color, "setBgColor", "Highlight")
+                (
+                    HIGHLIGHT_PALETTE,
+                    &st.bg_color,
+                    "setBgColor",
+                    zn_ui_theme::tr(zn_i18n::MsgId::NoteHighlight),
+                )
             } else {
-                (TEXT_PALETTE, &st.text_color, "setTextColor", "Text color")
+                (
+                    TEXT_PALETTE,
+                    &st.text_color,
+                    "setTextColor",
+                    zn_ui_theme::tr(zn_i18n::MsgId::NoteTextColorLabel),
+                )
             };
-            let mut strip = panel_row(theme).child(panel_label(label, theme));
-            for &(name, hex) in palette {
+            let mut strip = panel_row(theme).child(panel_label(label.as_ref(), theme));
+            for &(name_id, hex) in palette {
+                let name = zn_ui_theme::tr(name_id);
                 let swatch = parse_hex_color(&hex[..7.min(hex.len())]).unwrap_or(theme.primary);
                 let active = current.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(hex));
                 strip = strip.child(
@@ -408,7 +438,7 @@ pub(crate) fn render_note_toolbar(
                 wide_btn(
                     format!("ip-nt-sw-clear-{note_key}"),
                     "x",
-                    "No color",
+                    zn_ui_theme::tr(zn_i18n::MsgId::NoteNoColor).as_ref(),
                     false,
                     theme,
                 )
@@ -421,13 +451,14 @@ pub(crate) fn render_note_toolbar(
             wrap = wrap.child(strip);
         }
         NotePanel::Heading => {
-            let mut strip = panel_row(theme).child(panel_label("Text style", theme));
-            for &(label, ty) in BLOCK_CHOICES {
+            let mut strip = panel_row(theme)
+                .child(panel_label(zn_ui_theme::tr(zn_i18n::MsgId::NoteStyleTextStyle).as_ref(), theme));
+            for &(label_id, ty) in BLOCK_CHOICES {
                 strip = strip.child(
                     wide_btn(
                         format!("ip-nt-block-{ty}-{note_key}"),
                         if ty == "paragraph" { "type" } else { "heading" },
-                        label,
+                        zn_ui_theme::tr(label_id).as_ref(),
                         st.block == ty,
                         theme,
                     )
@@ -441,7 +472,9 @@ pub(crate) fn render_note_toolbar(
             wrap = wrap.child(strip);
         }
         NotePanel::Link => {
-            let mut strip = panel_row(theme).child(panel_label("Link", theme)).child(
+            let mut strip = panel_row(theme)
+                .child(panel_label(zn_ui_theme::tr(zn_i18n::MsgId::NoteLink).as_ref(), theme))
+                .child(
                 div()
                     .flex_1()
                     .min_w(px(160.))
@@ -454,7 +487,13 @@ pub(crate) fn render_note_toolbar(
                     .child(view.link_input.clone()),
             );
             strip = strip.child(
-                wide_btn(format!("ip-nt-link-apply-{note_key}"), "check", "Apply", false, theme)
+                wide_btn(
+                    format!("ip-nt-link-apply-{note_key}"),
+                    "check",
+                    zn_ui_theme::tr(zn_i18n::MsgId::CommonApply).as_ref(),
+                    false,
+                    theme,
+                )
                     .on_click(cx.listener(|this, _ev, window, cx| {
                         this.apply_native_link(window, cx);
                     })),
@@ -464,7 +503,7 @@ pub(crate) fn render_note_toolbar(
                     wide_btn(
                         format!("ip-nt-link-remove-{note_key}"),
                         "x",
-                        "Remove link",
+                        zn_ui_theme::tr(zn_i18n::MsgId::NoteBtnRemoveLink).as_ref(),
                         false,
                         theme,
                     )

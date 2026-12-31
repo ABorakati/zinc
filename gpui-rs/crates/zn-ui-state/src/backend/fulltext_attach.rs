@@ -33,7 +33,7 @@ impl AppState {
     #[cfg(target_arch = "wasm32")]
     pub fn open_institution_sign_in(&mut self, cx: &mut Context<Self>) {
         self.toast(
-            "Library sign-in is not available in the browser version",
+            zn_i18n::t(zn_i18n::MsgId::ToastLibSignInNoBrowser).to_string(),
             None,
             crate::types::ToastKind::Info,
             cx,
@@ -54,7 +54,7 @@ impl AppState {
     ) {
         if show_toast {
             self.toast(
-                "Find Full Text is not available in the browser version",
+                zn_i18n::t(zn_i18n::MsgId::ToastFindFulltextNoBrowser).to_string(),
                 None,
                 crate::types::ToastKind::Info,
                 cx,
@@ -280,7 +280,7 @@ mod native {
                 self.fulltext_settings.configured_institution(),
             ) else {
                 self.toast(
-                    "Set up an institution or library proxy first",
+                    zn_i18n::t(zn_i18n::MsgId::ToastSetupProxyFirst).to_string(),
                     None,
                     ToastKind::Info,
                     cx,
@@ -358,7 +358,7 @@ mod native {
             };
             let Some(url) = self.proxied_item_page(key, &parent) else {
                 self.toast(
-                    "No institutional access or library proxy matches this item",
+                    zn_i18n::t(zn_i18n::MsgId::ToastNoProxyMatchesItem).to_string(),
                     None,
                     ToastKind::Info,
                     cx,
@@ -423,7 +423,7 @@ mod native {
                     self.reload_items_sync();
                     self.load_selected_detail_sync();
                     self.close_reader_tab(tab_id, cx);
-                    self.toast("PDF added", None, ToastKind::Success, cx);
+                    self.toast(zn_i18n::t(zn_i18n::MsgId::ToastPdfAdded).to_string(), None, ToastKind::Success, cx);
                 }
                 Ok(false) => {
                     self.close_reader_tab(tab_id, cx);
@@ -605,7 +605,7 @@ mod native {
                         };
                         if total > 1 {
                             st.toast(
-                                format!("Added PDFs to {added} of {total} items"),
+                                zn_i18n::tf(zn_i18n::MsgId::ToastAddedPdfsOfTotal, &[("added", zn_i18n::Arg::Int(added as i64)), ("total", zn_i18n::Arg::Int(total as i64))]),
                                 (added < total).then(|| {
                                     if needs_sign_in {
                                         format!("{NEEDS_SIGN_IN}. {SIGN_IN_HINT}")
@@ -617,7 +617,7 @@ mod native {
                                 cx,
                             );
                         } else if added == 1 {
-                            st.toast("PDF added", None, ToastKind::Success, cx);
+                            st.toast(zn_i18n::t(zn_i18n::MsgId::ToastPdfAdded).to_string(), None, ToastKind::Success, cx);
                         } else {
                             st.toast(
                                 issue,

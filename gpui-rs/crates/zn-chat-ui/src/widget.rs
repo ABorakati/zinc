@@ -97,7 +97,7 @@ impl PluginChatView {
         let composer = cx.new(|cx| {
             TextInput::new(window, cx)
                 .multi_line(1, 4)
-                .placeholder("Ask about your library…")
+                .placeholder(zn_ui_theme::tr(zn_i18n::MsgId::ChatAskLibraryPh))
         });
 
         let sub = cx.subscribe_in(&composer, window, |this, _, ev: &InputEvent, window, cx| {

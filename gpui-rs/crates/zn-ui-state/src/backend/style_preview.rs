@@ -85,9 +85,10 @@ pub fn compute_style_preview_items(
     };
     let out = preview_one_engine(runtime, engine, style, items);
     match &out.error {
-        Some(err) => {
-            OnlineStylePreviewStatus::Failed(format!("This style could not be previewed: {err}"))
-        }
+        Some(err) => OnlineStylePreviewStatus::Failed(zn_i18n::tf(
+            zn_i18n::MsgId::StateCitePreviewFailed,
+            &[("err", zn_i18n::Arg::Text(err))],
+        )),
         None => OnlineStylePreviewStatus::Ready(out),
     }
 }
@@ -240,9 +241,15 @@ impl AppState {
 /// "under 1 ms", "12 ms", "1.5 seconds".
 pub fn format_duration_ms(ms: u64) -> String {
     match ms {
-        0 => "under 1 ms".to_owned(),
-        1..=999 => format!("{ms} ms"),
-        _ => format!("{:.1} seconds", ms as f64 / 1000.0),
+        0 => zn_i18n::t(zn_i18n::MsgId::StateCitePreviewUnder1Ms).to_string(),
+        1..=999 => zn_i18n::tf(
+            zn_i18n::MsgId::StateCitePreviewMs,
+            &[("ms", zn_i18n::Arg::UInt(ms))],
+        ),
+        _ => zn_i18n::tf(
+            zn_i18n::MsgId::StateCitePreviewSecs,
+            &[("secs", zn_i18n::Arg::Decimal(ms as f64 / 1000.0, 1))],
+        ),
     }
 }
 
@@ -252,20 +259,23 @@ pub fn format_duration_ms(ms: u64) -> String {
 /// reference list. With citeproc-js it also covers starting the JavaScript worker when it is
 /// not running yet (the first preview after launch).
 pub fn timing_sentence(items: usize, elapsed_ms: u64, engine: CiteRuntimeEngine) -> String {
-    let citations = if items == 1 {
-        "1 citation".to_owned()
-    } else {
-        format!("{items} citations")
-    };
-    let includes = match engine {
-        CiteRuntimeEngine::CiteprocJs => {
-            "including loading the style and, the first time, starting the formatter"
-        }
-        _ => "including loading the style",
-    };
-    format!(
-        "Formatted {citations} and the reference list in {}, {includes}.",
-        format_duration_ms(elapsed_ms)
+    let citations = zn_i18n::tp(
+        zn_i18n::MsgId::StateCitePreviewCitationCount,
+        items as i64,
+        &[("count", zn_i18n::Arg::Int(items as i64))],
+    );
+    let includes = zn_i18n::t(match engine {
+        CiteRuntimeEngine::CiteprocJs => zn_i18n::MsgId::StateCitePreviewIncStart,
+        _ => zn_i18n::MsgId::StateCitePreviewIncLoad,
+    });
+    let elapsed = format_duration_ms(elapsed_ms);
+    zn_i18n::tf(
+        zn_i18n::MsgId::StateCitePreviewFormatted,
+        &[
+            ("citations", zn_i18n::Arg::Text(&citations)),
+            ("elapsed", zn_i18n::Arg::Text(&elapsed)),
+            ("includes", zn_i18n::Arg::Text(includes.as_str())),
+        ],
     )
 }
 
@@ -284,12 +294,25 @@ pub fn speed_vs_citeproc_js(engine_ms: u64, js_ms: u64) -> String {
         }
     };
     if (0.95..=1.05).contains(&ratio) {
-        "About as fast as citeproc-js".to_owned()
+        zn_i18n::t(zn_i18n::MsgId::StateCitePreviewAboutSame).to_string()
     } else if ratio > 1.0 {
-        format!("{} faster than citeproc-js", times(ratio))
+        let t = times(ratio);
+        zn_i18n::tf(
+            zn_i18n::MsgId::StateCitePreviewFaster,
+            &[("times", zn_i18n::Arg::Text(&t))],
+        )
     } else {
-        format!("{} slower than citeproc-js", times(1.0 / ratio))
+        let t = times(1.0 / ratio);
+        zn_i18n::tf(
+            zn_i18n::MsgId::StateCitePreviewSlower,
+            &[("times", zn_i18n::Arg::Text(&t))],
+        )
     }
+}
+
+/// Localized speed sample note shown under engine times in Settings > Citations.
+pub fn speed_sample_note() -> gpui::SharedString {
+    zn_ui_theme::tr(zn_i18n::MsgId::StateCitePreviewSampleNote)
 }
 
 /// Said once under the engine times in the compare-all view. The "How do these differ?" text in

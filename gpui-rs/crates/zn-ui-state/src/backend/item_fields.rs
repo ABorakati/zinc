@@ -366,7 +366,7 @@ impl AppState {
             }
             Err(e) => {
                 self.toast(
-                    "Could not add to the collection",
+                    zn_i18n::t(zn_i18n::MsgId::ToastAddToCollErr).to_string(),
                     Some(e.to_string()),
                     ToastKind::Error,
                     cx,
@@ -394,7 +394,7 @@ impl AppState {
             }
             Err(e) => {
                 self.toast(
-                    "Could not remove from the collection",
+                    zn_i18n::t(zn_i18n::MsgId::ToastRemoveFromCollErr).to_string(),
                     Some(e.to_string()),
                     ToastKind::Error,
                     cx,

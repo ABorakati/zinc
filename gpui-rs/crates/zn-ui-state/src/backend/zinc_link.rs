@@ -206,7 +206,7 @@ fn library_of_view(db: &dyn SqlBackend, view: &LibraryView, group: Option<i64>) 
 /// not open `zinc://` links.
 pub fn copy_view_link_entry(view: LibraryView) -> Option<PopupMenuItem> {
     (!cfg!(target_arch = "wasm32")).then(|| PopupMenuItem::Action {
-        label: "Copy Link".into(),
+        label: zn_ui_theme::tr(zn_i18n::MsgId::ItemMenuCopyLink).to_string(),
         icon: Some("link".into()),
         shortcut: None,
         checked: false,
@@ -228,7 +228,7 @@ impl AppState {
         cx.notify();
         let Some(wanted) = parse_zinc_link(link) else {
             self.toast(
-                "Zinc cannot open this link",
+                zn_i18n::t(zn_i18n::MsgId::ToastCannotOpenLink).to_string(),
                 Some(link.chars().take(200).collect()),
                 ToastKind::Error,
                 cx,
@@ -278,7 +278,7 @@ impl AppState {
         let Some((key, target)) = key.and_then(|key| Some((key.clone(), link_target(self.db(), &key)?)))
         else {
             self.toast(
-                "The item of this link is not in your library",
+                zn_i18n::t(zn_i18n::MsgId::ToastLinkItemNotInLib).to_string(),
                 Some(link.chars().take(200).collect()),
                 ToastKind::Error,
                 cx,
@@ -475,8 +475,8 @@ impl AppState {
         // The file can hold annotations that the library does not know.
         if !matches!(annotation_owner(self.db(), annotation), Ok(Some(owner)) if owner == file) {
             self.toast(
-                "This annotation has no link",
-                Some("It is in the PDF file, but not in your library.".to_owned()),
+                zn_i18n::t(zn_i18n::MsgId::ToastAnnotHasNoLink).to_string(),
+                Some(zn_i18n::t(zn_i18n::MsgId::ToastAnnotNotInLib).to_string().to_owned()),
                 ToastKind::Error,
                 cx,
             );

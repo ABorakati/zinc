@@ -102,6 +102,21 @@ impl CitePreviewSample {
         }
     }
 
+    /// Translated UI label for the Reference Type selector chip.
+    pub fn label_tr(&self) -> gpui::SharedString {
+        use zn_i18n::MsgId;
+        zn_ui_theme::tr(match self {
+            Self::Selected => MsgId::StateCiteSampleSelected,
+            Self::JournalArticle => MsgId::StateCiteSampleArticle,
+            Self::Book => MsgId::StateCiteSampleBook,
+            Self::BookSection => MsgId::StateCiteSampleChapter,
+            Self::Webpage => MsgId::StateCiteSampleWebpage,
+            Self::ConferencePaper => MsgId::StateCiteSampleConference,
+            Self::Thesis => MsgId::StateCiteSampleThesis,
+            Self::AllTypes => MsgId::StateCiteSampleAllTypes,
+        })
+    }
+
     /// Stable lowercase slug used in deterministic GPUI element IDs.
     pub fn id_slug(&self) -> &'static str {
         match self {
@@ -445,10 +460,6 @@ struct CopiedText {
     /// The chosen formatter could not run and another one made the text.
     fallback: bool,
 }
-
-/// Said with a copy when [`CopiedText::fallback`] is set (only citeproc-js has a stand-in).
-const FALLBACK_NOTE: &str = "Zotero's formatter (citeproc-js) could not run, so Zinc's built-in \
-                             formatter (citeproc-rs) was used.";
 
 /// Title of the toast when a citation cannot be made.
 const COPY_FAILED: &str = "Could not format the citation";
@@ -1011,7 +1022,7 @@ impl AppState {
         }
         match progress_toast {
             Some(id) if copied.fallback => {
-                let note = Some(FALLBACK_NOTE.to_owned());
+                let note = Some(zn_i18n::t(zn_i18n::MsgId::StateCiteFallbackNotice).to_string());
                 self.upsert_toast(Some(id), request.toast_title, note, ToastKind::Info, cx);
             }
             Some(id) => self.dismiss_notification(id, cx),
@@ -1022,7 +1033,12 @@ impl AppState {
 
     /// Says that another formatter than the chosen one made the copied or dragged text.
     fn toast_fallback(&mut self, title: impl Into<String>, cx: &mut Context<Self>) {
-        self.toast(title, Some(FALLBACK_NOTE.to_owned()), ToastKind::Info, cx);
+        self.toast(
+            title,
+            Some(zn_i18n::t(zn_i18n::MsgId::StateCiteFallbackNotice).to_string()),
+            ToastKind::Info,
+            cx,
+        );
     }
 }
 

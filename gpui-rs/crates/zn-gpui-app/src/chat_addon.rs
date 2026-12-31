@@ -208,7 +208,12 @@ fn in_background(
             let _ = tx.send(last);
         });
     if let Err(e) = spawned {
-        let message = format!("Could not start the install: {e}");
+        let err_s = e.to_string();
+        let message = zn_ui_theme::tr_args(
+            zn_i18n::MsgId::AppChatAddonInstallStartFailed,
+            &[("err", err_s.as_str())],
+        )
+        .to_string();
         let _ = failed.send(Event::Failed(AddonError::Failed(message)));
     }
     rx
@@ -241,9 +246,13 @@ fn start_once(
     cancel: &AtomicBool,
 ) -> Result<(), AddonError> {
     let did_not_start = |reason: String| {
-        AddonError::Failed(format!(
-            "The add-on did not start, so Zinc removed it again. ({reason})"
-        ))
+        AddonError::Failed(
+            zn_ui_theme::tr_args(
+                zn_i18n::MsgId::AppChatAddonRemovedFailed,
+                &[("reason", reason.as_str())],
+            )
+            .to_string(),
+        )
     };
     std::fs::create_dir_all(&workspace).map_err(|e| did_not_start(e.to_string()))?;
     let mut command = plan.command().clone();
@@ -294,9 +303,14 @@ impl CatalogLoad {
                 let _ = tx.send(res);
             });
         if let Err(e) = spawned {
-            let _ = failed.send(Err(AddonError::Failed(format!(
-                "Could not load the assistant list: {e}"
-            ))));
+            let err_s = e.to_string();
+            let _ = failed.send(Err(AddonError::Failed(
+                zn_ui_theme::tr_args(
+                    zn_i18n::MsgId::AppChatAssistantListFailed,
+                    &[("err", err_s.as_str())],
+                )
+                .to_string(),
+            )));
         }
         Self { cancel, events: rx }
     }

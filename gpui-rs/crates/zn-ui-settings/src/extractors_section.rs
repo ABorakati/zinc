@@ -14,10 +14,13 @@ use gpui::{
     App, Context, Div, Entity, FontWeight, IntoElement, ParentElement, StatefulInteractiveElement,
     Styled, div, px,
 };
+use zn_i18n::MsgId;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_state::ToastKind;
 use zn_ui_state::{AppState, WebExtractorsStatus};
-use zn_ui_theme::{ButtonVariant, ThemeTokens, button, divider, icon, toggle_switch};
+use zn_ui_theme::{
+    ButtonVariant, ThemeTokens, button, divider, icon, toggle_switch, tr, tr_args, tr_plural,
+};
 
 use crate::controls::{BadgeTone, setting_row_block, status_badge};
 use crate::sections::SettingMeta;
@@ -40,7 +43,7 @@ pub(crate) struct TranslatorStatusPresentation {
     pub badge_label: String,
     pub badge_tone: BadgeTone,
     pub summary_line: String,
-    pub primary_button_label: &'static str,
+    pub primary_button_label: gpui::SharedString,
 }
 
 /// Computes user-facing status labels for the optional Zotero site translators card.
@@ -49,39 +52,46 @@ pub(crate) fn translator_status_presentation(
 ) -> TranslatorStatusPresentation {
     if status.sync_busy {
         return TranslatorStatusPresentation {
-            badge_label: "Syncing…".to_owned(),
+            badge_label: tr(MsgId::StatusSyncing).to_string(),
             badge_tone: BadgeTone::Primary,
-            summary_line: "Downloading latest upstream zotero/translators archive…".to_owned(),
-            primary_button_label: "Syncing…",
+            summary_line: tr(MsgId::SettingsExtDownloadingArchive).to_string(),
+            primary_button_label: tr(MsgId::StatusSyncing),
         };
     }
 
     if status.translator_count == 0 {
         return TranslatorStatusPresentation {
-            badge_label: "Not Installed".to_owned(),
+            badge_label: tr(MsgId::FirstRunBadgeNotInstalled).to_string(),
             badge_tone: BadgeTone::Muted,
-            summary_line: "Using Zinc's built-in Rust HTML metadata extractor (Apache-2.0) and any installed WASM extractor plugins.".to_owned(),
-            primary_button_label: "Download Zotero Translators",
+            summary_line: tr(MsgId::SettingsExtBuiltinSummary).to_string(),
+            primary_button_label: tr(MsgId::SettingsExtDownloadTranslators),
         };
     }
 
     let badge_label = if status.web_translator_count > 0 {
-        format!("{} web · {} total", status.web_translator_count, status.translator_count)
+        let web_s = status.web_translator_count.to_string();
+        let total_s = status.translator_count.to_string();
+        tr_args(
+            MsgId::SettingsExtWebAndTotal,
+            &[("web", web_s.as_str()), ("total", total_s.as_str())],
+        )
+        .to_string()
     } else {
-        format!("{} installed", status.translator_count)
+        let count_s = status.translator_count.to_string();
+        tr_args(MsgId::SettingsExtInstalledCount, &[("count", count_s.as_str())]).to_string()
     };
 
     let mut parts = Vec::new();
     if let Some(sha) = status.translator_commit.as_deref().filter(|s| !s.is_empty()) {
         let short: String = sha.chars().take(7).collect();
-        parts.push(format!("Commit {short}"));
+        parts.push(tr_args(MsgId::SettingsExtCommit, &[("short", short.as_str())]).to_string());
     }
     if let Some(ts) = status.translator_fetched_at.as_deref().filter(|s| !s.is_empty()) {
         let date_part = ts.split('T').next().unwrap_or(ts);
-        parts.push(format!("Synced {date_part}"));
+        parts.push(tr_args(MsgId::SettingsExtSyncedDate, &[("date", date_part)]).to_string());
     }
     let summary_line = if parts.is_empty() {
-        "Loaded from local translators folder.".to_owned()
+        tr(MsgId::SettingsExtLoadedLocal).to_string()
     } else {
         parts.join(" · ")
     };
@@ -90,16 +100,16 @@ pub(crate) fn translator_status_presentation(
         badge_label,
         badge_tone: BadgeTone::Success,
         summary_line,
-        primary_button_label: "Update Translators",
+        primary_button_label: tr(MsgId::SettingsExtUpdateTranslators),
     }
 }
 
 /// Short human-readable summary of the active URL capture priority order.
-pub(crate) fn pipeline_order_caption(prefer_site_translators: bool) -> &'static str {
+pub(crate) fn pipeline_order_caption(prefer_site_translators: bool) -> gpui::SharedString {
     if prefer_site_translators {
-        "Order: Installed WASM extractors → Installed Zotero site translators → Built-in Rust HTML extractor (fallback)"
+        tr(MsgId::SettingsExtOrderPreferSite)
     } else {
-        "Order: Installed WASM extractors → Built-in Rust HTML extractor → Optional Zotero site translators (sparse pages)"
+        tr(MsgId::SettingsExtOrderPreferBuiltin)
     }
 }
 
@@ -160,7 +170,7 @@ pub(crate) fn render_wasm_extractors_row(
                 div().flex_none().child(
                     button(
                         "settings-install-wasm-extractor",
-                        "Install Extractor Plugin…",
+                        zn_ui_theme::tr(zn_i18n::MsgId::SettingsInstallExtractorPlugin),
                         Some("plus"),
                         ButtonVariant::Outline,
                         26.,
@@ -201,7 +211,7 @@ pub(crate) fn render_wasm_extractors_row(
                         .text_size(px(11.5 * theme.scale))
                         .text_color(theme.muted_foreground)
                         .child(
-                            "No WASM web-extractor plugins installed yet. Install a .znplugin targeting the data-only plugin-extractor world (for example, youtube-extractor) to add sandboxed site extractors.",
+                            zn_ui_theme::tr(zn_i18n::MsgId::SettingsExtractorsEmptyWasm),
                         ),
                 ),
         );
@@ -209,9 +219,16 @@ pub(crate) fn render_wasm_extractors_row(
         let mut list = div().flex().flex_col().gap(px(6.)).w_full().min_w_0();
         for ext in &status.wasm_extractors {
             let pattern_label = match ext.url_patterns.len() {
-                0 => "All URLs".to_owned(),
-                1 => "1 URL rule".to_owned(),
-                n => format!("{n} URL rules"),
+                0 => tr(MsgId::SettingsExtAllUrls).to_string(),
+                n => {
+                    let n_s = n.to_string();
+                    tr_plural(
+                        MsgId::SettingsExtUrlRulesCount,
+                        n as u64,
+                        &[("n", n_s.as_str())],
+                    )
+                    .to_string()
+                }
             };
             list = list.child(
                 div()
@@ -265,14 +282,17 @@ pub(crate) fn render_wasm_extractors_row(
                             .items_center()
                             .gap(px(6.))
                             .child(status_badge(
-                                format!("Priority {}", ext.default_priority),
+                                {
+                                    let p_s = ext.default_priority.to_string();
+                                    tr_args(MsgId::SettingsExtPriority, &[("n", p_s.as_str())])
+                                },
                                 BadgeTone::Muted,
                                 theme,
                             ))
                             .child(if ext.active {
-                                status_badge("Active", BadgeTone::Success, theme)
+                                status_badge(zn_ui_theme::tr(zn_i18n::MsgId::SettingsStatusActive).as_ref(), BadgeTone::Success, theme)
                             } else {
-                                status_badge("Declared", BadgeTone::Muted, theme)
+                                status_badge(zn_ui_theme::tr(zn_i18n::MsgId::SettingsStatusDeclared).as_ref(), BadgeTone::Muted, theme)
                             }),
                     ),
             );
@@ -280,7 +300,7 @@ pub(crate) fn render_wasm_extractors_row(
         card = card.child(list);
     }
 
-    setting_row_block(meta.label, meta.description, last, card.into_any_element(), theme)
+    setting_row_block(crate::sections::localized_setting_label(meta).as_ref(), crate::sections::localized_setting_description(meta).as_deref(), last, card.into_any_element(), theme)
 }
 
 /// Renders the `plugins.zotero_translators` settings block in Settings > Plugins.
@@ -338,7 +358,7 @@ pub(crate) fn render_zotero_translators_row(
             action_buttons = action_buttons.child(
                 button(
                     "settings-open-translators-dir",
-                    "Open Folder",
+                    zn_ui_theme::tr(zn_i18n::MsgId::SettingsOpenFolder),
                     Some("folder-open"),
                     ButtonVariant::Outline,
                     26.,
@@ -350,7 +370,7 @@ pub(crate) fn render_zotero_translators_row(
                     st_open.update(cx, |s, cx| match res {
                         Ok(_) => {}
                         Err(err) => s.toast(
-                            "Could not open translators folder",
+                            tr(MsgId::SettingsExtCouldNotOpenFolder),
                             Some(err),
                             ToastKind::Error,
                             cx,
@@ -365,7 +385,7 @@ pub(crate) fn render_zotero_translators_row(
             action_buttons = action_buttons.child(
                 button(
                     "settings-remove-zotero-translators",
-                    "Remove",
+                    zn_ui_theme::tr(zn_i18n::MsgId::SecurityRemove),
                     Some("trash-2"),
                     ButtonVariant::Danger,
                     26.,
@@ -381,8 +401,7 @@ pub(crate) fn render_zotero_translators_row(
     #[cfg(target_arch = "wasm32")]
     {
         let _ = (st_sync, sync_busy);
-        action_buttons = action_buttons.child(status_badge(
-            "Desktop only",
+        action_buttons = action_buttons.child(status_badge(zn_ui_theme::tr(zn_i18n::MsgId::SettingsStatusDesktopOnly),
             BadgeTone::Muted,
             theme,
         ));
@@ -392,7 +411,7 @@ pub(crate) fn render_zotero_translators_row(
     action_buttons = action_buttons.child(
         button(
             "settings-browse-zotero-translators",
-            "Browse List",
+            zn_ui_theme::tr(zn_i18n::MsgId::SettingsBrowseList),
             Some("external-link"),
             ButtonVariant::Outline,
             26.,
@@ -429,7 +448,7 @@ pub(crate) fn render_zotero_translators_row(
                             .gap(px(6.))
                             .child(status_badge(pres.badge_label, pres.badge_tone, theme))
                             .child(status_badge(
-                                "Optional · AGPL-3.0 · Not bundled",
+                                zn_ui_theme::tr(zn_i18n::MsgId::SettingsBadgeOptionalAgpl),
                                 BadgeTone::Muted,
                                 theme,
                             )),
@@ -504,7 +523,7 @@ pub(crate) fn render_zotero_translators_row(
                         .min_w_0()
                         .text_size(px(11.5 * theme.scale))
                         .text_color(theme.foreground)
-                        .child(format!("Last sync failed: {err}")),
+                        .child(tr_args(MsgId::SettingsExtLastSyncFailed, &[("err", err)])),
                 ),
         );
     }
@@ -530,7 +549,7 @@ pub(crate) fn render_zotero_translators_row(
                     .text_size(px(11.5 * theme.scale))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.foreground)
-                    .child("Available Zotero translators & how to install"),
+                    .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsAvailableTranslators)),
             )
             .child(
                 div()
@@ -539,7 +558,7 @@ pub(crate) fn render_zotero_translators_row(
                     .text_size(px(11.5 * theme.scale))
                     .text_color(theme.muted_foreground)
                     .child(
-                        "1. One-click sync: click Download Zotero Translators above to fetch the full upstream catalog (700+ web, import, export, and search translators) into Zinc's local translators folder.",
+                        zn_ui_theme::tr(zn_i18n::MsgId::SettingsExtractorsStep1),
                     ),
             )
             .child(
@@ -549,7 +568,7 @@ pub(crate) fn render_zotero_translators_row(
                     .text_size(px(11.5 * theme.scale))
                     .text_color(theme.muted_foreground)
                     .child(
-                        "2. Individual or custom translators: click Browse List (github.com/zotero/translators) to inspect and download specific .js files — or copy them from an existing Zotero profile's translators/ folder — then click Open Folder and drop the .js files in.",
+                        zn_ui_theme::tr(zn_i18n::MsgId::SettingsExtractorsStep2),
                     ),
             ),
     );
@@ -591,7 +610,7 @@ pub(crate) fn render_zotero_translators_row(
                             .text_size(px(12.5 * theme.scale))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
-                            .child("Automatically download Zotero translators on demand (AGPL-3.0, opt-in)"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsAutoDownloadTranslators)),
                     )
                     .child(
                         div()
@@ -600,7 +619,7 @@ pub(crate) fn render_zotero_translators_row(
                             .text_size(px(11.5 * theme.scale))
                             .text_color(theme.muted_foreground)
                             .child(
-                                "When enabled, Zinc downloads upstream zotero/translators automatically if a saved webpage has sparse metadata and keeps them ready for bespoke sites. Off by default; nothing is downloaded without opt-in.",
+                                zn_ui_theme::tr(zn_i18n::MsgId::SettingsExtractorsAutoDesc),
                             ),
                     ),
             )
@@ -644,7 +663,7 @@ pub(crate) fn render_zotero_translators_row(
                             .text_size(px(12.5 * theme.scale))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
-                            .child("Prefer installed Zotero site translators over built-in HTML extractor"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsPreferZoteroTranslators)),
                     )
                     .child(
                         div()
@@ -653,14 +672,14 @@ pub(crate) fn render_zotero_translators_row(
                             .text_size(px(11.5 * theme.scale))
                             .text_color(theme.muted_foreground)
                             .child(
-                                "When off, Zinc's fast built-in Rust extractor handles scholarly pages first and uses installed Zotero translators on sparse/bespoke sites. Turn on for maximum Zotero item-type parity (still behind dedicated WASM plugins, falling back to Rust if a translator declines).",
+                                zn_ui_theme::tr(zn_i18n::MsgId::SettingsExtractorsPreferDesc),
                             ),
                     ),
             )
             .child(div().flex_none().child(prefer_toggle)),
     );
 
-    setting_row_block(meta.label, meta.description, last, card.into_any_element(), theme)
+    setting_row_block(crate::sections::localized_setting_label(meta).as_ref(), crate::sections::localized_setting_description(meta).as_deref(), last, card.into_any_element(), theme)
 }
 
 #[cfg(test)]

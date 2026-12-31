@@ -1922,7 +1922,7 @@ pub fn render_internal_link_card(
                 .gap(px(4.))
                 .child(popover_outline_btn(
                     "reader-link-preview-go",
-                    "Go to",
+                    zn_ui_theme::tr(zn_i18n::MsgId::ReaderCiteGoTo),
                     "corner-down-right",
                     theme,
                     move |window, cx| go_cb(go_action.clone(), window, cx),
@@ -1966,7 +1966,11 @@ pub fn render_internal_link_card(
     if let (true, Some(first)) = (card.has_previous, card.pages.first()) {
         column = column.child(more_row(
             "reader-link-card-show-previous",
-            format!("Show page {}", first.page),
+            zn_ui_theme::tf(
+                zn_i18n::MsgId::ReaderCiteShowPage,
+                &[("page", zn_i18n::Arg::Int(first.page as i64))],
+            )
+            .to_string(),
             "chevron-up",
             true,
         ));
@@ -2026,7 +2030,11 @@ pub fn render_internal_link_card(
     if let (true, Some(last)) = (card.has_next, card.pages.last()) {
         column = column.child(more_row(
             "reader-link-card-show-next",
-            format!("Show page {}", last.page + 2),
+            zn_ui_theme::tf(
+                zn_i18n::MsgId::ReaderCiteShowPage,
+                &[("page", zn_i18n::Arg::Int((last.page + 2) as i64))],
+            )
+            .to_string(),
             "chevron-down",
             false,
         ));
@@ -2139,7 +2147,7 @@ fn render_external_link_card(
                     .gap(px(6.))
                     .child(popover_outline_btn(
                         "reader-external-link-copy",
-                        "Copy",
+                        zn_ui_theme::tr(zn_i18n::MsgId::CommonCopy),
                         "copy",
                         theme,
                         move |window, cx| {
@@ -2148,7 +2156,7 @@ fn render_external_link_card(
                     ))
                     .child(popover_primary_btn(
                         "reader-external-link-open",
-                        "Open",
+                        zn_ui_theme::tr(zn_i18n::MsgId::CommonOpen),
                         "external-link",
                         theme,
                         move |window, cx| {
@@ -2217,7 +2225,10 @@ fn render_citation_card(
                         .text_size(px(11. * theme.scale))
                         .text_color(theme.muted_foreground)
                         .whitespace_nowrap()
-                        .child(format!("p. {}", page_index + 1)),
+                        .child(zn_ui_theme::tf(
+                            zn_i18n::MsgId::ReaderPageAbbr,
+                            &[("page", zn_i18n::Arg::Int((page_index + 1) as i64))],
+                        )),
                 ),
         )
         .child(
@@ -2238,14 +2249,15 @@ fn render_citation_card(
 
     if resolved_refs.is_empty() {
         let fallback_label = if ref_indices.is_empty() {
-            "Reference details are not available for this citation.".to_owned()
+            zn_ui_theme::tr(zn_i18n::MsgId::ReaderCiteNoDetails).to_string()
         } else {
             let joined = ref_indices
                 .iter()
                 .map(|n| format!("[{n}]"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            format!("Reference {joined} could not be matched to an extracted bibliography entry.")
+            zn_ui_theme::tr_args(zn_i18n::MsgId::ReaderCiteUnmatched, &[("refs", joined.as_str())])
+                .to_string()
         };
 
         let mut empty_box = div()
@@ -2269,7 +2281,7 @@ fn render_citation_card(
                     .items_center()
                     .child(popover_outline_btn(
                         "reader-popover-fallback-refs",
-                        "Show in References",
+                        zn_ui_theme::tr(zn_i18n::MsgId::ReaderCiteShowInRefs),
                         "list",
                         theme,
                         move |window, cx| show_cb(PopoverAction::ShowInReferences(first_idx), window, cx),
@@ -2339,13 +2351,17 @@ fn render_ref_entry(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.success_foreground)
                         .whitespace_nowrap()
-                        .child("In library"),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderInLibrary)),
                 ),
         );
     }
 
     let title_text = if r.title.trim().is_empty() {
-        format!("Reference [{}]", r.index)
+        zn_ui_theme::tf(
+            zn_i18n::MsgId::ReaderReferenceIndex,
+            &[("index", zn_i18n::Arg::Int(r.index as i64))],
+        )
+        .to_string()
     } else {
         r.title.clone()
     };
@@ -2421,7 +2437,7 @@ fn render_ref_entry(
         let open_cb = on_action.clone();
         actions = actions.child(popover_primary_btn(
             SharedString::from(format!("reader-popover-open-{row_idx}")),
-            "Open",
+            zn_ui_theme::tr(zn_i18n::MsgId::CommonOpen),
             "library",
             theme,
             move |window, cx| open_cb(PopoverAction::OpenLibraryItem(item_key.clone()), window, cx),
@@ -2431,7 +2447,7 @@ fn render_ref_entry(
         let ref_index = r.index;
         actions = actions.child(popover_primary_btn(
             SharedString::from(format!("reader-popover-add-{row_idx}")),
-            "Add to library",
+            zn_ui_theme::tr(zn_i18n::MsgId::ReaderCiteAddToLibrary),
             "plus",
             theme,
             move |window, cx| {
@@ -2446,8 +2462,11 @@ fn render_ref_entry(
     let goto_cb = on_action.clone();
     let ref_index = r.index;
     let goto_label = match r.bib_page {
-        Some(bib_page) => format!("Go to reference (p. {})", bib_page + 1),
-        None => "Go to reference".to_owned(),
+        Some(bib_page) => zn_ui_theme::tf(
+            zn_i18n::MsgId::ReaderCiteGoToRefPage,
+            &[("page", zn_i18n::Arg::Int((bib_page + 1) as i64))],
+        ),
+        None => zn_ui_theme::tr(zn_i18n::MsgId::ReaderCiteGoToRef),
     };
     actions = actions.child(popover_outline_btn(
         SharedString::from(format!("reader-popover-goto-ref-{row_idx}")),
@@ -2460,7 +2479,7 @@ fn render_ref_entry(
     let show_cb = on_action;
     actions = actions.child(popover_outline_btn(
         SharedString::from(format!("reader-popover-show-refs-{row_idx}")),
-        "Show in References",
+        zn_ui_theme::tr(zn_i18n::MsgId::ReaderCiteShowInRefs),
         "list",
         theme,
         move |window, cx| show_cb(PopoverAction::ShowInReferences(ref_index), window, cx),
@@ -2480,11 +2499,11 @@ fn render_figure_mention_card(
 ) -> Div {
     let is_table = label.to_ascii_lowercase().starts_with("table");
     let badge_icon = if is_table { "table" } else { "image" };
-    let jump_label = if is_table {
-        "Jump to Table"
+    let jump_label = zn_ui_theme::tr(if is_table {
+        zn_i18n::MsgId::ReaderCiteJumpToTable
     } else {
-        "Jump to Figure"
-    };
+        zn_i18n::MsgId::ReaderCiteJumpToFigure
+    });
     let teal = theme.journal;
     let pill = theme.tinted_pill(teal);
 
@@ -2520,7 +2539,13 @@ fn render_figure_mention_card(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(teal)
                         .whitespace_nowrap()
-                        .child(format!("{} · Page {}", label, target_page + 1)),
+                        .child(zn_ui_theme::tf(
+                            zn_i18n::MsgId::ReaderCiteKindPage,
+                            &[
+                                ("kind", zn_i18n::Arg::Text(label)),
+                                ("page", zn_i18n::Arg::Int((target_page + 1) as i64)),
+                            ],
+                        )),
                 ),
         )
         .child(
@@ -2533,7 +2558,14 @@ fn render_figure_mention_card(
         );
 
     let caption_text = if caption.trim().is_empty() {
-        format!("{label} appears on page {}.", target_page + 1)
+        zn_ui_theme::tf(
+            zn_i18n::MsgId::ReaderCiteAppearsOnPage,
+            &[
+                ("label", zn_i18n::Arg::Text(label)),
+                ("page", zn_i18n::Arg::Int((target_page + 1) as i64)),
+            ],
+        )
+        .to_string()
     } else {
         caption.trim().to_owned()
     };
@@ -2654,16 +2686,20 @@ fn render_supplementary_card(
         );
 
     let desc = match target_page {
-        Some(pg) => format!(
-            "Referenced on page {}. Matching {} section found on page {}.",
-            page_index + 1,
-            kind,
-            pg + 1
+        Some(pg) => zn_ui_theme::tf(
+            zn_i18n::MsgId::ReaderCiteSuppFound,
+            &[
+                ("page", zn_i18n::Arg::Int((page_index + 1) as i64)),
+                ("kind", zn_i18n::Arg::Text(kind)),
+                ("target", zn_i18n::Arg::Int((pg + 1) as i64)),
+            ],
         ),
-        None => format!(
-            "Supplementary {} referenced on page {}. Attach supplementary files to this library item to open directly.",
-            kind,
-            page_index + 1
+        None => zn_ui_theme::tf(
+            zn_i18n::MsgId::ReaderCiteSuppMissing,
+            &[
+                ("kind", zn_i18n::Arg::Text(kind)),
+                ("page", zn_i18n::Arg::Int((page_index + 1) as i64)),
+            ],
         ),
     };
 
@@ -2690,7 +2726,10 @@ fn render_supplementary_card(
                 .justify_end()
                 .child(popover_primary_btn(
                     "reader-supp-popover-jump",
-                    format!("Jump to p. {}", pg + 1),
+                    zn_ui_theme::tf(
+                        zn_i18n::MsgId::ReaderCiteJumpToPage,
+                        &[("page", zn_i18n::Arg::Int((pg + 1) as i64))],
+                    ),
                     "corner-down-right",
                     theme,
                     move |window, cx| jump_cb(PopoverAction::JumpToPage(pg), window, cx),
@@ -2744,7 +2783,10 @@ fn render_bib_reverse_jump_card(
                                 .text_size(px(11.5 * theme.scale))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.primary_deep)
-                                .child(format!("Reference [{ref_index}]")),
+                                .child(zn_ui_theme::tf(
+                    zn_i18n::MsgId::ReaderReferenceIndex,
+                    &[("index", zn_i18n::Arg::Int(ref_index as i64))],
+                )),
                         ),
                 )
                 .child(
@@ -2753,11 +2795,13 @@ fn render_bib_reverse_jump_card(
                         .text_color(theme.muted_foreground)
                         .whitespace_nowrap()
                         .child(if sites.is_empty() {
-                            "Not cited in text".to_owned()
-                        } else if sites.len() == 1 {
-                            "Cited 1 time".to_owned()
+                            zn_ui_theme::tr(zn_i18n::MsgId::ReaderCiteNotCited)
                         } else {
-                            format!("Cited {} times", sites.len())
+                            zn_ui_theme::tr_plural(
+                                zn_i18n::MsgId::ReaderCiteCitedTimes,
+                                sites.len() as u64,
+                                &[("count", zn_i18n::Arg::Int(sites.len() as i64))],
+                            )
                         }),
                 ),
         )
@@ -2776,7 +2820,7 @@ fn render_bib_reverse_jump_card(
             div()
                 .text_size(px(12. * theme.scale))
                 .text_color(theme.muted_foreground)
-                .child("No matching in-text citations were detected for this entry."),
+                .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderNoInTextCitations)),
         );
     } else {
         let hover_bg = with_alpha(theme.foreground, 0.05);
@@ -2813,7 +2857,10 @@ fn render_bib_reverse_jump_card(
                             .text_size(px(11.5 * theme.scale))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
-                            .child(format!("Citation {raw}")),
+                            .child(zn_ui_theme::tf(
+                    zn_i18n::MsgId::ReaderCitationRaw,
+                    &[("raw", zn_i18n::Arg::Text(&raw))],
+                )),
                     )
                     .child(
                         div()
@@ -2821,7 +2868,10 @@ fn render_bib_reverse_jump_card(
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.primary)
                             .whitespace_nowrap()
-                            .child(format!("p. {}", pg + 1)),
+                            .child(zn_ui_theme::tf(
+                                zn_i18n::MsgId::ReaderPageAbbr,
+                                &[("page", zn_i18n::Arg::Int((pg + 1) as i64))],
+                            )),
                     ),
             );
         }
@@ -2836,7 +2886,7 @@ fn render_bib_reverse_jump_card(
                 .pt(px(2.))
                 .child(popover_primary_btn(
                     "reader-bib-jump-first",
-                    "Jump to first citation",
+                    zn_ui_theme::tr(zn_i18n::MsgId::ReaderCiteJumpFirst),
                     "corner-down-right",
                     theme,
                     move |window, cx| {

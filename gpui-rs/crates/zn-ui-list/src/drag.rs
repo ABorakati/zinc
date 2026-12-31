@@ -91,12 +91,13 @@ pub(crate) fn build_row_drag_payload(
 }
 
 fn format_drag_label(count: usize, title: Option<&str>) -> String {
+    use zn_i18n::{Arg, MsgId};
     if count > 1 {
-        format!("Dragging {count} items")
+        zn_ui_theme::tp(MsgId::ListDragItems, count as i64, &[("count", Arg::Int(count as i64))]).to_string()
     } else {
         let trimmed = title.unwrap_or("").trim();
         if trimmed.is_empty() {
-            "Dragging 1 item".to_owned()
+            zn_ui_theme::tp(MsgId::ListDragItems, 1, &[("count", Arg::Int(1))]).to_string()
         } else if trimmed.chars().count() > 42 {
             let mut s: String = trimmed.chars().take(41).collect();
             s.push('…');
@@ -150,15 +151,17 @@ impl Render for DragGhostView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.global::<ThemeTokens>();
         let count_line = if self.quick_copy {
-            if self.count == 1 {
-                "Quick Copy 1 item".to_owned()
-            } else {
-                format!("Quick Copy {} items", self.count)
-            }
-        } else if self.count == 1 {
-            "Dragging 1 item".to_owned()
+            zn_ui_theme::tp(
+                zn_i18n::MsgId::ListQuickCopyItems,
+                self.count as i64,
+                &[("count", zn_i18n::Arg::Int(self.count as i64))],
+            )
         } else {
-            format!("Dragging {} items", self.count)
+            zn_ui_theme::tp(
+                zn_i18n::MsgId::ListDragItems,
+                self.count as i64,
+                &[("count", zn_i18n::Arg::Int(self.count as i64))],
+            )
         };
 
         let icon_name = if self.quick_copy {

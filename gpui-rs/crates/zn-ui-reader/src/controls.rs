@@ -1523,7 +1523,7 @@ pub struct PrintCommand {
     pub program: &'static str,
     pub args: Vec<String>,
     /// What the reader tells the person it did.
-    pub description: &'static str,
+    pub description: String,
 }
 
 impl PrintCommand {
@@ -1575,7 +1575,7 @@ pub fn print_command(path: Option<&str>, is_demo: bool) -> Option<PrintCommand> 
                 "-Command".to_owned(),
                 format!("Start-Process -FilePath '{quoted}' -Verb Print"),
             ],
-            description: "Opened the print dialog",
+            description: zn_i18n::t(zn_i18n::MsgId::ReaderPrintOpenedDialog).to_string(),
         })
     }
     #[cfg(target_os = "macos")]
@@ -1583,7 +1583,7 @@ pub fn print_command(path: Option<&str>, is_demo: bool) -> Option<PrintCommand> 
         Some(PrintCommand {
             program: "open",
             args: vec![path.to_owned()],
-            description: "Opened the system viewer for printing",
+            description: zn_i18n::t(zn_i18n::MsgId::ReaderPrintOpenedViewer).to_string(),
         })
     }
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
@@ -1591,7 +1591,7 @@ pub fn print_command(path: Option<&str>, is_demo: bool) -> Option<PrintCommand> 
         Some(PrintCommand {
             program: "xdg-open",
             args: vec![path.to_owned()],
-            description: "Opened the system viewer for printing",
+            description: zn_i18n::t(zn_i18n::MsgId::ReaderPrintOpenedViewer).to_string(),
         })
     }
 }

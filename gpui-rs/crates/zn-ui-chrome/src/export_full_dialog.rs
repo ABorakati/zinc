@@ -142,34 +142,47 @@ pub fn suggested_filename(id: &str) -> String {
 }
 
 /// The dialog's title for its scope.
-pub fn dialog_title(scope: &str) -> &'static str {
+pub fn dialog_title(scope: &str) -> gpui::SharedString {
     if scope_is_selection(scope) {
-        "Export Items"
+        zn_ui_theme::tr(zn_i18n::MsgId::ExportTitleItems)
     } else if scope.starts_with("collection:") || scope.starts_with("collection ") {
-        "Export Collection"
+        zn_ui_theme::tr(zn_i18n::MsgId::ExportTitleCollection)
     } else {
-        "Export Library"
+        zn_ui_theme::tr(zn_i18n::MsgId::ChromeExportTitle)
     }
 }
 
 /// What the dialog says it will export.
 pub fn scope_description(scope: &str) -> String {
     if scope == "library" || scope == "Current library" {
-        return "the whole library".to_owned();
+        return zn_ui_theme::tr(zn_i18n::MsgId::ExportScopeWholeLib).to_string();
     }
     if let Some(rest) = scope.strip_prefix("collection:") {
         let name = rest.split_once(':').map(|(_, name)| name).unwrap_or(rest);
-        return format!("the collection \"{name}\" and its subcollections");
+        return zn_ui_theme::tf(
+            zn_i18n::MsgId::ExportScopeColSubcols,
+            &[("name", zn_i18n::Arg::Text(name))],
+        )
+        .to_string();
     }
     if let Some(rest) = scope.strip_prefix("selected:") {
         let count = rest.parse::<usize>().unwrap_or(0);
-        return format!("{count} selected {}", item_word(count));
+        return zn_ui_theme::tr_plural(
+            zn_i18n::MsgId::ExportScopeSelected,
+            count as u64,
+            &[("count", zn_i18n::Arg::Int(count as i64))],
+        )
+        .to_string();
     }
     if scope.ends_with("selected items") {
         return scope.to_owned();
     }
     if scope.starts_with("collection ") {
-        return format!("{scope} and its subcollections");
+        return zn_ui_theme::tf(
+            zn_i18n::MsgId::ExportScopeAndSubcols,
+            &[("scope", zn_i18n::Arg::Text(scope))],
+        )
+        .to_string();
     }
     scope.to_owned()
 }
@@ -205,6 +218,7 @@ pub fn collection_key_from_scope(scope: &str) -> Option<&str> {
         .and_then(|rest| rest.split_once(':').map(|(key, _)| key))
 }
 
+#[cfg(test)]
 fn item_word(count: usize) -> &'static str {
     if count == 1 { "item" } else { "items" }
 }
@@ -403,7 +417,7 @@ impl ExportFullDialog {
 
     fn option_row(
         id: &'static str,
-        label: &'static str,
+        label: impl Into<gpui::SharedString>,
         checked: bool,
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
@@ -417,7 +431,7 @@ impl ExportFullDialog {
                 div()
                     .text_size(px(12. * theme.scale))
                     .text_color(theme.foreground)
-                    .child(label),
+                    .child(label.into()),
             )
             .child(
                 toggle_switch(id, checked, theme)
@@ -435,7 +449,7 @@ impl Render for ExportFullDialog {
         if offers_notes(&self.format) {
             options = options.child(Self::option_row(
                 "dialog-export-notes",
-                "Include notes",
+                zn_ui_theme::tr(zn_i18n::MsgId::SetRowBbtNotesLbl),
                 self.notes,
                 &theme,
                 cx,
@@ -453,7 +467,7 @@ impl Render for ExportFullDialog {
                     .gap(px(2.))
                     .child(Self::option_row(
                         "dialog-export-files",
-                        "Include attachment files",
+                        zn_ui_theme::tr(zn_i18n::MsgId::ExportOptFiles),
                         self.files,
                         &theme,
                         cx,
@@ -466,14 +480,14 @@ impl Render for ExportFullDialog {
                         div()
                             .text_size(px(11. * theme.scale))
                             .text_color(theme.muted_foreground)
-                            .child("Files go into files/1, files/2… next to the .rdf file."),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeExportRdfFilesHint)),
                     ),
             );
         }
         if offers_ascii(&self.format) {
             options = options.child(Self::option_row(
                 "dialog-export-ascii",
-                "Write non-ASCII as LaTeX",
+                zn_ui_theme::tr(zn_i18n::MsgId::ExportOptAscii),
                 self.ascii,
                 &theme,
                 cx,
@@ -500,9 +514,9 @@ impl Render for ExportFullDialog {
                 div()
                     .text_size(px(12. * theme.scale))
                     .text_color(theme.muted_foreground)
-                    .child(format!(
-                        "Save {} as a file. You choose the folder next.",
-                        scope_description(&self.scope)
+                    .child(zn_ui_theme::tf(
+                        zn_i18n::MsgId::ExportSaveDesc,
+                        &[("scope", zn_i18n::Arg::Text(&scope_description(&self.scope)))],
                     )),
             )
             .child(
@@ -515,7 +529,7 @@ impl Render for ExportFullDialog {
                             .text_size(px(11.5 * theme.scale))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.muted_foreground)
-                            .child("Format"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeFormat)),
                     )
                     .child(pills),
             )
@@ -531,7 +545,7 @@ impl Render for ExportFullDialog {
                             .text_size(px(11.5 * theme.scale))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.muted_foreground)
-                            .child("Destination path"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeDestinationPath)),
                     )
                     .child(
                         div()
@@ -543,7 +557,7 @@ impl Render for ExportFullDialog {
                             .child(
                                 button(
                                     "dialog-export-browse",
-                                    "Browse…",
+                                    zn_ui_theme::tr(zn_i18n::MsgId::ChromeBrowseEllipsis),
                                     Some("folder-open"),
                                     ButtonVariant::Outline,
                                     30.,
@@ -563,7 +577,7 @@ impl Render for ExportFullDialog {
                     .child(
                         button(
                             "dialog-export-cancel",
-                            "Cancel",
+                            zn_ui_theme::tr(zn_i18n::MsgId::CommonCancel),
                             None,
                             ButtonVariant::Outline,
                             30.,
@@ -574,7 +588,7 @@ impl Render for ExportFullDialog {
                     .child(
                         button(
                             "dialog-export-submit",
-                            "Export",
+                            zn_ui_theme::tr(zn_i18n::MsgId::DialogExportTitle),
                             Some("download"),
                             ButtonVariant::Primary,
                             30.,

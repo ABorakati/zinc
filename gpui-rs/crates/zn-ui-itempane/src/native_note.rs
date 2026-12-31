@@ -156,8 +156,8 @@ impl ItemPaneView {
             self.fill_note_input(&key, &html, cx);
             self.state.update(cx, |s, cx| {
                 s.toast(
-                    "Opened as text",
-                    Some("This note has content the rich editor cannot show yet.".to_owned()),
+                    zn_ui_theme::tr(zn_i18n::MsgId::NoteToastOpenedAsText),
+                    Some(zn_ui_theme::tr(zn_i18n::MsgId::NoteToastRichCannotShow).to_string()),
                     ToastKind::Info,
                     cx,
                 );
@@ -236,7 +236,7 @@ impl ItemPaneView {
                     };
                     self.state.update(cx, |s, _| {
                         s.undo_stack.push(
-                            "Edit note",
+                            zn_ui_theme::tr(zn_i18n::MsgId::NoteBtnEditNote).to_string(),
                             UndoAction::ItemFieldEdits {
                                 changes: vec![change],
                             },

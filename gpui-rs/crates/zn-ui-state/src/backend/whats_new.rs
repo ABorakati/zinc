@@ -240,7 +240,7 @@ pub fn parse_changelog_releases(md: &str, max_releases: usize) -> Vec<ReleaseNot
                 .or_else(|| trimmed.strip_prefix("* "))
         {
             let group = current_group.get_or_insert_with(|| ReleaseNoteGroup {
-                heading: "Highlights".to_owned(),
+                heading: zn_i18n::t(zn_i18n::MsgId::StateWhatsNewHighlights).to_string(),
                 items: Vec::new(),
             });
             let item = parse_bullet_item(rest);

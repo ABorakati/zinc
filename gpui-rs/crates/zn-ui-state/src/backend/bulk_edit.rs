@@ -64,55 +64,104 @@ impl AppState {
             return;
         }
         let n = keys.len();
+        let n_i64 = n as i64;
         let (title, body, label) = match &action {
             BulkEdit::AddTag(tag) => (
-                format!("Add tag \"{tag}\" to {n} items?"),
-                "This will add the tag to every selected item.".to_owned(),
-                "Add Tag",
+                zn_i18n::tf(
+                    zn_i18n::MsgId::BulkConfirmAddTagTitle,
+                    &[
+                        ("tag", zn_i18n::Arg::Text(tag)),
+                        ("count", zn_i18n::Arg::Int(n_i64)),
+                    ],
+                ),
+                zn_i18n::t(zn_i18n::MsgId::BulkConfirmAddTagBody).to_string(),
+                zn_i18n::t(zn_i18n::MsgId::BulkConfirmAddTagBtn).to_string(),
             ),
             BulkEdit::RemoveTag(tag) => (
-                format!("Remove tag \"{tag}\" from {n} items?"),
-                "This will remove the tag from all selected items that have it.".to_owned(),
-                "Remove Tag",
+                zn_i18n::tf(
+                    zn_i18n::MsgId::BulkConfirmRemoveTagTitle,
+                    &[
+                        ("tag", zn_i18n::Arg::Text(tag)),
+                        ("count", zn_i18n::Arg::Int(n_i64)),
+                    ],
+                ),
+                zn_i18n::t(zn_i18n::MsgId::BulkConfirmRemoveTagBody).to_string(),
+                zn_i18n::t(zn_i18n::MsgId::BulkConfirmRemoveTagBtn).to_string(),
             ),
             BulkEdit::AddToCollection(_) => (
-                format!("Add {n} items to this collection?"),
-                "This will link all selected items to this collection.".to_owned(),
-                "Add to Collection",
+                zn_i18n::tf(
+                    zn_i18n::MsgId::BulkConfirmAddColTitle,
+                    &[("count", zn_i18n::Arg::Int(n_i64))],
+                ),
+                zn_i18n::t(zn_i18n::MsgId::BulkConfirmAddColBody).to_string(),
+                zn_i18n::t(zn_i18n::MsgId::BulkConfirmAddColBtn).to_string(),
             ),
             BulkEdit::RemoveFromCollection(_) => (
-                format!("Remove {n} items from this collection?"),
-                "The items will remain in your library.".to_owned(),
-                "Remove",
+                zn_i18n::tf(
+                    zn_i18n::MsgId::BulkConfirmRemoveColTitle,
+                    &[("count", zn_i18n::Arg::Int(n_i64))],
+                ),
+                zn_i18n::t(zn_i18n::MsgId::BulkConfirmRemoveColBody).to_string(),
+                zn_i18n::t(zn_i18n::MsgId::SecurityRemove).to_string(),
             ),
             BulkEdit::SetField { field, value } => {
                 let field_label = bulk_field_label(field);
                 if value.trim().is_empty() {
                     (
-                        format!("Clear {field_label} on {n} items?"),
-                        format!("This will clear \"{field_label}\" on every selected item that has this field."),
-                        "Clear Field",
+                        zn_i18n::tf(
+                            zn_i18n::MsgId::BulkConfirmClearFieldTitle,
+                            &[
+                                ("field", zn_i18n::Arg::Text(field_label)),
+                                ("count", zn_i18n::Arg::Int(n_i64)),
+                            ],
+                        ),
+                        zn_i18n::tf(
+                            zn_i18n::MsgId::BulkConfirmClearFieldBody,
+                            &[("field", zn_i18n::Arg::Text(field_label))],
+                        ),
+                        zn_i18n::t(zn_i18n::MsgId::BulkConfirmClearFieldBtn).to_string(),
                     )
                 } else {
                     (
-                        format!("Set {field_label} on {n} items?"),
-                        format!("This will update \"{field_label}\" on every selected item that has this field."),
-                        "Set Field",
+                        zn_i18n::tf(
+                            zn_i18n::MsgId::BulkConfirmSetFieldTitle,
+                            &[
+                                ("field", zn_i18n::Arg::Text(field_label)),
+                                ("count", zn_i18n::Arg::Int(n_i64)),
+                            ],
+                        ),
+                        zn_i18n::tf(
+                            zn_i18n::MsgId::BulkConfirmSetFieldBody,
+                            &[("field", zn_i18n::Arg::Text(field_label))],
+                        ),
+                        zn_i18n::t(zn_i18n::MsgId::BulkConfirmSetFieldBtn).to_string(),
                     )
                 }
             }
             BulkEdit::ClearField { field } => {
                 let field_label = bulk_field_label(field);
                 (
-                    format!("Clear {field_label} on {n} items?"),
-                    format!("This will clear \"{field_label}\" on every selected item that has this field."),
-                    "Clear Field",
+                    zn_i18n::tf(
+                        zn_i18n::MsgId::BulkConfirmClearFieldTitle,
+                        &[
+                            ("field", zn_i18n::Arg::Text(field_label)),
+                            ("count", zn_i18n::Arg::Int(n_i64)),
+                        ],
+                    ),
+                    zn_i18n::tf(
+                        zn_i18n::MsgId::BulkConfirmClearFieldBody,
+                        &[("field", zn_i18n::Arg::Text(field_label))],
+                    ),
+                    zn_i18n::t(zn_i18n::MsgId::BulkConfirmClearFieldBtn).to_string(),
                 )
             }
             BulkEdit::MoveToTrash => (
-                format!("Move {n} items to Trash?"),
-                "Items in Trash can be restored or deleted permanently.".to_owned(),
-                "Move to Trash",
+                zn_i18n::tf(
+                    zn_i18n::MsgId::BulkConfirmMoveTrashTitle,
+                    &[("count", zn_i18n::Arg::Int(n_i64))],
+                ),
+                zn_i18n::t(zn_i18n::MsgId::BulkConfirmMoveTrashBody).to_string(),
+                zn_i18n::t(zn_i18n::MsgId::ItemMenuMoveToTrash).to_string(),
             ),
         };
         let confirm = matches!(action, BulkEdit::MoveToTrash) || n > CONFIRM_OVER;
@@ -123,7 +172,7 @@ impl AppState {
         self.open_dialog = Some(ActiveDialog::ConfirmBulkEdit {
             title,
             body,
-            label: label.to_owned(),
+            label,
             keys,
             action,
         });
@@ -156,7 +205,7 @@ impl AppState {
             Ok(removed) => removed,
             Err(err) => {
                 self.toast(
-                    "Could not remove the tag from the selected items",
+                    zn_i18n::t(zn_i18n::MsgId::ToastRemoveTagSelectedErr).to_string(),
                     Some(err.to_string()),
                     ToastKind::Error,
                     cx,
@@ -179,7 +228,7 @@ impl AppState {
             self.reload_after_write(cx);
         }
         self.toast(
-            format!("Removed tag \"{tag}\" from {count} item(s)"),
+            zn_i18n::tf(zn_i18n::MsgId::ToastRemovedTagFromItems, &[("tag", zn_i18n::Arg::Text(tag)), ("count", zn_i18n::Arg::Int(count as i64))]),
             None,
             ToastKind::Success,
             cx,
@@ -227,8 +276,8 @@ impl AppState {
         });
         if result.is_err() {
             self.toast(
-                format!("Could not update \"{label}\""),
-                Some("Nothing was changed. Check that the library can be edited and try again.".to_owned()),
+                zn_i18n::tf(zn_i18n::MsgId::ToastCouldNotUpdateField, &[("label", zn_i18n::Arg::Text(&label))]),
+                Some(zn_i18n::t(zn_i18n::MsgId::ToastNothingChangedEditable).to_string().to_owned()),
                 ToastKind::Error,
                 cx,
             );
@@ -412,8 +461,8 @@ impl AppState {
 
         if result.is_err() {
             self.toast(
-                format!("Could not update \"{label}\""),
-                Some("Nothing was changed. Check that the library can be edited and try again.".to_owned()),
+                zn_i18n::tf(zn_i18n::MsgId::ToastCouldNotUpdateField, &[("label", zn_i18n::Arg::Text(&label))]),
+                Some(zn_i18n::t(zn_i18n::MsgId::ToastNothingChangedEditable).to_string().to_owned()),
                 ToastKind::Error,
                 cx,
             );

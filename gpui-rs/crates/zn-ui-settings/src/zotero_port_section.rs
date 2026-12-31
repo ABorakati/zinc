@@ -12,8 +12,9 @@ use gpui::{
 use zn_engine_ctl::zotero_compat::on_demand::EngineStart;
 use zn_engine_ctl::zotero_compat::{BackgroundServiceMode, ZoteroPortState};
 use zn_engine_ctl::{DEFAULT_CONNECTOR_PORT, DEFAULT_WORD_PROCESSOR_PORT};
+use zn_i18n::MsgId;
 use zn_ui_state::{AppState, ServiceStatus};
-use zn_ui_theme::{ButtonVariant, ThemeTokens, button, divider, icon, toggle_switch};
+use zn_ui_theme::{ButtonVariant, ThemeTokens, button, divider, icon, toggle_switch, tr, tr_args};
 
 use crate::controls::{BadgeTone, segmented, setting_row_block, status_badge};
 use crate::sections::SettingMeta;
@@ -32,11 +33,11 @@ pub(crate) enum ZoteroPortKind {
 }
 
 /// Visual status badge and optional busy-port guidance for a Zotero port row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PortStatusPresentation {
-    pub badge_label: &'static str,
+    pub badge_label: SharedString,
     pub badge_tone: BadgeTone,
-    pub busy_note: Option<&'static str>,
+    pub busy_note: Option<SharedString>,
 }
 
 /// Map a port kind and live [`ZoteroPortState`] to its badge label, tone, and optional busy note.
@@ -46,46 +47,42 @@ pub(crate) fn port_status_presentation(
 ) -> PortStatusPresentation {
     match (kind, state) {
         (ZoteroPortKind::Http, ZoteroPortState::Active) => PortStatusPresentation {
-            badge_label: "Active on :23119",
+            badge_label: tr_args(MsgId::SettingsPortActiveOn, &[("port", "23119")]),
             badge_tone: BadgeTone::Success,
             busy_note: None,
         },
         (ZoteroPortKind::Http, ZoteroPortState::BusyByOther) => PortStatusPresentation {
-            badge_label: "Port 23119 busy",
+            badge_label: tr_args(MsgId::SettingsPortBusyBadge, &[("port", "23119")]),
             badge_tone: BadgeTone::Warning,
-            busy_note: Some(
-                "Zotero (or another app) is currently using port 23119. Zinc will take over automatically once it closes.",
-            ),
+            busy_note: Some(tr(MsgId::SettingsPort23119BusyHint)),
         },
         (ZoteroPortKind::Http, ZoteroPortState::Disabled) => PortStatusPresentation {
-            badge_label: "Off",
+            badge_label: tr(MsgId::CommonOff),
             badge_tone: BadgeTone::Muted,
             busy_note: None,
         },
         (ZoteroPortKind::Http, ZoteroPortState::Offline) => PortStatusPresentation {
-            badge_label: "Starting…",
+            badge_label: tr(MsgId::DocScanStarting),
             badge_tone: BadgeTone::Muted,
             busy_note: None,
         },
         (ZoteroPortKind::WordProcessor, ZoteroPortState::Active) => PortStatusPresentation {
-            badge_label: "Active on :23116",
+            badge_label: tr(MsgId::FirstRunLoActive),
             badge_tone: BadgeTone::Success,
             busy_note: None,
         },
         (ZoteroPortKind::WordProcessor, ZoteroPortState::BusyByOther) => PortStatusPresentation {
-            badge_label: "Port 23116 busy",
+            badge_label: tr_args(MsgId::SettingsPortBusyBadge, &[("port", "23116")]),
             badge_tone: BadgeTone::Warning,
-            busy_note: Some(
-                "Zotero is holding port 23116. Close Zotero so LibreOffice and WordCraft can connect to Zinc.",
-            ),
+            busy_note: Some(tr(MsgId::SettingsPort23116BusyHint)),
         },
         (ZoteroPortKind::WordProcessor, ZoteroPortState::Disabled) => PortStatusPresentation {
-            badge_label: "Off",
+            badge_label: tr(MsgId::CommonOff),
             badge_tone: BadgeTone::Muted,
             busy_note: None,
         },
         (ZoteroPortKind::WordProcessor, ZoteroPortState::Offline) => PortStatusPresentation {
-            badge_label: "Starting…",
+            badge_label: tr(MsgId::DocScanStarting),
             badge_tone: BadgeTone::Muted,
             busy_note: None,
         },
@@ -99,27 +96,19 @@ pub(crate) fn background_mode_description(
     mode: BackgroundServiceMode,
     engine: EngineStart,
     watching: bool,
-) -> &'static str {
+) -> SharedString {
     match mode {
         BackgroundServiceMode::Off => match engine {
             // On macOS closing the window leaves the app itself running.
             EngineStart::Off | EngineStart::OnRequest if watching && !cfg!(target_os = "macos") => {
-                "Closes Zinc, but its engine keeps running without a window, to keep your watched documents and note folders up to date."
+                tr(MsgId::SettingsPortCloseEngineWatched)
             }
-            EngineStart::Off => "Stops Zinc and its local Zotero ports when you close the window.",
-            EngineStart::OnRequest => {
-                "Stops Zinc when you close the window. Apps can still start its citation engine, because the setting below is on."
-            }
-            EngineStart::AtLogin => {
-                "Closes Zinc, but its citation engine keeps running without a window and keeps the local Zotero ports, because the setting below is on."
-            }
+            EngineStart::Off => tr(MsgId::SettingsPortCloseStopsAll),
+            EngineStart::OnRequest => tr(MsgId::SettingsPortCloseStopsOnDemand),
+            EngineStart::AtLogin => tr(MsgId::SettingsPortCloseKeepsEngine),
         },
-        BackgroundServiceMode::HeadlessDaemon => {
-            "Closes the window and keeps a tiny headless service running so Zotero plugins keep working."
-        }
-        BackgroundServiceMode::SystemTray => {
-            "Keeps Zinc tucked in your system tray for instant reopening and interactive citation pickers."
-        }
+        BackgroundServiceMode::HeadlessDaemon => tr(MsgId::SettingsPortCloseHeadless),
+        BackgroundServiceMode::SystemTray => tr(MsgId::SettingsPortCloseTray),
     }
 }
 
@@ -131,84 +120,86 @@ pub(crate) fn engine_on_demand_description(
     watching: bool,
 ) -> String {
     let mut text = match start {
-        EngineStart::AtLogin => {
-            "Cite from Word, LibreOffice, WordCraft and your browser while Zinc is closed. This \
-             computer cannot start the engine on request, so it starts when you sign in and keeps \
-             running, also after you close Zinc with \u{201c}Quit completely\u{201d}."
-        }
+        EngineStart::AtLogin => tr(MsgId::SettingsPortEngineAtLoginDesc).to_string(),
         EngineStart::Off | EngineStart::OnRequest => {
-            "Cite from Word, LibreOffice, WordCraft and your browser while Zinc is closed. The \
-             engine starts when one of them asks for it and stops after 15 minutes without use."
+            tr(MsgId::SettingsPortEngineOnRequestDesc).to_string()
         }
-    }
-    .to_owned();
+    };
     if watching && start != EngineStart::AtLogin {
-        text.push_str(
-            " It also starts when you sign in and keeps running while documents or note folders \
-             are watched.",
-        );
+        text.push_str(tr(MsgId::SettingsPortEngineWatchingExtra).as_ref());
     }
     if zotero_here {
-        text.push_str(
-            " Zotero is on this computer and uses the same connections: while this is on, its \
-             own browser and word-processor plugins reach Zinc instead.",
-        );
+        text.push_str(tr(MsgId::SettingsPortEngineZoteroExtra).as_ref());
     }
     text
 }
 
 /// Live LibreOffice & WordCraft status badge for the `integrations.word` row.
-pub(crate) fn word_processor_integration_badge(state: ZoteroPortState) -> (&'static str, BadgeTone) {
+pub(crate) fn word_processor_integration_badge(state: ZoteroPortState) -> (SharedString, BadgeTone) {
     match state {
-        ZoteroPortState::Active => ("LibreOffice & WordCraft Ready", BadgeTone::Success),
-        ZoteroPortState::BusyByOther => ("Port 23116 Busy", BadgeTone::Warning),
-        ZoteroPortState::Disabled => ("Port 23116 Off", BadgeTone::Muted),
-        ZoteroPortState::Offline => ("Port 23116 Starting…", BadgeTone::Muted),
+        ZoteroPortState::Active => (tr(MsgId::SettingsPortWordReady), BadgeTone::Success),
+        ZoteroPortState::BusyByOther => (tr(MsgId::SettingsPort23116BusyCap), BadgeTone::Warning),
+        ZoteroPortState::Disabled => (tr(MsgId::SettingsPort23116Off), BadgeTone::Muted),
+        ZoteroPortState::Offline => (tr(MsgId::SettingsPort23116Starting), BadgeTone::Muted),
     }
 }
 
 /// Summary `(description, badge_label, badge_tone)` for the Browser Connector row in
 /// Settings > Integrations > Integration status.
 pub(crate) fn connector_service_row_summary(svc: &ServiceStatus) -> (String, String, BadgeTone) {
+    let default_s = DEFAULT_CONNECTOR_PORT.to_string();
     if svc.connector_running && svc.connector_port > 0 {
+        let port_s = svc.connector_port.to_string();
         if svc.connector_port == DEFAULT_CONNECTOR_PORT {
             (
-                format!("Listening on 127.0.0.1:{DEFAULT_CONNECTOR_PORT} (Zotero port)"),
-                format!("Active on :{DEFAULT_CONNECTOR_PORT}"),
+                tr_args(
+                    MsgId::SettingsPortListeningZotero,
+                    &[("port", default_s.as_str())],
+                )
+                .to_string(),
+                tr_args(MsgId::SettingsPortActiveOn, &[("port", default_s.as_str())]).to_string(),
                 BadgeTone::Success,
             )
         } else if svc.zotero_port_state == ZoteroPortState::BusyByOther {
             (
-                format!(
-                    "Port {DEFAULT_CONNECTOR_PORT} busy — using fallback port :{}",
-                    svc.connector_port
-                ),
-                format!("Fallback :{}", svc.connector_port),
+                tr_args(
+                    MsgId::SettingsPortBusyFallback,
+                    &[
+                        ("default_port", default_s.as_str()),
+                        ("port", port_s.as_str()),
+                    ],
+                )
+                .to_string(),
+                tr_args(MsgId::SettingsPortFallbackBadge, &[("port", port_s.as_str())]).to_string(),
                 BadgeTone::Warning,
             )
         } else {
             (
-                format!("Listening on 127.0.0.1:{}", svc.connector_port),
-                format!("Active on :{}", svc.connector_port),
+                tr_args(MsgId::SettingsPortListeningAddr, &[("port", port_s.as_str())]).to_string(),
+                tr_args(MsgId::SettingsPortActiveOn, &[("port", port_s.as_str())]).to_string(),
                 BadgeTone::Success,
             )
         }
     } else if svc.connector_running {
         (
-            "Local service active".to_owned(),
-            "Connected".to_owned(),
+            tr(MsgId::SettingsPortLocalActive).to_string(),
+            tr(MsgId::ChatStatusConnected).to_string(),
             BadgeTone::Success,
         )
     } else if svc.zotero_port_state == ZoteroPortState::Disabled {
         (
-            format!("Zotero HTTP port ({DEFAULT_CONNECTOR_PORT}) is turned off"),
-            "Off".to_owned(),
+            tr_args(
+                MsgId::SettingsPortZoteroHttpOff,
+                &[("port", default_s.as_str())],
+            )
+            .to_string(),
+            tr(MsgId::CommonOff).to_string(),
             BadgeTone::Muted,
         )
     } else {
         (
-            "Local service paused".to_owned(),
-            "Offline".to_owned(),
+            tr(MsgId::SettingsPortLocalPaused).to_string(),
+            tr(MsgId::StatusOffline).to_string(),
             BadgeTone::Muted,
         )
     }
@@ -219,6 +210,7 @@ pub(crate) fn connector_service_row_summary(svc: &ServiceStatus) -> (String, Str
 pub(crate) fn word_processor_service_row_summary(
     svc: &ServiceStatus,
 ) -> (String, String, BadgeTone) {
+    let default_s = DEFAULT_WORD_PROCESSOR_PORT.to_string();
     match svc.word_processor_port_state {
         ZoteroPortState::Active => {
             let port = if svc.word_processor_port > 0 {
@@ -226,9 +218,10 @@ pub(crate) fn word_processor_service_row_summary(
             } else {
                 DEFAULT_WORD_PROCESSOR_PORT
             };
+            let port_s = port.to_string();
             (
-                format!("Listening on 127.0.0.1:{port} for LibreOffice and WordCraft"),
-                format!("Active on :{port}"),
+                tr_args(MsgId::SettingsPortListeningWord, &[("port", port_s.as_str())]).to_string(),
+                tr_args(MsgId::SettingsPortActiveOn, &[("port", port_s.as_str())]).to_string(),
                 BadgeTone::Success,
             )
         }
@@ -236,38 +229,47 @@ pub(crate) fn word_processor_service_row_summary(
             let desc = if svc.word_processor_port > 0
                 && svc.word_processor_port != DEFAULT_WORD_PROCESSOR_PORT
             {
-                format!(
-                    "Port {DEFAULT_WORD_PROCESSOR_PORT} busy — using fallback port :{}",
-                    svc.word_processor_port
+                let port_s = svc.word_processor_port.to_string();
+                tr_args(
+                    MsgId::SettingsPortBusyFallback,
+                    &[
+                        ("default_port", default_s.as_str()),
+                        ("port", port_s.as_str()),
+                    ],
                 )
+                .to_string()
             } else {
-                format!("Port {DEFAULT_WORD_PROCESSOR_PORT} is currently in use by another app")
+                tr_args(
+                    MsgId::SettingsPortInUseOther,
+                    &[("port", default_s.as_str())],
+                )
+                .to_string()
             };
             (
                 desc,
-                format!("Port {DEFAULT_WORD_PROCESSOR_PORT} busy"),
+                tr_args(MsgId::SettingsPortBusyBadge, &[("port", default_s.as_str())]).to_string(),
                 BadgeTone::Warning,
             )
         }
         ZoteroPortState::Disabled => (
-            format!("Word processor port ({DEFAULT_WORD_PROCESSOR_PORT}) is turned off"),
-            "Off".to_owned(),
+            tr_args(MsgId::SettingsPortWordOff, &[("port", default_s.as_str())]).to_string(),
+            tr(MsgId::CommonOff).to_string(),
             BadgeTone::Muted,
         ),
         ZoteroPortState::Offline => (
-            "Starting local service for LibreOffice and WordCraft".to_owned(),
-            "Starting…".to_owned(),
+            tr(MsgId::SettingsPortStartingWord).to_string(),
+            tr(MsgId::DocScanStarting).to_string(),
             BadgeTone::Muted,
         ),
     }
 }
 
 fn render_port_status_row(
-    title: &'static str,
-    subtitle: &'static str,
-    badge_label: &'static str,
+    title: impl Into<SharedString>,
+    subtitle: impl Into<SharedString>,
+    badge_label: impl Into<SharedString>,
     badge_tone: BadgeTone,
-    busy_note: Option<&'static str>,
+    busy_note: Option<SharedString>,
     theme: &ThemeTokens,
 ) -> Div {
     let mut row = div()
@@ -301,16 +303,16 @@ fn render_port_status_row(
                                 .text_size(px(12.5 * theme.scale))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.foreground)
-                                .child(title),
+                                .child(title.into()),
                         )
                         .child(
                             div()
                                 .text_size(px(11.5 * theme.scale))
                                 .text_color(theme.muted_foreground)
-                                .child(subtitle),
+                                .child(subtitle.into()),
                         ),
                 )
-                .child(status_badge(badge_label, badge_tone, theme)),
+                .child(status_badge(badge_label.into(), badge_tone, theme)),
         );
 
     if let Some(note) = busy_note {
@@ -345,7 +347,7 @@ fn render_port_status_row(
 }
 
 fn render_toggle_row(
-    label: &'static str,
+    label: impl Into<SharedString>,
     description: impl Into<SharedString>,
     control: impl IntoElement,
     theme: &ThemeTokens,
@@ -371,7 +373,7 @@ fn render_toggle_row(
                         .text_size(px(12.5 * theme.scale))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
-                        .child(label),
+                        .child(label.into()),
                 )
                 .child(
                     div()
@@ -491,7 +493,7 @@ pub(crate) fn render_zotero_port_row(
 ) -> Div {
     let http_pres = if cfg!(target_arch = "wasm32") {
         PortStatusPresentation {
-            badge_label: "Desktop only",
+            badge_label: tr(MsgId::SettingsStatusDesktopOnly),
             badge_tone: BadgeTone::Muted,
             busy_note: None,
         }
@@ -500,7 +502,7 @@ pub(crate) fn render_zotero_port_row(
     };
     let wp_pres = if cfg!(target_arch = "wasm32") {
         PortStatusPresentation {
-            badge_label: "Desktop only",
+            badge_label: tr(MsgId::SettingsStatusDesktopOnly),
             badge_tone: BadgeTone::Muted,
             busy_note: None,
         }
@@ -537,14 +539,14 @@ pub(crate) fn render_zotero_port_row(
                                 .text_size(px(12.5 * theme.scale))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.foreground)
-                                .child("Live Zotero Port Status"),
+                                .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsZoteroPortLiveStatus)),
                         )
                         .child(
                             div()
                                 .text_size(px(11.5 * theme.scale))
                                 .text_color(theme.muted_foreground)
                                 .child(
-                                    "Drop-in local ports for Zotero 10 browser connectors, plugins, and word processors.",
+                                    zn_ui_theme::tr(zn_i18n::MsgId::SettingsZoteroPortDesc),
                                 ),
                         ),
                 ),
@@ -556,16 +558,16 @@ pub(crate) fn render_zotero_port_row(
                 .gap(px(6.))
                 .w_full()
                 .child(render_port_status_row(
-                    "Zotero HTTP Port (23119)",
-                    "Connector, Better BibTeX & Local API",
+                    tr(MsgId::SettingsPortZoteroHttpTitle),
+                    tr(MsgId::SettingsPortZoteroHttpSub),
                     http_pres.badge_label,
                     http_pres.badge_tone,
                     http_pres.busy_note,
                     theme,
                 ))
                 .child(render_port_status_row(
-                    "Word Processor Port (23116)",
-                    "LibreOffice & WordCraft",
+                    tr(MsgId::SettingsPortWordTitle),
+                    tr(MsgId::SettingsPortWordSub),
                     wp_pres.badge_label,
                     wp_pres.badge_tone,
                     wp_pres.busy_note,
@@ -593,7 +595,7 @@ pub(crate) fn render_zotero_port_row(
                         .line_height(px(16. * theme.scale))
                         .text_color(theme.muted_foreground)
                         .child(
-                            "Local Zotero ports and background service are available in the Zinc desktop app.",
+                            zn_ui_theme::tr(zn_i18n::MsgId::SettingsZoteroPortDesktopOnly),
                         ),
                 ),
         );
@@ -630,7 +632,7 @@ pub(crate) fn render_zotero_port_row(
 
         let mut local_api_block = div().flex().flex_col().gap(px(6.)).w_full().child(
             render_toggle_row(
-                "Enable Zotero 10 Local API (/api/users/0)",
+                tr(MsgId::SettingsPortEnableLocalApi),
                 "Let programs on this computer, such as Obsidian plugins, Raycast and pyzotero, read your library on port 23119. A program that wants to change it has to ask you first.",
                 local_api_toggle,
                 theme,
@@ -664,7 +666,7 @@ pub(crate) fn render_zotero_port_row(
                     .child(
                         button(
                             "settings-zotero-local-api-copy",
-                            "Copy URL",
+                            zn_ui_theme::tr(zn_i18n::MsgId::SettingsMcpCopyUrl),
                             Some("copy"),
                             ButtonVariant::Outline,
                             24.,
@@ -694,13 +696,16 @@ pub(crate) fn render_zotero_port_row(
         });
 
         let st_bg = state.clone();
+        let lbl_quit = tr(MsgId::SettingsPortQuitCompletely);
+        let lbl_daemon = tr(MsgId::SettingsPortBackgroundDaemon);
+        let lbl_tray = tr(MsgId::SettingsPortSystemTray);
         let bg_mode_control = segmented(
             "settings-zotero-background-mode",
             compat.background_mode,
             &[
-                (BackgroundServiceMode::Off, "Quit completely"),
-                (BackgroundServiceMode::HeadlessDaemon, "Background daemon"),
-                (BackgroundServiceMode::SystemTray, "System tray"),
+                (BackgroundServiceMode::Off, lbl_quit.as_ref()),
+                (BackgroundServiceMode::HeadlessDaemon, lbl_daemon.as_ref()),
+                (BackgroundServiceMode::SystemTray, lbl_tray.as_ref()),
             ],
             theme,
             move |mode, _window, cx| {
@@ -742,8 +747,8 @@ pub(crate) fn render_zotero_port_row(
         card = card
             .child(divider(theme))
             .child(render_toggle_row(
-                "Use Zotero's HTTP port (23119)",
-                "Answer the official Zotero Connector, Better BibTeX tools, and Zotero 10 integrations on 127.0.0.1:23119.",
+                tr(MsgId::SettingsPortUseZoteroHttp),
+                tr(MsgId::SettingsPortUseZoteroHttpDesc),
                 http_toggle,
                 theme,
             ))
@@ -753,8 +758,8 @@ pub(crate) fn render_zotero_port_row(
             .children(allowed_programs(state, theme, cx))
             .child(divider(theme))
             .child(render_toggle_row(
-                "Use Zotero's Word Processor port (23116)",
-                "Let the official LibreOffice Zotero plugin and WordCraft insert and refresh citations directly from Zinc.",
+                tr(MsgId::SettingsPortUseWordPort),
+                tr(MsgId::SettingsPortUseWordPortDesc),
                 wp_toggle,
                 theme,
             ))
@@ -775,7 +780,7 @@ pub(crate) fn render_zotero_port_row(
                                     .text_size(px(12.5 * theme.scale))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.foreground)
-                                    .child("When Zinc closes"),
+                                    .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsZoteroPortWhenCloses)),
                             )
                             .child(
                                 div()
@@ -800,7 +805,7 @@ pub(crate) fn render_zotero_port_row(
             )
             .child(divider(theme))
             .child(render_toggle_row(
-                "Start Zinc's citation engine when an app needs it",
+                tr(MsgId::SettingsPortStartEngineOnDemand),
                 engine_on_demand_description(
                     engine_start,
                     zn_services::on_demand::zotero_on_this_computer(),
@@ -811,16 +816,16 @@ pub(crate) fn render_zotero_port_row(
             ))
             .child(divider(theme))
             .child(render_toggle_row(
-                "Start background service at login",
-                "Automatically start Zinc in the background when you sign in so Zotero plugins work before you open the app.",
+                tr(MsgId::SettingsPortStartAtLogin),
+                tr(MsgId::SettingsPortStartAtLoginDesc),
                 login_toggle,
                 theme,
             ));
     }
 
     setting_row_block(
-        meta.label,
-        meta.description,
+        crate::sections::localized_setting_label(meta).as_ref(),
+        crate::sections::localized_setting_description(meta).as_deref(),
         last,
         card.into_any_element(),
         theme,
@@ -890,19 +895,19 @@ mod tests {
 
         assert_eq!(
             word_processor_integration_badge(ZoteroPortState::Active),
-            ("LibreOffice & WordCraft Ready", BadgeTone::Success)
+            (SharedString::from("LibreOffice & WordCraft Ready"), BadgeTone::Success)
         );
         assert_eq!(
             word_processor_integration_badge(ZoteroPortState::BusyByOther),
-            ("Port 23116 Busy", BadgeTone::Warning)
+            (SharedString::from("Port 23116 Busy"), BadgeTone::Warning)
         );
         assert_eq!(
             word_processor_integration_badge(ZoteroPortState::Disabled),
-            ("Port 23116 Off", BadgeTone::Muted)
+            (SharedString::from("Port 23116 Off"), BadgeTone::Muted)
         );
         assert_eq!(
             word_processor_integration_badge(ZoteroPortState::Offline),
-            ("Port 23116 Starting…", BadgeTone::Muted)
+            (SharedString::from("Port 23116 Starting…"), BadgeTone::Muted)
         );
     }
 

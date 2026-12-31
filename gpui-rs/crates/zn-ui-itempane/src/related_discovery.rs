@@ -32,13 +32,14 @@ pub enum RelatedSubTab {
 }
 
 impl RelatedSubTab {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Linked => "Linked",
-            Self::Similar => "Similar",
-            Self::CitedBy => "Cited By",
-            Self::RelatedRecords => "Related Records",
-        }
+    pub fn label(self) -> SharedString {
+        use zn_i18n::MsgId;
+        zn_ui_theme::tr(match self {
+            Self::Linked => MsgId::RelatedTabLinked,
+            Self::Similar => MsgId::RelatedTabSimilar,
+            Self::CitedBy => MsgId::RelatedTabCitedBy,
+            Self::RelatedRecords => MsgId::RelatedTabRecords,
+        })
     }
 }
 
@@ -332,11 +333,12 @@ pub(crate) fn refresh_discovery(
 
 fn format_citation_label(count: u64) -> String {
     let num = format_with_commas(count);
-    if count == 1 {
-        "1 citation".to_owned()
-    } else {
-        format!("{num} citations")
-    }
+    zn_ui_theme::tr_plural(
+        zn_i18n::MsgId::RelatedCitationCount,
+        count,
+        &[("count", zn_i18n::Arg::Text(&num))],
+    )
+    .to_string()
 }
 
 fn format_with_commas(n: u64) -> String {
@@ -497,7 +499,7 @@ fn render_discovery_card(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.success_foreground)
                         .whitespace_nowrap()
-                        .child("In Library"),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::RelatedInLibrary)),
                 ),
         );
     } else if let Some(ref entry_doi) = entry.doi {
@@ -536,7 +538,7 @@ fn render_discovery_card(
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.primary)
                             .whitespace_nowrap()
-                            .child("Add"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::CommonAdd)),
                     ),
             );
         }
@@ -560,7 +562,12 @@ fn render_discovery_card(
                 .on_click(cx.listener(move |this, _ev, _window, cx| {
                     if let Err(err) = open_external_url_in_app(&url, cx) {
                         this.state.update(cx, |s, cx| {
-                            s.toast("Could not open the link", Some(err), ToastKind::Error, cx);
+                            s.toast(
+                                zn_ui_theme::tr(zn_i18n::MsgId::StateCouldNotOpenLink),
+                                Some(err),
+                                ToastKind::Error,
+                                cx,
+                            );
                         });
                     }
                 })),
@@ -569,7 +576,7 @@ fn render_discovery_card(
     }
 
     let title = if entry.title.trim().is_empty() {
-        "Untitled".to_owned()
+        zn_ui_theme::tr(zn_i18n::MsgId::ItemPaneUntitled).to_string()
     } else {
         entry.title.clone()
     };
@@ -662,11 +669,8 @@ pub(crate) fn render_discovery_list(
         return container.child(render_status_card(
             "alert-circle",
             theme.muted_foreground,
-            "No DOI on this item",
-            Some(
-                "Add a DOI in Info to look up citing articles and related records for this item."
-                    .to_owned(),
-            ),
+            zn_ui_theme::tr(zn_i18n::MsgId::RelatedNoDoi).as_ref(),
+            Some(zn_ui_theme::tr(zn_i18n::MsgId::RelatedNoDoiDesc).to_string()),
             None,
             theme,
         ));
@@ -679,7 +683,7 @@ pub(crate) fn render_discovery_list(
         RelatedSubTab::Linked => "link-2",
     };
     let source_label = if is_demo {
-        "Demo preview".to_owned()
+        zn_ui_theme::tr(zn_i18n::MsgId::RelatedDemoPreview).to_string()
     } else if status == DiscoveryStatus::Ready {
         format!("OpenAlex · {}", entries.len())
     } else {
@@ -703,7 +707,7 @@ pub(crate) fn render_discovery_list(
         false,
         theme,
     )
-    .tooltip(crate::header::text_tooltip("Refresh"))
+    .tooltip(crate::header::text_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::CommonRefresh)))
     .on_click(cx.listener(move |this, _ev, _window, cx| {
         refresh_discovery(this, tab, &ref_key, &ref_doi, &ref_title, cx);
     }));
@@ -733,16 +737,16 @@ pub(crate) fn render_discovery_list(
 
     match status {
         DiscoveryStatus::Idle | DiscoveryStatus::Loading => {
-            let label = match tab {
-                RelatedSubTab::CitedBy => "Looking up citing articles…",
-                RelatedSubTab::RelatedRecords => "Looking up related records…",
-                RelatedSubTab::Similar => "Finding similar items…",
-                RelatedSubTab::Linked => "Loading…",
-            };
+            let label = zn_ui_theme::tr(match tab {
+                RelatedSubTab::CitedBy => zn_i18n::MsgId::RelatedLoadingCitedBy,
+                RelatedSubTab::RelatedRecords => zn_i18n::MsgId::RelatedLoadingRecords,
+                RelatedSubTab::Similar => zn_i18n::MsgId::RelatedLoadingSimilar,
+                RelatedSubTab::Linked => zn_i18n::MsgId::RelatedLoading,
+            });
             container.child(render_status_card(
                 "search",
                 theme.muted_foreground,
-                label,
+                label.as_ref(),
                 None,
                 None,
                 theme,
@@ -775,29 +779,29 @@ pub(crate) fn render_discovery_list(
                     div()
                         .text_size(px(11. * theme.scale))
                         .text_color(theme.foreground)
-                        .child("Retry"),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeCiteRetry)),
                 )
                 .into_any_element();
             container.child(render_status_card(
                 "alert-circle",
                 theme.warning_foreground,
-                "Could not load results",
+                zn_ui_theme::tr(zn_i18n::MsgId::RelatedErrLoad).as_ref(),
                 Some(safe_truncate_chars(&err, 180)),
                 Some(retry_btn),
                 theme,
             ))
         }
         DiscoveryStatus::Ready if entries.is_empty() => {
-            let empty_msg = match tab {
-                RelatedSubTab::CitedBy => "No citing articles found for this DOI yet.",
-                RelatedSubTab::RelatedRecords => "No related records found for this DOI yet.",
-                RelatedSubTab::Similar => "No similar items found in your library.",
-                RelatedSubTab::Linked => "No related items.",
-            };
+            let empty_msg = zn_ui_theme::tr(match tab {
+                RelatedSubTab::CitedBy => zn_i18n::MsgId::RelatedEmptyCitedBy,
+                RelatedSubTab::RelatedRecords => zn_i18n::MsgId::RelatedEmptyRecords,
+                RelatedSubTab::Similar => zn_i18n::MsgId::RelatedEmptySimilar,
+                RelatedSubTab::Linked => zn_i18n::MsgId::RelatedEmptyLinked,
+            });
             container.child(render_status_card(
                 "book-open",
                 theme.muted_foreground,
-                empty_msg,
+                empty_msg.as_ref(),
                 None,
                 None,
                 theme,
@@ -827,7 +831,11 @@ fn format_similarity_pill(score: f32) -> String {
     } else {
         0.0
     };
-    format!("{}% match", (clamped * 100.0).round() as u32)
+    zn_ui_theme::tf(
+        zn_i18n::MsgId::RelatedPctMatch,
+        &[("pct", zn_i18n::Arg::Int((clamped * 100.0).round() as i64))],
+    )
+    .to_string()
 }
 
 /// Render instant local "Similar in Library" vector similarity cards inside the Related section.
@@ -884,7 +892,7 @@ pub(crate) fn render_similar_in_library(
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.primary_deep)
                     .whitespace_nowrap()
-                    .child("Build Semantic Index"),
+                    .child(zn_ui_theme::tr(zn_i18n::MsgId::RelatedBuildSemIdx)),
             )
             .into_any_element();
 
@@ -892,8 +900,8 @@ pub(crate) fn render_similar_in_library(
             render_status_card(
                 "rotate-cw",
                 theme.primary,
-                "Building semantic index…",
-                Some("Computing local 256-dim embeddings for your library.".to_owned()),
+                zn_ui_theme::tr(zn_i18n::MsgId::RelatedBuildingSemIdx).as_ref(),
+                Some(zn_ui_theme::tr(zn_i18n::MsgId::RelatedBuildingSemIdxDesc).to_string()),
                 None,
                 theme,
             )
@@ -901,11 +909,8 @@ pub(crate) fn render_similar_in_library(
             render_status_card(
                 "sparkles",
                 theme.primary,
-                "Semantic index not built yet",
-                Some(
-                    "Build the local vector index to find conceptually similar items in your library."
-                        .to_owned(),
-                ),
+                zn_ui_theme::tr(zn_i18n::MsgId::RelatedSemNotBuilt).as_ref(),
+                Some(zn_ui_theme::tr(zn_i18n::MsgId::RelatedSemNotBuiltDesc).to_string()),
                 Some(build_btn),
                 theme,
             )
@@ -922,8 +927,8 @@ pub(crate) fn render_similar_in_library(
             render_status_card(
                 "book-open",
                 theme.muted_foreground,
-                "No similar items found yet",
-                Some("Rebuild the index after adding items to refresh local similarity.".to_owned()),
+                zn_ui_theme::tr(zn_i18n::MsgId::RelatedNoSimilarYet).as_ref(),
+                Some(zn_ui_theme::tr(zn_i18n::MsgId::RelatedNoSimilarYetDesc).to_string()),
                 Some(build_btn),
                 theme,
             )
@@ -933,7 +938,7 @@ pub(crate) fn render_similar_in_library(
         let hover_bg = theme.accent;
         for (idx, item) in similar.into_iter().enumerate() {
             let title = if item.title.trim().is_empty() {
-                "Untitled".to_owned()
+                zn_ui_theme::tr(zn_i18n::MsgId::ItemPaneUntitled).to_string()
             } else {
                 item.title
             };
@@ -1046,7 +1051,7 @@ pub(crate) fn render_similar_in_library(
                 div()
                     .text_size(px(10.5 * theme.scale))
                     .text_color(theme.muted_foreground)
-                    .child("Local 256-dim SIMD vector similarity · < 1 ms"),
+                    .child(zn_ui_theme::tr(zn_i18n::MsgId::RelatedSimFooter)),
             ),
     )
 }

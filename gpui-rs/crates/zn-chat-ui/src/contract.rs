@@ -641,7 +641,7 @@ pub struct ChatViewSpec {
 }
 
 fn default_placeholder() -> String {
-    "Ask about your library...".to_owned()
+    zn_i18n::t(zn_i18n::MsgId::ChatPlaceholderAskLibrary).to_string()
 }
 
 impl Default for ChatViewSpec {
@@ -1373,6 +1373,17 @@ pub enum ProposalActionView {
 }
 
 impl ProposalActionView {
+    pub fn kind_label_tr(&self) -> gpui::SharedString {
+        use zn_i18n::MsgId;
+        zn_ui_theme::tr(match self {
+            Self::UpdateItem { .. } => MsgId::ChatProposalUpdateItem,
+            Self::AddTags { .. } => MsgId::ChatProposalKindAddTags,
+            Self::RemoveTags { .. } => MsgId::ChatProposalKindRemoveTags,
+            Self::CreateAnnotation { .. } => MsgId::ChatProposalCreateAnnotation,
+            Self::AddNote { .. } => MsgId::ChatProposalAddNote,
+        })
+    }
+
     pub fn kind_label(&self) -> &'static str {
         match self {
             Self::UpdateItem { .. } => "Update item",
@@ -1416,6 +1427,19 @@ pub enum ProposalReviewStatus {
 }
 
 impl ProposalReviewStatus {
+    pub fn label_tr(&self) -> gpui::SharedString {
+        use zn_i18n::MsgId;
+        zn_ui_theme::tr(match self {
+            Self::Pending | Self::Approved { .. } => MsgId::ChatProposalStatusWaiting,
+            Self::Committing => MsgId::ChatProposalStatusApplying,
+            Self::Committed { .. } => MsgId::ChatProposalStatusApplied,
+            Self::Rejected { .. } => MsgId::ChatProposalStatusRejected,
+            Self::Revoked { .. } => MsgId::ChatProposalStatusCancelled,
+            Self::Stale { .. } => MsgId::ChatProposalStatusNeedsReview,
+            Self::CommitFailed { .. } => MsgId::ChatProposalStatusCouldNotApply,
+        })
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             Self::Pending => "Waiting",

@@ -14,7 +14,7 @@ use gpui::{
 use serde_json::Value;
 use zn_db::db::items::ItemDetail;
 use zn_ui_theme::{
-    ThemeTokens, WhenExt, ZnTextInput, divider, format_number, icon, item_type_icon,
+    ThemeTokens, WhenExt, ZnTextInput, divider, icon, item_type_icon,
     item_type_label, with_alpha,
 };
 
@@ -61,6 +61,16 @@ impl RightPanelTab {
             Self::Figures => "Figures",
             Self::Info => "Info",
         }
+    }
+
+    pub fn label_tr(self) -> SharedString {
+        use zn_i18n::MsgId;
+        zn_ui_theme::tr(match self {
+            Self::References => MsgId::ReaderRightTabRefs,
+            Self::CitedBy => MsgId::ReaderTabCitedBy,
+            Self::Figures => MsgId::ReaderTabFigures,
+            Self::Info => MsgId::ReaderTabInfo,
+        })
     }
 
     pub fn icon_name(self) -> &'static str {
@@ -206,7 +216,7 @@ fn render_tab_bar(
                     })
                     .text_color(fg)
                     .whitespace_nowrap()
-                    .child(tab.label()),
+                    .child(tab.label_tr()),
             );
 
         if let Some(count) = count_opt {
@@ -339,13 +349,21 @@ pub(crate) fn render_references_tab(
         .collect();
 
     let summary_text = if visible.len() == all.len() {
-        format!("{} refs · {} in library", all.len(), in_lib_count)
+        zn_ui_theme::tf(
+            zn_i18n::MsgId::ReaderRefsSummary,
+            &[
+                ("total", zn_i18n::Arg::Int(all.len() as i64)),
+                ("in_lib", zn_i18n::Arg::Int(in_lib_count as i64)),
+            ],
+        )
     } else {
-        format!(
-            "{} / {} refs · {} in library",
-            visible.len(),
-            all.len(),
-            in_lib_count
+        zn_ui_theme::tf(
+            zn_i18n::MsgId::ReaderRefsSummaryFiltered,
+            &[
+                ("visible", zn_i18n::Arg::Int(visible.len() as i64)),
+                ("total", zn_i18n::Arg::Int(all.len() as i64)),
+                ("in_lib", zn_i18n::Arg::Int(in_lib_count as i64)),
+            ],
         )
     };
 
@@ -448,12 +466,12 @@ pub(crate) fn render_references_tab(
                                     theme.secondary_foreground
                                 })
                                 .whitespace_nowrap()
-                                .child("Hide in library"),
+                                .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderHideInLibrary)),
                         ),
                 )
                 .child(compact_action_pill(
                     "rp-refs-refresh",
-                    "Refresh",
+                    zn_ui_theme::tr(zn_i18n::MsgId::CommonRefresh),
                     Some("refresh-cw"),
                     theme.background,
                     theme.secondary_foreground,
@@ -497,12 +515,12 @@ pub(crate) fn render_references_tab(
     }
 
     if visible.is_empty() {
-        let msg = if all.is_empty() {
-            "No references extracted from this PDF yet. Click Refresh to query Crossref / OpenAlex."
+        let msg = zn_ui_theme::tr(if all.is_empty() {
+            zn_i18n::MsgId::ReaderRefsEmptyExtract
         } else {
-            "No references match the active filter."
-        };
-        list = list.child(empty_panel_state("book-open", msg, theme));
+            zn_i18n::MsgId::ReaderRefsEmptyFilter
+        });
+        list = list.child(empty_panel_state("book-open", &msg, theme));
     } else {
         let segments = match scroll_handle {
             Some(handle) if visible.len() > SIDEBAR_VIRTUALIZE_THRESHOLD => {
@@ -673,14 +691,14 @@ fn render_reference_card(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.success_foreground)
                         .whitespace_nowrap()
-                        .child("In library"),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderInLibrary)),
                 ),
         );
         let key_owned = lib_key.clone();
         let cb_open = on_action.clone();
         left_pills = left_pills.child(compact_action_pill(
             SharedString::from(format!("rp-ref-open-{idx}")),
-            "Open",
+            zn_ui_theme::tr(zn_i18n::MsgId::CommonOpen),
             Some("library"),
             theme.background,
             theme.foreground,
@@ -699,7 +717,7 @@ fn render_reference_card(
         let cb_add = on_action.clone();
         left_pills = left_pills.child(compact_action_pill(
             SharedString::from(format!("rp-ref-add-{idx}")),
-            "+ Add",
+            zn_ui_theme::tr(zn_i18n::MsgId::ReaderRightPanelPlusAdd),
             None,
             theme.primary_soft,
             theme.primary,
@@ -721,7 +739,10 @@ fn render_reference_card(
         let cb_jump = on_action.clone();
         action_row = action_row.child(compact_action_pill(
             SharedString::from(format!("rp-ref-pg-{idx}")),
-            format!("p. {}", pg + 1),
+            zn_ui_theme::tf(
+                zn_i18n::MsgId::ReaderPageAbbr,
+                &[("page", zn_i18n::Arg::Int((pg + 1) as i64))],
+            ),
             None,
             theme.muted,
             theme.muted_foreground,
@@ -807,7 +828,7 @@ fn render_reference_card(
         let cb_bib = on_action.clone();
         btn_bar = btn_bar.child(compact_action_pill(
             SharedString::from(format!("rp-ref-bib-{idx}")),
-            "Copy BibTeX",
+            zn_ui_theme::tr(zn_i18n::MsgId::ReaderRightPanelCopyBibtex),
             Some("copy"),
             theme.background,
             theme.foreground,
@@ -827,7 +848,7 @@ fn render_reference_card(
             let cb_jump = on_action.clone();
             btn_bar = btn_bar.child(compact_action_pill(
                 SharedString::from(format!("rp-ref-jump-{idx}")),
-                "Jump in PDF",
+                zn_ui_theme::tr(zn_i18n::MsgId::ReaderRightPanelJumpInPdf),
                 Some("file-text"),
                 theme.background,
                 theme.foreground,
@@ -846,11 +867,11 @@ fn render_reference_card(
             .map(|d| format!("https://doi.org/{d}"))
             .or_else(|| r.url.clone());
         if let Some(url) = external_url {
-            let label = if r.doi.is_some() {
-                "Open DOI"
+            let label = zn_ui_theme::tr(if r.doi.is_some() {
+                zn_i18n::MsgId::ReaderOpenDoi
             } else {
-                "Open Link"
-            };
+                zn_i18n::MsgId::ReaderOpenLink
+            });
             let cb_url = on_action.clone();
             btn_bar = btn_bar.child(compact_action_pill(
                 SharedString::from(format!("rp-ref-url-{idx}")),
@@ -902,11 +923,15 @@ pub(crate) fn render_cited_by_tab(
                 .text_size(px(11. * theme.scale))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.muted_foreground)
-                .child(format!("{} citing works", entries.len())),
+                .child(zn_ui_theme::tp(
+                    zn_i18n::MsgId::ReaderCitingWorks,
+                    entries.len() as i64,
+                    &[("count", zn_i18n::Arg::Int(entries.len() as i64))],
+                )),
         )
         .child(compact_action_pill(
             "rp-citedby-refresh",
-            "Refresh",
+            zn_ui_theme::tr(zn_i18n::MsgId::CommonRefresh),
             Some("refresh-cw"),
             theme.background,
             theme.secondary_foreground,
@@ -936,7 +961,7 @@ pub(crate) fn render_cited_by_tab(
     if entries.is_empty() {
         list = list.child(empty_panel_state(
             "quote",
-            "No citing papers loaded yet. Click Refresh to query OpenAlex by DOI.",
+            zn_ui_theme::tr(zn_i18n::MsgId::ReaderRightPanelNoCiting).as_ref(),
             theme,
         ));
     } else {
@@ -1024,7 +1049,10 @@ fn render_cited_by_card(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.warning_foreground)
                         .whitespace_nowrap()
-                        .child(format!("{} cited", format_number(count as i64))),
+                        .child(zn_ui_theme::tf(
+                    zn_i18n::MsgId::ReaderCitedCount,
+                    &[("count", zn_i18n::Arg::Int(count as i64))],
+                )),
                 ),
         );
     }
@@ -1053,7 +1081,7 @@ fn render_cited_by_card(
         let cb_open = on_action.clone();
         footer = footer.child(compact_action_pill(
             SharedString::from(format!("rp-cb-open-{idx}")),
-            "In library · Open",
+            zn_ui_theme::tr(zn_i18n::MsgId::ReaderRightPanelInLibraryOpen),
             Some("check"),
             theme.success,
             theme.success_foreground,
@@ -1072,7 +1100,7 @@ fn render_cited_by_card(
         let cb_add = on_action.clone();
         footer = footer.child(compact_action_pill(
             SharedString::from(format!("rp-cb-add-{idx}")),
-            "+ Add",
+            zn_ui_theme::tr(zn_i18n::MsgId::ReaderRightPanelPlusAdd),
             None,
             theme.primary_soft,
             theme.primary,
@@ -1142,7 +1170,13 @@ pub(crate) fn render_figures_tab(
                 .text_size(px(11. * theme.scale))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.muted_foreground)
-                .child(format!("{fig_count} figures · {tbl_count} tables")),
+                .child(zn_ui_theme::tf(
+                    zn_i18n::MsgId::ReaderFiguresAndTables,
+                    &[
+                        ("figures", zn_i18n::Arg::Int(fig_count as i64)),
+                        ("tables", zn_i18n::Arg::Int(tbl_count as i64)),
+                    ],
+                )),
         );
 
     let pad_y = 8.0f32;
@@ -1164,7 +1198,7 @@ pub(crate) fn render_figures_tab(
     if figures.is_empty() {
         list = list.child(empty_panel_state(
             "image",
-            "No Figure or Table captions were detected in this PDF.",
+            zn_ui_theme::tr(zn_i18n::MsgId::ReaderRightPanelNoFigures).as_ref(),
             theme,
         ));
     } else {
@@ -1281,7 +1315,13 @@ fn render_figure_card(
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(pill_fg)
                                 .whitespace_nowrap()
-                                .child(format!("{} · p. {}", fig.id, page + 1)),
+                                .child(zn_ui_theme::tf(
+                                    zn_i18n::MsgId::ReaderRightPanelFigurePage,
+                                    &[
+                                        ("label", zn_i18n::Arg::Text(&fig.id)),
+                                        ("page", zn_i18n::Arg::Int((page + 1) as i64)),
+                                    ],
+                                )),
                         ),
                 )
                 .child(
@@ -1289,7 +1329,7 @@ fn render_figure_card(
                         .text_size(px(10.5 * theme.scale))
                         .text_color(theme.muted_foreground)
                         .whitespace_nowrap()
-                        .child("Jump"),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderJump)),
                 ),
         );
 
@@ -1423,16 +1463,16 @@ pub(crate) fn render_info_tab(
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.foreground)
                             .child(if props.item_title.trim().is_empty() {
-                                "Untitled Document".to_owned()
+                                zn_ui_theme::tr(zn_i18n::MsgId::ReaderRightPanelUntitledDoc)
                             } else {
-                                props.item_title.to_owned()
+                                SharedString::from(props.item_title.to_owned())
                             }),
                     )
                     .child(
                         div()
                             .text_size(px(11.5 * theme.scale))
                             .text_color(theme.muted_foreground)
-                            .child("No library metadata record is linked to this document."),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderNoLinkedMetadata)),
                     ),
             )
             .child(page_ops_card);
@@ -1656,7 +1696,7 @@ pub(crate) fn render_info_tab(
                 .bg(theme.background)
                 .p(px(10.))
                 .gap(px(7.))
-                .child(section_label("Tags", detail.tags.len(), theme))
+                .child(section_label(zn_ui_theme::tr(zn_i18n::MsgId::ColTags).as_ref(), detail.tags.len(), theme))
                 .child(pills),
         );
     }
@@ -1680,13 +1720,13 @@ pub(crate) fn render_info_tab(
             .bg(theme.background)
             .p(px(10.))
             .gap(px(6.))
-            .child(section_label("Notes", notes.len(), theme));
+            .child(section_label(zn_ui_theme::tr(zn_i18n::MsgId::ColNotes).as_ref(), notes.len(), theme));
 
         for (idx, note) in notes.iter().enumerate() {
             let note_key = note.key.clone();
             let cb_note = on_action.clone();
             let preview = if note.title.trim().is_empty() {
-                "Untitled note".to_owned()
+                zn_i18n::t(zn_i18n::MsgId::ListUntitledNote).to_string()
             } else {
                 truncate_chars(note.title.trim(), 140)
             };
@@ -1768,13 +1808,16 @@ fn render_page_ops_card(
                         .text_size(px(11. * theme.scale))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.muted_foreground)
-                        .child("Page Operations"),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderPageOperationsTitle)),
                 )
                 .child(
                     div()
                         .text_size(px(10.5 * theme.scale))
                         .text_color(theme.muted_foreground)
-                        .child(format!("Page {}", props.current_page + 1)),
+                        .child(zn_ui_theme::tf(
+                    zn_i18n::MsgId::ReaderPageNumber,
+                    &[("page", zn_i18n::Arg::Int((props.current_page + 1) as i64))],
+                )),
                 ),
         );
 
@@ -1783,9 +1826,13 @@ fn render_page_ops_card(
             div()
                 .text_size(px(11. * theme.scale))
                 .text_color(theme.secondary_foreground)
-                .child(format!(
-                    "{} pp. · {} · {}",
-                    summary.page_count, summary.dimensions_label, summary.file_size_label
+                .child(zn_ui_theme::tf(
+                    zn_i18n::MsgId::ReaderRightPanelPageOpsSummary,
+                    &[
+                        ("pages", zn_i18n::Arg::Int(summary.page_count as i64)),
+                        ("dims", zn_i18n::Arg::Ltr(&summary.dimensions_label)),
+                        ("size", zn_i18n::Arg::Ltr(&summary.file_size_label)),
+                    ],
                 )),
         );
     }
@@ -1798,7 +1845,7 @@ fn render_page_ops_card(
         .gap(px(5.))
         .child(compact_action_pill(
             "rp-page-rot-ccw",
-            "Rotate CCW",
+            zn_ui_theme::tr(zn_i18n::MsgId::ReaderRightPanelRotateCcw),
             Some("rotate-ccw"),
             theme.muted,
             theme.foreground,
@@ -1808,7 +1855,7 @@ fn render_page_ops_card(
         ))
         .child(compact_action_pill(
             "rp-page-rot-cw",
-            "Rotate CW",
+            zn_ui_theme::tr(zn_i18n::MsgId::ReaderRightPanelRotateCw),
             Some("rotate-cw"),
             theme.muted,
             theme.foreground,
@@ -1818,7 +1865,7 @@ fn render_page_ops_card(
         ))
         .child(compact_action_pill(
             "rp-page-extract",
-            "Extract Page",
+            zn_ui_theme::tr(zn_i18n::MsgId::ReaderRightPanelExtractPage),
             Some("download"),
             theme.primary_soft,
             theme.primary_deep,
@@ -1828,7 +1875,7 @@ fn render_page_ops_card(
         ))
         .child(compact_action_pill(
             "rp-page-delete",
-            "Delete Page",
+            zn_ui_theme::tr(zn_i18n::MsgId::ReaderRightPanelDeletePage),
             Some("trash-2"),
             theme.background,
             theme.destructive,

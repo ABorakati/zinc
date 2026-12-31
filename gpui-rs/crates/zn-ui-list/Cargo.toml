@@ -11,6 +11,7 @@ log.workspace = true
 quick_cache.workspace = true
 serde_json.workspace = true
 smallvec.workspace = true
+zn-i18n = { path = "../zn-i18n" }
 zn-ui-theme = { path = "../zn-ui-theme" }
 zn-ui-state = { path = "../zn-ui-state" }
 zn-ui-reader = { path = "../zn-ui-reader" }

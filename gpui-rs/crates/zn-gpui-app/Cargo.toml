@@ -31,6 +31,7 @@ wgpu-ocr = ["zn-ui-state/wgpu-ocr"]
 gpui.workspace = true
 anyhow.workspace = true
 log.workspace = true
+zn-i18n = { path = "../zn-i18n" }
 zn-ui-theme = { path = "../zn-ui-theme" }
 zn-ui-state = { path = "../zn-ui-state" }
 zn-ui-chrome = { path = "../zn-ui-chrome" }

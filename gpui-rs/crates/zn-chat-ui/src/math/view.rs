@@ -549,14 +549,16 @@ impl RenderOnce for DisplayMathView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .tooltip(Tooltip::text("Copied"))
+                .tooltip(Tooltip::text(zn_ui_theme::tr(
+                    zn_i18n::MsgId::ChatDiagramCopied,
+                )))
                 .child(check)
                 .into_any_element()
         } else {
             IconButton::new(copy_btn_id, IconName::Copy)
                 .variant(ButtonVariant::Ghost)
                 .size(ControlSize::Sm)
-                .tooltip("Copy formula")
+                .tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ChatMathCopyFormula))
                 .on_click(move |_, window, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(copy_tex.to_string()));
                     let weak = copy_state.downgrade();

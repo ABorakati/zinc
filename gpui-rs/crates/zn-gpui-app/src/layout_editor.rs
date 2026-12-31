@@ -53,6 +53,16 @@ impl PaneSlot {
         }
     }
 
+    pub fn label_tr(self) -> gpui::SharedString {
+        use zn_i18n::MsgId;
+        match self {
+            Self::Sidebar => zn_ui_theme::tr(MsgId::AppPaneSidebar),
+            Self::ItemList => zn_ui_theme::tr(MsgId::ChromeDiagItems),
+            Self::Inspector => zn_ui_theme::tr(MsgId::AppPaneInspector),
+            Self::Section(s) => s.label_tr(),
+        }
+    }
+
     pub const fn icon(self) -> &'static str {
         match self {
             Self::Sidebar => "panel-left",
@@ -165,6 +175,17 @@ impl PaneLayoutPreset {
             Self::FocusList => "Focus",
             Self::WideInspector => "Wide Inspector",
         }
+    }
+
+    pub fn label_tr(self) -> gpui::SharedString {
+        use zn_i18n::MsgId;
+        zn_ui_theme::tr(match self {
+            Self::Standard => MsgId::SettingsChoiceStandard,
+            Self::InspectorLeft => MsgId::AppLayoutInspectorLeft,
+            Self::LeftStack => MsgId::AppLayoutLeftStack,
+            Self::FocusList => MsgId::AppLayoutFocus,
+            Self::WideInspector => MsgId::AppLayoutWideInspector,
+        })
     }
 
     pub const fn id(self) -> &'static str {

@@ -9,11 +9,12 @@ use zn_ui_state::{
     ActiveDialog, ActiveTab, AppState, LibraryTabInfo, MenuAction, NoteTabInfo, PopupMenuItem, ReaderTabInfo,
     SplitTabOrientation, TabSplitState, ViewMode,
 };
+use zn_i18n::{Arg, MsgId};
 use zn_ui_theme::{
-    focus_ring_shadows, hot_call, icon, icon_button, is_context_menu_key, is_tab_key,
-    is_web_snapshot_content_type, resolve_top_chrome, window_control_buttons, window_drag_area,
-    windows_caption_buttons, with_alpha, ThemeMode, ThemeTokens, TopChromePlatform, WhenExt,
-    WindowDragState, MACOS_TRAFFIC_LIGHTS_INSET_PX,
+    LogicalStyled, ThemeMode, ThemeTokens, TopChromePlatform, WhenExt, WindowDragState,
+    MACOS_TRAFFIC_LIGHTS_INSET_PX, focus_ring_shadows, hot_call, icon, icon_button,
+    is_context_menu_key, is_tab_key, is_web_snapshot_content_type, resolve_top_chrome, tf, tr,
+    window_control_buttons, window_drag_area, windows_caption_buttons, with_alpha,
 };
 
 #[derive(Clone)]
@@ -147,7 +148,7 @@ impl TopBarView {
                 .then(|| {
                     st.library_read_only_reason
                         .clone()
-                        .unwrap_or_else(|| "This library is read-only.".to_owned())
+                        .unwrap_or_else(|| tr(MsgId::TopBarReadOnly).to_string())
                 }),
             )
         };
@@ -193,6 +194,7 @@ impl TopBarView {
                 .id("topbar-main-row")
                 .debug_selector(|| "topbar-main-row".into())
                 .flex()
+                .flex_row_dir(theme.dir)
                 .h(px(crate::grow(theme.scale, MAIN_ROW_H)))
                 .flex_none()
                 .w_full()
@@ -292,13 +294,13 @@ impl TopBarView {
         is_narrow: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        const MENUS: &[(&str, &str)] = &[
-            ("file", "File"),
-            ("edit", "Edit"),
-            ("view", "View"),
-            ("go", "Go"),
-            ("tools", "Tools"),
-            ("help", "Help"),
+        const MENUS: &[(&str, MsgId)] = &[
+            ("file", MsgId::MenuFile),
+            ("edit", MsgId::MenuEdit),
+            ("view", MsgId::MenuView),
+            ("go", MsgId::MenuGo),
+            ("tools", MsgId::MenuTools),
+            ("help", MsgId::MenuHelp),
         ];
 
         let draws_title_bar = chrome != TopChromePlatform::NativeServer;
@@ -311,6 +313,7 @@ impl TopBarView {
             .id("topbar-menubar")
             .debug_selector(|| "topbar-menubar".into())
             .flex()
+            .flex_row_dir(theme.dir)
             .when(is_win, |d| d.h(px(bar_h)).overflow_hidden())
             .when(!is_win, |d| d.flex_wrap().min_h(px(bar_h)))
             .flex_none()
@@ -335,7 +338,8 @@ impl TopBarView {
             );
         }
 
-        for &(menu_id, label) in MENUS {
+        for &(menu_id, label_id) in MENUS {
+            let label = tr(label_id);
             row = row.child(
                 div()
                     .id(SharedString::from(format!("menubar-{menu_id}")))
@@ -395,7 +399,7 @@ impl TopBarView {
                 let sync_sc = shortcut_hint(&st, "app.sync_now");
                 let mut items = vec![
                     menu_action(
-                        "New Window",
+                        tr(MsgId::MenuNewWindow).as_ref(),
                         Some("layout"),
                         Some(&zn_ui_state::platform_keys("Ctrl+Alt+N")),
                         false,
@@ -404,7 +408,7 @@ impl TopBarView {
                         MenuAction::NewWindow,
                     ),
                     menu_action(
-                        "New Library Tab",
+                        tr(MsgId::MenuNewLibraryTab).as_ref(),
                         Some("library"),
                         None,
                         false,
@@ -414,7 +418,7 @@ impl TopBarView {
                     ),
                     PopupMenuItem::Separator,
                     menu_action(
-                        "New Journal Article…",
+                        tr(MsgId::MenuNewJournalArticle).as_ref(),
                         Some("file-text"),
                         None,
                         false,
@@ -423,7 +427,7 @@ impl TopBarView {
                         MenuAction::OpenNewItemDialog("journalArticle".into()),
                     ),
                     menu_action(
-                        "New Book…",
+                        tr(MsgId::MenuNewBook).as_ref(),
                         Some("book"),
                         None,
                         false,
@@ -432,7 +436,7 @@ impl TopBarView {
                         MenuAction::OpenNewItemDialog("book".into()),
                     ),
                     menu_action(
-                        "New Web Page…",
+                        tr(MsgId::MenuNewWebPage).as_ref(),
                         Some("globe"),
                         None,
                         false,
@@ -441,7 +445,7 @@ impl TopBarView {
                         MenuAction::OpenNewItemDialog("webpage".into()),
                     ),
                     menu_action(
-                        "Add Item by Identifier…",
+                        tr(MsgId::MenuAddByIdentifier).as_ref(),
                         Some("wand-sparkles"),
                         add_id_sc.as_deref(),
                         false,
@@ -451,7 +455,7 @@ impl TopBarView {
                     ),
                     PopupMenuItem::Separator,
                     menu_action(
-                        "New Collection…",
+                        tr(MsgId::MenuNewCollection).as_ref(),
                         Some("folder-plus"),
                         None,
                         false,
@@ -461,7 +465,7 @@ impl TopBarView {
                     ),
                     PopupMenuItem::Separator,
                     menu_action(
-                        "Import (BibTeX / RIS / Zotero / Mendeley)…",
+                        tr(MsgId::MenuImportFull).as_ref(),
                         Some("upload"),
                         None,
                         false,
@@ -472,7 +476,7 @@ impl TopBarView {
                 ];
                 #[cfg(not(target_arch = "wasm32"))]
                 items.push(menu_action(
-                    "Open .bib File…",
+                    tr(MsgId::MenuOpenBibFile).as_ref(),
                     Some("file-text"),
                     None,
                     false,
@@ -482,7 +486,7 @@ impl TopBarView {
                 ));
                 items.extend([
                     menu_action(
-                        "Export Library…",
+                        tr(MsgId::MenuExportLibrary).as_ref(),
                         Some("download"),
                         None,
                         false,
@@ -491,7 +495,7 @@ impl TopBarView {
                         MenuAction::OpenExportDialog,
                     ),
                     menu_action(
-                        "Scan Document Citations (RTF / Markdown)…",
+                        tr(MsgId::MenuScanDocCitations).as_ref(),
                         Some("file-text"),
                         None,
                         false,
@@ -501,7 +505,7 @@ impl TopBarView {
                     ),
                     PopupMenuItem::Separator,
                     menu_action(
-                        "First-Run Setup…",
+                        tr(MsgId::MenuFirstRunSetup).as_ref(),
                         Some("sparkles"),
                         None,
                         false,
@@ -510,7 +514,7 @@ impl TopBarView {
                         MenuAction::OpenFirstRun,
                     ),
                     menu_action(
-                        "Sync Now",
+                        tr(MsgId::MenuSyncNow).as_ref(),
                         Some("refresh-cw"),
                         sync_sc.as_deref(),
                         false,
@@ -524,12 +528,18 @@ impl TopBarView {
             "edit" => {
                 let selected = st.primary_selected.clone();
                 let (undo_text, undo_disabled) = match st.undo_label() {
-                    Some(lbl) => (format!("Undo {lbl}"), false),
-                    None => ("Undo".to_owned(), true),
+                    Some(lbl) => (
+                        tf(MsgId::MenuUndoAction, &[("action", Arg::Text(&lbl))]).to_string(),
+                        false,
+                    ),
+                    None => (tr(MsgId::MenuUndo).to_string(), true),
                 };
                 let (redo_text, redo_disabled) = match st.redo_label() {
-                    Some(lbl) => (format!("Redo {lbl}"), false),
-                    None => ("Redo".to_owned(), true),
+                    Some(lbl) => (
+                        tf(MsgId::MenuRedoAction, &[("action", Arg::Text(&lbl))]).to_string(),
+                        false,
+                    ),
+                    None => (tr(MsgId::MenuRedo).to_string(), true),
                 };
                 let copy_cite_sc = shortcut_hint(&st, "library.copy_citation");
                 let copy_bib_sc = shortcut_hint(&st, "library.copy_bibliography");
@@ -555,7 +565,7 @@ impl TopBarView {
                     ),
                     PopupMenuItem::Separator,
                     menu_action(
-                        "Copy Citation",
+                        tr(MsgId::MenuCopyCitation).as_ref(),
                         Some("quote"),
                         copy_cite_sc.as_deref(),
                         false,
@@ -567,7 +577,7 @@ impl TopBarView {
                             .unwrap_or(MenuAction::Noop),
                     ),
                     menu_action(
-                        "Copy Bibliography",
+                        tr(MsgId::MenuCopyBibliography).as_ref(),
                         Some("book-open"),
                         copy_bib_sc.as_deref(),
                         false,
@@ -579,7 +589,7 @@ impl TopBarView {
                     ),
                     PopupMenuItem::Separator,
                     menu_action(
-                        "Settings…",
+                        tr(MsgId::MenuSettingsEllipsis).as_ref(),
                         Some("settings"),
                         settings_sc.as_deref(),
                         false,
@@ -595,7 +605,7 @@ impl TopBarView {
                 let menubar_sc = shortcut_hint(&st, "app.toggle_menubar");
                 vec![
                     menu_action(
-                        "Toggle Left Sidebar",
+                        tr(MsgId::MenuToggleLeftSidebar).as_ref(),
                         None,
                         left_sc.as_deref(),
                         st.left_open,
@@ -604,7 +614,7 @@ impl TopBarView {
                         MenuAction::ToggleLeftSidebar,
                     ),
                     menu_action(
-                        "Toggle Right Inspector",
+                        tr(MsgId::MenuToggleRightInspector).as_ref(),
                         None,
                         right_sc.as_deref(),
                         st.right_open,
@@ -613,7 +623,7 @@ impl TopBarView {
                         MenuAction::ToggleRightPane,
                     ),
                     menu_action(
-                        "Menu Bar",
+                        tr(MsgId::MenuMenuBar).as_ref(),
                         None,
                         menubar_sc.as_deref(),
                         st.show_menubar,
@@ -623,7 +633,7 @@ impl TopBarView {
                     ),
                     PopupMenuItem::Separator,
                     menu_action(
-                        "Customize Cards…",
+                        tr(MsgId::MenuCustomizeCards).as_ref(),
                         Some("sliders-horizontal"),
                         None,
                         false,
@@ -633,7 +643,7 @@ impl TopBarView {
                     ),
                     PopupMenuItem::Separator,
                     menu_action(
-                        "List view",
+                        tr(MsgId::MenuListView).as_ref(),
                         None,
                         None,
                         st.view_mode == ViewMode::Cards,
@@ -642,7 +652,7 @@ impl TopBarView {
                         MenuAction::Noop,
                     ),
                     menu_action(
-                        "Classic table",
+                        tr(MsgId::MenuClassicTable).as_ref(),
                         None,
                         None,
                         st.view_mode == ViewMode::Table,
@@ -651,9 +661,9 @@ impl TopBarView {
                         MenuAction::Noop,
                     ),
                     PopupMenuItem::Separator,
-                    PopupMenuItem::Heading("Theme".into()),
+                    PopupMenuItem::Heading(tr(MsgId::MenuThemeHeading).to_string()),
                     menu_action(
-                        "Light",
+                        tr(MsgId::MenuThemeLight).as_ref(),
                         None,
                         None,
                         st.theme_mode == ThemeMode::Light,
@@ -662,7 +672,7 @@ impl TopBarView {
                         MenuAction::SetThemeMode(ThemeMode::Light),
                     ),
                     menu_action(
-                        "Dark",
+                        tr(MsgId::MenuThemeDark).as_ref(),
                         None,
                         None,
                         st.theme_mode == ThemeMode::Dark,
@@ -671,7 +681,7 @@ impl TopBarView {
                         MenuAction::SetThemeMode(ThemeMode::Dark),
                     ),
                     menu_action(
-                        "System",
+                        tr(MsgId::MenuThemeSystem).as_ref(),
                         None,
                         None,
                         st.theme_mode == ThemeMode::System,
@@ -683,7 +693,7 @@ impl TopBarView {
             }
             "go" => vec![
                 menu_action(
-                    "Library",
+                    tr(MsgId::TabLibrary).as_ref(),
                     Some("library"),
                     None,
                     false,
@@ -692,7 +702,7 @@ impl TopBarView {
                     MenuAction::Noop,
                 ),
                 menu_action(
-                    "Settings",
+                    tr(MsgId::TabSettings).as_ref(),
                     Some("settings"),
                     None,
                     false,
@@ -707,7 +717,7 @@ impl TopBarView {
                 let sync_status_sc = shortcut_hint(&st, "app.sync_status");
                 let mut items = vec![
                     menu_action(
-                        "Quick Cite Picker…",
+                        tr(MsgId::MenuQuickCitePicker).as_ref(),
                         Some("quote"),
                         None,
                         false,
@@ -716,7 +726,7 @@ impl TopBarView {
                         MenuAction::OpenUniversalCitePicker,
                     ),
                     menu_action(
-                        "Scan Document Citations (RTF / Markdown)…",
+                        tr(MsgId::MenuScanDocCitations).as_ref(),
                         Some("file-text"),
                         None,
                         false,
@@ -726,7 +736,7 @@ impl TopBarView {
                     ),
                     PopupMenuItem::Separator,
                     menu_action(
-                        "Find Duplicates…",
+                        tr(MsgId::MenuFindDuplicates).as_ref(),
                         Some("copy"),
                         None,
                         false,
@@ -736,7 +746,7 @@ impl TopBarView {
                     ),
                     #[cfg(not(target_arch = "wasm32"))]
                     menu_action(
-                        "Find Reference Updates…",
+                        tr(MsgId::MenuFindReferenceUpdates).as_ref(),
                         Some("refresh-cw"),
                         None,
                         false,
@@ -745,7 +755,7 @@ impl TopBarView {
                         MenuAction::FindReferenceUpdates(st.selected_keys.clone()),
                     ),
                     menu_action(
-                        "Manage Plugins…",
+                        tr(MsgId::MenuManagePlugins).as_ref(),
                         Some("plug"),
                         None,
                         false,
@@ -754,7 +764,7 @@ impl TopBarView {
                         MenuAction::OpenPluginManager,
                     ),
                     menu_action(
-                        "Advanced Search…",
+                        tr(MsgId::MenuAdvancedSearch).as_ref(),
                         Some("search"),
                         adv_search_sc.as_deref(),
                         false,
@@ -764,7 +774,7 @@ impl TopBarView {
                     ),
                     PopupMenuItem::Separator,
                     menu_action(
-                        "Sync Now",
+                        tr(MsgId::MenuSyncNow).as_ref(),
                         Some("refresh-cw"),
                         sync_sc.as_deref(),
                         false,
@@ -773,7 +783,7 @@ impl TopBarView {
                         MenuAction::SyncNow,
                     ),
                     menu_action(
-                        "Sync Status & Conflicts…",
+                        tr(MsgId::MenuSyncStatusConflicts).as_ref(),
                         Some("cloud"),
                         sync_status_sc.as_deref(),
                         false,
@@ -782,7 +792,7 @@ impl TopBarView {
                         MenuAction::OpenSyncStatus,
                     ),
                     menu_action(
-                        "Zotero Account…",
+                        tr(MsgId::MenuZoteroAccount).as_ref(),
                         Some("key-round"),
                         None,
                         false,
@@ -805,7 +815,7 @@ impl TopBarView {
                 let plugin_menu: Vec<PopupMenuItem> = Vec::new();
                 if !plugin_tools.is_empty() || !plugin_menu.is_empty() {
                     items.push(PopupMenuItem::Separator);
-                    items.push(PopupMenuItem::Heading("Plugins".into()));
+                    items.push(PopupMenuItem::Heading(tr(MsgId::MenuPluginsHeading).to_string()));
                     for entry in plugin_tools {
                         items.push(PopupMenuItem::Action {
                             label: entry.label,
@@ -825,7 +835,7 @@ impl TopBarView {
 
                 items.push(PopupMenuItem::Separator);
                 items.push(menu_action(
-                    "Empty Trash…",
+                    tr(MsgId::MenuEmptyTrash).as_ref(),
                     Some("trash-2"),
                     None,
                     false,
@@ -839,7 +849,7 @@ impl TopBarView {
                 let help_sc = shortcut_hint(&st, "app.shortcut_help");
                 vec![
                     menu_action(
-                        "Keyboard Shortcuts…",
+                        tr(MsgId::MenuKeyboardShortcutsEllipsis).as_ref(),
                         Some("keyboard"),
                         help_sc.as_deref(),
                         false,
@@ -848,7 +858,7 @@ impl TopBarView {
                         MenuAction::OpenShortcutHelp,
                     ),
                     menu_action(
-                        "What's New…",
+                        tr(MsgId::MenuWhatsNew).as_ref(),
                         Some("sparkles"),
                         None,
                         false,
@@ -856,72 +866,72 @@ impl TopBarView {
                         false,
                         MenuAction::OpenWhatsNew,
                     ),
-                menu_action(
-                    "Diagnostic Report…",
-                    Some("activity"),
-                    None,
-                    false,
-                    false,
-                    false,
-                    MenuAction::OpenDiagnosticReport,
-                ),
-                menu_action(
-                    "Check for Updates",
-                    Some("download"),
-                    None,
-                    false,
-                    false,
-                    false,
-                    MenuAction::OpenSettingsSection("updates".into()),
-                ),
-                PopupMenuItem::Separator,
-                menu_action(
-                    "First-Run Setup…",
-                    Some("sparkles"),
-                    None,
-                    false,
-                    false,
-                    false,
-                    MenuAction::OpenFirstRun,
-                ),
-                menu_action(
-                    "Sync Status & Conflicts…",
-                    Some("cloud"),
-                    None,
-                    false,
-                    false,
-                    false,
-                    MenuAction::OpenSyncStatus,
-                ),
-                PopupMenuItem::Separator,
-                menu_action(
-                    "Appearance Settings",
-                    Some("palette"),
-                    None,
-                    false,
-                    false,
-                    false,
-                    MenuAction::OpenSettingsSection("appearance".into()),
-                ),
-                menu_action(
-                    "Citation Settings",
-                    Some("quote"),
-                    None,
-                    false,
-                    false,
-                    false,
-                    MenuAction::OpenSettingsSection("cite".into()),
-                ),
-                menu_action(
-                    "Sync Settings",
-                    Some("refresh-cw"),
-                    None,
-                    false,
-                    false,
-                    false,
-                    MenuAction::OpenSettingsSection("sync".into()),
-                ),
-            ]
+                    menu_action(
+                        tr(MsgId::MenuDiagnosticReport).as_ref(),
+                        Some("activity"),
+                        None,
+                        false,
+                        false,
+                        false,
+                        MenuAction::OpenDiagnosticReport,
+                    ),
+                    menu_action(
+                        tr(MsgId::MenuCheckForUpdates).as_ref(),
+                        Some("download"),
+                        None,
+                        false,
+                        false,
+                        false,
+                        MenuAction::OpenSettingsSection("updates".into()),
+                    ),
+                    PopupMenuItem::Separator,
+                    menu_action(
+                        tr(MsgId::MenuFirstRunSetup).as_ref(),
+                        Some("sparkles"),
+                        None,
+                        false,
+                        false,
+                        false,
+                        MenuAction::OpenFirstRun,
+                    ),
+                    menu_action(
+                        tr(MsgId::MenuSyncStatusConflicts).as_ref(),
+                        Some("cloud"),
+                        None,
+                        false,
+                        false,
+                        false,
+                        MenuAction::OpenSyncStatus,
+                    ),
+                    PopupMenuItem::Separator,
+                    menu_action(
+                        tr(MsgId::MenuAppearanceSettings).as_ref(),
+                        Some("palette"),
+                        None,
+                        false,
+                        false,
+                        false,
+                        MenuAction::OpenSettingsSection("appearance".into()),
+                    ),
+                    menu_action(
+                        tr(MsgId::MenuCitationSettings).as_ref(),
+                        Some("quote"),
+                        None,
+                        false,
+                        false,
+                        false,
+                        MenuAction::OpenSettingsSection("cite".into()),
+                    ),
+                    menu_action(
+                        tr(MsgId::MenuSyncSettings).as_ref(),
+                        Some("refresh-cw"),
+                        None,
+                        false,
+                        false,
+                        false,
+                        MenuAction::OpenSettingsSection("sync".into()),
+                    ),
+                ]
             }
             _ => vec![],
         }
@@ -963,16 +973,17 @@ impl TopBarView {
             .id("topbar-tab-strip")
             .debug_selector(|| "topbar-tab-strip".into())
             .role(Role::TabList)
-            .aria_label("Open tabs")
+            .aria_label(tr(MsgId::ChromeOpenTabsAria))
             .flex()
+            .flex_row_dir(theme.dir)
             .flex_1()
             .min_w_0()
             .overflow_hidden()
             .items_center()
             .gap(px(if narrow { 3. } else { 4. }))
             .py(px(4.))
-            .pr(px(4.))
-            .pl(px(2.));
+            .pe(theme.dir, px(4.))
+            .ps(theme.dir, px(2.));
 
         // All open tabs (including Library) in user-reordered order (drag-to-reorder enabled)
         for (target_index, tab) in all_tabs.iter().enumerate() {
@@ -983,7 +994,7 @@ impl TopBarView {
                     SharedString::from("topbar-library-tab"),
                     None,
                     "library",
-                    SharedString::from("Library"),
+                    tr(MsgId::TabLibrary),
                     true,
                     false,
                 ),
@@ -996,7 +1007,7 @@ impl TopBarView {
                         .map(|t| t.title.trim())
                         .filter(|s| !s.is_empty())
                         .map(|s| SharedString::from(s.to_owned()))
-                        .unwrap_or_else(|| SharedString::from("Reader"));
+                        .unwrap_or_else(|| tr(MsgId::SettingsSecReader));
                     (
                         SharedString::from(format!("topbar-tab-reader-{id}")),
                         SharedString::from(format!("topbar-reader-tab-{id}")),
@@ -1013,7 +1024,7 @@ impl TopBarView {
                         .map(|t| t.title.trim())
                         .filter(|s| !s.is_empty())
                         .map(|s| SharedString::from(s.to_owned()))
-                        .unwrap_or_else(|| SharedString::from("Untitled Note"));
+                        .unwrap_or_else(|| tr(MsgId::ChromeSwitcherUntitledNote));
                     (
                         SharedString::from(format!("topbar-tab-note-{id}")),
                         SharedString::from(format!("topbar-note-tab-{id}")),
@@ -1029,7 +1040,7 @@ impl TopBarView {
                     SharedString::from(format!("topbar-new-tab-inner-{id}")),
                     Some(SharedString::from(format!("topbar-new-close-{id}"))),
                     "sparkles",
-                    SharedString::from("New Tab"),
+                    tr(MsgId::TabNewTab),
                     false,
                     false,
                 ),
@@ -1038,7 +1049,7 @@ impl TopBarView {
                     SharedString::from("topbar-settings-tab"),
                     Some(SharedString::from("topbar-settings-close")),
                     "settings",
-                    SharedString::from("Settings"),
+                    tr(MsgId::TabSettings),
                     false,
                     true,
                 ),
@@ -1353,7 +1364,7 @@ impl TopBarView {
         for lt in extra_library_tabs {
             let lt_id = lt.id.clone();
             let lt_title = if lt.title.trim().is_empty() {
-                SharedString::from("Library")
+                tr(MsgId::TabLibrary)
             } else {
                 SharedString::from(lt.title.trim().to_owned())
             };
@@ -1537,7 +1548,7 @@ impl TopBarView {
             .cursor_pointer()
             .hover(move |s| s.bg(tab_hover_bg))
             .tooltip(topbar_tooltip(zn_ui_state::platform_keys(
-                "Search open tabs (Ctrl+;)",
+                &tr(MsgId::TopBarSearchOpenTabsTip),
             )))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.state.update(cx, |st, cx| {
@@ -1629,7 +1640,7 @@ impl TopBarView {
                     theme,
                 )
                 .debug_selector(|| "topbar-split-vertical".into())
-                .tooltip(topbar_tooltip("Split side by side"))
+                .tooltip(topbar_tooltip(tr(MsgId::TopBarSplitSideBySide)))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.state.update(cx, |st, cx| {
                         st.toggle_or_set_split(SplitTabOrientation::Vertical, None, cx);
@@ -1648,7 +1659,7 @@ impl TopBarView {
                     theme,
                 )
                 .debug_selector(|| "topbar-split-horizontal".into())
-                .tooltip(topbar_tooltip("Split top & bottom"))
+                .tooltip(topbar_tooltip(tr(MsgId::TopBarSplitTopBottom)))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.state.update(cx, |st, cx| {
                         st.toggle_or_set_split(SplitTabOrientation::Horizontal, None, cx);
@@ -1791,7 +1802,7 @@ fn shortcut_hint(st: &AppState, id: &str) -> Option<String> {
 }
 
 fn menu_action(
-    label: &str,
+    label: impl Into<SharedString>,
     icon_name: Option<&str>,
     shortcut: Option<&str>,
     checked: bool,
@@ -1800,7 +1811,7 @@ fn menu_action(
     action: MenuAction,
 ) -> PopupMenuItem {
     PopupMenuItem::Action {
-        label: label.to_owned(),
+        label: label.into().to_string(),
         icon: icon_name.map(str::to_owned),
         shortcut: shortcut.map(str::to_owned),
         checked,
@@ -1836,9 +1847,9 @@ fn build_tab_context_menu(st: &AppState, tab: &ActiveTab) -> Vec<PopupMenuItem> 
     let mut items = vec![
         menu_action(
             if tab_is_pinned {
-                "Unpin Tab"
+                tr(MsgId::TopBarTabUnpin)
             } else {
-                "Pin Tab"
+                tr(MsgId::TopBarTabPin)
             },
             Some(if tab_is_pinned { "pin-off" } else { "pin" }),
             None,
@@ -1849,7 +1860,7 @@ fn build_tab_context_menu(st: &AppState, tab: &ActiveTab) -> Vec<PopupMenuItem> 
         ),
         PopupMenuItem::Separator,
         menu_action(
-            "Split Side by Side",
+            tr(MsgId::TopBarTabSplitSide),
             Some("columns-2"),
             None,
             false,
@@ -1858,7 +1869,7 @@ fn build_tab_context_menu(st: &AppState, tab: &ActiveTab) -> Vec<PopupMenuItem> 
             MenuAction::SplitTabVertical(Some(tab.clone())),
         ),
         menu_action(
-            "Split Top & Bottom",
+            tr(MsgId::TopBarTabSplitTopBottom),
             Some("rows"),
             None,
             false,
@@ -1870,7 +1881,7 @@ fn build_tab_context_menu(st: &AppState, tab: &ActiveTab) -> Vec<PopupMenuItem> 
     if st.tab_split.is_some() {
         items.push(PopupMenuItem::Separator);
         items.push(menu_action(
-            "Swap Split Panes",
+            tr(MsgId::TopBarTabSwapSplit),
             Some("arrow-left-right"),
             None,
             false,
@@ -1879,7 +1890,7 @@ fn build_tab_context_menu(st: &AppState, tab: &ActiveTab) -> Vec<PopupMenuItem> 
             MenuAction::SwapSplitPanes,
         ));
         items.push(menu_action(
-            "Close Split View",
+            tr(MsgId::TopBarTabCloseSplit),
             Some("x"),
             None,
             false,
@@ -1891,7 +1902,7 @@ fn build_tab_context_menu(st: &AppState, tab: &ActiveTab) -> Vec<PopupMenuItem> 
     if !st.closed_tab_history.is_empty() {
         items.push(PopupMenuItem::Separator);
         items.push(menu_action(
-            "Reopen Closed Tab",
+            tr(MsgId::TopBarTabReopenClosed),
             Some("history"),
             Some(&zn_ui_state::platform_keys("Ctrl+Shift+T")),
             false,
@@ -1903,7 +1914,7 @@ fn build_tab_context_menu(st: &AppState, tab: &ActiveTab) -> Vec<PopupMenuItem> 
     if *tab != ActiveTab::Library && !tab_is_pinned {
         items.push(PopupMenuItem::Separator);
         items.push(menu_action(
-            "Close Tab",
+            tr(MsgId::TopBarTabClose),
             Some("x"),
             None,
             false,

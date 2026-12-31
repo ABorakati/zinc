@@ -116,9 +116,12 @@ impl AppState {
         };
         let desc = if total > 0 {
             let pct = ((received.min(total) as f64 / total as f64) * 100.0).round() as u32;
-            format!("Downloading update… {pct}%")
+            zn_i18n::tf(
+                zn_i18n::MsgId::StateNotifDownloadingPct,
+                &[("pct", zn_i18n::Arg::Int(pct as i64))],
+            )
         } else {
-            "Downloading update…".to_owned()
+            zn_i18n::t(zn_i18n::MsgId::StateNotifDownloading).to_string()
         };
         let mut changed = false;
         let mut refreshed_toasts = Vec::new();

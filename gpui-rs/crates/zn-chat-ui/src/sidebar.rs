@@ -230,27 +230,63 @@ pub fn present_tense_tool_label(raw: &str) -> String {
         .trim_end_matches("...")
         .trim();
     if trimmed.is_empty() {
-        return "Working…".to_owned();
+        return zn_ui_theme::tr(zn_i18n::MsgId::ChatStatusWorking).to_string();
     }
-    let mapped = match trimmed {
-        "Searched your papers" => "Searching your papers",
-        "Searched library" => "Searching library",
-        "Read paper" => "Reading paper",
-        "Searched inside paper" => "Searching inside paper",
-        "Viewed figure" => "Viewing figure",
-        "Read paper details" => "Reading paper details",
-        "Read full text" => "Reading full text",
-        "Read annotations" => "Reading annotations",
-        "Inspected PDF" => "Inspecting PDF",
-        "Viewed PDF page" => "Viewing PDF page",
-        "Suggested tags" => "Suggesting tags",
-        "Suggested tag removal" => "Suggesting tag removal",
-        "Suggested item edit" => "Suggesting item edit",
-        "Suggested highlight" => "Suggesting highlight",
-        "Suggested note" => "Suggesting note",
-        other => return format!("{other}…"),
+    use zn_i18n::MsgId;
+    use zn_ui_theme::tr;
+    let mapped_id = if trimmed == "Searched your papers"
+        || trimmed == tr(MsgId::ChatToolSearchedPapers).as_ref()
+    {
+        Some(MsgId::ChatToolSearchingPapers)
+    } else if trimmed == "Searched library" || trimmed == tr(MsgId::ChatToolSearchedLibrary).as_ref()
+    {
+        Some(MsgId::ChatToolSearchingLibrary)
+    } else if trimmed == "Read paper" || trimmed == tr(MsgId::ChatToolReadPaper).as_ref() {
+        Some(MsgId::ChatToolReadingPaper)
+    } else if trimmed == "Searched inside paper"
+        || trimmed == tr(MsgId::ChatToolSearchedInsidePaper).as_ref()
+    {
+        Some(MsgId::ChatToolSearchingInsidePaper)
+    } else if trimmed == "Viewed figure" || trimmed == tr(MsgId::ChatToolViewedFigure).as_ref() {
+        Some(MsgId::ChatToolViewingFigure)
+    } else if trimmed == "Read paper details"
+        || trimmed == tr(MsgId::ChatToolReadPaperDetails).as_ref()
+    {
+        Some(MsgId::ChatToolReadingPaperDetails)
+    } else if trimmed == "Read full text" || trimmed == tr(MsgId::ChatToolReadFullText).as_ref() {
+        Some(MsgId::ChatToolReadingFullText)
+    } else if trimmed == "Read annotations"
+        || trimmed == tr(MsgId::ChatToolReadAnnotations).as_ref()
+    {
+        Some(MsgId::ChatToolReadingAnnotations)
+    } else if trimmed == "Inspected PDF" || trimmed == tr(MsgId::ChatToolInspectedPdf).as_ref() {
+        Some(MsgId::ChatToolInspectingPdf)
+    } else if trimmed == "Viewed PDF page" || trimmed == tr(MsgId::ChatToolViewedPdfPage).as_ref()
+    {
+        Some(MsgId::ChatToolViewingPdfPage)
+    } else if trimmed == "Suggested tags" || trimmed == tr(MsgId::ChatToolSuggestedTags).as_ref() {
+        Some(MsgId::ChatToolSuggestingTags)
+    } else if trimmed == "Suggested tag removal"
+        || trimmed == tr(MsgId::ChatToolSuggestedTagRemoval).as_ref()
+    {
+        Some(MsgId::ChatToolSuggestingTagRemoval)
+    } else if trimmed == "Suggested item edit"
+        || trimmed == tr(MsgId::ChatToolSuggestedItemEdit).as_ref()
+    {
+        Some(MsgId::ChatToolSuggestingItemEdit)
+    } else if trimmed == "Suggested highlight"
+        || trimmed == tr(MsgId::ChatToolSuggestedHighlight).as_ref()
+    {
+        Some(MsgId::ChatToolSuggestingHighlight)
+    } else if trimmed == "Suggested note" || trimmed == tr(MsgId::ChatToolSuggestedNote).as_ref() {
+        Some(MsgId::ChatToolSuggestingNote)
+    } else {
+        None
     };
-    format!("{mapped}…")
+    let action = mapped_id
+        .map(|id| tr(id).to_string())
+        .unwrap_or_else(|| trimmed.to_owned());
+    zn_ui_theme::tr_args(MsgId::ChatToolRunningEllipsis, &[("action", action.as_str())]).to_string()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -342,11 +378,11 @@ fn scroll_page(page: &ScrollHandle, key: &str, shift: bool) {
 /// Human-readable live label for the active turn phase.
 pub fn turn_phase_label(phase: &TurnPhase) -> String {
     match phase {
-        TurnPhase::Starting => "Starting…".to_owned(),
-        TurnPhase::Thinking => "Thinking…".to_owned(),
-        TurnPhase::Streaming => "Writing…".to_owned(),
+        TurnPhase::Starting => zn_ui_theme::tr(zn_i18n::MsgId::ChatStatusStarting).to_string(),
+        TurnPhase::Thinking => zn_ui_theme::tr(zn_i18n::MsgId::ChatStatusThinking).to_string(),
+        TurnPhase::Streaming => zn_ui_theme::tr(zn_i18n::MsgId::ChatStatusWriting).to_string(),
         TurnPhase::WaitingTool { label } => present_tense_tool_label(label),
-        TurnPhase::Cancelling => "Stopping…".to_owned(),
+        TurnPhase::Cancelling => zn_ui_theme::tr(zn_i18n::MsgId::ChatStatusStopping).to_string(),
     }
 }
 
@@ -490,6 +526,7 @@ impl TurnTimestamp {
 /// Optional desktop Ely GPUI sidebar widget for Zinc's ACP chat integration.
 pub struct ChatSidebarView {
     rev: u64,
+    locale_gen: u64,
     next_seq: Arc<AtomicU64>,
     chat_limits: ChatLimits,
     sidebar_limits: SidebarLimits,
@@ -612,19 +649,29 @@ impl ChatSidebarView {
         let composer = cx.new(|cx| {
             TextInput::new(window, cx)
                 .multi_line(1, 64)
-                .placeholder("Ask about your library…")
+                .placeholder(zn_ui_theme::tr(zn_i18n::MsgId::ChatAskLibraryPh))
         });
-        let custom_name_input =
-            cx.new(|cx| TextInput::new(window, cx).placeholder("Name (e.g. My Assistant)"));
-        let custom_exe_input =
-            cx.new(|cx| TextInput::new(window, cx).placeholder("Command (e.g. node)"));
-        let custom_args_input =
-            cx.new(|cx| TextInput::new(window, cx).placeholder("Arguments (optional)"));
-        let catalog_search_input =
-            cx.new(|cx| TextInput::new(window, cx).placeholder("Search assistants…"));
+        let custom_name_input = cx.new(|cx| {
+            TextInput::new(window, cx)
+                .placeholder(zn_ui_theme::tr(zn_i18n::MsgId::ChatCustomNamePh))
+        });
+        let custom_exe_input = cx.new(|cx| {
+            TextInput::new(window, cx)
+                .placeholder(zn_ui_theme::tr(zn_i18n::MsgId::ChatCustomCommandPh))
+        });
+        let custom_args_input = cx.new(|cx| {
+            TextInput::new(window, cx)
+                .placeholder(zn_ui_theme::tr(zn_i18n::MsgId::ChatCustomArgsPh))
+        });
+        let catalog_search_input = cx.new(|cx| {
+            TextInput::new(window, cx)
+                .placeholder(zn_ui_theme::tr(zn_i18n::MsgId::ChatSearchAssistantsPh))
+        });
 
-        let search_folder_input =
-            cx.new(|cx| TextInput::new(window, cx).placeholder("Folder, such as ~/.local/bin"));
+        let search_folder_input = cx.new(|cx| {
+            TextInput::new(window, cx)
+                .placeholder(zn_ui_theme::tr(zn_i18n::MsgId::ChatSearchFolderPh))
+        });
         cx.subscribe(&search_folder_input, |this, _, ev: &InputEvent, cx| {
             if *ev == InputEvent::Submit {
                 this.add_search_folder(cx);
@@ -659,6 +706,7 @@ impl ChatSidebarView {
         });
         let mut view = Self {
             rev: 1,
+            locale_gen: zn_i18n::active_generation(),
             next_seq: Arc::new(AtomicU64::new(1)),
             chat_limits: config.chat_limits,
             sidebar_limits: config.sidebar_limits,
@@ -1017,13 +1065,13 @@ impl ChatSidebarView {
     }
 
     /// What the running question needs from the user before it can go on.
-    fn waiting_for_user(&self) -> Option<&'static str> {
+    fn waiting_for_user(&self) -> Option<SharedString> {
         if self.is_waiting_for_approval() {
-            Some("Waiting for your approval")
+            Some(zn_ui_theme::tr(zn_i18n::MsgId::ChatWaitApproval))
         } else if self.active_turn.is_some() && self.question.is_some() {
-            Some("Waiting for your answer")
+            Some(zn_ui_theme::tr(zn_i18n::MsgId::ChatWaitingForAnswer))
         } else if self.sign_in.is_some() && self.should_show_working_row() {
-            Some("Sign in below to get your answer")
+            Some(zn_ui_theme::tr(zn_i18n::MsgId::ChatWaitSignIn))
         } else {
             None
         }
@@ -1042,14 +1090,18 @@ impl ChatSidebarView {
     /// Current working indicator text (with elapsed time after 2s), or `None` when idle.
     pub fn working_status_text(&self, cx: &gpui::App) -> Option<String> {
         if let Some(wait) = self.waiting_for_user() {
-            return Some(wait.to_owned());
+            return Some(wait.to_string());
         }
         let base = if self.connecting_with_question() {
             let name = self
                 .selected_agent()
                 .map(|a| sanitize_display_text(&a.display_name, 48, false))
                 .unwrap_or_else(|| "assistant".to_owned());
-            format!("Connecting to {name}…")
+            zn_ui_theme::tr_args(
+                zn_i18n::MsgId::ChatConnectingTo,
+                &[("name", name.as_str())],
+            )
+            .to_string()
         } else if let Some(turn) = &self.active_turn {
             // The running card right above already names the tool.
             let on_card = matches!(turn.phase, TurnPhase::WaitingTool { .. })
@@ -1057,7 +1109,7 @@ impl ChatSidebarView {
                     |row| matches!(row.tool_calls.as_slice(), [tc] if !tc.done && !tc.failed),
                 );
             if on_card {
-                "Working…".to_owned()
+                zn_ui_theme::tr(zn_i18n::MsgId::ChatStatusWorking).to_string()
             } else {
                 turn_phase_label(&turn.phase)
             }
@@ -1766,6 +1818,22 @@ impl ChatSidebarView {
         items
     }
 
+    fn suggestion_prompts_tr(&self) -> Vec<SharedString> {
+        let mut items = vec![
+            zn_ui_theme::tr(zn_i18n::MsgId::ChatStarterMainThemes),
+            zn_ui_theme::tr(zn_i18n::MsgId::ChatStarterDisagree),
+            zn_ui_theme::tr(zn_i18n::MsgId::ChatStarterRecent),
+        ];
+        if self
+            .context_chips
+            .iter()
+            .any(|chip| chip.kind == ContextChipKind::OpenPdf)
+        {
+            items.push(zn_ui_theme::tr(zn_i18n::MsgId::ChatStarterSummarisePdf));
+        }
+        items
+    }
+
     pub fn drain_events(&self) -> Vec<ChatControllerEnvelope> {
         let mut guard = self.queued_events.lock().unwrap_or_else(|p| p.into_inner());
         std::mem::take(&mut *guard)
@@ -2460,15 +2528,15 @@ impl ChatSidebarView {
     fn assistant_rows(&self) -> Vec<Row> {
         let mut rows = Vec::with_capacity(self.agents.len() + 2);
         if !self.agents.is_empty() {
-            rows.push(Row::Heading("Assistant".into()));
+            rows.push(Row::Heading(zn_ui_theme::tr(zn_i18n::MsgId::ChatAssistantLabel).to_string()));
         }
         for agent in &self.agents {
             let suffix = if !agent.installed {
-                " (not installed)"
+                zn_i18n::t(zn_i18n::MsgId::ChatSuffixNotInstalled)
             } else if !agent.acp_supported {
-                " (needs add-on)"
+                zn_i18n::t(zn_i18n::MsgId::ChatSuffixNeedsAddon)
             } else {
-                ""
+                zn_i18n::SharedText::Static("")
             };
             rows.push(Row::action(
                 "assistant",
@@ -2489,7 +2557,7 @@ impl ChatSidebarView {
         rows.push(Row::action(
             "add",
             "assistant",
-            "Add assistant…".into(),
+            zn_ui_theme::tr(zn_i18n::MsgId::ChatAddAssistantEllipsis).to_string(),
             Icon::new(IconName::Plus),
             false,
             false,
@@ -2599,14 +2667,14 @@ impl ChatSidebarView {
                                 .min_w_0()
                                 .text_size(theme.text_size(TextSize::Xs))
                                 .text_color(colors.fg)
-                                .child("Checking what is needed…"),
+                                .child(zn_ui_theme::tr(zn_i18n::MsgId::ChatCheckingNeeded)),
                         ),
                 )
                 .child(
                     div().flex().flex_row().justify_end().child(
                         Button::new(
                             SharedString::from(format!("{row_id}-check-cancel")),
-                            "Cancel",
+                            zn_ui_theme::tr(zn_i18n::MsgId::SecurityCancel),
                         )
                         .variant(ButtonVariant::Ghost)
                         .size(ControlSize::Sm)
@@ -2715,16 +2783,20 @@ impl ChatSidebarView {
                                     div()
                                         .text_size(theme.text_size(TextSize::Xs))
                                         .text_color(colors.fg_muted)
-                                        .child("runs the add-on; used only by Zinc"),
+                                        .child(zn_ui_theme::tr(zn_i18n::MsgId::ChatRunsAddonHint)),
                                 )
                             }),
                     );
                 }
                 let more_button = if hidden > 0 || (self.addon_list_expanded && items.len() > 6) {
                     let label = if hidden > 0 {
-                        format!("and {hidden} more")
+                        let hidden_s = hidden.to_string();
+                        zn_ui_theme::tr_args(
+                            zn_i18n::MsgId::ChatAddonAndMore,
+                            &[("count", hidden_s.as_str())],
+                        )
                     } else {
-                        "Show fewer".to_owned()
+                        zn_ui_theme::tr(zn_i18n::MsgId::ChatAddonShowFewer)
                     };
                     Some(
                         div().flex().flex_row().child(
@@ -2760,7 +2832,10 @@ impl ChatSidebarView {
                             .text_size(theme.text_size(TextSize::Xs))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(colors.fg)
-                            .child(format!("Install the {display_name} add-on?")),
+                            .child(zn_ui_theme::tf(
+                    zn_i18n::MsgId::ChatInstallAddonTitle,
+                    &[("name", zn_i18n::Arg::Text(&display_name))],
+                )),
                     )
                     .child(
                         div()
@@ -2780,7 +2855,10 @@ impl ChatSidebarView {
                                 .text_size(theme.text_size(TextSize::Xs))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(colors.fg_muted)
-                                .child(format!("From {host}:")),
+                                .child(zn_ui_theme::tf(
+                    zn_i18n::MsgId::ChatFromHost,
+                    &[("host", zn_i18n::Arg::Ltr(&host))],
+                )),
                         )
                     })
                     .child(file_rows)
@@ -2795,7 +2873,10 @@ impl ChatSidebarView {
                                     .text_size(theme.text_size(TextSize::Xs))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(colors.fg)
-                                    .child(format!("Total: {total_str}")),
+                                    .child(zn_ui_theme::tf(
+                    zn_i18n::MsgId::ChatTotalSize,
+                    &[("total", zn_i18n::Arg::Ltr(&total_str))],
+                )),
                             )
                             .child(
                                 div()
@@ -2813,10 +2894,7 @@ impl ChatSidebarView {
                         div()
                             .text_size(theme.text_size(TextSize::Xs))
                             .text_color(colors.fg_muted)
-                            .child(
-                                "The add-on is separate software with its own licence. \
-                                 It runs on this computer with your permissions.",
-                            ),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ChatAddonConsentNotice)),
                     )
                     .child(
                         div()
@@ -2828,7 +2906,7 @@ impl ChatSidebarView {
                             .child(
                                 Button::new(
                                     SharedString::from(format!("{row_id}-consent-cancel")),
-                                    "Cancel",
+                                    zn_ui_theme::tr(zn_i18n::MsgId::SecurityCancel),
                                 )
                                 .variant(ButtonVariant::Ghost)
                                 .size(ControlSize::Sm)
@@ -2843,7 +2921,7 @@ impl ChatSidebarView {
                                 // Never take initial keyboard focus here; sole emitter of ConfirmAddonInstall.
                                 Button::new(
                                     SharedString::from(format!("{row_id}-consent-confirm")),
-                                    "Download and install",
+                                    zn_ui_theme::tr(zn_i18n::MsgId::ChatDownloadAndInstall),
                                 )
                                 .variant(ButtonVariant::Primary)
                                 .size(ControlSize::Sm)
@@ -2899,7 +2977,7 @@ impl ChatSidebarView {
                             .child(
                                 Button::new(
                                     SharedString::from(format!("{row_id}-dl-cancel")),
-                                    "Cancel",
+                                    zn_ui_theme::tr(zn_i18n::MsgId::SecurityCancel),
                                 )
                                 .variant(ButtonVariant::Ghost)
                                 .size(ControlSize::Sm)
@@ -2938,14 +3016,14 @@ impl ChatSidebarView {
                                 .min_w_0()
                                 .text_size(theme.text_size(TextSize::Xs))
                                 .text_color(colors.fg)
-                                .child("Files checked. Making sure it starts…"),
+                                .child(zn_ui_theme::tr(zn_i18n::MsgId::ChatFilesCheckedStarting)),
                         ),
                 )
                 .child(
                     div().flex().flex_row().justify_end().child(
                         Button::new(
                             SharedString::from(format!("{row_id}-start-cancel")),
-                            "Cancel",
+                            zn_ui_theme::tr(zn_i18n::MsgId::SecurityCancel),
                         )
                         .variant(ButtonVariant::Ghost)
                         .size(ControlSize::Sm)
@@ -2984,7 +3062,7 @@ impl ChatSidebarView {
                             .child(
                                 Button::new(
                                     SharedString::from(format!("{row_id}-fail-close")),
-                                    "Close",
+                                    zn_ui_theme::tr(zn_i18n::MsgId::SecurityClose),
                                 )
                                 .variant(ButtonVariant::Ghost)
                                 .size(ControlSize::Sm)
@@ -2998,7 +3076,7 @@ impl ChatSidebarView {
                             .child(
                                 Button::new(
                                     SharedString::from(format!("{row_id}-fail-retry")),
-                                    "Try again",
+                                    zn_ui_theme::tr(zn_i18n::MsgId::SecurityTryAgain),
                                 )
                                 .variant(ButtonVariant::Primary)
                                 .size(ControlSize::Sm)
@@ -3046,7 +3124,7 @@ impl ChatSidebarView {
                     .child(
                         Button::new(
                             SharedString::from(format!("custom-cancel-{form_key}")),
-                            "Cancel",
+                            zn_ui_theme::tr(zn_i18n::MsgId::SecurityCancel),
                         )
                         .variant(ButtonVariant::Ghost)
                         .size(ControlSize::Sm)
@@ -3060,7 +3138,7 @@ impl ChatSidebarView {
                     .child(
                         Button::new(
                             SharedString::from(format!("custom-save-{form_key}")),
-                            "Add",
+                            zn_ui_theme::tr(zn_i18n::MsgId::SecurityAdd),
                         )
                         .variant(ButtonVariant::Primary)
                         .size(ControlSize::Sm)
@@ -3158,7 +3236,7 @@ impl ChatSidebarView {
                             .child(
                                 Button::new(
                                     SharedString::from(format!("agent-rm-cancel-{}", agent.id)),
-                                    "Cancel",
+                                    zn_ui_theme::tr(zn_i18n::MsgId::SecurityCancel),
                                 )
                                 .variant(ButtonVariant::Ghost)
                                 .size(ControlSize::Sm)
@@ -3172,7 +3250,7 @@ impl ChatSidebarView {
                             .child(
                                 Button::new(
                                     SharedString::from(format!("agent-rm-confirm-{}", agent.id)),
-                                    "Remove?",
+                                    zn_ui_theme::tr(zn_i18n::MsgId::ChatConfirmRemoveBtn),
                                 )
                                 .variant(ButtonVariant::Danger)
                                 .size(ControlSize::Sm)
@@ -3192,7 +3270,7 @@ impl ChatSidebarView {
                         div().flex_none().child(
                             Button::new(
                                 SharedString::from(format!("agent-rm-{}", agent.id)),
-                                "Remove",
+                                zn_ui_theme::tr(zn_i18n::MsgId::SecurityRemove),
                             )
                             .variant(ButtonVariant::Ghost)
                             .size(ControlSize::Sm)
@@ -3217,7 +3295,7 @@ impl ChatSidebarView {
                 ));
                 let action = if in_settings && is_this_connected {
                     let weak_disc = cx.entity().downgrade();
-                    Button::new(SharedString::from(format!("{row_id}-disc")), "Disconnect")
+                    Button::new(SharedString::from(format!("{row_id}-disc")), zn_ui_theme::tr(zn_i18n::MsgId::ChatDisconnect))
                         .variant(ButtonVariant::Danger)
                         .size(ControlSize::Sm)
                         .on_click(move |_, _, cx| {
@@ -3229,7 +3307,7 @@ impl ChatSidebarView {
                 } else if is_this_connecting {
                     Button::new(
                         SharedString::from(format!("{row_id}-connecting")),
-                        "Connecting…",
+                        zn_ui_theme::tr(zn_i18n::MsgId::ChatConnectingEllipsis),
                     )
                     .variant(ButtonVariant::Secondary)
                     .size(ControlSize::Sm)
@@ -3237,7 +3315,7 @@ impl ChatSidebarView {
                 } else {
                     let weak_conn = cx.entity().downgrade();
                     let aid = agent_id.clone();
-                    Button::new(SharedString::from(format!("{row_id}-conn")), "Connect")
+                    Button::new(SharedString::from(format!("{row_id}-conn")), zn_ui_theme::tr(zn_i18n::MsgId::ChromeConnectBtn))
                         .variant(if !is_connected {
                             ButtonVariant::Primary
                         } else {
@@ -3302,11 +3380,11 @@ impl ChatSidebarView {
                                 )
                                 .child(
                                     div().flex().flex_row().child(
-                                        Badge::new(if is_this_connected {
-                                            "Connected"
+                                        Badge::new(zn_ui_theme::tr(if is_this_connected {
+                                            zn_i18n::MsgId::ChatStatusConnected
                                         } else {
-                                            "Ready"
-                                        })
+                                            zn_i18n::MsgId::ChromeAddIdReady
+                                        }))
                                         .tone(Tone::Success)
                                         .dot(),
                                     ),
@@ -3348,7 +3426,7 @@ impl ChatSidebarView {
                     .as_deref()
                     .map(|s| sanitize_display_text(s, max_text * 2, true))
                     .unwrap_or_else(|| {
-                        "This assistant needs an add-on before Zinc can connect.".to_owned()
+                        zn_i18n::t(zn_i18n::MsgId::ChatAddonNeedsDesc).to_string()
                     });
                 let url = agent
                     .upstream_url
@@ -3391,14 +3469,14 @@ impl ChatSidebarView {
                                 div()
                                     .flex()
                                     .flex_row()
-                                    .child(Badge::new("Needs setup").tone(Tone::Warning)),
+                                    .child(Badge::new(zn_ui_theme::tr(zn_i18n::MsgId::ChatNeedsSetup)).tone(Tone::Warning)),
                             )
                             .when(in_settings, |el| {
                                 el.child(
                                     div()
                                         .text_size(text_xs)
                                         .text_color(colors.fg_muted)
-                                        .child("Zinc needs a small add-on to talk to it."),
+                                        .child(zn_ui_theme::tr(zn_i18n::MsgId::ChatNeedsSmallAddon)),
                                 )
                             })
                             .children(programs),
@@ -3413,11 +3491,11 @@ impl ChatSidebarView {
                             .child(
                                 Button::new(
                                     SharedString::from(format!("{row_id}-install")),
-                                    if in_settings {
-                                        "Install add-on"
+                                    zn_ui_theme::tr(if in_settings {
+                                        zn_i18n::MsgId::ChatBtnInstallAddon
                                     } else {
-                                        "Set up"
-                                    },
+                                        zn_i18n::MsgId::ChatBtnSetUp
+                                    }),
                                 )
                                 .variant(ButtonVariant::Primary)
                                 .size(ControlSize::Sm)
@@ -3435,11 +3513,11 @@ impl ChatSidebarView {
                                 el.child(
                                     Button::new(
                                         SharedString::from(format!("{row_id}-setup")),
-                                        if expanded {
-                                            "Hide steps"
+                                        zn_ui_theme::tr(if expanded {
+                                            zn_i18n::MsgId::ChatBtnHideSteps
                                         } else {
-                                            "Set up by hand"
-                                        },
+                                            zn_i18n::MsgId::ChatBtnSetUpByHand
+                                        }),
                                     )
                                     .variant(ButtonVariant::Ghost)
                                     .size(ControlSize::Sm)
@@ -3491,7 +3569,7 @@ impl ChatSidebarView {
                                             .text_size(text_xs)
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(colors.warning)
-                                            .child("Set up instructions"),
+                                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ChatSetupInstructions)),
                                     ),
                             )
                             .child(
@@ -3537,7 +3615,7 @@ impl ChatSidebarView {
                                 .flex_none()
                                 .text_size(text_xs)
                                 .text_color(colors.fg_subtle)
-                                .child("Not installed"),
+                                .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsStatusNotInstalled)),
                         ),
                 );
             }
@@ -3549,7 +3627,7 @@ impl ChatSidebarView {
         list = list.child(
             Button::new(
                 SharedString::from(format!("assistant-add-catalog-{form_key}")),
-                "Add assistant…",
+                zn_ui_theme::tr(zn_i18n::MsgId::ChatAddAssistantEllipsis),
             )
             .variant(ButtonVariant::Ghost)
             .size(ControlSize::Sm)
@@ -3576,21 +3654,37 @@ impl ChatSidebarView {
         } else if working_live {
             let label = self
                 .working_status_text(cx)
-                .unwrap_or_else(|| "Working…".to_owned());
+                .unwrap_or_else(|| zn_ui_theme::tr(zn_i18n::MsgId::ChatStatusWorking).to_string());
             (colors.accent, label.into())
         } else {
             match &self.connection {
-                AgentConnectionState::Disconnected => {
-                    (colors.fg_subtle.opacity(0.6), "Disconnected".into())
-                }
-                AgentConnectionState::Connecting => (colors.accent, "Connecting…".into()),
+                AgentConnectionState::Disconnected => (
+                    colors.fg_subtle.opacity(0.6),
+                    zn_ui_theme::tr(zn_i18n::MsgId::ChatConnDisconnected),
+                ),
+                AgentConnectionState::Connecting => (
+                    colors.accent,
+                    zn_ui_theme::tr(zn_i18n::MsgId::ChatConnConnecting),
+                ),
                 AgentConnectionState::Connected { agent_name, .. } => {
                     let name = sanitize_display_text(agent_name, 48, false);
-                    (colors.success, format!("Connected to {name}").into())
+                    (
+                        colors.success,
+                        zn_ui_theme::tr_args(
+                            zn_i18n::MsgId::ChatConnConnectedTo,
+                            &[("name", name.as_str())],
+                        ),
+                    )
                 }
                 AgentConnectionState::Error { message } => {
                     let msg = sanitize_display_text(message, 120, false);
-                    (colors.danger, format!("Error: {msg}").into())
+                    (
+                        colors.danger,
+                        zn_ui_theme::tr_args(
+                            zn_i18n::MsgId::SettingsBbtErrorMsg,
+                            &[("msg", msg.as_str())],
+                        ),
+                    )
                 }
             }
         };
@@ -3613,12 +3707,22 @@ impl ChatSidebarView {
         let weak_settings = cx.entity().downgrade();
         let weak_close = cx.entity().downgrade();
 
+        let ui_dir = cx
+            .try_global::<zn_ui_theme::ThemeTokens>()
+            .map(|t| t.dir)
+            .unwrap_or_else(|| {
+                if zn_i18n::is_rtl() {
+                    zn_ui_theme::Dir::Rtl
+                } else {
+                    zn_ui_theme::Dir::Ltr
+                }
+            });
+        use zn_ui_theme::rtl::LogicalStyled as _;
         div()
             .id("sidebar-header")
             .relative()
             .flex_none()
-            .flex()
-            .flex_row()
+            .flex_row_dir(ui_dir)
             .items_center()
             .justify_between()
             .gap(px(4.))
@@ -3628,8 +3732,7 @@ impl ChatSidebarView {
             .border_color(colors.border)
             .child(
                 div()
-                    .flex()
-                    .flex_row()
+                    .flex_row_dir(ui_dir)
                     .items_center()
                     .gap(px(7.))
                     .min_w_0()
@@ -3637,21 +3740,20 @@ impl ChatSidebarView {
                         div()
                             .text_size(theme.text_size(TextSize::Sm))
                             .text_color(colors.fg)
-                            .child("AI Chat"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ChatTitle)),
                     )
                     .child(status_dot),
             )
             .child(
                 div()
-                    .flex()
-                    .flex_row()
+                    .flex_row_dir(ui_dir)
                     .items_center()
                     .gap(px(2.))
                     .child(
                         IconButton::new("sidebar-new-chat", IconName::Plus)
                             .variant(ButtonVariant::Ghost)
                             .size(ControlSize::Sm)
-                            .tooltip("New chat")
+                            .tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ChatNewChat))
                             .disabled(!self.controller_attached || !self.ai_chat_enabled)
                             .on_click(move |_, _, cx| {
                                 let _ = weak_new.update(cx, |this, cx| {
@@ -3667,7 +3769,7 @@ impl ChatSidebarView {
                         IconButton::new("sidebar-settings-toggle", IconName::Settings)
                             .variant(ButtonVariant::Ghost)
                             .size(ControlSize::Sm)
-                            .tooltip("Settings")
+                            .tooltip(zn_ui_theme::tr(zn_i18n::MsgId::A11ySettings))
                             .on_click(move |_, _, cx| {
                                 let _ = weak_settings.update(cx, |this, cx| {
                                     let next = !this.settings_open;
@@ -3679,7 +3781,7 @@ impl ChatSidebarView {
                         IconButton::new("sidebar-close", IconName::X)
                             .variant(ButtonVariant::Ghost)
                             .size(ControlSize::Sm)
-                            .tooltip("Close")
+                            .tooltip(zn_ui_theme::tr(zn_i18n::MsgId::CommonClose))
                             .on_click(move |_, _, cx| {
                                 let _ = weak_close.update(cx, |this, cx| {
                                     this.emit_event(ChatSidebarEvent::CloseSidebar);
@@ -3740,7 +3842,7 @@ impl ChatSidebarView {
                 .child(
                     Button::new(
                         SharedString::from(format!("search-folder-rm-{ix}")),
-                        "Remove",
+                        zn_ui_theme::tr(zn_i18n::MsgId::CommonRemove),
                     )
                     .variant(ButtonVariant::Ghost)
                     .size(ControlSize::Sm)
@@ -3762,7 +3864,7 @@ impl ChatSidebarView {
                 div()
                     .text_size(text_xs)
                     .text_color(colors.fg_muted)
-                    .child("Is an assistant missing, or is it the wrong one? Add the folder its program is in. Zinc looks there first, also for programs it needs, such as Node.js."),
+                    .child(zn_ui_theme::tr(zn_i18n::MsgId::ChatMissingAssistantPathHint)),
             )
             .children(rows)
             .child(
@@ -3777,7 +3879,7 @@ impl ChatSidebarView {
                             .child(Input::new(&self.search_folder_input).size(ControlSize::Sm)),
                     )
                     .child(
-                        Button::new("search-folder-add", "Add folder")
+                        Button::new("search-folder-add", zn_ui_theme::tr(zn_i18n::MsgId::ChatAddFolder))
                             .variant(ButtonVariant::Secondary)
                             .size(ControlSize::Sm)
                             .disabled(!self.controller_attached)
@@ -3806,7 +3908,11 @@ impl ChatSidebarView {
             return div().into_any_element();
         }
         let max_text = self.sidebar_limits.max_display_text_bytes;
-        let notice = sanitize_display_text(&self.trust_warning.notice, max_text * 2, true);
+        let notice = if self.trust_warning.notice == crate::default_external_cli_trust_notice() {
+            zn_ui_theme::tr(zn_i18n::MsgId::ChatTrustNoticeBody).to_string()
+        } else {
+            sanitize_display_text(&self.trust_warning.notice, max_text * 2, true)
+        };
         let weak_ack = cx.entity().downgrade();
         let weak_dismiss = cx.entity().downgrade();
 
@@ -3815,10 +3921,10 @@ impl ChatSidebarView {
                 .debug_selector(|| "trust-select-first".to_owned())
                 .text_size(cx.theme().text_size(TextSize::Sm))
                 .text_color(cx.theme().colors.fg_muted)
-                .child("Select an assistant first")
+                .child(zn_ui_theme::tr(zn_i18n::MsgId::ChatSelectAssistantFirst))
                 .into_any_element()
         } else if blocking {
-            Button::new("sidebar-trust-ack", "Accept")
+            Button::new("sidebar-trust-ack", zn_ui_theme::tr(zn_i18n::MsgId::ChatAccept))
                 .variant(ButtonVariant::Primary)
                 .size(ControlSize::Sm)
                 .on_click(move |_, _, cx| {
@@ -3832,7 +3938,7 @@ impl ChatSidebarView {
                 })
                 .into_any_element()
         } else {
-            Button::new("sidebar-trust-dismiss", "Close")
+            Button::new("sidebar-trust-dismiss", zn_ui_theme::tr(zn_i18n::MsgId::SecurityClose))
                 .variant(ButtonVariant::Secondary)
                 .size(ControlSize::Sm)
                 .on_click(move |_, _, cx| {
@@ -3853,7 +3959,7 @@ impl ChatSidebarView {
                 Alert::new(
                     "sidebar-trust-alert",
                     Severity::Warning,
-                    "Privacy and permissions",
+                    zn_ui_theme::tr(zn_i18n::MsgId::ChatPrivacyAndPermissions),
                 )
                 .body(notice)
                 .action(action),
@@ -3955,7 +4061,11 @@ impl ChatSidebarView {
                                         "change-more-{}-{d_ix}",
                                         change.id
                                     )),
-                                    if expanded { "Show less" } else { "Show more" },
+                                    zn_ui_theme::tr(if expanded {
+                                        zn_i18n::MsgId::ChatChangeShowLess
+                                    } else {
+                                        zn_i18n::MsgId::ChatChangeShowMore
+                                    }),
                                 )
                                 .variant(ButtonVariant::Link)
                                 .size(ControlSize::Sm)
@@ -3984,11 +4094,11 @@ impl ChatSidebarView {
                     div()
                         .text_size(theme.text_size(TextSize::Xs))
                         .text_color(colors.fg_muted)
-                        .child(if allowed {
-                            "Allowed — waiting…"
+                        .child(zn_ui_theme::tr(if allowed {
+                            zn_i18n::MsgId::ChatChangeAllowedWaiting
                         } else {
-                            "Not allowed — waiting…"
-                        }),
+                            zn_i18n::MsgId::ChatChangeDeniedWaiting
+                        })),
                 )
                 .into_any_element()
         } else {
@@ -4008,7 +4118,7 @@ impl ChatSidebarView {
                 .child(div().debug_selector(|| "change-deny".into()).child(
                     Button::new(
                         SharedString::from(format!("change-deny-{}", change.id)),
-                        "Don't allow",
+                        zn_ui_theme::tr(zn_i18n::MsgId::ChatDontAllow),
                     )
                     .variant(ButtonVariant::Ghost)
                     .size(ControlSize::Sm)
@@ -4020,7 +4130,7 @@ impl ChatSidebarView {
                 ))
                 .when(!has_destructive && unanswered_count > 1, |el| {
                     el.child(div().debug_selector(|| "change-allow-all".into()).child(
-                        Button::new("change-allow-all", "Allow all")
+                        Button::new("change-allow-all", zn_ui_theme::tr(zn_i18n::MsgId::ChatAllowAll))
                             .variant(ButtonVariant::Secondary)
                             .size(ControlSize::Sm)
                             .disabled(!armed)
@@ -4034,7 +4144,7 @@ impl ChatSidebarView {
                 .child(div().debug_selector(|| "change-allow".into()).child(
                     Button::new(
                         SharedString::from(format!("change-allow-{}", change.id)),
-                        "Allow",
+                        zn_ui_theme::tr(zn_i18n::MsgId::CommonAllow),
                     )
                     .variant(if destructive {
                         ButtonVariant::Danger
@@ -4112,8 +4222,14 @@ impl ChatSidebarView {
                             .when(total > 1, |el| {
                                 el.child(
                                     div().flex_none().child(
-                                        Badge::new(format!("{} of {total}", current_ix + 1))
-                                            .tone(Tone::Neutral),
+                                        Badge::new(zn_ui_theme::tf(
+                                            zn_i18n::MsgId::ChatChangeIndexOfTotal,
+                                            &[
+                                                ("current", zn_i18n::Arg::Int((current_ix + 1) as i64)),
+                                                ("total", zn_i18n::Arg::Int(total as i64)),
+                                            ],
+                                        ))
+                                        .tone(Tone::Neutral),
                                     ),
                                 )
                             }),
@@ -4125,7 +4241,7 @@ impl ChatSidebarView {
                                 .text_size(theme.text_size(TextSize::Xs))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(colors.danger)
-                                .child("This removes or replaces something."),
+                                .child(zn_ui_theme::tr(zn_i18n::MsgId::ChatDestructiveActionWarning)),
                         )
                     })
                     .when(!change.details.is_empty(), |el| {
@@ -4235,7 +4351,10 @@ impl ChatSidebarView {
                             .text_size(theme.text_size(TextSize::Sm))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(colors.fg)
-                            .child(format!("Sign in to {agent_name}")),
+                            .child(zn_ui_theme::tf(
+                    zn_i18n::MsgId::ChatSignInToAgent,
+                    &[("agent", zn_i18n::Arg::Text(&agent_name))],
+                )),
                     )
                     .when(waiting, |el| {
                         el.child(
@@ -4257,7 +4376,7 @@ impl ChatSidebarView {
                                         .min_w_0()
                                         .text_size(theme.text_size(TextSize::Xs))
                                         .text_color(colors.fg_muted)
-                                        .child("Finish signing in, then come back here."),
+                                        .child(zn_ui_theme::tr(zn_i18n::MsgId::ChatFinishSignIn)),
                                 ),
                         )
                     })
@@ -4277,7 +4396,7 @@ impl ChatSidebarView {
                         let weak_cancel = cx.entity().downgrade();
                         el.child(
                             div().flex().flex_row().justify_end().child(
-                                Button::new("sidebar-sign-in-cancel", "Cancel")
+                                Button::new("sidebar-sign-in-cancel", zn_ui_theme::tr(zn_i18n::MsgId::CommonCancel))
                                     .variant(ButtonVariant::Secondary)
                                     .size(ControlSize::Sm)
                                     .on_click(move |_, _, cx| {
@@ -4324,7 +4443,7 @@ impl ChatSidebarView {
             .border_b_1()
             .border_color(colors.border)
             .child(
-                Button::new("sidebar-catalog-back", "Back")
+                Button::new("sidebar-catalog-back", zn_ui_theme::tr(zn_i18n::MsgId::ReaderBack))
                     .variant(ButtonVariant::Ghost)
                     .size(ControlSize::Sm)
                     .icon(IconName::ArrowLeft)
@@ -4340,7 +4459,7 @@ impl ChatSidebarView {
                     .text_size(text_xs)
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(colors.fg)
-                    .child("Add assistant"),
+                    .child(zn_ui_theme::tr(zn_i18n::MsgId::ChatAddAssistant)),
             );
 
         let search_bar = div()
@@ -4371,7 +4490,7 @@ impl ChatSidebarView {
                     div()
                         .text_size(text_xs)
                         .text_color(colors.fg_muted)
-                        .child("Loading assistants…"),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::ChatLoadingAssistants)),
                 )
                 .into_any_element(),
             CatalogView::Failed { message } => {
@@ -4393,7 +4512,7 @@ impl ChatSidebarView {
                             .child(clean),
                     )
                     .child(
-                        Button::new("sidebar-catalog-retry", "Try again")
+                        Button::new("sidebar-catalog-retry", zn_ui_theme::tr(zn_i18n::MsgId::SettingsTryAgain))
                             .variant(ButtonVariant::Primary)
                             .size(ControlSize::Sm)
                             .on_click(move |_, _, cx| {
@@ -4422,9 +4541,12 @@ impl ChatSidebarView {
                 if filtered.is_empty() {
                     let clean_q = sanitize_display_text(query.trim(), 64, false);
                     let msg = if clean_q.is_empty() {
-                        "No assistants available.".to_owned()
+                        zn_ui_theme::tr(zn_i18n::MsgId::ChatNoAssistantsAvailable)
                     } else {
-                        format!("No assistant matches \"{clean_q}\".")
+                        zn_ui_theme::tr_args(
+                            zn_i18n::MsgId::ChatNoAssistantMatches,
+                            &[("query", clean_q.as_str())],
+                        )
                     };
                     list = list.child(
                         div()
@@ -4465,7 +4587,7 @@ impl ChatSidebarView {
                                     .child(
                                         Button::new(
                                             SharedString::from(format!("{row_id}-add")),
-                                            "Add",
+                                            zn_ui_theme::tr(zn_i18n::MsgId::CommonAdd),
                                         )
                                         .variant(ButtonVariant::Primary)
                                         .size(ControlSize::Sm)
@@ -4482,7 +4604,7 @@ impl ChatSidebarView {
                                         div()
                                             .text_size(text_xs)
                                             .text_color(colors.success)
-                                            .child("On this computer"),
+                                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ChatOnThisComputer)),
                                     )
                                     .into_any_element()
                             }
@@ -4494,7 +4616,7 @@ impl ChatSidebarView {
                                     .child(
                                         Button::new(
                                             SharedString::from(format!("{row_id}-install")),
-                                            "Install",
+                                            zn_ui_theme::tr(zn_i18n::MsgId::CommonInstall),
                                         )
                                         .variant(ButtonVariant::Secondary)
                                         .size(ControlSize::Sm)
@@ -4522,7 +4644,7 @@ impl ChatSidebarView {
                                     .child(
                                         Button::new(
                                             SharedString::from(format!("{row_id}-connect")),
-                                            "Connect",
+                                            zn_ui_theme::tr(zn_i18n::MsgId::ChromeConnectBtn),
                                         )
                                         .variant(ButtonVariant::Primary)
                                         .size(ControlSize::Sm)
@@ -4536,7 +4658,7 @@ impl ChatSidebarView {
                                         div()
                                             .text_size(text_xs)
                                             .text_color(colors.success)
-                                            .child("Added"),
+                                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ChatAdded)),
                                     )
                                     .into_any_element()
                             }
@@ -4625,7 +4747,7 @@ impl ChatSidebarView {
                     div().pt(px(6.)).flex().flex_row().child(
                         Button::new(
                             "catalog-custom-command-link",
-                            "Not in the list? Add it by its command",
+                            zn_ui_theme::tr(zn_i18n::MsgId::ChatNotInListAddByCmd),
                         )
                         .variant(ButtonVariant::Link)
                         .size(ControlSize::Sm)
@@ -4728,7 +4850,7 @@ impl ChatSidebarView {
             _ => self
                 .selected_agent()
                 .map(|a| sanitize_display_text(&a.display_name, 48, false))
-                .unwrap_or_else(|| "The assistant".to_owned()),
+                .unwrap_or_else(|| zn_i18n::t(zn_i18n::MsgId::ChatPermAskerDefault).to_string()),
         };
 
         for req in &self.pending_permissions {
@@ -4775,7 +4897,7 @@ impl ChatSidebarView {
                 choices = choices.child(answer(
                     Button::new(
                         SharedString::from(format!("perm-deny-{req_id}")),
-                        "Don't allow",
+                        zn_ui_theme::tr(zn_i18n::MsgId::ChatDontAllow),
                     )
                     .variant(ButtonVariant::Ghost),
                     None,
@@ -4834,8 +4956,12 @@ impl ChatSidebarView {
                                     .text_size(theme.text_size(TextSize::Xs))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(colors.fg)
-                                    .child(format!(
-                                        "{agent_name} wants to use a tool: {display_tool}"
+                                    .child(zn_ui_theme::tf(
+                                        zn_i18n::MsgId::ChatToolPromptTitle,
+                                        &[
+                                            ("agent", zn_i18n::Arg::Text(&agent_name)),
+                                            ("tool", zn_i18n::Arg::Text(&display_tool)),
+                                        ],
                                     )),
                             ),
                     )
@@ -4850,11 +4976,11 @@ impl ChatSidebarView {
         if waiting == 0 {
             return div().into_any_element();
         }
-        let label = if waiting == 1 {
-            "1 edit to review".to_owned()
-        } else {
-            format!("{waiting} edits to review")
-        };
+        let label = zn_ui_theme::tp(
+            zn_i18n::MsgId::ChatEditsToReview,
+            waiting as i64,
+            &[("count", zn_i18n::Arg::Int(waiting as i64))],
+        );
         let weak = cx.entity().downgrade();
         div()
             .id("sidebar-edits-chip-row")
@@ -4900,7 +5026,7 @@ impl ChatSidebarView {
             .border_b_1()
             .border_color(colors.border)
             .child(
-                Button::new("sidebar-proposals-back", "Back")
+                Button::new("sidebar-proposals-back", zn_ui_theme::tr(zn_i18n::MsgId::SecurityBack))
                     .variant(ButtonVariant::Ghost)
                     .size(ControlSize::Sm)
                     .icon(IconName::ArrowLeft)
@@ -4915,7 +5041,7 @@ impl ChatSidebarView {
                 div()
                     .text_size(theme.text_size(TextSize::Xs))
                     .text_color(colors.fg_muted)
-                    .child("Proposed edits"),
+                    .child(zn_ui_theme::tr(zn_i18n::MsgId::ChatProposedEdits)),
             );
 
         let mut list = div()
@@ -4943,22 +5069,30 @@ impl ChatSidebarView {
                         )
                     })
                     .collect(),
-                ProposalActionView::AddTags { tags } => vec![format!(
-                    "+ Tags: {}",
-                    tags.iter()
+                ProposalActionView::AddTags { tags } => {
+                    let joined = tags
+                        .iter()
                         .take(8)
                         .map(|t| sanitize_display_text(t, 48, false))
                         .collect::<Vec<_>>()
-                        .join(", ")
-                )],
-                ProposalActionView::RemoveTags { tags } => vec![format!(
-                    "- Tags: {}",
-                    tags.iter()
+                        .join(", ");
+                    vec![zn_i18n::tf(
+                        zn_i18n::MsgId::ChatProposalAddTags,
+                        &[("tags", zn_i18n::Arg::Text(&joined))],
+                    )]
+                }
+                ProposalActionView::RemoveTags { tags } => {
+                    let joined = tags
+                        .iter()
                         .take(8)
                         .map(|t| sanitize_display_text(t, 48, false))
                         .collect::<Vec<_>>()
-                        .join(", ")
-                )],
+                        .join(", ");
+                    vec![zn_i18n::tf(
+                        zn_i18n::MsgId::ChatProposalRemoveTags,
+                        &[("tags", zn_i18n::Arg::Text(&joined))],
+                    )]
+                }
                 ProposalActionView::CreateAnnotation {
                     page,
                     annotation_type,
@@ -4966,15 +5100,23 @@ impl ChatSidebarView {
                     comment,
                     ..
                 } => {
-                    let mut lines = vec![format!(
-                        "{} on p.{page}",
-                        sanitize_display_text(annotation_type, 32, false)
+                    let kind_clean = sanitize_display_text(annotation_type, 32, false);
+                    let mut lines = vec![zn_i18n::tf(
+                        zn_i18n::MsgId::ChatProposalAnnotPage,
+                        &[
+                            ("kind", zn_i18n::Arg::Text(&kind_clean)),
+                            ("page", zn_i18n::Arg::Int(*page as i64)),
+                        ],
                     )];
                     if let Some(t) = text.as_deref() {
                         lines.push(format!("\"{}\"", sanitize_display_text(t, 120, false)));
                     }
                     if let Some(c) = comment.as_deref() {
-                        lines.push(format!("Note: {}", sanitize_display_text(c, 120, false)));
+                        let clean_c = sanitize_display_text(c, 120, false);
+                        lines.push(zn_i18n::tf(
+                            zn_i18n::MsgId::ChatProposalNoteLine,
+                            &[("comment", zn_i18n::Arg::Text(&clean_c))],
+                        ));
                     }
                     lines
                 }
@@ -4991,7 +5133,7 @@ impl ChatSidebarView {
                     true,
                 )),
                 ProposalReviewStatus::Stale { .. } => Some((
-                    "This paper changed since the edit was suggested.".to_owned(),
+                    zn_i18n::t(zn_i18n::MsgId::ChatProposalStaleDetail).to_string(),
                     false,
                 )),
                 _ => None,
@@ -5015,7 +5157,9 @@ impl ChatSidebarView {
                 .as_deref()
                 .map(|t| sanitize_display_text(t, 96, false))
                 .filter(|t| !t.is_empty())
-                .unwrap_or_else(|| "Untitled paper".to_owned());
+                .unwrap_or_else(|| {
+                    zn_i18n::t(zn_i18n::MsgId::ChatProposalUntitledPaper).to_string()
+                });
 
             let mut card = div()
                 .id(SharedString::from(format!(
@@ -5055,13 +5199,13 @@ impl ChatSidebarView {
                                     div()
                                         .text_size(theme.text_size(TextSize::Xs))
                                         .text_color(colors.fg_muted)
-                                        .child(prop.action.kind_label()),
+                                        .child(prop.action.kind_label_tr()),
                                 ),
                         )
                         .child(
                             div()
                                 .flex_none()
-                                .child(Badge::new(prop.status.label()).tone(status_tone)),
+                                .child(Badge::new(prop.status.label_tr()).tone(status_tone)),
                         ),
                 );
 
@@ -5074,13 +5218,14 @@ impl ChatSidebarView {
                 );
             }
             if let Some(rationale) = prop.rationale.as_deref() {
+                let clean_r = sanitize_display_text(rationale, max_rationale.min(200), false);
                 card = card.child(
                     div()
                         .text_size(theme.text_size(TextSize::Xs))
                         .text_color(colors.fg_muted)
-                        .child(format!(
-                            "Why: {}",
-                            sanitize_display_text(rationale, max_rationale.min(200), false)
+                        .child(zn_ui_theme::tf(
+                            zn_i18n::MsgId::ChatProposalWhy,
+                            &[("reason", zn_i18n::Arg::Text(&clean_r))],
                         )),
                 );
             }
@@ -5105,7 +5250,7 @@ impl ChatSidebarView {
                     actions = actions.child(
                         Button::new(
                             SharedString::from(format!("proposal-review-again-{}", prop.proposal_id)),
-                            "Review again",
+                            zn_ui_theme::tr(zn_i18n::MsgId::ChatReviewAgainBtn),
                         )
                         .variant(ButtonVariant::Secondary)
                         .size(ControlSize::Sm)
@@ -5128,7 +5273,7 @@ impl ChatSidebarView {
                     actions = actions.child(
                         Button::new(
                             SharedString::from(format!("proposal-reject-{}", prop.proposal_id)),
-                            "Reject",
+                            zn_ui_theme::tr(zn_i18n::MsgId::ChatRejectBtn),
                         )
                         .variant(ButtonVariant::Ghost)
                         .size(ControlSize::Sm)
@@ -5146,7 +5291,7 @@ impl ChatSidebarView {
                     actions = actions.child(
                         Button::new(
                             SharedString::from(format!("proposal-approve-{}", prop.proposal_id)),
-                            "Approve",
+                            zn_ui_theme::tr(zn_i18n::MsgId::ChatApproveBtn),
                         )
                         .variant(ButtonVariant::Primary)
                         .size(ControlSize::Sm)
@@ -5259,7 +5404,7 @@ impl ChatSidebarView {
             .border_b_1()
             .border_color(colors.border)
             .child(
-                Button::new("sidebar-settings-back", "Back")
+                Button::new("sidebar-settings-back", zn_ui_theme::tr(zn_i18n::MsgId::ReaderBack))
                     .variant(ButtonVariant::Ghost)
                     .size(ControlSize::Sm)
                     .icon(IconName::ArrowLeft)
@@ -5273,7 +5418,7 @@ impl ChatSidebarView {
                 div()
                     .text_size(theme.text_size(TextSize::Xs))
                     .text_color(colors.fg_muted)
-                    .child("Chat settings"),
+                    .child(zn_ui_theme::tr(zn_i18n::MsgId::ChatSettings)),
             );
 
         let mut body = div()
@@ -5298,11 +5443,11 @@ impl ChatSidebarView {
                         div()
                             .text_size(theme.text_size(TextSize::Xs))
                             .text_color(colors.fg)
-                            .child("Enable AI Chat"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ChatEnableAiChat)),
                     )
                     .child(
                         Switch::new("sidebar-enable-ai-chat", self.ai_chat_enabled)
-                            .name("Enable AI Chat")
+                            .name(zn_ui_theme::tr(zn_i18n::MsgId::ChatEnableAiChat))
                             .disabled(!self.controller_attached)
                             .on_change(move |checked, _, cx| {
                                 let _ = weak_enable.update(cx, |this, cx| {
@@ -5324,7 +5469,7 @@ impl ChatSidebarView {
                             .text_size(theme.text_size(TextSize::Xs))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(colors.fg_muted)
-                            .child("Assistants"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ChatAssistants)),
                     )
                     .child(assistants_rows),
             )
@@ -5333,10 +5478,16 @@ impl ChatSidebarView {
                     Alert::new(
                         "sidebar-missing-adapter",
                         Severity::Warning,
-                        "Adapter needed",
+                        zn_ui_theme::tr(zn_i18n::MsgId::ChatAdapterNeeded),
                     )
                     .body(match url {
-                        Some(u) => format!("{steps}\nMore info: {u}"),
+                        Some(u) => zn_i18n::tf(
+                            zn_i18n::MsgId::ChatAdapterMoreInfo,
+                            &[
+                                ("steps", zn_i18n::Arg::Text(&steps)),
+                                ("url", zn_i18n::Arg::Ltr(&u)),
+                            ],
+                        ),
                         None => steps,
                     }),
                 )
@@ -5358,7 +5509,7 @@ impl ChatSidebarView {
                             .text_size(theme.text_size(TextSize::Xs))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(colors.fg_muted)
-                            .child("What the assistant can read"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ChatWhatAssistantCanRead)),
                     )
                     .child(
                         div()
@@ -5367,7 +5518,7 @@ impl ChatSidebarView {
                             .flex_wrap()
                             .gap(px(4.))
                             .child(
-                                Button::new("settings-scope-whole", "Whole library")
+                                Button::new("settings-scope-whole", zn_ui_theme::tr(zn_i18n::MsgId::ChatWholeLibrary))
                                     .variant(if is_whole {
                                         ButtonVariant::Primary
                                     } else {
@@ -5385,7 +5536,7 @@ impl ChatSidebarView {
                                     }),
                             )
                             .child(
-                                Button::new("settings-scope-limited", "Only what I choose")
+                                Button::new("settings-scope-limited", zn_ui_theme::tr(zn_i18n::MsgId::ChatOnlyWhatIChoose))
                                     .variant(if !is_whole {
                                         ButtonVariant::Primary
                                     } else {
@@ -5407,23 +5558,27 @@ impl ChatSidebarView {
                     );
                 if !is_whole {
                     let mut modes = div().flex().flex_row().flex_wrap().gap(px(4.));
-                    for (mode, btn_id, label) in [
+                    for (mode, btn_id, label_id) in [
                         (
                             ChatScopeMode::CurrentCollection,
                             "settings-scope-collection",
-                            "This collection",
+                            zn_i18n::MsgId::ChatScopeThisCollection,
                         ),
                         (
                             ChatScopeMode::SelectedItems,
                             "settings-scope-selected",
-                            "Selected papers",
+                            zn_i18n::MsgId::ChatScopeSelectedPapers,
                         ),
-                        (ChatScopeMode::OpenPdf, "settings-scope-pdf", "Open PDF"),
+                        (
+                            ChatScopeMode::OpenPdf,
+                            "settings-scope-pdf",
+                            zn_i18n::MsgId::ChatScopeOpenPdf,
+                        ),
                     ] {
                         let active = self.scope_mode == mode;
                         let weak_m = cx.entity().downgrade();
                         modes = modes.child(
-                            Button::new(btn_id, label)
+                            Button::new(btn_id, zn_ui_theme::tr(label_id))
                                 .variant(if active {
                                     ButtonVariant::Primary
                                 } else {
@@ -5445,11 +5600,13 @@ impl ChatSidebarView {
                     div()
                         .text_size(theme.text_size(TextSize::Xs))
                         .text_color(colors.fg_muted)
-                        .child(if self.scope_mode == ChatScopeMode::WholeLibrary {
-                            "It can search every paper and note in Zinc."
-                        } else {
-                            "It cannot look at any other papers."
-                        }),
+                        .child(zn_ui_theme::tr(
+                            if self.scope_mode == ChatScopeMode::WholeLibrary {
+                                zn_i18n::MsgId::ChatScopeWholeDesc
+                            } else {
+                                zn_i18n::MsgId::ChatScopeLimitedDesc
+                            },
+                        )),
                 )
             })
             .child(
@@ -5463,14 +5620,14 @@ impl ChatSidebarView {
                         div()
                             .text_size(theme.text_size(TextSize::Xs))
                             .text_color(colors.fg)
-                            .child("Allow suggested edits"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ChatAllowSuggestedEdits)),
                     )
                     .child(
                         Switch::new(
                             "sidebar-posture-toggle",
                             self.permission_posture.allows_proposals(),
                         )
-                        .name("Allow suggested edits")
+                        .name(zn_ui_theme::tr(zn_i18n::MsgId::ChatAllowSuggestedEdits))
                         .disabled(!self.controller_attached)
                         .on_change(move |checked, _, cx| {
                             let _ = weak_posture.update(cx, |this, cx| {
@@ -5571,10 +5728,13 @@ impl ChatSidebarView {
                             .truncate()
                             .text_size(theme.text_size(TextSize::Xs))
                             .text_color(colors.fg_muted)
-                            .child(format!("Custom: {summary}")),
+                            .child(zn_ui_theme::tf(
+                    zn_i18n::MsgId::ChatCustomSummary,
+                    &[("summary", zn_i18n::Arg::Text(&summary))],
+                )),
                     )
                     .child(
-                        Button::new("sidebar-clear-custom-agent", "Remove")
+                        Button::new("sidebar-clear-custom-agent", zn_ui_theme::tr(zn_i18n::MsgId::SecurityRemove))
                             .variant(ButtonVariant::Ghost)
                             .size(ControlSize::Sm)
                             .on_click(move |_, _, cx| {
@@ -5596,7 +5756,7 @@ impl ChatSidebarView {
                 .justify_between()
                 .gap(px(6.))
                 .child(
-                    Button::new("sidebar-show-privacy", "Privacy notice")
+                    Button::new("sidebar-show-privacy", zn_ui_theme::tr(zn_i18n::MsgId::ChatPrivacyNotice))
                         .variant(ButtonVariant::Ghost)
                         .size(ControlSize::Sm)
                         .on_click(move |_, _, cx| {
@@ -5609,7 +5769,7 @@ impl ChatSidebarView {
                 )
                 .when(acked, |row| {
                     row.child(
-                        Button::new("sidebar-trust-revoke", "Reset notice")
+                        Button::new("sidebar-trust-revoke", zn_ui_theme::tr(zn_i18n::MsgId::ChatResetNotice))
                             .variant(ButtonVariant::Ghost)
                             .size(ControlSize::Sm)
                             .on_click(move |_, _, cx| {
@@ -5630,7 +5790,7 @@ impl ChatSidebarView {
                 .justify_between()
                 .gap(px(8.))
                 .child(
-                    Button::new("sidebar-agents-refresh", "Refresh assistants")
+                    Button::new("sidebar-agents-refresh", zn_ui_theme::tr(zn_i18n::MsgId::ChatRefreshAssistants))
                         .variant(ButtonVariant::Secondary)
                         .size(ControlSize::Sm)
                         .icon(IconName::RefreshCw)
@@ -5644,7 +5804,7 @@ impl ChatSidebarView {
                 )
                 .when(is_connecting, |row| {
                     row.child(
-                        Button::new("sidebar-agent-disconnect", "Disconnect")
+                        Button::new("sidebar-agent-disconnect", zn_ui_theme::tr(zn_i18n::MsgId::ChatDisconnect))
                             .variant(ButtonVariant::Danger)
                             .size(ControlSize::Sm)
                             .on_click(move |_, _, cx| {
@@ -5742,16 +5902,30 @@ impl ChatSidebarView {
             return Some(card.into_any_element());
         }
         let count = row.tool_calls.len();
+        let count_s = count.to_string();
         let heading = match row.tool_calls.last() {
             Some(tc) if matches!(row.status, ChatStreamStatus::Streaming) => {
                 // The live line below already names a step that is still running.
                 if tc.done || tc.failed {
-                    format!("{} · {count} steps", tool_card_label(tc))
+                    let lbl = tool_card_label(tc);
+                    zn_ui_theme::tr_plural(
+                        zn_i18n::MsgId::ChatToolGroupLabelSteps,
+                        count as u64,
+                        &[("label", lbl.as_str()), ("count", count_s.as_str())],
+                    )
                 } else {
-                    format!("{count} steps")
+                    zn_ui_theme::tr_plural(
+                        zn_i18n::MsgId::ChatToolGroupSteps,
+                        count as u64,
+                        &[("count", count_s.as_str())],
+                    )
                 }
             }
-            _ => format!("Used {count} tools"),
+            _ => zn_ui_theme::tr_plural(
+                zn_i18n::MsgId::ChatToolGroupUsed,
+                count as u64,
+                &[("count", count_s.as_str())],
+            ),
         };
         let mut steps = div().flex().flex_col().gap(px(5.)).py(px(2.));
         for (label, times, state) in joined_steps(&row.tool_calls) {
@@ -5923,7 +6097,11 @@ impl ChatSidebarView {
         let show = copied || focus.contains_focused(window, cx);
         let button = Button::new(
             SharedString::from(format!("copy-{id}")),
-            if copied { "Copied" } else { "Copy" },
+            zn_ui_theme::tr(if copied {
+                zn_i18n::MsgId::ChatDiagramCopied
+            } else {
+                zn_i18n::MsgId::CommonCopy
+            }),
         )
         .variant(ButtonVariant::Ghost)
         .size(ControlSize::Sm)
@@ -6337,7 +6515,7 @@ impl ChatSidebarView {
                     div()
                         .text_size(theme.text_size(TextSize::Sm))
                         .text_color(colors.fg)
-                        .child("AI Chat is unavailable"),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::ChatUnavailable)),
                 )
                 .child(
                     div()
@@ -6364,16 +6542,16 @@ impl ChatSidebarView {
                         .text_size(theme.text_size(TextSize::Sm))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(colors.fg)
-                        .child("AI Chat is turned off"),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::ChatTurnedOff)),
                 )
                 .child(
                     div()
                         .text_size(theme.text_size(TextSize::Xs))
                         .text_color(colors.fg_muted)
-                        .child("When off, Zinc starts nothing and sends nothing."),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::ChatOffPrivacyNote)),
                 )
                 .child(
-                    Button::new("sidebar-turn-on", "Turn on AI Chat")
+                    Button::new("sidebar-turn-on", zn_ui_theme::tr(zn_i18n::MsgId::ChatTurnOnAiChat))
                         .variant(ButtonVariant::Primary)
                         .size(ControlSize::Md)
                         .disabled(!self.controller_attached)
@@ -6389,9 +6567,9 @@ impl ChatSidebarView {
 
         if self.choosing_assistant() {
             let heading = if matches!(self.connection, AgentConnectionState::Connecting) {
-                "Connecting…"
+                zn_ui_theme::tr(zn_i18n::MsgId::ChatConnectingEllipsis)
             } else {
-                "Choose an assistant"
+                zn_ui_theme::tr(zn_i18n::MsgId::ChatChooseAssistant)
             };
             let list = div()
                 .id("sidebar-empty-choose-assistant")
@@ -6407,6 +6585,7 @@ impl ChatSidebarView {
                     div()
                         .flex()
                         .flex_col()
+                        .when(zn_i18n::is_rtl(), |d| d.items_end())
                         .gap(px(10.))
                         .pb(px(4.))
                         .child(
@@ -6420,7 +6599,7 @@ impl ChatSidebarView {
                             div()
                                 .text_size(theme.text_size(TextSize::Xs))
                                 .text_color(colors.fg_muted)
-                                .child("Pick one on this computer, or add another."),
+                                .child(zn_ui_theme::tr(zn_i18n::MsgId::ChatPickOrAdd)),
                         ),
                 );
             let rows = self.render_assistant_rows(list.pr(px(16.)), cx, false);
@@ -6450,13 +6629,13 @@ impl ChatSidebarView {
                 .into_any_element();
         }
 
-        let heading = "Ask about your papers";
+        let heading = zn_ui_theme::tr(zn_i18n::MsgId::ChatEmptyHeading);
 
-        let suggestions = self.suggestion_prompts();
+        let suggestions = self.suggestion_prompts_tr();
         let mut rows = div().w_full().flex().flex_col().gap(px(6.));
         for (ix, prompt) in suggestions.into_iter().enumerate() {
             let weak = cx.entity().downgrade();
-            let text = prompt.to_owned();
+            let text = prompt.to_string();
             rows = rows.child(
                 Button::new(SharedString::from(format!("sidebar-suggest-{ix}")), prompt)
                     .variant(ButtonVariant::Secondary)
@@ -6493,7 +6672,7 @@ impl ChatSidebarView {
         let colors = theme.colors.clone();
         let label = self
             .working_status_text(cx)
-            .unwrap_or_else(|| "Working…".to_owned());
+            .unwrap_or_else(|| zn_i18n::t(zn_i18n::MsgId::ChatStatusWorking).to_string());
         if self.waiting_for_user().is_some() {
             return div()
                 .id("sidebar-working-row")
@@ -6658,13 +6837,13 @@ impl ChatSidebarView {
         let weak_coll = cx.entity().downgrade();
 
         let mut items = vec![
-            MenuItem::new("Files or images…").on_click(move |_, cx| {
+            MenuItem::new(zn_ui_theme::tr(zn_i18n::MsgId::ChatAttachFilesOrImages)).on_click(move |_, cx| {
                 let _ = weak_files.update(cx, |this, cx| {
                     this.emit_event(ChatSidebarEvent::AttachFiles);
                     cx.notify();
                 });
             }),
-            MenuItem::new("Selected papers")
+            MenuItem::new(zn_ui_theme::tr(zn_i18n::MsgId::ChatAttachSelectedPapers))
                 .disabled(selected_count == 0)
                 .on_click(move |_, cx| {
                     let _ = weak_sel.update(cx, |this, cx| {
@@ -6674,14 +6853,14 @@ impl ChatSidebarView {
                 }),
         ];
         if has_collection {
-            items.push(MenuItem::new("This collection").on_click(move |_, cx| {
+            items.push(MenuItem::new(zn_ui_theme::tr(zn_i18n::MsgId::ChatAttachThisCollection)).on_click(move |_, cx| {
                 let _ = weak_coll.update(cx, |this, cx| {
                     this.emit_event(ChatSidebarEvent::AttachCollection);
                     cx.notify();
                 });
             }));
         }
-        Menu::new().group("Add to message", items)
+        Menu::new().group(zn_ui_theme::tr(zn_i18n::MsgId::ChatAddToMessage), items)
     }
 
     fn render_above_composer_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -6691,9 +6870,13 @@ impl ChatSidebarView {
             && (!self.messages.is_empty() || self.should_show_working_row());
         let limited_mode = match self.scope_mode {
             ChatScopeMode::WholeLibrary => None,
-            ChatScopeMode::SelectedItems => Some("selected papers"),
-            ChatScopeMode::CurrentCollection => Some("this collection"),
-            ChatScopeMode::OpenPdf => Some("open PDF"),
+            ChatScopeMode::SelectedItems => {
+                Some(zn_ui_theme::tr(zn_i18n::MsgId::ChatLimitedSelectedPapers))
+            }
+            ChatScopeMode::CurrentCollection => {
+                Some(zn_ui_theme::tr(zn_i18n::MsgId::ChatLimitedThisCollection))
+            }
+            ChatScopeMode::OpenPdf => Some(zn_ui_theme::tr(zn_i18n::MsgId::ChatLimitedOpenPdf)),
         };
         if !scrolled_away && limited_mode.is_none() {
             return div().into_any_element();
@@ -6714,7 +6897,7 @@ impl ChatSidebarView {
             .when(scrolled_away, |el| {
                 el.child(
                     div().flex().flex_row().justify_center().child(
-                        Button::new("sidebar-jump-latest", "Jump to latest")
+                        Button::new("sidebar-jump-latest", zn_ui_theme::tr(zn_i18n::MsgId::ChatJumpToLatest))
                             .variant(ButtonVariant::Secondary)
                             .size(ControlSize::Sm)
                             .icon(IconName::ArrowDown)
@@ -6737,9 +6920,12 @@ impl ChatSidebarView {
                         .gap(px(4.))
                         .text_size(theme.text_size(TextSize::Xs))
                         .text_color(colors.fg_muted)
-                        .child(format!("Limited to: {mode_label}"))
+                        .child(zn_ui_theme::tf(
+                    zn_i18n::MsgId::ChatLimitedToMode,
+                    &[("mode", zn_i18n::Arg::Text(&mode_label))],
+                ))
                         .child(
-                            Button::new("sidebar-limited-change", "Change")
+                            Button::new("sidebar-limited-change", zn_ui_theme::tr(zn_i18n::MsgId::SettingsChangeBtn))
                                 .variant(ButtonVariant::Link)
                                 .size(ControlSize::Sm)
                                 .on_click(move |_, _, cx| {
@@ -6796,7 +6982,7 @@ impl ChatSidebarView {
                     IconButton::new("sidebar-composer-add", IconName::Paperclip)
                         .variant(ButtonVariant::Ghost)
                         .size(ControlSize::Sm)
-                        .tooltip("Add to message")
+                        .tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ChatAddToMessage))
                         .on_click(move |event, window, cx| click(event, window, cx))
                         .into_any_element()
                 },
@@ -6808,7 +6994,7 @@ impl ChatSidebarView {
             IconButton::new("sidebar-composer-add", IconName::Paperclip)
                 .variant(ButtonVariant::Ghost)
                 .size(ControlSize::Sm)
-                .tooltip("Add to message")
+                .tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ChatAddToMessage))
                 .disabled(true)
                 .into_any_element()
         };
@@ -6838,18 +7024,18 @@ impl ChatSidebarView {
 
         let mut pickers = Vec::with_capacity(menus.len() + 1);
         if !has_model {
-            let tip = if !is_connected {
-                "Connect to see models"
+            let tip = zn_ui_theme::tr(if !is_connected {
+                zn_i18n::MsgId::ChatConnectToSeeModels
             } else {
-                "No models reported"
-            };
+                zn_i18n::MsgId::ChatNoModelsReported
+            });
             pickers.push(
                 div()
                     .id("sidebar-model-disabled-wrap")
                     .flex_none()
                     .tooltip(Tooltip::text(tip))
                     .child(
-                        Button::new("sidebar-model-btn", "Model")
+                        Button::new("sidebar-model-btn", zn_ui_theme::tr(zn_i18n::MsgId::ChatModelLabel))
                             .variant(ButtonVariant::Ghost)
                             .size(ControlSize::Sm)
                             .trailing_icon(IconName::ChevronDown)
@@ -6882,11 +7068,11 @@ impl ChatSidebarView {
         } else {
             IconName::Eye
         };
-        let perm_text = if allows_edits {
-            "Suggest edits"
+        let perm_text = zn_ui_theme::tr(if allows_edits {
+            zn_i18n::MsgId::ChatPermSuggestEdits
         } else {
-            "Read only"
-        };
+            zn_i18n::MsgId::ChatPermReadOnly
+        });
 
         let weak_perm = cx.entity().downgrade();
         let weak_send = cx.entity().downgrade();
@@ -6900,11 +7086,13 @@ impl ChatSidebarView {
             let can_cancel = turn.is_some_and(|t| {
                 t.cancellable && !matches!(t.phase, TurnPhase::Cancelling)
             });
-            let stop_tip = if turn.is_some_and(|t| matches!(t.phase, TurnPhase::Cancelling)) {
-                "Stopping…"
-            } else {
-                "Stop"
-            };
+            let stop_tip = zn_ui_theme::tr(
+                if turn.is_some_and(|t| matches!(t.phase, TurnPhase::Cancelling)) {
+                    zn_i18n::MsgId::ChatStatusStopping
+                } else {
+                    zn_i18n::MsgId::CommonStop
+                },
+            );
             IconButton::new("sidebar-send", IconName::Square)
                 .variant(ButtonVariant::Danger)
                 .size(ControlSize::Sm)
@@ -7113,7 +7301,7 @@ impl ChatSidebarView {
                         )
                         .variant(ButtonVariant::Ghost)
                         .size(ControlSize::Sm)
-                        .tooltip("Remove")
+                        .tooltip(zn_ui_theme::tr(zn_i18n::MsgId::CommonRemove))
                         .on_click(move |_, _, cx| {
                             let _ = weak_dismiss.update(cx, |this, cx| {
                                 this.dismiss_chip(&chip_id, cx);
@@ -7206,7 +7394,7 @@ impl ChatSidebarView {
                                 )
                                 .variant(ButtonVariant::Ghost)
                                 .size(ControlSize::Sm)
-                                .tooltip("Remove quote")
+                                .tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ChatRemoveQuote))
                                 .on_click(move |_, _, cx| {
                                     let _ = weak_rm.update(cx, |this, cx| {
                                         this.remove_composer_quote(&cite_uri, cx);
@@ -7218,7 +7406,7 @@ impl ChatSidebarView {
                     chip = chip.child(
                         Button::new(
                             SharedString::from(format!("composer-quote-add-paper-{ix}")),
-                            "Add this paper to the chat",
+                            zn_ui_theme::tr(zn_i18n::MsgId::ChatAddThisPaper),
                         )
                         .variant(ButtonVariant::Link)
                         .size(ControlSize::Sm)
@@ -7340,6 +7528,28 @@ impl Render for ChatSidebarView {
             && self.open_menu.borrow().as_deref() == Some(PROMPT_MENU)
         {
             self.focus_composer(window, cx);
+        }
+        let cur_gen = zn_i18n::active_generation();
+        if self.locale_gen != cur_gen {
+            self.locale_gen = cur_gen;
+            self.composer.update(cx, |inp, cx| {
+                inp.set_placeholder(zn_ui_theme::tr(zn_i18n::MsgId::ChatAskLibraryPh), cx);
+            });
+            self.custom_name_input.update(cx, |inp, cx| {
+                inp.set_placeholder(zn_ui_theme::tr(zn_i18n::MsgId::ChatCustomNamePh), cx);
+            });
+            self.custom_exe_input.update(cx, |inp, cx| {
+                inp.set_placeholder(zn_ui_theme::tr(zn_i18n::MsgId::ChatCustomCommandPh), cx);
+            });
+            self.custom_args_input.update(cx, |inp, cx| {
+                inp.set_placeholder(zn_ui_theme::tr(zn_i18n::MsgId::ChatCustomArgsPh), cx);
+            });
+            self.catalog_search_input.update(cx, |inp, cx| {
+                inp.set_placeholder(zn_ui_theme::tr(zn_i18n::MsgId::ChatSearchAssistantsPh), cx);
+            });
+            self.search_folder_input.update(cx, |inp, cx| {
+                inp.set_placeholder(zn_ui_theme::tr(zn_i18n::MsgId::ChatSearchFolderPh), cx);
+            });
         }
         if self.pending_focus_composer {
             self.pending_focus_composer = false;

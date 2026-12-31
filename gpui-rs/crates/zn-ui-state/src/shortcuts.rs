@@ -291,6 +291,63 @@ pub fn command(id: &str) -> Option<&'static CommandDef> {
     COMMANDS.iter().find(|c| c.id == id)
 }
 
+/// Localized display label for a shortcut command id.
+pub fn localized_command_label(id: &str, fallback: &str) -> gpui::SharedString {
+    use zn_i18n::MsgId;
+    let msg = match id {
+        "library.select_all" => Some(MsgId::ShortcutSelectAll),
+        "library.copy_citation" => Some(MsgId::ShortcutCopyCitation),
+        "library.copy_bibliography" => Some(MsgId::ShortcutCopyBibliography),
+        "library.advanced_search" => Some(MsgId::ShortcutAdvancedSearch),
+        "library.focus_search" => Some(MsgId::ShortcutFocusSearch),
+        "library.new_item" => Some(MsgId::ShortcutNewItem),
+        "library.add_by_identifier" => Some(MsgId::ShortcutAddByIdentifier),
+        "library.new_note" => Some(MsgId::ShortcutNewNote),
+        "library.import" => Some(MsgId::ShortcutImportFiles),
+        "library.import_clipboard" => Some(MsgId::ShortcutImportClipboard),
+        "tabs.next" => Some(MsgId::ShortcutNextTab),
+        "tabs.previous" => Some(MsgId::ShortcutPrevTab),
+        "tabs.new" => Some(MsgId::ShortcutNewTab),
+        "tabs.close" => Some(MsgId::ShortcutCloseTab),
+        "app.settings" => Some(MsgId::ShortcutOpenSettings),
+        "app.shortcut_help" => Some(MsgId::ShortcutShowHelp),
+        "nav.next_pane" => Some(MsgId::ShortcutNextPane),
+        "nav.previous_pane" => Some(MsgId::ShortcutPrevPane),
+        "app.focus_sidebar" => Some(MsgId::ShortcutFocusSidebar),
+        "reader.find" => Some(MsgId::ShortcutReaderFind),
+        "reader.read_aloud" => Some(MsgId::ShortcutReadAloud),
+        "reader.read_aloud_next" => Some(MsgId::ShortcutReadAloudNext),
+        "reader.read_aloud_previous" => Some(MsgId::ShortcutReadAloudPrev),
+        "reader.read_aloud_next_paragraph" => Some(MsgId::ShortcutReadAloudNextPara),
+        "reader.read_aloud_previous_paragraph" => Some(MsgId::ShortcutReadAloudPrevPara),
+        "app.toggle_sidebar" => Some(MsgId::ShortcutToggleSidebar),
+        "app.toggle_item_pane" => Some(MsgId::ShortcutToggleItemPane),
+        "app.toggle_menubar" => Some(MsgId::ShortcutToggleMenubar),
+        "app.layout_edit" => Some(MsgId::ShortcutLayoutEdit),
+        "layout.undo" => Some(MsgId::ShortcutLayoutUndo),
+        "app.sync_now" => Some(MsgId::ShortcutSyncNow),
+        "app.sync_status" => Some(MsgId::ShortcutSyncStatus),
+        "app.quit" => Some(MsgId::ShortcutQuit),
+        _ => None,
+    };
+    match msg {
+        Some(m) => zn_ui_theme::tr(m),
+        None => gpui::SharedString::from(fallback.to_owned()),
+    }
+}
+
+/// Localized display label for a shortcut group header.
+pub fn localized_group_label(group: &str) -> gpui::SharedString {
+    use zn_i18n::MsgId;
+    match group {
+        GROUP_LIBRARY => zn_ui_theme::tr(MsgId::ShortcutGroupLibrary),
+        GROUP_NAVIGATION => zn_ui_theme::tr(MsgId::ShortcutGroupNavigation),
+        GROUP_READER => zn_ui_theme::tr(MsgId::ShortcutGroupReader),
+        GROUP_WINDOW => zn_ui_theme::tr(MsgId::ShortcutGroupWindow),
+        _ => gpui::SharedString::from(group.to_owned()),
+    }
+}
+
 /// Shortcuts that keep working as text editing keys, so they cannot be given to a command.
 const RESERVED: &[(&str, &str)] = &[
     ("ctrl-c", "copying text"),
@@ -481,17 +538,26 @@ pub enum ShortcutError {
 
 impl fmt::Display for ShortcutError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use zn_i18n::{Arg, MsgId};
         match self {
-            ShortcutError::UnknownCommand => f.write_str("That command is not known."),
-            ShortcutError::NeedsModifier => f.write_str(
-                "Hold Ctrl or Alt while you press the key, or use a function key such as F2, so typing keeps working.",
-            ),
+            ShortcutError::UnknownCommand => f.write_str(zn_i18n::t(MsgId::ShortcutErrUnknown).as_str()),
+            ShortcutError::NeedsModifier => f.write_str(zn_i18n::t(MsgId::ShortcutErrNeedsMod).as_str()),
             ShortcutError::Reserved(what) => {
-                write!(f, "These keys are kept for {what}. Try a different combination.")
+                let what_tr = match *what {
+                    "copying text" => zn_i18n::t(MsgId::ShortcutReservedCopy),
+                    "pasting text" => zn_i18n::t(MsgId::ShortcutReservedPaste),
+                    "cutting text" => zn_i18n::t(MsgId::ShortcutReservedCut),
+                    other => zn_i18n::SharedText::Static(other),
+                };
+                f.write_str(&zn_i18n::tf(
+                    MsgId::ShortcutErrReserved,
+                    &[("what", Arg::Text(what_tr.as_str()))],
+                ))
             }
-            ShortcutError::InUse(cmd) => {
-                write!(f, "These keys are already used for \u{201c}{}\u{201d}.", cmd.label)
-            }
+            ShortcutError::InUse(cmd) => f.write_str(&zn_i18n::tf(
+                MsgId::ShortcutErrInUse,
+                &[("label", Arg::Text(cmd.label))],
+            )),
         }
     }
 }

@@ -201,7 +201,7 @@ struct ListObserveSnapshot {
 /// "No items", or how far the first sync is while it fills an empty library.
 fn empty_list_message(st: &AppState) -> gpui::SharedString {
     st.first_items_message()
-        .map_or_else(|| "No items".into(), Into::into)
+        .map_or_else(|| zn_ui_theme::tr(zn_i18n::MsgId::ListEmptyTitle), Into::into)
 }
 
 fn hash_str_set_xor(set: &std::collections::HashSet<String>) -> u64 {
@@ -341,6 +341,7 @@ impl ListObserveSnapshot {
                 t.radius_lg.to_bits().hash(&mut h);
                 t.font_sans.hash(&mut h);
                 t.font_title.hash(&mut h);
+                t.locale_generation.hash(&mut h);
             }
             h.finish()
         };
@@ -522,7 +523,7 @@ impl ItemsPaneView {
                 .with_transparent_bg()
                 .with_font_size(13.0)
                 .with_search_role()
-                .with_aria_label("Search library")
+                .with_aria_label(zn_ui_theme::tr(zn_i18n::MsgId::ListSearchLibraryAria))
         });
 
         let state_for_input = state.clone();
@@ -553,6 +554,7 @@ impl ItemsPaneView {
 
         let input_for_state = search_input.clone();
         let mut last_qmode = initial_qmode;
+        let mut last_locale_gen = zn_i18n::active_generation();
         let mut last_snapshot =
             ListObserveSnapshot::from_state(state.read(cx), cx.try_global::<ThemeTokens>());
 
@@ -567,8 +569,10 @@ impl ItemsPaneView {
                         st.has_pending_thumb_prewarms(),
                     )
                 };
-                let placeholder_changed = qmode != last_qmode;
+                let cur_locale_gen = zn_i18n::active_generation();
+                let placeholder_changed = qmode != last_qmode || cur_locale_gen != last_locale_gen;
                 last_qmode = qmode;
+                last_locale_gen = cur_locale_gen;
 
                 // Render the card thumbnails of just-added PDFs now, even for cards scrolled
                 // off-screen, so they show at once when the user reaches them.
@@ -1073,7 +1077,11 @@ impl ItemsPaneView {
             }
             "left" | "right" if !mods.shift => {
                 cx.stop_propagation();
-                self.handle_tree_arrow(key == "right", cx);
+                let expand = matches!(
+                    zn_ui_theme::DirExt::horizontal_nav(cx.global::<ThemeTokens>().dir, key),
+                    Some(zn_ui_theme::LogicalStep::Forward)
+                );
+                self.handle_tree_arrow(expand, cx);
             }
             // `=` is the same key as `+` without Shift.
             "+" | "=" | "-" => {
@@ -1235,9 +1243,19 @@ impl ItemsPaneView {
                 st.copy_citation(&keys[0], bibliography, cx);
             } else {
                 let toast_title = if bibliography {
-                    format!("Copied {} bibliography entries", keys.len())
+                    zn_ui_theme::tp(
+                        zn_i18n::MsgId::ListCopiedBibliography,
+                        keys.len() as i64,
+                        &[("count", zn_i18n::Arg::Int(keys.len() as i64))],
+                    )
+                    .to_string()
                 } else {
-                    format!("Copied {} citations", keys.len())
+                    zn_ui_theme::tp(
+                        zn_i18n::MsgId::ListCopiedCitations,
+                        keys.len() as i64,
+                        &[("count", zn_i18n::Arg::Int(keys.len() as i64))],
+                    )
+                    .to_string()
                 };
                 st.copy_citations(
                     CitationCopy {
@@ -1962,7 +1980,7 @@ impl ItemsPaneView {
         let mut root = glass_panel(&theme)
             .id("items-pane-root")
             .role(Role::Region)
-            .aria_label("Item list")
+            .aria_label(zn_ui_theme::tr(zn_i18n::MsgId::ListItemListAria))
             .flex()
             .flex_col()
             .size_full()
@@ -2016,7 +2034,7 @@ impl ItemsPaneView {
         let list_area = div()
             .id("items-list-container")
             .role(list_role)
-            .aria_label("Library items")
+            .aria_label(zn_ui_theme::tr(zn_i18n::MsgId::ListItemsAria))
             .flex()
             .flex_col()
             .flex_1()
@@ -2138,11 +2156,16 @@ fn open_semantic_hit_pdf(
     st.run_menu_action(MenuAction::OpenItemPrimary(item_key.to_owned()), cx);
 }
 
-fn semantic_match_badge(has_lexical: bool, has_semantic: bool) -> (&'static str, &'static str, bool) {
+fn semantic_match_badge(
+    has_lexical: bool,
+    has_semantic: bool,
+) -> (&'static str, gpui::SharedString, bool) {
+    use zn_i18n::MsgId;
+    use zn_ui_theme::tr;
     match (has_lexical, has_semantic) {
-        (true, true) => ("sparkles", "Keyword + Semantic", true),
-        (false, true) => ("sparkles", "Semantic", true),
-        _ => ("search", "Keyword", false),
+        (true, true) => ("sparkles", tr(MsgId::ListSemanticKeywordHybrid), true),
+        (false, true) => ("sparkles", tr(MsgId::ListCompactSemantic), true),
+        _ => ("search", tr(MsgId::ListSemanticKeyword), false),
     }
 }
 
@@ -2184,24 +2207,26 @@ pub fn render_semantic_hits_view(
         let (empty_icon, empty_msg) = if indexing {
             (
                 "rotate-cw",
-                format!(
-                    "Building semantic search index… ({} / {})",
-                    format_number(indexed_items as i64),
-                    format_number(total_items as i64)
+                zn_ui_theme::tf(
+                    zn_i18n::MsgId::ListSemanticBuildingIndex,
+                    &[
+                        ("done", zn_i18n::Arg::Int(indexed_items as i64)),
+                        ("total", zn_i18n::Arg::Int(total_items as i64)),
+                    ],
                 ),
             )
         } else if !has_query {
             (
                 "sparkles",
-                "Type a concept or keywords for semantic & hybrid search".to_owned(),
+                zn_ui_theme::tr(zn_i18n::MsgId::ListSemanticPrompt),
             )
         } else if !st.semantic.enabled {
             (
                 "alert-circle",
-                "Search by meaning (semantic search) is off. Turn it on in Settings > AI.".to_owned(),
+                SharedString::from("Search by meaning (semantic search) is off. Turn it on in Settings > AI."),
             )
         } else {
-            ("search", "No semantic or keyword matches".to_owned())
+            ("search", zn_ui_theme::tr(zn_i18n::MsgId::ListSemanticNoMatches))
         };
         scroll = scroll.child(
             div()
@@ -2224,7 +2249,7 @@ pub fn render_semantic_hits_view(
         for (idx, hit) in hits.iter().enumerate() {
             let selected = st.is_selected(&hit.key);
             let title_str = if hit.title.trim().is_empty() {
-                "(untitled)".to_owned()
+                zn_ui_theme::tr(zn_i18n::MsgId::ListUntitled).to_string()
             } else {
                 hit.title.clone()
             };
@@ -2238,7 +2263,13 @@ pub fn render_semantic_hits_view(
             let (badge_icon, badge_label, badge_accent) =
                 semantic_match_badge(hit.lexical_rank.is_some(), hit.semantic_score.is_some());
 
-            let page_hint = hit.matched_page.map(|p| format!("p. {p}"));
+            let page_hint = hit.matched_page.map(|p| {
+                zn_ui_theme::tf(
+                    zn_i18n::MsgId::ReaderPageAbbr,
+                    &[("page", zn_i18n::Arg::Int(p as i64))],
+                )
+                .to_string()
+            });
             let page_idx = hit
                 .matched_page
                 .map(|p| p.saturating_sub(1) as usize)
@@ -2371,7 +2402,7 @@ pub fn render_semantic_hits_view(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(open_pdf_fg)
                         .whitespace_nowrap()
-                        .child("Open PDF"),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::ItemMenuOpenPdf)),
                 );
 
             let header_row = div()
@@ -2568,18 +2599,21 @@ pub fn render_semantic_hits_view(
                     div()
                         .text_size(px(12. * theme.scale))
                         .text_color(theme.muted_foreground)
-                        .child(format!(
-                            "{} {}",
-                            format_number(hit_count),
-                            if hit_count == 1 { "result" } else { "results" }
-                        )),
+                        .child({
+                            let formatted = format_number(hit_count);
+                            zn_ui_theme::tp(
+                                zn_i18n::MsgId::ListSemanticResultCount,
+                                hit_count as i64,
+                                &[("formatted", zn_i18n::Arg::Ltr(&formatted))],
+                            )
+                        }),
                 ),
         )
         .child(
             div()
                 .text_size(px(11.5 * theme.scale))
                 .text_color(theme.muted_foreground)
-                .child("Double-click or click Open PDF to read"),
+                .child(zn_ui_theme::tr(zn_i18n::MsgId::ListDoubleClickOpenPdf)),
         );
 
     div()

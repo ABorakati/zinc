@@ -11,23 +11,18 @@ use gpui::{
     AnyElement, Context, Div, Entity, FontWeight, Hsla, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Subscription, div, px,
 };
+use zn_i18n::MsgId;
 use zn_ui_state::{
     AppState, ZoteroFolderSource, ZoteroLocalConflict, ZoteroLocalState, ZoteroLocalView,
 };
 use zn_ui_theme::{
-    ButtonVariant, TextInputEvent, ThemeTokens, ZnTextInput, button, icon, toggle_switch,
+    ButtonVariant, TextInputEvent, ThemeTokens, ZnTextInput, button, icon, toggle_switch, tr,
+    tr_args, tr_plural,
 };
 
 use crate::controls::{BadgeTone, setting_row, setting_row_block, status_badge};
 use crate::sections::SettingMeta;
 use crate::view::SettingsView;
-
-/// What the person is shown before writing into Zotero's database is switched on.
-const WRITE_WARNING: &str = "This writes directly into Zotero's database (zotero.sqlite) and storage folder, \
-only while Zotero is closed. A backup of zotero.sqlite is made before every write session (the last 2, and \
-the first of each of the last 5 days of writing, are kept in the zotero-next-backups folder). Make your own \
-backup of the Zotero data folder first if you want \
-extra safety. If a write fails, nothing is changed in Zotero and syncing pauses until you press Sync now.";
 
 /// Screen-side state of the Zotero rows (the settings page keeps one of these).
 pub(crate) struct ZoteroLocalSection {
@@ -42,7 +37,7 @@ pub(crate) struct ZoteroLocalSection {
 impl ZoteroLocalSection {
     pub(crate) fn new(state: Entity<AppState>, cx: &mut Context<SettingsView>) -> Self {
         let path_input = cx.new(|cx| {
-            ZnTextInput::new("Paste a folder path, then press Enter", cx)
+            ZnTextInput::new(zn_ui_theme::tr(zn_i18n::MsgId::SettingsPasteFolderPathPh), cx)
                 .with_bordered()
                 .with_font_size(12.5)
         });
@@ -115,7 +110,7 @@ impl ZoteroLocalSection {
                 ),
             )
             .into_any_element();
-        setting_row(meta.label, meta.description, last, ctrl, theme)
+        setting_row(crate::sections::localized_setting_label(meta).as_ref(), crate::sections::localized_setting_description(meta).as_deref(), last, ctrl, theme)
     }
 
     // ---------------------------------------------------------------------------- the folder
@@ -129,17 +124,14 @@ impl ZoteroLocalSection {
         _cx: &mut Context<SettingsView>,
     ) -> Div {
         let source = match view.folder_source {
-            ZoteroFolderSource::Environment => "Set outside the app (ZN_ZOTERO_DIR)",
-            ZoteroFolderSource::Chosen => "Chosen here",
-            ZoteroFolderSource::Automatic => "Found from Zotero's settings",
+            ZoteroFolderSource::Environment => tr(MsgId::SettingsZlSourceEnv),
+            ZoteroFolderSource::Chosen => tr(MsgId::SettingsZlSourceChosen),
+            ZoteroFolderSource::Automatic => tr(MsgId::SettingsZlSourceAuto),
         };
         let found_note = if view.folder_found {
-            ("Zotero's library is in this folder.", theme.muted_foreground)
+            (tr(MsgId::SettingsZlLibraryPresent), theme.muted_foreground)
         } else {
-            (
-                "No zotero.sqlite here. Use Find Zotero or Browse… to pick the right folder.",
-                theme.destructive,
-            )
+            (tr(MsgId::SettingsZlNoSqliteHere), theme.destructive)
         };
 
         let mut col = div().flex().flex_col().gap(px(8.)).w_full();
@@ -171,9 +163,9 @@ impl ZoteroLocalSection {
                                 .text_size(px(12. * theme.scale))
                                 .text_color(theme.foreground)
                                 .child(if view.data_dir.is_empty() {
-                                    "Not found".to_owned()
+                                    tr(MsgId::SettingsZlNotFound)
                                 } else {
-                                    view.data_dir.clone()
+                                    SharedString::from(view.data_dir.clone())
                                 }),
                         )
                         .child(status_badge(source, BadgeTone::Muted, theme)),
@@ -182,7 +174,11 @@ impl ZoteroLocalSection {
         );
 
         // buttons
-        let find_label = if view.finding { "Looking…" } else { "Find Zotero" };
+        let find_label = if view.finding {
+            tr(MsgId::SettingsZlLooking)
+        } else {
+            tr(MsgId::SettingsZlFindZotero)
+        };
         let find_state = self.state.clone();
         let browse_state = self.state.clone();
         let validate_state = self.state.clone();
@@ -209,7 +205,7 @@ impl ZoteroLocalSection {
             .child(
                 button(
                     "settings-zotero-local-browse",
-                    "Browse…",
+                    zn_ui_theme::tr(zn_i18n::MsgId::ChromeBrowseEllipsis),
                     Some("folder-open"),
                     ButtonVariant::Outline,
                     26.,
@@ -222,7 +218,7 @@ impl ZoteroLocalSection {
             .child(
                 button(
                     "settings-zotero-local-validate",
-                    "Validate",
+                    zn_ui_theme::tr(zn_i18n::MsgId::SettingsValidateBtn),
                     Some("shield-check"),
                     ButtonVariant::Outline,
                     26.,
@@ -238,7 +234,7 @@ impl ZoteroLocalSection {
             buttons = buttons.child(
                 button(
                     "settings-zotero-local-auto",
-                    "Use automatic",
+                    zn_ui_theme::tr(zn_i18n::MsgId::SettingsUseAutomatic),
                     Some("rotate-ccw"),
                     ButtonVariant::Outline,
                     26.,
@@ -287,7 +283,7 @@ impl ZoteroLocalSection {
                 actions = actions.child(
                     button(
                         "settings-zotero-local-use-checked",
-                        "Use this folder",
+                        zn_ui_theme::tr(zn_i18n::MsgId::SettingsUseThisFolder),
                         None,
                         ButtonVariant::Primary,
                         26.,
@@ -302,7 +298,7 @@ impl ZoteroLocalSection {
             actions = actions.child(
                 button(
                     "settings-zotero-local-dismiss-check",
-                    "Dismiss",
+                    zn_ui_theme::tr(zn_i18n::MsgId::ListDismiss),
                     None,
                     ButtonVariant::Outline,
                     26.,
@@ -318,23 +314,33 @@ impl ZoteroLocalSection {
         // result of Find Zotero
         if let Some(located) = &view.located {
             let mut summary = String::new();
-            summary.push_str(if located.running {
-                "Zotero is open right now. "
-            } else {
-                "Zotero is not open. "
-            });
+            summary.push_str(
+                if located.running {
+                    tr(MsgId::SettingsZlOpenNow)
+                } else {
+                    tr(MsgId::SettingsZlNotOpen)
+                }
+                .as_ref(),
+            );
             if let Some(exe) = &located.installed_exe {
-                summary.push_str(&format!("It is installed at {exe}. "));
+                summary.push_str(
+                    tr_args(MsgId::SettingsZlInstalledAt, &[("exe", exe.as_str())]).as_ref(),
+                );
             }
-            summary.push_str(&match &located.base_attachment_path {
-                Some(base) => format!("Its linked-file base folder is {base}."),
-                None => "It has no linked-file base folder set.".to_owned(),
-            });
+            summary.push_str(
+                match &located.base_attachment_path {
+                    Some(base) => {
+                        tr_args(MsgId::SettingsZlBaseFolderIs, &[("base", base.as_str())])
+                    }
+                    None => tr(MsgId::SettingsZlNoBaseFolder),
+                }
+                .as_ref(),
+            );
             let mut list = div().flex().flex_col().gap(px(6.));
             list = list.child(text_line(summary, theme, theme.muted_foreground));
             if located.candidates.is_empty() {
                 list = list.child(text_line(
-                    "No Zotero data folder was found in the usual places. Use Browse… to pick one.",
+                    tr(MsgId::SettingsZlNoFolderFound),
                     theme,
                     theme.destructive,
                 ));
@@ -344,11 +350,15 @@ impl ZoteroLocalSection {
                 let dir = c.dir.clone();
                 let usable = c.has_database && !c.in_use;
                 let heading = if c.recommended {
-                    format!("{} (the one Zotero uses)", c.dir)
+                    tr_args(MsgId::SettingsZlRecommendedDir, &[("dir", c.dir.as_str())])
                 } else {
-                    c.dir.clone()
+                    SharedString::from(c.dir.clone())
                 };
-                let label = if c.in_use { "In use" } else { "Use" };
+                let label = if c.in_use {
+                    tr(MsgId::SettingsStatusInUse)
+                } else {
+                    tr(MsgId::SettingsBtnUse)
+                };
                 let variant = if c.recommended && !c.in_use {
                     ButtonVariant::Primary
                 } else {
@@ -402,8 +412,8 @@ impl ZoteroLocalSection {
         }
 
         setting_row_block(
-            meta.label,
-            meta.description,
+            crate::sections::localized_setting_label(meta).as_ref(),
+            crate::sections::localized_setting_description(meta).as_deref(),
             last,
             col.into_any_element(),
             theme,
@@ -425,16 +435,22 @@ impl ZoteroLocalSection {
         let mut col = div().flex().flex_col().gap(px(8.)).w_full();
 
         let summary = if !sync_on {
-            "Turn on syncing with Zotero above first.".to_owned()
+            tr(MsgId::SettingsZlTurnOnFirst)
         } else if view.status.same_account {
-            "Not needed: Zotero uses the same zotero.org account, so it gets your changes from there.".to_owned()
+            tr(MsgId::SettingsZlSameAccountNote)
         } else if writing {
             match &view.status.last_written_at {
-                Some(at) => format!("On. Last written {}.", short_time(at)),
-                None => "On. Nothing has been written yet.".to_owned(),
+                Some(at) => {
+                    let when = short_time(at);
+                    tr_args(
+                        MsgId::SettingsZlWriteOnLastWritten,
+                        &[("when", when.as_str())],
+                    )
+                }
+                None => tr(MsgId::SettingsZlWriteOnNothingYet),
             }
         } else {
-            "Off. Zotero's changes still come in.".to_owned()
+            tr(MsgId::SettingsZlWriteOffNote)
         };
         let toggle = toggle_switch("settings-zotero-local-write", writing, theme).on_click(
             cx.listener(move |this, _ev, _window, cx| {
@@ -474,7 +490,7 @@ impl ZoteroLocalSection {
                     .border_color(theme.warning)
                     .px(px(12.))
                     .py(px(10.))
-                    .child(text_line(WRITE_WARNING, theme, theme.foreground))
+                    .child(text_line(tr(MsgId::SettingsZlWriteWarning), theme, theme.foreground))
                     .child(
                         div()
                             .flex()
@@ -483,7 +499,7 @@ impl ZoteroLocalSection {
                             .child(
                                 button(
                                     "settings-zotero-local-write-cancel",
-                                    "Cancel",
+                                    zn_ui_theme::tr(zn_i18n::MsgId::CommonCancel),
                                     None,
                                     ButtonVariant::Outline,
                                     26.,
@@ -497,7 +513,7 @@ impl ZoteroLocalSection {
                             .child(
                                 button(
                                     "settings-zotero-local-write-confirm",
-                                    "I have a backup, turn on",
+                                    zn_ui_theme::tr(zn_i18n::MsgId::SettingsBackupTurnOn),
                                     None,
                                     ButtonVariant::Primary,
                                     26.,
@@ -516,22 +532,22 @@ impl ZoteroLocalSection {
         }
         if writing && let Some(backup) = &view.status.last_backup {
             col = col.child(text_line(
-                format!("Last backup: {backup}"),
+                tr_args(MsgId::SettingsZlLastBackup, &[("backup", backup.as_str())]),
                 theme,
                 theme.muted_foreground,
             ));
         }
         if writing && !view.status.same_account && view.status.state == ZoteroLocalState::Running {
             col = col.child(text_line(
-                "Zotero is open, so nothing is written right now. Changes made here wait until you close it.",
+                tr(MsgId::SettingsZlOpenWaitNote),
                 theme,
                 theme.muted_foreground,
             ));
         }
 
         setting_row_block(
-            meta.label,
-            meta.description,
+            crate::sections::localized_setting_label(meta).as_ref(),
+            crate::sections::localized_setting_description(meta).as_deref(),
             last,
             col.into_any_element(),
             theme,
@@ -556,28 +572,49 @@ impl ZoteroLocalSection {
 
         if !view.on {
             col = col.child(text_line(
-                "Syncing with Zotero on this computer is off.",
+                tr(MsgId::SettingsZlSyncOff),
                 theme,
                 theme.muted_foreground,
             ));
         } else {
             let read = match &status.last_read_at {
-                Some(at) => format!("Read {}", short_time(at)),
-                None => "Not read yet".to_owned(),
+                Some(at) => {
+                    let when = short_time(at);
+                    tr_args(MsgId::SettingsZlReadAt, &[("when", when.as_str())])
+                }
+                None => tr(MsgId::SettingsZlNotReadYet),
             };
             let waiting = match status.pending {
-                _ if status.same_account => "your changes reach Zotero through zotero.org".to_owned(),
-                0 => "nothing waiting to write".to_owned(),
-                1 => "1 change waiting to write".to_owned(),
-                n => format!("{n} changes waiting to write"),
+                _ if status.same_account => tr(MsgId::SettingsZlChangesViaOrg),
+                0 => tr(MsgId::SettingsZlNothingWaiting),
+                n => {
+                    let n_s = n.to_string();
+                    tr_plural(
+                        MsgId::SettingsZlChangesWaiting,
+                        n as u64,
+                        &[("n", n_s.as_str())],
+                    )
+                }
             };
-            let conflicts = match status.conflicts {
-                1 => "1 conflict".to_owned(),
-                n => format!("{n} conflicts"),
+            let conflicts = {
+                let n_s = status.conflicts.to_string();
+                tr_plural(
+                    MsgId::SettingsZlConflictsCount,
+                    status.conflicts as u64,
+                    &[("n", n_s.as_str())],
+                )
             };
             let (state_label, _) = state_badge(view);
             col = col.child(text_line(
-                format!("{state_label}. {read}; {waiting}; {conflicts}"),
+                tr_args(
+                    MsgId::SettingsZlStatusLine,
+                    &[
+                        ("state", state_label.as_str()),
+                        ("read", read.as_ref()),
+                        ("waiting", waiting.as_ref()),
+                        ("conflicts", conflicts.as_ref()),
+                    ],
+                ),
                 theme,
                 theme.muted_foreground,
             ));
@@ -588,7 +625,11 @@ impl ZoteroLocalSection {
             let can_sync = status.state != ZoteroLocalState::Missing && !status.busy;
             let mut sync_button = button(
                 "settings-zotero-local-sync-now",
-                if status.busy { "Syncing…" } else { "Sync now" },
+                if status.busy {
+                    tr(MsgId::StatusSyncing)
+                } else {
+                    tr(MsgId::SettingsZlSyncNow)
+                },
                 Some("refresh-cw"),
                 ButtonVariant::Primary,
                 28.,
@@ -604,7 +645,7 @@ impl ZoteroLocalSection {
             col = col.child(div().flex().flex_row().child(sync_button));
 
             col = col.child(text_line(
-                "Changes made here and in Zotero are combined. If both changed the same field, the newer value is kept and the other version is listed below.",
+                tr(MsgId::SettingsZlConflictsExplainer),
                 theme,
                 theme.muted_foreground,
             ));
@@ -614,8 +655,8 @@ impl ZoteroLocalSection {
         }
 
         setting_row_block(
-            meta.label,
-            meta.description,
+            crate::sections::localized_setting_label(meta).as_ref(),
+            crate::sections::localized_setting_description(meta).as_deref(),
             last,
             col.into_any_element(),
             theme,
@@ -628,9 +669,9 @@ impl ZoteroLocalSection {
             let state = self.state.clone();
             let id = c.id;
             let kept = if c.kept_zotero {
-                "Zotero's version was kept"
+                tr(MsgId::SettingsZlKeptZotero)
             } else {
-                "Your version was kept"
+                tr(MsgId::SettingsZlKeptYours)
             };
             list = list.child(
                 div()
@@ -669,7 +710,7 @@ impl ZoteroLocalSection {
                     .child(
                         button(
                             ("settings-zotero-local-dismiss", idx),
-                            "Dismiss",
+                            zn_ui_theme::tr(zn_i18n::MsgId::ListDismiss),
                             None,
                             ButtonVariant::Outline,
                             24.,
@@ -687,7 +728,7 @@ impl ZoteroLocalSection {
                 div().flex().flex_row().justify_end().child(
                     button(
                         "settings-zotero-local-dismiss-all",
-                        "Dismiss all",
+                        zn_ui_theme::tr(zn_i18n::MsgId::SettingsDismissAll),
                         None,
                         ButtonVariant::Ghost,
                         24.,
@@ -706,21 +747,21 @@ impl ZoteroLocalSection {
 /// The badge beside the switch and the first words of the status line.
 fn state_badge(view: &ZoteroLocalView) -> (String, BadgeTone) {
     if !view.supported {
-        return ("Needs a saved library".to_owned(), BadgeTone::Muted);
+        return (tr(MsgId::SettingsZlNeedsSavedLib).to_string(), BadgeTone::Muted);
     }
     if !view.on {
-        return ("Off".to_owned(), BadgeTone::Muted);
+        return (tr(MsgId::CommonOff).to_string(), BadgeTone::Muted);
     }
     if view.status.busy {
-        return ("Syncing…".to_owned(), BadgeTone::Primary);
+        return (tr(MsgId::StatusSyncing).to_string(), BadgeTone::Primary);
     }
     match view.status.state {
-        ZoteroLocalState::Off => ("Off".to_owned(), BadgeTone::Muted),
-        ZoteroLocalState::Starting => ("Reading Zotero…".to_owned(), BadgeTone::Primary),
-        ZoteroLocalState::Closed => ("Zotero closed".to_owned(), BadgeTone::Success),
-        ZoteroLocalState::Running => ("Zotero open".to_owned(), BadgeTone::Primary),
-        ZoteroLocalState::Missing => ("Zotero not found".to_owned(), BadgeTone::Warning),
-        ZoteroLocalState::Error => ("Zotero unreadable".to_owned(), BadgeTone::Error),
+        ZoteroLocalState::Off => (tr(MsgId::CommonOff).to_string(), BadgeTone::Muted),
+        ZoteroLocalState::Starting => (tr(MsgId::SettingsZlReadingZotero).to_string(), BadgeTone::Primary),
+        ZoteroLocalState::Closed => (tr(MsgId::SettingsZlZoteroClosed).to_string(), BadgeTone::Success),
+        ZoteroLocalState::Running => (tr(MsgId::SettingsZlZoteroOpen).to_string(), BadgeTone::Primary),
+        ZoteroLocalState::Missing => (tr(MsgId::SettingsZlZoteroNotFound).to_string(), BadgeTone::Warning),
+        ZoteroLocalState::Error => (tr(MsgId::SettingsZlZoteroUnreadable).to_string(), BadgeTone::Error),
     }
 }
 

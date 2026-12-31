@@ -402,7 +402,7 @@ impl AppState {
                 if let Err(error) = result {
                     let error = error.to_string();
                     state.text_recognition.error = Some(error.clone());
-                    state.toast("Download failed", Some(error), ToastKind::Error, cx);
+                    state.toast(zn_i18n::t(zn_i18n::MsgId::ToastDownloadFailed).to_string(), Some(error), ToastKind::Error, cx);
                 }
                 cx.notify();
             })
@@ -417,7 +417,7 @@ impl AppState {
         self.text_recognition.installed = self.text_recognition.engine.installed().into();
         self.text_recognition.error = result.err().map(|e| e.to_string());
         if let Some(error) = self.text_recognition.error.clone() {
-            self.toast("Could not remove the download", Some(error), ToastKind::Error, cx);
+            self.toast(zn_i18n::t(zn_i18n::MsgId::ToastRemoveDownloadErr).to_string(), Some(error), ToastKind::Error, cx);
         }
         cx.notify();
     }

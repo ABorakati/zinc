@@ -52,7 +52,10 @@ impl Field {
                 })
                 .collect(),
             QuestionFieldKindView::YesNo { .. } => {
-                vec![("Yes".into(), None), ("No".into(), None)]
+                vec![
+                    (zn_ui_theme::tr(zn_i18n::MsgId::CommonYes), None),
+                    (zn_ui_theme::tr(zn_i18n::MsgId::CommonNo), None),
+                ]
             }
             QuestionFieldKindView::Text { .. } | QuestionFieldKindView::Number { .. } => Vec::new(),
         }
@@ -175,7 +178,7 @@ impl QuestionCard {
         Self {
             id: view.id,
             message: clean(&view.message, 4096, true),
-            asker: "The assistant".into(),
+            asker: zn_ui_theme::tr(zn_i18n::MsgId::ChatQuestionAskerDefault),
             waiting: 0,
             focus: cx.focus_handle(),
             fields,
@@ -248,7 +251,9 @@ impl QuestionCard {
         if let Some(own) = &self.own {
             let text = own.read(cx).text().trim().to_owned();
             if text.is_empty() {
-                self.own_error = Some("Write your answer first.".into());
+                self.own_error = Some(zn_ui_theme::tr(
+                    zn_i18n::MsgId::ChatQuestionWriteAnswerFirst,
+                ));
                 cx.notify();
             } else {
                 self.reply(QuestionReply::OwnAnswer { text }, cx);
@@ -316,8 +321,8 @@ impl QuestionCard {
             TextInput::new(window, cx)
                 .multi_line(1, 4)
                 .max_len(4000)
-                .label("Your own answer")
-                .placeholder("Write your own answer…")
+                .label(zn_ui_theme::tr(zn_i18n::MsgId::ChatYourOwnAnswer))
+                .placeholder(zn_ui_theme::tr(zn_i18n::MsgId::ChatWriteOwnAnswerPh))
         });
         let focus = input.read(cx).focus().clone();
         window.focus(&focus, cx);
@@ -410,7 +415,10 @@ impl QuestionCard {
                 Role::Group
             })
             .aria_label(if field.spec.required {
-                SharedString::from(format!("{}, required", field.title))
+                SharedString::from(zn_ui_theme::tf(
+                    zn_i18n::MsgId::A11yChatFieldRequired,
+                    &[("title", zn_i18n::Arg::Text(&field.title))],
+                ))
             } else {
                 field.title.clone()
             })
@@ -552,9 +560,18 @@ impl Render for QuestionCard {
         let theme = cx.theme();
         let colors = theme.colors.clone();
         let asks = if self.waiting == 0 {
-            format!("{} asks", self.asker)
+            zn_i18n::tf(
+                zn_i18n::MsgId::ChatQuestionAsks,
+                &[("asker", zn_i18n::Arg::Text(&self.asker))],
+            )
         } else {
-            format!("{} asks · {} more waiting", self.asker, self.waiting)
+            zn_i18n::tf(
+                zn_i18n::MsgId::ChatQuestionAsksMore,
+                &[
+                    ("asker", zn_i18n::Arg::Text(&self.asker)),
+                    ("count", zn_i18n::Arg::Int(self.waiting as i64)),
+                ],
+            )
         };
         let label = format!("{asks}: {}", self.message);
 
@@ -579,7 +596,7 @@ impl Render for QuestionCard {
             body = body.child(self.render_field(ix, &card, cx));
         }
 
-        let button = |name: &str, label: &'static str| {
+        let button = |name: &str, label: SharedString| {
             Button::new(SharedString::from(format!("question-{id}-{name}")), label)
                 .size(ControlSize::Sm)
                 .disabled(self.answered)
@@ -595,7 +612,7 @@ impl Render for QuestionCard {
                 div()
                     .debug_selector(|| "question-dismiss".to_owned())
                     .child(
-                        button("dismiss", "Dismiss")
+                        button("dismiss", zn_ui_theme::tr(zn_i18n::MsgId::ListDismiss))
                             .variant(ButtonVariant::Ghost)
                             .on_click(move |_, _, cx| {
                                 let _ = dismiss.update(cx, |this, cx| {
@@ -608,7 +625,7 @@ impl Render for QuestionCard {
             let own = card.clone();
             buttons = buttons.child(
                 div().debug_selector(|| "question-own".to_owned()).child(
-                    button("own", "Write your own answer")
+                    button("own", zn_ui_theme::tr(zn_i18n::MsgId::ChatWriteOwnAnswer))
                         .variant(ButtonVariant::Secondary)
                         .on_click(move |_, window, cx| {
                             let _ = own.update(cx, |this, cx| this.open_own_answer(window, cx));
@@ -620,7 +637,7 @@ impl Render for QuestionCard {
             let send = card.clone();
             buttons = buttons.child(
                 div().debug_selector(|| "question-send".to_owned()).child(
-                    button("send", "Send")
+                    button("send", zn_ui_theme::tr(zn_i18n::MsgId::ChatSend))
                         .variant(ButtonVariant::Primary)
                         .on_click(move |_, _, cx| {
                             let _ = send.update(cx, |this, cx| this.send(cx));
@@ -713,11 +730,23 @@ fn number_text(number: &Number) -> String {
 
 /// The limits of a field, said before the user runs into them.
 fn limits_hint(kind: &QuestionFieldKindView) -> Option<String> {
-    fn range(min: Option<String>, max: Option<String>, unit: &str) -> Option<String> {
+    use zn_i18n::MsgId;
+    use zn_ui_theme::{tr, tr_args};
+    fn range_plain(min: Option<String>, max: Option<String>) -> Option<String> {
         match (min, max) {
-            (Some(min), Some(max)) => Some(format!("{min} to {max}{unit}")),
-            (Some(min), None) => Some(format!("At least {min}{unit}")),
-            (None, Some(max)) => Some(format!("At most {max}{unit}")),
+            (Some(min), Some(max)) => Some(
+                tr_args(
+                    MsgId::ChatQuestionRangeTo,
+                    &[("min", min.as_str()), ("max", max.as_str())],
+                )
+                .to_string(),
+            ),
+            (Some(min), None) => {
+                Some(tr_args(MsgId::ChatQuestionAtLeast, &[("min", min.as_str())]).to_string())
+            }
+            (None, Some(max)) => {
+                Some(tr_args(MsgId::ChatQuestionAtMost, &[("max", max.as_str())]).to_string())
+            }
             (None, None) => None,
         }
     }
@@ -728,39 +757,84 @@ fn limits_hint(kind: &QuestionFieldKindView) -> Option<String> {
             format,
             ..
         } => {
-            let shape = format.map(|f| match f {
-                QuestionTextFormat::Email => "An email address",
-                QuestionTextFormat::Uri => "A web address",
-                QuestionTextFormat::Date => "A date, as 2026-01-31",
-                QuestionTextFormat::DateTime => "A date and time, as 2026-01-31T14:30:00Z",
+            let shape = format.map(|f| {
+                tr(match f {
+                    QuestionTextFormat::Email => MsgId::ChatQuestionHintEmail,
+                    QuestionTextFormat::Uri => MsgId::ChatQuestionHintUri,
+                    QuestionTextFormat::Date => MsgId::ChatQuestionHintDate,
+                    QuestionTextFormat::DateTime => MsgId::ChatQuestionHintDateTime,
+                })
+                .to_string()
             });
-            let length = range(
-                min_length.filter(|&m| m > 1).map(|m| m.to_string()),
-                max_length.map(|m| m.to_string()),
-                " characters",
-            );
-            shape.map(str::to_owned).or(length)
+            let min = min_length.filter(|&m| m > 1).map(|m| m.to_string());
+            let max = max_length.map(|m| m.to_string());
+            let length = match (min, max) {
+                (Some(min), Some(max)) => Some(
+                    tr_args(
+                        MsgId::ChatQuestionRangeChars,
+                        &[("min", min.as_str()), ("max", max.as_str())],
+                    )
+                    .to_string(),
+                ),
+                (Some(min), None) => Some(
+                    tr_args(MsgId::ChatQuestionAtLeastChars, &[("min", min.as_str())]).to_string(),
+                ),
+                (None, Some(max)) => Some(
+                    tr_args(MsgId::ChatQuestionAtMostChars, &[("max", max.as_str())]).to_string(),
+                ),
+                (None, None) => None,
+            };
+            shape.or(length)
         }
         QuestionFieldKindView::Number {
             whole, min, max, ..
         } => {
-            let kind = if *whole { "A whole number" } else { "A number" };
-            let bounds = range(
+            let bounds = range_plain(
                 min.as_ref().map(number_text),
                 max.as_ref().map(number_text),
-                "",
             );
             Some(match bounds {
-                Some(bounds) => format!("{kind}: {}", bounds.to_lowercase()),
-                None => kind.to_owned(),
+                Some(bounds) => {
+                    let lower = bounds.to_lowercase();
+                    tr_args(
+                        if *whole {
+                            MsgId::ChatQuestionHintWholeNumberBounds
+                        } else {
+                            MsgId::ChatQuestionHintNumberBounds
+                        },
+                        &[("bounds", lower.as_str())],
+                    )
+                    .to_string()
+                }
+                None => tr(if *whole {
+                    MsgId::ChatQuestionHintWholeNumber
+                } else {
+                    MsgId::ChatQuestionHintNumber
+                })
+                .to_string(),
             })
         }
-        QuestionFieldKindView::Choices { min, max, .. } => range(
-            min.filter(|&m| m > 0).map(|m| m.to_string()),
-            max.map(|m| m.to_string()),
-            " choices",
-        )
-        .or_else(|| Some("Choose any".to_owned())),
+        QuestionFieldKindView::Choices { min, max, .. } => {
+            let min = min.filter(|&m| m > 0).map(|m| m.to_string());
+            let max = max.map(|m| m.to_string());
+            match (min, max) {
+                (Some(min), Some(max)) => Some(
+                    tr_args(
+                        MsgId::ChatQuestionRangeChoices,
+                        &[("min", min.as_str()), ("max", max.as_str())],
+                    )
+                    .to_string(),
+                ),
+                (Some(min), None) => Some(
+                    tr_args(MsgId::ChatQuestionAtLeastChoices, &[("min", min.as_str())])
+                        .to_string(),
+                ),
+                (None, Some(max)) => Some(
+                    tr_args(MsgId::ChatQuestionAtMostChoices, &[("max", max.as_str())]).to_string(),
+                ),
+                (None, None) => Some(tr(MsgId::ChatQuestionHintChooseAny).to_string()),
+            }
+        }
         QuestionFieldKindView::Choice { .. } | QuestionFieldKindView::YesNo { .. } => None,
     }
 }
@@ -771,9 +845,11 @@ fn value_of(
     picked: &[usize],
     text: Option<&str>,
 ) -> Result<Option<Value>, String> {
-    let missing = |what: &str| {
+    use zn_i18n::MsgId;
+    use zn_ui_theme::{tr, tr_args};
+    let missing = |id: MsgId| {
         if spec.required {
-            Err(what.to_owned())
+            Err(tr(id).to_string())
         } else {
             Ok(None)
         }
@@ -788,14 +864,16 @@ fn value_of(
         } => {
             let text = text.unwrap_or_default();
             if text.trim().is_empty() {
-                return missing("This is required.");
+                return missing(MsgId::ChatQuestionErrRequired);
             }
             let length = text.chars().count() as u64;
             if let Some(min) = min_length.filter(|&m| length < u64::from(m)) {
-                return Err(format!("Write at least {min} characters."));
+                let min_s = min.to_string();
+                return Err(tr_args(MsgId::ChatQuestionErrMinChars, &[("min", min_s.as_str())]).to_string());
             }
             if let Some(max) = max_length.filter(|&m| length > u64::from(m)) {
-                return Err(format!("Write at most {max} characters."));
+                let max_s = max.to_string();
+                return Err(tr_args(MsgId::ChatQuestionErrMaxChars, &[("max", max_s.as_str())]).to_string());
             }
             if let Some(format) = format {
                 check_format(*format, text)?;
@@ -807,7 +885,7 @@ fn value_of(
                     .build()
                 && !pattern.is_match(text)
             {
-                return Err("This does not have the expected form.".to_owned());
+                return Err(tr(MsgId::ChatQuestionErrPattern).to_string());
             }
             Ok(Some(Value::String(text.to_owned())))
         }
@@ -816,18 +894,18 @@ fn value_of(
         } => {
             let text = text.unwrap_or_default().trim();
             if text.is_empty() {
-                return missing("This is required.");
+                return missing(MsgId::ChatQuestionErrRequired);
             }
             let number = if *whole {
                 text.parse::<i64>()
                     .map(Number::from)
-                    .map_err(|_| "Enter a whole number.".to_owned())?
+                    .map_err(|_| tr(MsgId::ChatQuestionErrWholeNumber).to_string())?
             } else {
                 text.parse::<i64>()
                     .ok()
                     .map(Number::from)
                     .or_else(|| text.parse::<f64>().ok().and_then(Number::from_f64))
-                    .ok_or_else(|| "Enter a number.".to_owned())?
+                    .ok_or_else(|| tr(MsgId::ChatQuestionErrNumber).to_string())?
             };
             // Whole numbers are compared as integers, which `f64` would round.
             let below = |bound: &Number| match (number.as_i64(), bound.as_i64()) {
@@ -839,31 +917,35 @@ fn value_of(
                 _ => number.as_f64() > bound.as_f64(),
             };
             if let Some(min) = min.as_ref().filter(|b| below(b)) {
-                return Err(format!("Enter {} or more.", number_text(min)));
+                let min_s = number_text(min);
+                return Err(tr_args(MsgId::ChatQuestionErrMinNum, &[("min", min_s.as_str())]).to_string());
             }
             if let Some(max) = max.as_ref().filter(|b| above(b)) {
-                return Err(format!("Enter {} or less.", number_text(max)));
+                let max_s = number_text(max);
+                return Err(tr_args(MsgId::ChatQuestionErrMaxNum, &[("max", max_s.as_str())]).to_string());
             }
             Ok(Some(Value::Number(number)))
         }
         QuestionFieldKindView::Choice { options, .. } => {
             match picked.first().and_then(|&i| options.get(i)) {
                 Some(option) => Ok(Some(Value::String(option.value.clone()))),
-                None => missing("Choose one."),
+                None => missing(MsgId::ChatQuestionErrChooseOne),
             }
         }
         QuestionFieldKindView::Choices {
             options, min, max, ..
         } => {
             if picked.is_empty() {
-                return missing("Choose at least one.");
+                return missing(MsgId::ChatQuestionErrChooseAtLeastOne);
             }
             let count = picked.len() as u64;
             if let Some(min) = min.filter(|&m| count < m) {
-                return Err(format!("Choose at least {min}."));
+                let min_s = min.to_string();
+                return Err(tr_args(MsgId::ChatQuestionErrChooseAtLeast, &[("min", min_s.as_str())]).to_string());
             }
             if let Some(max) = max.filter(|&m| count > m) {
-                return Err(format!("Choose at most {max}."));
+                let max_s = max.to_string();
+                return Err(tr_args(MsgId::ChatQuestionErrChooseAtMost, &[("max", max_s.as_str())]).to_string());
             }
             Ok(Some(Value::Array(
                 picked
@@ -875,7 +957,7 @@ fn value_of(
         }
         QuestionFieldKindView::YesNo { .. } => match picked.first() {
             Some(&i) => Ok(Some(Value::Bool(i == 0))),
-            None => missing("Choose Yes or No."),
+            None => missing(MsgId::ChatQuestionErrChooseYesNo),
         },
     }
 }
@@ -956,13 +1038,13 @@ fn check_format(format: QuestionTextFormat, text: &str) -> Result<(), String> {
     if ok {
         return Ok(());
     }
-    Err(match format {
-        QuestionTextFormat::Email => "Enter an email address.",
-        QuestionTextFormat::Uri => "Enter a full address, such as https://example.org.",
-        QuestionTextFormat::Date => "Enter a date as year-month-day, such as 2026-01-31.",
-        QuestionTextFormat::DateTime => "Enter a date and time, such as 2026-01-31T14:30:00Z.",
-    }
-    .to_owned())
+    Err(zn_ui_theme::tr(match format {
+        QuestionTextFormat::Email => zn_i18n::MsgId::ChatQuestionErrEmail,
+        QuestionTextFormat::Uri => zn_i18n::MsgId::ChatQuestionErrUri,
+        QuestionTextFormat::Date => zn_i18n::MsgId::ChatQuestionErrDate,
+        QuestionTextFormat::DateTime => zn_i18n::MsgId::ChatQuestionErrDateTime,
+    })
+    .to_string())
 }
 
 #[cfg(test)]

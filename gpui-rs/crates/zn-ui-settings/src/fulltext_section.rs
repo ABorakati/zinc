@@ -20,13 +20,13 @@ impl FulltextSettings {
     pub(crate) fn new(state: Entity<AppState>, cx: &mut Context<SettingsView>) -> Self {
         let (pages, characters) = state.read(cx).fulltext_index_limits();
         let pages = cx.new(|cx| {
-            ZnTextInput::new("PDF pages", cx)
+            ZnTextInput::new(zn_ui_theme::tr(zn_i18n::MsgId::SettingsFulltextPdfPagesPh), cx)
                 .with_value(pages.to_string())
                 .with_bordered()
                 .with_font_size(12.5)
         });
         let characters = cx.new(|cx| {
-            ZnTextInput::new("Characters per file", cx)
+            ZnTextInput::new(zn_ui_theme::tr(zn_i18n::MsgId::SetRowFilesIndexCharactersLbl), cx)
                 .with_value(characters.to_string())
                 .with_bordered()
                 .with_font_size(12.5)
@@ -62,13 +62,13 @@ impl FulltextSettings {
                         .flex()
                         .gap(px(6.))
                         .child(
-                            button("index-missing", "Index missing files", None, ButtonVariant::Outline, 28., theme)
+                            button("index-missing", zn_ui_theme::tr(zn_i18n::MsgId::SettingsBtnIndexMissing).as_ref(), None, ButtonVariant::Outline, 28., theme)
                                 .on_click(move |_, _, cx| {
                                     missing.update(cx, |s, cx| s.run_menu_action(MenuAction::IndexMissingFiles, cx));
                                 }),
                         )
                         .child(
-                            button("rebuild-search", "Rebuild", None, ButtonVariant::Outline, 28., theme)
+                            button("rebuild-search", zn_ui_theme::tr(zn_i18n::MsgId::SettingsBtnRebuild).as_ref(), None, ButtonVariant::Outline, 28., theme)
                                 .on_click(move |_, _, cx| {
                                     rebuild.update(cx, |s, cx| s.run_menu_action(MenuAction::RebuildSearchIndex, cx));
                                 }),
@@ -76,7 +76,7 @@ impl FulltextSettings {
                 }
             }
         };
-        setting_row(meta.label, meta.description, last, control.into_any_element(), theme)
+        setting_row(crate::sections::localized_setting_label(meta).as_ref(), crate::sections::localized_setting_description(meta).as_deref(), last, control.into_any_element(), theme)
     }
 }
 
@@ -92,7 +92,12 @@ fn subscribe(
         };
         state.update(cx, |s, cx| {
             let Ok(value) = text.trim().parse::<usize>() else {
-                s.toast("Enter a whole number of zero or more", None, ToastKind::Error, cx);
+                s.toast(
+                    zn_ui_theme::tr(zn_i18n::MsgId::SettingsFulltextWholeNumberErr),
+                    None,
+                    ToastKind::Error,
+                    cx,
+                );
                 return;
             };
             let (old_pages, old_characters) = s.fulltext_index_limits();

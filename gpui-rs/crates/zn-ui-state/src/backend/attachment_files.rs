@@ -117,31 +117,30 @@ mod native {
     /// Build the human-readable confirmation summary shown in the cross-platform
     /// GPUI modal before moving, copying, or converting attachment files.
     fn format_organize_confirm_summary(action: OrganizeAction, plan: &MovePlan) -> String {
-        let mut message = match action {
-            OrganizeAction::Copy => format!(
-                "Copy {} ({}) to {}",
-                files_label(plan.count),
-                human_bytes(plan.total_bytes),
-                plan.target.dir
-            ),
-            OrganizeAction::Move => format!(
-                "Move {} ({}) to {}",
-                files_label(plan.count),
-                human_bytes(plan.total_bytes),
-                plan.target.dir
-            ),
-            OrganizeAction::ToStored => format!(
-                "Convert {} ({}) to stored files in {}",
-                files_label(plan.count),
-                human_bytes(plan.total_bytes),
-                plan.target.dir
-            ),
+        let count = plan.count as i64;
+        let size = human_bytes(plan.total_bytes);
+        let msg_id = match action {
+            OrganizeAction::Copy => zn_i18n::MsgId::DialogOrganizeCopySummary,
+            OrganizeAction::Move => zn_i18n::MsgId::DialogOrganizeMoveSummary,
+            OrganizeAction::ToStored => zn_i18n::MsgId::DialogOrganizeToStoredSummary,
         };
+        let mut message = zn_i18n::tp(
+            msg_id,
+            count,
+            &[
+                ("count", zn_i18n::Arg::Int(count)),
+                ("size", zn_i18n::Arg::Ltr(&size)),
+                ("dir", zn_i18n::Arg::Ltr(&plan.target.dir)),
+            ],
+        );
         if !plan.skipped.is_empty() {
-            message.push_str(&format!(
-                "\n{} skipped: {}",
-                plan.skipped.len(),
-                plan.skipped[0].reason
+            message.push('\n');
+            message.push_str(&zn_i18n::tf(
+                zn_i18n::MsgId::DialogOrganizeSkippedNote,
+                &[
+                    ("count", zn_i18n::Arg::Int(plan.skipped.len() as i64)),
+                    ("reason", zn_i18n::Arg::Text(&plan.skipped[0].reason)),
+                ],
             ));
         }
         message
@@ -292,7 +291,7 @@ mod native {
                 Ok(_) => cx.notify(),
                 Err(e) => {
                     self.toast(
-                        "Could not save the file settings",
+                        zn_i18n::t(zn_i18n::MsgId::ToastSaveFileSettingsErr).to_string(),
                         Some(e.to_string()),
                         ToastKind::Error,
                         cx,
@@ -316,7 +315,7 @@ mod native {
                 }
                 Err(e) => {
                     self.toast(
-                        "Could not save the base directory",
+                        zn_i18n::t(zn_i18n::MsgId::ToastSaveBaseDirErr).to_string(),
                         Some(e.to_string()),
                         ToastKind::Error,
                         cx,
@@ -366,15 +365,15 @@ mod native {
             match zn_db::files::storage::apply_zotmoov_preset(db_file.as_deref(), &dir) {
                 Ok(_) => {
                     self.toast(
-                        "Applied the ZotMoov settings",
-                        Some(format!("New files move to {dir} and are renamed")),
+                        zn_i18n::t(zn_i18n::MsgId::ToastZotmoovApplied).to_string(),
+                        Some(zn_i18n::tf(zn_i18n::MsgId::ToastZotmoovMoveDetail, &[("dir", zn_i18n::Arg::Ltr(&dir))])),
                         ToastKind::Success,
                         cx,
                     );
                 }
                 Err(e) => {
                     self.toast(
-                        "Could not apply the ZotMoov settings",
+                        zn_i18n::t(zn_i18n::MsgId::ToastZotmoovApplyErr).to_string(),
                         Some(e.to_string()),
                         ToastKind::Error,
                         cx,
@@ -485,7 +484,7 @@ mod native {
                 files: false,
                 directories: true,
                 multiple: false,
-                prompt: Some(SharedString::from("Choose the linked files folder")),
+                prompt: Some(zn_ui_theme::tr(zn_i18n::MsgId::StatePromptChooseLinkedFolder)),
             });
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                 let chosen = match rx.await {
@@ -507,7 +506,7 @@ mod native {
                     ) {
                         Ok(_) => cx.notify(),
                         Err(e) => state.toast(
-                            "Could not save the folder",
+                            zn_i18n::t(zn_i18n::MsgId::ToastSaveFolderErr).to_string(),
                             Some(e.to_string()),
                             ToastKind::Error,
                             cx,
@@ -524,7 +523,7 @@ mod native {
                 files: false,
                 directories: true,
                 multiple: false,
-                prompt: Some(SharedString::from("Choose the linked attachment base directory")),
+                prompt: Some(zn_ui_theme::tr(zn_i18n::MsgId::StatePromptChooseBaseDir)),
             });
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                 let chosen = match rx.await {
@@ -555,7 +554,7 @@ mod native {
                 return;
             }
             let Some(db_path) = self.attachment_db_file().map(str::to_owned) else {
-                self.toast("Open a library to rename files", None, ToastKind::Error, cx);
+                self.toast(zn_i18n::t(zn_i18n::MsgId::ToastOpenLibToRenameFiles).to_string(), None, ToastKind::Error, cx);
                 return;
             };
             self.run_attachment_job(
@@ -571,7 +570,7 @@ mod native {
                 return;
             }
             if self.attachment_db_file().is_none() {
-                self.toast("Open a library to rename files", None, ToastKind::Error, cx);
+                self.toast(zn_i18n::t(zn_i18n::MsgId::ToastOpenLibToRenameFiles).to_string(), None, ToastKind::Error, cx);
                 return;
             }
             let current_name = self
@@ -596,7 +595,7 @@ mod native {
                 return;
             }
             let Some(db_path) = self.attachment_db_file().map(str::to_owned) else {
-                self.toast("Open a library to rename files", None, ToastKind::Error, cx);
+                self.toast(zn_i18n::t(zn_i18n::MsgId::ToastOpenLibToRenameFiles).to_string(), None, ToastKind::Error, cx);
                 return;
             };
             self.run_attachment_job(
@@ -614,7 +613,7 @@ mod native {
             cx: &mut Context<Self>,
         ) {
             let Some(db_path) = self.attachment_db_file().map(str::to_owned) else {
-                self.toast("Open a library to move files", None, ToastKind::Error, cx);
+                self.toast(zn_i18n::t(zn_i18n::MsgId::ToastOpenLibToMoveFiles).to_string(), None, ToastKind::Error, cx);
                 return;
             };
             let action = if copy {
@@ -674,7 +673,7 @@ mod native {
                 return;
             }
             if self.attachment_db_file().is_none() {
-                self.toast("Open a library to move files", None, ToastKind::Error, cx);
+                self.toast(zn_i18n::t(zn_i18n::MsgId::ToastOpenLibToMoveFiles).to_string(), None, ToastKind::Error, cx);
                 return;
             }
             if let Some(target_dir) = dir {
@@ -704,8 +703,8 @@ mod native {
                 let _ = this.update(cx, |state, cx| {
                     let Some(dir) = chosen else {
                         state.toast(
-                            "Choose a folder first",
-                            Some("Files & Storage sets the default folder".to_owned()),
+                            zn_i18n::t(zn_i18n::MsgId::ToastChooseFolderFirst).to_string(),
+                            Some(zn_i18n::t(zn_i18n::MsgId::ToastFilesStorageSetsDefault).to_string().to_owned()),
                             ToastKind::Info,
                             cx,
                         );
@@ -729,7 +728,7 @@ mod native {
                 return;
             }
             let Some(db_path) = self.attachment_db_file().map(str::to_owned) else {
-                self.toast("Open a library to move files", None, ToastKind::Error, cx);
+                self.toast(zn_i18n::t(zn_i18n::MsgId::ToastOpenLibToMoveFiles).to_string(), None, ToastKind::Error, cx);
                 return;
             };
             let request = OrganizeRequest {
@@ -760,7 +759,7 @@ mod native {
             }
             let Some(db_path) = self.attachment_db_file().map(str::to_owned) else {
                 self.toast(
-                    "Open a library to convert files",
+                    zn_i18n::t(zn_i18n::MsgId::ToastOpenLibToConvertFiles).to_string(),
                     None,
                     ToastKind::Error,
                     cx,
@@ -787,7 +786,7 @@ mod native {
                         } else {
                             notes.join(" ")
                         };
-                        self.toast("Converted files", Some(reason), ToastKind::Info, cx);
+                        self.toast(zn_i18n::t(zn_i18n::MsgId::ToastConvertedFiles).to_string(), Some(reason), ToastKind::Info, cx);
                         return;
                     }
                     let summary = format_organize_confirm_summary(OrganizeAction::ToStored, &plan);
@@ -795,7 +794,7 @@ mod native {
                     cx.notify();
                 }
                 Err(e) => {
-                    self.toast("Converted files", Some(e.to_string()), ToastKind::Error, cx);
+                    self.toast(zn_i18n::t(zn_i18n::MsgId::ToastConvertedFiles).to_string(), Some(e.to_string()), ToastKind::Error, cx);
                 }
             }
         }
@@ -811,7 +810,7 @@ mod native {
             }
             let Some(db_path) = self.attachment_db_file().map(str::to_owned) else {
                 self.toast(
-                    "Open a library to convert files",
+                    zn_i18n::t(zn_i18n::MsgId::ToastOpenLibToConvertFiles).to_string(),
                     None,
                     ToastKind::Error,
                     cx,
@@ -837,7 +836,7 @@ mod native {
                 return;
             }
             let Some(db_path) = self.attachment_db_file().map(str::to_owned) else {
-                self.toast("Open a library to attach files", None, ToastKind::Error, cx);
+                self.toast(zn_i18n::t(zn_i18n::MsgId::ToastOpenLibToAttachFiles).to_string(), None, ToastKind::Error, cx);
                 return;
             };
             self.run_attachment_job(
@@ -871,12 +870,12 @@ mod native {
         pub fn show_attachment_file(&mut self, keys: Vec<String>, cx: &mut Context<Self>) {
             let keys = attachment_keys(&*self.db, &keys);
             if keys.is_empty() {
-                self.toast("This item has no file to show", None, ToastKind::Info, cx);
+                self.toast(zn_i18n::t(zn_i18n::MsgId::ToastNoFileToShow).to_string(), None, ToastKind::Info, cx);
                 return;
             }
             let Some(path) = self.file_to_show(&keys) else {
                 self.toast(
-                    "This attachment has no file on this computer",
+                    zn_i18n::t(zn_i18n::MsgId::ToastAttachmentNoLocalFile).to_string(),
                     None,
                     ToastKind::Info,
                     cx,
@@ -885,7 +884,7 @@ mod native {
             };
             match open_file_folder(&path) {
                 Ok(()) => {}
-                Err(e) => self.toast("Could not open the folder", Some(e), ToastKind::Error, cx),
+                Err(e) => self.toast(zn_i18n::t(zn_i18n::MsgId::SettingsFilesOpenFolderErr).to_string(), Some(e), ToastKind::Error, cx),
             }
         }
 
@@ -937,7 +936,7 @@ mod native {
                     state.load_selected_detail_sync();
                     let notes = summary.notes();
                     state.toast(
-                        format!("Organized {}", files_label(summary.done)),
+                        zn_i18n::tf(zn_i18n::MsgId::ToastOrganizedFiles, &[("files", zn_i18n::Arg::Text(&files_label(summary.done)))]),
                         (!notes.is_empty()).then(|| notes.join(" ")),
                         if summary.failed.is_empty() {
                             ToastKind::Success
@@ -1237,7 +1236,7 @@ mod wasm_stubs {
             cx: &mut Context<Self>,
         ) {
             self.toast(
-                "Renaming local files is not available in the browser",
+                zn_i18n::t(zn_i18n::MsgId::ToastRenameLocalNoBrowser).to_string(),
                 None,
                 ToastKind::Info,
                 cx,
@@ -1251,7 +1250,7 @@ mod wasm_stubs {
             cx: &mut Context<Self>,
         ) {
             self.toast(
-                "Renaming local files is not available in the browser",
+                zn_i18n::t(zn_i18n::MsgId::ToastRenameLocalNoBrowser).to_string(),
                 None,
                 ToastKind::Info,
                 cx,
@@ -1266,7 +1265,7 @@ mod wasm_stubs {
             cx: &mut Context<Self>,
         ) {
             self.toast(
-                "Moving local files is not available in the browser",
+                zn_i18n::t(zn_i18n::MsgId::ToastMoveLocalNoBrowser).to_string(),
                 None,
                 ToastKind::Info,
                 cx,
@@ -1279,7 +1278,7 @@ mod wasm_stubs {
             cx: &mut Context<Self>,
         ) {
             self.toast(
-                "Converting local files is not available in the browser",
+                zn_i18n::t(zn_i18n::MsgId::ToastConvertLocalNoBrowser).to_string(),
                 None,
                 ToastKind::Info,
                 cx,
@@ -1292,7 +1291,7 @@ mod wasm_stubs {
             cx: &mut Context<Self>,
         ) {
             self.toast(
-                "Converting local files is not available in the browser",
+                zn_i18n::t(zn_i18n::MsgId::ToastConvertLocalNoBrowser).to_string(),
                 None,
                 ToastKind::Info,
                 cx,

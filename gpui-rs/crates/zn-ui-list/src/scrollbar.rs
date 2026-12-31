@@ -23,7 +23,9 @@ use gpui::{
 };
 use zn_ui_state::{ItemSummary, ViewMode};
 use zn_ui_theme::bidi::safe_truncate_chars;
-use zn_ui_theme::{ThemeTokens, format_number, item_type_label, with_alpha};
+use zn_ui_theme::{
+    LogicalStyled, ThemeTokens, format_number, localized_item_type_label, with_alpha,
+};
 
 use crate::ItemsPaneView;
 use crate::cards::CardListRow;
@@ -381,11 +383,13 @@ pub(crate) fn table_row_ref(row: &TableRow) -> RowRef<'_> {
 
 /// "1 item" / "214 items".
 fn items_phrase(count: i64) -> String {
-    if count == 1 {
-        "1 item".to_owned()
-    } else {
-        format!("{} items", format_number(count))
-    }
+    let formatted = format_number(count);
+    zn_ui_theme::tr_plural(
+        zn_i18n::MsgId::ListScrollbarItemsCount,
+        count.max(0) as u64,
+        &[("formatted", zn_i18n::Arg::Text(&formatted))],
+    )
+    .to_string()
 }
 
 /// The value of the primary sort column for an item, shortened for the pill. `None` when the item
@@ -401,7 +405,7 @@ pub(crate) fn sort_value_label(item: &ItemSummary, key: &str) -> Option<String> 
         "dateModified" => field_str(item, "dateModified").unwrap_or_default(),
         "creator" | "firstAuthor" => item.creators_summary.clone(),
         "publication" => item.publication.clone().unwrap_or_default(),
-        "itemType" => item_type_label(&item.item_type).to_owned(),
+        "itemType" => localized_item_type_label(&item.item_type).to_string(),
         other => field_str(item, other).unwrap_or_default(),
     };
     let v = raw.trim();
@@ -449,9 +453,21 @@ pub(crate) fn scroll_label<'a>(
         return Some(ScrollLabel { title: value, detail: None });
     }
     let total = total_items.max(items.len() as i64);
+    let item_num = format_number(index as i64 + 1);
+    let total_num = format_number(total);
     Some(ScrollLabel {
-        title: format!("Item {}", format_number(index as i64 + 1)),
-        detail: Some(format!("of {}", format_number(total))),
+        title: zn_ui_theme::tf(
+            zn_i18n::MsgId::ListScrollbarItemN,
+            &[("num", zn_i18n::Arg::Text(&item_num))],
+        )
+        .to_string(),
+        detail: Some(
+            zn_ui_theme::tf(
+                zn_i18n::MsgId::ListScrollbarOfTotal,
+                &[("total", zn_i18n::Arg::Text(&total_num))],
+            )
+            .to_string(),
+        ),
     })
 }
 
@@ -827,7 +843,7 @@ pub(crate) fn render_scrollbar(
         .id("zn-list-scrollbar")
         .absolute()
         .top_0()
-        .right_0()
+        .inset_e(theme.dir, px(0.))
         .bottom_0()
         .w(px(STRIP_W))
         .bg(track_tint)
@@ -855,7 +871,7 @@ pub(crate) fn render_scrollbar(
                 .absolute()
                 .top(px(thumb.top))
                 .h(px(thumb.len))
-                .right(px(3.0))
+                .inset_e(theme.dir, px(3.0))
                 .w(px(thumb_w))
                 .rounded_full()
                 .bg(with_alpha(theme.muted_foreground, thumb_alpha)),
@@ -871,10 +887,10 @@ pub(crate) fn render_scrollbar(
         let mut pill = div()
             .absolute()
             .top(px(pill_top))
-            .right(px(STRIP_W + 8.0))
+            .inset_e(theme.dir, px(STRIP_W + 8.0))
             .h(px(pill_h))
             .max_w(px(300.0))
-            .flex()
+            .flex_row_dir(theme.dir)
             .items_center()
             .gap(px(6.0))
             .rounded_full()

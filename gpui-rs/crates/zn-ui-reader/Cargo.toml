@@ -14,6 +14,7 @@ serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
 log.workspace = true
+zn-i18n = { path = "../zn-i18n" }
 zn-ui-theme = { path = "../zn-ui-theme" }
 zn-ui-state = { path = "../zn-ui-state" }
 # Pages of file types that installed extensions open (DjVu, ...): `plugin_pages`.

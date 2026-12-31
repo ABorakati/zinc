@@ -58,13 +58,14 @@ impl FirstRunStep {
         }
     }
 
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> SharedString {
+        use zn_i18n::MsgId;
         match self {
-            Self::Library => "Library",
-            Self::CitationEngine => "Citations",
-            Self::Connectors => "Connectors",
-            Self::Ai => "AI",
-            Self::Sync => "Sync",
+            Self::Library => zn_ui_theme::tr(MsgId::TabLibrary),
+            Self::CitationEngine => zn_ui_theme::tr(MsgId::FirstRunStepCitations),
+            Self::Connectors => zn_ui_theme::tr(MsgId::FirstRunStepConnectors),
+            Self::Ai => SharedString::from("AI"),
+            Self::Sync => zn_ui_theme::tr(MsgId::SettingsSecSync),
         }
     }
 
@@ -248,7 +249,13 @@ fn render_stepper(
             .when(can_jump, |d| {
                 d.tab_index(0)
                     .role(Role::Button)
-                    .aria_label(format!("Step {}: {}", step.number(), step.label()))
+                    .aria_label(zn_ui_theme::tf(
+                        zn_i18n::MsgId::A11yFirstRunStep,
+                        &[
+                            ("step", zn_i18n::Arg::Int(step.number() as i64)),
+                            ("label", zn_i18n::Arg::Text(&step.label())),
+                        ],
+                    ))
                     .focus_visible(move |s| s.shadow(step_ring))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -275,36 +282,26 @@ pub(crate) fn render_first_run_page(
     let step = host.first_run_step;
     let library_ready = step != FirstRunStep::Library;
 
-    let (heading, subtitle): (&'static str, SharedString) = match step {
+    let (heading, subtitle): (SharedString, SharedString) = match step {
         FirstRunStep::Library => (
-            "Welcome to Zinc",
-            SharedString::from(
-                "A fast, native Zotero-compatible reference manager. Choose how you would like to begin:",
-            ),
+            zn_ui_theme::tr(zn_i18n::MsgId::DialogA11yWelcomeToZinc),
+            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunWelcomeDesc),
         ),
         FirstRunStep::CitationEngine => (
-            "Choose Your Citation Engine",
-            SharedString::from(
-                "Zinc formats citations locally with zero cloud lag. You can switch engines anytime in Settings → Cite.",
-            ),
+            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunCiteTitle),
+            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunCiteDesc),
         ),
         FirstRunStep::Connectors => (
-            "Connect Your Browser & Word Processors",
-            SharedString::from(
-                "Save papers in one click from the web and insert live Zotero-compatible citations while you write.",
-            ),
+            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunConnTitle),
+            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunConnDesc),
         ),
         FirstRunStep::Ai => (
-            "Use AI With Your Papers (Optional)",
-            SharedString::from(
-                "Zinc works fully without AI. Everything here is off until you turn it on.",
-            ),
+            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunAiTitle),
+            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunAiDesc),
         ),
         FirstRunStep::Sync => (
-            "Sign In & Sync (Optional)",
-            SharedString::from(
-                "Zinc works 100% offline with local SQLite files. Optionally link your Zotero.org account to sync across devices.",
-            ),
+            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunSyncTitle),
+            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunSyncDesc),
         ),
     };
 
@@ -335,7 +332,7 @@ pub(crate) fn render_first_run_page(
                 .track_focus(&host.dialog_focus_handle)
                 .tab_group()
                 .role(Role::Dialog)
-                .aria_label(heading)
+                .aria_label(heading.clone())
                 .on_key_down(cx.listener(OverlayHostView::on_dialog_key_down))
                 .flex()
                 .flex_col()
@@ -367,14 +364,17 @@ pub(crate) fn render_first_run_page(
                                         .text_size(px(10. * theme.scale))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme.primary_deep)
-                                        .child("FIRST-RUN SETUP"),
+                                        .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeFirstRunHeader)),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(11. * theme.scale))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.muted_foreground)
-                                        .child(format!("Step {} of 5", step.number())),
+                                        .child(zn_ui_theme::tf(
+                            zn_i18n::MsgId::ChromeFirstRunStepOf5,
+                            &[("step", zn_i18n::Arg::Int(step.number() as i64))],
+                        )),
                                 ),
                         )
                         .child(render_stepper(step, library_ready, theme, cx))
@@ -410,25 +410,24 @@ fn render_step_library(
     let zotero_found = zotero.is_some();
     let (import_badge, import_desc) = match zotero.as_deref() {
         Some(dir) => (
-            SharedString::from("Zotero Found"),
-            SharedString::from(format!("Import items, collections, and PDFs from {dir}.")),
+            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunZoteroFound),
+            zn_ui_theme::tf(
+                zn_i18n::MsgId::FirstRunImportFromDir,
+                &[("dir", zn_i18n::Arg::Ltr(dir))],
+            ),
         ),
         None => (
-            SharedString::from("Choose Folder"),
-            SharedString::from(
-                "Import items, collections, and PDFs from a Zotero data folder.",
-            ),
+            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunChooseFolder),
+            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunImportZoteroDesc),
         ),
     };
 
     let create_card = start_card(
         "first-run-create",
         "file-plus",
-        SharedString::from("Create a New Library"),
-        SharedString::from(
-            "Start empty in your documents folder. Nothing existing is overwritten.",
-        ),
-        SharedString::from("Fresh Start"),
+        zn_ui_theme::tr(zn_i18n::MsgId::FirstRunCreateNewTitle),
+        zn_ui_theme::tr(zn_i18n::MsgId::FirstRunCreateNewDesc),
+        zn_ui_theme::tr(zn_i18n::MsgId::FirstRunFreshStart),
         theme,
     )
     .on_click(cx.listener(|this, _, _, cx| {
@@ -438,11 +437,9 @@ fn render_step_library(
     let open_card = start_card(
         "first-run-open-existing",
         "folder-open",
-        SharedString::from("Open an Existing Zinc Library…"),
-        SharedString::from(
-            "Choose an existing Zinc library file. A backup copy is kept beside it.",
-        ),
-        SharedString::from("Existing Library"),
+        zn_ui_theme::tr(zn_i18n::MsgId::FirstRunOpenExistingTitle),
+        zn_ui_theme::tr(zn_i18n::MsgId::FirstRunOpenExistingDesc),
+        zn_ui_theme::tr(zn_i18n::MsgId::FirstRunExistingLib),
         theme,
     )
     .on_click(cx.listener(|this, _, _, cx| {
@@ -452,7 +449,7 @@ fn render_step_library(
     let import_zotero_card = start_card(
         "first-run-import",
         "download",
-        SharedString::from("Import from Zotero…"),
+        zn_ui_theme::tr(zn_i18n::MsgId::FirstRunImportZoteroTitle),
         import_desc,
         import_badge,
         theme,
@@ -468,11 +465,9 @@ fn render_step_library(
     let import_other_card = start_card(
         "first-run-import-other",
         "upload",
-        SharedString::from("Import from EndNote, Mendeley, Citavi, Papers 3, or BibTeX / RIS…"),
-        SharedString::from(
-            "Creates a new library and auto-imports .enl, .enlx, .sqlite, .ctv6, .papers3, .bib, .ris, .enw, or .csv.",
-        ),
-        SharedString::from("15 Formats"),
+        zn_ui_theme::tr(zn_i18n::MsgId::FirstRunImportOtherTitle),
+        zn_ui_theme::tr(zn_i18n::MsgId::FirstRunImportOtherDesc),
+        zn_ui_theme::tr(zn_i18n::MsgId::FirstRun15Formats),
         theme,
     )
     .on_click(cx.listener(|this, _, _, cx| {
@@ -482,11 +477,13 @@ fn render_step_library(
     let demo_card = start_card(
         "first-run-demo",
         "sparkles",
-        SharedString::from("Explore the Demo Library"),
-        SharedString::from(
-            "Try sample papers, notes, and PDF annotations without creating a library on disk.",
-        ),
-        SharedString::from(if is_demo { "Active" } else { "Quick Start" }),
+        zn_ui_theme::tr(zn_i18n::MsgId::FirstRunDemoTitle),
+        zn_ui_theme::tr(zn_i18n::MsgId::FirstRunDemoDesc),
+        if is_demo {
+            zn_ui_theme::tr(zn_i18n::MsgId::SettingsStatusActive)
+        } else {
+            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunQuickStart)
+        },
         theme,
     )
     .on_click(cx.listener(|this, _, _, cx| {
@@ -527,29 +524,40 @@ fn render_step_citation_engine(
     #[cfg(not(target_arch = "wasm32"))]
     let citeproc_removable = citeproc_status.source == CiteprocJsSource::UserVendor;
     let citeproc_badge: (SharedString, PillTone) = if installing {
-        (SharedString::from("Downloading…"), PillTone::Warning)
+        (
+            zn_ui_theme::tr(zn_i18n::MsgId::SettingsStatusDownloading),
+            PillTone::Warning,
+        )
     } else if citeproc_installed {
         let ver = citeproc_status
             .version
             .as_deref()
-            .map(|v| format!("Installed · {v}"))
-            .unwrap_or_else(|| "Installed".to_owned());
-        (SharedString::from(ver), PillTone::Success)
+            .map(|v| {
+                zn_ui_theme::tf(
+                    zn_i18n::MsgId::FirstRunInstalledVer,
+                    &[("ver", zn_i18n::Arg::Ltr(v))],
+                )
+            })
+            .unwrap_or_else(|| zn_ui_theme::tr(zn_i18n::MsgId::ChromeInstalled));
+        (ver, PillTone::Success)
     } else if no_download {
-        (SharedString::from("Not available"), PillTone::Neutral)
+        (
+            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunNotAvailable),
+            PillTone::Neutral,
+        )
     } else {
         (
-            SharedString::from("Optional Download (~195 KB)"),
+            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunOptDownload),
             PillTone::Neutral,
         )
     };
 
     let engine_card = |id: &'static str,
                        icon_name: &'static str,
-                       title: &'static str,
+                       title: SharedString,
                        badge_text: SharedString,
                        badge_tone: PillTone,
-                       desc: &'static str,
+                       desc: SharedString,
                        selected: bool,
                        enabled: bool,
                        engine: CiteEngine,
@@ -683,9 +691,9 @@ fn render_step_citation_engine(
     {
         if !citeproc_installed && !no_download {
             let dl_label = if installing {
-                "Downloading citeproc-js…"
+                zn_ui_theme::tr(zn_i18n::MsgId::FirstRunDownloadingCiteproc)
             } else {
-                "Download & enable citeproc-js"
+                zn_ui_theme::tr(zn_i18n::MsgId::FirstRunDownloadCiteproc)
             };
             citeproc_controls = citeproc_controls.child(
                 button(
@@ -709,7 +717,7 @@ fn render_step_citation_engine(
             citeproc_controls = citeproc_controls.child(
                 button(
                     "first-run-citeproc-remove",
-                    "Remove",
+                    zn_ui_theme::tr(zn_i18n::MsgId::CommonRemove),
                     Some("trash-2"),
                     ButtonVariant::Outline,
                     26.,
@@ -749,10 +757,10 @@ fn render_step_citation_engine(
         .child(engine_card(
             "first-run-engine-citeproc-rs",
             "zap",
-            "citeproc-rs (Recommended)",
-            SharedString::from("Built-in · Fast · Default"),
+            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunCiteprocRsTitle),
+            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunCiteprocRsBadge),
             PillTone::Primary,
-            "Native Rust CSL processor — up to 40× faster than Zotero's JS engine, 97.8% identical across 2,867 official styles, and works offline in every word processor.",
+            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunCiteprocRsDesc),
             active_engine == CiteEngine::CiteprocRs,
             true,
             CiteEngine::CiteprocRs,
@@ -761,13 +769,13 @@ fn render_step_citation_engine(
         .child(engine_card(
             "first-run-engine-citeproc-js",
             "book-open",
-            "Zotero's Formatter (citeproc-js)",
+            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunCiteprocJsTitle),
             citeproc_badge.0,
             citeproc_badge.1,
             if no_download {
-                "There is no citeproc-js download for this type of computer yet. Zinc uses its built-in formatter."
+                zn_ui_theme::tr(zn_i18n::MsgId::FirstRunCiteprocJsNoDownload)
             } else {
-                "Optional official citeproc-js engine for 100% byte-for-byte parity with Zotero's quirks. Downloaded on demand into your user folder — never bundled."
+                zn_ui_theme::tr(zn_i18n::MsgId::FirstRunCiteprocJsDesc)
             },
             active_engine == CiteEngine::Citeproc,
             citeproc_installed,
@@ -777,10 +785,10 @@ fn render_step_citation_engine(
         .child(engine_card(
             "first-run-engine-hayagriva",
             "sparkles",
-            "Quick Preview (Hayagriva)",
-            SharedString::from("Built-in · Instant"),
+            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunHayagrivaTitle),
+            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunHayagrivaBadge),
             PillTone::Neutral,
-            "Ultra-fast built-in Rust preview formatter for browsing styles in the app. Word and LibreOffice documents continue using citeproc-rs.",
+            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunHayagrivaDesc),
             active_engine == CiteEngine::Hayagriva,
             true,
             CiteEngine::Hayagriva,
@@ -791,7 +799,7 @@ fn render_step_citation_engine(
 fn connector_card(
     id: &'static str,
     icon_name: &'static str,
-    title: &'static str,
+    title: impl Into<SharedString>,
     badge_text: impl Into<SharedString>,
     badge_tone: PillTone,
     desc: impl Into<SharedString>,
@@ -846,7 +854,7 @@ fn connector_card(
                                         .text_size(px(13. * theme.scale))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme.foreground)
-                                        .child(title),
+                                        .child(title.into()),
                                 )
                                 .child(status_pill(badge_text, badge_tone, theme)),
                         )
@@ -887,15 +895,15 @@ fn render_step_connectors(
 
     // 1. Web Browser Connector
     let (browser_badge, browser_tone): (SharedString, PillTone) = if cfg!(target_arch = "wasm32") {
-        (SharedString::from("Desktop App"), PillTone::Neutral)
+        (zn_ui_theme::tr(zn_i18n::MsgId::FirstRunBadgeDesktopApp), PillTone::Neutral)
     } else if int_status.chrome.host_installed {
-        (SharedString::from("Helper Installed"), PillTone::Success)
+        (zn_ui_theme::tr(zn_i18n::MsgId::FirstRunBadgeHelperInstalled), PillTone::Success)
     } else if zotero_port == ZoteroPortState::Active {
-        (SharedString::from("Port :23119 Active"), PillTone::Primary)
+        (zn_ui_theme::tr(zn_i18n::MsgId::FirstRunBadgePort23119), PillTone::Primary)
     } else if int_status.chrome.available {
-        (SharedString::from("Ready to Install"), PillTone::Warning)
+        (zn_ui_theme::tr(zn_i18n::MsgId::FirstRunBadgeReadyInstall), PillTone::Warning)
     } else {
-        (SharedString::from("Extension Ready"), PillTone::Neutral)
+        (zn_ui_theme::tr(zn_i18n::MsgId::FirstRunBadgeExtReady), PillTone::Neutral)
     };
 
     let mut browser_actions = div()
@@ -908,11 +916,11 @@ fn render_step_connectors(
     {
         if int_status.chrome.available {
             let label = if busy_chrome {
-                "Installing…"
+                zn_ui_theme::tr(zn_i18n::MsgId::FirstRunInstallingEllipsis)
             } else if int_status.chrome.host_installed {
-                "Reinstall Browser Helper"
+                zn_ui_theme::tr(zn_i18n::MsgId::FirstRunReinstallHelper)
             } else {
-                "Install Browser Helper"
+                zn_ui_theme::tr(zn_i18n::MsgId::FirstRunInstallHelper)
             };
             let variant = if int_status.chrome.host_installed {
                 ButtonVariant::Outline
@@ -942,7 +950,7 @@ fn render_step_connectors(
     browser_actions = browser_actions.child(
         button(
             "first-run-get-extension",
-            "Get Zinc Extension",
+            zn_ui_theme::tr(zn_i18n::MsgId::SettingsGetZincExtension),
             Some("external-link"),
             ButtonVariant::Outline,
             26.,
@@ -962,21 +970,21 @@ fn render_step_connectors(
         Option<Div>,
     ) = if cfg!(target_os = "windows") {
         let (b, t) = if int_status.word.installed {
-            (SharedString::from("Installed"), PillTone::Success)
+            (zn_ui_theme::tr(zn_i18n::MsgId::ChromeInstalled), PillTone::Success)
         } else if int_status.word.word_running {
-            (SharedString::from("Close Word First"), PillTone::Warning)
+            (zn_ui_theme::tr(zn_i18n::MsgId::FirstRunBadgeCloseWord), PillTone::Warning)
         } else if int_status.word.available {
-            (SharedString::from("Ready to Install"), PillTone::Primary)
+            (zn_ui_theme::tr(zn_i18n::MsgId::FirstRunBadgeReadyInstall), PillTone::Primary)
         } else {
-            (SharedString::from("Not Installed"), PillTone::Neutral)
+            (zn_ui_theme::tr(zn_i18n::MsgId::FirstRunBadgeNotInstalled), PillTone::Neutral)
         };
         let can_click = !any_busy && int_status.word.available && !int_status.word.word_running;
         let label = if busy_word {
-            "Installing…"
+            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunInstallingEllipsis)
         } else if int_status.word.installed {
-            "Reinstall Word Add-in"
+            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunReinstallWord)
         } else {
-            "Install Microsoft Word Add-in"
+            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunInstallWord)
         };
         let row = div().flex().items_center().gap(px(8.)).pl(px(44.)).child(
             button(
@@ -1003,31 +1011,27 @@ fn render_step_connectors(
         (
             b,
             t,
-            SharedString::from(
-                "Adds a native Zinc tab to Microsoft Word's ribbon for fast, Zotero-compatible citations and bibliographies.",
-            ),
+            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunWordDescWin),
             Some(row),
         )
     } else {
         (
-            SharedString::from("LibreOffice / Picker"),
+            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunWordBadgeOther),
             PillTone::Neutral,
-            SharedString::from(
-                "The native Microsoft Word COM add-in is Windows-only. On macOS & Linux, cite directly in LibreOffice/WordCraft or via the Floating Citation Picker.",
-            ),
+            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunWordDescOther),
             None,
         )
     };
 
     // 3. LibreOffice Writer & WordCraft
     let (lo_badge, lo_tone): (SharedString, PillTone) = match wp_port {
-        ZoteroPortState::Active => (SharedString::from("Active on :23116"), PillTone::Success),
+        ZoteroPortState::Active => (zn_ui_theme::tr(zn_i18n::MsgId::FirstRunLoActive), PillTone::Success),
         ZoteroPortState::BusyByOther => (
-            SharedString::from("Port :23116 in use by Zotero"),
+            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunLoInUse),
             PillTone::Warning,
         ),
-        ZoteroPortState::Disabled => (SharedString::from("Disabled"), PillTone::Neutral),
-        ZoteroPortState::Offline => (SharedString::from("Ready on :23116"), PillTone::Primary),
+        ZoteroPortState::Disabled => (zn_ui_theme::tr(zn_i18n::MsgId::FirstRunBadgeDisabled), PillTone::Neutral),
+        ZoteroPortState::Offline => (zn_ui_theme::tr(zn_i18n::MsgId::FirstRunLoReady), PillTone::Primary),
     };
 
     // 4. Right-Edge Citation Sidebar & Universal Citation Picker (Word, LibreOffice, Google Docs, LaTeX, Markdown, Notepad)
@@ -1045,7 +1049,7 @@ fn render_step_connectors(
         (hk, st.universal_picker_edge_tab_enabled)
     };
     let (edge_badge, edge_tone): (SharedString, PillTone) = if edge_tab_enabled {
-        (SharedString::from("Sidebar Enabled"), PillTone::Success)
+        (zn_ui_theme::tr(zn_i18n::MsgId::FirstRunBadgeSidebarOn), PillTone::Success)
     } else {
         (SharedString::from(picker_hotkey.clone()), PillTone::Primary)
     };
@@ -1062,9 +1066,9 @@ fn render_step_connectors(
             button(
                 "first-run-toggle-edge-sidebar",
                 if edge_tab_enabled {
-                    "Hide Citation Manager Sidebar"
+                    zn_ui_theme::tr(zn_i18n::MsgId::FirstRunHideCiteSidebar)
                 } else {
-                    "Enable Citation Manager Sidebar"
+                    zn_ui_theme::tr(zn_i18n::MsgId::FirstRunEnableCiteSidebar)
                 },
                 Some("panel-right"),
                 if edge_tab_enabled {
@@ -1088,7 +1092,7 @@ fn render_step_connectors(
         universal_actions = universal_actions.child(
             button(
                 "first-run-download-citation-manager",
-                "Download Citation Manager",
+                zn_ui_theme::tr(zn_i18n::MsgId::SettingsDownloadCiteMgr),
                 Some("download"),
                 ButtonVariant::Primary,
                 26.,
@@ -1110,21 +1114,22 @@ fn render_step_connectors(
         .child(connector_card(
             "first-run-connector-browser",
             "globe",
-            "Web Browser Connector (Chrome, Edge & Firefox)",
+            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunBrowserConnTitle),
             browser_badge,
             browser_tone,
-            "Save papers, webpages, and PDFs into your Zinc library in one click. Works with Zinc Desktop, Background Host, or Web-only Browser Library.",
+            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunBrowserConnDesc),
             Some(browser_actions),
             theme,
         ))
         .child(connector_card(
             "first-run-connector-universal",
             "panel-right",
-            "Zinc Citation Manager (Sidebar & Quick Search)",
+            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunCiteMgrTitle),
             edge_badge,
             edge_tone,
-            format!(
-                "Pin the right-edge Citation Manager sidebar or press {picker_hotkey} anywhere to insert and refresh citations in Word, LibreOffice, Google Docs, Word for the Web, Notepad, LaTeX, or Markdown."
+            zn_ui_theme::tf(
+                zn_i18n::MsgId::FirstRunCiteMgrDesc,
+                &[("hotkey", zn_i18n::Arg::Ltr(&picker_hotkey))],
             ),
             Some(universal_actions),
             theme,
@@ -1142,10 +1147,10 @@ fn render_step_connectors(
         .child(connector_card(
             "first-run-connector-libreoffice",
             "file-pen",
-            "LibreOffice Writer & WordCraft",
+            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunLoTitle),
             lo_badge,
             lo_tone,
-            "Connects automatically over port 23116 with the official Zotero LibreOffice plugin and WordCraft — or scan .docx/.odt files directly with Watch-on-Save.",
+            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunLoDesc),
             None,
             theme,
         ))
@@ -1169,13 +1174,27 @@ fn render_step_ai(
     };
 
     #[cfg(target_arch = "wasm32")]
-    let (chat_badge, chat_tone, chat_actions) = ("Desktop App", PillTone::Neutral, None);
+    let (chat_badge, chat_tone, chat_actions) = (
+        zn_ui_theme::tr(zn_i18n::MsgId::FirstRunBadgeDesktopApp),
+        PillTone::Neutral,
+        None,
+    );
     #[cfg(not(target_arch = "wasm32"))]
     let (chat_badge, chat_tone, chat_actions) = {
         let (badge, tone, label, variant) = if chat_on {
-            ("On", PillTone::Success, "Turn Off AI Chat", ButtonVariant::Outline)
+            (
+                zn_ui_theme::tr(zn_i18n::MsgId::FirstRunBadgeOn),
+                PillTone::Success,
+                zn_ui_theme::tr(zn_i18n::MsgId::FirstRunTurnOffAiChat),
+                ButtonVariant::Outline,
+            )
         } else {
-            ("Off", PillTone::Neutral, "Turn On AI Chat", ButtonVariant::Primary)
+            (
+                zn_ui_theme::tr(zn_i18n::MsgId::CommonOff),
+                PillTone::Neutral,
+                zn_ui_theme::tr(zn_i18n::MsgId::FirstRunTurnOnAiChat),
+                ButtonVariant::Primary,
+            )
         };
         let toggle = button(
             "first-run-ai-chat",
@@ -1211,9 +1230,9 @@ fn render_step_ai(
                     button(
                         "first-run-terminal-command",
                         if on {
-                            "Remove the zinc Command"
+                            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunRemoveZincCmd)
                         } else {
-                            "Add the zinc Command"
+                            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunAddZincCmd)
                         },
                         Some("terminal"),
                         ButtonVariant::Outline,
@@ -1234,9 +1253,9 @@ fn render_step_ai(
                     button(
                         "first-run-ai-skill",
                         if on {
-                            "Remove AI Skill"
+                            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunRemoveAiSkill)
                         } else {
-                            "Add AI Skill"
+                            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunAddAiSkill)
                         },
                         Some("sparkles"),
                         ButtonVariant::Outline,
@@ -1253,10 +1272,10 @@ fn render_step_ai(
             row
         });
     let (ai_badge, ai_tone) = match (terminal == TerminalCommand::On, skill == AiSkill::On) {
-        (true, true) => ("Command & Skill Added", PillTone::Success),
-        (true, false) => ("Command Added", PillTone::Success),
-        (false, true) => ("Skill Added", PillTone::Success),
-        (false, false) => ("Optional", PillTone::Neutral),
+        (true, true) => (zn_ui_theme::tr(zn_i18n::MsgId::FirstRunBadgeCmdSkill), PillTone::Success),
+        (true, false) => (zn_ui_theme::tr(zn_i18n::MsgId::FirstRunBadgeCmdAdded), PillTone::Success),
+        (false, true) => (zn_ui_theme::tr(zn_i18n::MsgId::FirstRunBadgeSkillAdded), PillTone::Success),
+        (false, false) => (zn_ui_theme::tr(zn_i18n::MsgId::FirstRunBadgeOptional), PillTone::Neutral),
     };
 
     div()
@@ -1267,7 +1286,7 @@ fn render_step_ai(
         .child(connector_card(
             "first-run-connector-ai-chat",
             "message-square-sparkle",
-            "AI Chat",
+            zn_ui_theme::tr(zn_i18n::MsgId::ChatTitle),
             chat_badge,
             chat_tone,
             "Ask about your papers in a sidebar, with links to the exact lines. It uses an assistant on this computer, such as Claude Code or Codex, with the sign-in you already have. The text of the papers and notes you choose goes to that provider. Zinc asks before every change made with its tools, but an assistant that can run commands could also change your library another way. You can turn it on or off later in Settings > AI.",
@@ -1277,7 +1296,7 @@ fn render_step_ai(
         .child(connector_card(
             "first-run-connector-ai",
             "terminal",
-            "AI Assistants & Command Line",
+            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunAiCliTitle),
             ai_badge,
             ai_tone,
             "Let Claude, ChatGPT or another assistant work with your library in Settings > AI > Other AI apps. You can also add the zinc command for a terminal, or add a skill that teaches assistants how to use it.",
@@ -1303,10 +1322,16 @@ fn render_step_sync(
 
     let (sync_badge, sync_tone): (SharedString, PillTone) = match zotero_user.as_deref() {
         Some(user) => (
-            SharedString::from(format!("Connected as {user}")),
+            zn_ui_theme::tf(
+                zn_i18n::MsgId::FirstRunConnectedAs,
+                &[("user", zn_i18n::Arg::Text(user))],
+            ),
             PillTone::Success,
         ),
-        None => (SharedString::from("Optional"), PillTone::Neutral),
+        None => (
+            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunBadgeOptional),
+            PillTone::Neutral,
+        ),
     };
 
     let mut zotero_body = div()
@@ -1327,9 +1352,9 @@ fn render_step_sync(
                         button(
                             "first-run-zotero-oauth",
                             if oauth_listening {
-                                "Waiting for Browser…"
+                                zn_ui_theme::tr(zn_i18n::MsgId::FirstRunWaitingBrowser)
                             } else {
-                                "Sign in via Browser (OAuth)"
+                                zn_ui_theme::tr(zn_i18n::MsgId::ChromeSignInBrowserOAuth)
                             },
                             Some("external-link"),
                             ButtonVariant::Primary,
@@ -1348,7 +1373,7 @@ fn render_step_sync(
                     .child(
                         button(
                             "first-run-zotero-keys",
-                            "Create API Key",
+                            zn_ui_theme::tr(zn_i18n::MsgId::ChromeCreateApiKey),
                             Some("key"),
                             ButtonVariant::Outline,
                             26.,
@@ -1370,7 +1395,7 @@ fn render_step_sync(
                     .child(
                         button(
                             "first-run-zotero-connect",
-                            "Connect",
+                            zn_ui_theme::tr(zn_i18n::MsgId::ChromeConnectBtn),
                             Some("check"),
                             if has_key_input {
                                 ButtonVariant::Primary
@@ -1390,9 +1415,9 @@ fn render_step_sync(
     }
 
     let local_desc = if zotero_folder_found {
-        "Keep your library, PDFs, and notes strictly on this device. A local Zotero data folder was also detected — you can enable two-way local sync or WebDAV anytime in Settings → Sync."
+        zn_ui_theme::tr(zn_i18n::MsgId::FirstRunLocalDescWithZotero)
     } else {
-        "Keep your library, PDFs, and notes strictly on this device. You can enable Zotero Cloud, Local Zotero sync, or WebDAV anytime in Settings → Sync."
+        zn_ui_theme::tr(zn_i18n::MsgId::FirstRunLocalDesc)
     };
 
     div()
@@ -1403,18 +1428,18 @@ fn render_step_sync(
         .child(connector_card(
             "first-run-sync-zotero",
             "cloud",
-            "Zotero.org Cloud Sync",
+            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunZoteroCloudTitle),
             sync_badge,
             sync_tone,
-            "Sync items, collections, tags, notes, and PDF annotations with your Zotero.org account.",
+            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunZoteroCloudDesc),
             Some(zotero_body),
             theme,
         ))
         .child(connector_card(
             "first-run-sync-local",
             "hard-drive",
-            "Stay 100% Local",
-            "Private · Offline",
+            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunStayLocalTitle),
+            zn_ui_theme::tr(zn_i18n::MsgId::FirstRunStayLocalBadge),
             PillTone::Primary,
             local_desc,
             None,
@@ -1438,7 +1463,7 @@ fn render_footer(
                 div()
                     .text_size(px(11.5 * theme.scale))
                     .text_color(theme.muted_foreground)
-                    .child("Opening an existing library keeps a backup copy beside it."),
+                    .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeFirstRunBackupHint)),
             ),
         FirstRunStep::CitationEngine => div()
             .flex()
@@ -1454,7 +1479,7 @@ fn render_footer(
                     .child(
                         button(
                             "first-run-back",
-                            "Back",
+                            zn_ui_theme::tr(zn_i18n::MsgId::ReaderBack),
                             Some("arrow-left"),
                             ButtonVariant::Ghost,
                             30.,
@@ -1468,7 +1493,7 @@ fn render_footer(
                     .child(
                         button(
                             "first-run-skip",
-                            "Skip & open library",
+                            zn_ui_theme::tr(zn_i18n::MsgId::ChromeSkipOpenLibrary),
                             None,
                             ButtonVariant::Ghost,
                             30.,
@@ -1483,7 +1508,7 @@ fn render_footer(
             .child(
                 button(
                     "first-run-next",
-                    "Next: Connectors",
+                    zn_ui_theme::tr(zn_i18n::MsgId::ChromeNextConnectors),
                     Some("arrow-right"),
                     ButtonVariant::Primary,
                     30.,
@@ -1508,7 +1533,7 @@ fn render_footer(
                     .child(
                         button(
                             "first-run-back",
-                            "Back",
+                            zn_ui_theme::tr(zn_i18n::MsgId::ReaderBack),
                             Some("arrow-left"),
                             ButtonVariant::Ghost,
                             30.,
@@ -1522,7 +1547,7 @@ fn render_footer(
                     .child(
                         button(
                             "first-run-skip",
-                            "Skip & open library",
+                            zn_ui_theme::tr(zn_i18n::MsgId::ChromeSkipOpenLibrary),
                             None,
                             ButtonVariant::Ghost,
                             30.,
@@ -1537,7 +1562,7 @@ fn render_footer(
             .child(
                 button(
                     "first-run-next",
-                    "Next: AI",
+                    zn_ui_theme::tr(zn_i18n::MsgId::ChromeNextAi),
                     Some("arrow-right"),
                     ButtonVariant::Primary,
                     30.,
@@ -1562,7 +1587,7 @@ fn render_footer(
                     .child(
                         button(
                             "first-run-back",
-                            "Back",
+                            zn_ui_theme::tr(zn_i18n::MsgId::ReaderBack),
                             Some("arrow-left"),
                             ButtonVariant::Ghost,
                             30.,
@@ -1576,7 +1601,7 @@ fn render_footer(
                     .child(
                         button(
                             "first-run-skip",
-                            "Skip & open library",
+                            zn_ui_theme::tr(zn_i18n::MsgId::ChromeSkipOpenLibrary),
                             None,
                             ButtonVariant::Ghost,
                             30.,
@@ -1591,7 +1616,7 @@ fn render_footer(
             .child(
                 button(
                     "first-run-next",
-                    "Next: Sync & Sign In",
+                    zn_ui_theme::tr(zn_i18n::MsgId::ChromeNextSyncSignIn),
                     Some("arrow-right"),
                     ButtonVariant::Primary,
                     30.,
@@ -1618,7 +1643,7 @@ fn render_footer(
                         .child(
                             button(
                                 "first-run-back",
-                                "Back",
+                                zn_ui_theme::tr(zn_i18n::MsgId::ReaderBack),
                                 Some("arrow-left"),
                                 ButtonVariant::Ghost,
                                 30.,
@@ -1634,14 +1659,14 @@ fn render_footer(
                                 div()
                                     .text_size(px(11. * theme.scale))
                                     .text_color(theme.muted_foreground)
-                                    .child("Library ready"),
+                                    .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeFirstRunLibraryReady)),
                             )
                         }),
                 )
                 .child(
                     button(
                         "first-run-finish",
-                        "Finish & Open Library",
+                        zn_ui_theme::tr(zn_i18n::MsgId::ChromeFinishOpenLibrary),
                         Some("check"),
                         ButtonVariant::Primary,
                         30.,
@@ -1714,8 +1739,8 @@ impl OverlayHostView {
         if api_key.is_empty() {
             self.state.update(cx, |st, cx| {
                 st.toast(
-                    "Enter your Zotero API key",
-                    Some("Create a key at zotero.org/settings/keys and paste it here.".into()),
+                    zn_ui_theme::tr(zn_i18n::MsgId::FirstRunEnterApiKey),
+                    Some(zn_ui_theme::tr(zn_i18n::MsgId::FirstRunEnterApiKeyDesc).to_string()),
                     ToastKind::Error,
                     cx,
                 );
@@ -1735,7 +1760,7 @@ impl OverlayHostView {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Select an existing Zinc library file".into()),
+            prompt: Some(zn_ui_theme::tr(zn_i18n::MsgId::ChromeSelectExistingLibrary)),
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             if let Ok(Ok(Some(paths))) = rx.await {
@@ -1761,7 +1786,7 @@ impl OverlayHostView {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Select the Zotero data folder (it holds zotero.sqlite)".into()),
+            prompt: Some(zn_ui_theme::tr(zn_i18n::MsgId::ChromeSelectZoteroFolder)),
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             if let Ok(Ok(Some(paths))) = rx.await {
@@ -1789,9 +1814,7 @@ impl OverlayHostView {
             files: true,
             directories: allow_dirs,
             multiple: false,
-            prompt: Some(
-                "Select a reference file or library (.enl, .enlx, .sqlite, .ctv6, .papers3, .bib, .ris, .enw, .csv)".into(),
-            ),
+            prompt: Some(zn_ui_theme::tr(zn_i18n::MsgId::ChromeSelectReferenceFile)),
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             if let Ok(Ok(Some(paths))) = rx.await {

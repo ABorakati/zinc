@@ -180,7 +180,7 @@ impl AppState {
                 .map(|p| p.name.clone())
                 .unwrap_or_else(|| plugin_id.clone());
             self.toast(
-                format!("Turned off the \"{name}\" plugin"),
+                zn_i18n::tf(zn_i18n::MsgId::ToastTurnedOffPlugin, &[("name", zn_i18n::Arg::Text(&name))]),
                 Some(reason),
                 ToastKind::Error,
                 cx,
@@ -404,7 +404,7 @@ impl AppState {
                     }
                     Err(err) => {
                         st.toast(
-                            format!("{plugin_name} did not finish"),
+                            zn_i18n::tf(zn_i18n::MsgId::ToastPluginDidNotFinish, &[("name", zn_i18n::Arg::Text(&plugin_name))]),
                             Some(err),
                             ToastKind::Error,
                             cx,
@@ -434,7 +434,7 @@ impl AppState {
             if let Some(entry) = self.plugin_blocklist.check_plugin(plugin_id, &version) {
                 if entry.severity == zn_plugin_sup::BlockSeverity::Hard {
                     self.toast(
-                        "Plugin is blocked",
+                        zn_i18n::t(zn_i18n::MsgId::ToastPluginIsBlocked).to_string(),
                         Some(format!("{name} ({version}): {}", entry.reason)),
                         ToastKind::Error,
                         cx,
@@ -450,6 +450,7 @@ impl AppState {
 
         let host = Arc::clone(&self.plugin_host);
         let id = plugin_id.to_owned();
+        let locale_gen_before = zn_i18n::active_generation();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let outcome: Result<(), String> = cx
                 .background_executor()
@@ -468,11 +469,14 @@ impl AppState {
             let _ = this.update(cx, |st, cx| {
                 st.sync_plugins_ui();
                 st.refresh_plugin_sections_off_lock(cx);
+                if zn_i18n::active_generation() != locale_gen_before {
+                    st.apply_theme(cx);
+                }
                 match outcome {
                     Ok(()) => cx.notify(),
                     Err(err) => {
                         st.toast(
-                            "Could not update plugin state",
+                            zn_i18n::t(zn_i18n::MsgId::ToastUpdatePluginStateErr).to_string(),
                             Some(err),
                             ToastKind::Error,
                             cx,
@@ -488,6 +492,7 @@ impl AppState {
     /// Installs a plugin package from `path` on the background worker thread without blocking the UI.
     pub fn install_plugin_from_path_async(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let host = Arc::clone(&self.plugin_host);
+        let locale_gen_before = zn_i18n::active_generation();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let install_res = cx
                 .background_executor()
@@ -510,11 +515,14 @@ impl AppState {
                         };
                         st.sync_plugins_ui();
                         st.refresh_plugin_sections_off_lock(cx);
-                        st.toast(format!("Installed {name}"), desc, ToastKind::Success, cx);
+                        if zn_i18n::active_generation() != locale_gen_before {
+                            st.apply_theme(cx);
+                        }
+                        st.toast(zn_i18n::tf(zn_i18n::MsgId::ToastInstalledNamed, &[("name", zn_i18n::Arg::Text(&name))]), desc, ToastKind::Success, cx);
                     }
                     Err(err) => {
                         st.toast(
-                            "Could not install plugin",
+                            zn_i18n::t(zn_i18n::MsgId::ToastInstallPluginErr).to_string(),
                             Some(err),
                             ToastKind::Error,
                             cx,
@@ -532,6 +540,7 @@ impl AppState {
     pub fn uninstall_plugin_async(&mut self, plugin_id: &str, cx: &mut Context<Self>) {
         let host = Arc::clone(&self.plugin_host);
         let id = plugin_id.to_owned();
+        let locale_gen_before = zn_i18n::active_generation();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let uninstall_res = cx
                 .background_executor()
@@ -547,11 +556,14 @@ impl AppState {
                     Ok(name) => {
                         st.sync_plugins_ui();
                         st.refresh_plugin_sections_off_lock(cx);
-                        st.toast(format!("Uninstalled {name}"), None, ToastKind::Success, cx);
+                        if zn_i18n::active_generation() != locale_gen_before {
+                            st.apply_theme(cx);
+                        }
+                        st.toast(zn_i18n::tf(zn_i18n::MsgId::ToastUninstalledNamed, &[("name", zn_i18n::Arg::Text(&name))]), None, ToastKind::Success, cx);
                     }
                     Err(err) => {
                         st.toast(
-                            "Could not uninstall plugin",
+                            zn_i18n::t(zn_i18n::MsgId::ToastUninstallPluginErr).to_string(),
                             Some(err),
                             ToastKind::Error,
                             cx,

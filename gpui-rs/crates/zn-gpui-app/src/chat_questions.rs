@@ -91,7 +91,12 @@ fn option_view(option: QuestionOption) -> QuestionOptionView {
 
 /// The line that stays in the conversation: the question, then what became of it.
 pub(crate) fn question_line(question: &PendingQuestionView, outcome: &str) -> String {
-    format!("Asked: {}\n{outcome}", short(&question.message, 200))
+    let q = short(&question.message, 200);
+    zn_ui_theme::tr_args(
+        zn_i18n::MsgId::AppChatAskedLine,
+        &[("question", q.as_str()), ("outcome", outcome)],
+    )
+    .to_string()
 }
 
 /// "You answered: …" for a filled-in form.
@@ -112,7 +117,12 @@ pub(crate) fn answered(question: &PendingQuestionView, content: &Map<String, Val
                 .map(|v| title_of(options, v))
                 .collect::<Vec<_>>()
                 .join(", "),
-            (_, Value::Bool(yes)) => if *yes { "Yes" } else { "No" }.to_owned(),
+            (_, Value::Bool(yes)) => zn_ui_theme::tr(if *yes {
+                zn_i18n::MsgId::CommonYes
+            } else {
+                zn_i18n::MsgId::CommonNo
+            })
+            .to_string(),
             (_, Value::String(text)) => text.clone(),
             (_, other) => other.to_string(),
         };
@@ -123,9 +133,14 @@ pub(crate) fn answered(question: &PendingQuestionView, content: &Map<String, Val
         }
     }
     if parts.is_empty() {
-        "You answered.".to_owned()
+        zn_ui_theme::tr(zn_i18n::MsgId::AppChatYouAnswered).to_string()
     } else {
-        format!("You answered: {}", short(&parts.join("; "), 300))
+        let details = short(&parts.join("; "), 300);
+        zn_ui_theme::tr_args(
+            zn_i18n::MsgId::AppChatYouAnsweredDetails,
+            &[("details", details.as_str())],
+        )
+        .to_string()
     }
 }
 

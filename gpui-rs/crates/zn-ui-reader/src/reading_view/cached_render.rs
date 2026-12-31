@@ -501,13 +501,13 @@ fn render_reading_item(
             .text_size(px(font_size))
             .line_height(px(line_height))
             .text_color(p.muted_ink)
-            .child("No extractable text was found in this document. Switch back to PDF view to inspect scanned pages or vector graphics.")
+            .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderNoExtractableText))
             .children(ctx.offer_recognition.then(|| {
                 let dispatch = Rc::clone(ctx.dispatch);
                 div().flex().mt(px(12.)).child(
                     zn_ui_theme::button(
                         "reading-view-recognise",
-                        "Recognise text",
+                        zn_ui_theme::tr(zn_i18n::MsgId::ReaderRecogniseTextLower),
                         None,
                         zn_ui_theme::ButtonVariant::Outline,
                         28.,
@@ -612,7 +612,7 @@ fn render_reading_item(
                                 .text_color(theme.primary_deep)
                                 .whitespace_nowrap()
                                 .child(icon("sparkles", 11., theme.primary))
-                                .child("Ask AI"),
+                                .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderAskAi)),
                         )
                     })
             }
@@ -725,7 +725,7 @@ fn render_reading_item(
                     .line_height(px(((font_size + 3.5) * 1.3).round()))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.ink)
-                    .child("References"),
+                    .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderReferences)),
             ),
         CachedReadingItem::ReferenceItem {
             item_idx,
@@ -811,7 +811,10 @@ fn render_reading_item(
                         .line_height(px((10.5 * theme.scale * 1.4).round()))
                         .text_color(p.muted_ink)
                         .whitespace_nowrap()
-                        .child(format!("PDF p. {}", pg_idx + 1)),
+                        .child(zn_ui_theme::tf(
+                            zn_i18n::MsgId::ReaderReadingViewPdfPage,
+                            &[("page", zn_i18n::Arg::Int((pg_idx + 1) as i64))],
+                        )),
                 )
         }
     }
@@ -838,7 +841,10 @@ fn render_reading_annotations_section(
                 .line_height(px(21.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette.ink)
-                .child(format!("Reader Annotations ({})", annotations.len())),
+                .child(zn_ui_theme::tf(
+                    zn_i18n::MsgId::ReaderAnnotationsCount,
+                    &[("count", zn_i18n::Arg::Int(annotations.len() as i64))],
+                )),
         );
 
     for (ann_idx, ann) in annotations.iter().enumerate() {
@@ -922,7 +928,10 @@ fn render_reading_annotations_section(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette.muted_ink)
                         .whitespace_nowrap()
-                        .child(format!("PDF p. {}", page_index + 1)),
+                        .child(zn_ui_theme::tf(
+                            zn_i18n::MsgId::ReaderReadingViewPdfPage,
+                            &[("page", zn_i18n::Arg::Int((page_index + 1) as i64))],
+                        )),
                 ),
         );
     }
@@ -1100,7 +1109,7 @@ fn render_reading_lightbox(
     let page_index = lb.page_index;
     let has_visual = lb.image.is_some() || lb.table.is_some();
     let zoom_readout = match lb.zoom {
-        None => "Fit".to_owned(),
+        None => zn_ui_theme::tr(zn_i18n::MsgId::ReaderZoomFitShort).to_string(),
         Some(z) => format!("{}%", (z * 100.0).round() as i32),
     };
     let hover_bg = palette.hover_bg;
@@ -1240,7 +1249,10 @@ fn render_reading_lightbox(
                                 })
                                 .text_size(px(12. * theme.scale))
                                 .text_color(palette.accent)
-                                .child(format!("Show in PDF p.{}", page_index + 1)),
+                                .child(zn_ui_theme::tf(
+                    zn_i18n::MsgId::ReaderShowInPdfPage,
+                    &[("page", zn_i18n::Arg::Int((page_index + 1) as i64))],
+                )),
                         )
                         .child(
                             div()
@@ -1256,7 +1268,7 @@ fn render_reading_lightbox(
                                 })
                                 .text_size(px(12. * theme.scale))
                                 .text_color(palette.muted_ink)
-                                .child("Close"),
+                                .child(zn_ui_theme::tr(zn_i18n::MsgId::CommonClose)),
                         ),
                 ),
         );

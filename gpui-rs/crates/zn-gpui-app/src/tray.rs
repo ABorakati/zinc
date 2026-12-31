@@ -35,12 +35,14 @@ pub struct TrayStatus {
 
 /// Format a concise status tooltip describing the active integration endpoints.
 pub fn format_tray_tooltip(zotero_port_active: bool, word_port_active: bool) -> String {
-    match (zotero_port_active, word_port_active) {
-        (true, true) => "Zinc — Ready for Zotero integrations (:23119, :23116)".to_string(),
-        (true, false) => "Zinc — Ready for Zotero integrations (:23119)".to_string(),
-        (false, true) => "Zinc — Ready for Word integration (:23116)".to_string(),
-        (false, false) => "Zinc — Running in background".to_string(),
-    }
+    use zn_i18n::MsgId;
+    zn_ui_theme::tr(match (zotero_port_active, word_port_active) {
+        (true, true) => MsgId::AppTrayTooltipBoth,
+        (true, false) => MsgId::AppTrayTooltipZotero,
+        (false, true) => MsgId::AppTrayTooltipWord,
+        (false, false) => MsgId::AppTrayTooltipBackground,
+    })
+    .to_string()
 }
 
 struct SharedTrayState {
@@ -321,22 +323,34 @@ mod linux {
                 props.insert("visible".to_owned(), OwnedValue::from(true));
             }
             MENU_OPEN_ID => {
-                props.insert("label".to_owned(), prop_str("Open Zinc"));
+                props.insert(
+                "label".to_owned(),
+                prop_str(zn_ui_theme::tr(zn_i18n::MsgId::AppTrayOpenZinc).to_string()),
+            );
                 props.insert("enabled".to_owned(), OwnedValue::from(true));
                 props.insert("visible".to_owned(), OwnedValue::from(true));
             }
             MENU_CITE_PICKER_ID => {
-                props.insert("label".to_owned(), prop_str("Quick Cite Picker…"));
+                props.insert(
+                "label".to_owned(),
+                prop_str(zn_ui_theme::tr(zn_i18n::MsgId::AppTrayQuickCite).to_string()),
+            );
                 props.insert("enabled".to_owned(), OwnedValue::from(true));
                 props.insert("visible".to_owned(), OwnedValue::from(true));
             }
             MENU_SETTINGS_ID => {
-                props.insert("label".to_owned(), prop_str("Integrations Settings…"));
+                props.insert(
+                "label".to_owned(),
+                prop_str(zn_ui_theme::tr(zn_i18n::MsgId::AppTrayIntegrationsEllipsis).to_string()),
+            );
                 props.insert("enabled".to_owned(), OwnedValue::from(true));
                 props.insert("visible".to_owned(), OwnedValue::from(true));
             }
             MENU_QUIT_ID => {
-                props.insert("label".to_owned(), prop_str("Quit Zinc"));
+                props.insert(
+                "label".to_owned(),
+                prop_str(zn_ui_theme::tr(zn_i18n::MsgId::MenuQuitZinc).to_string()),
+            );
                 props.insert("enabled".to_owned(), OwnedValue::from(true));
                 props.insert("visible".to_owned(), OwnedValue::from(true));
             }
@@ -963,10 +977,10 @@ mod windows {
     }
 
     fn show_context_menu(hwnd: *mut c_void, shared: &SharedTrayState) {
-        let open_label = wide("Open Zinc");
-        let cite_picker_label = wide("Quick Cite Picker…");
-        let settings_label = wide("Integrations Settings");
-        let quit_label = wide("Quit Zinc");
+        let open_label = wide(zn_ui_theme::tr(zn_i18n::MsgId::AppTrayOpenZinc).as_ref());
+        let cite_picker_label = wide(zn_ui_theme::tr(zn_i18n::MsgId::AppTrayQuickCite).as_ref());
+        let settings_label = wide(zn_ui_theme::tr(zn_i18n::MsgId::ChromeIntegrationsSettingsBtn).as_ref());
+        let quit_label = wide(zn_ui_theme::tr(zn_i18n::MsgId::MenuQuitZinc).as_ref());
 
         // SAFETY: All Win32 menu operations occur on the thread owning `hwnd`; menu strings are
         // NUL-terminated UTF-16 slices and `hmenu` is destroyed before returning.
@@ -1417,12 +1431,12 @@ mod macos {
         menu.addItem(&status_menu_item);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
 
-        let open_item = make_action_item(mtm, "Open Zinc", sel!(zincShowWindow:), &target);
+        let open_item = make_action_item(mtm, &zn_ui_theme::tr(zn_i18n::MsgId::AppTrayOpenZinc), sel!(zincShowWindow:), &target);
         menu.addItem(&open_item);
 
         let cite_picker_item = make_action_item(
             mtm,
-            "Quick Cite Picker…",
+            &zn_ui_theme::tr(zn_i18n::MsgId::AppTrayQuickCite),
             sel!(zincOpenCitePicker:),
             &target,
         );
@@ -1430,7 +1444,7 @@ mod macos {
 
         let settings_item = make_action_item(
             mtm,
-            "Integrations Settings…",
+            &zn_ui_theme::tr(zn_i18n::MsgId::AppTrayIntegrationsSettings),
             sel!(zincOpenSettings:),
             &target,
         );
@@ -1438,7 +1452,7 @@ mod macos {
 
         menu.addItem(&NSMenuItem::separatorItem(mtm));
 
-        let quit_item = make_action_item(mtm, "Quit Zinc", sel!(zincQuit:), &target);
+        let quit_item = make_action_item(mtm, &zn_ui_theme::tr(zn_i18n::MsgId::ShortcutQuit), sel!(zincQuit:), &target);
         menu.addItem(&quit_item);
 
         status_item.setMenu(Some(&menu));

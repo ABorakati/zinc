@@ -218,6 +218,7 @@ impl AppState {
                 return;
             }
             let prefs = PersistedPrefs {
+                ui_locale: self.ui_locale.clone(),
                 theme_mode: self.theme_mode,
                 color_scheme: self.color_scheme,
                 custom_accent: self.custom_accent.clone(),
@@ -362,7 +363,7 @@ impl AppState {
         let id = self.notifications_rt.alloc_id();
         self.push_toast(
             id,
-            "Your settings could not be read".to_owned(),
+            zn_i18n::t(zn_i18n::MsgId::StateSettingsCouldNotBeRead).to_string(),
             Some(detail),
             ToastKind::Error,
         );

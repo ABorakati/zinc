@@ -183,6 +183,12 @@ pub fn split_creator_name(full: &str) -> (String, String) {
 
 /// Valid creator types `(type, label)` for an item type, in Zotero's order and wording.
 pub fn valid_creator_types(item_type: &str) -> Vec<(String, String)> {
+    let english = zn_i18n::is_english();
+    let locale = if english {
+        zn_i18n::SharedText::Static("")
+    } else {
+        zn_i18n::active_locale()
+    };
     let mut out: Vec<(String, String)> = zn_base::schema::get_schema()
         .item_types
         .iter()
@@ -190,13 +196,29 @@ pub fn valid_creator_types(item_type: &str) -> Vec<(String, String)> {
         .map(|t| {
             t.creator_types
                 .iter()
-                .map(|c| (c.creator_type.clone(), c.label.clone()))
+                .map(|c| {
+                    let lbl = if english {
+                        c.label.clone()
+                    } else if locale.as_str().starts_with("qps-") {
+                        zn_i18n::pseudolocalize(&c.label, zn_i18n::is_rtl())
+                    } else {
+                        zn_base::schema_l10n::creator_type_label(&locale, &c.creator_type)
+                    };
+                    (c.creator_type.clone(), lbl)
+                })
                 .collect()
         })
         .unwrap_or_default();
     if out.is_empty() {
         for ty in ["author", "editor", "contributor", "translator"] {
-            out.push((ty.to_owned(), creator_type_label(ty).to_owned()));
+            let lbl = if english {
+                creator_type_label(ty).to_owned()
+            } else if locale.as_str().starts_with("qps-") {
+                zn_i18n::pseudolocalize(creator_type_label(ty), zn_i18n::is_rtl())
+            } else {
+                zn_base::schema_l10n::creator_type_label(&locale, ty)
+            };
+            out.push((ty.to_owned(), lbl));
         }
     }
     out
@@ -220,6 +242,20 @@ pub fn primary_creator_type(item_type: &str) -> String {
 
 /// Display label for a creator type of the given item type.
 pub fn creator_label_for(item_type: &str, creator_type: &str) -> String {
+    if !zn_i18n::is_english() {
+        let locale = zn_i18n::active_locale();
+        if locale.as_str().starts_with("qps-") {
+            let en = zn_base::schema::get_schema()
+                .item_types
+                .iter()
+                .find(|t| t.item_type == item_type)
+                .and_then(|t| t.creator_types.iter().find(|c| c.creator_type == creator_type))
+                .map(|c| c.label.as_str())
+                .unwrap_or_else(|| creator_type_label(creator_type));
+            return zn_i18n::pseudolocalize(en, zn_i18n::is_rtl());
+        }
+        return zn_base::schema_l10n::creator_type_label(&locale, creator_type);
+    }
     valid_creator_types(item_type)
         .into_iter()
         .find(|(t, _)| t == creator_type)
@@ -405,6 +441,7 @@ pub fn has_pdf_attachment(children: &[ChildSummary]) -> bool {
     })
 }
 
+#[cfg(test)]
 pub fn reader_button_label(att: &ChildSummary) -> &'static str {
     let raw = att.content_type.as_deref().unwrap_or("");
     if is_web_snapshot_content_type(raw) {
@@ -417,6 +454,22 @@ pub fn reader_button_label(att: &ChildSummary) -> &'static str {
         "Open EPUB"
     } else {
         "Open snapshot"
+    }
+}
+
+pub fn reader_button_label_tr(att: &ChildSummary) -> gpui::SharedString {
+    use zn_i18n::MsgId;
+    let raw = att.content_type.as_deref().unwrap_or("");
+    if is_web_snapshot_content_type(raw) {
+        return zn_ui_theme::tr(MsgId::ItemMenuOpenSnapshot);
+    }
+    let ct = raw.to_ascii_lowercase();
+    if ct.contains("pdf") {
+        zn_ui_theme::tr(MsgId::ItemMenuOpenPdf)
+    } else if ct.contains("epub") {
+        zn_ui_theme::tr(MsgId::ItemMenuOpenEpub)
+    } else {
+        zn_ui_theme::tr(MsgId::ItemMenuOpenSnapshot)
     }
 }
 
@@ -452,7 +505,7 @@ pub fn attachment_icon_and_color(att: &ChildSummary, muted: Hsla) -> (&'static s
 pub fn first_note_title(html: &str) -> String {
     let (_, title) = zn_notes::note_plain_text_and_title(html);
     if title.is_empty() {
-        "Untitled note".to_owned()
+        zn_i18n::t(zn_i18n::MsgId::ListUntitledNote).to_string()
     } else {
         title
     }
@@ -625,7 +678,7 @@ pub use zn_ui_theme::platform::file_manager_name;
 pub fn reveal_in_file_manager(path: &str) -> Result<(), String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
-        return Err("No file path available".into());
+        return Err(zn_i18n::t(zn_i18n::MsgId::ItemPaneNoFilePath).to_string());
     }
     #[cfg(target_arch = "wasm32")]
     {

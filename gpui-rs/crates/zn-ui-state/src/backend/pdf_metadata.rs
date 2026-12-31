@@ -450,7 +450,7 @@ impl AppState {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(dispatch) = hook {
                 if dispatch(&parent_key, &attachment_key) {
-                    self.toast("Retrieving metadata from PDF…", None, ToastKind::Info, cx);
+                    self.toast(zn_i18n::t(zn_i18n::MsgId::ToastRetrievingPdfMeta).to_string(), None, ToastKind::Info, cx);
                     return;
                 }
             }
@@ -774,7 +774,7 @@ impl AppState {
         }
         let inputs = self.collect_pdf_lookup_inputs(&keys);
         if inputs.is_empty() {
-            self.toast("No standalone PDFs selected", None, ToastKind::Info, cx);
+            self.toast(zn_i18n::t(zn_i18n::MsgId::ToastNoStandalonePdfs).to_string(), None, ToastKind::Info, cx);
             return;
         }
 
@@ -882,11 +882,11 @@ impl AppState {
                             st.primary_selected = Some(parent_key);
                             st.load_selected_detail_sync();
                             let desc = (!parent_title.is_empty()).then_some(parent_title);
-                            st.toast("Found metadata for PDF", desc, ToastKind::Success, cx);
+                            st.toast(zn_i18n::t(zn_i18n::MsgId::ToastFoundPdfMeta).to_string(), desc, ToastKind::Success, cx);
                         } else {
                             let desc = if failed > 0 { first_error } else { None };
                             st.toast(
-                                format!("Found metadata for {found} of {total} PDFs"),
+                                zn_i18n::tf(zn_i18n::MsgId::ToastFoundPdfMetaOfTotal, &[("found", zn_i18n::Arg::Int(found as i64)), ("total", zn_i18n::Arg::Int(total as i64))]),
                                 desc,
                                 ToastKind::Success,
                                 cx,
@@ -900,7 +900,7 @@ impl AppState {
                         st.toast(reason, None, ToastKind::Info, cx);
                     } else {
                         st.toast(
-                            format!("Found metadata for 0 of {total} PDFs"),
+                            zn_i18n::tf(zn_i18n::MsgId::ToastFoundPdfMetaZeroOfTotal, &[("total", zn_i18n::Arg::Int(total as i64))]),
                             Some(reason),
                             ToastKind::Info,
                             cx,

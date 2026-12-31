@@ -344,7 +344,11 @@ pub fn embedded_svg_icons() -> HashMap<String, Vec<u8>> {
 fn create_application() -> gpui::Application {
     #[cfg(target_arch = "wasm32")]
     {
-        let platform = std::rc::Rc::new(gpui_web::WebPlatform::new(false));
+        let platform = std::rc::Rc::new(gpui_web::WebPlatform::new_with_backend_and_font_fallback(
+            false,
+            gpui_web::WebBackendPreference::Auto,
+            gpui_web::CanvasFontFallback::EmojiAndCjk,
+        ));
         gpui::Application::with_platform(platform)
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -504,6 +508,7 @@ pub fn run_zinc_web() {
                 app_state.update(cx, |s, cx| reveal_or_queue(s, key, open_att_now, cx));
             }
 
+            app_state.update(cx, |s, cx| s.init_ui_locale_from_os(cx));
             let initial_theme = app_state.read(cx).build_theme_tokens();
             cx.set_global(initial_theme);
 

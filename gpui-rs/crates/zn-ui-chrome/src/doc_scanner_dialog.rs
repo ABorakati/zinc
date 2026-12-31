@@ -50,7 +50,7 @@ impl DocumentScannerDialog {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let initial_style = state.read(cx).cite_style.clone();
         let path_input = cx.new(|cx| {
-            ZnTextInput::new("Path to a .docx, .odt, .rtf, or .md manuscript…", cx)
+            ZnTextInput::new(zn_ui_theme::tr(zn_i18n::MsgId::ChromeDocScanPlaceholder), cx)
                 .with_bordered()
                 .with_font_size(12.5)
         });
@@ -100,7 +100,7 @@ impl DocumentScannerDialog {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Select Word (.docx), LibreOffice (.odt), RTF, or Markdown document to scan".into()),
+            prompt: Some(zn_ui_theme::tr(zn_i18n::MsgId::ChromeDocScanSelectFile)),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await
@@ -124,7 +124,7 @@ impl DocumentScannerDialog {
             self.scanning = false;
             self.preview = None;
             self.preview_error =
-                Some("Choose a .docx, .odt, .rtf, or .md file first.".into());
+                Some(zn_ui_theme::tr(zn_i18n::MsgId::DocScanErrChooseFile).to_string());
             cx.notify();
             return;
         }
@@ -152,7 +152,13 @@ impl DocumentScannerDialog {
                     match read_check {
                         Err(err) => {
                             dlg.preview = None;
-                            dlg.preview_error = Some(format!("Could not read file: {err}"));
+                            dlg.preview_error = Some(
+                                zn_ui_theme::tf(
+                                    zn_i18n::MsgId::DocScanErrReadFile,
+                                    &[("err", zn_i18n::Arg::Text(&err.to_string()))],
+                                )
+                                .to_string(),
+                            );
                         }
                         Ok(()) => match dlg.state.read(cx).preview_document_file(&path) {
                             Ok(preview) => {
@@ -161,7 +167,13 @@ impl DocumentScannerDialog {
                             }
                             Err(err) => {
                                 dlg.preview = None;
-                                dlg.preview_error = Some(format!("Could not read file: {err}"));
+                                dlg.preview_error = Some(
+                                zn_ui_theme::tf(
+                                    zn_i18n::MsgId::DocScanErrReadFile,
+                                    &[("err", zn_i18n::Arg::Text(&err.to_string()))],
+                                )
+                                .to_string(),
+                            );
                             }
                         },
                     }
@@ -175,7 +187,7 @@ impl DocumentScannerDialog {
             self.scanning = false;
             self.preview = None;
             self.preview_error = Some(
-                "Local file scanning is available in the Zinc desktop app.".to_owned(),
+                zn_ui_theme::tr(zn_i18n::MsgId::DocScanDesktopScanOnly).to_string(),
             );
             cx.notify();
         }
@@ -185,7 +197,7 @@ impl DocumentScannerDialog {
         let raw_path = self.path_input.read(cx).text().trim().to_owned();
         if raw_path.is_empty() {
             self.preview_error =
-                Some("Choose a .docx, .odt, .rtf, or .md file first.".into());
+                Some(zn_ui_theme::tr(zn_i18n::MsgId::DocScanErrChooseFile).to_string());
             cx.notify();
             return;
         }
@@ -199,16 +211,20 @@ impl DocumentScannerDialog {
                 .scan_document_file_and_export(&input_path, &style);
             match outcome {
                 Ok((out_path, res)) => {
-                    let summary = format!(
-                        "{} of {} citation(s) formatted → {}",
-                        res.matched_clusters,
-                        res.total_clusters,
-                        out_path.display()
-                    );
+                    let dest_disp = out_path.display().to_string();
+                    let summary = zn_ui_theme::tf(
+                        zn_i18n::MsgId::DocScanFormattedSummary,
+                        &[
+                            ("formatted", zn_i18n::Arg::Int(res.matched_clusters as i64)),
+                            ("total", zn_i18n::Arg::Int(res.total_clusters as i64)),
+                            ("dest", zn_i18n::Arg::Ltr(&dest_disp)),
+                        ],
+                    )
+                    .to_string();
                     self.state.update(cx, |st, cx| {
                         st.open_dialog = None;
                         st.toast(
-                            "Document citations formatted",
+                            zn_ui_theme::tr(zn_i18n::MsgId::DocScanToastFormatted),
                             Some(summary),
                             ToastKind::Success,
                             cx,
@@ -217,7 +233,13 @@ impl DocumentScannerDialog {
                     });
                 }
                 Err(err) => {
-                    self.preview_error = Some(format!("Export failed: {err}"));
+                    self.preview_error = Some(
+                        zn_ui_theme::tf(
+                            zn_i18n::MsgId::DocScanErrExport,
+                            &[("err", zn_i18n::Arg::Text(&err.to_string()))],
+                        )
+                        .to_string(),
+                    );
                     cx.notify();
                 }
             }
@@ -225,7 +247,7 @@ impl DocumentScannerDialog {
         #[cfg(target_arch = "wasm32")]
         {
             self.preview_error = Some(
-                "Local file export is available in the Zinc desktop app.".to_owned(),
+                zn_ui_theme::tr(zn_i18n::MsgId::DocScanDesktopExportOnly).to_string(),
             );
             cx.notify();
         }
@@ -274,7 +296,7 @@ fn watch_row(name: String, status: String, buttons: Vec<AnyElement>, theme: &The
 #[cfg(not(target_arch = "wasm32"))]
 fn watch_list(
     id: &'static str,
-    title: &'static str,
+    title: impl Into<SharedString>,
     rows: Vec<gpui::Div>,
     theme: &ThemeTokens,
 ) -> gpui::Div {
@@ -287,7 +309,7 @@ fn watch_list(
                 .text_size(px(11.5 * theme.scale))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.muted_foreground)
-                .child(title),
+                .child(title.into()),
         )
         .when(!rows.is_empty(), |d| {
             d.child(
@@ -310,7 +332,7 @@ fn watch_list(
 
 /// A line that explains a list, and the button that goes with it.
 #[cfg(not(target_arch = "wasm32"))]
-fn hint_row(hint: &'static str, action: AnyElement, theme: &ThemeTokens) -> gpui::Div {
+fn hint_row(hint: impl Into<SharedString>, action: AnyElement, theme: &ThemeTokens) -> gpui::Div {
     div()
         .flex()
         .items_center()
@@ -322,7 +344,7 @@ fn hint_row(hint: &'static str, action: AnyElement, theme: &ThemeTokens) -> gpui
                 .min_w_0()
                 .text_size(px(11. * theme.scale))
                 .text_color(theme.muted_foreground)
-                .child(hint),
+                .child(hint.into()),
         )
         .child(action)
 }
@@ -331,27 +353,40 @@ fn hint_row(hint: &'static str, action: AnyElement, theme: &ThemeTokens) -> gpui
 #[cfg(not(target_arch = "wasm32"))]
 fn note_folder_status(paused: bool, watching: bool, status: Option<&CiteFolderStatus>) -> String {
     if paused {
-        return "Paused".to_owned();
+        return zn_ui_theme::tr(zn_i18n::MsgId::DocScanPaused).to_string();
     }
     let Some(status) = status else {
-        return "Starting…".to_owned();
+        return zn_ui_theme::tr(zn_i18n::MsgId::DocScanStarting).to_string();
     };
     if let Some(error) = &status.error {
-        return format!("Not watched: {error}");
+        return zn_ui_theme::tf(
+            zn_i18n::MsgId::DocScanNotWatched,
+            &[("error", zn_i18n::Arg::Text(error))],
+        )
+        .to_string();
     }
     if !watching {
-        return "Another Zinc is keeping this folder up to date".to_owned();
+        return zn_ui_theme::tr(zn_i18n::MsgId::DocScanAnotherZinc).to_string();
     }
-    let mut line = format!(
-        "{} note(s), {} with Zinc citations",
-        status.notes, status.citing
-    );
+    let line = zn_ui_theme::tf(
+        zn_i18n::MsgId::DocScanNotesCiting,
+        &[
+            ("notes", zn_i18n::Arg::Int(status.notes as i64)),
+            ("citing", zn_i18n::Arg::Int(status.citing as i64)),
+        ],
+    )
+    .to_string();
     if status.with_problems > 0 {
-        line.push_str(&format!(
-            " · {} left as they are: {}",
-            status.with_problems,
-            status.problems.join("; ")
-        ));
+        let joined = status.problems.join("; ");
+        return zn_ui_theme::tf(
+            zn_i18n::MsgId::DocScanNotesLeftAsIs,
+            &[
+                ("base", zn_i18n::Arg::Text(&line)),
+                ("count", zn_i18n::Arg::Int(status.with_problems as i64)),
+                ("problems", zn_i18n::Arg::Text(&joined)),
+            ],
+        )
+        .to_string();
     }
     line
 }
@@ -371,20 +406,38 @@ impl DocumentScannerDialog {
             let paused = doc.paused;
             let entry = entries.iter().find(|e| e.source_path == doc.source_path);
             let status = match entry {
-                _ if paused => "Paused".to_owned(),
-                Some(entry) if entry.last_error.is_some() => {
-                    format!("Error: {}", entry.last_error.as_deref().unwrap_or_default())
-                }
-                Some(entry) if entry.last_scan_ms.is_some() => {
-                    format!("{} · {} citation(s) synced", doc.style_id, entry.last_scan_citations)
-                }
-                _ => format!("{} · watching on save", doc.style_id),
+                _ if paused => zn_ui_theme::tr(zn_i18n::MsgId::DocScanPaused).to_string(),
+                Some(entry) if entry.last_error.is_some() => zn_ui_theme::tf(
+                    zn_i18n::MsgId::DocScanWatchError,
+                    &[(
+                        "error",
+                        zn_i18n::Arg::Text(entry.last_error.as_deref().unwrap_or_default()),
+                    )],
+                )
+                .to_string(),
+                Some(entry) if entry.last_scan_ms.is_some() => zn_ui_theme::tf(
+                    zn_i18n::MsgId::DocScanWatchSynced,
+                    &[
+                        ("style", zn_i18n::Arg::Text(&doc.style_id)),
+                        ("count", zn_i18n::Arg::Int(entry.last_scan_citations as i64)),
+                    ],
+                )
+                .to_string(),
+                _ => zn_ui_theme::tf(
+                    zn_i18n::MsgId::DocScanWatchingOnSave,
+                    &[("style", zn_i18n::Arg::Text(&doc.style_id))],
+                )
+                .to_string(),
             };
             let while_closed = doc.while_closed;
             let status = if while_closed {
                 status
             } else {
-                format!("{status} · only while Zinc is open")
+                zn_ui_theme::tf(
+                    zn_i18n::MsgId::DocScanOnlyWhileOpenSuffix,
+                    &[("status", zn_i18n::Arg::Text(&status))],
+                )
+                .to_string()
             };
             let name = doc
                 .source_path
@@ -393,8 +446,14 @@ impl DocumentScannerDialog {
                 .unwrap_or("document")
                 .to_owned();
             let (mode_label, other_mode) = match doc.mode {
-                DocWatchMode::LiveCitedCopy => ("Safe Copy", DocWatchMode::InPlaceWhenUnlocked),
-                DocWatchMode::InPlaceWhenUnlocked => ("In-Place", DocWatchMode::LiveCitedCopy),
+                DocWatchMode::LiveCitedCopy => (
+                    zn_ui_theme::tr(zn_i18n::MsgId::DocScanModeSafeCopy),
+                    DocWatchMode::InPlaceWhenUnlocked,
+                ),
+                DocWatchMode::InPlaceWhenUnlocked => (
+                    zn_ui_theme::tr(zn_i18n::MsgId::DocScanModeInPlace),
+                    DocWatchMode::LiveCitedCopy,
+                ),
             };
             let (for_mode, for_pause) = (doc.source_path.clone(), doc.source_path.clone());
             let for_closed = doc.source_path.clone();
@@ -408,7 +467,11 @@ impl DocumentScannerDialog {
                     .into_any_element(),
                 button(
                     ("doc-watch-while-closed", idx),
-                    if while_closed { "Only While Open" } else { "Also While Closed" },
+                    if while_closed {
+                        zn_ui_theme::tr(zn_i18n::MsgId::DocScanOnlyWhileOpen)
+                    } else {
+                        zn_ui_theme::tr(zn_i18n::MsgId::DocScanAlsoWhileClosed)
+                    },
                     None,
                     ButtonVariant::Outline,
                     22.,
@@ -427,7 +490,11 @@ impl DocumentScannerDialog {
                 .into_any_element(),
                 button(
                     ("doc-watch-pause", idx),
-                    if paused { "Resume" } else { "Pause" },
+                    if paused {
+                        zn_ui_theme::tr(zn_i18n::MsgId::DocScanResume)
+                    } else {
+                        zn_ui_theme::tr(zn_i18n::MsgId::DocScanPause)
+                    },
                     None,
                     ButtonVariant::Outline,
                     22.,
@@ -439,7 +506,7 @@ impl DocumentScannerDialog {
                     });
                 }))
                 .into_any_element(),
-                button(("doc-watch-remove", idx), "Remove", None, ButtonVariant::Ghost, 22., theme)
+                button(("doc-watch-remove", idx), zn_ui_theme::tr(zn_i18n::MsgId::CommonRemove), None, ButtonVariant::Ghost, 22., theme)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.update(cx, |st, cx| {
                             st.unwatch_document(&doc.source_path, cx);
@@ -451,7 +518,7 @@ impl DocumentScannerDialog {
         }
         let list = watch_list(
             "doc-scan-watched-list",
-            "Watched manuscripts (auto-refresh on save)",
+            zn_ui_theme::tr(zn_i18n::MsgId::DocScanWatchedManuscripts),
             rows,
             theme,
         );
@@ -461,7 +528,7 @@ impl DocumentScannerDialog {
                     .text_size(px(11. * theme.scale))
                     .text_color(theme.muted_foreground)
                     .child(
-                        "New: Zinc can also refresh a document while its window is closed. Choose \"Also While Closed\" for the ones you want.",
+                        zn_ui_theme::tr(zn_i18n::MsgId::ChromeDocScanWhileClosedHint),
                     ),
             )
         }))
@@ -486,7 +553,11 @@ impl DocumentScannerDialog {
             let buttons = vec![
                 button(
                     ("note-folder-pause", idx),
-                    if paused { "Resume" } else { "Pause" },
+                    if paused {
+                        zn_ui_theme::tr(zn_i18n::MsgId::DocScanResume)
+                    } else {
+                        zn_ui_theme::tr(zn_i18n::MsgId::DocScanPause)
+                    },
                     None,
                     ButtonVariant::Outline,
                     22.,
@@ -499,7 +570,7 @@ impl DocumentScannerDialog {
                     });
                 }))
                 .into_any_element(),
-                button(("note-folder-remove", idx), "Remove", None, ButtonVariant::Ghost, 22., theme)
+                button(("note-folder-remove", idx), zn_ui_theme::tr(zn_i18n::MsgId::CommonRemove), None, ButtonVariant::Ghost, 22., theme)
                     .debug_selector(move || format!("note-folder-remove-{idx}"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.update(cx, |st, cx| {
@@ -511,13 +582,16 @@ impl DocumentScannerDialog {
             rows.push(watch_row(name, line, buttons, theme));
         }
         let hint = if any {
-            "Goes on after you close the Zinc window, but not after Quit. After a restart of the computer, open Zinc once, or turn on \"Start background service at login\" in Settings."
+            zn_ui_theme::tr(zn_i18n::MsgId::DocScanHintWhileClosed)
         } else {
-            "Zinc keeps citations and {{BIBLIOGRAPHY}} lists in your Obsidian or other Markdown notes up to date, in the notes themselves. Notes without them are never changed."
+            zn_ui_theme::tf(
+                zn_i18n::MsgId::DocScanHintNoteFolders,
+                &[("bib", zn_i18n::Arg::Ltr("{{BIBLIOGRAPHY}}"))],
+            )
         };
         let add = button(
             "note-folder-add",
-            "Add Folder…",
+            zn_ui_theme::tr(zn_i18n::MsgId::ChromeAddFolderEllipsis),
             Some("folder-open"),
             ButtonVariant::Outline,
             26.,
@@ -536,7 +610,12 @@ impl DocumentScannerDialog {
                 .text_color(theme.destructive)
                 .child(SharedString::from(notice))
         });
-        watch_list("doc-scan-note-folders", "Note folders", rows, theme)
+        watch_list(
+            "doc-scan-note-folders",
+            zn_ui_theme::tr(zn_i18n::MsgId::DocScanNoteFolders),
+            rows,
+            theme,
+        )
             .children(notices)
             .child(hint_row(hint, add.into_any_element(), theme))
     }
@@ -630,13 +709,16 @@ impl Render for DocumentScannerDialog {
                     .text_size(px(15. * theme.scale))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.popover_foreground)
-                    .child("Scan Document Citations (.docx / .odt / .rtf / .md)"),
+                    .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeDocScanTitle)),
             )
             .child(
                 div()
                     .text_size(px(12. * theme.scale))
                     .text_color(theme.muted_foreground)
-                    .child("Resolves [@citekey], {Author, Year #key}, and existing Zinc citations with citeproc-rs while preserving Word/LibreOffice Track Changes, tables, and figures."),
+                    .child(zn_ui_theme::tf(
+                            zn_i18n::MsgId::ChromeDocScanDesc,
+                            &[("marker", zn_i18n::Arg::Ltr("{Author, Year #key}"))],
+                        )),
             );
 
         // Input file picker row
@@ -657,7 +739,7 @@ impl Render for DocumentScannerDialog {
             file_row = file_row.child(
                 button(
                     "doc-scan-browse",
-                    "Browse…",
+                    zn_ui_theme::tr(zn_i18n::MsgId::ChromeBrowseEllipsis),
                     Some("folder-open"),
                     ButtonVariant::Outline,
                     30.,
@@ -669,7 +751,11 @@ impl Render for DocumentScannerDialog {
         file_row = file_row.child(
             button(
                 "doc-scan-preview",
-                if self.scanning { "Scanning…" } else { "Scan" },
+                if self.scanning {
+                    zn_ui_theme::tr(zn_i18n::MsgId::DocScanScanning)
+                } else {
+                    zn_ui_theme::tr(zn_i18n::MsgId::DocScanScan)
+                },
                 Some("search"),
                 ButtonVariant::Outline,
                 30.,
@@ -688,7 +774,7 @@ impl Render for DocumentScannerDialog {
                         .text_size(px(11.5 * theme.scale))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.muted_foreground)
-                        .child("Source manuscript (.docx, .odt, .rtf, .md, .txt)"),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeDocScanSource)),
                 )
                 .child(file_row),
         );
@@ -704,7 +790,7 @@ impl Render for DocumentScannerDialog {
                         .text_size(px(11.5 * theme.scale))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.muted_foreground)
-                        .child("Citation style"),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeDocScanStyle)),
                 )
                 .child(style_pills),
         );
@@ -737,7 +823,7 @@ impl Render for DocumentScannerDialog {
                             .text_size(px(11.5 * theme.scale))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.muted_foreground)
-                            .child("Scanning document citations…"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeDocScanScanning)),
                     )
                     .child(
                         div()
@@ -751,12 +837,14 @@ impl Render for DocumentScannerDialog {
             );
         } else if let Some(ref preview) = self.preview {
             let unmatched_count = preview.unmatched_markers.len();
-            let summary_line = format!(
-                "{} · {} cluster(s) found · {} matched · {} unmatched",
-                preview.kind.label(),
-                preview.total_clusters,
-                preview.matched_clusters,
-                unmatched_count,
+            let summary_line = zn_ui_theme::tf(
+                zn_i18n::MsgId::DocScanClustersSummary,
+                &[
+                    ("name", zn_i18n::Arg::Text(preview.kind.label())),
+                    ("clusters", zn_i18n::Arg::Int(preview.total_clusters as i64)),
+                    ("matched", zn_i18n::Arg::Int(preview.matched_clusters as i64)),
+                    ("unmatched", zn_i18n::Arg::Int(unmatched_count as i64)),
+                ],
             );
             let mut rows = div()
                 .id("doc-scan-preview-list")
@@ -779,7 +867,10 @@ impl Render for DocumentScannerDialog {
                         .py(px(10.))
                         .text_size(px(12. * theme.scale))
                         .text_color(theme.muted_foreground)
-                        .child("No [@citekey] or {Author, Year #key} markers detected in this file."),
+                        .child(zn_ui_theme::tf(
+                            zn_i18n::MsgId::ChromeDocScanNoMarkers,
+                            &[("marker", zn_i18n::Arg::Ltr("{Author, Year #key}"))],
+                        )),
                 );
             } else {
                 for (idx, row) in preview.preview.iter().enumerate() {
@@ -787,13 +878,23 @@ impl Render for DocumentScannerDialog {
                     let detail = if all_matched {
                         row.matched_titles.join("; ")
                     } else if !row.matched_titles.is_empty() {
-                        format!(
-                            "{} (unmatched: {})",
-                            row.matched_titles.join("; "),
-                            row.unmatched_queries.join(", ")
+                        let matched_str = row.matched_titles.join("; ");
+                        let unm_str = row.unmatched_queries.join(", ");
+                        zn_ui_theme::tf(
+                            zn_i18n::MsgId::DocScanFormattedUnmatched,
+                            &[
+                                ("formatted", zn_i18n::Arg::Text(&matched_str)),
+                                ("unmatched", zn_i18n::Arg::Text(&unm_str)),
+                            ],
                         )
+                        .to_string()
                     } else {
-                        format!("Unmatched: {}", row.unmatched_queries.join(", "))
+                        let unm_str = row.unmatched_queries.join(", ");
+                        zn_ui_theme::tf(
+                            zn_i18n::MsgId::DocScanUnmatched,
+                            &[("list", zn_i18n::Arg::Text(&unm_str))],
+                        )
+                        .to_string()
                     };
                     rows = rows.child(
                         div()
@@ -833,10 +934,13 @@ impl Render for DocumentScannerDialog {
                                             .text_size(px(11.5 * theme.scale))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.popover_foreground)
-                                            .child(SharedString::from(format!(
-                                                "Line {} · {}",
-                                                row.line, row.raw_marker
-                                            ))),
+                                            .child(zn_ui_theme::tf(
+                                                zn_i18n::MsgId::DocScanLineMarker,
+                                                &[
+                                                    ("line", zn_i18n::Arg::Int(row.line as i64)),
+                                                    ("marker", zn_i18n::Arg::Ltr(&row.raw_marker)),
+                                                ],
+                                            )),
                                     )
                                     .child(
                                         div()
@@ -881,9 +985,10 @@ impl Render for DocumentScannerDialog {
                     .py(px(6.))
                     .text_size(px(11. * theme.scale))
                     .text_color(theme.muted_foreground)
-                    .child(SharedString::from(format!(
-                        "Will save formatted copy to: {dest} (original file is untouched)"
-                    ))),
+                    .child(zn_ui_theme::tf(
+                        zn_i18n::MsgId::DocScanWillSaveCopy,
+                        &[("dest", zn_i18n::Arg::Ltr(&dest))],
+                    )),
             );
         }
 
@@ -922,7 +1027,7 @@ impl Render for DocumentScannerDialog {
             .child(
                 button(
                     "doc-scan-cancel",
-                    "Cancel",
+                    zn_ui_theme::tr(zn_i18n::MsgId::CommonCancel),
                     None,
                     ButtonVariant::Outline,
                     30.,
@@ -933,9 +1038,9 @@ impl Render for DocumentScannerDialog {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let watch_label = if already_watched {
-                "Stop Watching"
+                zn_ui_theme::tr(zn_i18n::MsgId::DocScanStopWatching)
             } else {
-                "Watch on Save"
+                zn_ui_theme::tr(zn_i18n::MsgId::DocScanWatchOnSave)
             };
             actions = actions.child(
                 button(
@@ -975,7 +1080,7 @@ impl Render for DocumentScannerDialog {
             actions.child(
                 button(
                     "doc-scan-export",
-                    "Export Formatted Document",
+                    zn_ui_theme::tr(zn_i18n::MsgId::ChromeExportFormattedDoc),
                     Some("file-check"),
                     if can_export {
                         ButtonVariant::Primary

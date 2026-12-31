@@ -10,6 +10,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window,
 };
 use serde_json::Value;
+use zn_i18n::MsgId;
 use zn_ui_state::{
     AppState, CardDensity, CardTileMode, CardViewConfig, ChildSummary, CitationCopy,
     DragItemsPayload, GroupBy, ItemSummary, LibraryView, MenuAction, ViewMode,
@@ -17,8 +18,9 @@ use zn_ui_state::{
 use zn_ui_theme::bidi::{bidi_isolate, field_direction, safe_truncate_chars, Dir};
 use zn_ui_theme::{
     elastic_listener, focus_ring_shadows, format_number, glow_layer_rounded, icon,
-    inertia_listener, item_type_icon, item_type_label, list_checkbox, mix_hsla, parse_hex_color,
-    pressable, stretch_layer, with_alpha, ScrollEdges, ThemeTokens, WhenExt,
+    inertia_listener, item_type_icon, item_type_label, list_checkbox, localized_item_type_label,
+    mix_hsla, parse_hex_color, pressable, stretch_layer, tr, with_alpha, DirExt, LogicalStyled,
+    ScrollEdges, ThemeTokens, WhenExt,
 };
 
 use crate::a11y::{row_name, RowClick};
@@ -1946,9 +1948,9 @@ pub(crate) fn render_cards_view(
         }
         let is_empty = st.items.is_empty() || this.card_rows.is_empty();
         let empty_msg: gpui::SharedString = match st.view {
-            LibraryView::Publications => "No items in My Publications".into(),
-            LibraryView::Trash => "Trash is empty".into(),
-            LibraryView::Duplicates => "No duplicate items".into(),
+            LibraryView::Publications => tr(MsgId::ListEmptyPublications),
+            LibraryView::Trash => tr(MsgId::ListEmptyTrashTitle),
+            LibraryView::Duplicates => tr(MsgId::ListEmptyDuplicates),
             _ => crate::empty_list_message(st),
         };
         // Only the checkboxes show this, and `all_items_selected` reuses the selection cache.
@@ -2409,7 +2411,7 @@ fn render_group_header(
                 .when(a11y, |d| d.aria_label(format!("{label} ({count})")))
                 .aria_expanded(!collapsed)
                 .relative()
-                .flex()
+                .flex_row_dir(theme.dir)
                 .flex_none()
                 .w_full()
                 .items_center()
@@ -2468,7 +2470,7 @@ fn render_group_header(
                 .child(div().flex_1())
                 .child(icon(
                     if collapsed {
-                        "chevron-right"
+                        theme.dir.directional_icon("chevron-right")
                     } else {
                         "chevron-down"
                     },
@@ -2533,7 +2535,7 @@ fn render_card_row(
     } = *ctx;
     let key = item.key.clone();
     let title_str = if item.title.trim().is_empty() {
-        "(untitled)".to_owned()
+        tr(MsgId::ListUntitledItem).to_string()
     } else {
         item.title.clone()
     };
@@ -2583,9 +2585,9 @@ fn render_card_row(
                     .tab_index(0)
                     .role(Role::DisclosureTriangle)
                     .aria_label(if expanded {
-                        "Collapse attachments and notes"
+                        tr(MsgId::ListCollapseChildren)
                     } else {
-                        "Expand attachments and notes"
+                        tr(MsgId::ListExpandChildren)
                     })
                     .aria_expanded(expanded)
                     .when(cfg.show_icons, |d| d.mt(px(m.twisty_mt)))
@@ -2615,7 +2617,7 @@ fn render_card_row(
                         if expanded {
                             "chevron-down"
                         } else {
-                            "chevron-right"
+                            theme.dir.directional_icon("chevron-right")
                         },
                         m.twisty_sz - 4.,
                         theme.muted_foreground,
@@ -2694,7 +2696,8 @@ fn render_card_row(
         )
     } else {
         let width = |action: CardAction, labeled: bool| {
-            card_action_button_width(action_label(action, item), labeled, m.compact, m.scale)
+            let lbl = localized_action_label(action, item);
+            card_action_button_width(lbl.as_ref(), labeled, m.compact, m.scale)
         };
         let planned: Vec<f32> = actions.iter().map(|&a| width(a, a.is_primary())).collect();
         let icons: Vec<f32> = actions.iter().map(|&a| width(a, false)).collect();
@@ -2741,7 +2744,7 @@ fn render_card_row(
 
     // Top band: head, then the rail (mark row above the actions), then the tile. The rail and the
     // tile size to what they hold, so turning a part off gives its width back to the head.
-    let mut band = div().flex().w_full().items_start().child(head);
+    let mut band = div().flex_row_dir(theme.dir).w_full().items_start().child(head);
     let mut footer_strip = None;
     let mut footer_mark = None;
     if tier.actions_in_rail() {
@@ -2751,9 +2754,9 @@ fn render_card_row(
                     .flex()
                     .flex_col()
                     .flex_none()
-                    .items_end()
+                    .items_end_dir(theme.dir)
                     .gap(px(m.rail_gap))
-                    .ml(px(m.band_gap))
+                    .ms(theme.dir, px(m.band_gap))
                     .children(mark_row)
                     .children(strip),
             );
@@ -2763,7 +2766,7 @@ fn render_card_row(
         footer_mark = mark_row;
     }
     if let Some(tile_el) = tile_el {
-        band = band.child(div().flex_none().ml(px(m.band_gap)).child(tile_el));
+        band = band.child(div().flex_none().ms(theme.dir, px(m.band_gap)).child(tile_el));
     }
 
     let mut main = div()
@@ -2883,7 +2886,7 @@ fn render_card_row(
         .when(has_children, |d| d.aria_expanded(expanded))
         .when(is_primary_active, |d| d.aria_active_descendant())
         .relative()
-        .flex()
+        .flex_row_dir(theme.dir)
         .when(!expanded, |d| d.flex_1())
         .when(expanded, |d| d.flex_none())
         .w_full()
@@ -3085,7 +3088,7 @@ fn render_source_line(
     let mut row = div()
         .mt(px(m.meta_mt))
         .h(px(m.source_h))
-        .flex()
+        .flex_row_dir(theme.dir)
         .min_w_0()
         .items_center()
         .gap_x(px(4.))
@@ -3117,7 +3120,8 @@ fn render_source_line(
         had_prev = true;
     }
 
-    let type_lbl = item_type_label(&item.item_type).trim();
+    let type_lbl_owned = localized_item_type_label(&item.item_type);
+    let type_lbl = type_lbl_owned.trim();
     if !type_lbl.is_empty() {
         if had_prev {
             row = row.child(meta_sep(meta_size, theme));
@@ -3129,7 +3133,7 @@ fn render_source_line(
                 .line_height(px(m.meta_lh))
                 .text_color(theme.muted_foreground)
                 .whitespace_nowrap()
-                .child(bidi_isolate(type_lbl, Dir::Ltr)),
+                .child(bidi_isolate(type_lbl, theme.dir)),
         );
         had_prev = true;
     }
@@ -3221,17 +3225,39 @@ fn meta_pill(text: &str, max_w: f32, accent: bool, m: &CardMetrics, theme: &Them
         )
 }
 
-/// Button label of an action (the tooltip names it too when the button is icon-only).
-fn action_label(action: CardAction, item: &ItemSummary) -> &'static str {
+/// Button label of an action (canonical English, used by width tests).
+#[cfg(test)]
+fn action_label(action: CardAction, item: &ItemSummary) -> SharedString {
     match action {
         CardAction::OpenAttachment => item
             .primary_attachment
             .as_ref()
-            .map_or("Open PDF", |pa| open_label(&pa.content_type)),
-        CardAction::FindPdf => "Find PDF",
-        CardAction::Webpage => "Web",
-        CardAction::Cite => "Cite",
-        CardAction::QuickCopy => "Quick Copy",
+            .map_or_else(|| SharedString::new_static("Open PDF"), |pa| open_label(&pa.content_type)),
+        CardAction::FindPdf => SharedString::new_static("Find PDF"),
+        CardAction::Webpage => SharedString::new_static("Web"),
+        CardAction::Cite => SharedString::new_static("Cite"),
+        CardAction::QuickCopy => SharedString::new_static("Quick Copy"),
+    }
+}
+
+/// Button label of an action (the tooltip names it too when the button is icon-only).
+fn localized_action_label(action: CardAction, item: &ItemSummary) -> SharedString {
+    match action {
+        CardAction::OpenAttachment => item.primary_attachment.as_ref().map_or_else(
+            || tr(MsgId::ItemMenuOpenPdf),
+            |pa| {
+                let raw = open_label(&pa.content_type);
+                if raw == "Open PDF" {
+                    tr(MsgId::ItemMenuOpenPdf)
+                } else {
+                    SharedString::from(raw)
+                }
+            },
+        ),
+        CardAction::FindPdf => tr(MsgId::ListCardFindPdf),
+        CardAction::Webpage => tr(MsgId::ListCardActionWeb),
+        CardAction::Cite => tr(MsgId::A11yCite),
+        CardAction::QuickCopy => tr(MsgId::CardOptActionQuickCopy),
     }
 }
 
@@ -3255,7 +3281,7 @@ fn render_action_strip(
 ) -> Div {
     let mut strip = div()
         .debug_selector(move || format!("card-actions-row-{row_idx}"))
-        .flex()
+        .flex_row_dir(theme.dir)
         .flex_none()
         .items_center()
         .gap(px(CARD_ACTION_GAP))
@@ -3270,7 +3296,7 @@ fn render_action_strip(
         } else {
             secondary_labeled
         };
-        let label = action_label(action, item);
+        let label = localized_action_label(action, item);
         match action {
             CardAction::OpenAttachment => {
                 let Some(pa) = item.primary_attachment.as_ref() else {
@@ -3283,7 +3309,7 @@ fn render_action_strip(
                 strip = strip.child(card_action_btn(
                     ("card-open-pdf", row_idx),
                     open_icon(&pa.content_type),
-                    label,
+                    label.clone(),
                     label,
                     ActionTint::Orange,
                     true,
@@ -3305,7 +3331,7 @@ fn render_action_strip(
                 strip = strip.child(card_action_btn(
                     ("card-find-ft", row_idx),
                     "download",
-                    label,
+                    label.clone(),
                     label,
                     ActionTint::Blue,
                     true,
@@ -3328,7 +3354,7 @@ fn render_action_strip(
                     ("card-open-web", row_idx),
                     "external-link",
                     label,
-                    "Open webpage",
+                    tr(MsgId::A11yOpenWebpage),
                     ActionTint::Neutral,
                     false,
                     labeled,
@@ -3346,7 +3372,7 @@ fn render_action_strip(
                 strip = strip.child(card_action_btn(
                     ("card-cite", row_idx),
                     "copy",
-                    label,
+                    label.clone(),
                     label,
                     ActionTint::Neutral,
                     false,
@@ -3365,7 +3391,7 @@ fn render_action_strip(
                 strip = strip.child(card_action_btn(
                     ("card-quick-copy", row_idx),
                     "clipboard-copy",
-                    label,
+                    label.clone(),
                     label,
                     ActionTint::Neutral,
                     false,
@@ -3381,9 +3407,12 @@ fn render_action_strip(
                                 vec![key_qc.clone()]
                             };
                             let toast_title = if keys.len() > 1 {
-                                format!("Quick Copied {} citations", keys.len())
+                                zn_i18n::tf(
+                                    MsgId::ListQuickCopiedCitations,
+                                    &[("count", zn_i18n::Arg::Int(keys.len() as i64))],
+                                )
                             } else {
-                                "Quick Copied citation".into()
+                                tr(MsgId::ListQuickCopiedCitation).to_string()
                             };
                             st.copy_citations(
                                 CitationCopy {
@@ -3445,7 +3474,7 @@ fn render_mark_row(
     theme: &ThemeTokens,
 ) -> Div {
     let mut row = div()
-        .flex()
+        .flex_row_dir(theme.dir)
         .flex_none()
         .items_center()
         .gap(px(MARK_GAP))
@@ -3484,7 +3513,11 @@ fn render_mark_row(
                 .justify_center()
                 .rounded(px(theme.radius_sm))
                 .cursor_pointer()
-                .tooltip(tag_tooltip(if starred { "Unstar" } else { "Star" }))
+                .tooltip(tag_tooltip(tr(if starred {
+                    MsgId::ListUnstarTooltip
+                } else {
+                    MsgId::ListStarTooltip
+                })))
                 .hover(move |s| s.bg(hover_bg))
                 .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
                     cx.stop_propagation();
@@ -3538,15 +3571,15 @@ fn render_notes_button(
     let state_notes = state.clone();
     let key_notes = item.key.clone();
     let count = item.note_count;
-    let tip = if count == 1 {
-        "1 note".to_owned()
-    } else {
-        format!("{count} notes")
-    };
+    let tip = zn_ui_theme::tp(
+        zn_i18n::MsgId::ListNoteCount,
+        count,
+        &[("count", zn_i18n::Arg::Int(count))],
+    );
     let label = if verbose_label {
         tip.clone()
     } else {
-        count.to_string()
+        SharedString::from(zn_ui_theme::format_number(count))
     };
     let fg = with_alpha(theme.foreground, 0.85);
     let pad_x = if m.compact { 6. } else { 8. };
@@ -3605,11 +3638,11 @@ fn render_tags_and_notes_row(
     m: &CardMetrics,
     theme: &ThemeTokens,
 ) -> Div {
-    let notes_label = if item.note_count == 1 {
-        "1 note".to_owned()
-    } else {
-        format!("{} notes", item.note_count)
-    };
+    let notes_label = zn_ui_theme::tp(
+        zn_i18n::MsgId::ListNoteCount,
+        item.note_count,
+        &[("count", zn_i18n::Arg::Int(item.note_count))],
+    );
     let notes_reserve = if show_notes {
         card_count_chip_width(&notes_label, true, m.compact, m.scale) + 8.0
     } else {
@@ -3622,7 +3655,7 @@ fn render_tags_and_notes_row(
     };
 
     let mut tags_row = div()
-        .flex()
+        .flex_row_dir(theme.dir)
         .items_center()
         .gap(px(TAG_PILL_GAP))
         .mt(px(m.tags_mt))
@@ -3783,10 +3816,10 @@ fn render_card_child_row(
             .content_type
             .as_deref()
             .filter(|s| !s.is_empty())
-            .unwrap_or("Attachment")
-            .to_owned()
+            .map(str::to_owned)
+            .unwrap_or_else(|| tr(MsgId::ListChildAttachment).to_string())
     } else {
-        "Note".to_owned()
+        tr(MsgId::ListChildNote).to_string()
     };
 
     let mut inner = div()
@@ -3942,7 +3975,7 @@ fn render_card_child_row(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.open_pill_fg)
                         .whitespace_nowrap()
-                        .child("Open"),
+                        .child(tr(MsgId::CommonOpen)),
                 ),
         );
     }
@@ -3986,13 +4019,13 @@ fn render_card_child_row(
                 .child(
                     div()
                         .absolute()
-                        .left(px(CARD_PX + guide_left))
+                        .inset_s(theme.dir, px(CARD_PX + guide_left))
                         .top(px(0.))
                         .bottom(px(if is_last { last_pb } else { 0. }))
                         .w(px(CARD_GUIDE_W))
                         .bg(with_alpha(theme.primary, 0.25)),
                 )
-                .child(inner.ml(px(content_left))),
+                .child(inner.ms(theme.dir, px(content_left))),
         )
 }
 

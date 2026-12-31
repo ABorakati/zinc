@@ -58,6 +58,18 @@ pub fn annotation_kind_label(ann_type: &str) -> &'static str {
     }
 }
 
+pub fn annotation_kind_label_tr(ann_type: &str) -> gpui::SharedString {
+    use zn_i18n::MsgId;
+    zn_ui_theme::tr(match ann_type.trim().to_ascii_lowercase().as_str() {
+        "highlight" => MsgId::NoteHighlight,
+        "underline" => MsgId::AdvSearchAnnotUnderline,
+        "note" => MsgId::ReaderAnnotTypeStickyNote,
+        "image" | "area" => MsgId::ReaderAnnotTypeAreaCrop,
+        "ink" => MsgId::ReaderAnnotTypeInkDrawing,
+        _ => MsgId::ReaderAnnotTypeGeneric,
+    })
+}
+
 /// Primary normalized anchor rectangle for positioning the annotation popup card.
 pub fn anchor_rect_for_annotation(ann: &ReaderAnnotation) -> NormalizedRect {
     if let Some(first) = ann.rects.first() {
@@ -103,7 +115,7 @@ pub fn render_annotation_popup(
     on_action: impl Fn(AnnotationPopupAction, &mut Window, &mut App) + Clone + 'static,
 ) -> Div {
     let ann_id = ann.id.clone();
-    let kind_label = annotation_kind_label(&ann.annotation_type);
+    let kind_label = annotation_kind_label_tr(&ann.annotation_type);
     let hover_bg = with_alpha(theme.foreground, 0.06);
     let del_hover = with_alpha(theme.destructive, 0.14);
     let save_hover = with_alpha(theme.primary, 0.90);
@@ -184,7 +196,13 @@ pub fn render_annotation_popup(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.secondary_foreground)
                         .whitespace_nowrap()
-                        .child(format!("{kind_label} · p. {}", ann.page_index + 1)),
+                        .child(zn_ui_theme::tf(
+                            zn_i18n::MsgId::ReaderAnnotKindPage,
+                            &[
+                                ("kind", zn_i18n::Arg::Text(&kind_label)),
+                                ("page", zn_i18n::Arg::Int((ann.page_index + 1) as i64)),
+                            ],
+                        )),
                 ),
         )
         .child(
@@ -277,7 +295,7 @@ pub fn render_annotation_popup(
                                 })
                                 .text_size(px(11. * theme.scale))
                                 .text_color(theme.muted_foreground)
-                                .child("Cancel"),
+                                .child(zn_ui_theme::tr(zn_i18n::MsgId::CommonCancel)),
                         )
                         .child(
                             div()
@@ -303,7 +321,7 @@ pub fn render_annotation_popup(
                                 .text_color(theme.primary_foreground)
                                 .gap(px(4.))
                                 .child(icon("save", 11., theme.primary_foreground))
-                                .child("Save"),
+                                .child(zn_ui_theme::tr(zn_i18n::MsgId::CommonSave)),
                         ),
                 ),
         );
@@ -347,9 +365,9 @@ pub fn render_annotation_popup(
                         })
                         .when(!has_comment, |d| d.italic())
                         .child(if has_comment {
-                            ann.comment.clone()
+                            SharedString::from(ann.comment.clone())
                         } else {
-                            "Add a comment…".to_owned()
+                            zn_ui_theme::tr(zn_i18n::MsgId::ReaderPlaceholderAddComment)
                         }),
                 )
                 .child(icon("pencil", 11.5, theme.muted_foreground)),
@@ -496,7 +514,7 @@ pub fn render_annotation_popup(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.primary_deep)
                         .whitespace_nowrap()
-                        .child("Export PNG"),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderExportPng)),
                 ),
         );
     }
@@ -532,7 +550,7 @@ pub fn render_annotation_popup(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.primary_deep)
                         .whitespace_nowrap()
-                        .child("Ask AI"),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderAskAi)),
                 ),
         );
     }
@@ -551,7 +569,7 @@ pub fn render_annotation_popup(
         .rounded(px(theme.radius_md))
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
-        .tooltip(crate::reader_view::toolbar_tooltip("Copy Link"))
+        .tooltip(crate::reader_view::toolbar_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ItemMenuCopyLink)))
         .on_click(move |_: &ClickEvent, window, cx| {
             cx.stop_propagation();
             link_cb(AnnotationPopupAction::CopyLink(link_id.clone()), window, cx);
@@ -601,7 +619,7 @@ pub fn render_annotation_popup(
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.destructive)
                                 .whitespace_nowrap()
-                                .child("Delete"),
+                                .child(zn_ui_theme::tr(zn_i18n::MsgId::CommonDelete)),
                         ),
                 ),
         );

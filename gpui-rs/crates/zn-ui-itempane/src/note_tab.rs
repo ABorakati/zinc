@@ -73,13 +73,13 @@ impl NoteTabView {
         let focus_handle = cx.focus_handle();
 
         let source_input = cx.new(|cx| {
-            ZnTextInput::new("Write a note in Markdown or HTML…", cx)
+            ZnTextInput::new(zn_ui_theme::tr(zn_i18n::MsgId::ItemPanePlaceholderNoteTab), cx)
                 .with_multiline()
                 .with_transparent_bg()
                 .with_font_size(14.5)
         });
         let link_input = cx.new(|cx| {
-            ZnTextInput::new("Paste or type a web address…", cx)
+            ZnTextInput::new(zn_ui_theme::tr(zn_i18n::MsgId::ItemPanePlaceholderWebAddress), cx)
                 .with_transparent_bg()
                 .with_font_size(12.0)
         });
@@ -141,7 +141,7 @@ impl NoteTabView {
         };
 
         let title = if missing {
-            "Missing note".to_owned()
+            zn_ui_theme::tr(zn_i18n::MsgId::NoteMissing).to_string()
         } else {
             first_note_title(&loaded_html)
         };
@@ -354,7 +354,7 @@ impl NoteTabView {
         let (plain, extracted_title) = zn_notes::note_plain_text_and_title(&html);
         self.word_count = count_plain_words(&plain);
         let new_title = if extracted_title.is_empty() {
-            "Untitled note".to_owned()
+            zn_ui_theme::tr(zn_i18n::MsgId::ListUntitledNote).to_string()
         } else {
             extracted_title
         };
@@ -443,10 +443,10 @@ impl NoteTabView {
                     } else {
                         self.state.update(cx, |st, cx| {
                             st.toast(
-                                "Stayed in source mode",
+                                zn_ui_theme::tr(zn_i18n::MsgId::NoteStayedSource),
                                 Some(
-                                    "This note contains content the rich editor cannot display yet."
-                                        .to_owned(),
+                                    zn_ui_theme::tr(zn_i18n::MsgId::NoteStayedSourceDesc)
+                                        .to_string(),
                                 ),
                                 ToastKind::Info,
                                 cx,
@@ -557,7 +557,10 @@ impl NoteTabView {
         let note_key = self.note_key().to_owned();
         let title_rtl = is_rtl(&self.title);
         let title_display = auto_bidi(&self.title);
-        let words_label = format!("{} words", self.word_count);
+        let words_label = zn_ui_theme::tf(
+            zn_i18n::MsgId::NoteWordCount,
+            &[("count", zn_i18n::Arg::Int(self.word_count as i64))],
+        );
 
         // Left: icon + note title + optional clickable parent-item pill.
         let mut left = div()
@@ -628,7 +631,7 @@ impl NoteTabView {
             .child(self.render_mode_btn(
                 "edit",
                 "note-tab-mode-edit",
-                "Edit",
+                zn_ui_theme::tr(zn_i18n::MsgId::CommonEdit),
                 "pencil",
                 NoteTabMode::Edit,
                 theme,
@@ -637,7 +640,7 @@ impl NoteTabView {
             .child(self.render_mode_btn(
                 "read",
                 "note-tab-mode-read",
-                "Read",
+                zn_ui_theme::tr(zn_i18n::MsgId::ReaderRead),
                 "eye",
                 NoteTabMode::Read,
                 theme,
@@ -646,7 +649,7 @@ impl NoteTabView {
             .child(self.render_mode_btn(
                 "source",
                 "note-tab-mode-source",
-                "Source",
+                zn_ui_theme::tr(zn_i18n::MsgId::NoteModeSource),
                 "code",
                 NoteTabMode::Source,
                 theme,
@@ -670,7 +673,7 @@ impl NoteTabView {
                     .text_size(px(11. * theme.scale))
                     .text_color(theme.muted_foreground)
                     .whitespace_nowrap()
-                    .child("Read-only"),
+                    .child(zn_ui_theme::tr(zn_i18n::MsgId::NoteReadOnly)),
             )
         } else if self.session.dirty {
             let fg = if self.session.save_error.is_some() {
@@ -693,7 +696,7 @@ impl NoteTabView {
                             .text_color(fg)
                             .whitespace_nowrap()
                             .child(div().size(px(6.)).rounded_full().bg(fg))
-                            .child("Unsaved"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::NoteUnsaved)),
                     )
                     .child(
                         div()
@@ -718,7 +721,7 @@ impl NoteTabView {
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.primary_foreground)
                                     .whitespace_nowrap()
-                                    .child("Save"),
+                                    .child(zn_ui_theme::tr(zn_i18n::MsgId::CommonSave)),
                             ),
                     ),
             )
@@ -733,7 +736,7 @@ impl NoteTabView {
                     .text_color(theme.muted_foreground)
                     .whitespace_nowrap()
                     .child(icon("check", 12., theme.success))
-                    .child("Saved"),
+                    .child(zn_ui_theme::tr(zn_i18n::MsgId::NoteSaved)),
             )
         };
 
@@ -778,7 +781,7 @@ impl NoteTabView {
                             .text_size(px(11.5 * theme.scale))
                             .text_color(theme.foreground)
                             .whitespace_nowrap()
-                            .child("Close"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::CommonClose)),
                     ),
             );
 
@@ -806,7 +809,7 @@ impl NoteTabView {
         &self,
         slug: &'static str,
         selector: &'static str,
-        label: &'static str,
+        label: impl Into<SharedString>,
         ic: &'static str,
         target: NoteTabMode,
         theme: &ThemeTokens,
@@ -855,7 +858,7 @@ impl NoteTabView {
                         theme.muted_foreground
                     })
                     .whitespace_nowrap()
-                    .child(label),
+                    .child(label.into()),
             )
     }
 
@@ -1016,9 +1019,19 @@ impl NoteTabView {
             NotePanel::Highlight | NotePanel::Text => {
                 let is_hl = panel == NotePanel::Highlight;
                 let (palette, current, cmd, label) = if is_hl {
-                    (HIGHLIGHT_PALETTE, &st.bg_color, "setBgColor", "Highlight")
+                    (
+                        HIGHLIGHT_PALETTE,
+                        &st.bg_color,
+                        "setBgColor",
+                        zn_ui_theme::tr(zn_i18n::MsgId::NoteHighlight),
+                    )
                 } else {
-                    (TEXT_PALETTE, &st.text_color, "setTextColor", "Text color")
+                    (
+                        TEXT_PALETTE,
+                        &st.text_color,
+                        "setTextColor",
+                        zn_ui_theme::tr(zn_i18n::MsgId::NoteTextColorLabel),
+                    )
                 };
                 let mut strip = div()
                     .flex()
@@ -1038,7 +1051,8 @@ impl NoteTabView {
                             .text_color(theme.muted_foreground)
                             .child(label),
                     );
-                for &(name, hex) in palette {
+                for &(name_id, hex) in palette {
+                    let name = name_id.key();
                     let swatch = parse_hex_color(&hex[..7.min(hex.len())]).unwrap_or(theme.primary);
                     let active = current
                         .as_deref()
@@ -1068,13 +1082,13 @@ impl NoteTabView {
                     );
                 }
                 strip = strip.child(
-                    tb_wide_btn(
-                        format!("nt-sw-clear-{note_key}"),
-                        "x",
-                        "No color",
-                        false,
-                        theme,
-                    )
+                        tb_wide_btn(
+                            format!("nt-sw-clear-{note_key}"),
+                            "x",
+                            zn_ui_theme::tr(zn_i18n::MsgId::NoteNoColor),
+                            false,
+                            theme,
+                        )
                     .on_click(cx.listener(move |this, _ev, window, cx| {
                         this.run_command(cmd, json!({ "color": null }), window, cx);
                         this.panel = NotePanel::None;
@@ -1100,7 +1114,7 @@ impl NoteTabView {
                             .flex_none()
                             .text_size(px(11. * theme.scale))
                             .text_color(theme.muted_foreground)
-                            .child("Link"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::NoteLink)),
                     )
                     .child(
                         div()
@@ -1118,7 +1132,7 @@ impl NoteTabView {
                         tb_wide_btn(
                             format!("nt-link-apply-{note_key}"),
                             "check",
-                            "Apply",
+                            zn_ui_theme::tr(zn_i18n::MsgId::CommonApply),
                             false,
                             theme,
                         )
@@ -1131,7 +1145,7 @@ impl NoteTabView {
                         tb_wide_btn(
                             format!("nt-link-remove-{note_key}"),
                             "x",
-                            "Remove",
+                            zn_ui_theme::tr(zn_i18n::MsgId::CommonRemove),
                             false,
                             theme,
                         )
@@ -1170,7 +1184,7 @@ impl NoteTabView {
                     .text_size(px(16. * theme.scale))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.foreground)
-                    .child("This note is no longer available"),
+                    .child(zn_ui_theme::tr(zn_i18n::MsgId::NoteUnavailableTitle)),
             )
             .child(
                 div()
@@ -1179,12 +1193,12 @@ impl NoteTabView {
                     .text_size(px(13. * theme.scale))
                     .line_height(px(20. * theme.scale))
                     .text_color(theme.muted_foreground)
-                    .child("It may have been moved to the trash or deleted from this library."),
+                    .child(zn_ui_theme::tr(zn_i18n::MsgId::NoteUnavailableBody)),
             )
             .child(
                 button(
                     "note-tab-back-to-library",
-                    "Back to Library",
+                    zn_ui_theme::tr(zn_i18n::MsgId::ItemPaneBackToLibrary),
                     Some("arrow-left"),
                     ButtonVariant::Outline,
                     32.,
@@ -1198,9 +1212,9 @@ impl NoteTabView {
 
     fn render_readonly_banner(&self, theme: &ThemeTokens) -> Div {
         let message = if self.session.newer_schema {
-            "This note was saved by a newer version of Zotero. It is open in read-only mode so nothing in it is lost."
+            zn_ui_theme::tr(zn_i18n::MsgId::NoteNewerZoteroBanner)
         } else {
-            "This library is read-only. You can read this note, but changes can't be saved."
+            zn_ui_theme::tr(zn_i18n::MsgId::NoteReadOnlyLibBanner)
         };
         div()
             .flex()
@@ -1347,11 +1361,11 @@ impl NoteTabView {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let hint = if self.session.parse_failed.is_some() {
-            "This note uses content the rich editor cannot display yet, so it is open as plain source."
+            zn_ui_theme::tr(zn_i18n::MsgId::NoteSourceFallbackHint)
         } else if read_only {
-            "Read-only source preview."
+            zn_ui_theme::tr(zn_i18n::MsgId::NoteSourceReadOnlyHint)
         } else {
-            "Markdown & Zotero HTML · Shift+Enter for a new line · Auto-saves as you type"
+            zn_ui_theme::tr(zn_i18n::MsgId::NoteSourceEditHint)
         };
 
         div()
@@ -1564,7 +1578,7 @@ fn tb_text_btn(
 fn tb_wide_btn(
     id: impl Into<SharedString>,
     ic: &'static str,
-    label: &'static str,
+    label: impl Into<SharedString>,
     pressed: bool,
     theme: &ThemeTokens,
 ) -> Stateful<Div> {
@@ -1598,7 +1612,7 @@ fn tb_wide_btn(
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.foreground)
                 .whitespace_nowrap()
-                .child(label),
+                .child(label.into()),
         )
 }
 
@@ -1647,7 +1661,7 @@ fn title_from_plain_text(plain: &str) -> String {
                 head
             }
         })
-        .unwrap_or_else(|| "Untitled note".to_owned())
+        .unwrap_or_else(|| zn_ui_theme::tr(zn_i18n::MsgId::ListUntitledNote).to_string())
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

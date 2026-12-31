@@ -584,7 +584,7 @@ impl AppState {
                     if self.bbt.reported_errors.get(&e.id) != Some(msg) {
                         self.bbt.reported_errors.insert(e.id, msg.clone());
                         self.toast(
-                            "Automatic export failed",
+                            zn_i18n::t(zn_i18n::MsgId::ToastAutoExportFailed).to_string(),
                             Some(format!("{}: {msg}", e.path)),
                             ToastKind::Error,
                             cx,
@@ -668,12 +668,12 @@ impl AppState {
     /// Say that an action needs a citation key that is still being made.
     pub fn explain_key_wait(&mut self, cx: &mut Context<Self>) {
         self.toast(
-            "Zinc is still creating citation keys",
+            zn_i18n::t(zn_i18n::MsgId::ToastStillCreatingCitekeys).to_string(),
             Some(
                 if self.syncing_library() {
-                    "Try again after the sync."
+                    zn_i18n::t(zn_i18n::MsgId::ToastTryAgainAfterSync).to_string()
                 } else {
-                    "Try again in a few seconds."
+                    zn_i18n::t(zn_i18n::MsgId::ToastTryAgainFewSeconds).to_string()
                 }
                 .to_owned(),
             ),
@@ -815,14 +815,15 @@ impl AppState {
                 self.bbt_after_key_edit(cx);
                 self.toast(
                     if item_keys.is_some() {
-                        "Refreshed the citation key".to_owned()
+                        zn_i18n::t(zn_i18n::MsgId::ToastRefreshedCitekey).to_string().to_owned()
                     } else if n == 0 {
-                        "All citation keys were up to date".to_owned()
+                        zn_i18n::t(zn_i18n::MsgId::ToastAllCitekeysUpToDate).to_string().to_owned()
                     } else {
-                        format!(
-                            "Regenerated {n} citation key{}",
-                            if n == 1 { "" } else { "s" }
-                        )
+                        zn_i18n::tp(
+                        zn_i18n::MsgId::ToastRegeneratedCitekeys,
+                        n as i64,
+                        &[("count", zn_i18n::Arg::Int(n as i64))],
+                    )
                     },
                     None,
                     ToastKind::Success,
@@ -858,7 +859,7 @@ impl AppState {
             })
         {
             self.toast(
-                "Could not refresh the citation keys",
+                zn_i18n::t(zn_i18n::MsgId::ToastRefreshCitekeysErr).to_string(),
                 Some(err.to_string()),
                 ToastKind::Error,
                 cx,
@@ -989,13 +990,13 @@ impl AppState {
                 }
                 self.toast(
                     if n == 0 {
-                        "All citation keys were up to date".to_owned()
+                        zn_i18n::t(zn_i18n::MsgId::ToastAllCitekeysUpToDate).to_string().to_owned()
                     } else {
-                        format!(
-                            "Refreshed {} citation key{}",
-                            zn_ui_theme::format_number(n as i64),
-                            if n == 1 { "" } else { "s" }
-                        )
+                        zn_i18n::tp(
+                    zn_i18n::MsgId::ToastRefreshedCitekeys,
+                    n as i64,
+                    &[("count", zn_i18n::Arg::Text(&zn_ui_theme::format_number(n as i64)))],
+                )
                     },
                     None,
                     ToastKind::Success,
@@ -1004,7 +1005,7 @@ impl AppState {
             }
             Err(msg) => {
                 self.toast(
-                    "Could not refresh the citation keys",
+                    zn_i18n::t(zn_i18n::MsgId::ToastRefreshCitekeysErr).to_string(),
                     Some(msg),
                     ToastKind::Error,
                     cx,
@@ -1037,7 +1038,7 @@ impl AppState {
                 self.services.acknowledge_db_self_write();
             }
             Err(msg) => {
-                self.toast("Could not copy the citation key", Some(msg), ToastKind::Error, cx);
+                self.toast(zn_i18n::t(zn_i18n::MsgId::ToastCopyCitekeyErr).to_string(), Some(msg), ToastKind::Error, cx);
             }
         }
     }
@@ -1065,7 +1066,7 @@ impl AppState {
             }
             Err(e) => {
                 let msg = message_of(&e);
-                self.toast("Could not save", Some(msg.clone()), ToastKind::Error, cx);
+                self.toast(zn_i18n::t(zn_i18n::MsgId::ToastCouldNotSave).to_string(), Some(msg.clone()), ToastKind::Error, cx);
                 Err(msg)
             }
         }
@@ -1165,7 +1166,7 @@ impl AppState {
                 self.services.acknowledge_db_self_write();
                 if created.status == AutoExportStatus::Error {
                     self.toast(
-                        "The automatic export was added, but the first export failed",
+                        zn_i18n::t(zn_i18n::MsgId::ToastAutoExportFirstFailed).to_string(),
                         created.error.clone(),
                         ToastKind::Error,
                         cx,
@@ -1177,7 +1178,7 @@ impl AppState {
             Err(e) => {
                 let msg = message_of(&e);
                 self.toast(
-                    "Could not add the automatic export",
+                    zn_i18n::t(zn_i18n::MsgId::ToastAddAutoExportErr).to_string(),
                     Some(msg.clone()),
                     ToastKind::Error,
                     cx,
@@ -1216,7 +1217,7 @@ impl AppState {
                 }
                 self.services.acknowledge_db_self_write();
                 if out.status == AutoExportStatus::Error {
-                    self.toast("Export failed", out.error.clone(), ToastKind::Error, cx);
+                    self.toast(zn_i18n::t(zn_i18n::MsgId::ToastExportFailed).to_string(), out.error.clone(), ToastKind::Error, cx);
                 }
                 cx.notify();
             }

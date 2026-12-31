@@ -324,7 +324,7 @@ const REGIONS: &[(&str, &str)] = &[
 /// not say are under "Any language".
 pub fn language_label(tag: &str) -> String {
     if tag.is_empty() {
-        return "Any language".to_owned();
+        return zn_i18n::t(zn_i18n::MsgId::StateReadAloudAnyLang).to_string();
     }
     let mut parts = tag.split('-');
     let code = parts.next().unwrap_or("");
@@ -423,7 +423,7 @@ impl AppState {
     /// The name of the voice that will be used, for Settings and the reader's bar.
     pub fn read_aloud_voice_label(&self) -> String {
         let Some(id) = self.read_aloud_voice() else {
-            return "No voice yet".to_owned();
+            return zn_i18n::t(zn_i18n::MsgId::StateReadAloudNoVoiceYet).to_string();
         };
         if let Some(v) = self.read_aloud_voices.find(&id) {
             return voice_label(v);

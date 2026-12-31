@@ -11,10 +11,11 @@ use gpui::{
     UniformListScrollHandle, Window, div, px, uniform_list,
 };
 use serde::Deserialize;
+use zn_i18n::MsgId;
 use zn_ui_state::AppState;
 use zn_ui_theme::{
     ButtonVariant, TextInputEvent, ThemeTokens, WhenExt, ZnTextInput, button, divider,
-    format_number, hot_call, icon, icon_button, with_alpha,
+    format_number, hot_call, icon, icon_button, tr, tr_args, with_alpha,
 };
 
 use crate::controls::{BadgeTone, setting_row, setting_row_block, status_badge};
@@ -25,54 +26,79 @@ const ZINC_REPO_URL: &str = "https://github.com/ABorakati/zinc";
 const RUST_CRATES_JSON: &str = include_str!("../../../assets/third-party/rust-crates.json");
 const LICENSE_SUMMARY_TOP_N: usize = 5;
 
+enum BundledText {
+    Static(&'static str),
+    Msg(MsgId),
+}
+
+impl BundledText {
+    fn resolve(&self) -> SharedString {
+        match self {
+            Self::Static(s) => SharedString::new_static(s),
+            Self::Msg(id) => tr(*id),
+        }
+    }
+
+    #[cfg(test)]
+    fn trim(&self) -> String {
+        self.resolve().trim().to_owned()
+    }
+}
+
+impl std::fmt::Display for BundledText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.resolve().as_ref())
+    }
+}
+
 struct BundledComponent {
-    name: &'static str,
-    purpose: &'static str,
-    license: &'static str,
+    name: BundledText,
+    purpose: BundledText,
+    license: BundledText,
     url: &'static str,
 }
 
 const BUNDLED_COMPONENTS: &[BundledComponent] = &[
     BundledComponent {
-        name: "citeproc-rs (Zinc's fork)",
-        purpose: "Fast built-in citation and bibliography formatter.",
-        license: "MPL-2.0",
+        name: BundledText::Static("citeproc-rs (Zinc's fork)"),
+        purpose: BundledText::Msg(MsgId::SettingsAboutCiteprocPurpose),
+        license: BundledText::Static("MPL-2.0"),
         url: "https://github.com/ABorakati/citeproc-rs",
     },
     BundledComponent {
-        name: "CSL 1.0.2 citation styles",
-        purpose: "39 unmodified citation styles from the Citation Style Language styles repository.",
-        license: "CC-BY-SA 3.0",
+        name: BundledText::Msg(MsgId::SettingsAboutCslStylesName),
+        purpose: BundledText::Msg(MsgId::SettingsAboutCslStylesPurpose),
+        license: BundledText::Static("CC-BY-SA 3.0"),
         url: "https://github.com/citation-style-language/styles",
     },
     BundledComponent {
-        name: "GPUI",
-        purpose: "Hardware-accelerated interface framework from Zed.",
-        license: "Apache-2.0",
+        name: BundledText::Static("GPUI"),
+        purpose: BundledText::Msg(MsgId::SettingsAboutGpuiPurpose),
+        license: BundledText::Static("Apache-2.0"),
         url: "https://github.com/zed-industries/zed",
     },
     BundledComponent {
-        name: "SQLite & sqlite-wasm",
-        purpose: "Local library database, plus sqlite-wasm in the browser edition.",
-        license: "Public domain",
+        name: BundledText::Static("SQLite & sqlite-wasm"),
+        purpose: BundledText::Msg(MsgId::SettingsAboutSqlitePurpose),
+        license: BundledText::Msg(MsgId::SettingsAboutPublicDomain),
         url: "https://sqlite.org",
     },
     BundledComponent {
-        name: "Bundled fonts",
-        purpose: "Inter, IBM Plex Sans, Source Sans 3, Source Serif 4, Literata, Manrope, Noto Sans Arabic, and Noto Sans Hebrew.",
-        license: "SIL OFL 1.1",
+        name: BundledText::Msg(MsgId::SettingsAboutBundledFonts),
+        purpose: BundledText::Static("Inter, IBM Plex Sans, Source Sans 3, Source Serif 4, Literata, Manrope, Noto Sans Arabic, and Noto Sans Hebrew."),
+        license: BundledText::Static("SIL OFL 1.1"),
         url: "https://scripts.sil.org/OFL",
     },
     BundledComponent {
-        name: "Lucide icons",
-        purpose: "Interface icons.",
-        license: "ISC",
+        name: BundledText::Static("Lucide icons"),
+        purpose: BundledText::Msg(MsgId::SettingsAboutIconsPurpose),
+        license: BundledText::Static("ISC"),
         url: "https://lucide.dev",
     },
     BundledComponent {
-        name: "Academicons",
-        purpose: "DOI icon.",
-        license: "SIL OFL 1.1",
+        name: BundledText::Static("Academicons"),
+        purpose: BundledText::Msg(MsgId::SettingsAboutDoiIconPurpose),
+        license: BundledText::Static("SIL OFL 1.1"),
         url: "https://github.com/jpswalsh/academicons",
     },
     BundledComponent {
@@ -148,17 +174,18 @@ pub(crate) fn format_license_summary(counts: &[(String, usize)], top_n: usize) -
         .collect();
     let rest: usize = counts.iter().skip(top_n).map(|(_, n)| *n).sum();
     if rest > 0 {
-        parts.push(format!("Other: {}", format_number(rest as i64)));
+        let rest_str = format_number(rest as i64);
+        parts.push(
+            tr_args(MsgId::SettingsAboutOtherCount, &[("count", rest_str.as_str())]).to_string(),
+        );
     }
     parts.join(" · ")
 }
 
-fn license_summary_line() -> &'static str {
-    static SUMMARY: OnceLock<String> = OnceLock::new();
-    SUMMARY.get_or_init(|| {
-        let counts = license_counts(rust_crates());
-        format_license_summary(&counts, LICENSE_SUMMARY_TOP_N)
-    })
+fn license_summary_line() -> String {
+    static COUNTS: OnceLock<Vec<(String, usize)>> = OnceLock::new();
+    let counts = COUNTS.get_or_init(|| license_counts(rust_crates()));
+    format_license_summary(counts, LICENSE_SUMMARY_TOP_N)
 }
 
 fn open_url_safely(url: &str, cx: &mut App) {
@@ -177,8 +204,7 @@ pub(crate) struct AboutSection {
 impl AboutSection {
     pub(crate) fn new(cx: &mut Context<SettingsView>) -> Self {
         let filter_input = cx.new(|cx| {
-            ZnTextInput::new(
-                "Filter by library name or licence (e.g. serde, MIT, Apache)",
+            ZnTextInput::new(zn_ui_theme::tr(zn_i18n::MsgId::SettingsAboutFilterPh),
                 cx,
             )
             .with_transparent_bg()
@@ -232,8 +258,8 @@ impl AboutSection {
             "about.bundled" => self.render_bundled_row(meta, last, theme),
             "about.crates" => self.render_crates_row(meta, last, theme, cx),
             _ => setting_row(
-                meta.label,
-                meta.description,
+                crate::sections::localized_setting_label(meta).as_ref(),
+                crate::sections::localized_setting_description(meta).as_deref(),
                 last,
                 div().into_any_element(),
                 theme,
@@ -264,7 +290,7 @@ impl AboutSection {
             .child(
                 button(
                     "settings-about-whats-new",
-                    "What's New",
+                    zn_ui_theme::tr(zn_i18n::MsgId::SettingsAboutWhatsNew),
                     Some("sparkles"),
                     ButtonVariant::Outline,
                     28.,
@@ -289,7 +315,7 @@ impl AboutSection {
                 }),
             )
             .into_any_element();
-        setting_row(meta.label, meta.description, last, ctrl, theme)
+        setting_row(crate::sections::localized_setting_label(meta).as_ref(), crate::sections::localized_setting_description(meta).as_deref(), last, ctrl, theme)
     }
 
     fn render_bundled_row(
@@ -338,13 +364,13 @@ impl AboutSection {
                                 .text_size(px(12.5 * theme.scale))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.foreground)
-                                .child(item.name),
+                                .child(item.name.resolve()),
                         )
                         .child(
                             div()
                                 .text_size(px(11.5 * theme.scale))
                                 .text_color(theme.muted_foreground)
-                                .child(item.purpose),
+                                .child(item.purpose.resolve()),
                         ),
                 )
                 .child(
@@ -354,7 +380,7 @@ impl AboutSection {
                         .flex_none()
                         .items_center()
                         .gap(px(6.))
-                        .child(status_badge(item.license, BadgeTone::Muted, theme))
+                        .child(status_badge(item.license.resolve(), BadgeTone::Muted, theme))
                         .child(icon("external-link", 12., theme.muted_foreground)),
                 );
 
@@ -365,8 +391,8 @@ impl AboutSection {
         }
 
         setting_row_block(
-            meta.label,
-            meta.description,
+            crate::sections::localized_setting_label(meta).as_ref(),
+            crate::sections::localized_setting_description(meta).as_deref(),
             last,
             list.into_any_element(),
             theme,
@@ -421,13 +447,15 @@ impl AboutSection {
         }
 
         let count_label = if has_query {
-            format!(
-                "{} of {} libraries",
-                format_number(matched_count as i64),
-                format_number(total_count as i64),
+            let shown_s = format_number(matched_count as i64);
+            let total_s = format_number(total_count as i64);
+            tr_args(
+                MsgId::SettingsAboutLibrariesOf,
+                &[("shown", shown_s.as_str()), ("total", total_s.as_str())],
             )
         } else {
-            format!("{} libraries", format_number(total_count as i64))
+            let total_s = format_number(total_count as i64);
+            tr_args(MsgId::SettingsAboutLibrariesCount, &[("count", total_s.as_str())])
         };
 
         let top_bar = div()
@@ -447,10 +475,14 @@ impl AboutSection {
                     .child(count_label),
             );
 
+        let summary_text = license_summary_line();
         let summary_line = div()
             .text_size(px(11.5 * theme.scale))
             .text_color(theme.muted_foreground)
-            .child(format!("Top licences: {}", license_summary_line()));
+            .child(tr_args(
+                MsgId::SettingsAboutTopLicences,
+                &[("summary", summary_text.as_str())],
+            ));
 
         let list_panel = if filtered.is_empty() {
             div()
@@ -470,7 +502,7 @@ impl AboutSection {
                     div()
                         .text_size(px(12.5 * theme.scale))
                         .text_color(theme.muted_foreground)
-                        .child("No Rust libraries match your filter."),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsAboutNoCratesMatch)),
                 )
         } else {
             let row_h = 30.0 * theme.scale;
@@ -589,7 +621,7 @@ impl AboutSection {
             .child(list_panel)
             .into_any_element();
 
-        setting_row_block(meta.label, meta.description, last, body, theme)
+        setting_row_block(crate::sections::localized_setting_label(meta).as_ref(), crate::sections::localized_setting_description(meta).as_deref(), last, body, theme)
     }
 }
 

@@ -17,9 +17,12 @@ use gpui::{
     div, px, ClickEvent, Context, FontWeight, IntoElement, MouseButton, ParentElement, Styled,
     Window,
 };
+use zn_i18n::{Arg, MsgId};
 use zn_plugin_sup::RiskTier;
 use zn_ui_state::PluginInstallPlan;
-use zn_ui_theme::{button, icon, toggle_switch, ButtonVariant, ThemeTokens};
+use zn_ui_theme::{
+    ButtonVariant, LogicalStyled, ThemeTokens, button, icon, tf, toggle_switch, tr,
+};
 
 /// What the prompt shows and what the user ticked, kept while it is open.
 #[derive(Debug, Clone, PartialEq)]
@@ -83,30 +86,34 @@ impl PluginInstallPrompt {
     }
 
     /// The button that finishes the prompt: Install, Update, Downgrade, Reinstall or Allow.
-    pub fn verb(&self) -> &'static str {
+    pub fn verb(&self) -> gpui::SharedString {
         if self.review_only {
-            return "Allow";
+            return tr(MsgId::CommonAllow);
         }
         match self.plan.action {
-            zn_plugin_sup::InstallAction::Install => "Install",
-            zn_plugin_sup::InstallAction::Upgrade => "Update",
-            zn_plugin_sup::InstallAction::Downgrade => "Downgrade",
-            zn_plugin_sup::InstallAction::Reinstall => "Reinstall",
+            zn_plugin_sup::InstallAction::Install => tr(MsgId::CommonInstall),
+            zn_plugin_sup::InstallAction::Upgrade => tr(MsgId::CommonUpdate),
+            zn_plugin_sup::InstallAction::Downgrade => tr(MsgId::CommonDowngrade),
+            zn_plugin_sup::InstallAction::Reinstall => tr(MsgId::CommonReinstall),
         }
     }
 
     /// `{name} {previous} → {version} by {author}`, as the prompt shows it.
     pub fn heading(&self) -> String {
-        let mut text = match &self.plan.previous_version {
+        let base = match &self.plan.previous_version {
             Some(prev) => format!("{} {prev} → {}", self.plan.name, self.plan.version),
             None => format!("{} {}", self.plan.name, self.plan.version),
         };
         if let Some(author) = self.plan.author.as_deref().map(str::trim) {
             if !author.is_empty() {
-                text.push_str(&format!(" by {author}"));
+                return zn_ui_theme::tf(
+                    MsgId::PluginPermByAuthor,
+                    &[("name", Arg::Text(&base)), ("author", Arg::Text(author))],
+                )
+                .to_string();
             }
         }
-        text
+        base
     }
 
     /// Whether the prompt lists any permission at all.
@@ -116,11 +123,11 @@ impl PluginInstallPrompt {
 
     /// What the prompt says no permission is needed: an update that adds nothing, or a package that
     /// asks for nothing.
-    pub fn empty_permissions_text(&self) -> &'static str {
+    pub fn empty_permissions_text(&self) -> gpui::SharedString {
         if self.plan.previous_version.is_some() {
-            "It asks for no new permissions."
+            tr(MsgId::PluginNoNewPermissions)
         } else {
-            "It asks for no permissions."
+            tr(MsgId::PluginNoPermissions)
         }
     }
 }
@@ -130,58 +137,84 @@ impl PluginInstallPrompt {
 pub fn permission_label(id: &str) -> String {
     if let Some(host) = id.strip_prefix(zn_plugin_sup::NET_PREFIX) {
         return match host {
-            "*" => "Connect to any website".to_owned(),
-            host => format!("Connect to {host}"),
+            "*" => tr(MsgId::PluginPermNetAny).to_string(),
+            host => tf(MsgId::PluginPermNetHost, &[("host", Arg::Ltr(host))]).to_string(),
         };
     }
-    capability_label(id).unwrap_or(id).to_owned()
+    capability_label_localized(id).unwrap_or_else(|| id.to_owned())
+}
+
+fn capability_label_localized(id: &str) -> Option<String> {
+    let msg = match id {
+        "library.read" => Some(MsgId::PluginPermLibraryRead),
+        "library.write" => Some(MsgId::PluginPermLibraryWrite),
+        "library.trash" => Some(MsgId::PluginPermLibraryTrash),
+        "library.erase" => Some(MsgId::PluginPermLibraryErase),
+        "library.files.read" | "attachments.read" => Some(MsgId::PluginPermFilesRead),
+        "library.files.write" => Some(MsgId::PluginPermFilesWrite),
+        "library.files.paths" => Some(MsgId::PluginPermFilesPaths),
+        "library.files.open" => Some(MsgId::PluginPermFilesOpen),
+        "clipboard.read" => Some(MsgId::PluginPermClipboardRead),
+        "clipboard.write" => Some(MsgId::PluginPermClipboardWrite),
+        "shell.open-url" | "shell.open" => Some(MsgId::PluginPermShellOpenUrl),
+        "shell.open-file" => Some(MsgId::PluginPermShellOpenFile),
+        "shell.reveal" => Some(MsgId::PluginPermShellReveal),
+        "ui.webview" => Some(MsgId::PluginPermWebview),
+        "mcp.expose" => Some(MsgId::PluginPermMcpExpose),
+        _ => None,
+    };
+    if let Some(m) = msg {
+        return Some(tr(m).to_string());
+    }
+    capability_label(id)
 }
 
 /// What a capability lets a plugin do: the ids of `plugin-api/manifest.schema.json` and the
 /// extra names the host accepts for some of them.
-fn capability_label(id: &str) -> Option<&'static str> {
-    Some(match id {
-        "library.read" => "Read your library",
+fn capability_label(id: &str) -> Option<String> {
+    let msg = match id {
+        "library.read" => MsgId::PluginCapLibraryRead,
         // The host also lets this one delete for good.
-        "library.write" => "Add, change and delete items in your library",
-        "library.trash" => "Move items to the Trash",
-        "library.erase" => "Permanently delete items in your library",
-        "library.files.read" | "attachments.read" => "Read your attached files",
-        "library.files.write" => "Change or replace your attached files",
-        "library.files.paths" => "See where your files are stored on this computer",
-        "library.files.open" => "Open your attached files in other apps",
-        "library.fulltext.read" | "fulltext.read" => "Read the text of your documents",
-        "library.fulltext.write" => "Change the searchable text of your documents",
-        "library.cite" | "cite.format" => "Create citations and bibliographies",
-        "library.cite.styles" => "Use your citation styles",
-        "library.translate" | "translate.run" => "Turn web pages and files into library items",
-        "library.sync" => "Start syncing your library",
-        "clipboard.read" => "Read what you have copied",
-        "clipboard.write" => "Copy text to your clipboard",
-        "shell.open-url" | "shell.open" => "Open web links",
-        "shell.open-file" => "Open files on your computer",
-        "shell.reveal" => "Show files in their folder",
-        "plugins.read" => "See which plugins you have installed",
-        "prefs.app-read" => "Read your Zinc settings",
-        "secrets.use" => "Save passwords and keys for the services it uses",
-        "ui.webview" => "Show web pages inside Zinc",
-        "ui.windows" => "Open its own windows",
-        "ui.theme" => "Use Zinc's colors and theme",
-        "ui.drop" => "Receive files you drop onto Zinc",
-        "ui.navigate" => "Change what Zinc is showing, such as the selected item",
-        "reader.read" => "See what you are reading",
-        "reader.control" => "Turn pages and move around in the reader",
-        "reader.ui" => "Add buttons and panels to the reader",
-        "reader.themes" => "Add color themes to the reader",
-        "annotations.read" => "Read your highlights and comments on documents",
-        "annotations.write" => "Add and change highlights and comments on documents",
-        "note-editor.read" => "Read the note you are editing",
-        "note-editor.write" => "Change the note you are editing",
-        "note-editor.control" => "Move the cursor and selection in the note editor",
-        "note-editor.ui" => "Add buttons to the note editor",
-        "mcp.expose" => "Offer its tools to AI assistants",
+        "library.write" => MsgId::PluginCapLibraryWrite,
+        "library.trash" => MsgId::PluginCapLibraryTrash,
+        "library.erase" => MsgId::PluginCapLibraryErase,
+        "library.files.read" | "attachments.read" => MsgId::PluginCapFilesRead,
+        "library.files.write" => MsgId::PluginCapFilesWrite,
+        "library.files.paths" => MsgId::PluginCapFilesPaths,
+        "library.files.open" => MsgId::PluginCapFilesOpen,
+        "library.fulltext.read" | "fulltext.read" => MsgId::PluginCapFulltextRead,
+        "library.fulltext.write" => MsgId::PluginCapFulltextWrite,
+        "library.cite" | "cite.format" => MsgId::PluginCapCite,
+        "library.cite.styles" => MsgId::PluginCapCiteStyles,
+        "library.translate" | "translate.run" => MsgId::PluginCapTranslate,
+        "library.sync" => MsgId::PluginCapSync,
+        "clipboard.read" => MsgId::PluginCapClipboardRead,
+        "clipboard.write" => MsgId::PluginCapClipboardWrite,
+        "shell.open-url" | "shell.open" => MsgId::PluginCapShellOpenUrl,
+        "shell.open-file" => MsgId::PluginCapShellOpenFile,
+        "shell.reveal" => MsgId::PluginCapShellReveal,
+        "plugins.read" => MsgId::PluginCapPluginsRead,
+        "prefs.app-read" => MsgId::PluginCapPrefsRead,
+        "secrets.use" => MsgId::PluginCapSecretsUse,
+        "ui.webview" => MsgId::PluginCapUiWebview,
+        "ui.windows" => MsgId::PluginCapUiWindows,
+        "ui.theme" => MsgId::PluginCapUiTheme,
+        "ui.drop" => MsgId::PluginCapUiDrop,
+        "ui.navigate" => MsgId::PluginCapUiNavigate,
+        "reader.read" => MsgId::PluginCapReaderRead,
+        "reader.control" => MsgId::PluginCapReaderControl,
+        "reader.ui" => MsgId::PluginCapReaderUi,
+        "reader.themes" => MsgId::PluginCapReaderThemes,
+        "annotations.read" => MsgId::PluginCapAnnotRead,
+        "annotations.write" => MsgId::PluginCapAnnotWrite,
+        "note-editor.read" => MsgId::PluginCapNoteRead,
+        "note-editor.write" => MsgId::PluginCapNoteWrite,
+        "note-editor.control" => MsgId::PluginCapNoteControl,
+        "note-editor.ui" => MsgId::PluginCapNoteUi,
+        "mcp.expose" => MsgId::PluginCapMcpExpose,
         _ => return None,
-    })
+    };
+    Some(tr(msg).to_string())
 }
 
 /// The plain text of a manifest permission reason. A reason without a space is a Fluent id, which
@@ -194,12 +227,12 @@ pub fn reason_text(reason: Option<&str>) -> Option<String> {
 }
 
 /// The heading of a risk group.
-pub fn tier_label(tier: RiskTier) -> &'static str {
+pub fn tier_label(tier: RiskTier) -> gpui::SharedString {
     match tier {
-        RiskTier::None => "No risk",
-        RiskTier::Low => "Low risk",
-        RiskTier::Medium => "Medium risk",
-        RiskTier::High => "High risk",
+        RiskTier::None => tr(MsgId::PluginRiskNone),
+        RiskTier::Low => tr(MsgId::PluginRiskLow),
+        RiskTier::Medium => tr(MsgId::PluginRiskMedium),
+        RiskTier::High => tr(MsgId::PluginRiskHigh),
     }
 }
 
@@ -261,9 +294,9 @@ impl OverlayHostView {
                     .text_size(px(13. * theme.scale))
                     .text_color(theme.popover_foreground)
                     .child(if plan.previous_version.is_some() {
-                        "The new version asks for:"
+                        tr(MsgId::PluginPermNewVersionAsks)
                     } else {
-                        "It asks for:"
+                        tr(MsgId::PluginPermItAsks)
                     }),
             );
             for (group_index, group) in plan.groups.iter().enumerate() {
@@ -311,9 +344,28 @@ impl OverlayHostView {
                         .p(px(8.))
                         .child(
                             div()
-                                .text_size(px(13. * theme.scale))
-                                .text_color(theme.popover_foreground)
-                                .child(permission_label(&item.id)),
+                                .flex()
+                                .flex_row_dir(theme.dir)
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .text_size(px(13. * theme.scale))
+                                        .text_color(theme.popover_foreground)
+                                        .text_start(theme.dir)
+                                        .child(permission_label(&item.id)),
+                                )
+                                // Immutable literal capability id so no language pack can disguise
+                                // what permission is being granted.
+                                .child(
+                                    div()
+                                        .font_family(theme.font_mono.clone())
+                                        .text_size(px(10.5 * theme.scale))
+                                        .text_color(theme.muted_foreground)
+                                        .whitespace_nowrap()
+                                        .child(item.id.clone()),
+                                ),
                         );
                     if let Some(reason) = reason_text(item.reason.as_deref()) {
                         row = row.child(
@@ -351,7 +403,7 @@ impl OverlayHostView {
                             div()
                                 .text_size(px(11.5 * theme.scale))
                                 .text_color(theme.muted_foreground)
-                                .child("Asked for later, only if it is needed."),
+                                .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromePluginAskedLater)),
                         );
                     }
                     group_box = group_box.child(row);
@@ -362,10 +414,7 @@ impl OverlayHostView {
                 div()
                     .text_size(px(11.5 * theme.scale))
                     .text_color(theme.muted_foreground)
-                    .child(
-                        "A permission you leave unticked is refused: the features that need it \
-                         will not work.",
-                    ),
+                    .child(tr(MsgId::ChromePluginUntickedRefused)),
             );
         }
 
@@ -379,7 +428,7 @@ impl OverlayHostView {
                 .child(
                     button(
                         "plugin-install-cancel",
-                        "Cancel",
+                        tr(MsgId::SecurityCancel),
                         None,
                         ButtonVariant::Outline,
                         30.,
@@ -418,7 +467,7 @@ impl OverlayHostView {
                                 };
                                 if let Err(err) = result {
                                     st.toast(
-                                        "Could not finish the plugin setup",
+                                        tr(MsgId::PluginPermSetupErr),
                                         Some(err),
                                         zn_ui_state::ToastKind::Error,
                                         cx,

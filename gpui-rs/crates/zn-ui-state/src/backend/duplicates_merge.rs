@@ -476,7 +476,7 @@ impl AppState {
             }
             Err(err) => {
                 self.toast(
-                    "Could not open these items",
+                    zn_i18n::t(zn_i18n::MsgId::ToastOpenTheseItemsErr).to_string(),
                     Some(core_error_message(&err)),
                     ToastKind::Error,
                     cx,
@@ -537,7 +537,7 @@ impl AppState {
                 self.duplicate_merge = None;
                 self.refresh_duplicates_async(cx);
                 self.toast(
-                    "Marked items as not duplicates",
+                    zn_i18n::t(zn_i18n::MsgId::ToastMarkedNotDuplicates).to_string(),
                     None,
                     ToastKind::Success,
                     cx,
@@ -545,7 +545,7 @@ impl AppState {
             }
             Err(err) => {
                 self.toast(
-                    "Could not mark as not duplicates",
+                    zn_i18n::t(zn_i18n::MsgId::ToastMarkNotDuplicatesErr).to_string(),
                     Some(err.to_string()),
                     ToastKind::Error,
                     cx,
@@ -610,7 +610,7 @@ impl AppState {
                     }
                 }
                 self.toast(
-                    format!("Merged {count} duplicate items"),
+                    zn_i18n::tf(zn_i18n::MsgId::ToastMergedDuplicateItems, &[("count", zn_i18n::Arg::Int(count as i64))]),
                     None,
                     ToastKind::Success,
                     cx,
@@ -618,7 +618,7 @@ impl AppState {
             }
             Err(err) => {
                 self.toast(
-                    "Could not merge items",
+                    zn_i18n::t(zn_i18n::MsgId::ToastMergeItemsErr).to_string(),
                     Some(err.to_string()),
                     ToastKind::Error,
                     cx,

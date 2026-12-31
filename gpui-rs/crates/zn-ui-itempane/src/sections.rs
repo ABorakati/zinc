@@ -7,6 +7,7 @@ use gpui::{
 };
 use serde_json::Value;
 use zn_db::db::tags::TagCount;
+use zn_i18n::{Arg, MsgId};
 use zn_ui_state::backend::item_fields::{
     CreatorSuggestion, FieldValueSuggestion, is_autosuggest_field,
 };
@@ -22,9 +23,9 @@ use zn_ui_theme::bidi::{
     Dir, auto_bidi, bidi_isolate, field_direction, is_rtl, safe_truncate_chars,
 };
 use zn_ui_theme::{
-    ThemeTokens, collection_folder_color, count_badge, glow_layer_rounded, icon,
-    icon_button, item_type_icon, item_type_label, parse_hex_color, scroll_thumb_overlay,
-    with_alpha,
+    DirExt, LogicalStyled, ThemeTokens, collection_folder_color, count_badge, glow_layer_rounded,
+    icon, icon_button, item_type_icon, item_type_label, parse_hex_color, scroll_thumb_overlay, tf,
+    tr, with_alpha,
 };
 
 use crate::note_session::extract_annotation_backlinks;
@@ -67,7 +68,7 @@ fn render_section_frame(
         .filter(|_| view.only_section.is_none() && view.state.read(cx).layout_editing);
     let collapsed = view.state.read(cx).collapsed_itempane_sections.contains(id);
     let chevron = if collapsed {
-        "chevron-right"
+        theme.dir.directional_icon("chevron-right")
     } else {
         "chevron-down"
     };
@@ -82,7 +83,7 @@ fn render_section_frame(
         .id(SharedString::from(format!("ip-sec-head-{id}")))
         .debug_selector(move || format!("ip-sec-head-{id}"))
         .relative()
-        .flex()
+        .flex_row_dir(theme.dir)
         .flex_none()
         .h(px(36.))
         .w_full()
@@ -115,7 +116,7 @@ fn render_section_frame(
         .child(
             div()
                 .id(SharedString::from(format!("ip-sec-toggle-{id}")))
-                .flex()
+                .flex_row_dir(theme.dir)
                 .flex_1()
                 .min_w_0()
                 .h_full()
@@ -238,7 +239,7 @@ pub fn render_section_end_drop_zone(theme: &ThemeTokens, cx: &mut Context<ItemPa
                 this.drop_section_before(payload.section, None, cx);
             },
         ))
-        .child("Drop here to place a section last")
+        .child(tr(MsgId::ItemPaneDropSectionLast))
 }
 
 /// What follows the pointer while a section is dragged.
@@ -357,23 +358,28 @@ fn section_move_controls(
                 let order = this.state.read(cx).item_pane_sections();
                 let pos = order.iter().position(|s| *s == sec);
                 let items = vec![
-                    menu_item("Move up", Some("arrow-up"), SectionMove::Up, pos == Some(0)),
                     menu_item(
-                        "Move down",
+                        tr(MsgId::ItemPaneMoveUp).as_ref(),
+                        Some("arrow-up"),
+                        SectionMove::Up,
+                        pos == Some(0),
+                    ),
+                    menu_item(
+                        tr(MsgId::ItemPaneMoveDown).as_ref(),
                         Some("arrow-down"),
                         SectionMove::Down,
                         pos.is_none_or(|p| p + 1 >= order.len()),
                     ),
                     PopupMenuItem::Separator,
-                    PopupMenuItem::Heading("Show in its own panel".to_owned()),
+                    PopupMenuItem::Heading(tr(MsgId::ItemPaneShowInOwnPanel).to_string()),
                     menu_item(
-                        "Below the item list",
+                        tr(MsgId::ItemPaneMoveBelowList).as_ref(),
                         Some("panel-bottom"),
                         SectionMove::To(SectionDestination::BelowItemList),
                         false,
                     ),
                     menu_item(
-                        "In a new column on the right",
+                        tr(MsgId::ItemPaneMoveNewCol).as_ref(),
                         Some("panel-right"),
                         SectionMove::To(SectionDestination::OwnColumn),
                         false,
@@ -389,13 +395,14 @@ fn section_move_controls(
 fn render_small_action_btn(
     id: impl Into<ElementId>,
     icon_name: &str,
-    label: &str,
+    label: impl Into<SharedString>,
     theme: &ThemeTokens,
 ) -> Stateful<Div> {
     let hover_bg = theme.accent;
+    let label = label.into();
     div()
         .id(id)
-        .flex()
+        .flex_row_dir(theme.dir)
         .flex_none()
         .h(px(theme.fixed_height(24.)))
         .items_center()
@@ -412,17 +419,17 @@ fn render_small_action_btn(
                 .text_size(px(11.5 * theme.scale))
                 .text_color(theme.foreground)
                 .whitespace_nowrap()
-                .child(label.to_owned()),
+                .child(label),
         )
 }
 
-fn render_empty_hint(text: &str, theme: &ThemeTokens) -> Div {
+fn render_empty_hint(text: impl Into<SharedString>, theme: &ThemeTokens) -> Div {
     div()
         .px(px(6.))
         .py(px(4.))
         .text_size(px(12. * theme.scale))
         .text_color(theme.muted_foreground)
-        .child(text.to_owned())
+        .child(text.into())
 }
 
 /// Space left and right of the content, the same in the top part of the pane and in the sections below.
@@ -516,7 +523,7 @@ fn render_meta_row(
     theme: &ThemeTokens,
 ) -> Div {
     div()
-        .flex()
+        .flex_row_dir(theme.dir)
         .items_start()
         .gap_x(px(12.))
         .py(px(2.))
@@ -524,7 +531,7 @@ fn render_meta_row(
         .child(
             div()
                 .w(px(theme.fixed_height(META_LABEL_W)))
-                .flex()
+                .flex_row_dir(theme.dir)
                 .flex_none()
                 .items_center()
                 .gap(px(5.))
@@ -538,6 +545,7 @@ fn render_meta_row(
                         .min_w_0()
                         .overflow_hidden()
                         .whitespace_nowrap()
+                        .text_start(theme.dir)
                         .text_size(px(12. * theme.scale))
                         .text_color(theme.muted_foreground)
                         .child(label.to_owned()),
@@ -639,7 +647,7 @@ fn creator_role_pill(
 fn creator_name_cell(
     id: SharedString,
     text: &str,
-    placeholder: &'static str,
+    placeholder: impl Into<SharedString>,
     field_id: String,
     focus_first_name: bool,
     item_lang: Option<&str>,
@@ -649,7 +657,7 @@ fn creator_name_cell(
     let empty = text.is_empty();
     let rtl = !empty && field_direction("creator", None, item_lang).resolve(text) == Dir::Rtl;
     let shown: String = if empty {
-        placeholder.to_owned()
+        placeholder.into().to_string()
     } else if rtl {
         bidi_isolate(text, Dir::Rtl)
     } else {
@@ -908,7 +916,7 @@ fn creator_fields_row(
             .child(creator_name_cell(
                 SharedString::from(format!("ip-creator-name-{n}")),
                 last,
-                "Last name",
+                tr(MsgId::ItemPanePlaceholderLastName),
                 field_id.to_owned(),
                 false,
                 item_lang,
@@ -918,7 +926,7 @@ fn creator_fields_row(
             .child(creator_name_cell(
                 SharedString::from(format!("ip-creator-first-{n}")),
                 first,
-                "First name",
+                tr(MsgId::ItemPanePlaceholderFirstName),
                 field_id.to_owned(),
                 true,
                 item_lang,
@@ -929,7 +937,7 @@ fn creator_fields_row(
         fields = fields.child(creator_name_cell(
             SharedString::from(format!("ip-creator-name-{n}")),
             last,
-            "Name",
+            tr(MsgId::ItemPanePlaceholderName),
             field_id.to_owned(),
             false,
             item_lang,
@@ -950,9 +958,9 @@ fn creator_fields_row(
             theme,
         )
         .tooltip(crate::header::text_tooltip(if two_field {
-            "Use a single name field"
+            tr(MsgId::ItemPaneCreatorSingle)
         } else {
-            "Use first and last name fields"
+            tr(MsgId::ItemPaneCreatorSplit)
         }))
         .on_click(cx.listener(move |this, _ev, _window, cx| {
             cx.stop_propagation();
@@ -972,7 +980,7 @@ fn creator_fields_row(
                 false,
                 theme,
             )
-            .tooltip(crate::header::text_tooltip("Remove creator"))
+            .tooltip(crate::header::text_tooltip(tr(MsgId::ItemPaneRemoveCreator)))
             .on_click(cx.listener(move |this, _ev, _window, cx| {
                 cx.stop_propagation();
                 this.remove_creator(&key_rm, i, cx);
@@ -1078,7 +1086,7 @@ fn date_hint_line(hint: String, theme: &ThemeTokens) -> Div {
 fn render_external_chip(
     id: SharedString,
     debug_id: &'static str,
-    label: &'static str,
+    label: impl Into<SharedString>,
     url: String,
     theme: &ThemeTokens,
     cx: &mut Context<ItemPaneView>,
@@ -1111,7 +1119,7 @@ fn render_external_chip(
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.foreground)
                 .whitespace_nowrap()
-                .child(label),
+                .child(label.into()),
         )
 }
 
@@ -1289,7 +1297,7 @@ fn render_info_field_row(
                 row = row.child(render_external_chip(
                     SharedString::from(chip_id),
                     "itempane-view-pubmed",
-                    "View on PubMed",
+                    tr(MsgId::ItemPaneViewPubMed),
                     url,
                     theme,
                     cx,
@@ -1304,7 +1312,7 @@ fn render_info_field_row(
                 row = row.child(render_external_chip(
                     SharedString::from(chip_id),
                     "itempane-view-pmc",
-                    "View on PMC",
+                    tr(MsgId::ItemPaneViewPmc),
                     url,
                     theme,
                     cx,
@@ -1382,10 +1390,12 @@ fn render_type_change_warning(
                         .min_w_0()
                         .text_size(px(12. * theme.scale))
                         .text_color(theme.warning_foreground)
-                        .child(format!(
-                            "Changing to {} will remove these fields: {}.",
-                            plan.to_label,
-                            plan.lost.join(", ")
+                        .child(tf(
+                            MsgId::ItemPaneTypeChangeWarn,
+                            &[
+                                ("item_type", Arg::Text(&plan.to_label)),
+                                ("fields", Arg::Text(&plan.lost.join(", "))),
+                            ],
                         )),
                 ),
         )
@@ -1395,7 +1405,7 @@ fn render_type_change_warning(
                 .justify_end()
                 .gap(px(6.))
                 .child(
-                    render_small_action_btn("ip-type-change-cancel", "x", "Cancel", theme)
+                    render_small_action_btn("ip-type-change-cancel", "x", tr(MsgId::CommonCancel), theme)
                         .on_click(cx.listener(|this, _ev, _window, cx| {
                             this.cancel_item_type_change(cx);
                         })),
@@ -1419,7 +1429,7 @@ fn render_type_change_warning(
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.primary_foreground)
                                 .whitespace_nowrap()
-                                .child("Change Item Type"),
+                                .child(tr(MsgId::ItemPaneChangeItemType)),
                         ),
                 ),
         )
@@ -1546,11 +1556,11 @@ pub fn render_info_section(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.primary_deep)
                         .whitespace_nowrap()
-                        .child(if n == 1 {
-                            "1 plugin".to_owned()
-                        } else {
-                            format!("{n} plugins")
-                        }),
+                        .child(zn_ui_theme::tr_plural(
+                            MsgId::ItemPanePluginCount,
+                            n as u64,
+                            &[("count", Arg::Int(n as i64))],
+                        )),
                 )
                 .into_any_element(),
         )
@@ -1561,7 +1571,7 @@ pub fn render_info_section(
     render_section_frame(
         view,
         "info",
-        "Info",
+        tr(MsgId::ItemPaneSecInfo).as_ref(),
         "info",
         None,
         true,
@@ -1701,7 +1711,12 @@ pub fn render_info_section(
                     .child(item_type_str)
                     .into_any_element()
             };
-            col = col.child(render_meta_row("Item Type", Some("shapes"), type_value, theme));
+            col = col.child(render_meta_row(
+                tr(MsgId::ItemPaneItemType).as_ref(),
+                Some("shapes"),
+                type_value,
+                theme,
+            ));
             if let Some(pending) = pending_type.as_ref() {
                 col = col.child(render_meta_row(
                     "",
@@ -1751,7 +1766,7 @@ pub fn render_info_section(
                             .group_hover(group.clone(), |s| s.opacity(1.))
                             .cursor_pointer()
                             .hover(move |s| s.bg(hover_bg))
-                            .tooltip(crate::header::text_tooltip("Copy citation key"))
+                            .tooltip(crate::header::text_tooltip(tr(MsgId::ItemPaneCopyCitekeyTip)))
                             .on_click(cx.listener(move |this, _ev, _window, cx| {
                                 this.state.update(cx, |s, cx| {
                                     s.copy_citation_keys(std::slice::from_ref(&ck_copy), cx);
@@ -1780,9 +1795,9 @@ pub fn render_info_section(
                             .cursor_pointer()
                             .hover(move |s| s.bg(hover_bg))
                             .tooltip(crate::header::text_tooltip(if is_citekey_pinned {
-                                "Pinned: keeps this key when the title or authors change. Click to unpin."
+                                tr(MsgId::ItemPaneCitekeyPinnedTip)
                             } else {
-                                "Pin this key so it stays the same when the title or authors change"
+                                tr(MsgId::ItemPaneCitekeyUnpinnedTip)
                             }))
                             .on_click(cx.listener(move |this, _ev, _window, cx| {
                                 this.state.update(cx, |s, cx| s.bbt_toggle_citekey_pin(&menu_key, cx));
@@ -1806,8 +1821,9 @@ pub fn render_info_section(
                 } else {
                     chip_row
                 };
+                let citekey_lbl = tr(MsgId::ItemPaneCitekey);
                 col = col.child(render_meta_row(
-                    "Citekey",
+                    citekey_lbl.as_ref(),
                     Some("key-round"),
                     key_row.into_any_element(),
                     theme,
@@ -1877,7 +1893,7 @@ pub fn render_info_section(
                     .opacity(0.45)
                     .group_hover(row_group.clone(), |s| s.opacity(1.0))
                     .hover(move |s| s.bg(grip_hover))
-                    .tooltip(crate::header::text_tooltip("Drag to reorder"))
+                    .tooltip(crate::header::text_tooltip(tr(MsgId::ItemPaneDragToReorder)))
                     .on_drag(
                         DragCreatorPayload {
                             item_key: item_key.clone(),
@@ -1953,9 +1969,12 @@ pub fn render_info_section(
                 let hidden = total_creators.saturating_sub(limit);
                 let primary = theme.primary;
                 let toggle_label = if hidden > 0 {
-                    format!("Show {hidden} more…")
+                    tf(
+                        MsgId::ItemPaneShowNMore,
+                        &[("count", Arg::Int(hidden as i64))],
+                    )
                 } else {
-                    "Show fewer".to_owned()
+                    tr(MsgId::ItemPaneShowFewer)
                 };
                 col = col.child(render_meta_row(
                     "",
@@ -2029,7 +2048,7 @@ pub fn render_info_section(
                                                 .text_size(px(11. * theme.scale))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(theme.primary_foreground)
-                                                .child("Add"),
+                                                .child(tr(MsgId::CommonAdd)),
                                         ),
                                 )
                                 .child(
@@ -2050,7 +2069,7 @@ pub fn render_info_section(
                                             div()
                                                 .text_size(px(11. * theme.scale))
                                                 .text_color(theme.muted_foreground)
-                                                .child("Cancel"),
+                                                .child(tr(MsgId::CommonCancel)),
                                         ),
                                 ),
                         )
@@ -2058,10 +2077,14 @@ pub fn render_info_section(
                     theme,
                 ));
             } else {
-                let add_label = if total_creators == 0 { "Author" } else { "" };
+                let add_label = if total_creators == 0 {
+                    tr(MsgId::ItemPaneAuthor)
+                } else {
+                    SharedString::from("")
+                };
                 let hover_add = theme.accent;
                 col = col.child(render_meta_row(
-                    add_label,
+                    add_label.as_ref(),
                     None,
                     div()
                         .id("ip-creator-add")
@@ -2084,7 +2107,7 @@ pub fn render_info_section(
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.primary)
                                 .whitespace_nowrap()
-                                .child("Add creator"),
+                                .child(tr(MsgId::ItemPaneAddCreator)),
                         )
                         .into_any_element(),
                     theme,
@@ -2120,7 +2143,7 @@ pub fn render_info_section(
             let date_modified = fmt_timestamp(data_str(detail, "dateModified"));
 
             col = col.child(render_meta_row(
-                "Date Added",
+                tr(MsgId::ItemPaneDateAdded).as_ref(),
                 Some("calendar-plus"),
                 div()
                     .px(px(6.))
@@ -2136,7 +2159,7 @@ pub fn render_info_section(
                 theme,
             ));
             col = col.child(render_meta_row(
-                "Date Modified",
+                tr(MsgId::ItemPaneDateModified).as_ref(),
                 Some("calendar-clock"),
                 div()
                     .px(px(6.))
@@ -2177,7 +2200,7 @@ pub fn render_abstract_section(
     render_section_frame(
         view,
         "abstract",
-        "Abstract",
+        tr(MsgId::ItemPaneSecAbstract).as_ref(),
         "align-left",
         None,
         false,
@@ -2225,7 +2248,7 @@ pub fn render_abstract_section(
                                             .text_size(px(11.5 * theme.scale))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.primary_foreground)
-                                            .child("Save"),
+                                            .child(tr(MsgId::CommonSave)),
                                     ),
                             )
                             .child(
@@ -2246,7 +2269,7 @@ pub fn render_abstract_section(
                                         div()
                                             .text_size(px(11.5 * theme.scale))
                                             .text_color(theme.muted_foreground)
-                                            .child("Cancel"),
+                                            .child(tr(MsgId::CommonCancel)),
                                     ),
                             ),
                     )
@@ -2256,7 +2279,7 @@ pub fn render_abstract_section(
                     field_direction("abstractNote", None, item_lang).resolve(&abstract_text);
                 let abs_rtl = !is_empty && abs_dir == Dir::Rtl;
                 let display = if is_empty {
-                    "Add abstract…".to_owned()
+                    tr(MsgId::ItemPaneAddAbstractPh).to_string()
                 } else if abs_rtl {
                     bidi_isolate(&abstract_text, Dir::Rtl)
                 } else {
@@ -2322,21 +2345,26 @@ pub fn render_notes_section(
     let notes_count = notes.len() as i64;
     let open_note_key = view.open_note_key.clone();
 
-    let add_btn = render_small_action_btn("ip-notes-add-head", "plus", "Add Note", theme)
-        .on_click(cx.listener({
-            let pk = parent_key.clone();
-            move |this, _ev, _window, cx| {
-                this.state.update(cx, |s, cx| {
-                    s.create_child_note(&pk, cx);
-                });
-            }
-        }))
-        .into_any_element();
+    let add_btn = render_small_action_btn(
+        "ip-notes-add-head",
+        "plus",
+        tr(MsgId::ItemPaneAddNote).as_ref(),
+        theme,
+    )
+    .on_click(cx.listener({
+        let pk = parent_key.clone();
+        move |this, _ev, _window, cx| {
+            this.state.update(cx, |s, cx| {
+                s.create_child_note(&pk, cx);
+            });
+        }
+    }))
+    .into_any_element();
 
     render_section_frame(
         view,
         "notes",
-        "Notes",
+        tr(MsgId::ItemPaneSecNotes).as_ref(),
         "sticky-note",
         Some(notes_count),
         false,
@@ -2347,12 +2375,17 @@ pub fn render_notes_section(
             if notes.is_empty() {
                 let pk = parent_key.clone();
                 return div()
-                    .flex()
+                    .flex_row_dir(theme.dir)
                     .items_center()
                     .gap(px(8.))
-                    .child(render_empty_hint("No notes", theme))
+                    .child(render_empty_hint(tr(MsgId::ItemPaneNoNotes).as_ref(), theme))
                     .child(
-                        render_small_action_btn("ip-notes-add-empty", "plus", "Add Note", theme)
+                        render_small_action_btn(
+                            "ip-notes-add-empty",
+                            "plus",
+                            tr(MsgId::ItemPaneAddNote).as_ref(),
+                            theme,
+                        )
                             .on_click(cx.listener(move |this, _ev, _window, cx| {
                                 this.state.update(cx, |s, cx| {
                                     s.create_child_note(&pk, cx);
@@ -2426,8 +2459,16 @@ pub fn render_notes_section(
                             .page_label
                             .as_deref()
                             .filter(|s| !s.is_empty())
-                            .map(|p| format!("p. {p}"))
-                            .unwrap_or_else(|| format!("p. {}", bl.page_index + 1));
+                            .map(|p| {
+                                tf(MsgId::ReaderPageAbbr, &[("page", Arg::Text(p))]).to_string()
+                            })
+                            .unwrap_or_else(|| {
+                                tf(
+                                    MsgId::ReaderPageAbbr,
+                                    &[("page", Arg::Int((bl.page_index + 1) as i64))],
+                                )
+                                .to_string()
+                            });
 
                         let pk = parent_key.clone();
                         let att_key = bl.attachment_key.clone();
@@ -2679,7 +2720,7 @@ pub fn render_attachments_section(
     let attach_form = view.attach_form;
     let is_demo = view.state.read(cx).is_demo;
 
-    let find_btn = render_small_action_btn("ip-att-find", "file-search", "Find Full Text", theme)
+    let find_btn = render_small_action_btn("ip-att-find", "file-search", tr(MsgId::ItemPaneFindFullText), theme)
         .on_click(cx.listener({
             let pk = parent_key.clone();
             move |this, _ev, _window, cx| {
@@ -2693,7 +2734,7 @@ pub fn render_attachments_section(
     render_section_frame(
         view,
         "attachments",
-        "Attachments",
+        tr(MsgId::ItemPaneSecAttachments).as_ref(),
         "paperclip",
         Some(count),
         false,
@@ -2714,7 +2755,7 @@ pub fn render_attachments_section(
                     render_small_action_btn(
                         "ip-att-toolbar-file",
                         "file-plus",
-                        "Attach File…",
+                        tr(MsgId::ItemMenuAttachFile),
                         theme,
                     )
                     .when(attach_form == Some(AttachForm::StoredFile), |d| {
@@ -2728,7 +2769,7 @@ pub fn render_attachments_section(
                     render_small_action_btn(
                         "ip-att-toolbar-link-file",
                         "file-input",
-                        "Link to File…",
+                        tr(MsgId::ItemMenuLinkToFile),
                         theme,
                     )
                     .when(attach_form == Some(AttachForm::LinkedFile), |d| {
@@ -2742,7 +2783,7 @@ pub fn render_attachments_section(
                     render_small_action_btn(
                         "ip-att-toolbar-uri",
                         "link",
-                        "Attach Web Link…",
+                        tr(MsgId::ItemPaneAttachWebLink),
                         theme,
                     )
                     .when(attach_form == Some(AttachForm::WebLink), |d| {
@@ -2760,7 +2801,7 @@ pub fn render_attachments_section(
                     render_small_action_btn(
                         "ip-att-toolbar-library-pdf",
                         "shield",
-                        "Find PDF via library sign-in",
+                        tr(MsgId::ItemPaneFindPdfSignIn),
                         theme,
                     )
                     .debug_selector(|| "ip-att-toolbar-library-pdf".into())
@@ -2787,7 +2828,7 @@ pub fn render_attachments_section(
                     render_small_action_btn(
                         "ip-att-toolbar-meta",
                         "wand-sparkles",
-                        "Retrieve Metadata for PDF",
+                        tr(MsgId::ItemPaneRetrieveMetaForPdf),
                         theme,
                     )
                     .on_click(cx.listener(move |this, _ev, _window, cx| {
@@ -2802,7 +2843,7 @@ pub fn render_attachments_section(
                     render_small_action_btn(
                         "ip-att-toolbar-meta-child",
                         "wand-sparkles",
-                        "Retrieve Metadata from PDF",
+                        tr(MsgId::ItemPaneRetrieveMetaFromPdf),
                         theme,
                     )
                     .on_click(cx.listener(move |this, _ev, _window, cx| {
@@ -2839,9 +2880,9 @@ pub fn render_attachments_section(
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.primary_deep)
                                 .child(match form {
-                                    AttachForm::StoredFile => "ATTACH FILE",
-                                    AttachForm::LinkedFile => "LINK TO FILE",
-                                    AttachForm::WebLink => "ATTACH WEB LINK",
+                                    AttachForm::StoredFile => tr(MsgId::ItemPaneFormAttachFileHdr),
+                                    AttachForm::LinkedFile => tr(MsgId::ItemPaneFormLinkFileHdr),
+                                    AttachForm::WebLink => tr(MsgId::ItemPaneFormWebLinkHdr),
                                 }),
                         )
                         .when(is_file, |d| {
@@ -2850,11 +2891,11 @@ pub fn render_attachments_section(
                                     .text_size(px(11. * theme.scale))
                                     .text_color(theme.muted_foreground)
                                     .child(if form == AttachForm::StoredFile && !is_demo {
-                                        "Zinc copies the file into the library. The original stays where it is."
+                                        tr(MsgId::ItemPaneFormCopyHint)
                                     } else if form == AttachForm::StoredFile {
-                                        "The demo library has no folder for files, so the file stays where it is."
+                                        tr(MsgId::ItemPaneFormDemoHint)
                                     } else {
-                                        "The file stays where it is, and Zinc does not sync it."
+                                        tr(MsgId::ItemPaneFormLinkHint)
                                     }),
                             )
                         })
@@ -2869,7 +2910,7 @@ pub fn render_attachments_section(
                                     render_small_action_btn(
                                         "ip-att-form-browse",
                                         "folder-open",
-                                        "Browse…",
+                                        tr(MsgId::ChromeBrowseEllipsis),
                                         theme,
                                     )
                                     .on_click(cx.listener(|_this, _ev, _window, cx| {
@@ -2877,7 +2918,7 @@ pub fn render_attachments_section(
                                             files: true,
                                             directories: false,
                                             multiple: false,
-                                            prompt: Some("Select a file to attach".into()),
+                                            prompt: Some(zn_ui_theme::tr(zn_i18n::MsgId::ItemPaneSelectFileToAttach)),
                                         });
                                         cx.spawn(async move |this: WeakEntity<ItemPaneView>, cx: &mut AsyncApp| {
                                             if let Ok(Ok(Some(paths))) = rx.await {
@@ -2948,9 +2989,9 @@ pub fn render_attachments_section(
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(theme.primary_foreground)
                                                 .child(match form {
-                                                    AttachForm::StoredFile => "Attach File",
-                                                    AttachForm::LinkedFile => "Link to File",
-                                                    AttachForm::WebLink => "Attach Link",
+                                                    AttachForm::StoredFile => tr(MsgId::ItemPaneBtnAttachFile),
+                                                    AttachForm::LinkedFile => tr(MsgId::ItemPaneBtnLinkFile),
+                                                    AttachForm::WebLink => tr(MsgId::ItemPaneBtnAttachLink),
                                                 }),
                                         ),
                                 )
@@ -2973,7 +3014,7 @@ pub fn render_attachments_section(
                                             div()
                                                 .text_size(px(11.5 * theme.scale))
                                                 .text_color(theme.muted_foreground)
-                                                .child("Cancel"),
+                                                .child(tr(MsgId::CommonCancel)),
                                         ),
                                 ),
                         ),
@@ -2981,7 +3022,7 @@ pub fn render_attachments_section(
             }
 
             if atts.is_empty() {
-                body = body.child(render_empty_hint("No attachments", theme));
+                body = body.child(render_empty_hint(tr(MsgId::ItemPaneNoAttachments), theme));
                 return body;
             }
 
@@ -3021,7 +3062,7 @@ pub fn render_collections_section(
             .iter()
             .find(|l| l.id == state.library_id)
             .map(|l| l.name.clone())
-            .unwrap_or_else(|| "My Library".to_owned());
+            .unwrap_or_else(|| tr(MsgId::SidebarMyLibrary).to_string());
         (name, state.collections.clone())
     };
     let mine = detail.collections.clone();
@@ -3029,7 +3070,7 @@ pub fn render_collections_section(
     let item_key = data_str(detail, "key").to_owned();
     let adding = view.adding_collection;
 
-    let add_btn = render_small_action_btn("ip-col-add-btn", "plus", "Add", theme)
+    let add_btn = render_small_action_btn("ip-col-add-btn", "plus", tr(MsgId::CommonAdd), theme)
         .when(adding, |d| {
             d.bg(theme.primary_soft).border_color(theme.primary_line)
         })
@@ -3041,7 +3082,7 @@ pub fn render_collections_section(
     render_section_frame(
         view,
         "collections",
-        "Libraries and Collections",
+        tr(MsgId::ItemPaneSecLibrariesCollections).as_ref(),
         "library",
         Some(count),
         false,
@@ -3086,7 +3127,7 @@ pub fn render_collections_section(
                     .p(px(8.))
                     .child(div().w_full().child(view.collection_search_input.clone()));
                 if choices.is_empty() {
-                    picker = picker.child(render_empty_hint("No matching collections", theme));
+                    picker = picker.child(render_empty_hint(tr(MsgId::ItemPaneNoMatchingCollections), theme));
                 } else {
                     let mut results = div()
                         .id("ip-col-pick-list")
@@ -3217,7 +3258,7 @@ pub fn render_collections_section(
                                 false,
                                 theme,
                             )
-                            .tooltip(crate::header::text_tooltip("Remove from collection"))
+                            .tooltip(crate::header::text_tooltip(tr(MsgId::ItemPaneRemoveFromCollectionTip)))
                             .on_click(cx.listener(move |this, _ev, _window, cx| {
                                 cx.stop_propagation();
                                 this.remove_from_collection(&item_remove, &ck_remove, cx);
@@ -3400,7 +3441,7 @@ pub fn render_tags_section(
     render_section_frame(
         view,
         "tags",
-        "Tags",
+        tr(MsgId::ItemPaneSecTags).as_ref(),
         "tag",
         Some(count),
         false,
@@ -3488,7 +3529,7 @@ fn related_candidate(
     year: Option<i64>,
 ) -> (String, String, String, String) {
     let title = if title.trim().is_empty() {
-        "Untitled".to_owned()
+        tr(MsgId::ItemPaneUntitled).to_string()
     } else {
         title.to_owned()
     };
@@ -3600,27 +3641,32 @@ pub fn render_related_section(
         view.discovery_cache
             .count(&parent_key, &parent_doi, RelatedSubTab::RelatedRecords);
 
-    let add_btn = render_small_action_btn("ip-rel-add-btn", "plus", "Add Related", theme)
-        .when(adding, |d| {
-            d.bg(theme.primary_soft).border_color(theme.primary_line)
-        })
-        .on_click(cx.listener(|this, _ev, window, cx| {
-            this.related_tab = RelatedSubTab::Linked;
-            this.adding_related = !this.adding_related;
-            if this.adding_related {
-                this.related_search_input
-                    .update(cx, |inp, cx| inp.set_text("", cx));
-                let fh = this.related_search_input.read(cx).focus_handle(cx);
-                window.focus(&fh, cx);
-            }
-            cx.notify();
-        }))
-        .into_any_element();
+    let add_btn = render_small_action_btn(
+        "ip-rel-add-btn",
+        "plus",
+        tr(MsgId::ItemPaneAddRelated).as_ref(),
+        theme,
+    )
+    .when(adding, |d| {
+        d.bg(theme.primary_soft).border_color(theme.primary_line)
+    })
+    .on_click(cx.listener(|this, _ev, window, cx| {
+        this.related_tab = RelatedSubTab::Linked;
+        this.adding_related = !this.adding_related;
+        if this.adding_related {
+            this.related_search_input
+                .update(cx, |inp, cx| inp.set_text("", cx));
+            let fh = this.related_search_input.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+        }
+        cx.notify();
+    }))
+    .into_any_element();
 
     render_section_frame(
         view,
         "related",
-        "Related",
+        tr(MsgId::ItemPaneSecRelated).as_ref(),
         "link-2",
         Some(count),
         false,
@@ -3786,7 +3832,7 @@ pub fn render_related_section(
                     .child(div().w_full().child(view.related_search_input.clone()));
 
                 if candidates.is_empty() {
-                    picker = picker.child(render_empty_hint("No matching library items", theme));
+                    picker = picker.child(render_empty_hint(tr(MsgId::ItemPaneNoMatchingItems), theme));
                 } else {
                     let mut results = div().flex().flex_col().w_full().gap(px(2.));
                     for (cand_key, cand_ty, cand_title, cand_sub) in candidates {
@@ -3841,7 +3887,7 @@ pub fn render_related_section(
 
             if related.is_empty() {
                 if !adding {
-                    wrap = wrap.child(render_empty_hint("No related items", theme));
+                    wrap = wrap.child(render_empty_hint(tr(MsgId::ItemPaneNoRelatedItems), theme));
                 }
                 return wrap;
             }
@@ -3852,7 +3898,7 @@ pub fn render_related_section(
                 let rel_key_rm = rel.key.clone();
                 let pk_rm = parent_key.clone();
                 let title = if rel.title.trim().is_empty() {
-                    "Untitled".to_owned()
+                    tr(MsgId::ItemPaneUntitled).to_string()
                 } else {
                     rel.title.clone()
                 };
@@ -4013,7 +4059,7 @@ pub fn render_plugin_sections(
     render_section_frame(
         view,
         "plugins",
-        "Plugins",
+        tr(MsgId::SettingsSecPlugins).as_ref(),
         "puzzle",
         Some(count),
         false,

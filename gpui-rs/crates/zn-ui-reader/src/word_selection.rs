@@ -365,7 +365,10 @@ pub(crate) fn compute_word_selection(
                 w: x1 - x0,
                 h: y1 - y0,
             };
-            return (vec![area], "Selected region".to_owned());
+            return (
+                vec![area],
+                zn_i18n::t(zn_i18n::MsgId::ReaderSelectedRegion).to_string(),
+            );
         }
         return (Vec::new(), String::new());
     }

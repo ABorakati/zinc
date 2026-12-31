@@ -19,6 +19,7 @@ zn-services = { path = "../zn-services" }
 zn-engine-ctl = { path = "../zn-engine-ctl" }
 zn-http-fetch = { path = "../zn-http-fetch" }
 zn-base.workspace = true
+zn-i18n = { path = "../zn-i18n" }
 zn-ui-theme = { path = "../zn-ui-theme" }
 zn-ui-state = { path = "../zn-ui-state" }
 zn-updater = { path = "../zn-updater" }

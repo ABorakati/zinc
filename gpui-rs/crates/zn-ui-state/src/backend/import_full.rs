@@ -295,7 +295,7 @@ impl AppState {
     #[cfg(not(target_arch = "wasm32"))]
     fn begin_async_import(&mut self, label: String, cx: &mut Context<Self>) -> Option<u64> {
         if self.import_in_progress {
-            self.toast("Import already in progress", None, ToastKind::Info, cx);
+            self.toast(zn_i18n::t(zn_i18n::MsgId::ToastImportAlreadyRunning).to_string(), None, ToastKind::Info, cx);
             return None;
         }
         self.import_in_progress = true;
@@ -347,7 +347,7 @@ impl AppState {
                 if let Some(id) = progress_toast {
                     self.upsert_toast(Some(id), "Import failed", Some(error), ToastKind::Error, cx);
                 } else {
-                    self.toast("Import failed", Some(error), ToastKind::Error, cx);
+                    self.toast(zn_i18n::t(zn_i18n::MsgId::ToastImportFailed).to_string(), Some(error), ToastKind::Error, cx);
                 }
             }
         }
@@ -395,7 +395,7 @@ impl AppState {
         {
             let _ = (path, format, auto_tag, auto_attach_pdfs, import_duplicates);
             self.toast(
-                "File path import is not available in browser mode",
+                zn_i18n::t(zn_i18n::MsgId::ToastFilePathImportNoBrowser).to_string(),
                 None,
                 ToastKind::Info,
                 cx,
@@ -482,7 +482,7 @@ impl AppState {
             Ok(text) => text,
             Err(error) => {
                 self.toast(
-                    "Could not read file",
+                    zn_i18n::t(zn_i18n::MsgId::ToastReadFileErr).to_string(),
                     Some(format!("{}: {error}", path.display())),
                     ToastKind::Error,
                     cx,
@@ -778,7 +778,7 @@ impl AppState {
                 cx,
                 move |db, db_path| match zn_services::import_zotero_sqlite(&path_buf, db) {
                     Ok(summary) => Ok((
-                        format!("Imported {} Zotero item(s)", summary.items),
+                        zn_i18n::tf(zn_i18n::MsgId::ToastImportedZoteroItems, &[("count", zn_i18n::Arg::Int(summary.items as i64))]),
                         format!("{} collections", summary.collections),
                         true,
                     )),
@@ -813,8 +813,8 @@ impl AppState {
                 self.reload_all_sync();
                 self.load_selected_detail_sync();
                 self.toast(
-                    format!("Imported {} Zotero item(s)", summary.items),
-                    Some(format!("{} collections", summary.collections)),
+                    zn_i18n::tf(zn_i18n::MsgId::ToastImportedZoteroItems, &[("count", zn_i18n::Arg::Int(summary.items as i64))]),
+                    Some(zn_i18n::tf(zn_i18n::MsgId::ToastImportedCollectionsCount, &[("count", zn_i18n::Arg::Int(summary.collections as i64))])),
                     ToastKind::Success,
                     cx,
                 );
@@ -824,7 +824,7 @@ impl AppState {
                     return;
                 }
                 self.toast(
-                    "Zotero library import failed",
+                    zn_i18n::t(zn_i18n::MsgId::ToastZoteroImportFailed).to_string(),
                     Some(zot_err.to_string()),
                     ToastKind::Error,
                     cx,

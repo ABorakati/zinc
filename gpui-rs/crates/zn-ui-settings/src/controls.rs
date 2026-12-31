@@ -4,7 +4,7 @@ use gpui::{
     div, px,
 };
 use zn_ui_theme::{
-    ThemeTokens, WhenExt, divider, focus_ring_shadows, icon, with_alpha,
+    DirExt, LogicalStyled, ThemeTokens, WhenExt, divider, focus_ring_shadows, icon, with_alpha,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +28,7 @@ pub fn group_heading(title: &str, theme: &ThemeTokens) -> Div {
                     .text_size(px(11. * theme.scale))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.muted_foreground)
+                    .text_start(theme.dir)
                     .child(title.to_uppercase()),
             ),
         )
@@ -53,6 +54,7 @@ pub fn setting_row(
                 .text_size(px(13.5 * theme.scale))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.foreground)
+                .text_start(theme.dir)
                 .child(label.to_owned()),
         );
     if let Some(desc) = description {
@@ -60,6 +62,7 @@ pub fn setting_row(
             div()
                 .text_size(px(12. * theme.scale))
                 .text_color(theme.muted_foreground)
+                .text_start(theme.dir)
                 .child(desc.to_owned()),
         );
     }
@@ -71,7 +74,7 @@ pub fn setting_row(
         .child(
             div()
                 .flex()
-                .flex_row()
+                .flex_row_dir(theme.dir)
                 .flex_wrap()
                 .items_center()
                 .justify_between()
@@ -85,7 +88,7 @@ pub fn setting_row(
                         .flex()
                         .flex_none()
                         .items_center()
-                        .justify_end()
+                        .justify_end_dir(theme.dir)
                         .max_w_full()
                         .child(control),
                 ),
@@ -109,6 +112,7 @@ pub fn setting_row_block(
             .text_size(px(13.5 * theme.scale))
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme.foreground)
+            .text_start(theme.dir)
             .child(label.to_owned()),
     );
     if let Some(desc) = description {
@@ -116,6 +120,7 @@ pub fn setting_row_block(
             div()
                 .text_size(px(12. * theme.scale))
                 .text_color(theme.muted_foreground)
+                .text_start(theme.dir)
                 .child(desc.to_owned()),
         );
     }
@@ -347,13 +352,13 @@ pub fn status_badge(label: impl Into<SharedString>, tone: BadgeTone, theme: &The
 pub fn segmented<T: Copy + PartialEq + 'static>(
     id_prefix: &'static str,
     current: T,
-    options: &[(T, &'static str)],
+    options: &[(T, &str)],
     theme: &ThemeTokens,
     on_select: impl Fn(T, &mut Window, &mut App) + Clone + 'static,
 ) -> Div {
     let mut bar = div()
         .flex()
-        .flex_row()
+        .flex_row_dir(theme.dir)
         .flex_none()
         .items_center()
         .rounded(px(theme.radius_lg))
@@ -366,12 +371,13 @@ pub fn segmented<T: Copy + PartialEq + 'static>(
         let active = value == current;
         let cb = on_select.clone();
         let ring = focus_ring_shadows(theme);
+        let label_owned = SharedString::from(label.to_owned());
         let tab = div()
             .id(SharedString::from(format!("{id_prefix}-{idx}")))
             .debug_selector(move || format!("{id_prefix}-{idx}"))
             .tab_index(0)
             .role(Role::RadioButton)
-            .aria_label(label)
+            .aria_label(label_owned.clone())
             .aria_toggled(if active { Toggled::True } else { Toggled::False })
             .flex()
             .h(px(theme.fixed_height(30.)))
@@ -398,7 +404,7 @@ pub fn segmented<T: Copy + PartialEq + 'static>(
                         theme.muted_foreground
                     })
                     .whitespace_nowrap()
-                    .child(label),
+                    .child(label_owned),
             );
         bar = bar.child(tab);
     }
@@ -412,7 +418,7 @@ pub fn choice_dropdown<T: Copy + PartialEq + 'static>(
     dropdown_id: &'static str,
     width_px: f32,
     current: T,
-    options: &[(T, &'static str, Option<&'static str>)],
+    options: &[(T, &str, Option<&str>)],
     is_open: bool,
     theme: &ThemeTokens,
     on_toggle: impl Fn(&mut Window, &mut App) + 'static,
@@ -421,8 +427,8 @@ pub fn choice_dropdown<T: Copy + PartialEq + 'static>(
     let current_label = options
         .iter()
         .find(|(v, _, _)| *v == current)
-        .map(|(_, l, _)| *l)
-        .unwrap_or("");
+        .map(|(_, l, _)| (*l).to_owned())
+        .unwrap_or_default();
     dropdown(
         dropdown_id,
         width_px,
@@ -441,7 +447,7 @@ pub fn choice_dropdown_str(
     dropdown_id: &'static str,
     width_px: f32,
     current: &str,
-    options: &[(&'static str, &'static str, Option<&'static str>)],
+    options: &[(&'static str, &str, Option<&str>)],
     is_open: bool,
     theme: &ThemeTokens,
     on_toggle: impl Fn(&mut Window, &mut App) + 'static,
@@ -493,11 +499,11 @@ pub fn choice_dropdown_list(
 }
 
 fn owned<T: Copy>(
-    options: &[(T, &'static str, Option<&'static str>)],
+    options: &[(T, &str, Option<&str>)],
 ) -> Vec<(T, SharedString, Option<SharedString>)> {
     options
         .iter()
-        .map(|&(v, label, hint)| (v, label.into(), hint.map(SharedString::from)))
+        .map(|&(v, label, hint)| (v, label.to_owned().into(), hint.map(|h| h.to_owned().into())))
         .collect()
 }
 
@@ -528,7 +534,7 @@ fn dropdown<T: Copy + 'static>(
         .aria_label(current_label.clone())
         .aria_expanded(is_open)
         .flex()
-        .flex_row()
+        .flex_row_dir(theme.dir)
         .h(px(theme.fixed_height(28.)))
         .w(px(width_px))
         .items_center()
@@ -551,6 +557,7 @@ fn dropdown<T: Copy + 'static>(
                 .whitespace_nowrap()
                 .text_size(px(13. * theme.scale))
                 .text_color(theme.foreground)
+                .text_start(theme.dir)
                 .child(current_label),
         )
         .child(icon("chevrons-up-down", 14., theme.muted_foreground));
@@ -559,7 +566,7 @@ fn dropdown<T: Copy + 'static>(
         .relative()
         .flex()
         .flex_col()
-        .items_end()
+        .items_end_dir(theme.dir)
         .child(trigger);
     if !is_open {
         return wrapper;
@@ -596,7 +603,7 @@ fn dropdown<T: Copy + 'static>(
             .aria_selected(active)
             .flex()
             .flex_none()
-            .flex_row()
+            .flex_row_dir(theme.dir)
             .items_center()
             .justify_between()
             .gap(px(16.))
@@ -611,7 +618,7 @@ fn dropdown<T: Copy + 'static>(
             .child(
                 div()
                     .flex()
-                    .flex_row()
+                    .flex_row_dir(theme.dir)
                     .flex_none()
                     .items_center()
                     .gap(px(6.))
@@ -646,16 +653,21 @@ fn dropdown<T: Copy + 'static>(
         menu = menu.child(item);
     }
 
-    // A zero-size point at the trigger's bottom-right corner; the menu hangs from it, drawn after
+    // A zero-size point at the trigger's logical end corner; the menu hangs from it, drawn after
     // the rest of the page so later rows don't paint over it, and kept inside the window.
+    let anchor = if theme.dir.is_rtl() {
+        Anchor::TopLeft
+    } else {
+        Anchor::TopRight
+    };
     wrapper = wrapper.child(
         div()
             .absolute()
             .top(px(28. + DROPDOWN_MENU_GAP))
-            .right_0()
+            .inset_e(theme.dir, px(0.))
             .child(deferred(
                 anchored()
-                    .anchor(Anchor::TopRight)
+                    .anchor(anchor)
                     .snap_to_window_with_margin(px(8.))
                     .child(menu),
             )),

@@ -19,11 +19,12 @@ use zn_ui_state::{
     SyncState, TOAST_VISIBLE_LIMIT, ToastKind, ToastMessage, UpdateNotificationPhase, ViewMode,
     notifications_now_ms, palette_hex, parse_date_ms,
 };
+use zn_i18n::{Arg, MsgId, tf};
 use zn_ui_theme::{
-    ButtonVariant, TextInputEvent, ThemeTokens, WhenExt, ZnTextInput, button,
-    collection_folder_color, divider, focus_ring_shadows, glow_layer_rounded, hot_call, icon,
-    is_tab_key, is_web_snapshot_content_type, item_type_icon, parse_hex_color, toggle_switch,
-    with_alpha,
+    ButtonVariant, DirExt, LogicalStyled, TextInputEvent, ThemeTokens, WhenExt, ZnTextInput,
+    button, collection_folder_color, divider, focus_ring_shadows, glow_layer_rounded, hot_call,
+    icon, is_tab_key, is_web_snapshot_content_type, item_type_icon, parse_hex_color, toggle_switch,
+    tp, tr, with_alpha,
 };
 
 use crate::RemoveTagColorTarget;
@@ -51,16 +52,16 @@ use crate::duplicates_merge_pane::DuplicatesMergePane;
 use crate::export_full_dialog::ExportFullDialog;
 
 /// Quiet Paper / Zotero 9-color tag swatch palette.
-const TAG_PALETTE: &[(&str, &str)] = &[
-    ("Red", "#FF6666"),
-    ("Orange", "#FF8C19"),
-    ("Gray", "#999999"),
-    ("Green", "#5FB236"),
-    ("Teal", "#009980"),
-    ("Blue", "#2EA8E5"),
-    ("Navy", "#576DD9"),
-    ("Purple", "#A28AE5"),
-    ("Plum", "#A6507B"),
+const TAG_PALETTE: &[(MsgId, &str)] = &[
+    (MsgId::ColorRed, "#FF6666"),
+    (MsgId::ColorOrange, "#FF8C19"),
+    (MsgId::ColorGray, "#999999"),
+    (MsgId::ColorGreen, "#5FB236"),
+    (MsgId::ColorTeal, "#009980"),
+    (MsgId::ColorBlue, "#2EA8E5"),
+    (MsgId::ColorNavy, "#576DD9"),
+    (MsgId::ColorPurple, "#A28AE5"),
+    (MsgId::ColorPlum, "#A6507B"),
 ];
 
 /// Debug selectors of the toast stack slots, so tests can prove the stack cap (one per slot).
@@ -99,26 +100,26 @@ const IMPORT_FORMATS: &[(&str, &str)] = &[
 const ZOTERO_OAUTH_KEY_URL: &str =
     "https://www.zotero.org/settings/keys/new?name=Zinc&library_access=1&notes_access=1&write_access=1&all_groups=write";
 
-const SYNC_CONFLICT_POLICIES: &[(SyncConflictChoice, &str, &str)] = &[
+const SYNC_CONFLICT_POLICIES: &[(SyncConflictChoice, MsgId, MsgId)] = &[
     (
         SyncConflictChoice::Ask,
-        "Ask",
-        "Prompt before overwriting when both local and cloud items changed.",
+        MsgId::ChromeSyncPolicyAsk,
+        MsgId::ChromeSyncPolicyAskDesc,
     ),
     (
         SyncConflictChoice::Local,
-        "Keep Local",
-        "Prefer your local Zinc edits whenever a sync conflict occurs.",
+        MsgId::ChromeSyncKeepLocal,
+        MsgId::ChromeSyncPolicyLocalDesc,
     ),
     (
         SyncConflictChoice::Remote,
-        "Keep Remote",
-        "Prefer the Zotero cloud version whenever a sync conflict occurs.",
+        MsgId::ChromeSyncKeepRemote,
+        MsgId::ChromeSyncPolicyRemoteDesc,
     ),
     (
         SyncConflictChoice::Both,
-        "Keep Both",
-        "Preserve both conflicting revisions as separate library copies.",
+        MsgId::ChromeSyncKeepBoth,
+        MsgId::ChromeSyncPolicyBothDesc,
     ),
 ];
 
@@ -214,7 +215,7 @@ impl OverlayHostView {
         let secondary_input =
             cx.new(|cx| ZnTextInput::new("", cx).with_bordered().with_font_size(13.));
         let tabs_switcher_input = cx.new(|cx| {
-            ZnTextInput::new("Switch to open tab or reopen closed tab…", cx)
+            ZnTextInput::new(tr(MsgId::ChromePlaceholderTabSwitcher), cx)
                 .with_bordered()
                 .with_font_size(13.)
         });
@@ -293,14 +294,14 @@ impl OverlayHostView {
                     match dialog {
                         Some(ActiveDialog::NewCollection { initial, .. }) => {
                             this.dialog_input.update(cx, |inp, cx| {
-                                inp.set_placeholder("Collection name", cx);
+                                inp.set_placeholder(tr(MsgId::ChromePlaceholderCollectionName), cx);
                                 inp.set_text(initial, cx);
                             });
                             this.needs_input_focus = true;
                         }
                         Some(ActiveDialog::RenameCollection { current, .. }) => {
                             this.dialog_input.update(cx, |inp, cx| {
-                                inp.set_placeholder("Collection name", cx);
+                                inp.set_placeholder(tr(MsgId::ChromePlaceholderCollectionName), cx);
                                 inp.set_text(current, cx);
                             });
                             this.needs_input_focus = true;
@@ -308,7 +309,7 @@ impl OverlayHostView {
                         Some(ActiveDialog::NewItem { item_type }) => {
                             this.new_item_type = item_type;
                             this.dialog_input.update(cx, |inp, cx| {
-                                inp.set_placeholder("Item title", cx);
+                                inp.set_placeholder(tr(MsgId::ChromePlaceholderItemTitle), cx);
                                 inp.set_text("", cx);
                             });
                             this.needs_input_focus = true;
@@ -316,7 +317,7 @@ impl OverlayHostView {
                         Some(ActiveDialog::AddByIdentifier) => {
                             this.identifier_resolving = false;
                             this.identifier_input.update(cx, |inp, cx| {
-                                inp.set_placeholder("DOI, ISBN, PMID, PMCID, arXiv ID, or web address", cx);
+                                inp.set_placeholder(tr(MsgId::ChromePlaceholderIdOrUrl), cx);
                                 inp.set_text("", cx);
                             });
                             this.needs_input_focus = true;
@@ -344,7 +345,7 @@ impl OverlayHostView {
                                 this.export_dialog = None;
                             }
                             this.dialog_input.update(cx, |inp, cx| {
-                                inp.set_placeholder("Destination path (e.g. zinc-export.bib)", cx);
+                                inp.set_placeholder(tr(MsgId::ChromePlaceholderExportPath), cx);
                                 inp.set_text("zinc-export.bib", cx);
                             });
                             this.needs_input_focus = true;
@@ -355,7 +356,7 @@ impl OverlayHostView {
                         Some(ActiveDialog::SavedSearchBuilder) => {
                             crate::advanced_search::open_new(&mut this.advanced_search, &state_entity, cx);
                             this.dialog_input.update(cx, |inp, cx| {
-                                inp.set_placeholder("Saved search name", cx);
+                                inp.set_placeholder(tr(MsgId::ChromePlaceholderSavedSearchName), cx);
                                 inp.set_text("", cx);
                             });
                             this.needs_input_focus = true;
@@ -371,28 +372,28 @@ impl OverlayHostView {
                                 cx,
                             );
                             this.dialog_input.update(cx, |inp, cx| {
-                                inp.set_placeholder("Saved search name", cx);
+                                inp.set_placeholder(tr(MsgId::ChromePlaceholderSavedSearchName), cx);
                                 inp.set_text(name, cx);
                             });
                             this.needs_input_focus = true;
                         }
                         Some(ActiveDialog::RenameSavedSearch { current, .. }) => {
                             this.dialog_input.update(cx, |inp, cx| {
-                                inp.set_placeholder("Saved search name", cx);
+                                inp.set_placeholder(tr(MsgId::ChromePlaceholderSavedSearchName), cx);
                                 inp.set_text(current, cx);
                             });
                             this.needs_input_focus = true;
                         }
                         Some(ActiveDialog::RenameTag { tag }) => {
                             this.dialog_input.update(cx, |inp, cx| {
-                                inp.set_placeholder("New tag name", cx);
+                                inp.set_placeholder(tr(MsgId::ChromePlaceholderNewTagName), cx);
                                 inp.set_text(tag, cx);
                             });
                             this.needs_input_focus = true;
                         }
                         Some(ActiveDialog::MergeTag { .. }) => {
                             this.dialog_input.update(cx, |inp, cx| {
-                                inp.set_placeholder("Target tag name", cx);
+                                inp.set_placeholder(tr(MsgId::ChromePlaceholderTargetTagName), cx);
                                 inp.set_text("", cx);
                             });
                             this.needs_input_focus = true;
@@ -403,28 +404,28 @@ impl OverlayHostView {
                         }
                         Some(ActiveDialog::NewCollectionSection { .. }) => {
                             this.dialog_input.update(cx, |inp, cx| {
-                                inp.set_placeholder("Section name", cx);
+                                inp.set_placeholder(tr(MsgId::ChromePlaceholderSectionName), cx);
                                 inp.set_text("", cx);
                             });
                             this.needs_input_focus = true;
                         }
                         Some(ActiveDialog::RenameCollectionSection { name }) => {
                             this.dialog_input.update(cx, |inp, cx| {
-                                inp.set_placeholder("Section name", cx);
+                                inp.set_placeholder(tr(MsgId::ChromePlaceholderSectionName), cx);
                                 inp.set_text(name, cx);
                             });
                             this.needs_input_focus = true;
                         }
                         Some(ActiveDialog::EditAttachmentTitle { current_title, .. }) => {
                             this.dialog_input.update(cx, |inp, cx| {
-                                inp.set_placeholder("Title", cx);
+                                inp.set_placeholder(tr(MsgId::ChromePlaceholderTitle), cx);
                                 inp.set_text(current_title, cx);
                             });
                             this.needs_input_focus = true;
                         }
                         Some(ActiveDialog::RenameAttachmentFile { current_name, .. }) => {
                             this.dialog_input.update(cx, |inp, cx| {
-                                inp.set_placeholder("New file name", cx);
+                                inp.set_placeholder(tr(MsgId::ChromePlaceholderNewFileName), cx);
                                 inp.set_text(current_name, cx);
                             });
                             this.needs_input_focus = true;
@@ -449,11 +450,11 @@ impl OverlayHostView {
                         Some(ActiveDialog::ZoteroSignIn) => {
                             this.zotero_oauth_started = false;
                             this.dialog_input.update(cx, |inp, cx| {
-                                inp.set_placeholder("Zotero API key (from zotero.org/settings/keys)", cx);
+                                inp.set_placeholder(tr(MsgId::ChromePlaceholderZoteroApiKey), cx);
                                 inp.set_text("", cx);
                             });
                             this.secondary_input.update(cx, |inp, cx| {
-                                inp.set_placeholder("Zotero username or user ID", cx);
+                                inp.set_placeholder(tr(MsgId::ChromePlaceholderZoteroUser), cx);
                                 inp.set_text(zotero_user, cx);
                             });
                             this.needs_input_focus = true;
@@ -464,7 +465,7 @@ impl OverlayHostView {
                                 matches!(add.prompt, zn_ui_state::AddItemsPrompt::CreateParent(_));
                             if wants_input {
                                 this.dialog_input.update(cx, |inp, cx| {
-                                    inp.set_placeholder("DOI, ISBN, PMID, PMCID or arXiv ID", cx);
+                                    inp.set_placeholder(tr(MsgId::ChromePlaceholderIdOnly), cx);
                                     inp.set_text("", cx);
                                 });
                             }
@@ -475,8 +476,7 @@ impl OverlayHostView {
                             this.first_run_library_summary = None;
                             this.zotero_oauth_started = false;
                             this.dialog_input.update(cx, |inp, cx| {
-                                inp.set_placeholder(
-                                    "Paste Zotero API key (from zotero.org/settings/keys)",
+                                inp.set_placeholder(zn_ui_theme::tr(zn_i18n::MsgId::ChromePasteZoteroApiKey),
                                     cx,
                                 );
                                 inp.set_text("", cx);
@@ -590,8 +590,7 @@ impl OverlayHostView {
             }
             Some(ActiveDialog::FirstRun) => {
                 dialog_input.update(cx, |inp, cx| {
-                    inp.set_placeholder(
-                        "Paste Zotero API key (from zotero.org/settings/keys)",
+                    inp.set_placeholder(zn_ui_theme::tr(zn_i18n::MsgId::ChromePasteZoteroApiKey),
                         cx,
                     );
                     inp.set_text("", cx);
@@ -731,15 +730,15 @@ impl OverlayHostView {
 
     fn browse_install_plugin(&mut self, files: bool, directories: bool, cx: &mut Context<Self>) {
         let prompt = match (files, directories) {
-            (true, false) => "Select a Zinc plugin package (.znplugin, .zip)",
-            (false, true) => "Select a Zinc plugin folder",
-            _ => "Select a Zinc plugin package (.znplugin, .zip) or plugin folder",
+            (true, false) => tr(MsgId::ChromePluginPickPackage),
+            (false, true) => tr(MsgId::ChromePluginPickFolder),
+            _ => tr(MsgId::ChromePluginPickBoth),
         };
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files,
             directories,
             multiple: false,
-            prompt: Some(prompt.into()),
+            prompt: Some(prompt),
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             if let Ok(Ok(Some(paths))) = rx.await {
@@ -760,7 +759,7 @@ impl OverlayHostView {
                             Err(err) => {
                                 this.state.update(cx, |st, cx| {
                                     st.toast(
-                                        "Could not review plugin",
+                                        tr(MsgId::ChromeToastReviewPluginErr),
                                         Some(err),
                                         ToastKind::Error,
                                         cx,
@@ -781,7 +780,7 @@ impl OverlayHostView {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Select file to import".into()),
+            prompt: Some(zn_ui_theme::tr(zn_i18n::MsgId::ChromeSelectFileToImport)),
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             if let Ok(Ok(Some(paths))) = rx.await {
@@ -865,11 +864,8 @@ impl OverlayHostView {
                 if !AppState::has_addable_identifiers(&text) {
                     self.state.update(cx, |st, cx| {
                         st.toast(
-                            "Nothing to add",
-                            Some(
-                                "Enter a DOI, ISBN, PMID, PMCID, arXiv ID, or a web page address."
-                                    .into(),
-                            ),
+                            tr(MsgId::ChromeToastNothingToAdd),
+                            Some(tr(MsgId::ChromeToastNothingToAddDesc).to_string()),
                             ToastKind::Error,
                             cx,
                         );
@@ -894,11 +890,8 @@ impl OverlayHostView {
                 if text.is_empty() {
                     self.state.update(cx, |st, cx| {
                         st.toast(
-                            "Enter a file path to import",
-                            Some(
-                                "Supports BibTeX, RIS, CSL-JSON, EndNote XML/.enw/.enl/.enlx, CSV, Zotero RDF, PubMed (.nbib), MODS, Zotero, Mendeley Desktop, Citavi, and Papers 3."
-                                    .into(),
-                            ),
+                            tr(MsgId::ChromeToastEnterImportPath),
+                            Some(tr(MsgId::ChromeToastEnterImportPathDesc).to_string()),
                             ToastKind::Error,
                             cx,
                         );
@@ -914,9 +907,10 @@ impl OverlayHostView {
                 if raw_fmt == "mendeley" && !std::path::Path::new(&resolved_path).is_file() {
                     self.state.update(cx, |st, cx| {
                         st.toast(
-                            "Mendeley Desktop library not found",
-                            Some(format!(
-                                "Checked {resolved_path}. Select your Mendeley Desktop library file."
+                            tr(MsgId::ChromeToastMendeleyNotFound),
+                            Some(tf(
+                                MsgId::ChromeToastMendeleyNotFoundDesc,
+                                &[("path", Arg::Ltr(&resolved_path))],
                             )),
                             ToastKind::Error,
                             cx,
@@ -978,7 +972,12 @@ impl OverlayHostView {
             Some(ActiveDialog::MergeTag { tag }) => {
                 if text.is_empty() || text == tag {
                     self.state.update(cx, |st, cx| {
-                        st.toast("Enter a different target tag name", None, ToastKind::Error, cx);
+                        st.toast(
+                            tr(MsgId::ChromeToastDifferentTagName),
+                            None,
+                            ToastKind::Error,
+                            cx,
+                        );
                     });
                     return;
                 }
@@ -1042,8 +1041,8 @@ impl OverlayHostView {
                 if api_key.is_empty() {
                     self.state.update(cx, |st, cx| {
                         st.toast(
-                            "Enter your Zotero API key",
-                            Some("Create a key at zotero.org/settings/keys and paste it here.".into()),
+                            tr(MsgId::ChromeToastEnterApiKey),
+                            Some(tr(MsgId::ChromeToastEnterApiKeyDesc).to_string()),
                             ToastKind::Error,
                             cx,
                         );
@@ -1078,52 +1077,46 @@ impl OverlayHostView {
 
     fn execute_menu_item(&mut self, label: String, action: MenuAction, cx: &mut Context<Self>) {
         if matches!(action, MenuAction::Noop) {
-            match label.as_str() {
-                "Remove colour" => {
-                    let target = cx
-                        .try_global::<RemoveTagColorTarget>()
-                        .and_then(|g| g.0.clone());
-                    self.state.update(cx, |st, cx| {
-                        st.open_menu = None;
-                        if let Some(tag) = target {
-                            st.set_tag_color(&tag, None, cx);
-                        } else {
-                            cx.notify();
-                        }
-                    });
-                    return;
-                }
-                "Library" => {
-                    self.state.update(cx, |st, cx| {
-                        st.open_menu = None;
-                        st.active_tab = ActiveTab::Library;
+            let l = label.as_str();
+            if l == tr(MsgId::SidebarRemoveColour).as_ref() || l == "Remove colour" {
+                let target = cx
+                    .try_global::<RemoveTagColorTarget>()
+                    .and_then(|g| g.0.clone());
+                self.state.update(cx, |st, cx| {
+                    st.open_menu = None;
+                    if let Some(tag) = target {
+                        st.set_tag_color(&tag, None, cx);
+                    } else {
                         cx.notify();
-                    });
-                    return;
-                }
-                "List view" => {
-                    self.state.update(cx, |st, cx| {
-                        st.open_menu = None;
-                        st.set_view_mode(ViewMode::Cards, cx);
-                    });
-                    return;
-                }
-                "Classic table" => {
-                    self.state.update(cx, |st, cx| {
-                        st.open_menu = None;
-                        st.set_view_mode(ViewMode::Table, cx);
-                    });
-                    return;
-                }
-                "Customize Cards…" => {
-                    self.state.update(cx, |st, cx| {
-                        st.open_menu = None;
-                        st.open_dialog = Some(ActiveDialog::CustomizeCards);
-                        cx.notify();
-                    });
-                    return;
-                }
-                _ => {}
+                    }
+                });
+                return;
+            } else if l == tr(MsgId::TabLibrary).as_ref() || l == "Library" {
+                self.state.update(cx, |st, cx| {
+                    st.open_menu = None;
+                    st.active_tab = ActiveTab::Library;
+                    cx.notify();
+                });
+                return;
+            } else if l == tr(MsgId::MenuListView).as_ref() || l == "List view" {
+                self.state.update(cx, |st, cx| {
+                    st.open_menu = None;
+                    st.set_view_mode(ViewMode::Cards, cx);
+                });
+                return;
+            } else if l == tr(MsgId::MenuClassicTable).as_ref() || l == "Classic table" {
+                self.state.update(cx, |st, cx| {
+                    st.open_menu = None;
+                    st.set_view_mode(ViewMode::Table, cx);
+                });
+                return;
+            } else if l == tr(MsgId::MenuCustomizeCards).as_ref() || l == "Customize Cards…" {
+                self.state.update(cx, |st, cx| {
+                    st.open_menu = None;
+                    st.open_dialog = Some(ActiveDialog::CustomizeCards);
+                    cx.notify();
+                });
+                return;
             }
         }
 
@@ -1367,7 +1360,7 @@ impl OverlayHostView {
                 };
                 if let Err(err) = result {
                     st.toast(
-                        "Could not finish the plugin setup",
+                        tr(MsgId::ChromeToastPluginSetupErr),
                         Some(err),
                         ToastKind::Error,
                         cx,
@@ -1756,7 +1749,7 @@ impl OverlayHostView {
         let mut panel = div()
             .id("overlay-menu-panel")
             .role(Role::Menu)
-            .aria_label("Menu")
+            .aria_label(tr(MsgId::ChromeMenuAria))
             .occlude()
             .absolute()
             .left(px(place.left))
@@ -2109,6 +2102,7 @@ impl OverlayHostView {
                     rows.push(
                         div()
                             .flex()
+                            .flex_row_dir(theme.dir)
                             .flex_none()
                             .items_center()
                             .px(px(8.))
@@ -2117,9 +2111,11 @@ impl OverlayHostView {
                             .h(px(zn_ui_state::item_height(item, theme.scale)))
                             .child(
                                 div()
+                                    .flex_1()
                                     .text_size(px(11. * theme.scale))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.muted_foreground)
+                                    .text_start(theme.dir)
                                     .child(text.clone()),
                             )
                             .into_any_element(),
@@ -2161,6 +2157,7 @@ impl OverlayHostView {
                         .aria_selected(highlighted)
                         .when(*checked, |d| d.aria_toggled(Toggled::True))
                         .flex()
+                        .flex_row_dir(theme.dir)
                         .flex_none()
                         .w_full()
                         .items_center()
@@ -2251,7 +2248,7 @@ impl OverlayHostView {
                             } else {
                                 theme.muted_foreground
                             };
-                            lead = lead.child(icon(ic, 14., ic_color));
+                            lead = lead.child(icon(theme.dir.directional_icon(ic), 14., ic_color));
                         }
                         row = row.child(lead);
                     }
@@ -2265,13 +2262,14 @@ impl OverlayHostView {
                             .text_ellipsis()
                             .text_size(px(13. * theme.scale))
                             .text_color(fg)
+                            .text_start(theme.dir)
                             .child(display_label.to_owned()),
                     );
 
                     if let Some(sc) = shortcut {
                         row = row.child(
                             div()
-                                .ml(px(16.))
+                                .ms(theme.dir, px(16.))
                                 .flex_none()
                                 .text_size(px(11.5 * theme.scale))
                                 .text_color(with_alpha(fg, 0.6))
@@ -2288,13 +2286,17 @@ impl OverlayHostView {
                         };
                         row = row.child(
                             div()
-                                .ml(px(8.))
+                                .ms(theme.dir, px(8.))
                                 .flex()
                                 .size(px(14.))
                                 .flex_none()
                                 .items_center()
                                 .justify_center()
-                                .child(icon("chevron-right", 14., chevron_color)),
+                                .child(icon(
+                                    theme.dir.directional_icon("chevron-right"),
+                                    14.,
+                                    chevron_color,
+                                )),
                         );
                     }
 
@@ -2349,22 +2351,27 @@ impl OverlayHostView {
         let card_body = match dialog {
             ActiveDialog::NewCollection { parent_key, .. } => {
                 let title = if parent_key.is_some() {
-                    "New Subcollection"
+                    tr(MsgId::DialogNewSubcollectionTitle)
                 } else {
-                    "New Collection"
+                    tr(MsgId::DialogNewCollectionTitle)
                 };
+                let body = tr(MsgId::DialogNewCollectionBody);
+                let create_lbl = tr(MsgId::CommonCreate);
                 self.render_input_dialog(
-                    title,
-                    Some("Enter a name for the new collection."),
-                    "Create",
+                    title.as_ref(),
+                    Some(body.as_ref()),
+                    create_lbl.as_ref(),
                     theme,
                     cx,
                 )
                 .into_any_element()
             }
-            ActiveDialog::RenameCollection { .. } => self
-                .render_input_dialog("Rename Collection", None, "Rename", theme, cx)
-                .into_any_element(),
+            ActiveDialog::RenameCollection { .. } => {
+                let title = tr(MsgId::DialogRenameCollectionTitle);
+                let rename_lbl = tr(MsgId::CommonRename);
+                self.render_input_dialog(title.as_ref(), None, rename_lbl.as_ref(), theme, cx)
+                    .into_any_element()
+            }
             ActiveDialog::NewItem { .. } => {
                 self.render_new_item_dialog(theme, cx).into_any_element()
             }
@@ -2376,14 +2383,18 @@ impl OverlayHostView {
                 .into_any_element(),
             ActiveDialog::ConfirmEmptyTrash { count } => {
                 let n = *count;
-                let body = format!(
-                    "{n} {} will be deleted permanently. This cannot be undone.",
-                    if n == 1 { "item" } else { "items" }
-                );
+                let body = tp(
+                    MsgId::DialogEmptyTrashBody,
+                    n as i64,
+                    &[("count", Arg::Int(n as i64))],
+                )
+                .to_string();
+                let title = tr(MsgId::DialogEmptyTrashTitle);
+                let confirm = tr(MsgId::DialogEmptyTrashConfirm);
                 self.render_confirm_dialog(
-                    "Empty Trash?",
+                    title.as_ref(),
                     body,
-                    "Empty Trash",
+                    confirm.as_ref(),
                     theme,
                     cx.listener(|this, _, _, cx| {
                         this.state.update(cx, |st, cx| {
@@ -2397,14 +2408,15 @@ impl OverlayHostView {
             }
             ActiveDialog::ConfirmFirstSync(partner) => {
                 let partner = *partner;
-                let title = match partner {
-                    SyncPartner::ZoteroOrg => "Before you sync with zotero.org",
-                    SyncPartner::LocalZotero => "Before you sync with Zotero on this computer",
-                };
+                let title = tr(match partner {
+                    SyncPartner::ZoteroOrg => MsgId::DialogFirstSyncZoteroOrgTitle,
+                    SyncPartner::LocalZotero => MsgId::DialogFirstSyncLocalZoteroTitle,
+                });
+                let confirm = tr(MsgId::DialogFirstSyncConfirm);
                 self.render_question_dialog(
-                    title,
+                    title.as_ref(),
                     self.state.read(cx).first_sync_warning(partner),
-                    "I have a backup, sync",
+                    confirm.as_ref(),
                     ButtonVariant::Primary,
                     theme,
                     cx.listener(move |this, _, _, cx| {
@@ -2416,11 +2428,13 @@ impl OverlayHostView {
             }
             ActiveDialog::ConfirmDeleteCollection { key, name } => {
                 let key = key.clone();
+                let title = tf(MsgId::DialogA11yDeleteCollection, &[("name", Arg::Text(name))]);
+                let body = tr(MsgId::DialogDeleteCollectionBody).to_string();
+                let confirm = tr(MsgId::CommonDelete);
                 self.render_confirm_dialog(
-                    &format!("Delete collection \"{name}\"?"),
-                    "The items inside are kept in your library; only the collection is removed."
-                        .into(),
-                    "Delete",
+                    &title,
+                    body,
+                    confirm.as_ref(),
                     theme,
                     cx.listener(move |this, _, _, cx| {
                         let k = key.clone();
@@ -2435,11 +2449,13 @@ impl OverlayHostView {
             }
             ActiveDialog::ConfirmDeleteSavedSearch { key, name } => {
                 let key = key.clone();
+                let title = tf(MsgId::DialogA11yDeleteSavedSearch, &[("name", Arg::Text(name))]);
+                let body = tr(MsgId::DialogDeleteSavedSearchBody).to_string();
+                let confirm = tr(MsgId::CommonDelete);
                 self.render_confirm_dialog(
-                    &format!("Delete saved search \"{name}\"?"),
-                    "Its search conditions are removed for good. The items it finds stay in your library."
-                        .into(),
-                    "Delete",
+                    &title,
+                    body,
+                    confirm.as_ref(),
                     theme,
                     cx.listener(move |this, _, _, cx| {
                         let k = key.clone();
@@ -2457,10 +2473,13 @@ impl OverlayHostView {
             }
             ActiveDialog::ConfirmDeleteTag { tag } => {
                 let tag_name = tag.clone();
+                let title = tf(MsgId::DialogA11yDeleteTag, &[("tag", Arg::Text(tag))]);
+                let body = tr(MsgId::DialogDeleteTagBody).to_string();
+                let confirm = tr(MsgId::DialogDeleteTagConfirm);
                 self.render_confirm_dialog(
-                    &format!("Delete tag \"{tag}\"?"),
-                    "The tag will be removed from all matching items in your library.".into(),
-                    "Delete Tag",
+                    &title,
+                    body,
+                    confirm.as_ref(),
                     theme,
                     cx.listener(move |this, _, _, cx| {
                         let t = tag_name.clone();
@@ -2479,11 +2498,16 @@ impl OverlayHostView {
             ActiveDialog::AddItems(add) => self.render_add_items_dialog(add.clone(), theme, cx),
             ActiveDialog::ConfirmDeleteCollectionAndItems { key, name } => {
                 let key = key.clone();
+                let title = tf(
+                    MsgId::DialogA11yDeleteCollectionAndItems,
+                    &[("name", Arg::Text(name))],
+                );
+                let body = tr(MsgId::DialogDeleteCollectionAndItemsBody).to_string();
+                let confirm = tr(MsgId::DialogDeleteCollectionAndItemsConfirm);
                 self.render_confirm_dialog(
-                    &format!("Delete collection \"{name}\" and items?"),
-                    "The collection, its subcollections, and all items inside will be moved to Trash."
-                        .into(),
-                    "Delete Collection & Items",
+                    &title,
+                    body,
+                    confirm.as_ref(),
                     theme,
                     cx.listener(move |this, _, _, cx| {
                         let k = key.clone();
@@ -2517,42 +2541,44 @@ impl OverlayHostView {
                     cx,
                 )
             }
-            ActiveDialog::RenameSavedSearch { .. } => self
-                .render_input_dialog("Rename Saved Search", None, "Rename", theme, cx)
-                .into_any_element(),
-            ActiveDialog::RenameTag { tag } => self
-                .render_input_dialog(
-                    &format!("Rename tag \"{tag}\""),
-                    Some("Updates all items carrying this tag in the current library."),
-                    "Rename Tag",
-                    theme,
-                    cx,
-                )
-                .into_any_element(),
+            ActiveDialog::RenameSavedSearch { .. } => {
+                let title = tr(MsgId::DialogA11yRenameSavedSearch);
+                let confirm = tr(MsgId::CommonRename);
+                self.render_input_dialog(title.as_ref(), None, confirm.as_ref(), theme, cx)
+                    .into_any_element()
+            }
+            ActiveDialog::RenameTag { tag } => {
+                let title = tf(MsgId::DialogRenameTagTitle, &[("tag", Arg::Text(tag))]);
+                let desc = tr(MsgId::DialogRenameTagDesc);
+                let confirm = tr(MsgId::DialogA11yRenameTag);
+                self.render_input_dialog(&title, Some(desc.as_ref()), confirm.as_ref(), theme, cx)
+                    .into_any_element()
+            }
             ActiveDialog::MergeTag { tag } => self
                 .render_merge_tag_dialog(tag, theme, cx)
                 .into_any_element(),
             ActiveDialog::CollectionStylePicker { key, .. } => self
                 .render_collection_style_picker_dialog(key, theme, cx)
                 .into_any_element(),
-            ActiveDialog::NewCollectionSection { .. } => self
-                .render_input_dialog(
-                    "New Collection Section",
-                    Some("Organise top-level collections into collapsible sidebar sections."),
-                    "Create Section",
+            ActiveDialog::NewCollectionSection { .. } => {
+                let title = tr(MsgId::DialogA11yNewCollectionSection);
+                let desc = tr(MsgId::DialogNewSectionDesc);
+                let confirm = tr(MsgId::DialogNewSectionConfirm);
+                self.render_input_dialog(
+                    title.as_ref(),
+                    Some(desc.as_ref()),
+                    confirm.as_ref(),
                     theme,
                     cx,
                 )
-                .into_any_element(),
-            ActiveDialog::RenameCollectionSection { name } => self
-                .render_input_dialog(
-                    &format!("Rename section \"{name}\""),
-                    None,
-                    "Rename",
-                    theme,
-                    cx,
-                )
-                .into_any_element(),
+                .into_any_element()
+            }
+            ActiveDialog::RenameCollectionSection { name } => {
+                let title = tf(MsgId::DialogRenameSectionTitle, &[("name", Arg::Text(name))]);
+                let confirm = tr(MsgId::CommonRename);
+                self.render_input_dialog(&title, None, confirm.as_ref(), theme, cx)
+                    .into_any_element()
+            }
             ActiveDialog::ShortcutHelp => self
                 .render_shortcut_help_dialog(theme, cx)
                 .into_any_element(),
@@ -2623,28 +2649,32 @@ impl OverlayHostView {
             ActiveDialog::ReferenceUpdates => {
                 self.render_reference_update_dialog(theme, cx)
             }
-            ActiveDialog::EditAttachmentTitle { .. } => div()
-                .debug_selector(|| "dialog-edit-attachment-title".into())
-                .w_full()
-                .child(self.render_input_dialog(
-                    "Edit Title",
-                    Some("Zinc shows this title in the library. The file keeps its name."),
-                    "Save",
-                    theme,
-                    cx,
-                ))
-                .into_any_element(),
-            ActiveDialog::RenameAttachmentFile { .. } => div()
-                .debug_selector(|| "dialog-rename-attachment-file".into())
-                .w_full()
-                .child(self.render_input_dialog(
-                    "Rename Attachment File",
-                    Some("Enter a new file name for this attachment."),
-                    "Rename",
-                    theme,
-                    cx,
-                ))
-                .into_any_element(),
+            ActiveDialog::EditAttachmentTitle { .. } => {
+                let title = tr(MsgId::DialogEditTitleTitle);
+                let hint = tr(MsgId::DialogEditTitleHint);
+                let save = tr(MsgId::CommonSave);
+                div()
+                    .debug_selector(|| "dialog-edit-attachment-title".into())
+                    .w_full()
+                    .child(self.render_input_dialog(&title, Some(&hint), &save, theme, cx))
+                    .into_any_element()
+            }
+            ActiveDialog::RenameAttachmentFile { .. } => {
+                let title = tr(MsgId::DialogA11yRenameAttachmentFile);
+                let desc = tr(MsgId::DialogRenameAttachmentDesc);
+                let confirm = tr(MsgId::CommonRename);
+                div()
+                    .debug_selector(|| "dialog-rename-attachment-file".into())
+                    .w_full()
+                    .child(self.render_input_dialog(
+                        title.as_ref(),
+                        Some(desc.as_ref()),
+                        confirm.as_ref(),
+                        theme,
+                        cx,
+                    ))
+                    .into_any_element()
+            }
             ActiveDialog::ConfirmMoveAttachments {
                 keys,
                 target_dir,
@@ -2654,13 +2684,21 @@ impl OverlayHostView {
                 let keys = keys.clone();
                 let target_dir = target_dir.clone();
                 let is_copy = *is_copy;
-                let title = if is_copy { "Copy Files" } else { "Move Files" };
-                let confirm_label = if is_copy { "Copy" } else { "Move" };
+                let title = tr(if is_copy {
+                    MsgId::DialogA11yCopyFiles
+                } else {
+                    MsgId::DialogA11yMoveFiles
+                });
+                let confirm_label = tr(if is_copy {
+                    MsgId::SecurityCopy
+                } else {
+                    MsgId::SecurityMove
+                });
                 self.render_attachment_confirm_dialog(
                     "dialog-confirm-move-attachments",
-                    title,
+                    title.as_ref(),
                     summary.clone(),
-                    confirm_label,
+                    confirm_label.as_ref(),
                     theme,
                     cx.listener(move |this, _, _, cx| {
                         let keys = keys.clone();
@@ -2676,11 +2714,13 @@ impl OverlayHostView {
             }
             ActiveDialog::ConfirmConvertToStored { keys, summary } => {
                 let keys = keys.clone();
+                let title = tr(MsgId::ItemMenuConvertLinkedToStored);
+                let confirm_label = tr(MsgId::SecurityConvert);
                 self.render_attachment_confirm_dialog(
                     "dialog-confirm-convert-to-stored",
-                    "Convert Linked Files to Stored Files",
+                    title.as_ref(),
                     summary.clone(),
-                    "Convert",
+                    confirm_label.as_ref(),
                     theme,
                     cx.listener(move |this, _, _, cx| {
                         let keys = keys.clone();
@@ -2765,13 +2805,14 @@ impl OverlayHostView {
             div()
                 .mt(px(4.))
                 .flex()
+                .flex_row_dir(theme.dir)
                 .items_center()
                 .justify_end()
                 .gap(px(8.))
                 .child(
                     button(
                         "dialog-cancel-btn",
-                        "Cancel",
+                        tr(MsgId::CommonCancel),
                         None,
                         ButtonVariant::Outline,
                         30.,
@@ -2805,7 +2846,7 @@ impl OverlayHostView {
         let hover_border = with_alpha(theme.primary, 0.5);
         let mut pills = div().flex().flex_wrap().gap(px(6.)).w_full();
 
-        for (idx, &(ty, label)) in NEW_ITEM_TYPES.iter().enumerate() {
+        for (idx, &(ty, _label)) in NEW_ITEM_TYPES.iter().enumerate() {
             let active = self.new_item_type == ty;
             let fg = if active {
                 theme.primary_deep
@@ -2848,7 +2889,7 @@ impl OverlayHostView {
                             })
                             .text_color(fg)
                             .whitespace_nowrap()
-                            .child(label),
+                            .child(zn_ui_theme::localized_item_type_label(ty)),
                     ),
             );
         }
@@ -2858,7 +2899,7 @@ impl OverlayHostView {
             .flex_col()
             .gap(px(12.))
             .w_full()
-            .child(dialog_title("New Item", theme))
+            .child(dialog_title(tr(MsgId::DialogNewItemTitle).as_ref(), theme))
             .child(
                 div()
                     .flex()
@@ -2869,7 +2910,7 @@ impl OverlayHostView {
                             .text_size(px(11.5 * theme.scale))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.muted_foreground)
-                            .child("Item Type"),
+                            .child(tr(MsgId::ColItemType)),
                     )
                     .child(pills),
             )
@@ -2883,7 +2924,7 @@ impl OverlayHostView {
                             .text_size(px(11.5 * theme.scale))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.muted_foreground)
-                            .child("Title"),
+                            .child(tr(MsgId::ColTitle)),
                     )
                     .child(self.dialog_input.clone()),
             )
@@ -2897,7 +2938,7 @@ impl OverlayHostView {
                     .child(
                         button(
                             "dialog-new-item-cancel",
-                            "Cancel",
+                            zn_ui_theme::tr(zn_i18n::MsgId::CommonCancel),
                             None,
                             ButtonVariant::Outline,
                             30.,
@@ -2908,7 +2949,7 @@ impl OverlayHostView {
                     .child(
                         button(
                             "dialog-new-item-create",
-                            "Create Item",
+                            zn_ui_theme::tr(zn_i18n::MsgId::ChromeCreateItemBtn),
                             None,
                             ButtonVariant::Primary,
                             30.,
@@ -2935,7 +2976,8 @@ impl OverlayHostView {
         let accent = theme.accent;
 
         let mut grid = div().flex().flex_wrap().gap(px(8.)).w_full();
-        for (idx, &(name, hex)) in TAG_PALETTE.iter().enumerate() {
+        for (idx, &(name_id, hex)) in TAG_PALETTE.iter().enumerate() {
+            let name = tr(name_id);
             let selected = current_color.as_deref() == Some(&hex.to_ascii_lowercase());
             let swatch_color = parse_hex_color(hex).unwrap_or(theme.primary);
             let tag_clone = tag.to_owned();
@@ -2946,7 +2988,13 @@ impl OverlayHostView {
                     .id(("tag-swatch", idx))
                     .tab_index(0)
                     .role(Role::RadioButton)
-                    .aria_label(format!("{name} (slot {})", idx + 1))
+                    .aria_label(tf(
+                        MsgId::A11yTagSwatchSlot,
+                        &[
+                            ("name", Arg::Text(name.as_ref())),
+                            ("slot", Arg::Int((idx + 1) as i64)),
+                        ],
+                    ))
                     .aria_toggled(if selected {
                         Toggled::True
                     } else {
@@ -3009,7 +3057,7 @@ impl OverlayHostView {
             footer = footer.child(
                 button(
                     "dialog-tag-color-remove",
-                    "Remove colour",
+                    zn_ui_theme::tr(zn_i18n::MsgId::SidebarRemoveColour),
                     None,
                     ButtonVariant::Outline,
                     30.,
@@ -3028,7 +3076,7 @@ impl OverlayHostView {
         footer = footer.child(
             button(
                 "dialog-tag-color-cancel",
-                "Cancel",
+                zn_ui_theme::tr(zn_i18n::MsgId::CommonCancel),
                 None,
                 ButtonVariant::Outline,
                 30.,
@@ -3042,7 +3090,10 @@ impl OverlayHostView {
             .flex_col()
             .gap(px(12.))
             .w_full()
-            .child(dialog_title(&format!("Colour for \"{tag}\""), theme))
+            .child(dialog_title(
+                &zn_ui_theme::tf(MsgId::ChromeColorForTag, &[("tag", Arg::Text(&tag))]),
+                theme,
+            ))
             .child(grid)
             .child(footer)
     }
@@ -3100,7 +3151,7 @@ impl OverlayHostView {
                     .py(px(28.))
                     .text_size(px(13. * theme.scale))
                     .text_color(muted_fg)
-                    .child("No matching tabs"),
+                    .child(tr(MsgId::ChromeNoMatchingTabs)),
             );
         } else {
             if !open_entries.is_empty() {
@@ -3112,7 +3163,7 @@ impl OverlayHostView {
                         .text_size(px(11. * theme.scale))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(muted_fg)
-                        .child("Open Tabs"),
+                        .child(tr(MsgId::ChromeOpenTabs)),
                 );
                 for (idx, entry) in open_entries.into_iter().enumerate() {
                     let target = entry.target.clone();
@@ -3124,6 +3175,7 @@ impl OverlayHostView {
                     let mut row = div()
                         .id(("tabs-switcher-open", idx))
                         .flex()
+                        .flex_row_dir(theme.dir)
                         .flex_none()
                         .w_full()
                         .items_center()
@@ -3169,7 +3221,7 @@ impl OverlayHostView {
 
                     if entry.is_pinned {
                         row = row.child(tabs_switcher_badge(
-                            "Pinned",
+                            tr(MsgId::ItemMenuPinned),
                             theme.primary_soft,
                             theme.primary_deep,
                             theme,
@@ -3177,7 +3229,7 @@ impl OverlayHostView {
                     }
                     if entry.is_split {
                         row = row.child(tabs_switcher_badge(
-                            "Split",
+                            tr(MsgId::NoteModeSplit),
                             theme.secondary,
                             theme.secondary_foreground,
                             theme,
@@ -3202,13 +3254,14 @@ impl OverlayHostView {
                         .text_size(px(11. * theme.scale))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(muted_fg)
-                        .child("Recently Closed"),
+                        .child(tr(MsgId::ChromeRecentlyClosed)),
                 );
                 for (idx, entry) in closed_entries.into_iter().enumerate() {
                     let hist_idx = entry.history_index;
                     let row = div()
                         .id(("tabs-switcher-closed", idx))
                         .flex()
+                        .flex_row_dir(theme.dir)
                         .flex_none()
                         .w_full()
                         .items_center()
@@ -3237,7 +3290,7 @@ impl OverlayHostView {
                                 .child(entry.title),
                         )
                         .child(tabs_switcher_badge(
-                            "Reopen",
+                            tr(MsgId::ChromeSwitcherReopen),
                             theme.muted,
                             muted_fg,
                             theme,
@@ -3289,7 +3342,7 @@ impl OverlayHostView {
                     .track_focus(&self.dialog_focus_handle)
                     .tab_group()
                     .role(Role::Dialog)
-                    .aria_label("Switch tabs")
+                    .aria_label(tr(MsgId::ChromeSwitchTabsAria))
                     .on_key_down(cx.listener(Self::on_dialog_key_down))
                     .occlude()
                     .relative()
@@ -3320,7 +3373,7 @@ impl OverlayHostView {
                                     .id("tabs-switcher-close")
                                     .tab_index(0)
                                     .role(Role::Button)
-                                    .aria_label("Close tab switcher")
+                                    .aria_label(tr(MsgId::ChromeCloseTabSwitcherAria))
                                     .flex()
                                     .size(px(26.))
                                     .flex_none()
@@ -3347,12 +3400,16 @@ impl OverlayHostView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let app = pending.app.as_deref().map_or_else(
-            || "your system's default application for that file type".to_owned(),
+            || tr(MsgId::ChromeGroupAttachDefaultApp).to_string(),
             zn_ui_theme::platform::app_name,
         );
-        let message = format!(
-            "\"{}\" is stored in the shared group library \"{}\". Opening it will run {app}.",
-            pending.filename, pending.library_name
+        let message = tf(
+            MsgId::ChromeGroupAttachConfirmBody,
+            &[
+                ("filename", Arg::Text(&pending.filename)),
+                ("library", Arg::Text(&pending.library_name)),
+                ("app", Arg::Text(&app)),
+            ],
         );
 
         div()
@@ -3392,7 +3449,7 @@ impl OverlayHostView {
                     .track_focus(&self.dialog_focus_handle)
                     .tab_group()
                     .role(Role::AlertDialog)
-                    .aria_label("Open file from shared group library?")
+                    .aria_label(tr(MsgId::ChromeOpenSharedGroupFile))
                     .on_key_down(cx.listener(Self::on_dialog_key_down))
                     .occlude()
                     .relative()
@@ -3426,7 +3483,7 @@ impl OverlayHostView {
                                     .child(icon("alert-triangle", 16., theme.warning_foreground)),
                             )
                             .child(dialog_title(
-                                "Open file from shared group library?",
+                                zn_ui_theme::tr(zn_i18n::MsgId::ChromeOpenGroupFileTitle).as_ref(),
                                 theme,
                             )),
                     )
@@ -3473,7 +3530,7 @@ impl OverlayHostView {
                             .child(
                                 button(
                                     "group-att-confirm-cancel",
-                                    "Cancel",
+                                    zn_ui_theme::tr(zn_i18n::MsgId::SecurityCancel),
                                     None,
                                     ButtonVariant::Outline,
                                     30.,
@@ -3489,7 +3546,7 @@ impl OverlayHostView {
                             .child(
                                 button(
                                     "group-att-confirm-open",
-                                    "Open File",
+                                    zn_ui_theme::tr(zn_i18n::MsgId::ChromeOpenFileBtn),
                                     None,
                                     ButtonVariant::Primary,
                                     30.,
@@ -3540,13 +3597,14 @@ impl OverlayHostView {
                 div()
                     .mt(px(4.))
                     .flex()
+                    .flex_row_dir(theme.dir)
                     .items_center()
                     .justify_end()
                     .gap(px(8.))
                     .child(
                         button(
                             "dialog-confirm-cancel",
-                            "Cancel",
+                            tr(MsgId::SecurityCancel),
                             None,
                             ButtonVariant::Outline,
                             30.,
@@ -3590,13 +3648,14 @@ impl OverlayHostView {
                 div()
                     .mt(px(4.))
                     .flex()
+                    .flex_row_dir(theme.dir)
                     .items_center()
                     .justify_end()
                     .gap(px(8.))
                     .child(
                         button(
                             "dialog-attachment-cancel",
-                            "Cancel",
+                            zn_ui_theme::tr(zn_i18n::MsgId::SecurityCancel),
                             None,
                             ButtonVariant::Outline,
                             30.,
@@ -3626,7 +3685,7 @@ impl OverlayHostView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let cards = self.state.read(cx).card_view_config();
-        let toggle = |id, label, checked, field: fn(&mut AppState) -> &mut bool| {
+        let toggle = |id, label: SharedString, checked, field: fn(&mut AppState) -> &mut bool| {
             customize_toggle_row(
                 id,
                 label,
@@ -3642,7 +3701,7 @@ impl OverlayHostView {
                 }),
             )
         };
-        let heading = |label: &'static str| {
+        let heading = |label: SharedString| {
             div()
                 .text_size(px(13. * theme.scale))
                 .font_weight(FontWeight::MEDIUM)
@@ -3655,27 +3714,27 @@ impl OverlayHostView {
             .flex_none()
             .gap(px(10.))
             .child(card_choice_row(
-                heading("Card density"),
+                heading(tr(MsgId::CardDensityLabel)),
                 cards.density,
                 &[
                     (
                         "density-comfortable",
-                        "Comfortable",
+                        tr(MsgId::CardDensityComfortable),
                         CardDensity::Comfortable,
                     ),
-                    ("density-compact", "Compact", CardDensity::Compact),
+                    ("density-compact", tr(MsgId::CardDensityCompact), CardDensity::Compact),
                 ],
                 theme,
                 &self.state,
                 |st, density| st.card_density = density,
             ))
             .child(card_choice_row(
-                heading("Right-side preview"),
+                heading(tr(MsgId::CardPreviewRightSide)),
                 cards.tile,
                 &[
-                    ("card-tile-pdf-site", "PDF & Site", CardTileMode::PdfOrSite),
-                    ("card-tile-pdf", "PDF only", CardTileMode::PdfOnly),
-                    ("card-tile-off", "Off", CardTileMode::Off),
+                    ("card-tile-pdf-site", tr(MsgId::CardPreviewPdfAndSite), CardTileMode::PdfOrSite),
+                    ("card-tile-pdf", tr(MsgId::CardPreviewPdfOnly), CardTileMode::PdfOnly),
+                    ("card-tile-off", tr(MsgId::CommonOff), CardTileMode::Off),
                 ],
                 theme,
                 &self.state,
@@ -3683,7 +3742,7 @@ impl OverlayHostView {
             ))
             .child(toggle(
                 "card-opt-fetch-site-icons",
-                "Fetch website favicons",
+                tr(MsgId::CardOptFetchFavicons),
                 cards.fetch_site_icons,
                 |st| &mut st.card_fetch_site_icons,
             ))
@@ -3691,91 +3750,91 @@ impl OverlayHostView {
                 div()
                     .text_size(px(12. * theme.scale))
                     .text_color(theme.muted_foreground)
-                    .child("Fetching icons sends requests to websites in your library."),
+                    .child(tr(MsgId::ChromeFetchIconsHint)),
             )
             .child(divider(theme))
-            .child(heading("Fields"))
+            .child(heading(tr(MsgId::ListCompactFields)))
             .child(toggle(
                 "card-opt-star",
-                "Show star toggle",
+                tr(MsgId::CardOptShowStar),
                 cards.show_star,
                 |st| &mut st.show_card_star,
             ))
             .child(toggle(
                 "card-opt-tags",
-                "Show tag badges",
+                tr(MsgId::CardOptShowTags),
                 cards.show_tags,
                 |st| &mut st.show_card_tags,
             ))
             .child(toggle(
                 "card-opt-venue",
-                "Show venue / publication",
+                tr(MsgId::CardOptShowVenue),
                 cards.show_venue,
                 |st| &mut st.show_card_venue,
             ))
             .child(toggle(
                 "card-opt-abstract",
-                "Show abstract snippet",
+                tr(MsgId::CardOptShowAbstract),
                 cards.show_abstract,
                 |st| &mut st.show_card_abstract,
             ))
-            .child(toggle("card-opt-doi", "Show DOI", cards.show_doi, |st| {
+            .child(toggle("card-opt-doi", tr(MsgId::ChromeShowDoi), cards.show_doi, |st| {
                 &mut st.show_card_doi
             }))
             .child(toggle(
                 "card-opt-citekey",
-                "Show citation key",
+                tr(MsgId::CardOptShowCitekey),
                 cards.show_citekey,
                 |st| &mut st.show_card_citekey,
             ))
             .child(toggle(
                 "card-opt-icons",
-                "Show item type & attachment icons",
+                tr(MsgId::CardOptShowIcons),
                 cards.show_icons,
                 |st| &mut st.show_card_icons,
             ))
             .child(toggle(
                 "card-opt-unread",
-                "Show unread dots",
+                tr(MsgId::CardOptShowUnread),
                 cards.show_unread,
                 |st| &mut st.show_unread_dots,
             ))
             .child(toggle(
                 "card-opt-checkboxes",
-                "Show selection checkboxes",
+                tr(MsgId::CardOptShowCheckboxes),
                 cards.show_checkbox,
                 |st| &mut st.show_list_checkboxes,
             ))
             .child(divider(theme))
-            .child(heading("Action buttons"))
+            .child(heading(tr(MsgId::ChromeActionButtons)))
             .child(toggle(
                 "card-opt-actions",
-                "Show action buttons",
+                tr(MsgId::CardOptShowActions),
                 cards.show_actions,
                 |st| &mut st.show_card_actions,
             ))
             .when(cards.show_actions, |d| {
                 d.child(toggle(
                     "card-opt-action-primary",
-                    "Open / Find PDF",
+                    tr(MsgId::CardOptActionPrimary),
                     cards.actions.primary,
                     |st| &mut st.show_card_action_primary,
                 ))
                 .child(toggle(
                     "card-opt-action-webpage",
-                    "Open webpage",
+                    tr(MsgId::CardOptActionWebpage),
                     cards.actions.webpage,
                     |st| &mut st.show_card_action_webpage,
                 ))
                 .child(toggle(
                     "card-opt-action-cite",
-                    "Cite",
+                    tr(MsgId::SettingsSecCite),
                     cards.actions.cite,
                     |st| &mut st.show_card_action_cite,
                 ))
                 .child(toggle(
                     "card-opt-action-quick-copy",
-                    "Quick Copy",
+                    tr(MsgId::CardOptActionQuickCopy),
                     cards.actions.quick_copy,
                     |st| &mut st.show_card_action_quick_copy,
                 ))
@@ -3787,7 +3846,7 @@ impl OverlayHostView {
             .min_h_0()
             .gap(px(10.))
             .w_full()
-            .child(dialog_title("Customise Cards", theme))
+            .child(dialog_title(tr(MsgId::ChromeCustomizeCardsTitle).as_ref(), theme))
             .child(
                 div()
                     .id("customize-cards-scroll")
@@ -3809,7 +3868,7 @@ impl OverlayHostView {
                     .child(
                         button(
                             "dialog-customize-reset",
-                            "Reset Defaults",
+                            zn_ui_theme::tr(zn_i18n::MsgId::ChromeResetDefaultsBtn),
                             None,
                             ButtonVariant::Ghost,
                             30.,
@@ -3825,7 +3884,7 @@ impl OverlayHostView {
                     .child(
                         button(
                             "dialog-customize-done",
-                            "Done",
+                            zn_ui_theme::tr(zn_i18n::MsgId::CommonDone),
                             None,
                             ButtonVariant::Primary,
                             30.,
@@ -3845,29 +3904,35 @@ impl OverlayHostView {
         let draft = self.identifier_input.read(cx).text().trim().to_owned();
         let progress = self.state.read(cx).add_identifier_progress();
         let addable = AppState::has_addable_identifiers(&draft);
-        let (status_badge_label, status_detail, is_detected): (String, String, bool) =
+        let (status_badge_label, status_detail, is_detected): (SharedString, SharedString, bool) =
             if let Some((done, total)) = progress {
                 (
-                    "Adding items…".into(),
-                    format!("Finished {done} of {total}. This window closes when everything is added."),
+                    tr(MsgId::ChromeAddIdAdding),
+                    zn_ui_theme::tf(
+                        MsgId::ChromeAddIdFinished,
+                        &[
+                            ("done", Arg::Int(done as i64)),
+                            ("total", Arg::Int(total as i64)),
+                        ],
+                    ),
                     true,
                 )
             } else if draft.is_empty() {
                 (
-                    "Ready".into(),
-                    "Type or paste identifiers or web page addresses. Shift+Enter starts a new line.".into(),
+                    tr(MsgId::ChromeAddIdReady),
+                    tr(MsgId::ChromeAddIdReadyDetail),
                     false,
                 )
             } else if addable {
                 (
-                    "Ready to add".into(),
-                    "Press Enter to look up and add everything you entered.".into(),
+                    tr(MsgId::ChromeAddIdReadyToAdd),
+                    tr(MsgId::ChromeAddIdReadyToAddDetail),
                     true,
                 )
             } else {
                 (
-                    "Nothing to add yet".into(),
-                    "Enter a DOI, ISBN, PMID, PMCID, arXiv ID, or a web page address.".into(),
+                    tr(MsgId::ChromeAddIdNothingYet),
+                    tr(MsgId::ChromeAddIdNothingYetDetail),
                     false,
                 )
             };
@@ -3877,15 +3942,12 @@ impl OverlayHostView {
             .flex_col()
             .gap(px(12.))
             .w_full()
-            .child(dialog_title("Add Item by Identifier", theme))
-            .child(dialog_description(
-                "Supports DOI, ISBN, PMID, PMCID, arXiv ID, and web page addresses. Put one on each line, then press Enter.",
-                theme,
-            ))
+            .child(dialog_title(tr(MsgId::DialogAddByIdTitle).as_ref(), theme))
+            .child(dialog_description(tr(MsgId::DialogAddByIdDesc).as_ref(), theme))
             .child(self.identifier_input.clone())
             .child(
                 div()
-                    .flex()
+                    .flex_row_dir(theme.dir)
                     .items_center()
                     .gap(px(8.))
                     .rounded(px(theme.radius_md))
@@ -3944,14 +4006,14 @@ impl OverlayHostView {
             .child(
                 div()
                     .mt(px(4.))
-                    .flex()
+                    .flex_row_dir(theme.dir)
                     .items_center()
                     .justify_end()
                     .gap(px(8.))
                     .child(
                         button(
                             "dialog-id-cancel",
-                            "Cancel",
+                            tr(MsgId::CommonCancel),
                             None,
                             ButtonVariant::Outline,
                             30.,
@@ -3962,7 +4024,11 @@ impl OverlayHostView {
                     .child(
                         button(
                             "dialog-id-confirm",
-                            if progress.is_some() { "Adding…" } else { "Add" },
+                            if progress.is_some() {
+                                tr(MsgId::ChromeAddingEllipsis)
+                            } else {
+                                tr(MsgId::CommonAdd)
+                            },
                             Some("wand-sparkles"),
                             ButtonVariant::Primary,
                             30.,
@@ -3986,7 +4052,12 @@ impl OverlayHostView {
             .gap(px(6.))
             .w_full();
 
-        for (idx, &(fmt_id, label)) in IMPORT_FORMATS.iter().enumerate() {
+        for (idx, &(fmt_id, raw_label)) in IMPORT_FORMATS.iter().enumerate() {
+            let label = match fmt_id {
+                "auto" => tr(MsgId::ChromeImportAuto),
+                "sqlite" => tr(MsgId::ChromeImportZoteroLibrary),
+                _ => SharedString::from(raw_label),
+            };
             let active = self.import_format == fmt_id;
             let fg = if active {
                 theme.primary_deep
@@ -4045,9 +4116,8 @@ impl OverlayHostView {
             .flex_col()
             .gap(px(12.))
             .w_full()
-            .child(dialog_title("Import References", theme))
-            .child(dialog_description(
-                "Import references from BibTeX, RIS, CSL-JSON, EndNote XML, Zotero RDF, PubMed, MODS, Zotero, or Mendeley Desktop.",
+            .child(dialog_title(tr(MsgId::ChromeImportTitle).as_ref(), theme))
+            .child(dialog_description(zn_ui_theme::tr(zn_i18n::MsgId::ChromeImportDesc),
                 theme,
             ))
             .child(
@@ -4061,7 +4131,7 @@ impl OverlayHostView {
                             .text_size(px(11.5 * theme.scale))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.muted_foreground)
-                            .child("Source file path"),
+                            .child(tr(MsgId::ChromeSourceFilePath)),
                     )
                     .child(
                         div()
@@ -4079,7 +4149,7 @@ impl OverlayHostView {
                             .child(
                                 button(
                                     "dialog-import-browse",
-                                    "Browse…",
+                                    zn_ui_theme::tr(zn_i18n::MsgId::ChromeBrowseEllipsis),
                                     Some("folder-open"),
                                     ButtonVariant::Outline,
                                     30.,
@@ -4117,7 +4187,7 @@ impl OverlayHostView {
                                         .text_size(px(11.5 * theme.scale))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.primary_deep)
-                                        .child("Mendeley Desktop library location"),
+                                        .child(tr(MsgId::ChromeMendeleyLocation)),
                                 )
                                 .child(
                                     div()
@@ -4139,7 +4209,7 @@ impl OverlayHostView {
                             .text_size(px(11.5 * theme.scale))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.muted_foreground)
-                            .child("Format"),
+                            .child(tr(MsgId::ChromeFormat)),
                     )
                     .child(pills),
             )
@@ -4153,7 +4223,7 @@ impl OverlayHostView {
                     .child(
                         button(
                             "dialog-import-cancel",
-                            "Cancel",
+                            zn_ui_theme::tr(zn_i18n::MsgId::CommonCancel),
                             None,
                             ButtonVariant::Outline,
                             30.,
@@ -4164,7 +4234,7 @@ impl OverlayHostView {
                     .child(
                         button(
                             "dialog-import-submit",
-                            "Import",
+                            zn_ui_theme::tr(zn_i18n::MsgId::DialogImportTitle),
                             Some("upload"),
                             ButtonVariant::Primary,
                             30.,
@@ -4243,9 +4313,9 @@ impl OverlayHostView {
             .flex_col()
             .gap(px(12.))
             .w_full()
-            .child(dialog_title("Export Library", theme))
+            .child(dialog_title(tr(MsgId::ChromeExportTitle).as_ref(), theme))
             .child(dialog_description(
-                &format!("Export {scope} to a standard bibliographic interchange format."),
+                &tf(MsgId::ChromeExportScopeDesc, &[("scope", Arg::Text(scope))]),
                 theme,
             ))
             .child(
@@ -4258,7 +4328,7 @@ impl OverlayHostView {
                             .text_size(px(11.5 * theme.scale))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.muted_foreground)
-                            .child("Format"),
+                            .child(tr(MsgId::ChromeFormat)),
                     )
                     .child(pills),
             )
@@ -4273,7 +4343,7 @@ impl OverlayHostView {
                             .text_size(px(11.5 * theme.scale))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.muted_foreground)
-                            .child("Destination path"),
+                            .child(tr(MsgId::ChromeDestinationPath)),
                     )
                     .child(
                         div()
@@ -4285,7 +4355,7 @@ impl OverlayHostView {
                             .child(
                                 button(
                                     "dialog-export-browse",
-                                    "Browse…",
+                                    zn_ui_theme::tr(zn_i18n::MsgId::ChromeBrowseEllipsis),
                                     Some("folder-open"),
                                     ButtonVariant::Outline,
                                     30.,
@@ -4307,7 +4377,7 @@ impl OverlayHostView {
                     .child(
                         button(
                             "dialog-export-cancel",
-                            "Cancel",
+                            zn_ui_theme::tr(zn_i18n::MsgId::CommonCancel),
                             None,
                             ButtonVariant::Outline,
                             30.,
@@ -4318,7 +4388,7 @@ impl OverlayHostView {
                     .child(
                         button(
                             "dialog-export-submit",
-                            "Export",
+                            zn_ui_theme::tr(zn_i18n::MsgId::DialogExportTitle),
                             Some("download"),
                             ButtonVariant::Primary,
                             30.,
@@ -4340,7 +4410,7 @@ impl OverlayHostView {
             let col = st.collections.iter().find(|c| c.key == key);
             (
                 col.map(|c| c.name.clone())
-                    .unwrap_or_else(|| "Collection".into()),
+                    .unwrap_or_else(|| tr(MsgId::ChromeColStyleDefaultName).to_string()),
                 st.collection_styles.style_of(key),
                 st.collection_styles.sections.clone(),
                 col.is_some_and(|c| c.parent_key.is_some()),
@@ -4358,10 +4428,14 @@ impl OverlayHostView {
 
         let hover_bg = with_alpha(theme.foreground, 0.05);
         let accent = theme.accent;
-        let tabs: &[(&str, &str)] = if is_nested {
-            &[("color", "Colour"), ("icon", "Icon")]
+        let tabs: &[(&str, MsgId)] = if is_nested {
+            &[("color", MsgId::ChromeColStyleTabColour), ("icon", MsgId::ChromeColStyleTabIcon)]
         } else {
-            &[("color", "Colour"), ("icon", "Icon"), ("section", "Section")]
+            &[
+                ("color", MsgId::ChromeColStyleTabColour),
+                ("icon", MsgId::ChromeColStyleTabIcon),
+                ("section", MsgId::ChromeColStyleTabSection),
+            ]
         };
 
         let mut tab_bar = div()
@@ -4372,7 +4446,8 @@ impl OverlayHostView {
             .bg(theme.muted)
             .p(px(2.))
             .w_full();
-        for (tidx, &(tid, tlabel)) in tabs.iter().enumerate() {
+        for (tidx, &(tid, tlabel_id)) in tabs.iter().enumerate() {
+            let tlabel = tr(tlabel_id);
             let active = self.col_style_tab == tid;
             tab_bar = tab_bar.child(
                 div()
@@ -4512,7 +4587,7 @@ impl OverlayHostView {
                             div()
                                 .text_size(px(12.5 * theme.scale))
                                 .text_color(theme.foreground)
-                                .child("None (Default Collections)"),
+                                .child(tr(MsgId::ChromeNoneDefaultCollections)),
                         )
                         .when(none_sel, |d| d.child(icon("check", 14., theme.primary))),
                 );
@@ -4569,7 +4644,7 @@ impl OverlayHostView {
                     div().mt(px(4.)).child(
                         button(
                             "col-sec-new-btn",
-                            "New Section…",
+                            zn_ui_theme::tr(zn_i18n::MsgId::ChromeNewSectionEllipsis),
                             Some("folder-plus"),
                             ButtonVariant::Outline,
                             30.,
@@ -4591,7 +4666,7 @@ impl OverlayHostView {
             _ => {
                 // Colour tab: 8 exact Quiet Paper palette colors + Default
                 let mut grid = div().flex().flex_wrap().gap(px(8.)).w_full();
-                for (idx, &(cid, cname, hex)) in COLLECTION_PALETTE.iter().enumerate() {
+                for (idx, &(cid, _cname, hex)) in COLLECTION_PALETTE.iter().enumerate() {
                     let selected = style.color.as_deref() == Some(cid);
                     let sw = parse_hex_color(hex).unwrap_or(theme.primary);
                     let k_col = key.to_owned();
@@ -4626,7 +4701,7 @@ impl OverlayHostView {
                                 div()
                                     .text_size(px(12. * theme.scale))
                                     .text_color(theme.secondary_foreground)
-                                    .child(cname),
+                                    .child(zn_ui_state::palette_label_tr(cid)),
                             ),
                     );
                 }
@@ -4676,7 +4751,7 @@ impl OverlayHostView {
                             div()
                                 .text_size(px(12. * theme.scale))
                                 .text_color(theme.secondary_foreground)
-                                .child("Default"),
+                                .child(tr(MsgId::ChromeDefault)),
                         ),
                 );
                 grid.into_any_element()
@@ -4688,11 +4763,11 @@ impl OverlayHostView {
             .flex_col()
             .gap(px(12.))
             .w_full()
-            .child(dialog_title("Collection Appearance", theme))
+            .child(dialog_title(tr(MsgId::ChromeCollectionAppearance).as_ref(), theme))
             // Live preview chip
             .child(
                 div()
-                    .flex()
+                    .flex_row_dir(theme.dir)
                     .items_center()
                     .gap(px(8.))
                     .rounded(px(theme.radius_md))
@@ -4725,7 +4800,7 @@ impl OverlayHostView {
                     .child(
                         button(
                             "dialog-col-style-done",
-                            "Done",
+                            zn_ui_theme::tr(zn_i18n::MsgId::CommonDone),
                             None,
                             ButtonVariant::Primary,
                             30.,
@@ -4789,12 +4864,14 @@ impl OverlayHostView {
             .flex_col()
             .gap(px(12.))
             .w_full()
-            .child(dialog_title(&format!("Merge tag \"{tag}\""), theme))
-            .child(dialog_description(
-                "All items with this tag will receive the target tag, and the original tag will be removed.",
+            .child(dialog_title(
+                &zn_ui_theme::tf(MsgId::ChromeMergeTagTitle, &[("tag", Arg::Text(&tag))]),
                 theme,
             ))
-            .child(dialog_field_label("Target tag", theme, self.dialog_input.clone()))
+            .child(dialog_description(zn_ui_theme::tr(zn_i18n::MsgId::ChromeMergeTagsDesc),
+                theme,
+            ))
+            .child(dialog_field_label(tr(MsgId::ChromeTargetTag).as_ref(), theme, self.dialog_input.clone()))
             .when(!candidates.is_empty(), |d| {
                 d.child(
                     div()
@@ -4806,7 +4883,7 @@ impl OverlayHostView {
                                 .text_size(px(11. * theme.scale))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.muted_foreground)
-                                .child("Existing tags"),
+                                .child(tr(MsgId::ChromeExistingTags)),
                         )
                         .child(chips),
                 )
@@ -4821,7 +4898,7 @@ impl OverlayHostView {
                     .child(
                         button(
                             "dialog-merge-tag-cancel",
-                            "Cancel",
+                            zn_ui_theme::tr(zn_i18n::MsgId::CommonCancel),
                             None,
                             ButtonVariant::Outline,
                             30.,
@@ -4832,7 +4909,7 @@ impl OverlayHostView {
                     .child(
                         button(
                             "dialog-merge-tag-confirm",
-                            "Merge Tags",
+                            zn_ui_theme::tr(zn_i18n::MsgId::ChromeMergeTagsBtn),
                             Some("git-merge"),
                             ButtonVariant::Primary,
                             30.,
@@ -4850,28 +4927,28 @@ impl OverlayHostView {
     ) -> impl IntoElement {
         // Shortcuts that can be changed in Settings show the keys now in force.
         let shortcuts = self.state.read(cx).shortcuts.clone();
-        let changeable = |rows: &[(&str, &str)]| -> Vec<(String, String)> {
+        let changeable = |rows: &[(&str, MsgId)]| -> Vec<(String, String)> {
             rows.iter()
-                .map(|(id, desc)| (shortcuts.display(id), (*desc).to_owned()))
+                .map(|(id, desc)| (shortcuts.display(id), tr(*desc).to_string()))
                 .collect()
         };
         let mut view_rows = changeable(&[
-            ("library.copy_citation", "Copy citation"),
-            ("library.copy_bibliography", "Copy bibliography"),
-            ("app.settings", "Open Settings"),
-            ("app.toggle_sidebar", "Toggle left sidebar"),
-            ("app.toggle_item_pane", "Toggle item pane"),
-            ("nav.next_pane", "Move to the next pane"),
-            ("nav.previous_pane", "Move to the previous pane"),
-            ("tabs.next", "Next tab"),
-            ("tabs.previous", "Previous tab"),
-            ("tabs.close", "Close the current tab"),
+            ("library.copy_citation", MsgId::ChromeCiteCopyCitationTip),
+            ("library.copy_bibliography", MsgId::ChromeShortcutsCopyBib),
+            ("app.settings", MsgId::ShortcutOpenSettings),
+            ("app.toggle_sidebar", MsgId::ChromeShortcutsToggleLeftSb),
+            ("app.toggle_item_pane", MsgId::A11yToggleItemPane),
+            ("nav.next_pane", MsgId::ShortcutNextPane),
+            ("nav.previous_pane", MsgId::ShortcutPrevPane),
+            ("tabs.next", MsgId::ChromeShortcutsNextTab),
+            ("tabs.previous", MsgId::ChromeShortcutsPrevTab),
+            ("tabs.close", MsgId::ShortcutCloseTab),
         ]);
         view_rows.push((
             zn_ui_state::platform_keys("Ctrl+1 – 9"),
-            "Go to tab 1–9 (9 is the last)".to_owned(),
+            tr(MsgId::ChromeShortcutsGoToTab).to_string(),
         ));
-        view_rows.push(("Esc".to_owned(), "Close menus & dialogs".to_owned()));
+        view_rows.push(("Esc".to_owned(), tr(MsgId::ChromeShortcutsCloseMenus).to_string()));
         // In the library the document-search keys also go to the quick search box.
         let mut library_rows = vec![(
             format!(
@@ -4879,18 +4956,18 @@ impl OverlayHostView {
                 shortcuts.display("reader.find"),
                 shortcuts.display("library.focus_search")
             ),
-            "Focus quick search".to_owned(),
+            tr(MsgId::ChromeShortcutsFocusSearch).to_string(),
         )];
         library_rows.extend(changeable(&[
-            ("library.advanced_search", "Advanced / Saved search"),
-            ("library.new_item", "New item"),
-            ("library.add_by_identifier", "Add by identifier (DOI/ISBN)"),
+            ("library.advanced_search", MsgId::ChromeShortcutsAdvSearch),
+            ("library.new_item", MsgId::ChromeShortcutsNewItem),
+            ("library.add_by_identifier", MsgId::ChromeShortcutsAddById),
         ]));
-        library_rows.push(("1 – 9".to_owned(), "Toggle coloured tag slots 1–9".to_owned()));
-        library_rows.push(("Delete".to_owned(), "Move selected items to Trash".to_owned()));
-        let groups: Vec<(&str, Vec<(String, String)>)> = vec![
-            ("Library & Search", library_rows),
-            ("Citations & View", view_rows),
+        library_rows.push(("1 – 9".to_owned(), tr(MsgId::ChromeShortcutsToggleColorTags).to_string()));
+        library_rows.push(("Delete".to_owned(), tr(MsgId::ChromeShortcutsMoveTrash).to_string()));
+        let groups: Vec<(SharedString, Vec<(String, String)>)> = vec![
+            (tr(MsgId::ChromeShortcutsGrpLibrary), library_rows),
+            (tr(MsgId::ChromeShortcutsGrpView), view_rows),
         ];
 
         let mut cols = div().flex().gap(px(16.)).w_full();
@@ -4943,7 +5020,7 @@ impl OverlayHostView {
             .flex_col()
             .gap(px(12.))
             .w_full()
-            .child(dialog_title("Keyboard Shortcuts", theme))
+            .child(dialog_title(tr(MsgId::ChromeKeyboardShortcutsTitle).as_ref(), theme))
             .child(cols)
             .child(
                 div()
@@ -4953,7 +5030,7 @@ impl OverlayHostView {
                     .child(
                         button(
                             "dialog-shortcuts-done",
-                            "Close",
+                            zn_ui_theme::tr(zn_i18n::MsgId::CommonClose),
                             None,
                             ButtonVariant::Primary,
                             30.,
@@ -4969,54 +5046,61 @@ impl OverlayHostView {
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let rows: Vec<(&'static str, String)> = {
+        let rows: Vec<(SharedString, String)> = {
             let st = self.state.read(cx);
             let sync_summary = match &st.sync_status {
-                SyncState::Idle => "Ready".into(),
-                SyncState::Syncing => "Syncing…".into(),
+                SyncState::Idle => tr(MsgId::ChromeAddIdReady).to_string(),
+                SyncState::Syncing => tr(MsgId::StatusSyncing).to_string(),
                 SyncState::Synced(msg) if !msg.trim().is_empty() => msg.clone(),
-                SyncState::Synced(_) => "Up to date".into(),
-                SyncState::Error(_) => "Sync error".into(),
+                SyncState::Synced(_) => tr(MsgId::ChromeDiagUpToDate).to_string(),
+                SyncState::Error(_) => tr(MsgId::StatusSyncError).to_string(),
             };
             vec![
                 (
-                    "Library file",
+                    tr(MsgId::SetRowFilesDatabaseLbl),
                     if st.is_demo {
-                        "Sample library".into()
+                        tr(MsgId::ChromeDiagSampleLib).to_string()
                     } else {
                         st.db_path.clone()
                     },
                 ),
                 (
-                    "Library mode",
+                    tr(MsgId::ChromeDiagLibMode),
                     if st.is_demo {
-                        "Demo library".into()
+                        tr(MsgId::ChromeDiagDemoLib).to_string()
                     } else {
-                        "Local library".into()
+                        tr(MsgId::ChromeDiagLocalLib).to_string()
                     },
                 ),
-                ("Items", st.total_items.to_string()),
-                ("Collections", st.collections.len().to_string()),
-                ("Saved searches", st.saved_searches.len().to_string()),
+                (tr(MsgId::ChromeDiagItems), st.total_items.to_string()),
+                (tr(MsgId::SidebarCollections), st.collections.len().to_string()),
+                (tr(MsgId::ChromeDiagSavedSearches), st.saved_searches.len().to_string()),
                 (
-                    "Tags",
+                    tr(MsgId::ItemPaneSecTags),
                     if st.tags_loaded {
                         st.tags.len().to_string()
                     } else {
-                        "Loaded on demand".into()
+                        tr(MsgId::ChromeDiagLoadedOnDemand).to_string()
                     },
                 ),
-                ("Sync", sync_summary),
+                (tr(MsgId::SettingsSecSync), sync_summary),
                 (
-                    "Integrations",
+                    tr(MsgId::SettingsSecIntegrations),
                     if st.service_status.connector_running || st.service_status.mcp_enabled {
-                        "Connected".into()
+                        tr(MsgId::ChatStatusConnected).to_string()
                     } else {
-                        "Offline".into()
+                        tr(MsgId::StatusOffline).to_string()
                     },
                 ),
-                ("Citation formatting", st.cite_engine.label().to_owned()),
-                ("Plugins", format!("{} installed", st.plugins.plugins.len())),
+                (tr(MsgId::SettingsGrpCitationFormatting), st.cite_engine.label().to_owned()),
+                (
+                    tr(MsgId::SettingsSecPlugins),
+                    tf(
+                        MsgId::ChromeDiagPluginsCount,
+                        &[("count", Arg::Int(st.plugins.plugins.len() as i64))],
+                    )
+                    .to_string(),
+                ),
             ]
         };
 
@@ -5026,9 +5110,9 @@ impl OverlayHostView {
         let last_crash = zn_ui_theme::telemetry::read_last_crash();
 
         let mut rows = rows;
-        rows.push(("Log file", log_path.to_string_lossy().into_owned()));
+        rows.push((tr(MsgId::ChromeDiagLogFile), log_path.to_string_lossy().into_owned()));
         if last_crash.is_some() {
-            rows.push(("Previous crash log", "Saved (included in copied report)".into()));
+            rows.push((tr(MsgId::ChromeDiagPrevCrash), tr(MsgId::ChromeDiagCrashSaved).to_string()));
         }
 
         let mut plain_report = rows
@@ -5068,7 +5152,7 @@ impl OverlayHostView {
                             .text_size(px(12. * theme.scale))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.muted_foreground)
-                            .child(*k),
+                            .child(k.clone()),
                     )
                     .child(
                         div()
@@ -5085,7 +5169,7 @@ impl OverlayHostView {
         }
 
         let log_preview_text = if recent_logs.is_empty() {
-            "No recent log entries recorded yet.".to_owned()
+            tr(MsgId::ChromeDiagNoLogs).to_string()
         } else {
             recent_logs
         };
@@ -5095,9 +5179,8 @@ impl OverlayHostView {
             .flex_col()
             .gap(px(12.))
             .w_full()
-            .child(dialog_title("Diagnostic Report", theme))
-            .child(dialog_description(
-                "Summary of your library, connection status, and recent local activity log.",
+            .child(dialog_title(tr(MsgId::ChromeDiagnosticReportTitle).as_ref(), theme))
+            .child(dialog_description(zn_ui_theme::tr(zn_i18n::MsgId::ChromeDiagnosticsDesc),
                 theme,
             ))
             .child(table)
@@ -5111,7 +5194,7 @@ impl OverlayHostView {
                             .text_size(px(11.5 * theme.scale))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.muted_foreground)
-                            .child("Recent log entries (saved locally only)"),
+                            .child(tr(MsgId::ChromeRecentLogEntries)),
                     )
                     .child(
                         div()
@@ -5138,7 +5221,7 @@ impl OverlayHostView {
                     .child(
                         button(
                             "dialog-diag-open-logs",
-                            "Open Logs Folder",
+                            zn_ui_theme::tr(zn_i18n::MsgId::ChromeOpenLogsFolder),
                             Some("folder-open"),
                             ButtonVariant::Ghost,
                             30.,
@@ -5160,7 +5243,7 @@ impl OverlayHostView {
                             if let Err(err) = zn_ui_theme::platform::reveal_in_file_manager(&target) {
                                 this.state.update(cx, |st, cx| {
                                     st.toast(
-                                        "Could not open logs folder",
+                                        tr(MsgId::ChromeToastOpenLogsErr),
                                         Some(err),
                                         ToastKind::Error,
                                         cx,
@@ -5177,7 +5260,7 @@ impl OverlayHostView {
                             .child(
                                 button(
                                     "dialog-diag-copy",
-                                    "Copy Report",
+                                    zn_ui_theme::tr(zn_i18n::MsgId::ChromeCopyReport),
                                     Some("copy"),
                                     ButtonVariant::Outline,
                                     30.,
@@ -5192,7 +5275,7 @@ impl OverlayHostView {
                             .child(
                                 button(
                                     "dialog-diag-close",
-                                    "Close",
+                                    zn_ui_theme::tr(zn_i18n::MsgId::CommonClose),
                                     None,
                                     ButtonVariant::Primary,
                                     30.,
@@ -5236,23 +5319,23 @@ impl OverlayHostView {
                     "cloud",
                     theme.muted_foreground,
                     theme.muted,
-                    "Idle",
-                    "Ready to sync with Zotero cloud".to_owned(),
+                    tr(MsgId::ChromeSyncStateIdle),
+                    tr(MsgId::ChromeSyncStateIdleDesc).to_string(),
                 ),
                 SyncState::Syncing => (
                     "refresh-cw",
                     theme.primary_deep,
                     theme.primary_soft,
-                    "Syncing",
-                    progress.unwrap_or_else(|| "Synchronizing library changes…".to_owned()),
+                    tr(MsgId::ChromeSyncStateSyncing),
+                    progress.unwrap_or_else(|| tr(MsgId::ChromeSyncStateSyncingDesc).to_string()),
                 ),
                 SyncState::Synced(msg) => (
                     "circle-check",
                     theme.success_foreground,
                     theme.success,
-                    "Synced",
+                    tr(MsgId::ChromeSyncStateSynced),
                     if msg.is_empty() {
-                        "Library is up to date".to_owned()
+                        tr(MsgId::ChromeSyncStateSyncedDesc).to_string()
                     } else {
                         msg.clone()
                     },
@@ -5261,8 +5344,8 @@ impl OverlayHostView {
                     "circle-alert",
                     theme.destructive,
                     theme.error,
-                    "Error",
-                    format!("Sync error: {err}"),
+                    tr(MsgId::ChromeSyncStateError),
+                    tf(MsgId::ChromeSyncStateErrorDesc, &[("error", Arg::Text(err))]).to_string(),
                 ),
             };
         let conflict_count = sync_conflicts.len();
@@ -5277,12 +5360,13 @@ impl OverlayHostView {
         let active_policy_desc = SYNC_CONFLICT_POLICIES
             .iter()
             .find(|(id, _, _)| *id == active_policy)
-            .map(|(_, _, d)| *d)
-            .unwrap_or("Choose how Zinc resolves conflicting local and remote edits.");
+            .map(|(_, _, d)| tr(*d))
+            .unwrap_or_else(|| tr(MsgId::ChromeSyncPolicyFallbackDesc));
 
         let hover_border = with_alpha(theme.primary, 0.5);
         let mut policy_pills = div().flex().flex_wrap().gap(px(6.)).w_full();
-        for (idx, &(pol_id, pol_label, _)) in SYNC_CONFLICT_POLICIES.iter().enumerate() {
+        for (idx, &(pol_id, pol_label_id, _)) in SYNC_CONFLICT_POLICIES.iter().enumerate() {
+            let pol_label = tr(pol_label_id);
             let selected = active_policy == pol_id;
             let fg = if selected {
                 theme.primary_deep
@@ -5347,22 +5431,33 @@ impl OverlayHostView {
                 let meta_line = if !conflict.local_modified.is_empty()
                     || !conflict.remote_modified.is_empty()
                 {
-                    format!(
-                        "Key {} · local {} vs remote {}",
-                        conflict.item_key,
-                        if conflict.local_modified.is_empty() {
-                            "—"
-                        } else {
-                            &conflict.local_modified
-                        },
-                        if conflict.remote_modified.is_empty() {
-                            "—"
-                        } else {
-                            &conflict.remote_modified
-                        }
+                    tf(
+                        MsgId::ChromeSyncConflictMeta,
+                        &[
+                            ("key", Arg::Text(&conflict.item_key)),
+                            (
+                                "local",
+                                Arg::Text(if conflict.local_modified.is_empty() {
+                                    "—"
+                                } else {
+                                    &conflict.local_modified
+                                }),
+                            ),
+                            (
+                                "remote",
+                                Arg::Text(if conflict.remote_modified.is_empty() {
+                                    "—"
+                                } else {
+                                    &conflict.remote_modified
+                                }),
+                            ),
+                        ],
                     )
                 } else {
-                    format!("Item key {}", conflict.item_key)
+                    tf(
+                        MsgId::ChromeSyncConflictItemKey,
+                        &[("key", Arg::Text(&conflict.item_key))],
+                    )
                 };
 
                 list = list.child(
@@ -5417,7 +5512,7 @@ impl OverlayHostView {
                                 .child(
                                     button(
                                         ("dialog-sync-resolve-local", idx),
-                                        "Keep Local",
+                                        zn_ui_theme::tr(zn_i18n::MsgId::ChromeSyncKeepLocal),
                                         None,
                                         ButtonVariant::Outline,
                                         26.,
@@ -5437,7 +5532,7 @@ impl OverlayHostView {
                                 .child(
                                     button(
                                         ("dialog-sync-resolve-remote", idx),
-                                        "Keep Remote",
+                                        zn_ui_theme::tr(zn_i18n::MsgId::ChromeSyncKeepRemote),
                                         None,
                                         ButtonVariant::Outline,
                                         26.,
@@ -5457,7 +5552,7 @@ impl OverlayHostView {
                                 .child(
                                     button(
                                         ("dialog-sync-resolve-both", idx),
-                                        "Keep Both",
+                                        zn_ui_theme::tr(zn_i18n::MsgId::ChromeSyncKeepBoth),
                                         None,
                                         ButtonVariant::Outline,
                                         26.,
@@ -5494,7 +5589,7 @@ impl OverlayHostView {
                     div()
                         .text_size(px(11.5 * theme.scale))
                         .text_color(theme.muted_foreground)
-                        .child("No active conflicts. Selected policy applies automatically on next sync."),
+                        .child(tr(MsgId::ChromeNoSyncConflicts)),
                 )
                 .into_any_element()
         };
@@ -5510,7 +5605,7 @@ impl OverlayHostView {
                     .items_center()
                     .justify_between()
                     .gap(px(8.))
-                    .child(dialog_title("Sync Status & Conflicts", theme))
+                    .child(dialog_title(tr(MsgId::ChromeSyncStatusTitle).as_ref(), theme))
                     .child(
                         div()
                             .flex()
@@ -5566,7 +5661,7 @@ impl OverlayHostView {
                                 div()
                                     .text_size(px(12. * theme.scale))
                                     .text_color(theme.muted_foreground)
-                                    .child("Last synced"),
+                                    .child(tr(MsgId::ChromeLastSynced)),
                             )
                             .child(
                                 div()
@@ -5584,13 +5679,13 @@ impl OverlayHostView {
                                 div()
                                     .text_size(px(12. * theme.scale))
                                     .text_color(theme.muted_foreground)
-                                    .child("Zotero account"),
+                                    .child(tr(MsgId::ChromeZoteroAccount)),
                             )
                             .child(
                                 div()
                                     .text_size(px(12. * theme.scale))
                                     .text_color(theme.foreground)
-                                    .child(username.unwrap_or_else(|| "Not connected".into())),
+                                    .child(username.unwrap_or_else(|| tr(MsgId::ChromeNotConnected).to_string())),
                             ),
                     )
                     .child(
@@ -5601,7 +5696,7 @@ impl OverlayHostView {
                                 div()
                                     .text_size(px(12. * theme.scale))
                                     .text_color(theme.muted_foreground)
-                                    .child("Attachment files"),
+                                    .child(tr(MsgId::ChromeAttachmentFiles)),
                             )
                             .child(
                                 div()
@@ -5632,7 +5727,7 @@ impl OverlayHostView {
                                     .text_size(px(11. * theme.scale))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.muted_foreground)
-                                    .child("CONFLICT RESOLUTION"),
+                                    .child(tr(MsgId::ChromeConflictResolution)),
                             )
                             .child(
                                 div()
@@ -5651,11 +5746,11 @@ impl OverlayHostView {
                                     } else {
                                         theme.muted_foreground
                                     })
-                                    .child(if conflict_count == 1 {
-                                        "1 conflict".to_owned()
-                                    } else {
-                                        format!("{conflict_count} conflicts")
-                                    }),
+                                    .child(tp(
+                                        MsgId::ChromeSyncConflictCount,
+                                        conflict_count as i64,
+                                        &[("count", Arg::Int(conflict_count as i64))],
+                                    )),
                             ),
                     )
                     .child(policy_pills)
@@ -5677,7 +5772,7 @@ impl OverlayHostView {
                     .child(
                         button(
                             "dialog-sync-account",
-                            "Account Settings…",
+                            zn_ui_theme::tr(zn_i18n::MsgId::ChromeAccountSettingsEllipsis),
                             Some("key-round"),
                             ButtonVariant::Outline,
                             30.,
@@ -5698,7 +5793,7 @@ impl OverlayHostView {
                             .child(
                                 button(
                                     "dialog-sync-close",
-                                    "Close",
+                                    zn_ui_theme::tr(zn_i18n::MsgId::CommonClose),
                                     None,
                                     ButtonVariant::Ghost,
                                     30.,
@@ -5709,7 +5804,7 @@ impl OverlayHostView {
                             .child(
                                 button(
                                     "dialog-sync-now",
-                                    "Sync Now",
+                                    zn_ui_theme::tr(zn_i18n::MsgId::MenuSyncNow),
                                     Some("refresh-cw"),
                                     ButtonVariant::Primary,
                                     30.,
@@ -5737,10 +5832,9 @@ impl OverlayHostView {
             .flex_col()
             .gap(px(12.))
             .w_full()
-            .child(dialog_title("Merge Duplicate Items", theme))
+            .child(dialog_title(tr(MsgId::ChromeMergeDuplicatesTitle).as_ref(), theme))
             .child(dialog_description(
-                "Pick a duplicate set, then choose which version to keep and which value each \
-                 differing field keeps. Merge, or mark the set “Not Duplicates”.",
+                tr(MsgId::ChromeDupDialogHelp).as_ref(),
                 theme,
             ));
 
@@ -5763,13 +5857,13 @@ impl OverlayHostView {
                             .text_size(px(13. * theme.scale))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
-                            .child("No duplicate sets detected"),
+                            .child(tr(MsgId::ChromeNoDuplicateSets)),
                     )
                     .child(
                         div()
                             .text_size(px(12. * theme.scale))
                             .text_color(theme.muted_foreground)
-                            .child("Your library has no pending duplicate items to merge."),
+                            .child(tr(MsgId::ChromeNoDuplicateSetsBody)),
                     ),
             );
             return col.child(
@@ -5780,7 +5874,7 @@ impl OverlayHostView {
                     .child(
                         button(
                             "dialog-dup-close-empty",
-                            "Close",
+                            zn_ui_theme::tr(zn_i18n::MsgId::CommonClose),
                             None,
                             ButtonVariant::Primary,
                             30.,
@@ -5871,7 +5965,11 @@ impl OverlayHostView {
                                     .text_size(px(11. * theme.scale))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.muted_foreground)
-                                    .child(format!("{} items", grp.keys.len())),
+                                    .child(tp(
+                                        MsgId::ChromeDupGroupCount,
+                                        grp.keys.len() as i64,
+                                        &[("count", Arg::Int(grp.keys.len() as i64))],
+                                    )),
                             ),
                     ),
             );
@@ -5887,7 +5985,10 @@ impl OverlayHostView {
                         .text_size(px(11.5 * theme.scale))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.muted_foreground)
-                        .child(format!("DETECTED SETS ({})", groups.len())),
+                        .child(zn_ui_theme::tf(
+                    MsgId::ChromeDetectedSets,
+                    &[("count", Arg::Int(groups.len() as i64))],
+                )),
                 )
                 .child(group_list),
         )
@@ -5936,7 +6037,7 @@ impl OverlayHostView {
                     .child(
                         button(
                             "dialog-plugins-empty-install-file",
-                            "Choose .znplugin / .zip…",
+                            zn_ui_theme::tr(zn_i18n::MsgId::ChromeChoosePluginArchive),
                             Some("plus"),
                             ButtonVariant::Outline,
                             28.,
@@ -5949,7 +6050,7 @@ impl OverlayHostView {
                     .child(
                         button(
                             "dialog-plugins-empty-install-folder",
-                            "Choose Folder…",
+                            zn_ui_theme::tr(zn_i18n::MsgId::ChromeChooseFolderEllipsis),
                             Some("folder-open"),
                             ButtonVariant::Outline,
                             28.,
@@ -5963,7 +6064,7 @@ impl OverlayHostView {
             } else {
                 button(
                     "dialog-plugins-empty-install",
-                    "Install Plugin…",
+                    zn_ui_theme::tr(zn_i18n::MsgId::ChromeInstallPluginEllipsis),
                     Some("plus"),
                     ButtonVariant::Outline,
                     28.,
@@ -5992,13 +6093,13 @@ impl OverlayHostView {
                             .text_size(px(13. * theme.scale))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
-                            .child("No plugins installed"),
+                            .child(tr(MsgId::ChromeNoPluginsInstalled)),
                     )
                     .child(
                         div()
                             .text_size(px(12. * theme.scale))
                             .text_color(theme.muted_foreground)
-                            .child("Install a plugin package (.znplugin, .zip) or folder to extend Zinc."),
+                            .child(tr(MsgId::ChromeInstallPluginHint)),
                     )
                     .child(empty_actions),
             );
@@ -6048,7 +6149,7 @@ impl OverlayHostView {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.primary_deep)
                             .whitespace_nowrap()
-                            .child("Installed"),
+                            .child(tr(MsgId::ChromeInstalled)),
                     );
 
                 let mut perms = div().flex().flex_wrap().gap(px(4.)).w_full();
@@ -6080,7 +6181,7 @@ impl OverlayHostView {
                         .child(
                             button(
                                 ("dialog-plugin-confirm-uninstall", idx),
-                                "Confirm Uninstall",
+                                zn_ui_theme::tr(zn_i18n::MsgId::ChromePluginConfirmUninstall),
                                 None,
                                 ButtonVariant::Danger,
                                 24.,
@@ -6098,7 +6199,7 @@ impl OverlayHostView {
                         .child(
                             button(
                                 ("dialog-plugin-cancel-uninstall", idx),
-                                "Cancel",
+                                zn_ui_theme::tr(zn_i18n::MsgId::SecurityCancel),
                                 None,
                                 ButtonVariant::Outline,
                                 24.,
@@ -6116,7 +6217,7 @@ impl OverlayHostView {
                         actions_row = actions_row.child(
                             button(
                                 ("dialog-plugin-review-permissions", idx),
-                                "Review permissions",
+                                zn_ui_theme::tr(zn_i18n::MsgId::ChromePluginReviewPermissions),
                                 Some("shield"),
                                 ButtonVariant::Outline,
                                 24.,
@@ -6134,7 +6235,7 @@ impl OverlayHostView {
                                     Err(err) => {
                                         this.state.update(cx, |st, cx| {
                                             st.toast(
-                                                "Could not review plugin permissions",
+                                                tr(MsgId::ChromeToastReviewPermsErr),
                                                 Some(err),
                                                 ToastKind::Error,
                                                 cx,
@@ -6150,7 +6251,7 @@ impl OverlayHostView {
                         .child(
                             button(
                                 ("dialog-plugin-uninstall", idx),
-                                "Uninstall",
+                                zn_ui_theme::tr(zn_i18n::MsgId::ChromePluginUninstall),
                                 None,
                                 ButtonVariant::Ghost,
                                 24.,
@@ -6218,7 +6319,7 @@ impl OverlayHostView {
                     .items_center()
                     .justify_between()
                     .gap(px(8.))
-                    .child(dialog_title("Plugins", theme))
+                    .child(dialog_title(tr(MsgId::SettingsSecPlugins).as_ref(), theme))
                     .child(
                         div()
                             .rounded_full()
@@ -6228,11 +6329,10 @@ impl OverlayHostView {
                             .text_size(px(11. * theme.scale))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.success_foreground)
-                            .child("Sandboxed"),
+                            .child(tr(MsgId::ChromeSandboxed)),
                     ),
             )
-            .child(dialog_description(
-                "Plugins run in an isolated sandbox and only access the permissions listed below.",
+            .child(dialog_description(zn_ui_theme::tr(zn_i18n::MsgId::ChromePluginsSandboxDesc),
                 theme,
             ))
             .child(list)
@@ -6252,7 +6352,7 @@ impl OverlayHostView {
                             .child(
                                 button(
                                     "dialog-plugins-install-file",
-                                    "Choose .znplugin / .zip…",
+                                    zn_ui_theme::tr(zn_i18n::MsgId::ChromeChoosePluginArchive),
                                     Some("plus"),
                                     ButtonVariant::Outline,
                                     30.,
@@ -6266,7 +6366,7 @@ impl OverlayHostView {
                             .child(
                                 button(
                                     "dialog-plugins-install-folder",
-                                    "Choose Folder…",
+                                    zn_ui_theme::tr(zn_i18n::MsgId::ChromeChooseFolderEllipsis),
                                     Some("folder-open"),
                                     ButtonVariant::Outline,
                                     30.,
@@ -6281,7 +6381,7 @@ impl OverlayHostView {
                     } else {
                         button(
                             "dialog-plugins-install",
-                            "Install Plugin…",
+                            zn_ui_theme::tr(zn_i18n::MsgId::ChromeInstallPluginEllipsis),
                             Some("plus"),
                             ButtonVariant::Outline,
                             30.,
@@ -6296,7 +6396,7 @@ impl OverlayHostView {
                     .child(
                         button(
                             "dialog-plugins-done",
-                            "Done",
+                            zn_ui_theme::tr(zn_i18n::MsgId::CommonDone),
                             None,
                             ButtonVariant::Primary,
                             30.,
@@ -6378,7 +6478,7 @@ impl OverlayHostView {
             div()
                 .text_size(px(12.5 * theme.scale))
                 .text_color(theme.muted_foreground)
-                .child("No content to display.")
+                .child(tr(MsgId::ChromeNoContentToDisplay))
                 .into_any_element()
         } else {
             let mut lines = div().flex().flex_col().gap(px(4.)).w_full();
@@ -6423,7 +6523,7 @@ impl OverlayHostView {
                 .child(
                     button(
                         "dialog-plugin-close",
-                        "Close",
+                        zn_ui_theme::tr(zn_i18n::MsgId::CommonClose),
                         None,
                         ButtonVariant::Primary,
                         30.,
@@ -6448,7 +6548,7 @@ impl OverlayHostView {
         };
         let oauth_started = self.zotero_oauth_started || oauth_listening || oauth_received;
 
-        let oauth_step = |num: &'static str, text: &'static str| {
+        let oauth_step = |num: &'static str, text: SharedString| {
             div()
                 .flex()
                 .items_start()
@@ -6483,9 +6583,8 @@ impl OverlayHostView {
             .flex_col()
             .gap(px(12.))
             .w_full()
-            .child(dialog_title("Sign in to Zotero", theme))
-            .child(dialog_description(
-                "Authorize Zinc in your browser to create a scoped Zotero sync key, or enter credentials manually.",
+            .child(dialog_title(tr(MsgId::ChromeSignInZoteroTitle).as_ref(), theme))
+            .child(dialog_description(zn_ui_theme::tr(zn_i18n::MsgId::ChromeZoteroOAuthDesc),
                 theme,
             ))
             // Primary Browser OAuth Helper Card
@@ -6508,7 +6607,7 @@ impl OverlayHostView {
                             .child(
                                 button(
                                     "dialog-zotero-oauth-btn",
-                                    "Sign in via Browser (OAuth)",
+                                    zn_ui_theme::tr(zn_i18n::MsgId::ChromeSignInBrowserOAuth),
                                     Some("external-link"),
                                     ButtonVariant::Primary,
                                     32.,
@@ -6532,7 +6631,7 @@ impl OverlayHostView {
                                     .child(
                                         button(
                                             "dialog-zotero-key-page-btn",
-                                            "API Keys Page",
+                                            zn_ui_theme::tr(zn_i18n::MsgId::ChromeApiKeysPage),
                                             Some("key-round"),
                                             ButtonVariant::Ghost,
                                             26.,
@@ -6547,7 +6646,7 @@ impl OverlayHostView {
                                                 Err(e) => {
                                                     this.state.update(cx, |st, cx| {
                                                         st.toast(
-                                                            "Could not open system browser",
+                                                            tr(MsgId::ChromeToastOpenBrowserErr),
                                                             Some(e),
                                                             ToastKind::Error,
                                                             cx,
@@ -6576,13 +6675,13 @@ impl OverlayHostView {
                                                         .text_size(px(10.5 * theme.scale))
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(theme.primary_deep)
-                                                        .child(if oauth_received {
-                                                            "Authorized"
+                                                        .child(tr(if oauth_received {
+                                                            MsgId::ChromeOAuthAuthorized
                                                         } else if oauth_listening {
-                                                            "Listening…"
+                                                            MsgId::ChromeOAuthListening
                                                         } else {
-                                                            "Browser opened"
-                                                        }),
+                                                            MsgId::ChromeOAuthBrowserOpened
+                                                        })),
                                                 ),
                                         )
                                     }),
@@ -6593,23 +6692,14 @@ impl OverlayHostView {
                             .flex()
                             .flex_col()
                             .gap(px(4.))
-                            .child(oauth_step(
-                                "1",
-                                "Sign in on zotero.org and review the pre-filled Zinc library & notes permissions.",
-                            ))
-                            .child(oauth_step(
-                                "2",
-                                "Click Save Key on Zotero to generate your private API key.",
-                            ))
-                            .child(oauth_step(
-                                "3",
-                                "Paste the key below, then click Connect.",
-                            )),
+                            .child(oauth_step("1", tr(MsgId::ChromeOAuthStep1)))
+                            .child(oauth_step("2", tr(MsgId::ChromeOAuthStep2)))
+                            .child(oauth_step("3", tr(MsgId::ChromeOAuthStep3))),
                     ),
             )
             .child(
                 div()
-                    .flex()
+                    .flex_row_dir(theme.dir)
                     .items_center()
                     .gap(px(8.))
                     .child(div().flex_1().h(px(1.)).bg(theme.border_soft))
@@ -6618,17 +6708,17 @@ impl OverlayHostView {
                             .text_size(px(10. * theme.scale))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.muted_foreground)
-                            .child("API KEY"),
+                            .child(tr(MsgId::ChromeApiKeyUpper)),
                     )
                     .child(div().flex_1().h(px(1.)).bg(theme.border_soft)),
             )
             .child(dialog_field_label(
-                "Zotero API Key",
+                tr(MsgId::ChromeZoteroApiKeyLabel).as_ref(),
                 theme,
                 self.dialog_input.clone(),
             ))
             .child(dialog_field_label(
-                "Zotero Username / User ID (optional, detected automatically)",
+                tr(MsgId::ChromeZoteroUserLabel).as_ref(),
                 theme,
                 self.secondary_input.clone(),
             ))
@@ -6642,7 +6732,7 @@ impl OverlayHostView {
                     .child(
                         button(
                             "dialog-zotero-cancel",
-                            "Cancel",
+                            zn_ui_theme::tr(zn_i18n::MsgId::CommonCancel),
                             None,
                             ButtonVariant::Outline,
                             30.,
@@ -6653,7 +6743,7 @@ impl OverlayHostView {
                     .child(
                         button(
                             "dialog-zotero-connect",
-                            "Connect",
+                            zn_ui_theme::tr(zn_i18n::MsgId::ChromeConnectBtn),
                             Some("refresh-cw"),
                             ButtonVariant::Primary,
                             30.,
@@ -6675,7 +6765,7 @@ impl OverlayHostView {
         let mut stack = div()
             .id("overlay-toast-stack")
             .role(Role::Region)
-            .aria_label("Notifications")
+            .aria_label(tr(MsgId::ChromeNotifications))
             .absolute()
             .bottom(px(16.))
             .right(px(16.))
@@ -6737,7 +6827,7 @@ impl OverlayHostView {
                         .child(
                             button(
                                 ("toast-download-semantic-model", toast_id as usize),
-                                "Download (~202 MB)",
+                                zn_ui_theme::tr(zn_i18n::MsgId::ChromeDownloadModel202Mb),
                                 Some("download"),
                                 ButtonVariant::Primary,
                                 24.,
@@ -6756,7 +6846,7 @@ impl OverlayHostView {
                         .child(
                             button(
                                 ("toast-dismiss-semantic-model", toast_id as usize),
-                                "Dismiss",
+                                zn_ui_theme::tr(zn_i18n::MsgId::ListDismiss),
                                 None,
                                 ButtonVariant::Ghost,
                                 24.,
@@ -6831,7 +6921,7 @@ impl OverlayHostView {
     fn update_notification_action_button(
         &self,
         entry_id: u64,
-        label: &'static str,
+        label: SharedString,
         icon_name: Option<&'static str>,
         variant: ButtonVariant,
         height_px: f32,
@@ -6895,7 +6985,7 @@ impl OverlayHostView {
                 row = row
                     .child(self.update_notification_action_button(
                         entry_id,
-                        "Download",
+                        tr(MsgId::ChromeUpdateDownload),
                         Some("download"),
                         ButtonVariant::Primary,
                         btn_h,
@@ -6906,7 +6996,7 @@ impl OverlayHostView {
                     ))
                     .child(self.update_notification_action_button(
                         entry_id,
-                        "Release notes",
+                        tr(MsgId::ChromeUpdateReleaseNotes),
                         None,
                         ButtonVariant::Outline,
                         btn_h,
@@ -6917,7 +7007,7 @@ impl OverlayHostView {
                     ))
                     .child(self.update_notification_action_button(
                         entry_id,
-                        "Ignore for now",
+                        tr(MsgId::ChromeUpdateIgnore),
                         None,
                         ButtonVariant::Ghost,
                         btn_h,
@@ -6933,7 +7023,7 @@ impl OverlayHostView {
                 row = row
                     .child(self.update_notification_action_button(
                         entry_id,
-                        "View update",
+                        tr(MsgId::ChromeUpdateViewUpdate),
                         Some("external-link"),
                         ButtonVariant::Primary,
                         btn_h,
@@ -6944,7 +7034,7 @@ impl OverlayHostView {
                     ))
                     .child(self.update_notification_action_button(
                         entry_id,
-                        "Ignore for now",
+                        tr(MsgId::ChromeUpdateIgnore),
                         None,
                         ButtonVariant::Ghost,
                         btn_h,
@@ -6978,7 +7068,7 @@ impl OverlayHostView {
                 row = row
                     .child(self.update_notification_action_button(
                         entry_id,
-                        "View progress",
+                        tr(MsgId::ChromeUpdateViewProgress),
                         None,
                         ButtonVariant::Outline,
                         btn_h,
@@ -6989,7 +7079,7 @@ impl OverlayHostView {
                     ))
                     .child(self.update_notification_action_button(
                         entry_id,
-                        "Ignore for now",
+                        tr(MsgId::ChromeUpdateIgnore),
                         None,
                         ButtonVariant::Ghost,
                         btn_h,
@@ -7005,7 +7095,7 @@ impl OverlayHostView {
                 row = row
                     .child(self.update_notification_action_button(
                         entry_id,
-                        "Restart to Update",
+                        tr(MsgId::SettingsRestartToUpdate),
                         Some("refresh-cw"),
                         ButtonVariant::Primary,
                         btn_h,
@@ -7016,7 +7106,7 @@ impl OverlayHostView {
                     ))
                     .child(self.update_notification_action_button(
                         entry_id,
-                        "Release notes",
+                        tr(MsgId::ChromeUpdateReleaseNotes),
                         None,
                         ButtonVariant::Outline,
                         btn_h,
@@ -7027,7 +7117,7 @@ impl OverlayHostView {
                     ))
                     .child(self.update_notification_action_button(
                         entry_id,
-                        "Ignore for now",
+                        tr(MsgId::ChromeUpdateIgnore),
                         None,
                         ButtonVariant::Ghost,
                         btn_h,
@@ -7043,7 +7133,7 @@ impl OverlayHostView {
                 row = row
                     .child(self.update_notification_action_button(
                         entry_id,
-                        "Open Updates",
+                        tr(MsgId::ChromeUpdateOpenUpdates),
                         None,
                         ButtonVariant::Primary,
                         btn_h,
@@ -7054,7 +7144,7 @@ impl OverlayHostView {
                     ))
                     .child(self.update_notification_action_button(
                         entry_id,
-                        "Ignore for now",
+                        tr(MsgId::ChromeUpdateIgnore),
                         None,
                         ButtonVariant::Ghost,
                         btn_h,
@@ -7091,9 +7181,9 @@ impl OverlayHostView {
 
         if notice.word_missing && notice.word_available {
             let label = if busy_word {
-                "Installing Word…"
+                tr(MsgId::ChromeNoticeInstallingWord)
             } else {
-                "Install Word add-in"
+                tr(MsgId::ChromeNoticeInstallWord)
             };
             actions = actions.child(
                 button(
@@ -7116,9 +7206,9 @@ impl OverlayHostView {
 
         if notice.browser_missing && notice.browser_available && cfg!(target_os = "windows") {
             let label = if busy_chrome {
-                "Installing Zinc Connector…"
+                tr(MsgId::ChromeNoticeInstallingConnector)
             } else {
-                "Install Zinc Connector"
+                tr(MsgId::ChromeNoticeInstallConnector)
             };
             let variant = if notice.word_missing && notice.word_available {
                 ButtonVariant::Outline
@@ -7158,7 +7248,7 @@ impl OverlayHostView {
             .child(
                 button(
                     "startup-notice-open-settings",
-                    "Integrations Settings",
+                    zn_ui_theme::tr(zn_i18n::MsgId::ChromeIntegrationsSettingsBtn),
                     Some("settings"),
                     open_variant,
                     24.,
@@ -7174,7 +7264,7 @@ impl OverlayHostView {
             .child(
                 button(
                     "startup-notice-never-ask",
-                    "Never ask again",
+                    zn_ui_theme::tr(zn_i18n::MsgId::ChromeNeverAskAgain),
                     None,
                     ButtonVariant::Ghost,
                     24.,
@@ -7278,7 +7368,7 @@ impl OverlayHostView {
                     .text_size(px(11. * theme.scale))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.popover_foreground)
-                    .child("Notifications"),
+                    .child(tr(MsgId::ChromeNotifications)),
             );
 
         if !notifications.is_empty() {
@@ -7299,7 +7389,7 @@ impl OverlayHostView {
                         div()
                             .text_size(px(11. * theme.scale))
                             .text_color(theme.muted_foreground)
-                            .child("Clear all"),
+                            .child(tr(MsgId::ChromeClearAll)),
                     ),
             );
         }
@@ -7319,7 +7409,7 @@ impl OverlayHostView {
                     .py(px(12.))
                     .text_size(px(12. * theme.scale))
                     .text_color(theme.muted_foreground)
-                    .child("No notifications"),
+                    .child(tr(MsgId::ChromeNoNotifications)),
             );
         }
 
@@ -7452,93 +7542,159 @@ impl Render for OverlayHostView {
     }
 }
 
-fn dialog_title(title: &str, theme: &ThemeTokens) -> impl IntoElement {
+fn dialog_title(title: impl Into<SharedString>, theme: &ThemeTokens) -> impl IntoElement {
+    let title: SharedString = title.into();
     div()
         .id("dialog-heading")
         .role(Role::Heading)
         .aria_level(2)
-        .aria_label(title.to_owned())
+        .aria_label(title.to_string())
         .text_size(px(15. * theme.scale))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme.popover_foreground)
-        .child(SharedString::from(title.to_owned()))
+        .child(title)
 }
 
 fn dialog_a11y_role_and_label(dialog: &ActiveDialog) -> (Role, String) {
     match dialog {
-        ActiveDialog::ConfirmEmptyTrash { .. } => (Role::AlertDialog, "Empty Trash?".into()),
-        ActiveDialog::ConfirmFirstSync(_) => (Role::AlertDialog, "Before you sync".into()),
+        ActiveDialog::ConfirmEmptyTrash { .. } => {
+            (Role::AlertDialog, tr(MsgId::DialogEmptyTrashTitle).to_string())
+        }
+        ActiveDialog::ConfirmFirstSync(_) => {
+            (Role::AlertDialog, tr(MsgId::DialogA11yBeforeYouSync).to_string())
+        }
         ActiveDialog::ConfirmDeleteCollection { name, .. } => (
             Role::AlertDialog,
-            format!("Delete collection \"{name}\"?"),
+            tf(MsgId::DialogA11yDeleteCollection, &[("name", Arg::Text(name))]),
         ),
         ActiveDialog::ConfirmDeleteSavedSearch { name, .. } => (
             Role::AlertDialog,
-            format!("Delete saved search \"{name}\"?"),
+            tf(MsgId::DialogA11yDeleteSavedSearch, &[("name", Arg::Text(name))]),
         ),
         ActiveDialog::Question(prompt) => {
             (Role::AlertDialog, crate::question::title(prompt).to_owned())
         }
-        ActiveDialog::ConfirmDeleteTag { tag } => {
-            (Role::AlertDialog, format!("Delete tag \"{tag}\"?"))
-        }
+        ActiveDialog::ConfirmDeleteTag { tag } => (
+            Role::AlertDialog,
+            tf(MsgId::DialogA11yDeleteTag, &[("tag", Arg::Text(tag))]),
+        ),
         ActiveDialog::ConfirmDeleteCollectionAndItems { name, .. } => (
             Role::AlertDialog,
-            format!("Delete collection \"{name}\" and items?"),
+            tf(
+                MsgId::DialogA11yDeleteCollectionAndItems,
+                &[("name", Arg::Text(name))],
+            ),
         ),
         ActiveDialog::TrashConfirm(action) => (Role::AlertDialog, action.title()),
         ActiveDialog::ConfirmBulkEdit { title, .. } => (Role::AlertDialog, title.clone()),
         ActiveDialog::ConfirmMoveAttachments { is_copy, .. } => (
             Role::AlertDialog,
-            if *is_copy {
-                "Copy Files".into()
+            tr(if *is_copy {
+                MsgId::DialogA11yCopyFiles
             } else {
-                "Move Files".into()
-            },
+                MsgId::DialogA11yMoveFiles
+            })
+            .to_string(),
         ),
         ActiveDialog::ConfirmConvertToStored { .. } => (
             Role::AlertDialog,
-            "Convert Linked Files to Stored Files".into(),
+            tr(MsgId::ItemMenuConvertLinkedToStored).to_string(),
         ),
         ActiveDialog::NewCollection { parent_key, .. } => (
             Role::Dialog,
-            if parent_key.is_some() {
-                "New Subcollection".into()
+            tr(if parent_key.is_some() {
+                MsgId::DialogNewSubcollectionTitle
             } else {
-                "New Collection".into()
-            },
+                MsgId::DialogNewCollectionTitle
+            })
+            .to_string(),
         ),
-        ActiveDialog::RenameCollection { .. } => (Role::Dialog, "Rename Collection".into()),
-        ActiveDialog::NewItem { .. } => (Role::Dialog, "New Item".into()),
-        ActiveDialog::AddByIdentifier => (Role::Dialog, "Add by Identifier".into()),
-        ActiveDialog::TagColorPicker { tag } => (Role::Dialog, format!("Colour for \"{tag}\"")),
-        ActiveDialog::CustomizeCards => (Role::Dialog, "Customize Cards".into()),
-        ActiveDialog::ImportFile => (Role::Dialog, "Import".into()),
-        ActiveDialog::ExportLibrary { .. } => (Role::Dialog, "Export".into()),
-        ActiveDialog::SavedSearchBuilder => (Role::Dialog, "Advanced Search".into()),
-        ActiveDialog::EditSavedSearch { .. } => (Role::Dialog, "Edit Saved Search".into()),
-        ActiveDialog::RenameSavedSearch { .. } => (Role::Dialog, "Rename Saved Search".into()),
-        ActiveDialog::RenameTag { .. } => (Role::Dialog, "Rename Tag".into()),
-        ActiveDialog::MergeTag { .. } => (Role::Dialog, "Merge Tag".into()),
-        ActiveDialog::CollectionStylePicker { .. } => (Role::Dialog, "Collection Style".into()),
-        ActiveDialog::NewCollectionSection { .. } => (Role::Dialog, "New Collection Section".into()),
-        ActiveDialog::ZoteroSignIn => (Role::Dialog, "Zotero Account".into()),
-        ActiveDialog::SyncStatus => (Role::Dialog, "Sync Status".into()),
-        ActiveDialog::ShortcutHelp => (Role::Dialog, "Keyboard Shortcuts".into()),
-        ActiveDialog::DiagnosticReport => (Role::Dialog, "Diagnostic Report".into()),
-        ActiveDialog::FirstRun => (Role::Dialog, "Welcome to Zinc".into()),
-        ActiveDialog::DuplicateMerge => (Role::Dialog, "Duplicate Items".into()),
-        ActiveDialog::PluginManager => (Role::Dialog, "Plugins".into()),
-        ActiveDialog::PluginDialog { title, .. } => (Role::Dialog, title.clone()),
-        ActiveDialog::DocumentScanner => (Role::Dialog, "Document Scanner".into()),
-        ActiveDialog::IntegrationDialog(_) => (Role::Dialog, "Citation Dialog".into()),
-        ActiveDialog::ReferenceUpdates => (Role::Dialog, "Reference Updates".into()),
-        ActiveDialog::EditAttachmentTitle { .. } => (Role::Dialog, "Edit Title".into()),
-        ActiveDialog::RenameAttachmentFile { .. } => {
-            (Role::Dialog, "Rename Attachment File".into())
+        ActiveDialog::RenameCollection { .. } => {
+            (Role::Dialog, tr(MsgId::DialogRenameCollectionTitle).to_string())
         }
-        ActiveDialog::WhatsNew => (Role::Dialog, "What's New".into()),
-        _ => (Role::Dialog, "Dialog".into()),
+        ActiveDialog::NewItem { .. } => {
+            (Role::Dialog, tr(MsgId::DialogNewItemTitle).to_string())
+        }
+        ActiveDialog::AddByIdentifier => {
+            (Role::Dialog, tr(MsgId::DialogA11yAddByIdentifier).to_string())
+        }
+        ActiveDialog::TagColorPicker { tag } => (
+            Role::Dialog,
+            tf(MsgId::ChromeColorForTag, &[("tag", Arg::Text(tag))]),
+        ),
+        ActiveDialog::CustomizeCards => {
+            (Role::Dialog, tr(MsgId::DialogA11yCustomizeCards).to_string())
+        }
+        ActiveDialog::ImportFile => (Role::Dialog, tr(MsgId::DialogImportTitle).to_string()),
+        ActiveDialog::ExportLibrary { .. } => {
+            (Role::Dialog, tr(MsgId::DialogExportTitle).to_string())
+        }
+        ActiveDialog::SavedSearchBuilder => {
+            (Role::Dialog, tr(MsgId::DialogA11yAdvancedSearch).to_string())
+        }
+        ActiveDialog::EditSavedSearch { .. } => {
+            (Role::Dialog, tr(MsgId::DialogA11yEditSavedSearch).to_string())
+        }
+        ActiveDialog::RenameSavedSearch { .. } => {
+            (Role::Dialog, tr(MsgId::DialogA11yRenameSavedSearch).to_string())
+        }
+        ActiveDialog::RenameTag { .. } => {
+            (Role::Dialog, tr(MsgId::DialogA11yRenameTag).to_string())
+        }
+        ActiveDialog::MergeTag { .. } => {
+            (Role::Dialog, tr(MsgId::DialogA11yMergeTag).to_string())
+        }
+        ActiveDialog::CollectionStylePicker { .. } => {
+            (Role::Dialog, tr(MsgId::DialogA11yCollectionStyle).to_string())
+        }
+        ActiveDialog::NewCollectionSection { .. } => (
+            Role::Dialog,
+            tr(MsgId::DialogA11yNewCollectionSection).to_string(),
+        ),
+        ActiveDialog::ZoteroSignIn => {
+            (Role::Dialog, tr(MsgId::SettingsGrpZoteroAccount).to_string())
+        }
+        ActiveDialog::SyncStatus => {
+            (Role::Dialog, tr(MsgId::DialogA11ySyncStatus).to_string())
+        }
+        ActiveDialog::ShortcutHelp => (
+            Role::Dialog,
+            tr(MsgId::ChromeKeyboardShortcutsTitle).to_string(),
+        ),
+        ActiveDialog::DiagnosticReport => (
+            Role::Dialog,
+            tr(MsgId::ChromeDiagnosticReportTitle).to_string(),
+        ),
+        ActiveDialog::FirstRun => {
+            (Role::Dialog, tr(MsgId::DialogA11yWelcomeToZinc).to_string())
+        }
+        ActiveDialog::DuplicateMerge => {
+            (Role::Dialog, tr(MsgId::SidebarDuplicateItems).to_string())
+        }
+        ActiveDialog::PluginManager => {
+            (Role::Dialog, tr(MsgId::SettingsSecPlugins).to_string())
+        }
+        ActiveDialog::PluginDialog { title, .. } => (Role::Dialog, title.clone()),
+        ActiveDialog::DocumentScanner => {
+            (Role::Dialog, tr(MsgId::DialogA11yDocumentScanner).to_string())
+        }
+        ActiveDialog::IntegrationDialog(_) => {
+            (Role::Dialog, tr(MsgId::DialogA11yCitationDialog).to_string())
+        }
+        ActiveDialog::ReferenceUpdates => {
+            (Role::Dialog, tr(MsgId::DialogA11yReferenceUpdates).to_string())
+        }
+        ActiveDialog::EditAttachmentTitle { .. } => {
+            (Role::Dialog, tr(MsgId::DialogEditTitleTitle).to_string())
+        }
+        ActiveDialog::RenameAttachmentFile { .. } => (
+            Role::Dialog,
+            tr(MsgId::DialogA11yRenameAttachmentFile).to_string(),
+        ),
+        ActiveDialog::WhatsNew => {
+            (Role::Dialog, tr(MsgId::SettingsAboutWhatsNew).to_string())
+        }
+        _ => (Role::Dialog, tr(MsgId::DialogA11yDialog).to_string()),
     }
 }
 
@@ -7608,7 +7764,7 @@ struct SwitcherOpenEntry {
     target: SwitcherOpenTarget,
     title: String,
     icon: &'static str,
-    kind: &'static str,
+    kind: SharedString,
     is_active: bool,
     is_pinned: bool,
     is_split: bool,
@@ -7618,11 +7774,11 @@ struct SwitcherClosedEntry {
     history_index: usize,
     title: String,
     icon: &'static str,
-    kind: &'static str,
+    kind: SharedString,
 }
 
 fn tabs_switcher_badge(
-    label: &str,
+    label: impl Into<SharedString>,
     bg: Hsla,
     fg: Hsla,
     theme: &ThemeTokens,
@@ -7637,7 +7793,7 @@ fn tabs_switcher_badge(
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
         .whitespace_nowrap()
-        .child(SharedString::from(label.to_owned()))
+        .child(label.into())
 }
 
 fn switcher_reader_tab_icon(content_type: &str) -> &'static str {
@@ -7713,12 +7869,17 @@ fn collect_tabs_switcher_entries(
     };
 
     let mut open_entries = Vec::new();
+    let kind_library = tr(MsgId::TabLibrary);
+    let kind_reader = tr(MsgId::SettingsSecReader);
+    let kind_note = tr(MsgId::ListChildNote);
+    let kind_new_tab = tr(MsgId::ChromeSwitcherNewTab);
+    let kind_settings = tr(MsgId::TabSettings);
     for tab in st.all_tabs_in_order() {
         let (title, tab_icon, kind, is_active, is_pinned, is_split) = match &tab {
             ActiveTab::Library => (
-                "Library".to_owned(),
+                kind_library.to_string(),
                 "library",
-                "Library",
+                kind_library.clone(),
                 st.active_tab == ActiveTab::Library && st.active_library_tab_id.is_none(),
                 st.pinned_tabs.contains(&tab),
                 st.tab_split
@@ -7730,15 +7891,15 @@ fn collect_tabs_switcher_entries(
                 let title = info
                     .map(|t| t.title.trim())
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("Reader")
-                    .to_owned();
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| kind_reader.to_string());
                 let ic = info
                     .map(|t| switcher_reader_tab_icon(&t.content_type))
                     .unwrap_or("file-text");
                 (
                     title,
                     ic,
-                    "Reader",
+                    kind_reader.clone(),
                     st.active_tab == tab,
                     st.pinned_tabs.contains(&tab),
                     st.tab_split
@@ -7751,12 +7912,12 @@ fn collect_tabs_switcher_entries(
                 let title = info
                     .map(|t| t.title.trim())
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("Untitled Note")
-                    .to_owned();
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| tr(MsgId::ChromeSwitcherUntitledNote).to_string());
                 (
                     title,
                     "file-pen",
-                    "Note",
+                    kind_note.clone(),
                     st.active_tab == tab,
                     st.pinned_tabs.contains(&tab),
                     st.tab_split
@@ -7765,9 +7926,9 @@ fn collect_tabs_switcher_entries(
                 )
             }
             ActiveTab::NewTab(_) => (
-                "New Tab".to_owned(),
+                kind_new_tab.to_string(),
                 "sparkles",
-                "New Tab",
+                kind_new_tab.clone(),
                 st.active_tab == tab,
                 st.pinned_tabs.contains(&tab),
                 st.tab_split
@@ -7775,9 +7936,9 @@ fn collect_tabs_switcher_entries(
                     .is_some_and(|s| s.primary == tab || s.secondary == tab),
             ),
             ActiveTab::Settings => (
-                "Settings".to_owned(),
+                kind_settings.to_string(),
                 "settings",
-                "Settings",
+                kind_settings.clone(),
                 st.active_tab == tab,
                 st.pinned_tabs.contains(&tab),
                 st.tab_split
@@ -7786,7 +7947,7 @@ fn collect_tabs_switcher_entries(
             ),
         };
 
-        if matches(&title, kind) {
+        if matches(&title, kind.as_ref()) {
             open_entries.push(SwitcherOpenEntry {
                 target: SwitcherOpenTarget::Tab(tab.clone()),
                 title,
@@ -7801,16 +7962,16 @@ fn collect_tabs_switcher_entries(
         if tab == ActiveTab::Library {
             for lt in &st.extra_library_tabs {
                 let lt_title = if lt.title.trim().is_empty() {
-                    "Library".to_owned()
+                    kind_library.to_string()
                 } else {
                     lt.title.trim().to_owned()
                 };
-                if matches(&lt_title, "Library") {
+                if matches(&lt_title, kind_library.as_ref()) {
                     open_entries.push(SwitcherOpenEntry {
                         target: SwitcherOpenTarget::ExtraLibrary(lt.id.clone()),
                         title: lt_title,
                         icon: "library",
-                        kind: "Library",
+                        kind: kind_library.clone(),
                         is_active: st.active_tab == ActiveTab::Library
                             && st.active_library_tab_id.as_deref() == Some(lt.id.as_str()),
                         is_pinned: false,
@@ -7824,25 +7985,25 @@ fn collect_tabs_switcher_entries(
     let mut closed_entries = Vec::new();
     for (hist_idx, entry) in st.closed_tab_history.iter().enumerate().rev() {
         let (tab_icon, kind) = match &entry.tab {
-            ActiveTab::Library => ("library", "Library"),
+            ActiveTab::Library => ("library", kind_library.clone()),
             ActiveTab::Reader(_) => {
                 let ic = entry
                     .reader_info
                     .as_ref()
                     .map(|r| switcher_reader_tab_icon(&r.content_type))
                     .unwrap_or("file-text");
-                (ic, "Reader")
+                (ic, kind_reader.clone())
             }
-            ActiveTab::Note(_) => ("file-pen", "Note"),
-            ActiveTab::NewTab(_) => ("sparkles", "New Tab"),
-            ActiveTab::Settings => ("settings", "Settings"),
+            ActiveTab::Note(_) => ("file-pen", kind_note.clone()),
+            ActiveTab::NewTab(_) => ("sparkles", kind_new_tab.clone()),
+            ActiveTab::Settings => ("settings", kind_settings.clone()),
         };
         let title = if entry.title.trim().is_empty() {
-            kind.to_owned()
+            kind.to_string()
         } else {
             entry.title.trim().to_owned()
         };
-        if matches(&title, kind) {
+        if matches(&title, kind.as_ref()) {
             closed_entries.push(SwitcherClosedEntry {
                 history_index: hist_idx,
                 title,
@@ -7882,11 +8043,11 @@ fn reopen_closed_tab_at(st: &mut AppState, hist_idx: usize, cx: &mut Context<App
     st.reopen_closed_tab(cx);
 }
 
-fn dialog_description(desc: &str, theme: &ThemeTokens) -> impl IntoElement {
+fn dialog_description(desc: impl Into<SharedString>, theme: &ThemeTokens) -> impl IntoElement {
     div()
         .text_size(px(13. * theme.scale))
         .text_color(theme.muted_foreground)
-        .child(SharedString::from(desc.to_owned()))
+        .child(desc.into())
 }
 
 fn dialog_field_label(
@@ -7912,7 +8073,7 @@ fn dialog_field_label(
 fn card_choice_row<T: Copy + Eq + 'static>(
     heading: gpui::Div,
     current: T,
-    choices: &[(&'static str, &'static str, T)],
+    choices: &[(&'static str, SharedString, T)],
     theme: &ThemeTokens,
     state: &Entity<AppState>,
     select: fn(&mut AppState, T),
@@ -7925,7 +8086,10 @@ fn card_choice_row<T: Copy + Eq + 'static>(
         .bg(theme.muted)
         .p(px(2.));
     let hover_bg = with_alpha(theme.foreground, 0.05);
-    for &(id, label, value) in choices {
+    for (id, label, value) in choices {
+        let id = *id;
+        let label = label.clone();
+        let value = *value;
         let state = state.clone();
         let active = value == current;
         bar = bar.child(
@@ -7968,11 +8132,12 @@ fn card_choice_row<T: Copy + Eq + 'static>(
 
 fn customize_toggle_row(
     id: &'static str,
-    label: &'static str,
+    label: impl Into<SharedString>,
     checked: bool,
     theme: &ThemeTokens,
     on_toggle: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
+    let label = label.into();
     div()
         .flex()
         .items_center()
@@ -7996,7 +8161,7 @@ fn file_storage_label(settings: &zn_ui_state::ZoteroSyncSettings) -> String {
     match settings.file_storage {
         zn_ui_state::SyncFileStorage::Zotero => "zotero.org".to_owned(),
         zn_ui_state::SyncFileStorage::WebDav if settings.webdav_url.is_empty() => {
-            "WebDAV server, not set up".to_owned()
+            tr(MsgId::ChromeSyncWebdavNotSetUp).to_string()
         }
         zn_ui_state::SyncFileStorage::WebDav => settings.webdav_url.clone(),
     }
@@ -8019,9 +8184,9 @@ fn last_synced_at(st: &AppState) -> Option<String> {
 /// last success, and the error shows in the status line above it.
 fn last_synced_label(syncing: bool, finished_at: Option<&str>, now_ms: i64) -> String {
     match finished_at {
-        _ if syncing => "Syncing now…".to_owned(),
+        _ if syncing => tr(MsgId::ChromeSyncNow).to_string(),
         Some(at) => relative_time(now_ms, parse_date_ms(at), at.get(..10).unwrap_or(at)),
-        None => "Not yet synced this session".to_owned(),
+        None => tr(MsgId::ChromeSyncNotYetSession).to_string(),
     }
 }
 
@@ -8029,15 +8194,14 @@ fn last_synced_label(syncing: bool, finished_at: Option<&str>, now_ms: i64) -> S
 /// computer's clock), then minutes, hours and days, and `date` once it is over a week old.
 fn relative_time(now_ms: i64, then_ms: i64, date: &str) -> String {
     let minutes = now_ms.saturating_sub(then_ms) / 60_000;
-    let (count, unit) = match minutes {
-        ..1 => return "Just now".to_owned(),
-        1..60 => (minutes, "minute"),
-        60..1_440 => (minutes / 60, "hour"),
-        1_440..=10_080 => (minutes / 1_440, "day"),
+    let (count, msg_id) = match minutes {
+        ..1 => return tr(MsgId::ChromeTimeJustNow).to_string(),
+        1..60 => (minutes, MsgId::ChromeTimeMinutesAgo),
+        60..1_440 => (minutes / 60, MsgId::ChromeTimeHoursAgo),
+        1_440..=10_080 => (minutes / 1_440, MsgId::ChromeTimeDaysAgo),
         _ => return date.to_owned(),
     };
-    let plural = if count == 1 { "" } else { "s" };
-    format!("{count} {unit}{plural} ago")
+    zn_ui_theme::tr_plural(msg_id, count as u64, &[("count", Arg::Int(count))]).to_string()
 }
 
 /// Redraws the view at each `interval` until the returned task is dropped.
@@ -8395,23 +8559,23 @@ fn mendeley_location_hint() -> &'static str {
     }
 }
 
-fn import_placeholder_for_format(fmt: &str) -> &'static str {
+fn import_placeholder_for_format(fmt: &str) -> SharedString {
     match fmt {
-        "mendeley" => mendeley_location_hint(),
-        "sqlite" => "Path to your Zotero library file (zotero.sqlite)",
-        "endnote" => "Path to library.enl, library.enlx, or library.Data",
-        "citavi" => "Path to project.ctv6, project.ctv6bak, or project folder",
-        "papers3" => "Path to Library.papers3 or Database.papersdb",
-        "bibtex" => "Path to references.bib (BibTeX / JabRef / BibDesk)",
-        "ris" => "Path to references.ris",
-        "csljson" => "Path to library.json (CSL-JSON)",
-        "endnote-xml" => "Path to library.xml (EndNote XML)",
-        "enw" => "Path to references.enw (Refer / EndNote Tagged)",
-        "csv" => "Path to library.csv (Zotero / ReadCube CSV)",
-        "rdf" => "Path to library.rdf (Zotero RDF)",
-        "pubmed-nbib" => "Path to pubmed.nbib (PubMed MEDLINE)",
-        "mods" => "Path to library.xml (MODS)",
-        _ => "Path to .bib, .ris, .enw, .csv, .json, .xml, .rdf, .nbib, .enl/.enlx, .ctv6, .papers3, Zotero, or Mendeley",
+        "mendeley" => SharedString::from(mendeley_location_hint()),
+        "sqlite" => tr(MsgId::ChromeImportPhSqlite),
+        "endnote" => tr(MsgId::ChromeImportPhEndnote),
+        "citavi" => tr(MsgId::ChromeImportPhCitavi),
+        "papers3" => tr(MsgId::ChromeImportPhPapers3),
+        "bibtex" => tr(MsgId::ChromeImportPhBibtex),
+        "ris" => tr(MsgId::ChromeImportPhRis),
+        "csljson" => tr(MsgId::ChromeImportPhCsljson),
+        "endnote-xml" => tr(MsgId::ChromeImportPhEndnoteXml),
+        "enw" => tr(MsgId::ChromeImportPhEnw),
+        "csv" => tr(MsgId::ChromeImportPhCsv),
+        "rdf" => tr(MsgId::ChromeImportPhRdf),
+        "pubmed-nbib" => tr(MsgId::ChromeImportPhPubmedNbib),
+        "mods" => tr(MsgId::ChromeImportPhMods),
+        _ => tr(MsgId::ChromeImportPhAny),
     }
 }
 

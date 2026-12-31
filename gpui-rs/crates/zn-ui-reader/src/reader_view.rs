@@ -16,6 +16,7 @@ use gpui::{
 };
 use zn_ui_state::{AppState, MenuAction, ToastKind};
 use zn_ui_theme::bidi::safe_truncate_chars;
+use zn_ui_theme::rtl::LogicalStyled as _;
 use zn_ui_theme::{
     ElasticScroll, TextInputEvent, ThemeTokens, WhenExt, ZnTextInput,
     hot_call, icon, icon_button, parse_hex_color, v_divider, with_alpha,
@@ -2046,42 +2047,42 @@ impl ReaderView {
         let saved_scroll_y = saved_session.as_ref().map(|s| s.scroll_y).unwrap_or(0.0);
 
         let find_input = cx.new(|cx| {
-            ZnTextInput::new("Find in document", cx)
+            ZnTextInput::new(zn_ui_theme::tr(zn_i18n::MsgId::ReaderPlaceholderFind), cx)
                 .with_transparent_bg()
                 .with_font_size(12.0)
         });
         let sidebar_find_input = cx.new(|cx| {
-            ZnTextInput::new("Search in document…", cx)
+            ZnTextInput::new(zn_ui_theme::tr(zn_i18n::MsgId::ReaderPlaceholderSearchDoc), cx)
                 .with_transparent_bg()
                 .with_font_size(12.0)
         });
         let selection_comment_input = cx.new(|cx| {
-            ZnTextInput::new("Add a comment…", cx)
+            ZnTextInput::new(zn_ui_theme::tr(zn_i18n::MsgId::ReaderPlaceholderAddComment), cx)
                 .with_bordered()
                 .with_font_size(12.0)
         });
         let annot_comment_input = cx.new(|cx| {
-            ZnTextInput::new("Edit annotation comment…", cx)
+            ZnTextInput::new(zn_ui_theme::tr(zn_i18n::MsgId::ReaderPlaceholderEditComment), cx)
                 .with_bordered()
                 .with_font_size(11.5)
         });
         let annot_tag_input = cx.new(|cx| {
-            ZnTextInput::new("Add tag…", cx)
+            ZnTextInput::new(zn_ui_theme::tr(zn_i18n::MsgId::ItemPanePlaceholderAddTag), cx)
                 .with_bordered()
                 .with_font_size(11.0)
         });
         let ref_filter_input = cx.new(|cx| {
-            ZnTextInput::new("Filter references…", cx)
+            ZnTextInput::new(zn_ui_theme::tr(zn_i18n::MsgId::ReaderPlaceholderFilterRefs), cx)
                 .with_transparent_bg()
                 .with_font_size(11.5)
         });
         let popup_comment_input = cx.new(|cx| {
-            ZnTextInput::new("Edit annotation comment…", cx)
+            ZnTextInput::new(zn_ui_theme::tr(zn_i18n::MsgId::ReaderPlaceholderEditComment), cx)
                 .with_bordered()
                 .with_font_size(11.5)
         });
         let pdf_password_input = cx.new(|cx| {
-            ZnTextInput::new("Password", cx)
+            ZnTextInput::new(zn_ui_theme::tr(zn_i18n::MsgId::SettingsLabelPassword), cx)
                 .with_bordered()
                 .with_font_size(13.0)
         });
@@ -3006,7 +3007,7 @@ impl ReaderView {
                     .text_size(px(15. * theme.scale))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.foreground)
-                    .child("This file could not be opened"),
+                    .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderOpenError)),
             )
             .child(
                 div()
@@ -3033,13 +3034,11 @@ impl ReaderView {
         let Some(label) = self.doc.as_ref().and_then(|d| d.plugin_format_label()) else {
             return false;
         };
-        let title = format!("{action} works only with PDF files");
-        let detail = format!(
-            "This {label} file is opened by an extension, which cannot change or export it. \
-             Your highlights and notes stay in Zinc."
-        );
+        let title = zn_ui_theme::tr_args(zn_i18n::MsgId::ReaderPdfOnlyTitle, &[("action", action)]);
+        let detail =
+            zn_ui_theme::tr_args(zn_i18n::MsgId::ReaderPdfOnlyDetail, &[("label", label.as_str())]);
         self.state.update(cx, |s, cx| {
-            s.toast(title, Some(detail), ToastKind::Info, cx);
+            s.toast(title, Some(detail.to_string()), ToastKind::Info, cx);
         });
         true
     }
@@ -3079,13 +3078,13 @@ impl ReaderView {
                             .text_size(px(15. * theme.scale))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.foreground)
-                            .child("This PDF is password protected"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderPasswordTitle)),
                     )
                     .child(
                         div()
                             .text_size(px(12.5 * theme.scale))
                             .text_color(theme.muted_foreground)
-                            .child("Enter the password to open this document."),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderPasswordDesc)),
                     ),
             )
             .child(div().w_full().child(self.pdf_password_input.clone()));
@@ -3118,7 +3117,7 @@ impl ReaderView {
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.submit_pdf_password(cx);
                 }))
-                .child("Unlock"),
+                .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderUnlock)),
         );
 
         div()
@@ -3824,7 +3823,7 @@ impl ReaderView {
         let Some((page, y)) = place else {
             self.state.update(cx, |st, cx| {
                 st.toast(
-                    "The annotation of this link is not in the PDF",
+                    zn_ui_theme::tr(zn_i18n::MsgId::ReaderToastLinkAnnotMissing),
                     None,
                     ToastKind::Info,
                     cx,
@@ -4162,11 +4161,14 @@ impl ReaderView {
             .map(|_| ())
             .map_err(|err| err.to_string());
         #[cfg(target_arch = "wasm32")]
-        let result: Result<(), String> = Err("Printing is unavailable in the browser".into());
+        let result: Result<(), String> = Err(zn_ui_theme::tr(
+            zn_i18n::MsgId::ReaderPrintingBrowserUnavailable,
+        )
+        .to_string());
         self.state.update(cx, |state, cx| match result {
             Ok(()) => state.toast(command.description, None, ToastKind::Info, cx),
             Err(err) => state.toast(
-                "Could not open the print dialog",
+                zn_ui_theme::tr(zn_i18n::MsgId::ReaderToastPrintErr),
                 Some(err),
                 ToastKind::Info,
                 cx,
@@ -5018,7 +5020,10 @@ impl ReaderView {
     }
 
     fn request_page_op(&mut self, op: PageOpConfirm, cx: &mut Context<Self>) {
-        if self.refuse_pdf_only_action("Changing pages", cx) {
+        if self.refuse_pdf_only_action(
+            zn_ui_theme::tr(zn_i18n::MsgId::ReaderActionChangingPages).as_ref(),
+            cx,
+        ) {
             return;
         }
         if self.refuse_while_writing(cx) {
@@ -5027,14 +5032,19 @@ impl ReaderView {
         if self.recognising() {
             // The pages being read would move under the run.
             self.state.update(cx, |state, cx| {
-                state.toast("Text is still being recognised", None, ToastKind::Info, cx);
+                state.toast(
+                    zn_ui_theme::tr(zn_i18n::MsgId::ReaderToastOcrBusy),
+                    None,
+                    ToastKind::Info,
+                    cx,
+                );
             });
             return;
         }
         if self.file_path.is_none() || self.doc.as_ref().is_none_or(|d| d.is_demo) {
             self.state.update(cx, |state, cx| {
                 state.toast(
-                    "This document cannot be changed",
+                    zn_ui_theme::tr(zn_i18n::MsgId::ReaderToastDocReadOnly),
                     None,
                     ToastKind::Info,
                     cx,
@@ -5045,8 +5055,8 @@ impl ReaderView {
         if matches!(op, PageOpConfirm::Delete) && self.page_order.len() <= 1 {
             self.state.update(cx, |state, cx| {
                 state.toast(
-                    "Cannot delete last page",
-                    Some("A PDF document must keep at least one page.".into()),
+                    zn_ui_theme::tr(zn_i18n::MsgId::ReaderToastCannotDeleteLastPage),
+                    Some(zn_ui_theme::tr(zn_i18n::MsgId::ReaderToastCannotDeleteLastPageDesc).to_string()),
                     ToastKind::Info,
                     cx,
                 );
@@ -5061,7 +5071,12 @@ impl ReaderView {
     fn refuse_while_writing(&mut self, cx: &mut Context<Self>) -> bool {
         if self.file_write_busy {
             self.state.update(cx, |state, cx| {
-                state.toast("The PDF is still being saved", None, ToastKind::Info, cx);
+                state.toast(
+                    zn_ui_theme::tr(zn_i18n::MsgId::ReaderToastPdfStillSaving),
+                    None,
+                    ToastKind::Info,
+                    cx,
+                );
             });
         }
         self.file_write_busy
@@ -5158,12 +5173,22 @@ impl ReaderView {
                             view.persist_session();
                             view.look_for_scanned_pages(cx);
                             view.state.update(cx, |state, cx| {
-                                state.toast("Updated the PDF file", None, ToastKind::Success, cx);
+                                state.toast(
+                                    zn_ui_theme::tr(zn_i18n::MsgId::ReaderToastUpdatedPdf),
+                                    None,
+                                    ToastKind::Success,
+                                    cx,
+                                );
                             });
                         }
                         Err(err) => {
                             view.state.update(cx, |state, cx| {
-                                state.toast("Could not update the PDF file", Some(err), ToastKind::Info, cx);
+                                state.toast(
+                                    zn_ui_theme::tr(zn_i18n::MsgId::ReaderToastUpdatePdfErr),
+                                    Some(err),
+                                    ToastKind::Info,
+                                    cx,
+                                );
                             });
                         }
                     }
@@ -5177,13 +5202,21 @@ impl ReaderView {
             let _ = op;
             self.file_write_busy = false;
             self.state.update(cx, |state, cx| {
-                state.toast("PDF editing is unavailable in the browser", None, ToastKind::Info, cx);
+                state.toast(
+                    zn_ui_theme::tr(zn_i18n::MsgId::ReaderToastPdfEditUnavailableWeb),
+                    None,
+                    ToastKind::Info,
+                    cx,
+                );
             });
         }
     }
 
     fn extract_current_page(&mut self, cx: &mut Context<Self>) {
-        if self.refuse_pdf_only_action("Extracting a page", cx) {
+        if self.refuse_pdf_only_action(
+            zn_ui_theme::tr(zn_i18n::MsgId::ReaderActionExtractingPage).as_ref(),
+            cx,
+        ) {
             return;
         }
         let Some(doc) = self.doc.clone() else {
@@ -5206,7 +5239,10 @@ impl ReaderView {
                 Ok(out_path) => {
                     view.state.update(cx, |s, cx| {
                         s.toast(
-                            format!("Extracted page {disp_num}"),
+                            zn_ui_theme::tf(
+                                zn_i18n::MsgId::ReaderToastExtractedPage,
+                                &[("page", zn_i18n::Arg::Int(disp_num as i64))],
+                            ),
                             Some(out_path.display().to_string()),
                             ToastKind::Success,
                             cx,
@@ -5215,7 +5251,12 @@ impl ReaderView {
                 }
                 Err(e) => {
                     view.state.update(cx, |s, cx| {
-                        s.toast("Page extraction failed", Some(e.to_string()), ToastKind::Error, cx);
+                        s.toast(
+                            zn_ui_theme::tr(zn_i18n::MsgId::ReaderToastExtractPageErr),
+                            Some(e.to_string()),
+                            ToastKind::Error,
+                            cx,
+                        );
                     });
                 }
             });
@@ -5238,8 +5279,8 @@ impl ReaderView {
             let _ = ann_id;
             self.state.update(cx, |s, cx| {
                 s.toast(
-                    "PNG export unavailable in browser",
-                    Some("Desktop Zinc exports cropped area PNGs directly to disk.".into()),
+                    zn_ui_theme::tr(zn_i18n::MsgId::ReaderToastPngUnavailableWeb),
+                    Some(zn_ui_theme::tr(zn_i18n::MsgId::ReaderToastPngUnavailableWebDesc).to_string()),
                     ToastKind::Info,
                     cx,
                 );
@@ -5289,7 +5330,7 @@ impl ReaderView {
                     Ok(path) => {
                         view.state.update(cx, |s, cx| {
                             s.toast(
-                                "Exported area PNG",
+                                zn_ui_theme::tr(zn_i18n::MsgId::ReaderToastExportedPng),
                                 Some(path.display().to_string()),
                                 ToastKind::Success,
                                 cx,
@@ -5298,7 +5339,12 @@ impl ReaderView {
                     }
                     Err(e) => {
                         view.state.update(cx, |s, cx| {
-                            s.toast("PNG export failed", Some(e.to_string()), ToastKind::Error, cx);
+                            s.toast(
+                                zn_ui_theme::tr(zn_i18n::MsgId::ReaderToastExportPngErr),
+                                Some(e.to_string()),
+                                ToastKind::Error,
+                                cx,
+                            );
                         });
                     }
                 });
@@ -5755,7 +5801,10 @@ impl ReaderView {
                 let created = ReaderAnnotation {
                     id,
                     annotation_type: "image".into(),
-                    text: Some(format!("Area crop · p. {}", draft.page_index + 1)),
+                    text: Some(zn_i18n::tf(
+                        zn_i18n::MsgId::ReaderAreaCropPage,
+                        &[("page", zn_i18n::Arg::Int((draft.page_index + 1) as i64))],
+                    )),
                     comment: String::new(),
                     color: draft.color,
                     page_index: draft.page_index,
@@ -5842,7 +5891,10 @@ impl ReaderView {
                     w: 0.68,
                     h: 0.024,
                 }];
-                text = format!("Passage on page {}", page_index + 1);
+                text = zn_i18n::tf(
+                    zn_i18n::MsgId::ReaderPassageOnPage,
+                    &[("page", zn_i18n::Arg::Int((page_index + 1) as i64))],
+                );
                 synthetic_text = true;
             }
         }
@@ -6320,7 +6372,12 @@ impl ReaderView {
             .collect();
         if annotations.is_empty() {
             self.state.update(cx, |state, cx| {
-                state.toast("No annotations to add", None, ToastKind::Info, cx);
+                state.toast(
+                    zn_ui_theme::tr(zn_i18n::MsgId::ReaderToastNoAnnotsToAdd),
+                    None,
+                    ToastKind::Info,
+                    cx,
+                );
             });
             return;
         }
@@ -6330,16 +6387,17 @@ impl ReaderView {
         self.state.update(cx, |state, cx| {
             match state.create_reader_annotation_note(&parent_item_key, &note_html, cx) {
                 Ok(()) => state.toast(
-                    format!(
-                        "Added a note with {count} annotation{} to the item",
-                        if count == 1 { "" } else { "s" }
+                    zn_ui_theme::tr_plural(
+                        zn_i18n::MsgId::ReaderToastAddedNoteWithAnnots,
+                        count as u64,
+                        &[("count", zn_i18n::Arg::Int(count as i64))],
                     ),
                     None,
                     ToastKind::Success,
                     cx,
                 ),
                 Err(error) => state.toast(
-                    "Could not create the note",
+                    zn_ui_theme::tr(zn_i18n::MsgId::ReaderToastCreateNoteErr),
                     Some(error),
                     ToastKind::Error,
                     cx,
@@ -6435,7 +6493,10 @@ impl ReaderView {
     }
 
     fn save_all_annotations_to_pdf(&mut self, cx: &mut Context<Self>) {
-        if self.refuse_pdf_only_action("Saving annotations into the file", cx)
+        if self.refuse_pdf_only_action(
+            zn_ui_theme::tr(zn_i18n::MsgId::ReaderActionSavingAnnots).as_ref(),
+            cx,
+        )
             || self.refuse_locked_annotations(cx)
         {
             return;
@@ -6446,8 +6507,11 @@ impl ReaderView {
         if doc.is_demo {
             self.state.update(cx, |s, cx| {
                 s.toast(
-                    format!("{} annotation(s) in sample document", self.annotations.len()),
-                    Some("Attach a local PDF file to save annotations into the document.".into()),
+                    zn_ui_theme::tf(
+                        zn_i18n::MsgId::ReaderToastSampleAnnots,
+                        &[("count", zn_i18n::Arg::Int(self.annotations.len() as i64))],
+                    ),
+                    Some(zn_ui_theme::tr(zn_i18n::MsgId::ReaderToastSampleAnnotsDesc).to_string()),
                     ToastKind::Info,
                     cx,
                 );
@@ -6464,7 +6528,12 @@ impl ReaderView {
         let (changed, removed) = self.annotation_store.pdf_changes(&self.annotations);
         if changed.is_empty() && removed.is_empty() {
             self.state.update(cx, |s, cx| {
-                s.toast("The PDF already has these annotations", None, ToastKind::Info, cx);
+                s.toast(
+                    zn_ui_theme::tr(zn_i18n::MsgId::ReaderToastPdfHasAnnots),
+                    None,
+                    ToastKind::Info,
+                    cx,
+                );
             });
             return;
         }
@@ -6485,13 +6554,16 @@ impl ReaderView {
                 view.file_write_busy = false;
                 view.state.update(cx, |s, cx| match result {
                     Ok(n) => s.toast(
-                        format!("Saved {n} annotation(s) into PDF"),
-                        Some("Original document formatting was preserved.".into()),
+                        zn_ui_theme::tf(
+                            zn_i18n::MsgId::ReaderToastSavedPdfAnnots,
+                            &[("count", zn_i18n::Arg::Int(n as i64))],
+                        ),
+                        Some(zn_ui_theme::tr(zn_i18n::MsgId::ReaderToastSavedPdfAnnotsDesc).to_string()),
                         ToastKind::Success,
                         cx,
                     ),
                     Err(e) => s.toast(
-                        "Could not save PDF annotations",
+                        zn_ui_theme::tr(zn_i18n::MsgId::ReaderToastSavePdfAnnotsErr),
                         Some(e.to_string()),
                         ToastKind::Error,
                         cx,
@@ -6511,7 +6583,12 @@ impl ReaderView {
             Ok(()) => {}
             Err(err) => {
                 self.state.update(cx, |s, cx| {
-                    s.toast("Could not open URL", Some(err), ToastKind::Error, cx);
+                    s.toast(
+                        zn_ui_theme::tr(zn_i18n::MsgId::ReaderToastOpenUrlErr),
+                        Some(err),
+                        ToastKind::Error,
+                        cx,
+                    );
                 });
             }
         }
@@ -6565,8 +6642,8 @@ impl ReaderView {
         let Some(doi) = doi.filter(|d| !d.trim().is_empty()) else {
             self.state.update(cx, |s, cx| {
                 s.toast(
-                    "Using PDF-extracted references",
-                    Some("Add a DOI to this item to look up online references and citations.".into()),
+                    zn_ui_theme::tr(zn_i18n::MsgId::ReaderToastUsingExtractedRefs),
+                    Some(zn_ui_theme::tr(zn_i18n::MsgId::ReaderToastUsingExtractedRefsDesc).to_string()),
                     ToastKind::Info,
                     cx,
                 );
@@ -6599,12 +6676,17 @@ impl ReaderView {
                 }
                 view.state.update(cx, |s, cx| {
                     s.toast(
-                        "Refreshed references online",
-                        Some(format!(
-                            "{} references · {} citing papers",
-                            view.doc_analysis.references.len(),
-                            view.doc_analysis.cited_by.len()
-                        )),
+                        zn_ui_theme::tr(zn_i18n::MsgId::ReaderToastRefreshedRefs),
+                        Some(
+                            zn_ui_theme::tf(
+                                zn_i18n::MsgId::ReaderToastRefreshedRefsDesc,
+                                &[
+                                    ("refs", zn_i18n::Arg::Int(view.doc_analysis.references.len() as i64)),
+                                    ("citing", zn_i18n::Arg::Int(view.doc_analysis.cited_by.len() as i64)),
+                                ],
+                            )
+                            .to_string(),
+                        ),
                         ToastKind::Success,
                         cx,
                     );
@@ -8533,7 +8615,7 @@ impl ReaderView {
         let zoom_label = if self.reading_view {
             if let Some(lb) = self.reading_lightbox.as_ref() {
                 match lb.zoom {
-                    None => "Fit".to_owned(),
+                    None => zn_ui_theme::tr(zn_i18n::MsgId::ReaderZoomFitShort).to_string(),
                     Some(z) => format!("{}%", (z * 100.0).round() as i32),
                 }
             } else {
@@ -8547,16 +8629,16 @@ impl ReaderView {
             match self.zoom_mode {
                 ZoomMode::FitWidth => {
                     if is_compact {
-                        "Fit".to_owned()
+                        zn_i18n::t(zn_i18n::MsgId::ReaderZoomFitShort).to_string()
                     } else {
-                        "Fit width".to_owned()
+                        zn_i18n::t(zn_i18n::MsgId::ReaderZoomFitWidth).to_string()
                     }
                 }
                 ZoomMode::FitPage => {
                     if is_compact {
-                        "Page".to_owned()
+                        zn_i18n::t(zn_i18n::MsgId::ReaderZoomPageShort).to_string()
                     } else {
-                        "Fit page".to_owned()
+                        zn_i18n::t(zn_i18n::MsgId::ReaderZoomFitPage).to_string()
                     }
                 }
                 ZoomMode::Custom => format!("{}%", (eff_zoom * 100.0).round() as i32),
@@ -8591,7 +8673,7 @@ impl ReaderView {
             None => page_readout
                 .cursor_pointer()
                 .tooltip(toolbar_tooltip(zn_ui_state::platform_keys(
-                    "Go to page (Ctrl+Alt+G)",
+                    &zn_ui_theme::tr(zn_i18n::MsgId::ReaderTipGoToPage),
                 )))
                 .on_click(cx.listener(|this, _, window, cx| this.open_page_box(window, cx)))
                 .child(page_display),
@@ -8615,7 +8697,7 @@ impl ReaderView {
                     false,
                     theme,
                 )
-                .tooltip(toolbar_tooltip("Toggle sidebar"))
+                .tooltip(toolbar_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::A11yToggleSidebar)))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if is_narrow_vp {
                         this.narrow_sidebar_open = !this.narrow_sidebar_open;
@@ -8637,7 +8719,7 @@ impl ReaderView {
                     false,
                     theme,
                 )
-                .tooltip(toolbar_tooltip("Previous page"))
+                .tooltip(toolbar_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ItemPanePreviousPage)))
                 .on_click(cx.listener(|this, _, _, cx| this.step_page(-1, cx))),
             )
             .child(page_readout)
@@ -8651,7 +8733,7 @@ impl ReaderView {
                     false,
                     theme,
                 )
-                .tooltip(toolbar_tooltip("Next page"))
+                .tooltip(toolbar_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ItemPaneNextPage)))
                 .on_click(cx.listener(|this, _, _, cx| this.step_page(1, cx))),
             );
 
@@ -8667,9 +8749,9 @@ impl ReaderView {
         )
         .debug_selector(|| "reader-fit-toggle".into())
         .tooltip(toolbar_tooltip(if self.reading_view {
-            "Reset zoom"
+            zn_ui_theme::tr(zn_i18n::MsgId::ReaderTipResetZoom)
         } else {
-            "Toggle fit width / fit page"
+            zn_ui_theme::tr(zn_i18n::MsgId::ReaderTipToggleFit)
         }))
         .on_click(cx.listener(|this, _, window, cx| {
             this.focus_reader(window, cx);
@@ -8713,7 +8795,7 @@ impl ReaderView {
                         d.bg(theme.background).shadow(theme.sm_shadow())
                     })
                     .when(!is_single, |d| d.hover(move |s| s.bg(hover_bg)))
-                    .tooltip(toolbar_tooltip("Single page"))
+                    .tooltip(toolbar_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ReaderTipSinglePage)))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.set_spread_mode(SpreadMode::None, cx);
                     }))
@@ -8741,7 +8823,7 @@ impl ReaderView {
                                     theme.muted_foreground
                                 })
                                 .whitespace_nowrap()
-                                .child("Single"),
+                                .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderSingle)),
                         )
                     }),
             )
@@ -8761,7 +8843,7 @@ impl ReaderView {
                         d.bg(theme.background).shadow(theme.sm_shadow())
                     })
                     .when(is_single, |d| d.hover(move |s| s.bg(hover_bg)))
-                    .tooltip(toolbar_tooltip("Spread (2-up)"))
+                    .tooltip(toolbar_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ReaderSpread2Up)))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.set_spread_mode(SpreadMode::Odd, cx);
                     }))
@@ -8789,7 +8871,7 @@ impl ReaderView {
                                     theme.muted_foreground
                                 })
                                 .whitespace_nowrap()
-                                .child("Spread (2-up)"),
+                                .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderSpread2Up)),
                         )
                     }),
             );
@@ -8806,7 +8888,7 @@ impl ReaderView {
                 theme,
             )
             .debug_selector(|| "reader-rotate-ccw".into())
-            .tooltip(toolbar_tooltip("Rotate counterclockwise"))
+            .tooltip(toolbar_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ReaderTipRotateCcw)))
             .on_click(cx.listener(|this, _, _, cx| this.rotate_current_page(-90, cx)))
             .into_any_element(),
             icon_button(
@@ -8824,7 +8906,7 @@ impl ReaderView {
                 false,
                 theme,
             )
-            .tooltip(toolbar_tooltip("Rotate clockwise"))
+            .tooltip(toolbar_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ReaderTipRotateCw)))
             .on_click(cx.listener(|this, _, _, cx| this.rotate_current_page(90, cx)))
             .into_any_element(),
             icon_button(
@@ -8836,7 +8918,7 @@ impl ReaderView {
                 self.page_ops_menu_open,
                 theme,
             )
-            .tooltip(toolbar_tooltip("Page operations"))
+            .tooltip(toolbar_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ReaderTipPageOps)))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.page_ops_menu_open = !this.page_ops_menu_open;
                 cx.notify();
@@ -8852,7 +8934,7 @@ impl ReaderView {
                 theme,
             )
             .debug_selector(|| "reader-appearance".into())
-            .tooltip(toolbar_tooltip("Page colors"))
+            .tooltip(toolbar_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ReaderTipPageColors)))
             .on_click(cx.listener(|this, _, _, cx| this.cycle_appearance(cx)))
             .into_any_element(),
             spread_toggle.into_any_element(),
@@ -8869,7 +8951,7 @@ impl ReaderView {
                 false,
                 theme,
             )
-            .tooltip(toolbar_tooltip("Scroll mode"))
+            .tooltip(toolbar_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ReaderTipScrollMode)))
             .on_click(cx.listener(|this, _, _, cx| {
                 let next = match this.scroll_mode {
                     ScrollMode::Vertical => ScrollMode::Horizontal,
@@ -8893,7 +8975,7 @@ impl ReaderView {
                 theme,
             )
             .debug_selector(|| "reader-tool-hl".into())
-            .tooltip(toolbar_tooltip("Highlight text"))
+            .tooltip(toolbar_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ReaderTipHighlightText)))
             .on_click(cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Highlight, cx)))
             .into_any_element(),
             icon_button(
@@ -8906,7 +8988,7 @@ impl ReaderView {
                 theme,
             )
             .debug_selector(|| "reader-tool-note".into())
-            .tooltip(toolbar_tooltip("Add note"))
+            .tooltip(toolbar_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ReaderTipAddNote)))
             .on_click(cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Note, cx)))
             .into_any_element(),
             icon_button(
@@ -8919,7 +9001,7 @@ impl ReaderView {
                 theme,
             )
             .debug_selector(|| "reader-tool-ul".into())
-            .tooltip(toolbar_tooltip("Underline text"))
+            .tooltip(toolbar_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ReaderTipUnderlineText)))
             .on_click(cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Underline, cx)))
             .into_any_element(),
             icon_button(
@@ -8932,7 +9014,7 @@ impl ReaderView {
                 theme,
             )
             .debug_selector(|| "reader-tool-area".into())
-            .tooltip(toolbar_tooltip("Select area"))
+            .tooltip(toolbar_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ReaderTipSelectArea)))
             .on_click(cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Area, cx)))
             .into_any_element(),
             icon_button(
@@ -8945,7 +9027,7 @@ impl ReaderView {
                 theme,
             )
             .debug_selector(|| "reader-tool-ink".into())
-            .tooltip(toolbar_tooltip("Draw ink"))
+            .tooltip(toolbar_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ReaderTipDrawInk)))
             .on_click(cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Ink, cx)))
             .into_any_element(),
             icon_button(
@@ -8958,7 +9040,7 @@ impl ReaderView {
                 theme,
             )
             .debug_selector(|| "reader-tool-eraser".into())
-            .tooltip(toolbar_tooltip("Eraser"))
+            .tooltip(toolbar_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ReaderTipEraser)))
             .on_click(cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Eraser, cx)))
             .into_any_element(),
             div()
@@ -8974,7 +9056,7 @@ impl ReaderView {
                 .hover(move |s| s.bg(hover_bg))
                 .relative()
                 .when(!self.color_menu_open, |d| {
-                    d.tooltip(toolbar_tooltip("Annotation color (right-click for all colors)"))
+                    d.tooltip(toolbar_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ReaderTipAnnotColor)))
                 })
                 .on_click(cx.listener(|this, _, _, cx| this.cycle_tool_color(cx)))
                 .on_mouse_down(
@@ -9068,7 +9150,7 @@ impl ReaderView {
             icon_button("reader-print-btn", "printer", 28., 14., false, false, theme)
                 .debug_selector(|| "reader-print-btn".into())
                 .tooltip(toolbar_tooltip(zn_ui_state::platform_keys(
-                    "Print (Ctrl+P)",
+                    &zn_ui_theme::tr(zn_i18n::MsgId::ReaderTipPrint),
                 )))
                 .on_click(cx.listener(|this, _, _, cx| this.print_document(cx)))
                 .into_any_element()
@@ -9090,7 +9172,7 @@ impl ReaderView {
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
                 .tooltip(toolbar_tooltip(zn_ui_state::platform_keys(
-                    "Print (Ctrl+P)",
+                    &zn_ui_theme::tr(zn_i18n::MsgId::ReaderTipPrint),
                 )))
                 .on_click(cx.listener(|this, _, _, cx| this.print_document(cx)))
                 .child(icon("printer", 14., theme.muted_foreground))
@@ -9101,7 +9183,7 @@ impl ReaderView {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
                             .whitespace_nowrap()
-                            .child("Print"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderPrint)),
                     )
                 })
                 .into_any_element()
@@ -9118,7 +9200,7 @@ impl ReaderView {
             theme,
         )
         .debug_selector(|| "reader-read-aloud".into())
-        .tooltip(toolbar_tooltip("Read aloud"))
+        .tooltip(toolbar_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ReaderTipReadAloud)))
         .on_click(cx.listener(|this, _, _, cx| this.toggle_read_aloud(cx)))
         .into_any_element();
 
@@ -9153,7 +9235,7 @@ impl ReaderView {
                     theme,
                 )
                 .debug_selector(|| "reader-zoom-out".into())
-                .tooltip(toolbar_tooltip("Zoom out"))
+                .tooltip(toolbar_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ReaderTipZoomOut)))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.focus_reader(window, cx);
                     if this.reading_view && this.reading_lightbox.is_some() {
@@ -9191,7 +9273,7 @@ impl ReaderView {
                     .rounded(px(theme.radius_md))
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_bg))
-                    .tooltip(toolbar_tooltip("Cycle zoom mode"))
+                    .tooltip(toolbar_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ReaderTipCycleZoom)))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.focus_reader(window, cx);
                         if this.reading_view && this.reading_lightbox.is_some() {
@@ -9219,7 +9301,7 @@ impl ReaderView {
                     theme,
                 )
                 .debug_selector(|| "reader-zoom-in".into())
-                .tooltip(toolbar_tooltip("Zoom in"))
+                .tooltip(toolbar_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ReaderTipZoomIn)))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.focus_reader(window, cx);
                     if this.reading_view && this.reading_lightbox.is_some() {
@@ -9322,9 +9404,12 @@ impl ReaderView {
                         theme,
                     )
                     .debug_selector(|| "reader-find-open".into())
-                    .tooltip(toolbar_tooltip(format!(
-                        "Find in document ({})",
-                        self.state.read(cx).shortcuts.display("reader.find")
+                    .tooltip(toolbar_tooltip(zn_ui_theme::tf(
+                        zn_i18n::MsgId::ReaderTipFindInDoc,
+                        &[(
+                            "shortcut",
+                            zn_i18n::Arg::Text(&self.state.read(cx).shortcuts.display("reader.find")),
+                        )],
                     )))
                     .on_click(cx.listener(|this, _, window, cx| {
                         if this.find_open {
@@ -9366,7 +9451,7 @@ impl ReaderView {
             .cursor_pointer()
             .when(reading_on, |d| d.bg(theme.accent))
             .hover(move |s| s.bg(hover_bg))
-            .tooltip(toolbar_tooltip("Reading view"))
+            .tooltip(toolbar_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ReaderReadingView)))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.set_reading_view(!this.reading_view, cx);
             }))
@@ -9386,7 +9471,7 @@ impl ReaderView {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.foreground)
                         .whitespace_nowrap()
-                        .child("Reading view"),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderReadingView)),
                 )
             });
 
@@ -9406,7 +9491,7 @@ impl ReaderView {
                     theme,
                 )
                 .debug_selector(|| "reader-narrow-tools-toggle".into())
-                .tooltip(toolbar_tooltip("More toolbar tools"))
+                .tooltip(toolbar_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ReaderTipMoreTools)))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.narrow_tools_open = !this.narrow_tools_open;
                     cx.notify();
@@ -9419,7 +9504,7 @@ impl ReaderView {
             .debug_selector(|| "reader-toolbar-primary".into())
             .flex()
             .flex_none()
-            .flex_row()
+            .flex_row_dir(theme.dir)
             .items_center()
             .justify_between()
             .w_full()
@@ -9497,11 +9582,19 @@ impl ReaderView {
         let hover_bg = with_alpha(theme.foreground, 0.06);
         let save_hover = with_alpha(theme.primary, 0.90);
         let snippet = if sel.is_note_pin {
-            format!("Sticky Note · p. {}", sel.page_index + 1)
+            zn_ui_theme::tf(
+                zn_i18n::MsgId::ReaderStickyNotePage,
+                &[("page", zn_i18n::Arg::Int((sel.page_index + 1) as i64))],
+            )
+            .to_string()
         } else {
             let trimmed = sel.text.trim();
             if trimmed.is_empty() {
-                format!("Selection · p. {}", sel.page_index + 1)
+                zn_ui_theme::tf(
+                    zn_i18n::MsgId::ReaderSelectionPage,
+                    &[("page", zn_i18n::Arg::Int((sel.page_index + 1) as i64))],
+                )
+                .to_string()
             } else {
                 format!("“{}”", safe_truncate_chars(trimmed, 34))
             }
@@ -9596,7 +9689,7 @@ impl ReaderView {
                                 .text_size(px(11. * theme.scale))
                                 .text_color(theme.foreground)
                                 .whitespace_nowrap()
-                                .child("Copy"),
+                                .child(zn_ui_theme::tr(zn_i18n::MsgId::CommonCopy)),
                         ),
                 )
             })
@@ -9625,7 +9718,7 @@ impl ReaderView {
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.primary_deep)
                                 .whitespace_nowrap()
-                                .child("Cite"),
+                                .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsSecCite)),
                         ),
                 )
             })
@@ -9655,7 +9748,7 @@ impl ReaderView {
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.primary_deep)
                                 .whitespace_nowrap()
-                                .child("Ask AI"),
+                                .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderAskAi)),
                         ),
                 )
             })
@@ -9687,7 +9780,7 @@ impl ReaderView {
                                     .text_size(px(11. * theme.scale))
                                     .text_color(theme.foreground)
                                     .whitespace_nowrap()
-                                    .child("Read"),
+                                    .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderRead)),
                             ),
                     )
                 } else {
@@ -9713,7 +9806,7 @@ impl ReaderView {
                                     .text_size(px(11. * theme.scale))
                                     .text_color(theme.foreground)
                                     .whitespace_nowrap()
-                                    .child("Read from here"),
+                                    .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderReadFromHere)),
                             ),
                     )
                 }
@@ -9759,7 +9852,7 @@ impl ReaderView {
                                 theme.foreground
                             })
                             .whitespace_nowrap()
-                            .child("Add Comment"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderAddComment)),
                     ),
             )
             .child(
@@ -9841,7 +9934,7 @@ impl ReaderView {
                             .text_color(theme.primary_foreground)
                             .gap(px(4.))
                             .child(icon("save", 11., theme.primary_foreground))
-                            .child("Save"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::CommonSave)),
                     ),
             );
         }
@@ -9917,7 +10010,7 @@ impl ReaderView {
                                     .text_size(px(12. * theme.scale))
                                     .text_color(theme.foreground)
                                     .whitespace_nowrap()
-                                    .child("Forward"),
+                                    .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderForward)),
                             )
                             .child(icon("arrow-right", 13., theme.foreground)),
                     )
@@ -9949,7 +10042,7 @@ impl ReaderView {
                                     .text_size(px(12. * theme.scale))
                                     .text_color(theme.foreground)
                                     .whitespace_nowrap()
-                                    .child("Back"),
+                                    .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderBack)),
                             ),
                     )
                 }),
@@ -10033,13 +10126,14 @@ impl ReaderView {
 
         let body = if self.loading {
             let status_label = if self.pdf_password_required {
-                "Unlocking PDF…".to_owned()
+                zn_ui_theme::tr(zn_i18n::MsgId::ReaderUnlockingPdf)
             } else {
                 // "PDF", or the file type an extension opens ("DjVu").
-                format!(
-                    "Opening {}…",
-                    zn_ui_state::reader_type_label("", self.file_path.as_deref())
-                )
+                let kind = zn_ui_state::reader_type_label("", self.file_path.as_deref());
+                SharedString::from(zn_i18n::tf(
+                    zn_i18n::MsgId::ReaderOpeningDoc,
+                    &[("kind", zn_i18n::Arg::Ltr(&kind))],
+                ))
             };
             div()
                 .flex()
@@ -10081,7 +10175,7 @@ impl ReaderView {
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .flex_row();
+                .flex_row_dir(theme.dir);
 
             let build_sidebar = |this: &mut Self, cx: &mut Context<Self>| {
                 let sb_scroll = this.sidebar_scroll.clone();
@@ -10271,10 +10365,10 @@ impl ReaderView {
         };
 
         let page_op_prompt = self.pending_page_op.map(|op| {
-            let message = match op {
-                PageOpConfirm::Rotate { .. } => "Rotate this page in the PDF file?",
-                PageOpConfirm::Delete => "Delete this page from the PDF file?",
-            };
+            let message = zn_ui_theme::tr(match op {
+                PageOpConfirm::Rotate { .. } => zn_i18n::MsgId::ReaderPageOpConfirmRotate,
+                PageOpConfirm::Delete => zn_i18n::MsgId::ReaderPageOpConfirmDelete,
+            });
             div()
                 .absolute()
                 .inset_0()
@@ -10319,7 +10413,7 @@ impl ReaderView {
                                             this.pending_page_op = None;
                                             cx.notify();
                                         }))
-                                        .child("Cancel"),
+                                        .child(zn_ui_theme::tr(zn_i18n::MsgId::SecurityCancel)),
                                 )
                                 .child(
                                     div()
@@ -10333,7 +10427,11 @@ impl ReaderView {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.confirm_page_op(cx);
                                         }))
-                                        .child(if self.file_write_busy { "Working…" } else { "Confirm" }),
+                                        .child(if self.file_write_busy {
+                            zn_ui_theme::tr(zn_i18n::MsgId::ReaderWorking)
+                        } else {
+                            zn_ui_theme::tr(zn_i18n::MsgId::ReaderConfirm)
+                        }),
                                 ),
                         ),
                 )
@@ -10763,7 +10861,12 @@ impl ReaderView {
                 .then_some(ann.comment.as_str())
                 .or_else(|| ann.text.as_deref().filter(|s| !s.trim().is_empty()))
                 .map(str::to_owned)
-                .unwrap_or_else(|| format!("Selected area on p. {}", page + 1));
+                .unwrap_or_else(|| {
+                    zn_i18n::tf(
+                        zn_i18n::MsgId::ReaderSelectedAreaPage,
+                        &[("page", zn_i18n::Arg::Int((page + 1) as i64))],
+                    )
+                });
             self.send_chat_quote_if_enabled(
                 zn_ui_state::ChatQuote {
                     item_key,

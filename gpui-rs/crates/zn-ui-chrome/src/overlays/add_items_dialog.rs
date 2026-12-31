@@ -15,18 +15,20 @@ use zn_ui_theme::{button, icon, item_type_icon, with_alpha, ButtonVariant, Theme
 
 use super::{dialog_description, dialog_title, OverlayHostView, NEW_ITEM_TYPES};
 
-fn small_text(text: String, theme: &ThemeTokens) -> impl IntoElement {
+fn small_text(text: impl Into<SharedString>, theme: &ThemeTokens) -> impl IntoElement {
     div()
         .text_size(px(12. * theme.scale))
         .text_color(theme.muted_foreground)
-        .child(SharedString::from(text))
+        .child(text.into())
 }
 
 fn waiting_text(waiting: usize) -> String {
-    match waiting {
-        1 => "1 more item is waiting after this one.".to_owned(),
-        n => format!("{n} more items are waiting after this one."),
-    }
+    zn_ui_theme::tr_plural(
+        zn_i18n::MsgId::ChromeAddMoreWaiting,
+        waiting as u64,
+        &[("count", zn_i18n::Arg::Int(waiting as i64))],
+    )
+    .to_string()
 }
 
 impl OverlayHostView {
@@ -52,23 +54,33 @@ impl OverlayHostView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let existing = if p.existing.title.is_empty() {
-            "An item".to_owned()
+            zn_ui_theme::tr(zn_i18n::MsgId::ChromeAddAnItem).to_string()
         } else {
             format!("\u{201c}{}\u{201d}", p.existing.title)
         };
-        let body = format!(
-            "{existing} in your library has the same {}. Open it instead of adding another copy?",
-            p.existing.matched_on
+        let body = zn_ui_theme::tf(
+            zn_i18n::MsgId::ChromeAddSameIdPrompt,
+            &[
+                ("existing", zn_i18n::Arg::Text(&existing)),
+                ("id_kind", zn_i18n::Arg::Text(&p.existing.matched_on)),
+            ],
         );
         let mut col = div()
             .flex()
             .flex_col()
             .gap(px(12.))
             .w_full()
-            .child(dialog_title("Already in your library", theme))
+            .child(dialog_title(zn_ui_theme::tr(zn_i18n::MsgId::ChromeAddItemsAlreadyInLibrary).as_ref(), theme))
             .child(dialog_description(&body, theme));
         if !p.title.is_empty() {
-            col = col.child(small_text(format!("Found: {}", p.title), theme));
+            col = col.child(small_text(
+                zn_ui_theme::tf(
+                    zn_i18n::MsgId::ChromeAddItemsFound,
+                    &[("title", zn_i18n::Arg::Text(&p.title))],
+                )
+                .to_string(),
+                theme,
+            ));
         }
         if waiting > 0 {
             col = col.child(small_text(waiting_text(waiting), theme));
@@ -83,7 +95,7 @@ impl OverlayHostView {
                 .child(
                     button(
                         "add-items-duplicate-skip",
-                        "Skip",
+                        zn_ui_theme::tr(zn_i18n::MsgId::ChromeSkipBtn),
                         None,
                         ButtonVariant::Outline,
                         30.,
@@ -98,7 +110,7 @@ impl OverlayHostView {
                 .child(
                     button(
                         "add-items-duplicate-add",
-                        "Add Anyway",
+                        zn_ui_theme::tr(zn_i18n::MsgId::ChromeAddAnywayBtn),
                         None,
                         ButtonVariant::Outline,
                         30.,
@@ -113,7 +125,7 @@ impl OverlayHostView {
                 .child(
                     button(
                         "add-items-duplicate-open",
-                        "Open Existing Item",
+                        zn_ui_theme::tr(zn_i18n::MsgId::ChromeOpenExistingItem),
                         None,
                         ButtonVariant::Primary,
                         30.,
@@ -191,10 +203,13 @@ impl OverlayHostView {
                 if !detail.is_empty() {
                     detail.push_str(" · ");
                 }
-                detail.push_str(&format!(
-                    "Already in your library ({})",
-                    existing.matched_on
-                ));
+                detail.push_str(
+                    zn_ui_theme::tf(
+                        zn_i18n::MsgId::ChromeAddAlreadyInLib,
+                        &[("reason", zn_i18n::Arg::Text(&existing.matched_on))],
+                    )
+                    .as_ref(),
+                );
             }
             if !detail.is_empty() {
                 text = text.child(
@@ -227,20 +242,29 @@ impl OverlayHostView {
             );
         }
 
-        let summary = format!("{selected} of {total} selected",);
-        let add_label = match selected {
-            0 => "Add".to_owned(),
-            1 => "Add 1 Item".to_owned(),
-            n => format!("Add {n} Items"),
+        let summary = zn_ui_theme::tf(
+            zn_i18n::MsgId::ChromeAddSelectedOfTotal,
+            &[
+                ("selected", zn_i18n::Arg::Int(selected as i64)),
+                ("total", zn_i18n::Arg::Int(total as i64)),
+            ],
+        );
+        let add_label = if selected == 0 {
+            zn_ui_theme::tr(zn_i18n::MsgId::CommonAdd)
+        } else {
+            zn_ui_theme::tr_plural(
+                zn_i18n::MsgId::ChromeAddNItemsBtn,
+                selected as u64,
+                &[("count", zn_i18n::Arg::Int(selected as i64))],
+            )
         };
         let mut col = div()
             .flex()
             .flex_col()
             .gap(px(12.))
             .w_full()
-            .child(dialog_title("Choose items to add", theme))
-            .child(dialog_description(
-                "Several items were found. Untick the ones you do not want.",
+            .child(dialog_title(zn_ui_theme::tr(zn_i18n::MsgId::ChromeAddItemsChoose).as_ref(), theme))
+            .child(dialog_description(zn_ui_theme::tr(zn_i18n::MsgId::ChromeSeveralItemsFound),
                 theme,
             ))
             .child(list);
@@ -262,7 +286,7 @@ impl OverlayHostView {
                         .child(
                             button(
                                 "add-items-choice-all",
-                                "Select All",
+                                zn_ui_theme::tr(zn_i18n::MsgId::MenuSelectAll),
                                 None,
                                 ButtonVariant::Ghost,
                                 28.,
@@ -276,7 +300,7 @@ impl OverlayHostView {
                         .child(
                             button(
                                 "add-items-choice-none",
-                                "Select None",
+                                zn_ui_theme::tr(zn_i18n::MsgId::ChromeSelectNoneBtn),
                                 None,
                                 ButtonVariant::Ghost,
                                 28.,
@@ -297,7 +321,7 @@ impl OverlayHostView {
                         .child(
                             button(
                                 "add-items-choice-cancel",
-                                "Cancel",
+                                zn_ui_theme::tr(zn_i18n::MsgId::CommonCancel),
                                 None,
                                 ButtonVariant::Outline,
                                 30.,
@@ -332,7 +356,7 @@ impl OverlayHostView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let target = if p.title.is_empty() {
-            "the selected item".to_owned()
+            zn_ui_theme::tr(zn_i18n::MsgId::ChromeAddSelectedItemFallback).to_string()
         } else {
             format!("\u{201c}{}\u{201d}", p.title)
         };
@@ -380,9 +404,12 @@ impl OverlayHostView {
             .flex_col()
             .gap(px(12.))
             .w_full()
-            .child(dialog_title("Create Parent Item", theme))
+            .child(dialog_title(zn_ui_theme::tr(zn_i18n::MsgId::ItemMenuMetaCreateParent).as_ref(), theme))
             .child(dialog_description(
-                &format!("The new item becomes the parent of {target}."),
+                zn_ui_theme::tf(
+                    zn_i18n::MsgId::ChromeAddBecomesParent,
+                    &[("target", zn_i18n::Arg::Text(&target))],
+                ),
                 theme,
             ))
             .child(
@@ -395,7 +422,7 @@ impl OverlayHostView {
                             .text_size(px(11.5 * theme.scale))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.muted_foreground)
-                            .child("Enter a DOI, ISBN, PMID, PMCID or arXiv ID"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeCreateParentEnterId)),
                     )
                     .child(self.dialog_input.clone()),
             )
@@ -409,7 +436,7 @@ impl OverlayHostView {
                             .text_size(px(11.5 * theme.scale))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.muted_foreground)
-                            .child("Or create an empty parent of this type"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeCreateParentOrEmpty)),
                     )
                     .child(pills),
             )
@@ -423,7 +450,7 @@ impl OverlayHostView {
                     .child(
                         button(
                             "add-items-parent-cancel",
-                            "Cancel",
+                            zn_ui_theme::tr(zn_i18n::MsgId::CommonCancel),
                             None,
                             ButtonVariant::Outline,
                             30.,
@@ -434,7 +461,7 @@ impl OverlayHostView {
                     .child(
                         button(
                             "add-items-parent-create",
-                            "Create",
+                            zn_ui_theme::tr(zn_i18n::MsgId::CommonCreate),
                             None,
                             ButtonVariant::Primary,
                             30.,

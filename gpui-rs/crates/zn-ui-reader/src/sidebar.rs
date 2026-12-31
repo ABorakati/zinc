@@ -363,6 +363,19 @@ impl SidebarTab {
             Self::Info => "Info",
         }
     }
+
+    pub fn label_tr(self) -> SharedString {
+        zn_ui_theme::tr(match self {
+            Self::Thumbnails => zn_i18n::MsgId::ReaderTabThumbnails,
+            Self::Outline => zn_i18n::MsgId::ReaderTabOutline,
+            Self::Annotations => zn_i18n::MsgId::ReaderTabAnnotations,
+            Self::FindResults => zn_i18n::MsgId::ReaderTabFindResults,
+            Self::References => zn_i18n::MsgId::ReaderTabReferences,
+            Self::CitedBy => zn_i18n::MsgId::ReaderTabCitedBy,
+            Self::Figures => zn_i18n::MsgId::ReaderTabFigures,
+            Self::Info => zn_i18n::MsgId::ReaderTabInfo,
+        })
+    }
 }
 
 struct SidebarTabTooltip(SharedString);
@@ -480,7 +493,7 @@ fn render_tab_button(
             d.bg(active_bg).border_1().border_color(active_border)
         })
         .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
-        .tooltip(sidebar_tab_tooltip(tab.label()))
+        .tooltip(sidebar_tab_tooltip(tab.label_tr()))
         .click_timing(ClickTiming::Press)
         .on_click(cx.listener(move |this, _, _, cx| {
             this.sidebar_tab = tab;
@@ -599,7 +612,7 @@ pub fn render_sidebar_with_controls(
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(save_fg)
                     .whitespace_nowrap()
-                    .child("Save to PDF"),
+                    .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderSaveToPdf)),
             )
             .into_any_element()
     } else {
@@ -607,7 +620,10 @@ pub fn render_sidebar_with_controls(
             .text_size(px(10.5 * theme.scale))
             .text_color(theme.muted_foreground)
             .child(match active_tab {
-                SidebarTab::Thumbnails => format!("{} pp.", view.page_count()),
+                SidebarTab::Thumbnails => zn_i18n::tf(
+                    zn_i18n::MsgId::ReaderPagesShort,
+                    &[("count", zn_i18n::Arg::Int(view.page_count() as i64))],
+                ),
                 SidebarTab::Outline => {
                     format!("{}", view.doc.as_ref().map_or(0, |d| d.outline.len()))
                 }
@@ -621,9 +637,10 @@ pub fn render_sidebar_with_controls(
             .into_any_element()
     };
 
-    let tab_title = div()
-        .flex()
-        .flex_none()
+    let tab_title = zn_ui_theme::rtl::LogicalStyled::flex_row_dir(
+        div().flex().flex_none(),
+        theme.dir,
+    )
         .items_center()
         .justify_between()
         .gap(px(6.))
@@ -637,7 +654,7 @@ pub fn render_sidebar_with_controls(
                 .text_size(px(11. * theme.scale))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.muted_foreground)
-                .child(active_tab.label()),
+                .child(active_tab.label_tr()),
         )
         .child(header_right);
 
@@ -738,7 +755,7 @@ fn render_thumbnails_body(
         .gap(px(gap_px));
 
     if page_count == 0 {
-        return list.child(empty_sidebar_state("No pages to preview", theme));
+        return list.child(empty_sidebar_state(zn_ui_theme::tr(zn_i18n::MsgId::ReaderNoPagesToPreview).as_ref(), theme));
     }
 
     let (base_pw, base_ph) = view
@@ -966,7 +983,7 @@ fn render_outline_body(
         .gap(px(gap_px));
 
     if entries.is_empty() {
-        return list.child(empty_sidebar_state("This document has no outline", theme));
+        return list.child(empty_sidebar_state(zn_ui_theme::tr(zn_i18n::MsgId::ReaderNoOutline).as_ref(), theme));
     }
 
     let (start_idx, end_idx, top_spacer, bottom_spacer) =
@@ -1130,7 +1147,7 @@ fn render_annotations_body(
                 } else {
                     theme.muted_foreground
                 })
-                .child("All"),
+                .child(zn_ui_theme::tr(zn_i18n::MsgId::ListCompactAll)),
         );
 
     let mut dots = div().flex().flex_row().items_center().gap(px(5.));
@@ -1190,7 +1207,13 @@ fn render_annotations_body(
             div()
                 .text_size(px(10. * theme.scale))
                 .text_color(theme.muted_foreground)
-                .child(format!("Showing {visible_count} of {total_count}")),
+                .child(zn_ui_theme::tf(
+                    zn_i18n::MsgId::ReaderShowingOfTotal,
+                    &[
+                        ("visible", zn_i18n::Arg::Int(visible_count as i64)),
+                        ("total", zn_i18n::Arg::Int(total_count as i64)),
+                    ],
+                )),
         );
 
     if active_filter.is_some() {
@@ -1205,7 +1228,7 @@ fn render_annotations_body(
                 .on_click(cx.listener(move |this, _, _, cx| {
                     (on_clear)(this, None, cx);
                 }))
-                .child("Clear"),
+                .child(zn_ui_theme::tr(zn_i18n::MsgId::ListClear)),
         );
     }
 
@@ -1256,7 +1279,7 @@ fn render_annotations_body(
                 }))
                 .text_size(px(10.5 * theme.scale))
                 .text_color(theme.foreground)
-                .child("Add note from annotations"),
+                .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderAddNoteFromAnnotations)),
         );
     }
 
@@ -1275,12 +1298,12 @@ fn render_annotations_body(
 
     if view.annotations.is_empty() {
         list = list.child(empty_sidebar_state(
-            "No annotations yet. Drag over text to highlight, or pick Note in the toolbar.",
+            zn_ui_theme::tr(zn_i18n::MsgId::ReaderSidebarNoAnnotsYet).as_ref(),
             theme,
         ));
     } else if filtered.is_empty() {
         list = list.child(empty_sidebar_state(
-            "No annotations match the selected color filter.",
+            zn_ui_theme::tr(zn_i18n::MsgId::ReaderSidebarNoAnnotsFilter).as_ref(),
             theme,
         ));
     } else {
@@ -1397,7 +1420,13 @@ fn render_annotations_body(
                                                     .text_size(px(10. * theme.scale))
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(theme.muted_foreground)
-                                                    .child(format!("p. {}", target_page + 1)),
+                                                    .child(zn_ui_theme::tf(
+                                                        zn_i18n::MsgId::ReaderPageAbbr,
+                                                        &[(
+                                                            "page",
+                                                            zn_i18n::Arg::Int((target_page + 1) as i64),
+                                                        )],
+                                                    )),
                                             )
                                             .children((!locked).then(|| {
                                                 div()
@@ -1484,7 +1513,7 @@ fn render_annotations_body(
                                                     }))
                                                     .text_size(px(10.5 * theme.scale))
                                                     .text_color(theme.muted_foreground)
-                                                    .child("Cancel"),
+                                                    .child(zn_ui_theme::tr(zn_i18n::MsgId::CommonCancel)),
                                             )
                                             .child(
                                                 div()
@@ -1512,7 +1541,7 @@ fn render_annotations_body(
                                                         11.,
                                                         theme.primary_foreground,
                                                     ))
-                                                    .child("Save"),
+                                                    .child(zn_ui_theme::tr(zn_i18n::MsgId::CommonSave)),
                                             ),
                                     ),
                             );
@@ -1530,7 +1559,7 @@ fn render_annotations_body(
                                     .text_size(px(10.5 * theme.scale))
                                     .italic()
                                       .text_color(theme.muted_foreground)
-                                    .child("Click to add comment…"),
+                                    .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderClickToAddComment)),
                             );
                         }
 
@@ -1643,7 +1672,7 @@ fn render_annotations_body(
                                 } else {
                                     theme.muted_foreground
                                 })
-                                .child("+ Tag")
+                                .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderPlusTag))
                         }));
 
                         content = content.child(tags_row);
@@ -1719,7 +1748,7 @@ fn render_annotations_body(
                                                 .text_size(px(10. * theme.scale))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(theme.primary_foreground)
-                                                .child("Add"),
+                                                .child(zn_ui_theme::tr(zn_i18n::MsgId::CommonAdd)),
                                         ),
                                 );
                             }
@@ -1924,14 +1953,20 @@ fn render_find_results_body(
 
     if has_query {
         let status_label = if match_count == 0 {
-            "No matches".to_owned()
+            zn_ui_theme::tr(zn_i18n::MsgId::ReaderFindNoMatches).to_string()
         } else {
-            format!(
-                "{} of {} match{}",
-                view.active_match_idx + 1,
-                match_count,
-                if match_count == 1 { "" } else { "es" }
+            zn_ui_theme::tr_plural(
+                zn_i18n::MsgId::ReaderFindCurrentOfTotal,
+                match_count as u64,
+                &[
+                    (
+                        "current",
+                        zn_i18n::Arg::Int((view.active_match_idx + 1) as i64),
+                    ),
+                    ("count", zn_i18n::Arg::Int(match_count as i64)),
+                ],
             )
+            .to_string()
         };
         search_header = search_header.child(
             div()
@@ -2004,12 +2039,12 @@ fn render_find_results_body(
 
     if !has_query {
         list = list.child(empty_sidebar_state(
-            "Type above to search across all pages in this document.",
+            zn_ui_theme::tr(zn_i18n::MsgId::ReaderSidebarSearchPrompt).as_ref(),
             theme,
         ));
     } else if view.find_matches.is_empty() {
         list = list.child(empty_sidebar_state(
-            "No matches found in this document.",
+            zn_ui_theme::tr(zn_i18n::MsgId::ReaderSidebarNoSearchMatches).as_ref(),
             theme,
         ));
     } else {
@@ -2083,7 +2118,10 @@ fn render_find_results_body(
                             } else {
                                 theme.muted_foreground
                             })
-                            .child(format!("Page {}", page + 1)),
+                            .child(zn_ui_theme::tf(
+                    zn_i18n::MsgId::ReaderPageNumber,
+                    &[("page", zn_i18n::Arg::Int((page + 1) as i64))],
+                )),
                     )
                     .child(
                         div()
@@ -2134,15 +2172,16 @@ fn empty_sidebar_state(msg: &str, theme: &ThemeTokens) -> Div {
         )
 }
 
-fn annotation_type_label(ty: &str) -> &'static str {
-    match ty {
-        "highlight" => "Highlight",
-        "underline" => "Underline",
-        "note" => "Sticky Note",
-        "image" | "area" => "Area",
-        "ink" => "Drawing",
-        _ => "Annotation",
-    }
+fn annotation_type_label(ty: &str) -> gpui::SharedString {
+    use zn_i18n::MsgId;
+    zn_ui_theme::tr(match ty {
+        "highlight" => MsgId::NoteHighlight,
+        "underline" => MsgId::AdvSearchAnnotUnderline,
+        "note" => MsgId::ReaderAnnotTypeStickyNote,
+        "image" | "area" => MsgId::ReaderAnnotTypeArea,
+        "ink" => MsgId::ReaderAnnotTypeDrawing,
+        _ => MsgId::ReaderAnnotTypeGeneric,
+    })
 }
 
 #[cfg(test)]

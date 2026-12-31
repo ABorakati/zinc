@@ -291,11 +291,11 @@ impl ReaderView {
                         theme,
                     )
                     .debug_selector(|| "reader-find-results-toggle".into())
-                    .tooltip(toolbar_tooltip(if list_open {
-                        "Hide the list of matches"
+                    .tooltip(toolbar_tooltip(zn_ui_theme::tr(if list_open {
+                        zn_i18n::MsgId::ReaderFindHideList
                     } else {
-                        "Show every match in its sentence"
-                    }))
+                        zn_i18n::MsgId::ReaderFindShowList
+                    })))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.find_ui.results_open = !this.find_ui.results_open;
                         if this.find_ui.results_open {
@@ -317,7 +317,7 @@ impl ReaderView {
                     false,
                     theme,
                 )
-                .tooltip(toolbar_tooltip("Previous match (Shift+Enter)"))
+                .tooltip(toolbar_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ReaderPrevMatchTip)))
                 .on_click(cx.listener(|this, _, _, cx| this.step_find(-1, cx))),
             )
             .child(
@@ -330,13 +330,13 @@ impl ReaderView {
                     false,
                     theme,
                 )
-                .tooltip(toolbar_tooltip("Next match (Enter)"))
+                .tooltip(toolbar_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ReaderNextMatchTip)))
                 .on_click(cx.listener(|this, _, _, cx| this.step_find(1, cx))),
             )
             .child(
                 icon_button("reader-find-close", "x", 22., 13., false, false, theme)
                     .debug_selector(|| "reader-find-close".into())
-                    .tooltip(toolbar_tooltip("Close Find (Esc)"))
+                    .tooltip(toolbar_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ReaderCloseFindTip)))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.close_find(window, cx);
                     })),
@@ -425,14 +425,30 @@ impl ReaderView {
         let count = self.find_matches.len();
         let progress = self.find_ui.index.progress();
         let status = match count {
-            0 if progress.is_some() => "Searching…".to_owned(),
-            0 => "No matches".to_owned(),
-            1 => "1 match".to_owned(),
-            n if n >= MAX_FIND_MATCHES => format!("{n}+ matches"),
-            n => format!("{n} matches"),
+            0 if progress.is_some() => zn_ui_theme::tr(zn_i18n::MsgId::ReaderFindSearching).to_string(),
+            0 => zn_ui_theme::tr(zn_i18n::MsgId::ReaderFindNoMatches).to_string(),
+            n if n >= MAX_FIND_MATCHES => zn_ui_theme::tf(
+                zn_i18n::MsgId::ReaderFindMatchCountPlus,
+                &[("count", zn_i18n::Arg::Int(n as i64))],
+            )
+            .to_string(),
+            n => zn_ui_theme::tr_plural(
+                zn_i18n::MsgId::ReaderFindMatchCount,
+                n as u64,
+                &[("count", zn_i18n::Arg::Int(n as i64))],
+            )
+            .to_string(),
         };
-        let progress_label =
-            progress.map(|(page, total)| format!("reading page {page} of {total}"));
+        let progress_label = progress.map(|(page, total)| {
+            zn_ui_theme::tf(
+                zn_i18n::MsgId::ReaderFindReadingPage,
+                &[
+                    ("page", zn_i18n::Arg::Int(page as i64)),
+                    ("total", zn_i18n::Arg::Int(total as i64)),
+                ],
+            )
+            .to_string()
+        });
 
         let header = div()
             .flex()
@@ -531,7 +547,10 @@ impl ReaderView {
                     } else {
                         theme.muted_foreground
                     })
-                    .child(format!("Page {}", m.page + 1)),
+                    .child(zn_ui_theme::tf(
+                    zn_i18n::MsgId::ReaderPageNumber,
+                    &[("page", zn_i18n::Arg::Int((m.page + 1) as i64))],
+                )),
             )
             .child(
                 div()

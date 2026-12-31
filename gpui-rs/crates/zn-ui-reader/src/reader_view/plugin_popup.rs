@@ -119,9 +119,18 @@ impl ReaderView {
                 .unwrap_or_default();
             let id = clean_label(id);
             let owner = if name.is_empty() || name == id {
-                format!("Plugin: {id}")
+                zn_i18n::tf(
+                    zn_i18n::MsgId::ReaderPluginPopupOwnerId,
+                    &[("id", zn_i18n::Arg::Ltr(&id))],
+                )
             } else {
-                format!("Plugin: {name} ({id})")
+                zn_i18n::tf(
+                    zn_i18n::MsgId::ReaderPluginPopupOwnerNamed,
+                    &[
+                        ("name", zn_i18n::Arg::Text(&name)),
+                        ("id", zn_i18n::Arg::Ltr(&id)),
+                    ],
+                )
             };
             for (index, action) in mounted.view.actions().into_iter().enumerate() {
                 buttons.push((instance, index, action, owner.clone()));
@@ -181,6 +190,7 @@ impl ReaderView {
             )))
             .debug_selector(move || format!("reader-float-plugin-{debug_handler}").into())
             .flex()
+            .flex_row_dir(theme.dir)
             .flex_none()
             .max_w(px(220.))
             .overflow_hidden()

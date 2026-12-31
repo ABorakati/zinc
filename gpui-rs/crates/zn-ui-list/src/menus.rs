@@ -1,7 +1,10 @@
+use gpui::SharedString;
+use zn_i18n::{Arg, MsgId};
 use zn_ui_state::{
     AppState, ExtraAction, GroupBy, ItemMenuEntry, ItemSummary, LibraryView, MenuAction,
     PluginColumnDef, PopupMenuItem, QuickSearchMode, SortLevel,
 };
+use zn_ui_theme::{tp, tr};
 
 use crate::groups::{field_str, is_regular, is_starred, open_icon, open_label};
 
@@ -60,6 +63,58 @@ pub fn column_label(id: &str) -> &'static str {
     SortLevel::key_label(canon)
 }
 
+pub fn localized_column_label(id: &str) -> SharedString {
+    if zn_i18n::is_english() {
+        return SharedString::from(column_label(id));
+    }
+    match canonical_column_id(id) {
+        "title" => tr(MsgId::ColTitle),
+        "creator" => tr(MsgId::ColCreator),
+        "year" => tr(MsgId::ColYear),
+        "date" => tr(MsgId::ColDate),
+        "publication" => tr(MsgId::ColPublication),
+        "itemType" => tr(MsgId::ColItemType),
+        "citationKey" => tr(MsgId::ColCitekey),
+        "tags" => tr(MsgId::ColTags),
+        "publisher" => tr(MsgId::ColPublisher),
+        "dateAdded" => tr(MsgId::ColDateAdded),
+        "dateModified" => tr(MsgId::ColDateModified),
+        "attachmentCount" => tr(MsgId::ColAttachments),
+        "noteCount" => tr(MsgId::ColNotes),
+        other => SharedString::from(column_label(other)),
+    }
+}
+
+pub fn localized_qmode_label(mode: QuickSearchMode) -> SharedString {
+    if zn_i18n::is_english() {
+        return SharedString::from(mode.label());
+    }
+    match mode {
+        QuickSearchMode::TitleCreatorYear => tr(MsgId::ToolbarSearchTitleCreatorYear),
+        QuickSearchMode::Fields => tr(MsgId::ToolbarSearchAllFields),
+        QuickSearchMode::Everything => tr(MsgId::ToolbarSearchEverything),
+        QuickSearchMode::Semantic => tr(MsgId::ToolbarSearchSemantic),
+        QuickSearchMode::Fulltext => SharedString::from(mode.label()),
+    }
+}
+
+pub fn localized_group_label(group: GroupBy) -> SharedString {
+    if zn_i18n::is_english() {
+        return SharedString::from(group.label());
+    }
+    match group {
+        GroupBy::None => tr(MsgId::GroupNone),
+        GroupBy::Year => tr(MsgId::GroupByYear),
+        GroupBy::ItemType => tr(MsgId::GroupByItemType),
+        GroupBy::Publication => tr(MsgId::GroupByPublication),
+        GroupBy::FirstAuthor => tr(MsgId::GroupByAuthor),
+        GroupBy::DateAdded => tr(MsgId::ColDateAdded),
+        GroupBy::DateModified => tr(MsgId::ColDateModified),
+        GroupBy::Publisher => tr(MsgId::ColPublisher),
+        other => SharedString::from(other.label()),
+    }
+}
+
 fn shortcut_hint(st: &AppState, id: &str) -> Option<String> {
     let text = st.shortcuts.display(id);
     (text != "Not set").then_some(text)
@@ -94,7 +149,7 @@ pub fn quick_search_mode_menu(st: &AppState) -> Vec<PopupMenuItem> {
         .filter(|&m| m != QuickSearchMode::Semantic || st.semantic.enabled)
         .map(|m| {
             action_item(
-                m.label(),
+                localized_qmode_label(m),
                 None,
                 None,
                 m == st.qmode,
@@ -106,7 +161,7 @@ pub fn quick_search_mode_menu(st: &AppState) -> Vec<PopupMenuItem> {
         .collect();
     out.push(PopupMenuItem::Separator);
     out.push(action_item(
-        "Advanced Search…",
+        tr(MsgId::MenuAdvancedSearch),
         Some("sliders-horizontal"),
         adv_search_sc.as_deref(),
         has_adv,
@@ -116,7 +171,7 @@ pub fn quick_search_mode_menu(st: &AppState) -> Vec<PopupMenuItem> {
     ));
     if has_adv {
         out.push(action_item(
-            "Clear Advanced Search",
+            tr(MsgId::ListClearAdvancedSearch),
             Some("x"),
             None,
             false,
@@ -139,7 +194,7 @@ pub fn tools_menu(st: &AppState) -> Vec<PopupMenuItem> {
     let settings_sc = shortcut_hint(st, "app.settings");
     let mut out = vec![
         action_item(
-            "Import file (BibTeX, RIS, Zotero, Mendeley)…",
+            tr(MsgId::ListImportFileDesc),
             Some("file-input"),
             None,
             false,
@@ -148,7 +203,7 @@ pub fn tools_menu(st: &AppState) -> Vec<PopupMenuItem> {
             MenuAction::OpenImportDialog,
         ),
         action_item(
-            "Export library…",
+            tr(MsgId::ListExportLibrary),
             Some("file-output"),
             None,
             false,
@@ -158,7 +213,7 @@ pub fn tools_menu(st: &AppState) -> Vec<PopupMenuItem> {
         ),
         PopupMenuItem::Separator,
         action_item(
-            "Empty Trash…",
+            tr(MsgId::MenuEmptyTrash),
             Some("trash-2"),
             None,
             false,
@@ -167,7 +222,7 @@ pub fn tools_menu(st: &AppState) -> Vec<PopupMenuItem> {
             MenuAction::ConfirmEmptyTrash,
         ),
         action_item(
-            "Delete Automatic Tags in This Library…",
+            tr(MsgId::SidebarDeleteAutomaticTags),
             Some("tags"),
             None,
             false,
@@ -177,7 +232,7 @@ pub fn tools_menu(st: &AppState) -> Vec<PopupMenuItem> {
         ),
         PopupMenuItem::Separator,
         action_item(
-            "Duplicate Items",
+            tr(MsgId::SidebarDuplicateItems),
             Some("git-merge"),
             None,
             false,
@@ -186,7 +241,7 @@ pub fn tools_menu(st: &AppState) -> Vec<PopupMenuItem> {
             MenuAction::OpenDuplicateMerge,
         ),
         action_item(
-            "Manage Plugins…",
+            tr(MsgId::MenuManagePlugins),
             Some("puzzle"),
             None,
             false,
@@ -196,7 +251,7 @@ pub fn tools_menu(st: &AppState) -> Vec<PopupMenuItem> {
         ),
         PopupMenuItem::Separator,
         action_item(
-            "Rebuild Search Index",
+            tr(MsgId::ListRebuildSearchIndex),
             Some("refresh-cw"),
             None,
             false,
@@ -206,7 +261,7 @@ pub fn tools_menu(st: &AppState) -> Vec<PopupMenuItem> {
         ),
         #[cfg(not(target_arch = "wasm32"))]
         action_item(
-            "Index Missing Files",
+            tr(MsgId::ListIndexMissingFiles),
             Some("file-search"),
             None,
             false,
@@ -215,7 +270,7 @@ pub fn tools_menu(st: &AppState) -> Vec<PopupMenuItem> {
             MenuAction::IndexMissingFiles,
         ),
         action_item(
-            "Customize Cards…",
+            tr(MsgId::MenuCustomizeCards),
             Some("sliders-horizontal"),
             None,
             false,
@@ -237,7 +292,7 @@ pub fn tools_menu(st: &AppState) -> Vec<PopupMenuItem> {
     let plugin_menu: Vec<PopupMenuItem> = Vec::new();
     if !plugin_tools.is_empty() || !plugin_menu.is_empty() {
         out.push(PopupMenuItem::Separator);
-        out.push(PopupMenuItem::Heading("Plugins".into()));
+        out.push(PopupMenuItem::Heading(tr(MsgId::MenuPluginsHeading).into()));
         for entry in plugin_tools {
             out.push(action_item(
                 entry.label.clone(),
@@ -256,7 +311,7 @@ pub fn tools_menu(st: &AppState) -> Vec<PopupMenuItem> {
 
     out.push(PopupMenuItem::Separator);
     out.push(action_item(
-        "Settings…",
+        tr(MsgId::MenuSettingsEllipsis),
         Some("settings"),
         settings_sc.as_deref(),
         false,
@@ -271,9 +326,9 @@ pub fn tools_menu(st: &AppState) -> Vec<PopupMenuItem> {
 /// combining view-mode switching with the regular Tools menu items.
 pub fn toolbar_overflow_menu(st: &AppState) -> Vec<PopupMenuItem> {
     let mut out = vec![
-        PopupMenuItem::Heading("View".into()),
+        PopupMenuItem::Heading(tr(MsgId::ListMenuViewHeading).into()),
         action_item(
-            "List View",
+            tr(MsgId::ListViewCards),
             Some("layout-list"),
             None,
             st.view_mode == zn_ui_state::ViewMode::Cards,
@@ -282,7 +337,7 @@ pub fn toolbar_overflow_menu(st: &AppState) -> Vec<PopupMenuItem> {
             MenuAction::SetViewMode(zn_ui_state::ViewMode::Cards),
         ),
         action_item(
-            "Classic Table",
+            tr(MsgId::ListViewClassicTable),
             Some("table-2"),
             None,
             st.view_mode == zn_ui_state::ViewMode::Table,
@@ -299,7 +354,7 @@ pub fn toolbar_overflow_menu(st: &AppState) -> Vec<PopupMenuItem> {
 pub fn add_menu() -> Vec<PopupMenuItem> {
     vec![
         action_item(
-            "Add by Identifier (DOI/ISBN)…",
+            tr(MsgId::ListAddByIdShort),
             Some("wand-sparkles"),
             None,
             false,
@@ -308,9 +363,9 @@ pub fn add_menu() -> Vec<PopupMenuItem> {
             MenuAction::OpenAddByIdentifierDialog,
         ),
         PopupMenuItem::Separator,
-        PopupMenuItem::Heading("New Item".into()),
+        PopupMenuItem::Heading(tr(MsgId::DialogNewItemTitle).into()),
         action_item(
-            "New Journal Article",
+            tr(MsgId::ListNewJournalArticle),
             Some("file-text"),
             None,
             false,
@@ -319,7 +374,7 @@ pub fn add_menu() -> Vec<PopupMenuItem> {
             MenuAction::OpenNewItemDialog("journalArticle".into()),
         ),
         action_item(
-            "New Book",
+            tr(MsgId::ListNewBook),
             Some("book"),
             None,
             false,
@@ -328,7 +383,7 @@ pub fn add_menu() -> Vec<PopupMenuItem> {
             MenuAction::OpenNewItemDialog("book".into()),
         ),
         action_item(
-            "New Conference Paper",
+            tr(MsgId::ListNewConferencePaper),
             Some("presentation"),
             None,
             false,
@@ -337,7 +392,7 @@ pub fn add_menu() -> Vec<PopupMenuItem> {
             MenuAction::OpenNewItemDialog("conferencePaper".into()),
         ),
         action_item(
-            "New Preprint",
+            tr(MsgId::ListNewPreprint),
             Some("file-clock"),
             None,
             false,
@@ -346,7 +401,7 @@ pub fn add_menu() -> Vec<PopupMenuItem> {
             MenuAction::OpenNewItemDialog("preprint".into()),
         ),
         action_item(
-            "New Web Page",
+            tr(MsgId::ListNewWebPage),
             Some("globe"),
             None,
             false,
@@ -356,7 +411,7 @@ pub fn add_menu() -> Vec<PopupMenuItem> {
         ),
         PopupMenuItem::Separator,
         action_item(
-            "New Collection…",
+            tr(MsgId::MenuNewCollection),
             Some("folder-plus"),
             None,
             false,
@@ -368,10 +423,10 @@ pub fn add_menu() -> Vec<PopupMenuItem> {
 }
 
 pub fn group_by_menu(current: GroupBy) -> Vec<PopupMenuItem> {
-    let mut out = vec![PopupMenuItem::Heading("Group by".into())];
+    let mut out = vec![PopupMenuItem::Heading(tr(MsgId::ToolbarGroupBy).into())];
     for &g in GroupBy::ALL {
         out.push(action_item(
-            g.label(),
+            localized_group_label(g),
             None,
             None,
             g == current,
@@ -384,14 +439,17 @@ pub fn group_by_menu(current: GroupBy) -> Vec<PopupMenuItem> {
 }
 
 pub fn sort_level_menu(index: usize, current_key: &str, removable: bool) -> Vec<PopupMenuItem> {
-    let mut out = vec![PopupMenuItem::Heading(format!(
-        "Sort level {} by",
-        index + 1
-    ))];
+    let mut out = vec![PopupMenuItem::Heading(
+        zn_ui_theme::tf(
+            MsgId::ListSortLevelBy,
+            &[("level", Arg::Int((index + 1) as i64))],
+        )
+        .to_string(),
+    )];
     for &k in SORT_OPTION_KEYS {
         let dir = SortLevel::default_dir_for(k);
         out.push(action_item(
-            SortLevel::key_label(k),
+            SortLevel::localized_key_label(k),
             None,
             None,
             k == current_key,
@@ -407,7 +465,7 @@ pub fn sort_level_menu(index: usize, current_key: &str, removable: bool) -> Vec<
     if removable {
         out.push(PopupMenuItem::Separator);
         out.push(action_item(
-            "Remove level",
+            tr(MsgId::ListRemoveSortLevel),
             Some("trash-2"),
             None,
             false,
@@ -420,13 +478,13 @@ pub fn sort_level_menu(index: usize, current_key: &str, removable: bool) -> Vec<
 }
 
 pub fn add_sort_level_menu(existing: &[SortLevel]) -> Vec<PopupMenuItem> {
-    let mut out = vec![PopupMenuItem::Heading("Then sort by".into())];
+    let mut out = vec![PopupMenuItem::Heading(tr(MsgId::ListThenSortBy).into())];
     for &k in SORT_OPTION_KEYS {
         if existing.iter().any(|l| l.key == k) {
             continue;
         }
         out.push(action_item(
-            SortLevel::key_label(k),
+            SortLevel::localized_key_label(k),
             None,
             None,
             false,
@@ -461,7 +519,7 @@ pub fn item_context_menu(st: &AppState, item: &ItemSummary) -> Vec<PopupMenuItem
         let disabled = st.is_active_library_readonly();
         let relate_items = vec![
             action_item(
-                "Relate Items",
+                tr(MsgId::ItemMenuRelateItems),
                 Some("link"),
                 None,
                 false,
@@ -470,7 +528,7 @@ pub fn item_context_menu(st: &AppState, item: &ItemSummary) -> Vec<PopupMenuItem
                 MenuAction::RelateSelectedItems,
             ),
             action_item(
-                "Unrelate Items",
+                tr(MsgId::ItemMenuUnrelateItems),
                 Some("x"),
                 None,
                 false,
@@ -492,7 +550,7 @@ pub fn item_context_menu(st: &AppState, item: &ItemSummary) -> Vec<PopupMenuItem
         more_items.push(PopupMenuItem::Separator);
     }
     more_items.push(action_item(
-        "Customise menu…",
+        tr(MsgId::ItemMenuCustomiseMenu),
         Some("settings"),
         None,
         false,
@@ -504,7 +562,7 @@ pub fn item_context_menu(st: &AppState, item: &ItemSummary) -> Vec<PopupMenuItem
         out.push(PopupMenuItem::Separator);
     }
     out.push(action_item(
-        "More ›",
+        format!("{} ›", tr(MsgId::ItemMenuMore)),
         Some("ellipsis"),
         None,
         false,
@@ -534,7 +592,7 @@ fn join_menu_groups(parts: Vec<(u8, Vec<PopupMenuItem>)>) -> Vec<PopupMenuItem> 
 fn find_pdf_via_library_entry(st: &AppState, item: &ItemSummary) -> Option<PopupMenuItem> {
     (st.view != LibraryView::Trash && st.can_find_pdf_via_library(&item.key)).then(|| {
         action_item(
-            "Find PDF via library sign-in",
+            tr(MsgId::ItemMenuFindPdfViaLibrary),
             Some("shield"),
             None,
             false,
@@ -594,7 +652,7 @@ fn add_to_collection_menu_entry(
     collect_checked_collections(tree, &mut checked_cols);
 
     let mut prepended = Vec::with_capacity(recent.len().min(5) + 2);
-    prepended.push(PopupMenuItem::Heading("Recently Used".into()));
+    prepended.push(PopupMenuItem::Heading(tr(MsgId::ItemMenuRecentlyUsed).into()));
     for (col_key, full_path) in recent.into_iter().take(5) {
         let already = checked_cols.contains(&col_key);
         prepended.push(action_item(
@@ -653,7 +711,7 @@ fn item_menu_entry_items(
         ItemMenuEntry::ShowFile => {
             if !in_trash {
                 out.push(action_item(
-                    "Show File",
+                    tr(MsgId::ItemMenuShowFile),
                     Some("folder-open"),
                     None,
                     false,
@@ -670,7 +728,7 @@ fn item_menu_entry_items(
         ItemMenuEntry::FindFullText => {
             if is_regular(item) {
                 out.push(action_item(
-                    "Find full text",
+                    tr(MsgId::ItemMenuFindFullText),
                     Some("download"),
                     None,
                     false,
@@ -691,7 +749,7 @@ fn item_menu_entry_items(
                     vec![item.key.clone()]
                 };
                 out.push(action_item(
-                    "Find Reference Updates…",
+                    tr(MsgId::MenuFindReferenceUpdates),
                     Some("refresh-cw"),
                     None,
                     false,
@@ -713,7 +771,7 @@ fn item_menu_entry_items(
                     .collect();
                 if !pdf_keys.is_empty() {
                     out.push(action_item(
-                        "Retrieve Metadata for PDF",
+                        tr(MsgId::ItemMenuRetrieveMetadata),
                         Some("wand-sparkles"),
                         None,
                         false,
@@ -726,7 +784,7 @@ fn item_menu_entry_items(
                 && let Some(att_key) = st.retrievable_pdf_for_sparse_parent(&item.key)
             {
                 out.push(action_item(
-                    "Retrieve Metadata from PDF",
+                    tr(MsgId::ItemMenuRetrieveMetadataFromPdf),
                     Some("wand-sparkles"),
                     None,
                     false,
@@ -743,7 +801,7 @@ fn item_menu_entry_items(
             if !in_trash {
                 if keys.len() == 1 && item.item_type == "attachment" {
                     out.push(action_item(
-                        "Edit Title…",
+                        tr(MsgId::ItemMenuEditTitle),
                         Some("type"),
                         None,
                         false,
@@ -753,7 +811,7 @@ fn item_menu_entry_items(
                     ));
                 }
                 out.push(action_item(
-                    "Rename File from Parent Metadata",
+                    tr(MsgId::ItemMenuRenameFromParentMetadata),
                     Some("file-pen"),
                     None,
                     false,
@@ -762,7 +820,7 @@ fn item_menu_entry_items(
                     MenuAction::RenameAttachmentFromMetadata(keys.to_vec()),
                 ));
                 out.push(action_item(
-                    "Rename File…",
+                    tr(MsgId::ItemMenuRenameFile),
                     Some("edit"),
                     None,
                     false,
@@ -771,7 +829,7 @@ fn item_menu_entry_items(
                     MenuAction::RenameAttachmentFile(keys.to_vec()),
                 ));
                 out.push(action_item(
-                    "Move Files to Folder…",
+                    tr(MsgId::ItemMenuMoveFilesToFolder),
                     Some("folder-open"),
                     None,
                     false,
@@ -783,7 +841,7 @@ fn item_menu_entry_items(
                     },
                 ));
                 out.push(action_item(
-                    "Copy Files to Folder…",
+                    tr(MsgId::ItemMenuCopyFilesToFolder),
                     Some("copy"),
                     None,
                     false,
@@ -795,7 +853,7 @@ fn item_menu_entry_items(
                     },
                 ));
                 out.push(action_item(
-                    "Convert Linked Files to Stored Files",
+                    tr(MsgId::ItemMenuConvertLinkedToStored),
                     Some("file-input"),
                     None,
                     false,
@@ -804,7 +862,7 @@ fn item_menu_entry_items(
                     MenuAction::ConvertAttachmentToStored(keys.to_vec()),
                 ));
                 out.push(action_item(
-                    "Attach Newest File from Folder",
+                    tr(MsgId::ItemMenuAttachNewestFile),
                     Some("download"),
                     None,
                     false,
@@ -824,9 +882,13 @@ fn item_menu_entry_items(
             if let (false, LibraryView::Collection(collection_key)) = (in_trash, &st.view) {
                 out.push(action_item(
                     if keys.len() > 1 {
-                        format!("Remove {} Items from Collection", keys.len())
+                        tp(
+                            MsgId::ItemMenuRemoveItemsFromCollection,
+                            keys.len() as i64,
+                            &[("count", Arg::Int(keys.len() as i64))],
+                        )
                     } else {
-                        "Remove Item from Collection".into()
+                        tr(MsgId::ItemMenuRemoveFromCollection)
                     },
                     Some("minus"),
                     None,
@@ -845,9 +907,9 @@ fn item_menu_entry_items(
             if !in_trash {
                 out.push(action_item(
                     if keys.len() > 1 {
-                        "Duplicate Items"
+                        tr(MsgId::SidebarDuplicateItems)
                     } else {
-                        "Duplicate Item"
+                        tr(MsgId::ItemMenuDuplicateItem)
                     },
                     Some("copy"),
                     None,
@@ -865,7 +927,7 @@ fn item_menu_entry_items(
                 && matches!(item.item_type.as_str(), "attachment" | "note")
             {
                 out.push(action_item(
-                    "Create Parent Item…",
+                    tr(MsgId::ItemMenuCreateParentItem),
                     Some("corner-left-up"),
                     None,
                     false,
@@ -884,7 +946,7 @@ fn item_menu_entry_items(
                     .collect();
                 if merge_keys.len() > 1 {
                     out.push(action_item(
-                        "Merge Items…",
+                        tr(MsgId::ItemMenuMergeItems),
                         Some("git-merge"),
                         None,
                         false,
@@ -899,7 +961,11 @@ fn item_menu_entry_items(
         ItemMenuEntry::Star => {
             let starred = is_starred(item);
             out.push(action_item(
-                if starred { "Remove Star" } else { "Star Item" },
+                if starred {
+                    tr(MsgId::ItemMenuRemoveStar)
+                } else {
+                    tr(MsgId::ItemMenuStarItem)
+                },
                 Some("star"),
                 None,
                 starred,
@@ -911,7 +977,7 @@ fn item_menu_entry_items(
         ItemMenuEntry::CopyCitation => {
             let sc = shortcut_hint(st, "library.copy_citation");
             out.push(action_item(
-                "Copy Citation",
+                tr(MsgId::ItemMenuCopyCitation),
                 Some("copy"),
                 sc.as_deref(),
                 false,
@@ -923,7 +989,7 @@ fn item_menu_entry_items(
         ItemMenuEntry::CopyBibliography => {
             let sc = shortcut_hint(st, "library.copy_bibliography");
             out.push(action_item(
-                "Copy Bibliography",
+                tr(MsgId::ItemMenuCopyBibliography),
                 Some("quote"),
                 sc.as_deref(),
                 false,
@@ -933,7 +999,7 @@ fn item_menu_entry_items(
             ));
         }
         ItemMenuEntry::QuickCopy => out.push(action_item(
-            "Drag / Quick Copy Citation",
+            tr(MsgId::ItemMenuQuickCopyCitation),
             Some("clipboard-copy"),
             Some("Shift+Drag"),
             false,
@@ -944,7 +1010,7 @@ fn item_menu_entry_items(
         ItemMenuEntry::CopyDoi => {
             if let Some(doi) = field_str(item, "DOI") {
                 out.push(action_item(
-                    "Copy DOI",
+                    tr(MsgId::ItemMenuCopyDoi),
                     Some("link"),
                     None,
                     false,
@@ -958,7 +1024,11 @@ fn item_menu_entry_items(
         ItemMenuEntry::CopyLink => {
             if cfg!(not(target_arch = "wasm32")) {
                 out.push(action_item(
-                    if keys.len() > 1 { "Copy Links" } else { "Copy Link" },
+                    if keys.len() > 1 {
+                        tr(MsgId::ItemMenuCopyLinks)
+                    } else {
+                        tr(MsgId::ItemMenuCopyLink)
+                    },
                     Some("link"),
                     None,
                     false,
@@ -971,7 +1041,7 @@ fn item_menu_entry_items(
         ItemMenuEntry::CitationKey => {
             if is_regular(item) {
                 out.push(action_item(
-                    "Pin Better BibTeX Citekey",
+                    tr(MsgId::ItemMenuPinCitekey),
                     Some("pin"),
                     None,
                     false,
@@ -980,7 +1050,7 @@ fn item_menu_entry_items(
                     MenuAction::PinCitekey(item.key.clone()),
                 ));
                 out.push(action_item(
-                    "Copy Citation Key",
+                    tr(MsgId::ItemMenuCopyCitekey),
                     Some("key-round"),
                     None,
                     false,
@@ -989,7 +1059,7 @@ fn item_menu_entry_items(
                     MenuAction::CopyCitationKeys(keys.to_vec()),
                 ));
                 out.push(action_item(
-                    "Refresh Citation Key",
+                    tr(MsgId::ItemMenuRefreshCitekey),
                     Some("refresh-cw"),
                     None,
                     false,
@@ -1002,7 +1072,9 @@ fn item_menu_entry_items(
         ItemMenuEntry::CreateBibliography => {
             out.push(st.item_menu_create_bibliography_entry(keys));
         }
-        ItemMenuEntry::Export => out.push(st.item_menu_export_entry(keys)),
+        ItemMenuEntry::Export => {
+            out.push(st.item_menu_export_entry(keys));
+        }
         ItemMenuEntry::StorageFolder => out.extend(st.item_menu_storage_entry(item, keys)),
         ItemMenuEntry::PluginActions => {
             for entry in st
@@ -1030,7 +1102,7 @@ fn item_menu_entry_items(
         ItemMenuEntry::AddToAiChat => {
             if st.ai_chat.enabled && !in_trash {
                 out.push(action_item(
-                    "Add to AI Chat",
+                    tr(MsgId::ItemMenuAddToAiChat),
                     Some("message-square-sparkle"),
                     None,
                     false,
@@ -1044,9 +1116,13 @@ fn item_menu_entry_items(
             if in_trash {
                 out.push(action_item(
                     if keys.len() > 1 {
-                        format!("Restore {} Items", keys.len())
+                        tp(
+                            MsgId::ItemMenuRestoreItems,
+                            keys.len() as i64,
+                            &[("count", Arg::Int(keys.len() as i64))],
+                        )
                     } else {
-                        "Restore from Trash".into()
+                        tr(MsgId::ItemMenuRestoreFromTrash)
                     },
                     Some("rotate-ccw"),
                     Some("Del"),
@@ -1058,9 +1134,13 @@ fn item_menu_entry_items(
                 // In the Trash the Delete key deletes for good, so the menu offers the same thing.
                 out.push(action_item(
                     if keys.len() > 1 {
-                        format!("Delete {} Items Permanently…", keys.len())
+                        tp(
+                            MsgId::ItemMenuDeleteItemsPermanently,
+                            keys.len() as i64,
+                            &[("count", Arg::Int(keys.len() as i64))],
+                        )
                     } else {
-                        "Delete Permanently…".into()
+                        tr(MsgId::ItemMenuDeletePermanently)
                     },
                     Some("trash-2"),
                     None,
@@ -1072,9 +1152,13 @@ fn item_menu_entry_items(
             } else {
                 out.push(action_item(
                     if keys.len() > 1 {
-                        format!("Move {} Items to Trash", keys.len())
+                        tp(
+                            MsgId::ItemMenuMoveItemsToTrash,
+                            keys.len() as i64,
+                            &[("count", Arg::Int(keys.len() as i64))],
+                        )
                     } else {
-                        "Move to Trash".into()
+                        tr(MsgId::ItemMenuMoveToTrash)
                     },
                     Some("trash-2"),
                     Some("Del"),
@@ -1097,7 +1181,7 @@ pub fn column_picker_menu(
     let mut out = Vec::new();
     if let Some(col_id) = clicked_column {
         out.push(action_item(
-            "Autofit this column",
+            tr(MsgId::ListAutofitColumn),
             None,
             None,
             false,
@@ -1107,7 +1191,7 @@ pub fn column_picker_menu(
         ));
     }
     out.push(action_item(
-        "Autofit all columns",
+        tr(MsgId::ListAutofitAllColumns),
         None,
         None,
         false,
@@ -1116,7 +1200,7 @@ pub fn column_picker_menu(
         MenuAction::AutofitAllColumns,
     ));
     out.push(action_item(
-        "Fit columns to window",
+        tr(MsgId::ListFitColumnsToWindow),
         None,
         None,
         false,
@@ -1125,15 +1209,15 @@ pub fn column_picker_menu(
         MenuAction::FitColumnsToWindow,
     ));
     out.push(PopupMenuItem::Separator);
-    out.push(PopupMenuItem::Heading("Visible Columns".into()));
-    for &(id, label) in TABLE_PICKER_COLUMNS {
+    out.push(PopupMenuItem::Heading(tr(MsgId::ListVisibleColumns).into()));
+    for &(id, _label) in TABLE_PICKER_COLUMNS {
         let matched = visible_columns
             .iter()
             .find(|c| canonical_column_id(c) == id);
         let checked = matched.is_some();
         let toggle_id = matched.cloned().unwrap_or_else(|| id.to_owned());
         out.push(action_item(
-            label,
+            localized_column_label(id),
             None,
             None,
             checked,
@@ -1145,7 +1229,7 @@ pub fn column_picker_menu(
     let mut plugin_columns = plugin_columns.iter().filter(|c| c.in_picker).peekable();
     if plugin_columns.peek().is_some() {
         out.push(PopupMenuItem::Separator);
-        out.push(PopupMenuItem::Heading("Plugin Columns".into()));
+        out.push(PopupMenuItem::Heading(tr(MsgId::ListPluginColumns).into()));
         for column in plugin_columns {
             out.push(action_item(
                 &column.label,
@@ -1160,7 +1244,7 @@ pub fn column_picker_menu(
     }
     out.push(PopupMenuItem::Separator);
     out.push(action_item(
-        "Restore Default Columns",
+        tr(MsgId::ListRestoreDefaultColumns),
         Some("rotate-ccw"),
         None,
         false,

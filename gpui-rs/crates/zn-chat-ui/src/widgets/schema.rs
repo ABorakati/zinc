@@ -997,9 +997,16 @@ pub(crate) fn chart_to_table(chart: &ChartSpec) -> TableSpec {
             let val_col = chart
                 .unit
                 .as_deref()
-                .map(|u| format!("Value ({u})"))
-                .unwrap_or_else(|| "Value".to_owned());
-            let cols = vec!["Category".to_owned(), val_col, "Share".to_owned()];
+                .map(|u| {
+                    zn_ui_theme::tr_args(zn_i18n::MsgId::ChatWidgetValueWithUnit, &[("unit", u)])
+                        .to_string()
+                })
+                .unwrap_or_else(|| zn_ui_theme::tr(zn_i18n::MsgId::PluginViewValue).to_string());
+            let cols = vec![
+                zn_ui_theme::tr(zn_i18n::MsgId::ChatWidgetColCategory).to_string(),
+                val_col,
+                zn_ui_theme::tr(zn_i18n::MsgId::ChatWidgetColShare).to_string(),
+            ];
             let rows = slices
                 .iter()
                 .map(|slice| {
@@ -1034,7 +1041,11 @@ pub(crate) fn chart_to_table(chart: &ChartSpec) -> TableSpec {
             };
             let multi = series.len() > 1;
             let cols = if multi {
-                vec!["Series".to_owned(), x_col, y_col]
+                vec![
+                    zn_ui_theme::tr(zn_i18n::MsgId::ChatWidgetColSeries).to_string(),
+                    x_col,
+                    y_col,
+                ]
             } else {
                 vec![x_col, y_col]
             };

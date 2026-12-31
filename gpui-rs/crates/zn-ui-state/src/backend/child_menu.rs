@@ -7,7 +7,8 @@ use gpui::Context;
 use serde_json::Value;
 use zn_db::db::attachments::get_attachment_with_base;
 use zn_db::db::items::{ChildSummary, ItemSummary, get_item_detail};
-use zn_ui_theme::is_web_snapshot_content_type;
+use zn_i18n::{Arg, MsgId};
+use zn_ui_theme::{is_web_snapshot_content_type, tf, tr};
 
 use super::AppState;
 use super::menus_extra::ExtraAction;
@@ -50,7 +51,7 @@ impl AppState {
             let (path, url) = self.resolve_attachment_path_and_url(&child.key);
             if child.link_mode.as_deref() == Some("linked_url") {
                 let open = url.filter(|url| !url.trim().is_empty()).map_or(MenuAction::Noop, |url| MenuAction::Extra(ExtraAction::OpenUrl(url)));
-                menu.push(entry("Open", "external-link", matches!(open, MenuAction::Noop), open));
+                menu.push(entry(tr(MsgId::ItemMenuOpen), "external-link", matches!(open, MenuAction::Noop), open));
                 self.push_copy_link(&mut menu, &child.key, in_trash);
                 if !in_trash {
                     menu.push(PopupMenuItem::Separator);
@@ -64,9 +65,9 @@ impl AppState {
             self.push_copy_link(&mut menu, &child.key, in_trash);
         }
         menu.push(if in_trash {
-            entry("Delete Permanently…", "trash-2", read_only, MenuAction::ConfirmDeletePermanently(vec![child.key.clone()]))
+            entry(tr(MsgId::ItemMenuDeletePermanently), "trash-2", read_only, MenuAction::ConfirmDeletePermanently(vec![child.key.clone()]))
         } else {
-            entry("Move to Trash", "trash-2", read_only, trash)
+            entry(tr(MsgId::ItemMenuMoveToTrash), "trash-2", read_only, trash)
         });
         menu
     }
@@ -74,7 +75,7 @@ impl AppState {
     /// The browser version does not open `zinc://` links, and a link into the Trash leads nowhere.
     fn push_copy_link(&self, menu: &mut Vec<PopupMenuItem>, key: &str, in_trash: bool) {
         if !cfg!(target_arch = "wasm32") && !in_trash {
-            menu.push(entry("Copy Link", "link", false, MenuAction::CopyLinks(vec![key.to_owned()])));
+            menu.push(entry(tr(MsgId::ItemMenuCopyLink), "link", false, MenuAction::CopyLinks(vec![key.to_owned()])));
         }
     }
 
@@ -93,7 +94,7 @@ impl AppState {
         let is_page = is_web_snapshot_content_type(child.content_type.as_deref().unwrap_or(""));
         // A saved web page without its file opens at its address.
         menu.push(entry(
-            "Open",
+            tr(MsgId::ItemMenuOpen),
             if is_page { "globe" } else { "book-open" },
             !on_disk && !self.opens_without_file(&child.key, parent_key),
             MenuAction::Extra(ExtraAction::OpenAttachment {
@@ -107,7 +108,7 @@ impl AppState {
             && classify_attachment(child.content_type.as_deref().unwrap_or(""), path) == AttachmentKind::Pdf;
         if elsewhere {
             menu.push(entry(
-                "Open in Zinc",
+                tr(MsgId::ItemMenuOpenInZinc),
                 "book-open",
                 !on_disk,
                 MenuAction::Extra(ExtraAction::OpenInZinc {
@@ -121,7 +122,7 @@ impl AppState {
         let is_default = elsewhere && self.pdf_open_with == PdfOpenWith::System;
         if desktop && !is_default {
             menu.push(entry(
-                "Open in Default App",
+                tr(MsgId::ItemMenuOpenInDefaultApp),
                 "external-link",
                 !on_disk,
                 MenuAction::Extra(ExtraAction::OpenInDefaultApp(child.key.clone())),
@@ -129,7 +130,10 @@ impl AppState {
         }
         if desktop {
             menu.push(entry(
-                format!("Show in {}", zn_ui_theme::platform::file_manager_name()),
+                tf(
+                    MsgId::ItemMenuShowInFileManager,
+                    &[("manager", Arg::Ltr(zn_ui_theme::platform::file_manager_name()))],
+                ),
                 "folder-open",
                 !on_disk,
                 MenuAction::ShowAttachmentFile(keys.clone()),
@@ -144,26 +148,31 @@ impl AppState {
         if desktop {
             let disabled = !on_disk || !self.can_change_file(&child.key);
             menu.push(entry(
-                "Rename File…",
+                tr(MsgId::ItemMenuRenameFile),
                 "edit",
                 disabled,
                 MenuAction::RenameAttachmentFile(keys.clone()),
             ));
             menu.push(entry(
-                "Rename from Metadata",
+                tr(MsgId::ItemMenuRenameFromMetadata),
                 "file-pen",
                 disabled,
                 MenuAction::RenameAttachmentFromMetadata(keys.clone()),
             ));
             if child.link_mode.as_deref() == Some("linked_file") {
-                menu.push(entry("Move into Zinc", "file-input", disabled, MenuAction::ConvertAttachmentToStored(keys)));
+                menu.push(entry(tr(MsgId::ItemMenuMoveIntoZinc), "file-input", disabled, MenuAction::ConvertAttachmentToStored(keys)));
             }
         }
     }
 
     fn push_edit_title(&self, menu: &mut Vec<PopupMenuItem>, key: &str) {
         let read_only = self.is_active_library_readonly();
-        menu.push(entry("Edit Title…", "type", read_only, MenuAction::EditAttachmentTitle(key.to_owned())));
+        menu.push(entry(
+            tr(MsgId::ItemMenuEditTitle),
+            "type",
+            read_only,
+            MenuAction::EditAttachmentTitle(key.to_owned()),
+        ));
     }
 
     pub(super) fn open_attachment_title_dialog(&mut self, key: String, cx: &mut Context<Self>) {
@@ -228,11 +237,11 @@ impl AppState {
         if elsewhere {
             let title = item.title.clone();
             let action = ExtraAction::OpenInZinc { key: key.clone(), title, parent_key: item.key.clone() };
-            entries.push(entry("Open in Zinc", "book-open", !on_disk, MenuAction::Extra(action)));
+            entries.push(entry(tr(MsgId::ItemMenuOpenInZinc), "book-open", !on_disk, MenuAction::Extra(action)));
         }
         if !cfg!(target_arch = "wasm32") && !(elsewhere && self.pdf_open_with == PdfOpenWith::System) {
             let action = MenuAction::Extra(ExtraAction::OpenInDefaultApp(key));
-            entries.push(entry("Open in Default App", "external-link", !on_disk, action));
+            entries.push(entry(tr(MsgId::ItemMenuOpenInDefaultApp), "external-link", !on_disk, action));
         }
         entries
     }
@@ -246,7 +255,7 @@ impl AppState {
         {
             self.open_link(&url, cx);
         } else {
-            self.toast("No attachment or link to open", None, ToastKind::Info, cx);
+            self.toast(tr(MsgId::StateNoAttachmentToOpen), None, ToastKind::Info, cx);
         }
     }
 
@@ -255,7 +264,7 @@ impl AppState {
             Some(path) if Path::new(&path).exists() => {
                 self.confirm_or_open_external_attachment(Path::new(&path), Some(key), cx);
             }
-            _ => self.toast("This attachment has no file on this computer", None, ToastKind::Info, cx),
+            _ => self.toast(zn_i18n::t(zn_i18n::MsgId::ToastAttachmentNoLocalFile).to_string(), None, ToastKind::Info, cx),
         }
     }
 }

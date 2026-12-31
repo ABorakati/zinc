@@ -66,10 +66,10 @@ impl NoteRenderStyle {
         }
     }
 
-    fn empty_label(self) -> &'static str {
+    fn empty_label(self) -> SharedString {
         match self {
-            Self::Compact => "Empty note",
-            Self::Editorial => "This note is empty.",
+            Self::Compact => zn_ui_theme::tr(zn_i18n::MsgId::NoteEmptyCompact),
+            Self::Editorial => zn_ui_theme::tr(zn_i18n::MsgId::NoteEmptySentence),
         }
     }
 }
@@ -712,8 +712,22 @@ fn render_rich_text(
                 .page_label
                 .as_deref()
                 .filter(|s| !s.is_empty())
-                .map(|p| format!("p. {p}"))
-                .or_else(|| parsed.page_index.map(|idx| format!("p. {}", idx + 1)));
+                .map(|p| {
+                    zn_ui_theme::tf(
+                        zn_i18n::MsgId::ReaderPageAbbr,
+                        &[("page", zn_i18n::Arg::Text(p))],
+                    )
+                    .to_string()
+                })
+                .or_else(|| {
+                    parsed.page_index.map(|idx| {
+                        zn_ui_theme::tf(
+                            zn_i18n::MsgId::ReaderPageAbbr,
+                            &[("page", zn_i18n::Arg::Int((idx + 1) as i64))],
+                        )
+                        .to_string()
+                    })
+                });
 
             let state = ctx.state.clone();
             let parent_key = ctx.parent_item_key.to_owned();
@@ -835,7 +849,7 @@ fn render_image_card(attrs: &Value, ctx: &RenderCtx<'_>) -> Div {
     let caption = if !alt.trim().is_empty() {
         alt.to_owned()
     } else {
-        "Embedded image".to_owned()
+        zn_ui_theme::tr(zn_i18n::MsgId::NoteEmbeddedImage).to_string()
     };
     let local_path = PathBuf::from(src);
     #[cfg(not(target_arch = "wasm32"))]

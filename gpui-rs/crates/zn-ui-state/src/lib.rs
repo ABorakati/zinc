@@ -57,8 +57,8 @@ pub use backend::style_preview::{
     OnlineStylePreview, OnlineStylePreviewStatus, SETTINGS_NAV_WIDTH_PX, SPEED_SAMPLE_NOTE,
     STYLE_PREVIEW_DEBOUNCE, StyleFetcher, StylePreviewState, cite_columns_for_pane,
     cite_preview_column_width, compute_style_preview, compute_style_preview_items,
-    default_style_fetcher, format_duration_ms, settings_pane_width, speed_vs_citeproc_js,
-    timing_sentence,
+    default_style_fetcher, format_duration_ms, settings_pane_width, speed_sample_note,
+    speed_vs_citeproc_js, timing_sentence,
 };
 pub use backend::sync_account::{
     MemoryZoteroKeyStore, SyncConflictChoice, SyncFileStorage, SyncFilesMode, WebDavCheck,

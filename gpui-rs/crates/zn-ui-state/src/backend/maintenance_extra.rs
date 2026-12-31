@@ -595,7 +595,7 @@ impl AppState {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Choose the folder your moved files are in".into()),
+            prompt: Some(zn_ui_theme::tr(zn_i18n::MsgId::StatePromptChooseMovedFolder)),
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let chosen = match rx.await {
@@ -673,7 +673,7 @@ impl AppState {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Choose your Zotero data folder (the one with zotero.sqlite)".into()),
+            prompt: Some(zn_ui_theme::tr(zn_i18n::MsgId::StatePromptChooseZoteroData)),
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let chosen = match rx.await {
@@ -770,7 +770,7 @@ impl AppState {
                 true
             }
             Err(e) => {
-                self.toast("Could not remove the style", Some(e.to_string()), ToastKind::Error, cx);
+                self.toast(zn_i18n::t(zn_i18n::MsgId::ToastRemoveStyleErr).to_string(), Some(e.to_string()), ToastKind::Error, cx);
                 false
             }
         }
@@ -790,7 +790,7 @@ impl AppState {
             };
             let _ = this.update(cx, |state, cx| match chosen {
                 Some(path) => state.save_log_zip_to(&path, cx),
-                None => state.toast("Report not saved", None, ToastKind::Info, cx),
+                None => state.toast(zn_i18n::t(zn_i18n::MsgId::ToastReportNotSaved).to_string(), None, ToastKind::Info, cx),
             });
         })
         .detach();
@@ -803,16 +803,18 @@ impl AppState {
         let log_dir = zn_ui_theme::telemetry::log_dir();
         match save_log_bundle(dest, &log_dir, &facts, daily_log::today_days()) {
             Ok(count) => self.toast(
-                "Report saved",
-                Some(format!(
-                    "{} in {}. Passwords, keys and your user folder were removed.",
-                    plural(count, "file", "files"),
-                    dest.display()
+                zn_i18n::t(zn_i18n::MsgId::ToastReportSaved).to_string(),
+                Some(zn_i18n::tf(
+                    zn_i18n::MsgId::ToastReportSavedDetail,
+                    &[
+                        ("files", zn_i18n::Arg::Text(&plural(count, "file", "files"))),
+                        ("dest", zn_i18n::Arg::Ltr(&dest.display().to_string())),
+                    ],
                 )),
                 ToastKind::Success,
                 cx,
             ),
-            Err(e) => self.toast("Could not save the report", Some(e.to_string()), ToastKind::Error, cx),
+            Err(e) => self.toast(zn_i18n::t(zn_i18n::MsgId::ToastSaveReportErr).to_string(), Some(e.to_string()), ToastKind::Error, cx),
         }
     }
 }

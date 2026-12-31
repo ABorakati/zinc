@@ -118,28 +118,31 @@ fn compute_backend_label(
     legacy_model_needs_redownload: bool,
 ) -> String {
     if !endpoint_url.trim().is_empty() {
-        return "Local server (/v1/embeddings)".to_owned();
+        return zn_i18n::t(zn_i18n::MsgId::StateSemanticLocalServer).to_string();
     }
     if local_model_compiled && model_downloaded {
         #[cfg(all(not(target_arch = "wasm32"), feature = "wgpu-embeddings"))]
         {
             if !embeddings_gpu_enabled() || wgpu_local::gpu_failed_for_session() {
-                return "Local AI model (Processor)".to_owned();
+                return zn_i18n::t(zn_i18n::MsgId::StateSemanticLocalCpu).to_string();
             }
             // Only names a graphics card already in use: asking for one takes a second or more.
             return match wgpu_local::gpu_name() {
-                Some(name) => format!("Local AI model ({name})"),
-                None => "Local AI model".to_owned(),
+                Some(name) => zn_i18n::tf(
+                    zn_i18n::MsgId::StateSemanticLocalModelNamed,
+                    &[("name", zn_i18n::Arg::Text(&name))],
+                ),
+                None => zn_i18n::t(zn_i18n::MsgId::StateSemanticLocalModel).to_string(),
             };
         }
     }
     if local_model_compiled && legacy_model_needs_redownload {
-        return "Model update needed (about 202 MB)".to_owned();
+        return zn_i18n::t(zn_i18n::MsgId::StateSemanticUpdateNeeded).to_string();
     }
     if local_model_compiled {
-        return "Built-in search (AI model ready to download)".to_owned();
+        return zn_i18n::t(zn_i18n::MsgId::StateSemanticReadyDownload).to_string();
     }
-    "Built-in search".to_owned()
+    zn_i18n::t(zn_i18n::MsgId::StateSemanticBuiltin).to_string()
 }
 
 fn bekko_model_downloaded() -> bool {
@@ -1314,8 +1317,8 @@ impl AppState {
         #[cfg(target_arch = "wasm32")]
         {
             self.toast(
-                "Desktop-only download",
-                Some("Local neural embeddings run in the Zinc desktop app; browser mode uses built-in 256-dim vector search.".to_owned()),
+                zn_i18n::t(zn_i18n::MsgId::ToastDesktopOnlyDownload).to_string(),
+                Some(zn_i18n::t(zn_i18n::MsgId::ToastSemanticDesktopDesc).to_string().to_owned()),
                 ToastKind::Info,
                 cx,
             );
@@ -1329,8 +1332,8 @@ impl AppState {
             self.semantic.model_downloading = true;
             self.semantic.last_error = None;
             self.toast(
-                "Downloading AI search model…",
-                Some("Fetching the local search model (about 202 MB). Your existing index will be kept.".to_owned()),
+                zn_i18n::t(zn_i18n::MsgId::ToastDownloadingAiModel).to_string(),
+                Some(zn_i18n::t(zn_i18n::MsgId::ToastFetchingAiModelDesc).to_string().to_owned()),
                 ToastKind::Info,
                 cx,
             );
@@ -1351,8 +1354,8 @@ impl AppState {
                                 false,
                             );
                             st.toast(
-                                "AI search model ready",
-                                Some("Local search model downloaded; checking your index…".to_owned()),
+                                zn_i18n::t(zn_i18n::MsgId::ToastAiModelReady).to_string(),
+                                Some(zn_i18n::t(zn_i18n::MsgId::ToastAiModelReadyDesc).to_string().to_owned()),
                                 ToastKind::Success,
                                 cx,
                             );
@@ -1362,7 +1365,7 @@ impl AppState {
                         }
                         Err(err) => {
                             st.semantic.last_error = Some(err.clone());
-                            st.toast("Model download failed", Some(err), ToastKind::Error, cx);
+                            st.toast(zn_i18n::t(zn_i18n::MsgId::ToastModelDownloadFailed).to_string(), Some(err), ToastKind::Error, cx);
                         }
                     }
                     cx.notify();
@@ -1393,7 +1396,7 @@ impl AppState {
             }
             Err(err) => {
                 self.semantic.last_error = Some(err.clone());
-                self.toast("Invalid embeddings endpoint", Some(err), ToastKind::Error, cx);
+                self.toast(zn_i18n::t(zn_i18n::MsgId::ToastInvalidEmbeddingsEndpoint).to_string(), Some(err), ToastKind::Error, cx);
             }
         }
         cx.notify();
@@ -1413,7 +1416,7 @@ impl AppState {
         }
         if self.semantic.indexing {
             self.toast(
-                "Semantic index is already updating",
+                zn_i18n::t(zn_i18n::MsgId::ToastSemanticAlreadyUpdating).to_string(),
                 None,
                 ToastKind::Info,
                 cx,
@@ -1424,7 +1427,7 @@ impl AppState {
             Ok(url) => url,
             Err(err) => {
                 self.semantic.last_error = Some(err.clone());
-                self.toast("Invalid embeddings endpoint", Some(err), ToastKind::Error, cx);
+                self.toast(zn_i18n::t(zn_i18n::MsgId::ToastInvalidEmbeddingsEndpoint).to_string(), Some(err), ToastKind::Error, cx);
                 cx.notify();
                 return;
             }
@@ -1446,9 +1449,9 @@ impl AppState {
             self.semantic.legacy_model_needs_redownload = true;
             self.refresh_semantic_backend_label();
             self.toast(
-                "AI search model update needed",
+                zn_i18n::t(zn_i18n::MsgId::ToastAiModelUpdateNeeded).to_string(),
                 Some(
-                    "Your existing AI search index has been kept. Download the updated local model once (about 202 MB) in Settings to update it."
+                    zn_i18n::t(zn_i18n::MsgId::ToastAiModelUpdateDesc).to_string()
                         .to_owned(),
                 ),
                 ToastKind::Info,
@@ -1547,11 +1550,15 @@ impl AppState {
                         }
                         state.semantic.last_error = None;
                         state.toast(
-                            "Semantic index updated",
-                            Some(format!(
-                                "{updated_items} item(s), {updated_chunks} chunk(s) updated ({} total indexed)",
-                                state.semantic.indexed_items
-                            )),
+                            zn_i18n::t(zn_i18n::MsgId::ToastSemanticUpdated).to_string(),
+                            Some(zn_i18n::tf(
+                            zn_i18n::MsgId::ToastSemanticUpdatedDetail,
+                            &[
+                                ("items", zn_i18n::Arg::Int(updated_items as i64)),
+                                ("chunks", zn_i18n::Arg::Int(updated_chunks as i64)),
+                                ("total", zn_i18n::Arg::Int(state.semantic.indexed_items as i64)),
+                            ],
+                        )),
                             ToastKind::Success,
                             cx,
                         );
@@ -1559,7 +1566,7 @@ impl AppState {
                     Err(err) => {
                         state.semantic.last_error = Some(err.clone());
                         state.toast(
-                            "Could not update semantic index",
+                            zn_i18n::t(zn_i18n::MsgId::ToastSemanticUpdateErr).to_string(),
                             Some(err),
                             ToastKind::Error,
                             cx,

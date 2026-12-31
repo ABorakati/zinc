@@ -109,7 +109,15 @@ impl ReaderView {
                 }
                 let (shown, caption, target_page) = match self.find_reading_figure(&label) {
                     Some((id, caption, page)) => (id, caption, page),
-                    None => (label.clone(), format!("{label} in document"), page_index),
+                    None => (
+                        label.clone(),
+                        zn_ui_theme::tr_args(
+                            zn_i18n::MsgId::ReaderInDocument,
+                            &[("label", label.as_str())],
+                        )
+                        .to_string(),
+                        page_index,
+                    ),
                 };
                 let key = format!("{RV_KEY_PREFIX}fig:{shown}");
                 let popover = ActiveReaderPopover::FigureMention {

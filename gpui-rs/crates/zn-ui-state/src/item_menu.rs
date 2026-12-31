@@ -125,41 +125,56 @@ impl ItemMenuEntry {
         Self::ALL.iter().copied().find(|e| e.id() == id)
     }
 
-    /// The name Settings shows for the entry.
+    /// Canonical message id for Settings' entry list.
+    pub fn msg_id(self) -> zn_i18n::MsgId {
+        use zn_i18n::MsgId;
+        match self {
+            Self::Open => MsgId::ItemMenuMetaOpen,
+            Self::OpenWith => MsgId::ItemMenuMetaOpenWith,
+            Self::ShowFile => MsgId::ItemMenuShowFile,
+            Self::Locate => MsgId::ItemMenuLocate,
+            Self::References => MsgId::ReaderTabReferences,
+            Self::AddNote => MsgId::ItemMenuAddNote,
+            Self::AddAttachment => MsgId::ItemPaneAddAttachment,
+            Self::AddToAiChat => MsgId::ItemMenuAddToAiChat,
+            Self::FindFullText => MsgId::ItemPaneFindFullText,
+            Self::FindReferenceUpdates => MsgId::ItemMenuFindReferenceUpdatesNoEllipsis,
+            Self::RetrieveMetadata => MsgId::ItemMenuRetrieveMetadata,
+            Self::FileTools => MsgId::ItemMenuMetaFileTools,
+            Self::AddToCollection => MsgId::ItemMenuAddToCollection,
+            Self::ShowInCollection => MsgId::ItemMenuMetaShowInCollection,
+            Self::MyPublications => MsgId::SidebarMyPublications,
+            Self::RemoveFromCollection => MsgId::ItemMenuRemoveFromCollection,
+            Self::DuplicateItem => MsgId::ItemMenuDuplicateItem,
+            Self::CreateParent => MsgId::ItemMenuMetaCreateParent,
+            Self::MergeItems => MsgId::ChromeMergeItemsTitle,
+            Self::MarkRead => MsgId::ItemMenuMetaMarkRead,
+            Self::Star => MsgId::ItemMenuStarItem,
+            Self::CopyCitation => MsgId::ItemMenuCopyCitation,
+            Self::CopyBibliography => MsgId::ItemMenuCopyBibliography,
+            Self::QuickCopy => MsgId::ItemMenuQuickCopyCitation,
+            Self::CopyDoi => MsgId::ItemMenuCopyDoi,
+            Self::CopyLink => MsgId::ItemMenuCopyLink,
+            Self::CitationKey => MsgId::ItemMenuMetaCitekey,
+            Self::CreateBibliography => MsgId::ItemMenuMetaCreateBib,
+            Self::Export => MsgId::ItemMenuMetaExport,
+            Self::StorageFolder => MsgId::ItemMenuMoveToStorageFolder,
+            Self::PluginActions => MsgId::ItemMenuMetaPluginActions,
+            Self::Trash => MsgId::ItemMenuMetaTrash,
+        }
+    }
+
+    /// The localized display label for Settings.
+    pub fn display_label(self) -> gpui::SharedString {
+        zn_ui_theme::tr(self.msg_id())
+    }
+
+    /// The English name Settings shows for the entry.
     pub fn label(self) -> &'static str {
         match self {
-            Self::Open => "Open PDF / View Online",
-            Self::OpenWith => "Open in Default App / Zinc",
-            Self::ShowFile => "Show File",
-            Self::Locate => "Locate",
             Self::References => "References",
-            Self::AddNote => "Add Note",
-            Self::AddAttachment => "Add Attachment",
-            Self::AddToAiChat => "Add to AI Chat",
-            Self::FindFullText => "Find Full Text",
             Self::FindReferenceUpdates => "Find Reference Updates",
-            Self::RetrieveMetadata => "Retrieve Metadata for PDF",
-            Self::FileTools => "File management (rename, move, convert, attach newest)",
-            Self::AddToCollection => "Add to Collection",
-            Self::ShowInCollection => "Show in Collection",
-            Self::MyPublications => "My Publications",
-            Self::RemoveFromCollection => "Remove Item from Collection",
-            Self::DuplicateItem => "Duplicate Item",
-            Self::CreateParent => "Create Parent Item",
-            Self::MergeItems => "Merge Items",
-            Self::MarkRead => "Mark as Read / Unread",
-            Self::Star => "Star Item",
-            Self::CopyCitation => "Copy Citation",
-            Self::CopyBibliography => "Copy Bibliography",
-            Self::QuickCopy => "Drag / Quick Copy Citation",
-            Self::CopyDoi => "Copy DOI",
-            Self::CopyLink => "Copy Link",
-            Self::CitationKey => "Citation key (pin, copy, refresh)",
-            Self::CreateBibliography => "Create Bibliography from Items",
-            Self::Export => "Export Item",
-            Self::StorageFolder => "Move to Storage Folder",
-            Self::PluginActions => "Plugin actions",
-            Self::Trash => "Move to Trash / Restore",
+            _ => self.msg_id().english(),
         }
     }
 

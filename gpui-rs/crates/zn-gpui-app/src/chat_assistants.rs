@@ -185,7 +185,16 @@ impl ChatController {
             });
         match spawned {
             Ok(_) => self.removal = Some(rx),
-            Err(e) => self.status_banner = Some(format!("Could not remove the assistant: {e}")),
+            Err(e) => {
+                let err_s = e.to_string();
+                self.status_banner = Some(
+                    zn_ui_theme::tr_args(
+                        zn_i18n::MsgId::AppChatRemoveAssistantFailed,
+                        &[("err", err_s.as_str())],
+                    )
+                    .to_string(),
+                );
+            }
         }
         self.dirty = true;
     }
@@ -208,7 +217,13 @@ impl ChatController {
                 self.refresh_agents();
             }
             Err(message) => {
-                self.status_banner = Some(format!("Could not remove the assistant: {message}"));
+                self.status_banner = Some(
+                    zn_ui_theme::tr_args(
+                        zn_i18n::MsgId::AppChatRemoveAssistantFailed,
+                        &[("err", message.as_str())],
+                    )
+                    .to_string(),
+                );
             }
         }
         self.dirty = true;
@@ -218,7 +233,7 @@ impl ChatController {
         // Signing in takes as long as the user takes.
         self.connect_started_at = None;
         let selected = self.selected_agent_id.clone();
-        let mut agent_name = "The assistant".to_owned();
+        let mut agent_name = zn_ui_theme::tr(zn_i18n::MsgId::ChatQuestionAskerDefault).to_string();
         if let Some(desc) = self
             .agents
             .iter_mut()
@@ -264,7 +279,16 @@ impl ChatController {
                 sign_in.waiting = true;
                 sign_in.error = None;
             }
-            Err(e) => sign_in.error = Some(format!("Could not start signing in: {e}")),
+            Err(e) => {
+                let err_s = e.to_string();
+                sign_in.error = Some(
+                    zn_ui_theme::tr_args(
+                        zn_i18n::MsgId::AppChatSignInStartFailed,
+                        &[("err", err_s.as_str())],
+                    )
+                    .to_string(),
+                );
+            }
         }
         self.dirty = true;
     }

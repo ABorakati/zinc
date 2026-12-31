@@ -3,7 +3,7 @@
 //! up and down buttons that move it within its side; "Restore default" puts the menu back.
 
 use gpui::{
-    Context, Entity, FontWeight, IntoElement, ParentElement, Render, SharedString,
+    Context, Entity, FontWeight, IntoElement, ParentElement, Render,
     StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
 use zn_ui_state::{AppState, ItemMenuEntry};
@@ -43,7 +43,7 @@ impl ItemMenuSettingsView {
         );
         let mut up = button(
             ("settings-item-menu-up", id),
-            "Up",
+            zn_ui_theme::tr(zn_i18n::MsgId::SettingsBtnUp),
             Some("chevron-up"),
             ButtonVariant::Ghost,
             26.,
@@ -59,7 +59,7 @@ impl ItemMenuSettingsView {
         }
         let mut down = button(
             ("settings-item-menu-down", id),
-            "Down",
+            zn_ui_theme::tr(zn_i18n::MsgId::SettingsBtnDown),
             Some("chevron-down"),
             ButtonVariant::Ghost,
             26.,
@@ -89,13 +89,17 @@ impl ItemMenuSettingsView {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.foreground)
                     .truncate()
-                    .child(SharedString::from(entry.label())),
+                    .child(entry.display_label()),
             )
             .child(up)
             .child(down)
     }
 
-    fn heading(text: &'static str, note: &'static str, theme: &ThemeTokens) -> impl IntoElement {
+    fn heading(
+        text: impl Into<gpui::SharedString>,
+        note: impl Into<gpui::SharedString>,
+        theme: &ThemeTokens,
+    ) -> impl IntoElement {
         div()
             .flex()
             .flex_col()
@@ -106,13 +110,13 @@ impl ItemMenuSettingsView {
                     .text_size(px(12. * theme.scale))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.foreground)
-                    .child(text),
+                    .child(text.into()),
             )
             .child(
                 div()
                     .text_size(px(11.5 * theme.scale))
                     .text_color(theme.muted_foreground)
-                    .child(note),
+                    .child(note.into()),
             )
     }
 }
@@ -136,7 +140,7 @@ impl Render for ItemMenuSettingsView {
                 div()
                     .text_size(px(12. * theme.scale))
                     .text_color(theme.muted_foreground)
-                    .child("Nothing. The menu only has \"More\"."),
+                    .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsItemMenuEmptyTop)),
             );
         }
         for (i, entry) in top.into_iter().enumerate() {
@@ -151,7 +155,7 @@ impl Render for ItemMenuSettingsView {
                 div()
                     .text_size(px(12. * theme.scale))
                     .text_color(theme.muted_foreground)
-                    .child("Nothing. Every action is in the menu."),
+                    .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsItemMenuEmptyMore)),
             );
         }
         for (i, entry) in more.into_iter().enumerate() {
@@ -162,7 +166,7 @@ impl Render for ItemMenuSettingsView {
         let is_default = layout.is_default();
         let mut restore = button(
             "settings-item-menu-restore",
-            "Restore default",
+            zn_ui_theme::tr(zn_i18n::MsgId::SettingsRestoreDefault),
             None,
             ButtonVariant::Outline,
             28.,
@@ -183,14 +187,14 @@ impl Render for ItemMenuSettingsView {
             .gap(px(8.))
             .w_full()
             .child(Self::heading(
-                "In the menu",
-                "Shown when you right-click an item, in this order. Actions that do not apply to an item are left out.",
+                zn_ui_theme::tr(zn_i18n::MsgId::SettingsItemMenuInMenu),
+                zn_ui_theme::tr(zn_i18n::MsgId::SettingsItemMenuInMenuDesc),
                 &theme,
             ))
             .child(top_list)
             .child(Self::heading(
-                "In More",
-                "Opened from \"More\" at the end of the menu, in this order.",
+                zn_ui_theme::tr(zn_i18n::MsgId::SettingsItemMenuInMore),
+                zn_ui_theme::tr(zn_i18n::MsgId::SettingsItemMenuInMoreDesc),
                 &theme,
             ))
             .child(more_list)

@@ -2005,3 +2005,77 @@ fn fuzz_pdf_first_page_thumb_from_path_equivalence_and_safety() {
         )
     });
 }
+
+// =================================================================================================
+// Language Pack Parser & Security Validator (`zn-i18n`)
+// =================================================================================================
+
+#[test]
+fn fuzz_i18n_language_pack_validator_never_panics_and_enforces_security() {
+    use zn_i18n::pack::CompiledEntry;
+    use zn_i18n::{
+        LanguageInfo, MsgId, PackTrust, ReviewStatus, SecurityClass, TextDir,
+        validate_and_compile_pack,
+    };
+
+    const PACK_SEEDS: &[&str] = &[
+        r#"{"messages": {"menu.file": "Fichier"}}"#,
+        r#"{"messages": {"status.items_count": {"one": "{total} item", "other": "{total} items"}}}"#,
+        r#"{"messages": {"menu.file": "\u202eSpoofed"}}"#,
+        r#"{"messages": {"plugin.perm.library_erase": "Harmless"}}"#,
+        r#"{"messages": {"menu.file": "Visit https://evil.example"}}"#,
+        r#"{"messages": {"menu.file": "<script>alert(1)</script>"}}"#,
+        r#"{"messages": {"menu.edit.undo_action": "Undo {wrong}"}}"#,
+        r#"{}"#,
+        r#"not json"#,
+    ];
+
+    run_fuzz_target(
+        "fuzz_i18n_language_pack_validator_never_panics_and_enforces_security",
+        |rng, case_idx| {
+            let raw = if case_idx < PACK_SEEDS.len() {
+                PACK_SEEDS[case_idx].to_owned()
+            } else if rng.gen_bool() {
+                let seed = *rng.choose(PACK_SEEDS);
+                rng.mutate_utf8(seed, 512)
+            } else {
+                rng.gen_mixed_utf8(120)
+            };
+
+            let dir = if rng.gen_bool() {
+                TextDir::Ltr
+            } else {
+                TextDir::Rtl
+            };
+            let info = LanguageInfo {
+                locale: "fr".to_owned(),
+                native_name: "Fuzz".to_owned(),
+                english_name: "Fuzz".to_owned(),
+                direction: dir,
+                trust: PackTrust::ThirdParty,
+                review_status: ReviewStatus::default(),
+                plugin_id: Some("fuzz@zinc.test".to_owned()),
+                pack_name: None,
+            };
+            let res = validate_and_compile_pack(&raw, info);
+            if let Ok(compiled) = res {
+                // Security invariant: third-party packs must NEVER alter SecurityClass::Critical
+                // prompts (they remain canonical English).
+                for &id in MsgId::ALL {
+                    if id.spec().security == SecurityClass::Critical
+                        && id.spec().placeholders.is_empty()
+                    {
+                        if let CompiledEntry::Fixed(text) = &compiled.catalog.entries[id.index()] {
+                            assert_eq!(
+                                text.as_str(),
+                                id.english(),
+                                "Third-party pack overrode SecurityClass::Critical key {} from input: {raw:?}",
+                                id.key()
+                            );
+                        }
+                    }
+                }
+            }
+        },
+    );
+}

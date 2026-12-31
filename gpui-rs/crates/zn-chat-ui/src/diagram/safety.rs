@@ -230,22 +230,23 @@ fn effective_subgraph_count(graph: &Graph) -> usize {
         .max(graph.timeline.sections.len())
 }
 
-/// Plain-English diagram kind name without format jargon.
-pub fn plain_kind_name(kind: DiagramKind) -> &'static str {
-    match kind {
-        DiagramKind::Flowchart => "Flowchart",
-        DiagramKind::Sequence => "Sequence diagram",
-        DiagramKind::State => "State diagram",
-        DiagramKind::Class => "Class diagram",
-        DiagramKind::Er => "Entity diagram",
-        DiagramKind::Pie => "Pie chart",
-        DiagramKind::Mindmap => "Mind map",
-        DiagramKind::Journey => "Journey diagram",
-        DiagramKind::Timeline => "Timeline",
-        DiagramKind::Gantt => "Schedule chart",
-        DiagramKind::GitGraph => "Branch diagram",
-        DiagramKind::Quadrant => "Quadrant chart",
-        DiagramKind::XYChart => "Chart",
+/// Plain-language diagram kind name without format jargon.
+pub fn plain_kind_name(kind: DiagramKind) -> gpui::SharedString {
+    use zn_i18n::MsgId;
+    let id = match kind {
+        DiagramKind::Flowchart => MsgId::A11yChatDiagramFlowchart,
+        DiagramKind::Sequence => MsgId::A11yChatDiagramSequence,
+        DiagramKind::State => MsgId::A11yChatDiagramState,
+        DiagramKind::Class => MsgId::A11yChatDiagramClass,
+        DiagramKind::Er => MsgId::A11yChatDiagramEntity,
+        DiagramKind::Pie => MsgId::A11yChatDiagramPie,
+        DiagramKind::Mindmap => MsgId::A11yChatDiagramMindMap,
+        DiagramKind::Journey => MsgId::A11yChatDiagramJourney,
+        DiagramKind::Timeline => MsgId::A11yChatDiagramTimeline,
+        DiagramKind::Gantt => MsgId::A11yChatDiagramSchedule,
+        DiagramKind::GitGraph => MsgId::A11yChatDiagramBranch,
+        DiagramKind::Quadrant => MsgId::A11yChatDiagramQuadrant,
+        DiagramKind::XYChart => MsgId::A11yChatDiagramChart,
         DiagramKind::Requirement
         | DiagramKind::C4
         | DiagramKind::Sankey
@@ -255,8 +256,9 @@ pub fn plain_kind_name(kind: DiagramKind) -> &'static str {
         | DiagramKind::Kanban
         | DiagramKind::Architecture
         | DiagramKind::Radar
-        | DiagramKind::Treemap => "Diagram",
-    }
+        | DiagramKind::Treemap => MsgId::A11yChatDiagramGeneric,
+    };
+    zn_ui_theme::tr(id)
 }
 
 /// Builds a concise screen-reader label from the diagram's own title and words.
@@ -356,7 +358,7 @@ pub fn build_accessible_label(graph: &Graph) -> String {
     }
 
     if words.is_empty() {
-        kind_name.to_owned()
+        kind_name.to_string()
     } else {
         let joined = words.join(", ");
         let summary = format!("{kind_name}: {joined}");

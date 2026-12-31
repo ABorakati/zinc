@@ -9,12 +9,14 @@ use gpui::{
     Anchor, Context, Div, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, anchored, deferred, div, px,
 };
+use zn_i18n::MsgId;
 use zn_ui_state::{
     AppState, Collection, WatchedFileAction, WatchedFolderConfig, WatchedImportActivity,
     WatchedImportStatus, abbreviate_folder_path,
 };
 use zn_ui_theme::{
-    ButtonVariant, ThemeTokens, WhenExt, button, icon, toggle_switch, with_alpha,
+    ButtonVariant, ThemeTokens, WhenExt, button, icon, toggle_switch, tr, tr_args, tr_plural,
+    with_alpha,
 };
 
 use crate::controls::{BadgeTone, setting_row, setting_row_block, status_badge};
@@ -27,22 +29,26 @@ enum WatchedMenuKind {
     FileAction,
 }
 
-const FILE_ACTION_OPTIONS: &[(&str, &str, &str)] = &[
-    ("keep", "Keep original", "Leave file in watched folder"),
+const FILE_ACTION_OPTIONS: &[(&str, MsgId, MsgId)] = &[
+    (
+        "keep",
+        MsgId::SettingsWatchedKeepOriginal,
+        MsgId::SettingsWatchedKeepOriginalDesc,
+    ),
     (
         "storage",
-        "Move to Zinc storage",
-        "Remove original after verified copy",
+        MsgId::SettingsWatchedMoveStorage,
+        MsgId::SettingsWatchedMoveStorageDesc,
     ),
     (
         "subfolder",
-        "Move to \"Imported\" subfolder",
-        "Archive processed files in Imported/",
+        MsgId::SettingsWatchedMoveImported,
+        MsgId::SettingsWatchedMoveImportedDesc,
     ),
     (
         "trash",
-        "Move original to Trash",
-        "Send original to system Trash",
+        MsgId::SettingsWatchedMoveTrash,
+        MsgId::SettingsWatchedMoveTrashDesc,
     ),
 ];
 
@@ -95,18 +101,21 @@ impl WatchedFoldersSection {
                 let enabled = settings.enabled;
                 let active_count = settings.folders.iter().filter(|f| f.enabled).count();
                 let (badge_label, badge_tone) = if enabled && running && active_count > 0 {
-                    let word = if active_count == 1 {
-                        "folder"
-                    } else {
-                        "folders"
-                    };
-                    (format!("Watching {active_count} {word}"), BadgeTone::Success)
+                    let n_s = active_count.to_string();
+                    (
+                        tr_plural(
+                            MsgId::SettingsWatchedCountBadge,
+                            active_count as u64,
+                            &[("n", n_s.as_str())],
+                        ),
+                        BadgeTone::Success,
+                    )
                 } else if enabled && active_count > 0 {
-                    ("Ready".to_owned(), BadgeTone::Primary)
+                    (tr(MsgId::ChromeAddIdReady), BadgeTone::Primary)
                 } else if enabled {
-                    ("No active folders".to_owned(), BadgeTone::Muted)
+                    (tr(MsgId::SettingsWatchedNoActive), BadgeTone::Muted)
                 } else {
-                    ("Off".to_owned(), BadgeTone::Muted)
+                    (tr(MsgId::CommonOff), BadgeTone::Muted)
                 };
 
                 let ctrl = div()
@@ -126,7 +135,7 @@ impl WatchedFoldersSection {
                         ),
                     )
                     .into_any_element();
-                setting_row(meta.label, meta.description, last, ctrl, theme)
+                setting_row(crate::sections::localized_setting_label(meta).as_ref(), crate::sections::localized_setting_description(meta).as_deref(), last, ctrl, theme)
             }
             _ => {
                 let mut container = div().flex().flex_col().gap(px(10.)).w_full();
@@ -141,7 +150,7 @@ impl WatchedFoldersSection {
                     .child(
                         button(
                             "settings-watched-add-folder",
-                            "Add Folder…",
+                            zn_ui_theme::tr(zn_i18n::MsgId::ChromeAddFolderEllipsis),
                             Some("folder-plus"),
                             ButtonVariant::Primary,
                             28.,
@@ -159,7 +168,7 @@ impl WatchedFoldersSection {
                     toolbar = toolbar.child(
                         button(
                             "settings-watched-scan-all",
-                            "Scan All Now",
+                            zn_ui_theme::tr(zn_i18n::MsgId::SettingsWatchedScanAllNow),
                             Some("refresh-cw"),
                             ButtonVariant::Outline,
                             28.,
@@ -187,11 +196,7 @@ impl WatchedFoldersSection {
                             .py(px(10.))
                             .text_size(px(12. * theme.scale))
                             .text_color(theme.muted_foreground)
-                            .child(
-                                "No folders are being watched yet. Add a folder such as Downloads \
-                                 to import newly arriving PDFs and EPUBs automatically and look up \
-                                 their bibliographic details.",
-                            ),
+                            .child(tr(MsgId::SettingsWatchedEmptyHint)),
                     );
                 } else {
                     for (idx, folder) in settings.folders.iter().enumerate() {
@@ -211,8 +216,8 @@ impl WatchedFoldersSection {
                 }
 
                 setting_row_block(
-                    meta.label,
-                    meta.description,
+                    crate::sections::localized_setting_label(meta).as_ref(),
+                    crate::sections::localized_setting_description(meta).as_deref(),
                     last,
                     container.into_any_element(),
                     theme,
@@ -280,7 +285,11 @@ impl WatchedFoldersSection {
                             .child(display_path),
                     )
                     .child(status_badge(
-                        if is_active { "Watching" } else { "Paused" },
+                        if is_active {
+                            tr(MsgId::SettingsWatchedWatching)
+                        } else {
+                            tr(MsgId::DocScanPaused)
+                        },
                         if is_active {
                             BadgeTone::Success
                         } else {
@@ -315,7 +324,7 @@ impl WatchedFoldersSection {
                     .child(
                         button(
                             SharedString::from(format!("wf-scan-{idx}")),
-                            "Scan Now",
+                            zn_ui_theme::tr(zn_i18n::MsgId::SettingsWatchedScanNow),
                             Some("refresh-cw"),
                             ButtonVariant::Outline,
                             24.,
@@ -334,7 +343,7 @@ impl WatchedFoldersSection {
                     .child(
                         button(
                             SharedString::from(format!("wf-remove-{idx}")),
-                            "Remove",
+                            zn_ui_theme::tr(zn_i18n::MsgId::CommonRemove),
                             Some("trash-2"),
                             ButtonVariant::Outline,
                             24.,
@@ -394,7 +403,7 @@ impl WatchedFoldersSection {
                             .text_size(px(11.5 * theme.scale))
                             .text_color(theme.muted_foreground)
                             .whitespace_nowrap()
-                            .child("Target collection"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsWatchedTargetCollection)),
                     )
                     .child(collection_dropdown),
             )
@@ -409,7 +418,7 @@ impl WatchedFoldersSection {
                             .text_size(px(11.5 * theme.scale))
                             .text_color(theme.muted_foreground)
                             .whitespace_nowrap()
-                            .child("After import"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsWatchedAfterImport)),
                     )
                     .child(action_dropdown),
             );
@@ -456,7 +465,7 @@ impl WatchedFoldersSection {
                         div()
                             .text_size(px(11.5 * theme.scale))
                             .text_color(theme.foreground)
-                            .child("Include subfolders"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsWatchedIncludeSubfolders)),
                     ),
             )
             .child(
@@ -489,7 +498,7 @@ impl WatchedFoldersSection {
                         div()
                             .text_size(px(11.5 * theme.scale))
                             .text_color(theme.foreground)
-                            .child("Auto-fetch PDF metadata"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsWatchedAutoFetchMeta)),
                     ),
             )
             .child(
@@ -522,7 +531,7 @@ impl WatchedFoldersSection {
                         div()
                             .text_size(px(11.5 * theme.scale))
                             .text_color(theme.foreground)
-                            .child("Import existing files on add"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsWatchedImportExisting)),
                     ),
             );
 
@@ -554,8 +563,8 @@ impl WatchedFoldersSection {
     ) -> Div {
         let current_label = current_key
             .and_then(|ck| collections.iter().find(|c| c.key == ck))
-            .map(|c| c.name.clone())
-            .unwrap_or_else(|| "My Library (unfiled)".to_owned());
+            .map(|c| SharedString::from(c.name.clone()))
+            .unwrap_or_else(|| tr(MsgId::SettingsWatchedUnfiled));
 
         let hover_bg = theme.accent;
         let fid_toggle = folder_id.to_owned();
@@ -653,7 +662,7 @@ impl WatchedFoldersSection {
                         .text_size(px(12. * theme.scale))
                         .text_color(theme.popover_foreground)
                         .whitespace_nowrap()
-                        .child("My Library (unfiled)"),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsWatchedUnfiled)),
                 ),
         );
 
@@ -726,7 +735,11 @@ impl WatchedFoldersSection {
         cx: &mut Context<SettingsView>,
     ) -> Div {
         let current_key = current.key();
-        let current_label = current.label();
+        let current_label = FILE_ACTION_OPTIONS
+            .iter()
+            .find(|(k, _, _)| *k == current_key)
+            .map(|(_, lbl, _)| tr(*lbl))
+            .unwrap_or_else(|| SharedString::from(current.label()));
         let hover_bg = theme.accent;
         let fid_toggle = folder_id.to_owned();
 
@@ -787,7 +800,9 @@ impl WatchedFoldersSection {
             .p(px(4.))
             .shadow(theme.raised_shadow());
 
-        for (opt_idx, &(key, label, hint)) in FILE_ACTION_OPTIONS.iter().enumerate() {
+        for (opt_idx, &(key, label_id, hint_id)) in FILE_ACTION_OPTIONS.iter().enumerate() {
+            let label = tr(label_id);
+            let hint = tr(hint_id);
             let active = key == current_key;
             let fid = folder_id.to_owned();
             menu = menu.child(
@@ -891,21 +906,27 @@ fn render_recent_activity(activity: &[WatchedImportActivity], theme: &ThemeToken
                         .text_size(px(11. * theme.scale))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.muted_foreground)
-                        .child("RECENT AUTO-IMPORTS"),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsWatchedRecentUpper)),
                 )
                 .child(
                     div()
                         .text_size(px(11. * theme.scale))
                         .text_color(theme.muted_foreground)
-                        .child(format!("{} recent", activity.len())),
+                        .child({
+                            let count_s = activity.len().to_string();
+                            tr_args(
+                                MsgId::SettingsWatchedRecentCount,
+                                &[("count", count_s.as_str())],
+                            )
+                        }),
                 ),
         );
 
     for item in activity.iter().take(6) {
         let (badge_text, tone) = match item.status {
-            WatchedImportStatus::Matched => ("Matched", BadgeTone::Success),
-            WatchedImportStatus::Imported => ("Imported", BadgeTone::Primary),
-            WatchedImportStatus::Error => ("Error", BadgeTone::Error),
+            WatchedImportStatus::Matched => (tr(MsgId::SettingsWatchedMatched), BadgeTone::Success),
+            WatchedImportStatus::Imported => (tr(MsgId::SettingsWatchedImported), BadgeTone::Primary),
+            WatchedImportStatus::Error => (tr(MsgId::ChromeSyncStateError), BadgeTone::Error),
         };
         let mut detail = item.folder_path.clone();
         if let Some(ref note) = item.note

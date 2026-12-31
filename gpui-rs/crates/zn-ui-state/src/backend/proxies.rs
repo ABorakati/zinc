@@ -22,7 +22,7 @@ impl AppState {
         if let Some(dir) = platform_config_dir("zotero-next-gpui")
             && cfg.save(&dir).is_err()
         {
-            self.toast("Could not save proxy settings", None, ToastKind::Error, cx);
+            self.toast(zn_i18n::t(zn_i18n::MsgId::ToastSaveProxyErr).to_string(), None, ToastKind::Error, cx);
         }
         self.proxy_config = cfg;
         self.item_pane_changed();
@@ -62,7 +62,7 @@ impl AppState {
         }
         self.set_proxy_config(cfg, cx);
         self.toast(
-            format!("Added your library proxy ({proxy_host})"),
+            zn_i18n::tf(zn_i18n::MsgId::ToastAddedLibraryProxy, &[("host", zn_i18n::Arg::Ltr(&proxy_host))]),
             None,
             ToastKind::Success,
             cx,

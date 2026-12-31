@@ -115,12 +115,23 @@ impl AppState {
             return self.read_only_message();
         }
         if self.view == LibraryView::Trash {
-            return "Files cannot be attached to an item in the Trash.".to_owned();
+            return zn_i18n::t(zn_i18n::MsgId::StateDropNotItemInTrash).to_string();
         }
         let title = if title.trim().is_empty() { "(untitled)" } else { title.trim() };
-        match count {
-            1 => format!("Attach to “{title}”"),
-            _ => format!("Attach {count} files to “{title}”"),
+        if count == 1 {
+            zn_i18n::tf(
+                zn_i18n::MsgId::StateDropAttachOne,
+                &[("title", zn_i18n::Arg::Text(title))],
+            )
+        } else {
+            zn_i18n::tp(
+                zn_i18n::MsgId::StateDropAttachMany,
+                count as i64,
+                &[
+                    ("count", zn_i18n::Arg::Int(count as i64)),
+                    ("title", zn_i18n::Arg::Text(title)),
+                ],
+            )
         }
     }
 
@@ -130,18 +141,30 @@ impl AppState {
             return self.read_only_message();
         }
         if self.view == LibraryView::Trash {
-            return NOT_IN_THE_TRASH.to_owned();
+            return zn_i18n::t(zn_i18n::MsgId::StateDropNotInTrash).to_string();
         }
         let collection = match &self.view {
             LibraryView::Collection(key) => self.collections.iter().find(|c| c.key == *key).map(|c| c.name.as_str()),
             _ => None,
         };
+        let my_lib = zn_i18n::t(zn_i18n::MsgId::SidebarMyLibrary);
         let place = collection
             .or_else(|| self.libraries.iter().find(|l| l.id == self.library_id).map(|l| l.name.as_str()))
-            .unwrap_or("My Library");
-        match count {
-            1 => format!("Add as a new item to “{place}”"),
-            _ => format!("Add as {count} new items to “{place}”"),
+            .unwrap_or(my_lib.as_str());
+        if count == 1 {
+            zn_i18n::tf(
+                zn_i18n::MsgId::StateDropAddNewOne,
+                &[("place", zn_i18n::Arg::Text(place))],
+            )
+        } else {
+            zn_i18n::tp(
+                zn_i18n::MsgId::StateDropAddNewMany,
+                count as i64,
+                &[
+                    ("count", zn_i18n::Arg::Int(count as i64)),
+                    ("place", zn_i18n::Arg::Text(place)),
+                ],
+            )
         }
     }
 
@@ -161,7 +184,7 @@ impl AppState {
             return;
         }
         if self.db_path.is_empty() || self.db_path == ":memory:" {
-            self.toast("Open a library to add files", None, ToastKind::Error, cx);
+            self.toast(zn_i18n::t(zn_i18n::MsgId::ToastOpenLibToAddFiles).to_string(), None, ToastKind::Error, cx);
             return;
         }
 
@@ -174,7 +197,7 @@ impl AppState {
             let result = job.await;
             let _ = this.update(cx, |state, cx| {
                 let Ok(result) = result else {
-                    state.toast("Could not add files", None, ToastKind::Error, cx);
+                    state.toast(zn_i18n::t(zn_i18n::MsgId::ToastAddFilesErr).to_string(), None, ToastKind::Error, cx);
                     return;
                 };
 
@@ -217,7 +240,7 @@ impl AppState {
             return;
         }
         if self.db_path.is_empty() || self.db_path == ":memory:" {
-            self.toast("Open a library to add files", None, ToastKind::Error, cx);
+            self.toast(zn_i18n::t(zn_i18n::MsgId::ToastOpenLibToAddFiles).to_string(), None, ToastKind::Error, cx);
             return;
         }
 
@@ -238,7 +261,7 @@ impl AppState {
                 let result = match result {
                     Ok(result) => result,
                     Err(error) => {
-                        state.toast("Could not attach files", Some(error.to_string()), ToastKind::Error, cx);
+                        state.toast(zn_i18n::t(zn_i18n::MsgId::ToastAttachFilesErr).to_string(), Some(error.to_string()), ToastKind::Error, cx);
                         return None;
                     }
                 };
@@ -248,11 +271,19 @@ impl AppState {
                 }
                 match result.failed {
                     0 => {}
-                    1 => state.toast("Could not attach 1 file", result.error, ToastKind::Error, cx),
-                    count => state.toast(format!("Could not attach {count} files"), result.error, ToastKind::Error, cx),
+                    count => state.toast(
+                        zn_i18n::tp(
+                            zn_i18n::MsgId::ToastCouldNotAttachFiles,
+                            count as i64,
+                            &[("count", zn_i18n::Arg::Int(count as i64))],
+                        ),
+                        result.error,
+                        ToastKind::Error,
+                        cx,
+                    ),
                 }
                 if result.folders > 0 {
-                    state.toast("Folders cannot be attached", None, ToastKind::Info, cx);
+                    state.toast(zn_i18n::t(zn_i18n::MsgId::ToastFoldersCannotAttach).to_string(), None, ToastKind::Info, cx);
                 }
                 (result.added > 0).then(|| (result.added_keys, state.services.begin_db_self_write()))
             });

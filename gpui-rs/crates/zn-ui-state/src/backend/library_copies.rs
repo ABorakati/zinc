@@ -16,7 +16,7 @@ pub struct LibraryCopyRow {
     pub path: PathBuf,
     /// Local time, such as "2026-12-25 14:02".
     pub made: String,
-    pub what: &'static str,
+    pub what: String,
     pub size: String,
 }
 
@@ -42,10 +42,10 @@ impl AppState {
             .map(|copy| LibraryCopyRow {
                 made: local_time(copy.made).unwrap_or_default(),
                 what: match copy.kind {
-                    CopyKind::FirstOpen => "Before Zinc first opened it",
-                    CopyKind::BeforeUpgrade => "Before an upgrade",
-                    CopyKind::BeforeSync => "Before a sync",
-                    CopyKind::BeforeRestore => "Before you went back to a backup",
+                    CopyKind::FirstOpen => zn_i18n::t(zn_i18n::MsgId::StateBackupFirstOpen).to_string(),
+                    CopyKind::BeforeUpgrade => zn_i18n::t(zn_i18n::MsgId::StateBackupBeforeUpgrade).to_string(),
+                    CopyKind::BeforeSync => zn_i18n::t(zn_i18n::MsgId::StateBackupBeforeSync).to_string(),
+                    CopyKind::BeforeRestore => zn_i18n::t(zn_i18n::MsgId::StateBackupBeforeRestore).to_string(),
                 },
                 size: format!("{} MB", copy.bytes.div_ceil(1024 * 1024)),
                 path: copy.path,
@@ -55,7 +55,12 @@ impl AppState {
 
     /// Checks `copy`, then restarts Zinc, which puts it in place of `library` before opening it.
     pub fn restore_library_copy(&mut self, library: String, copy: PathBuf, cx: &mut Context<Self>) {
-        self.toast("Checking the backup…", None, ToastKind::Info, cx);
+        self.toast(
+            zn_i18n::t(zn_i18n::MsgId::StateBackupChecking).to_string(),
+            None,
+            ToastKind::Info,
+            cx,
+        );
         let asked = cx
             .background_executor()
             .spawn(async move { ask_restore(&library, &copy) });
@@ -71,12 +76,18 @@ impl AppState {
                     zn_ui_theme::telemetry::mark_clean_exit();
                     cx.restart();
                 }
-                Err(e) => state.toast(
-                    "This backup was not restored",
-                    Some(format!("Your library is unchanged: {e}")),
-                    ToastKind::Error,
-                    cx,
-                ),
+                Err(e) => {
+                    let err_s = e.to_string();
+                    state.toast(
+                        zn_i18n::t(zn_i18n::MsgId::StateBackupNotRestored).to_string(),
+                        Some(zn_i18n::tf(
+                            zn_i18n::MsgId::StateBackupUnchangedErr,
+                            &[("err", zn_i18n::Arg::Text(&err_s))],
+                        )),
+                        ToastKind::Error,
+                        cx,
+                    );
+                }
             });
         })
         .detach();
@@ -87,21 +98,24 @@ impl AppState {
         let (title, detail, kind) = match restored {
             None => return,
             Some(Ok(_)) => (
-                "Your backup is back",
-                "The library you replaced is in the list of backups too. Syncing is off until you press Sync Now."
-                    .to_owned(),
+                zn_i18n::t(zn_i18n::MsgId::StateBackupRestored).to_string(),
+                zn_i18n::t(zn_i18n::MsgId::StateBackupRestoredDetail).to_string(),
                 ToastKind::Success,
             ),
             Some(Err(e)) => {
                 zn_ui_theme::telemetry::trace_mark("library_restore", &format!("failed: {e}"));
+                let err_s = e.to_string();
                 (
-                    "This backup was not restored",
-                    format!("Your library is unchanged: {e}"),
+                    zn_i18n::t(zn_i18n::MsgId::StateBackupNotRestored).to_string(),
+                    zn_i18n::tf(
+                        zn_i18n::MsgId::StateBackupUnchangedErr,
+                        &[("err", zn_i18n::Arg::Text(&err_s))],
+                    ),
                     ToastKind::Error,
                 )
             }
         };
         let id = self.notifications_rt.alloc_id();
-        self.push_toast(id, title.to_owned(), Some(detail), kind);
+        self.push_toast(id, title, Some(detail), kind);
     }
 }

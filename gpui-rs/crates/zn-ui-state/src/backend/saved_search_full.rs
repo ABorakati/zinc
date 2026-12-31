@@ -290,7 +290,7 @@ impl AppState {
             })
             .collect();
         if active.is_empty() {
-            self.toast("Add at least one search condition", None, ToastKind::Error, cx);
+            self.toast(zn_i18n::t(zn_i18n::MsgId::ToastAddSearchCondition).to_string(), None, ToastKind::Error, cx);
             return;
         }
 
@@ -303,7 +303,7 @@ impl AppState {
         };
         if let Err(err) = compile_def(&*self.db, &candidate) {
             self.toast(
-                "This search cannot run",
+                zn_i18n::t(zn_i18n::MsgId::ToastSearchCannotRun).to_string(),
                 Some(err.to_string()),
                 ToastKind::Error,
                 cx,
@@ -462,7 +462,7 @@ impl AppState {
             })
             .collect();
         if active.is_empty() {
-            self.toast("Add at least one search condition", None, ToastKind::Error, cx);
+            self.toast(zn_i18n::t(zn_i18n::MsgId::ToastAddSearchCondition).to_string(), None, ToastKind::Error, cx);
             return;
         }
         let candidate = SavedSearchDef {
@@ -474,7 +474,7 @@ impl AppState {
         };
         if let Err(err) = compile_def(&*self.db, &candidate) {
             self.toast(
-                "This search cannot run",
+                zn_i18n::t(zn_i18n::MsgId::ToastSearchCannotRun).to_string(),
                 Some(err.to_string()),
                 ToastKind::Error,
                 cx,
@@ -508,7 +508,7 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         if tree.count_leaves() == 0 {
-            self.toast("Add at least one search condition", None, ToastKind::Error, cx);
+            self.toast(zn_i18n::t(zn_i18n::MsgId::ToastAddSearchCondition).to_string(), None, ToastKind::Error, cx);
             return;
         }
         let saved_opts = SavedSearchOptions {
@@ -521,7 +521,7 @@ impl AppState {
         };
         if let Err(err) = compile_tree_extra_filter(&*self.db, &tree, result_level, saved_opts) {
             self.toast(
-                "This search cannot run",
+                zn_i18n::t(zn_i18n::MsgId::ToastSearchCannotRun).to_string(),
                 Some(err.to_string()),
                 ToastKind::Error,
                 cx,
@@ -715,25 +715,31 @@ pub fn format_condition_summary(
 /// Non-default boolean options enabled on a search, for display as filter chips.
 pub fn format_option_chips(
     options: SavedSearchOptions,
-) -> Vec<(AdvancedSearchOptionFlag, &'static str)> {
+) -> Vec<(AdvancedSearchOptionFlag, String)> {
     let mut out = Vec::new();
     if options.include_parents_and_children {
         out.push((
             AdvancedSearchOptionFlag::IncludeParentsAndChildren,
-            "Parents & children",
+            zn_i18n::t(zn_i18n::MsgId::StateSavedSearchParentsChildren).to_string(),
         ));
     }
     if options.search_subcollections {
         out.push((
             AdvancedSearchOptionFlag::SearchSubcollections,
-            "Subcollections",
+            zn_i18n::t(zn_i18n::MsgId::StateSavedSearchSubcollections).to_string(),
         ));
     }
     if options.top_level_only {
-        out.push((AdvancedSearchOptionFlag::TopLevelOnly, "Top-level only"));
+        out.push((
+            AdvancedSearchOptionFlag::TopLevelOnly,
+            zn_i18n::t(zn_i18n::MsgId::StateSavedSearchTopLevelOnly).to_string(),
+        ));
     }
     if options.include_trash {
-        out.push((AdvancedSearchOptionFlag::IncludeTrash, "Include trash"));
+        out.push((
+            AdvancedSearchOptionFlag::IncludeTrash,
+            zn_i18n::t(zn_i18n::MsgId::StateSavedSearchIncludeTrash).to_string(),
+        ));
     }
     out
 }

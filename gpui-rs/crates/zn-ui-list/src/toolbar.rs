@@ -3,20 +3,23 @@ use gpui::{
     ParentElement, Role, SharedString, StatefulInteractiveElement, Styled, Toggled, Window, div,
     px,
 };
+use zn_i18n::MsgId;
 use zn_ui_state::backend::saved_search_full;
 use zn_ui_state::{
     ActiveDialog, AppState, GroupBy, LibraryView, MenuAction, QuickSearchMode, ViewMode,
 };
 use zn_ui_theme::{
-    ThemeTokens, WhenExt, auto_bidi, focus_ring_shadows, format_number, icon, is_rtl,
-    list_checkbox, mix_hsla, parse_hex_color, pressable, spinner, v_divider, with_alpha,
+    LogicalStyled, ThemeTokens, WhenExt, auto_bidi, focus_ring_shadows, icon,
+    is_rtl, list_checkbox, mix_hsla, parse_hex_color, pressable, spinner, tr, v_divider,
+    with_alpha,
 };
 
 use crate::ItemsPaneView;
 use crate::cards::tag_tooltip;
 use crate::menus::{
-    add_menu, add_sort_level_menu, group_by_menu, quick_search_mode_menu, sort_level_menu,
-    toolbar_overflow_menu, tools_menu,
+    add_menu, add_sort_level_menu, group_by_menu, localized_column_label, localized_group_label,
+    localized_qmode_label, quick_search_mode_menu, sort_level_menu, toolbar_overflow_menu,
+    tools_menu,
 };
 
 /// Responsive layout tier for the item list search toolbar.
@@ -84,24 +87,24 @@ pub(crate) fn is_narrow_toolbar_mode(mode: ToolbarMode) -> bool {
     matches!(mode, ToolbarMode::Narrow | ToolbarMode::UltraNarrow)
 }
 
-pub(crate) fn search_placeholder_for_mode(mode: QuickSearchMode, narrow: bool) -> &'static str {
+pub(crate) fn search_placeholder_for_mode(mode: QuickSearchMode, narrow: bool) -> SharedString {
     match (mode, narrow) {
-        (QuickSearchMode::Fulltext, true) => "Full text…",
-        (QuickSearchMode::Fulltext, false) => "Search full text…",
-        (QuickSearchMode::Semantic, true) => "Semantic…",
-        (QuickSearchMode::Semantic, false) => "Search by meaning or keywords…",
-        (_, true) => "Search…",
-        (_, false) => "Search titles, authors, year…",
+        (QuickSearchMode::Fulltext, true) => tr(MsgId::ListSearchPlaceholderFulltextShort),
+        (QuickSearchMode::Fulltext, false) => tr(MsgId::ListSearchPlaceholderFulltext),
+        (QuickSearchMode::Semantic, true) => tr(MsgId::ListSearchPlaceholderSemanticShort),
+        (QuickSearchMode::Semantic, false) => tr(MsgId::ListSearchPlaceholderSemantic),
+        (_, true) => tr(MsgId::ToolbarSearchEllipsis),
+        (_, false) => tr(MsgId::ToolbarSearchPlaceholder),
     }
 }
 
-fn compact_qmode_label(mode: QuickSearchMode) -> &'static str {
+fn compact_qmode_label(mode: QuickSearchMode) -> SharedString {
     match mode {
-        QuickSearchMode::TitleCreatorYear => "Title…",
-        QuickSearchMode::Fields => "Fields",
-        QuickSearchMode::Everything => "All",
-        QuickSearchMode::Fulltext => "Full text",
-        QuickSearchMode::Semantic => "Semantic",
+        QuickSearchMode::TitleCreatorYear => tr(MsgId::ListCompactTitle),
+        QuickSearchMode::Fields => tr(MsgId::ListCompactFields),
+        QuickSearchMode::Everything => tr(MsgId::ListCompactAll),
+        QuickSearchMode::Fulltext => tr(MsgId::ListCompactFulltext),
+        QuickSearchMode::Semantic => tr(MsgId::ListCompactSemantic),
     }
 }
 
@@ -142,18 +145,22 @@ pub fn render_toolbar(
     // QuickSearchMode inline trigger
     let state_qm = state.clone();
     let qm_ring = focus_ring_shadows(theme);
+    let qmode_lbl = localized_qmode_label(qmode);
     let mut qmode_btn = div()
         .id("toolbar-qmode-btn")
         .debug_selector(|| "toolbar-qmode-btn".into())
         .tab_index(0)
         .role(Role::Button)
-        .aria_label(format!("Search mode: {}", qmode.label()))
-        .flex()
+        .aria_label(zn_ui_theme::tf(
+            MsgId::ListSearchModeAria,
+            &[("mode", zn_i18n::Arg::Text(&qmode_lbl))],
+        ))
+        .flex_row_dir(theme.dir)
         .flex_none()
         .h(px(30.))
-        .ml(px(3.))
-        .pl(px(if narrow_bar { 6. } else { 10. }))
-        .pr(px(if narrow_bar { 4. } else { 6. }))
+        .ms(theme.dir, px(3.))
+        .ps(theme.dir, px(if narrow_bar { 6. } else { 10. }))
+        .pe(theme.dir, px(if narrow_bar { 4. } else { 6. }))
         .items_center()
         .gap(px(if narrow_bar { 2. } else { 4. }))
         .rounded(px(theme.radius_md))
@@ -191,12 +198,15 @@ pub fn render_toolbar(
                             theme.muted_foreground
                         })
                         .whitespace_nowrap()
-                        .child(qmode.label()),
+                        .child(qmode_lbl.clone()),
                 );
         }
         ToolbarMode::Compact => {
             qmode_btn = qmode_btn
-                .tooltip(tag_tooltip(format!("Search in: {}", qmode.label())))
+                .tooltip(tag_tooltip(zn_ui_theme::tf(
+                    MsgId::ListSearchInTooltip,
+                    &[("mode", zn_i18n::Arg::Text(&qmode_lbl))],
+                )))
                 .when(qmode == QuickSearchMode::Semantic, |d| {
                     d.child(icon("sparkles", 12., theme.primary))
                 })
@@ -215,7 +225,10 @@ pub fn render_toolbar(
         }
         ToolbarMode::Narrow | ToolbarMode::UltraNarrow => {
             qmode_btn = qmode_btn
-                .tooltip(tag_tooltip(format!("Search in: {}", qmode.label())))
+                .tooltip(tag_tooltip(zn_ui_theme::tf(
+                    MsgId::ListSearchInTooltip,
+                    &[("mode", zn_i18n::Arg::Text(&qmode_lbl))],
+                )))
                 .child(icon("sliders-horizontal", 13., theme.muted_foreground));
         }
     }
@@ -234,7 +247,7 @@ pub fn render_toolbar(
     let mut search_box = div()
         .id("toolbar-search-box")
         .debug_selector(|| "toolbar-search-box".into())
-        .flex()
+        .flex_row_dir(theme.dir)
         .flex_1()
         .min_w(px(search_min_w))
         .h(px(36.))
@@ -245,8 +258,8 @@ pub fn render_toolbar(
         .child(qmode_btn)
         .child(
             v_divider(18., theme)
-                .ml(px(if narrow_bar { 3. } else { 6. }))
-                .mr(px(if narrow_bar { 6. } else { 10. })),
+                .ms(theme.dir, px(if narrow_bar { 3. } else { 6. }))
+                .me(theme.dir, px(if narrow_bar { 6. } else { 10. })),
         )
         .when(mode != ToolbarMode::UltraNarrow, |d| {
             d.child(icon("search", 15., theme.muted_foreground))
@@ -258,14 +271,14 @@ pub fn render_toolbar(
                 .min_w_0()
                 .h_full()
                 .items_center()
-                .pl(px(if mode == ToolbarMode::UltraNarrow {
+                .ps(theme.dir, px(if mode == ToolbarMode::UltraNarrow {
                     2.
                 } else if narrow_bar {
                     6.
                 } else {
                     8.
                 }))
-                .pr(px(if has_query {
+                .pe(theme.dir, px(if has_query {
                     4.
                 } else if narrow_bar {
                     8.
@@ -299,7 +312,7 @@ pub fn render_toolbar(
                     .id("toolbar-search-clear")
                     .tab_index(0)
                     .role(Role::Button)
-                    .aria_label("Clear search")
+                    .aria_label(tr(MsgId::ListClearSearch))
                     .flex()
                     .flex_none()
                     .size(px(24.))
@@ -334,8 +347,8 @@ pub fn render_toolbar(
         .debug_selector(|| "toolbar-add-btn".into())
         .tab_index(0)
         .role(Role::Button)
-        .aria_label("Add item")
-        .flex()
+        .aria_label(tr(MsgId::ToolbarAddItem))
+        .flex_row_dir(theme.dir)
         .flex_none()
         .h(px(36.))
         .when(!add_labeled, |d| d.w(px(34.)).justify_center())
@@ -362,10 +375,10 @@ pub fn render_toolbar(
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.primary_foreground)
                 .whitespace_nowrap()
-                .child("Add"),
+                .child(tr(MsgId::CommonAdd)),
         );
     } else {
-        add_btn = add_btn.tooltip(tag_tooltip("Add item"));
+        add_btn = add_btn.tooltip(tag_tooltip(tr(MsgId::ToolbarAddItem)));
     }
     let add_btn = pressable(add_btn, theme, primary_hover, false)
         .focus_visible(move |s| s.shadow(add_ring));
@@ -381,8 +394,8 @@ pub fn render_toolbar(
         .id("items-toolbar")
         .debug_selector(|| "items-toolbar".into())
         .role(Role::Toolbar)
-        .aria_label("Library toolbar")
-        .flex()
+        .aria_label(tr(MsgId::ListToolbarAria))
+        .flex_row_dir(theme.dir)
         .flex_none()
         .w_full()
         .min_w_0()
@@ -403,8 +416,8 @@ pub fn render_toolbar(
                 .id("toolbar-view-toggle")
                 .debug_selector(|| "toolbar-view-toggle".into())
                 .role(Role::RadioGroup)
-                .aria_label("Library view")
-                .flex()
+                .aria_label(tr(MsgId::ListViewAria))
+                .flex_row_dir(theme.dir)
                 .flex_none()
                 .items_center()
                 .rounded(px(theme.radius_md))
@@ -413,7 +426,7 @@ pub fn render_toolbar(
                 .child(view_pill(
                     "view-toggle-cards",
                     "layout-list",
-                    "List",
+                    tr(MsgId::ToolbarViewCards),
                     show_labels,
                     view_mode == ViewMode::Cards,
                     ViewMode::Cards,
@@ -423,7 +436,7 @@ pub fn render_toolbar(
                 .child(view_pill(
                     "view-toggle-table",
                     "table-2",
-                    "Classic",
+                    tr(MsgId::ToolbarViewTable),
                     show_labels,
                     view_mode == ViewMode::Table,
                     ViewMode::Table,
@@ -439,7 +452,7 @@ pub fn render_toolbar(
                     .debug_selector(|| "toolbar-tools-btn".into())
                     .tab_index(0)
                     .role(Role::Button)
-                    .aria_label("Tools")
+                    .aria_label(tr(MsgId::A11yTools))
                     .flex()
                     .flex_none()
                     .size(px(32.))
@@ -447,7 +460,7 @@ pub fn render_toolbar(
                     .justify_center()
                     .rounded(px(theme.radius_md))
                     .cursor_pointer()
-                    .tooltip(tag_tooltip("Tools"))
+                    .tooltip(tag_tooltip(tr(MsgId::MenuTools)))
                     .on_click(move |ev: &ClickEvent, _w: &mut Window, cx: &mut App| {
                         state_tools.update(cx, |st, cx| {
                             let items = tools_menu(st);
@@ -467,8 +480,8 @@ pub fn render_toolbar(
             // Single compact toggle button that flips between List and Classic table view.
             let state_vm = state.clone();
             let (vm_icon, vm_tip, next_mode) = match view_mode {
-                ViewMode::Cards => ("table-2", "Switch to Classic table", ViewMode::Table),
-                ViewMode::Table => ("layout-list", "Switch to List view", ViewMode::Cards),
+                ViewMode::Cards => ("table-2", tr(MsgId::ListSwitchToClassicTable), ViewMode::Table),
+                ViewMode::Table => ("layout-list", tr(MsgId::ListSwitchToListView), ViewMode::Cards),
             };
             let vm_ring = focus_ring_shadows(theme);
             let view_switch_btn = pressable(
@@ -477,7 +490,7 @@ pub fn render_toolbar(
                     .debug_selector(|| "toolbar-view-toggle-compact".into())
                     .tab_index(0)
                     .role(Role::Button)
-                    .aria_label(vm_tip)
+                    .aria_label(vm_tip.clone())
                     .flex()
                     .flex_none()
                     .size(px(32.))
@@ -505,7 +518,7 @@ pub fn render_toolbar(
                     .debug_selector(|| "toolbar-tools-btn".into())
                     .tab_index(0)
                     .role(Role::Button)
-                    .aria_label("Tools")
+                    .aria_label(tr(MsgId::ListTools))
                     .flex()
                     .flex_none()
                     .size(px(32.))
@@ -513,7 +526,7 @@ pub fn render_toolbar(
                     .justify_center()
                     .rounded(px(theme.radius_md))
                     .cursor_pointer()
-                    .tooltip(tag_tooltip("Tools"))
+                    .tooltip(tag_tooltip(tr(MsgId::ListTools)))
                     .on_click(move |ev: &ClickEvent, _w: &mut Window, cx: &mut App| {
                         state_tools.update(cx, |st, cx| {
                             let items = tools_menu(st);
@@ -539,7 +552,7 @@ pub fn render_toolbar(
                     .debug_selector(|| "toolbar-overflow-btn".into())
                     .tab_index(0)
                     .role(Role::Button)
-                    .aria_label("View and tools")
+                    .aria_label(tr(MsgId::ListViewAndToolsAria))
                     .flex()
                     .flex_none()
                     .size(px(32.))
@@ -547,7 +560,7 @@ pub fn render_toolbar(
                     .justify_center()
                     .rounded(px(theme.radius_md))
                     .cursor_pointer()
-                    .tooltip(tag_tooltip("View & Tools"))
+                    .tooltip(tag_tooltip(tr(MsgId::ListViewAndTools)))
                     .on_click(move |ev: &ClickEvent, _w: &mut Window, cx: &mut App| {
                         state_more.update(cx, |st, cx| {
                             let items = toolbar_overflow_menu(st);
@@ -612,7 +625,7 @@ pub fn render_toolbar(
 fn view_pill(
     id: &'static str,
     icon_name: &'static str,
-    label: &'static str,
+    label: SharedString,
     show_label: bool,
     active: bool,
     target: ViewMode,
@@ -636,9 +649,9 @@ fn view_pill(
         .id(id)
         .tab_index(0)
         .role(Role::RadioButton)
-        .aria_label(label)
+        .aria_label(label.clone())
         .aria_toggled(if active { Toggled::True } else { Toggled::False })
-        .flex()
+        .flex_row_dir(theme.dir)
         .flex_none()
         .h(px(30.))
         .items_center()
@@ -706,7 +719,7 @@ pub fn render_sort_bar(
     let group_chip = div()
         .id("sortbar-group-chip")
         .debug_selector(|| "sortbar-group-chip".into())
-        .flex()
+        .flex_row_dir(theme.dir)
         .flex_none()
         .h(px(26.))
         .items_center()
@@ -736,7 +749,7 @@ pub fn render_sort_bar(
                     theme.primary
                 })
                 .whitespace_nowrap()
-                .child(group_by.label()),
+                .child(localized_group_label(group_by)),
         )
         .child(icon(
             "chevron-down",
@@ -766,7 +779,7 @@ pub fn render_sort_bar(
 
     // Left controls (optional Select All in Cards view + Group + Sort + Level chips + Add level); wraps cleanly when narrow.
     let mut left_controls = div()
-        .flex()
+        .flex_row_dir(theme.dir)
         .flex_wrap()
         .min_w_0()
         .items_center()
@@ -776,9 +789,9 @@ pub fn render_sort_bar(
     if is_cards && show_checkboxes && loaded_count > 0 {
         let state_sel_all = state.clone();
         let tip = if selected_count > 0 {
-            "Deselect all"
+            tr(MsgId::ListDeselectAll)
         } else {
-            "Select all"
+            tr(MsgId::ListSelectAll)
         };
         left_controls = left_controls.child(
             div()
@@ -811,11 +824,11 @@ pub fn render_sort_bar(
         .child(
             div()
                 .id("sortbar-group-label")
-                .flex()
+                .flex_row_dir(theme.dir)
                 .flex_none()
                 .items_center()
                 .gap(px(6.))
-                .when(!full, |d| d.tooltip(tag_tooltip("Group by")))
+                .when(!full, |d| d.tooltip(tag_tooltip(tr(MsgId::ToolbarGroupBy))))
                 .child(icon("layout-panel-top", 14., theme.muted_foreground))
                 .when(full, |d| {
                     d.child(
@@ -823,7 +836,7 @@ pub fn render_sort_bar(
                             .text_size(px(12. * theme.scale))
                             .text_color(theme.muted_foreground)
                             .whitespace_nowrap()
-                            .child("Group"),
+                            .child(tr(MsgId::ToolbarGroup)),
                     )
                 }),
         )
@@ -833,11 +846,11 @@ pub fn render_sort_bar(
         .child(
             div()
                 .id("sortbar-sort-label")
-                .flex()
+                .flex_row_dir(theme.dir)
                 .flex_none()
                 .items_center()
                 .gap(px(6.))
-                .when(!full, |d| d.tooltip(tag_tooltip("Sort by")))
+                .when(!full, |d| d.tooltip(tag_tooltip(tr(MsgId::ToolbarSortBy))))
                 .child(icon("arrow-down-up", 14., theme.muted_foreground))
                 .when(full, |d| {
                     d.child(
@@ -845,7 +858,7 @@ pub fn render_sort_bar(
                             .text_size(px(12. * theme.scale))
                             .text_color(theme.muted_foreground)
                             .whitespace_nowrap()
-                            .child("Sort"),
+                            .child(tr(MsgId::ToolbarSort)),
                     )
                 }),
         );
@@ -874,12 +887,12 @@ pub fn render_sort_bar(
 
         let mut field_part = div()
             .id(("sort-level-field", idx))
-            .flex()
+            .flex_row_dir(theme.dir)
             .h_full()
             .items_center()
             .gap(px(if narrow { 4. } else { 6. }))
-            .pl(px(if narrow { 8. } else { 10. }))
-            .pr(px(if narrow { 3. } else { 4. }))
+            .ps(theme.dir, px(if narrow { 8. } else { 10. }))
+            .pe(theme.dir, px(if narrow { 3. } else { 4. }))
             .child(
                 div()
                     .text_size(px(12. * theme.scale))
@@ -892,7 +905,11 @@ pub fn render_sort_bar(
                     .text_size(px(12. * theme.scale))
                     .text_color(with_alpha(theme.foreground, 0.90))
                     .whitespace_nowrap()
-                    .child(st.sort_key_label(&key)),
+                    .child(if zn_i18n::is_english() {
+                        SharedString::from(st.sort_key_label(&key))
+                    } else {
+                        localized_column_label(&key)
+                    }),
             );
 
         if !locked {
@@ -965,14 +982,14 @@ pub fn render_sort_bar(
         let state_add_lv = state.clone();
         let levels_for_menu = sort_levels.clone();
         let add_lv_label = match mode {
-            SortBarMode::Full => Some("Add level"),
-            SortBarMode::Compact => Some("Level"),
+            SortBarMode::Full => Some(tr(MsgId::ListAddLevel)),
+            SortBarMode::Compact => Some(tr(MsgId::ListLevelShort)),
             SortBarMode::Narrow => None,
         };
         let mut add_lv_btn = div()
             .id("sortbar-add-level")
             .debug_selector(|| "sortbar-add-level".into())
-            .flex()
+            .flex_row_dir(theme.dir)
             .flex_none()
             .h(px(26.))
             .when(add_lv_label.is_none(), |d| d.w(px(26.)).justify_center())
@@ -984,7 +1001,7 @@ pub fn render_sort_bar(
             .border_color(theme.border)
             .cursor_pointer()
             .when(add_lv_label.is_none(), |d| {
-                d.tooltip(tag_tooltip("Add sort level"))
+                d.tooltip(tag_tooltip(tr(MsgId::ListAddSortLevelTooltip)))
             })
             .on_click(move |ev: &ClickEvent, _w: &mut Window, cx: &mut App| {
                 let items = add_sort_level_menu(&levels_for_menu);
@@ -1021,7 +1038,7 @@ pub fn render_sort_bar(
             .items_center()
             .rounded(px(theme.radius_md))
             .cursor_pointer()
-            .when(!full, |d| d.tooltip(tag_tooltip("Customise cards")))
+            .when(!full, |d| d.tooltip(tag_tooltip(tr(MsgId::ListCustomiseCards))))
             .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
                 state_cust.update(cx, |st, cx| {
                     st.open_dialog = Some(ActiveDialog::CustomizeCards);
@@ -1035,7 +1052,7 @@ pub fn render_sort_bar(
                     .text_size(px(12. * theme.scale))
                     .text_color(theme.muted_foreground)
                     .whitespace_nowrap()
-                    .child("Customise"),
+                    .child(tr(MsgId::ListCustomise)),
             );
         }
         right_controls = right_controls.child(pressable(cust_btn, theme, hover_wash, false));
@@ -1044,7 +1061,7 @@ pub fn render_sort_bar(
     div()
         .id("items-sort-bar")
         .debug_selector(|| "items-sort-bar".into())
-        .flex()
+        .flex_row_dir(theme.dir)
         .flex_wrap()
         .flex_none()
         .w_full()
@@ -1079,21 +1096,23 @@ pub fn render_duplicates_banner(
         .max(st.duplicate_count.max(0) as usize);
 
     let title_text = if st.duplicates_loading {
-        "Scanning for duplicate sets…".to_owned()
+        tr(MsgId::ListDupScanning)
+    } else if set_count == 0 {
+        tr(MsgId::ListDupNoneFound)
     } else {
-        match set_count {
-            0 => "No duplicate sets found".to_owned(),
-            1 => "1 duplicate set found".to_owned(),
-            n => format!("{} duplicate sets found", format_number(n as i64)),
-        }
+        zn_ui_theme::tp(
+            MsgId::ListDupSetsFound,
+            set_count as i64,
+            &[("count", zn_i18n::Arg::Int(set_count as i64))],
+        )
     };
 
     let hint_text = if st.duplicates_loading {
-        "Checking titles, DOIs, and authors across your library."
+        tr(MsgId::ListDupScanningDesc)
     } else if set_count == 0 {
-        "Your library currently has no matching duplicate records."
+        tr(MsgId::ListDupNoneDesc)
     } else {
-        "Choose a master item to keep and merge attachments, notes, and tags into one record."
+        tr(MsgId::ListDupChooseDesc)
     };
 
     let state_merge = state.clone();
@@ -1181,7 +1200,7 @@ pub fn render_duplicates_banner(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.primary_foreground)
                         .whitespace_nowrap()
-                        .child("Merge duplicates…"),
+                        .child(tr(MsgId::ListMergeDuplicates)),
                 ),
             theme,
             primary_hover,
@@ -1227,20 +1246,23 @@ pub fn tag_filter_bar_inner_width(pane_width: f32) -> f32 {
 /// Estimated width of the leading `[tag icon] Tagged` label.
 pub fn tag_filter_leading_width(scale: f32) -> f32 {
     let font_size = 12.0 * scale;
-    13.0 + 5.0 + estimated_label_width("Tagged", font_size)
+    13.0 + 5.0 + estimated_label_width(zn_ui_theme::tr(zn_i18n::MsgId::ListTagged).as_ref(), font_size)
 }
 
 /// Estimated width of the trailing `Clear` button.
 pub fn tag_filter_clear_width(scale: f32) -> f32 {
     let font_size = 11.5 * scale;
-    14.0 + estimated_label_width("Clear", font_size)
+    14.0 + estimated_label_width(zn_ui_theme::tr(zn_i18n::MsgId::ListClear).as_ref(), font_size)
 }
 
 /// Estimated width of the `+N more` collapse chip.
 pub fn tag_filter_more_width(hidden: usize, scale: f32) -> f32 {
     let font_size = 11.5 * scale;
-    let label = format!("+{hidden} more");
-    18.0 + estimated_label_width(&label, font_size)
+    let label = zn_ui_theme::tf(
+        zn_i18n::MsgId::ListToolbarPlusMore,
+        &[("count", zn_i18n::Arg::Int(hidden as i64))],
+    );
+    18.0 + estimated_label_width(label.as_ref(), font_size)
 }
 
 /// Horizontal chrome (border, padding, optional colour dot, remove button, gaps) inside a tag
@@ -1427,7 +1449,7 @@ pub fn render_tag_filter_bar(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.muted_foreground)
                         .whitespace_nowrap()
-                        .child("Tagged"),
+                        .child(tr(MsgId::ListTagged)),
                 ),
         );
 
@@ -1514,7 +1536,11 @@ pub fn render_tag_filter_bar(
             .iter()
             .map(|(name, _)| *name)
             .collect();
-        let more_tip = format!("Show in Tags pane: {}", hidden_names.join(", "));
+        let joined = hidden_names.join(", ");
+        let more_tip = zn_ui_theme::tf(
+            MsgId::ListShowInTagsPane,
+            &[("tags", zn_i18n::Arg::Text(&joined))],
+        );
         let more_hover_bg = with_alpha(theme.primary, 0.14);
         row = row.child(
             div()
@@ -1544,7 +1570,10 @@ pub fn render_tag_filter_bar(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.primary_deep)
                         .whitespace_nowrap()
-                        .child(format!("+{} more", fit.hidden)),
+                        .child(zn_ui_theme::tf(
+                            MsgId::ListPlusMore,
+                            &[("count", zn_i18n::Arg::Int(fit.hidden as i64))],
+                        )),
                 ),
         );
     }
@@ -1573,7 +1602,7 @@ pub fn render_tag_filter_bar(
                     .text_size(px(chip_font))
                     .font_weight(FontWeight::MEDIUM)
                     .whitespace_nowrap()
-                    .child("Clear"),
+                    .child(zn_ui_theme::tr(zn_i18n::MsgId::CommonClear)),
             ),
     );
 
@@ -1989,7 +2018,7 @@ fn render_storage_quota_banner(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(fg)
                         .whitespace_nowrap()
-                        .child("Manage Storage"),
+                        .child(tr(MsgId::ListManageStorage)),
                 ),
         )
         .child(
@@ -2003,7 +2032,7 @@ fn render_storage_quota_banner(
                 .justify_center()
                 .rounded(px(theme.radius_sm))
                 .cursor_pointer()
-                .tooltip(tag_tooltip("Dismiss"))
+                .tooltip(tag_tooltip(tr(MsgId::ListDismiss)))
                 .hover(move |s| s.bg(btn_hover))
                 .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
                     state_dismiss.update(cx, |st, cx| st.dismiss_storage_quota_banner(cx));
@@ -2135,7 +2164,7 @@ fn render_structured_query_bar(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.muted_foreground)
                         .whitespace_nowrap()
-                        .child("Structured Query"),
+                        .child(tr(MsgId::ListStructuredQuery)),
                 ),
         )
         .child(tokens_row)
@@ -2167,7 +2196,7 @@ fn render_structured_query_bar(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.primary_deep)
                         .whitespace_nowrap()
-                        .child("Open in Advanced Search"),
+                        .child(tr(MsgId::ListOpenInAdvancedSearch)),
                 ),
         )
         .into_any_element()
@@ -2271,13 +2300,14 @@ pub fn render_search_filter_bar(
     // 1. Quick search scope + query chip
     if has_quick {
         has_prev_group = true;
-        let qmode_chip_label = match qmode {
-            QuickSearchMode::Semantic => "Semantic & Hybrid",
-            other => other.label(),
-        };
+        let qmode_chip_label = localized_qmode_label(qmode);
         let summary = format!("{qmode_chip_label}: \"{quick_query}\"");
-        let tip = format!(
-            "Searching in {qmode_chip_label} for \"{quick_query}\" — click to change scope"
+        let tip = zn_ui_theme::tf(
+            MsgId::ListSearchingInTooltip,
+            &[
+                ("mode", zn_i18n::Arg::Text(&qmode_chip_label)),
+                ("query", zn_i18n::Arg::Text(&quick_query)),
+            ],
         );
         let state_scope = this.state.clone();
         let state_rm = this.state.clone();
@@ -2309,7 +2339,7 @@ pub fn render_search_filter_bar(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.muted_foreground)
                         .whitespace_nowrap()
-                        .child("Search"),
+                        .child(tr(MsgId::CommonSearch)),
                 ),
         );
 
@@ -2393,21 +2423,21 @@ pub fn render_search_filter_bar(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.muted_foreground)
                         .whitespace_nowrap()
-                        .child("Advanced"),
+                        .child(tr(MsgId::ListAdvanced)),
                 ),
         );
 
         if adv.conditions.len() > 1 {
             let state_mode = this.state.clone();
             let mode_label = if adv.match_all {
-                "Match all"
+                tr(MsgId::ListMatchAll)
             } else {
-                "Match any"
+                tr(MsgId::ListMatchAny)
             };
             let mode_tip = if adv.match_all {
-                "Matching all conditions — click to match any"
+                tr(MsgId::ListMatchingAllTip)
             } else {
-                "Matching any condition — click to match all"
+                tr(MsgId::ListMatchingAnyTip)
             };
             row = row.child(
                 div()
@@ -2441,7 +2471,10 @@ pub fn render_search_filter_bar(
 
         for (idx, cond) in adv.conditions.iter().enumerate() {
             let summary = saved_search_full::format_condition_summary(cond, &collections);
-            let tip = format!("{summary} — click to edit");
+            let tip = zn_ui_theme::tf(
+                MsgId::ListClickToEditTip,
+                &[("summary", zn_i18n::Arg::Text(&summary))],
+            );
             let state_edit = this.state.clone();
             let state_rm = this.state.clone();
 
@@ -2583,7 +2616,7 @@ pub fn render_search_filter_bar(
                         .text_size(px(chip_font))
                         .font_weight(FontWeight::MEDIUM)
                         .whitespace_nowrap()
-                        .child("Edit"),
+                        .child(tr(MsgId::CommonEdit)),
                 ),
         );
 
@@ -2611,7 +2644,7 @@ pub fn render_search_filter_bar(
                         .text_size(px(chip_font))
                         .font_weight(FontWeight::MEDIUM)
                         .whitespace_nowrap()
-                        .child("Save…"),
+                        .child(tr(MsgId::ListSaveEllipsis)),
                 ),
         );
     } else if has_adv_tree {
@@ -2636,7 +2669,7 @@ pub fn render_search_filter_bar(
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.muted_foreground)
                             .whitespace_nowrap()
-                            .child("Advanced"),
+                            .child(tr(MsgId::ListAdvanced)),
                     ),
             )
             .child(
@@ -2665,7 +2698,7 @@ pub fn render_search_filter_bar(
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.primary_deep)
                             .whitespace_nowrap()
-                            .child("Nested conditions"),
+                            .child(tr(MsgId::ListNestedConditions)),
                     ),
             );
     }
@@ -2702,9 +2735,9 @@ pub fn render_search_filter_bar(
 
         if def.conditions.len() > 1 {
             let mode_label = if def.match_all {
-                "Match all"
+                tr(MsgId::ListMatchAll)
             } else {
-                "Match any"
+                tr(MsgId::ListMatchAny)
             };
             row = row.child(
                 div()
@@ -2730,7 +2763,10 @@ pub fn render_search_filter_bar(
 
         for (idx, cond) in def.conditions.iter().enumerate() {
             let summary = saved_search_full::format_condition_summary(cond, &collections);
-            let tip = format!("{summary} — click to edit saved search");
+            let tip = zn_ui_theme::tf(
+                MsgId::ListClickToEditSavedSearchTip,
+                &[("summary", zn_i18n::Arg::Text(&summary))],
+            );
             let state_edit = this.state.clone();
             let key_c = ss_key.clone();
             row = row.child(
@@ -2834,7 +2870,7 @@ pub fn render_search_filter_bar(
                         .text_size(px(chip_font))
                         .font_weight(FontWeight::MEDIUM)
                         .whitespace_nowrap()
-                        .child("Edit"),
+                        .child(tr(MsgId::CommonEdit)),
                 ),
         );
     }
@@ -2864,7 +2900,7 @@ pub fn render_search_filter_bar(
                         .text_size(px(chip_font))
                         .font_weight(FontWeight::MEDIUM)
                         .whitespace_nowrap()
-                        .child("Clear"),
+                        .child(tr(MsgId::ListClear)),
                 ),
         );
     }

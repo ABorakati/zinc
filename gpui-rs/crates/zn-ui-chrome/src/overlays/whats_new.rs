@@ -40,7 +40,7 @@ fn release_version_label(
         if !installed_matches_named_release && let Some(ver) = installed {
             return format!("v{ver}");
         }
-        return "Upcoming".to_owned();
+        return zn_ui_theme::tr(zn_i18n::MsgId::ChromeWhatsNewUpcoming).to_string();
     }
     if entry.version.starts_with(['v', 'V']) {
         entry.version.clone()
@@ -314,7 +314,7 @@ impl OverlayHostView {
                                     .text_size(px(16. * theme.scale))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.popover_foreground)
-                                    .child("What's New in Zinc"),
+                                    .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeWhatsNewTitle)),
                             )
                             .child(meta_row),
                     ),
@@ -440,15 +440,19 @@ impl OverlayHostView {
                                     .min_w_0()
                                     .text_size(px(12. * theme.scale))
                                     .text_color(theme.foreground)
-                                    .child(SharedString::from(format!(
-                                        "Release notes for v{ver} aren't bundled in this build."
-                                    ))),
+                                    .child(zn_ui_theme::tf(
+                                        zn_i18n::MsgId::ChromeWhatsNewNotBundled,
+                                        &[("ver", zn_i18n::Arg::Ltr(&ver))],
+                                    )),
                             ),
                     )
                     .child(
                         button(
                             "whats-new-tag-release-btn",
-                            format!("View v{ver} notes"),
+                            zn_ui_theme::tf(
+                                zn_i18n::MsgId::ChromeWhatsNewViewNotes,
+                                &[("ver", zn_i18n::Arg::Ltr(&ver))],
+                            ),
                             Some("external-link"),
                             ButtonVariant::Outline,
                             26.,
@@ -471,7 +475,7 @@ impl OverlayHostView {
                     .py(px(20.))
                     .text_size(px(12.5 * theme.scale))
                     .text_color(theme.muted_foreground)
-                    .child("Release notes are available on the Zinc Releases page."),
+                    .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeWhatsNewReleasesHint)),
             );
         }
 
@@ -498,7 +502,7 @@ impl OverlayHostView {
             .child(
                 button(
                     "whats-new-releases-btn",
-                    "All Releases",
+                    zn_ui_theme::tr(zn_i18n::MsgId::ChromeAllReleasesBtn),
                     Some("external-link"),
                     ButtonVariant::Outline,
                     30.,
@@ -512,7 +516,7 @@ impl OverlayHostView {
             .child(
                 button(
                     "whats-new-got-it-btn",
-                    "Got it",
+                    zn_ui_theme::tr(zn_i18n::MsgId::ChromeGotItBtn),
                     None,
                     ButtonVariant::Primary,
                     30.,

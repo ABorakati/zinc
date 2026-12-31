@@ -61,7 +61,7 @@ impl InstitutionField {
             .institution
             .clone()
             .unwrap_or_else(|| InstitutionSettings {
-                name: "Custom library setup".to_owned(),
+                name: zn_ui_theme::tr(zn_i18n::MsgId::SettingsFulltextCustomLibrarySetup).to_string(),
                 ..InstitutionSettings::default()
             });
 
@@ -75,7 +75,8 @@ impl InstitutionField {
         }
         *slot = value;
         if next.name.trim().is_empty() {
-            next.name = "Custom library setup".to_owned();
+            next.name =
+                zn_ui_theme::tr(zn_i18n::MsgId::SettingsFulltextCustomLibrarySetup).to_string();
         }
 
         let all_empty = next
@@ -209,10 +210,11 @@ impl FullTextSection {
     pub(crate) fn new(state: Entity<AppState>, cx: &mut Context<SettingsView>) -> Self {
         let mut settings = state.read(cx).fulltext_settings.clone();
         let mut subscriptions = Vec::new();
+        let paste_key_ph = zn_ui_theme::tr(zn_i18n::MsgId::SettingsFulltextPasteApiKey);
         let inputs = [
-            (Field::Email, "you@example.org"),
-            (Field::SemanticScholarKey, "Paste an API key"),
-            (Field::CoreKey, "Paste an API key"),
+            (Field::Email, gpui::SharedString::new_static("you@example.org")),
+            (Field::SemanticScholarKey, paste_key_ph.clone()),
+            (Field::CoreKey, paste_key_ph),
         ]
         .map(|(field, placeholder)| {
             let value = field.value(&mut settings).clone();
@@ -237,8 +239,7 @@ impl FullTextSection {
         });
 
         let institution_query = cx.new(|cx| {
-            ZnTextInput::new(
-                "Search universities and libraries (e.g. Oxford, MIT, Cambridge)…",
+            ZnTextInput::new(zn_ui_theme::tr(zn_i18n::MsgId::SettingsSearchUniversitiesPh),
                 cx,
             )
             .with_bordered()
@@ -279,7 +280,7 @@ impl FullTextSection {
 
         let initial_inst = settings.institution.as_ref();
         let make_inst_input = |field: InstitutionField,
-                               placeholder: &'static str,
+                               placeholder: gpui::SharedString,
                                initial: String,
                                subscriptions: &mut Vec<Subscription>,
                                cx: &mut Context<SettingsView>| {
@@ -305,7 +306,7 @@ impl FullTextSection {
 
         let openathens_input = make_inst_input(
             InstitutionField::OpenAthensDomain,
-            "e.g. university.edu",
+            zn_ui_theme::tr(zn_i18n::MsgId::SettingsFulltextDomainPlaceholder),
             initial_inst
                 .and_then(|i| i.openathens_domain.clone())
                 .unwrap_or_default(),
@@ -314,7 +315,7 @@ impl FullTextSection {
         );
         let shibboleth_input = make_inst_input(
             InstitutionField::ShibbolethEntityId,
-            "e.g. https://idp.example.edu/idp/shibboleth",
+            gpui::SharedString::new_static("e.g. https://idp.example.edu/idp/shibboleth"),
             initial_inst
                 .and_then(|i| i.shibboleth_entity_id.clone())
                 .unwrap_or_default(),
@@ -323,7 +324,7 @@ impl FullTextSection {
         );
         let proxy_prefix_input = make_inst_input(
             InstitutionField::ProxyPrefix,
-            "e.g. https://login.ezproxy.example.edu/login?url=",
+            gpui::SharedString::new_static("e.g. https://login.ezproxy.example.edu/login?url="),
             initial_inst
                 .and_then(|i| i.proxy_prefix.clone())
                 .unwrap_or_default(),
@@ -385,7 +386,7 @@ impl FullTextSection {
                     .gap(px(8.))
                     .child(div().flex_1().min_w_0().child(input.clone()))
                     .child(
-                        button(id, "Save", Some("save"), ButtonVariant::Outline, 28., theme)
+                        button(id, zn_ui_theme::tr(zn_i18n::MsgId::CommonSave).as_ref(), Some("save"), ButtonVariant::Outline, 28., theme)
                             .on_click(move |_, _, cx| {
                                 let draft = input_for_click.read(cx).text().to_owned();
                                 state.update(cx, |s, cx| field.save(s, &draft, cx));
@@ -394,8 +395,8 @@ impl FullTextSection {
             }
         };
         setting_row_block(
-            meta.label,
-            meta.description,
+            crate::sections::localized_setting_label(meta).as_ref(),
+            crate::sections::localized_setting_description(meta).as_deref(),
             last,
             control.into_any_element(),
             theme,
@@ -414,48 +415,54 @@ impl FullTextSection {
             )
         };
 
-        let mut badges: Vec<(&'static str, BadgeTone)> = Vec::new();
+        let mut badges: Vec<(gpui::SharedString, BadgeTone)> = Vec::new();
         let status_title = if let Some(ref inst) = configured {
             if inst
                 .openathens_domain
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty())
             {
-                badges.push(("OpenAthens", BadgeTone::Primary));
+                badges.push((gpui::SharedString::new_static("OpenAthens"), BadgeTone::Primary));
             }
             if inst
                 .shibboleth_entity_id
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty())
             {
-                badges.push(("Shibboleth", BadgeTone::Primary));
+                badges.push((gpui::SharedString::new_static("Shibboleth"), BadgeTone::Primary));
             }
             if inst
                 .proxy_prefix
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty())
             {
-                badges.push(("EZproxy", BadgeTone::Primary));
+                badges.push((gpui::SharedString::new_static("EZproxy"), BadgeTone::Primary));
             }
             if has_browser_proxy {
-                badges.push(("Browser proxy", BadgeTone::Muted));
+                badges.push((
+                    zn_ui_theme::tr(zn_i18n::MsgId::SettingsFulltextBrowserProxy),
+                    BadgeTone::Muted,
+                ));
             }
             if inst.name.trim().is_empty() {
-                "Custom library setup".to_owned()
+                zn_ui_theme::tr(zn_i18n::MsgId::SettingsFulltextCustomLibrarySetup)
             } else {
-                inst.name.clone()
+                gpui::SharedString::from(inst.name.clone())
             }
         } else if has_browser_proxy {
-            badges.push(("Browser proxy", BadgeTone::Primary));
-            "Library proxy rules active".to_owned()
+            badges.push((
+                zn_ui_theme::tr(zn_i18n::MsgId::SettingsFulltextBrowserProxy),
+                BadgeTone::Primary,
+            ));
+            zn_ui_theme::tr(zn_i18n::MsgId::SettingsFulltextProxyRulesActive)
         } else if let Some(ref inst) = raw_institution {
             if inst.name.trim().is_empty() {
-                "Custom library setup".to_owned()
+                zn_ui_theme::tr(zn_i18n::MsgId::SettingsFulltextCustomLibrarySetup)
             } else {
-                inst.name.clone()
+                gpui::SharedString::from(inst.name.clone())
             }
         } else {
-            "No institution selected".to_owned()
+            zn_ui_theme::tr(zn_i18n::MsgId::SettingsFulltextNoInstitution)
         };
 
         let mut info_col = div().flex().flex_col().gap(px(4.)).min_w_0().child(
@@ -491,7 +498,7 @@ impl FullTextSection {
             actions = actions.child(
                 button(
                     "fulltext-institution-signin",
-                    "Sign in to library…",
+                    zn_ui_theme::tr(zn_i18n::MsgId::SettingsSignInToLibrary),
                     Some("globe"),
                     ButtonVariant::Primary,
                     28.,
@@ -505,7 +512,7 @@ impl FullTextSection {
             actions = actions.child(
                 button(
                     "fulltext-institution-signin",
-                    "Sign in to library…",
+                    zn_ui_theme::tr(zn_i18n::MsgId::SettingsSignInToLibrary),
                     Some("globe"),
                     ButtonVariant::Outline,
                     28.,
@@ -519,7 +526,7 @@ impl FullTextSection {
             actions = actions.child(
                 button(
                     "fulltext-institution-clear",
-                    "Clear",
+                    zn_ui_theme::tr(zn_i18n::MsgId::CommonClear),
                     Some("x"),
                     ButtonVariant::Outline,
                     28.,
@@ -573,7 +580,7 @@ impl FullTextSection {
                 div()
                     .text_size(px(11.5 * theme.scale))
                     .text_color(theme.muted_foreground)
-                    .child("Select an institution or enter a domain or proxy below to sign in."),
+                    .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsFulltextSelectInstitution)),
             );
         }
 
@@ -599,13 +606,13 @@ impl FullTextSection {
                         .text_size(px(12.5 * theme.scale))
                         .text_color(theme.muted_foreground)
                         .whitespace_nowrap()
-                        .child("Searching…"),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsSearchingEllipsis)),
                 )
                 .into_any_element()
         } else {
             let btn = button(
                 "fulltext-institution-search-online",
-                "Search online",
+                zn_ui_theme::tr(zn_i18n::MsgId::SettingsSearchOnline),
                 Some("search"),
                 ButtonVariant::Outline,
                 28.,
@@ -654,9 +661,9 @@ impl FullTextSection {
                 }
                 let hit_for_click = hit.clone();
                 let source_label = if hit.source == "preset" {
-                    "Built-in"
+                    zn_ui_theme::tr(zn_i18n::MsgId::SettingsFulltextBuiltIn)
                 } else {
-                    "Federation"
+                    zn_ui_theme::tr(zn_i18n::MsgId::SettingsFulltextFederation)
                 };
                 let mut pills = div()
                     .flex()
@@ -704,15 +711,17 @@ impl FullTextSection {
             }
 
             if self.search_hits.len() > MAX_VISIBLE_HITS {
+                let shown_s = MAX_VISIBLE_HITS.to_string();
+                let total_s = self.search_hits.len().to_string();
                 list = list.child(divider(theme)).child(
                     div()
                         .px(px(10.))
                         .py(px(6.))
                         .text_size(px(11.5 * theme.scale))
                         .text_color(theme.muted_foreground)
-                        .child(format!(
-                            "Showing {MAX_VISIBLE_HITS} of {} matches. Keep typing to narrow results.",
-                            self.search_hits.len()
+                        .child(zn_ui_theme::tr_args(
+                            zn_i18n::MsgId::SettingsFulltextShowingMatches,
+                            &[("shown", shown_s.as_str()), ("total", total_s.as_str())],
                         )),
                 );
             }
@@ -728,13 +737,13 @@ impl FullTextSection {
                     .text_size(px(12. * theme.scale))
                     .text_color(theme.muted_foreground)
                     .child(spinner(13., theme.muted_foreground))
-                    .child("Searching the global library directory…"),
+                    .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsFulltextSearchingDir)),
             );
         } else if !query_trimmed.is_empty() {
             let empty_msg = if self.last_online_query.as_deref() == Some(query_trimmed.as_str()) {
-                "No matching institutions found. You can enter your OpenAthens, Shibboleth, or EZproxy details below."
+                zn_ui_theme::tr(zn_i18n::MsgId::SettingsFulltextNoMatchingInstitutions)
             } else {
-                "No built-in matches. Click \"Search online\" to search the global library directory."
+                zn_ui_theme::tr(zn_i18n::MsgId::SettingsFulltextNoBuiltinMatches)
             };
             container = container.child(
                 div()
@@ -762,7 +771,7 @@ impl FullTextSection {
             .gap(px(8.))
             .child(div().flex_1().min_w_0().child(input.clone()))
             .child(
-                button(id, "Save", Some("save"), ButtonVariant::Outline, 28., theme).on_click(
+                button(id, zn_ui_theme::tr(zn_i18n::MsgId::CommonSave).as_ref(), Some("save"), ButtonVariant::Outline, 28., theme).on_click(
                     move |_, _, cx| {
                         let draft = input_for_click.read(cx).text().to_owned();
                         state.update(cx, |s, cx| field.save(s, &draft, cx));
@@ -785,12 +794,15 @@ impl FullTextSection {
                 0
             }
         };
-        let hint = if active_rules == 1 {
-            "1 browser-detected proxy rule active in General > Proxies.".to_owned()
-        } else if active_rules > 1 {
-            format!("{active_rules} browser-detected proxy rules active in General > Proxies.")
+        let hint = if active_rules > 0 {
+            let n_s = active_rules.to_string();
+            zn_ui_theme::tr_plural(
+                zn_i18n::MsgId::SettingsFulltextProxyRulesCount,
+                active_rules as u64,
+                &[("n", n_s.as_str())],
+            )
         } else {
-            "Browser-detected library proxies are managed in General > Proxies.".to_owned()
+            zn_ui_theme::tr(zn_i18n::MsgId::SettingsFulltextProxyManagedHint)
         };
 
         div()
@@ -820,7 +832,7 @@ impl FullTextSection {
                     .child(
                         button(
                             "fulltext-manage-proxies",
-                            "Manage browser-detected proxies…",
+                            zn_ui_theme::tr(zn_i18n::MsgId::SettingsManageBrowserProxies),
                             Some("arrow-right"),
                             ButtonVariant::Ghost,
                             26.,
@@ -877,9 +889,9 @@ impl FullTextSection {
         theme: &ThemeTokens,
     ) -> impl IntoElement {
         let (label, id) = if offset < 0 {
-            ("Up", 1usize)
+            (zn_ui_theme::tr(zn_i18n::MsgId::SettingsBtnUp), 1usize)
         } else {
-            ("Down", 2usize)
+            (zn_ui_theme::tr(zn_i18n::MsgId::SettingsBtnDown), 2usize)
         };
         let state = self.state.clone();
         button(

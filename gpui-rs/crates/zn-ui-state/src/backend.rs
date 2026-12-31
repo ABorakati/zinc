@@ -532,6 +532,8 @@ pub struct AppState {
     // Settings state
     pub settings_section: String,
     pub settings_query: String,
+    /// User UI language preference (`None` = follow OS language; `Some("zh-Hans")` etc.).
+    pub ui_locale: Option<String>,
     pub theme_mode: ThemeMode,
     pub color_scheme: ColorSchemeId,
     pub custom_accent: String,
@@ -1123,8 +1125,8 @@ impl AppState {
         let attachments_base_dir = linked_files_base_dir(path);
         let restored = if zn_db::library_copies::restore_is_asked(path) {
             on_progress(StartupUpgradeProgress {
-                phase: "Going back to your backup…".to_owned(),
-                detail: Some("The library you replace is kept".to_owned()),
+                phase: zn_i18n::t(zn_i18n::MsgId::StateUpgradeGoingBack).to_string(),
+                detail: Some(zn_i18n::t(zn_i18n::MsgId::StateUpgradeReplaceKept).to_string()),
                 fraction: None,
             });
             zn_db::library_copies::restore_if_asked(path).transpose()
@@ -1138,8 +1140,8 @@ impl AppState {
                 TraceSpan::start("db_backup_open", "").with_slow_warn(Duration::from_millis(50));
             if library_backup::needs_backup(path) {
                 on_progress(StartupUpgradeProgress {
-                    phase: "Backing up your library…".to_owned(),
-                    detail: Some("Creating a safety copy before opening".to_owned()),
+                    phase: zn_i18n::t(zn_i18n::MsgId::StateUpgradeBackingUp).to_string(),
+                    detail: Some(zn_i18n::t(zn_i18n::MsgId::StateUpgradeSafetyCopy).to_string()),
                     fraction: None,
                 });
             }
@@ -1151,10 +1153,17 @@ impl AppState {
             RusqliteBackend::open_library_with_progress(path, &mut |mp| {
                 let progress = match mp {
                     zn_db::migrations::MigrationProgress::BackingUp { from, to } => {
+                        let from_s = from.to_string();
+                        let to_s = to.to_string();
                         StartupUpgradeProgress {
-                            phase: "Backing up your library before upgrade…".to_owned(),
-                            detail: Some(format!(
-                                "Saving a safety copy before updating from version {from} to {to}"
+                            phase: zn_i18n::t(zn_i18n::MsgId::StateUpgradeBackingUpUpgrade)
+                                .to_string(),
+                            detail: Some(zn_i18n::tf(
+                                zn_i18n::MsgId::StateUpgradeSafetyCopyVer,
+                                &[
+                                    ("from", zn_i18n::Arg::Ltr(&from_s)),
+                                    ("to", zn_i18n::Arg::Ltr(&to_s)),
+                                ],
                             )),
                             fraction: None,
                         }
@@ -1167,42 +1176,55 @@ impl AppState {
                     } => {
                         if current == 9 && rows_total > 0 {
                             let frac = (rows_done as f32 / rows_total as f32).clamp(0.0, 1.0);
+                            let done_s = zn_ui_theme::format_number(rows_done as i64);
+                            let total_s = zn_ui_theme::format_number(rows_total as i64);
                             StartupUpgradeProgress {
-                                phase: format!(
-                                    "Updating the search index… ({} / {})",
-                                    zn_ui_theme::format_number(rows_done as i64),
-                                    zn_ui_theme::format_number(rows_total as i64)
+                                phase: zn_i18n::tf(
+                                    zn_i18n::MsgId::StateUpgradeSearchIndexProgress,
+                                    &[
+                                        ("done", zn_i18n::Arg::Text(&done_s)),
+                                        ("total", zn_i18n::Arg::Text(&total_s)),
+                                    ],
                                 ),
                                 detail: Some(
-                                    "Improving full-text search for your library".to_owned(),
+                                    zn_i18n::t(zn_i18n::MsgId::StateUpgradeSearchIndexDetail)
+                                        .to_string(),
                                 ),
                                 fraction: Some(frac),
                             }
                         } else if current == 9 {
                             StartupUpgradeProgress {
-                                phase: "Updating the search index…".to_owned(),
+                                phase: zn_i18n::t(zn_i18n::MsgId::StateUpgradeSearchIndex)
+                                    .to_string(),
                                 detail: Some(
-                                    "Improving full-text search for your library".to_owned(),
+                                    zn_i18n::t(zn_i18n::MsgId::StateUpgradeSearchIndexDetail)
+                                        .to_string(),
                                 ),
                                 fraction: None,
                             }
                         } else {
+                            let cur_s = current.to_string();
                             StartupUpgradeProgress {
-                                phase: "Updating your library…".to_owned(),
-                                detail: Some(format!("Applying update step {current}")),
+                                phase: zn_i18n::t(zn_i18n::MsgId::StateUpgradeUpdating).to_string(),
+                                detail: Some(zn_i18n::tf(
+                                    zn_i18n::MsgId::StateUpgradeStep,
+                                    &[("current", zn_i18n::Arg::Ltr(&cur_s))],
+                                )),
                                 fraction: None,
                             }
                         }
                     }
                     zn_db::migrations::MigrationProgress::CheckingIntegrity => {
                         StartupUpgradeProgress {
-                            phase: "Checking library integrity…".to_owned(),
-                            detail: Some("Verifying your library after update".to_owned()),
+                            phase: zn_i18n::t(zn_i18n::MsgId::StateUpgradeIntegrity).to_string(),
+                            detail: Some(
+                                zn_i18n::t(zn_i18n::MsgId::StateUpgradeVerifying).to_string(),
+                            ),
                             fraction: Some(0.98),
                         }
                     }
                     zn_db::migrations::MigrationProgress::Done => StartupUpgradeProgress {
-                        phase: "Opening your library…".to_owned(),
+                        phase: zn_i18n::t(zn_i18n::MsgId::StateUpgradeOpening).to_string(),
                         detail: None,
                         fraction: Some(1.0),
                     },
@@ -1211,7 +1233,7 @@ impl AppState {
             })?
         };
         on_progress(StartupUpgradeProgress {
-            phase: "Opening your library…".to_owned(),
+            phase: zn_i18n::t(zn_i18n::MsgId::StateUpgradeOpening).to_string(),
             detail: None,
             fraction: Some(1.0),
         });
@@ -1799,6 +1821,7 @@ impl AppState {
             pending_attachment_jump: None,
             settings_section: "appearance".into(),
             settings_query: String::new(),
+            ui_locale: prefs.ui_locale,
             theme_mode: prefs.theme_mode,
             color_scheme: prefs.color_scheme,
             custom_accent: prefs.custom_accent,
@@ -2050,8 +2073,11 @@ impl AppState {
                     state.service_status.zotero_username = Some(account.username.clone());
                 }
                 if matches!(state.sync_status, SyncState::Idle) {
-                    state.sync_status =
-                        SyncState::Synced(format!("Connected as {}", account.account_label()));
+                    let acct = account.account_label();
+                    state.sync_status = SyncState::Synced(zn_i18n::tf(
+                        zn_i18n::MsgId::StateSyncConnectedAs,
+                        &[("label", zn_i18n::Arg::Text(&acct))],
+                    ));
                 }
             }
         }
@@ -2263,6 +2289,73 @@ impl AppState {
         cx.notify();
     }
 
+    /// Change the active UI language at runtime without restarting.
+    ///
+    /// Pass `None` to clear the saved choice (defaulting to English), `Some("system")` to follow
+    /// the operating system's language list, or `Some(tag)` for an explicit language.
+    pub fn set_ui_locale(&mut self, locale: Option<String>, cx: &mut Context<Self>) {
+        let normalized = locale
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                if s.eq_ignore_ascii_case(zn_i18n::SYSTEM_LOCALE_PREF) {
+                    zn_i18n::SYSTEM_LOCALE_PREF.to_owned()
+                } else {
+                    s.to_owned()
+                }
+            });
+        self.ui_locale = normalized.clone();
+        let active = if normalized.as_deref() == Some(zn_i18n::SYSTEM_LOCALE_PREF) {
+            zn_i18n::init_from_os(Some(zn_i18n::SYSTEM_LOCALE_PREF))
+        } else {
+            zn_i18n::set_locale_preference(normalized.as_deref())
+        };
+        if let Ok(ph) = self.plugin_host.lock() {
+            if let Some(ctx) = ph.host_context() {
+                ctx.set_locale(active.locale.clone());
+            }
+        }
+        self.apply_theme(cx);
+    }
+
+    /// Initialise the UI language from installed language packs and the saved preference
+    /// (`None` stays in English; `Some("system")` follows the OS/browser preferred language list;
+    /// `Some(tag)` activates that explicit language). Called by the real desktop and web entry
+    /// points at startup (never by headless unit/UI tests, keeping tests independent of the host
+    /// OS language).
+    pub fn init_ui_locale_from_os(&mut self, cx: &mut Context<Self>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // When background plugin discovery has not completed yet (deferred startup), load
+            // only language packs explicitly enabled in `state.json` using the plugin host's
+            // single activation rule so the first frame uses the right language with no flash.
+            let host_has_plugins_dir = self
+                .plugin_host
+                .lock()
+                .ok()
+                .is_some_and(|ph| ph.plugins_dir().is_some());
+            if !host_has_plugins_dir {
+                if let Some(dir) = zn_wasm_runtime::plugins::default_user_plugins_dir() {
+                    if dir.is_dir() {
+                        let _ = zn_wasm_runtime::plugins::load_enabled_language_packs_from_dir(
+                            &dir,
+                        );
+                    }
+                }
+            }
+        }
+        let active = zn_i18n::init_from_os(self.ui_locale.as_deref());
+        if let Ok(ph) = self.plugin_host.lock() {
+            if let Some(ctx) = ph.host_context() {
+                ctx.set_locale(active.locale.clone());
+            }
+        }
+        let tokens = self.build_theme_tokens();
+        set_theme(tokens, cx);
+        cx.notify();
+    }
+
     /// Exports the current Light and Dark theme tokens plus appearance settings as pretty JSON.
     pub fn export_current_theme_json(&self) -> String {
         let appearance = self.theme_appearance();
@@ -2450,8 +2543,8 @@ impl AppState {
                             st.prewarm_citations();
                             st.refresh_cite_preview(cx);
                             st.toast(
-                                format!("Installed citeproc-js ({})", installed.version),
-                                Some("Ready to use immediately — no restart needed.".to_owned()),
+                                zn_i18n::tf(zn_i18n::MsgId::ToastInstalledCiteprocVer, &[("version", zn_i18n::Arg::Ltr(&installed.version))]),
+                                Some(zn_i18n::t(zn_i18n::MsgId::ToastCiteprocReadyNoRestart).to_string().to_owned()),
                                 ToastKind::Success,
                                 cx,
                             );
@@ -2462,7 +2555,7 @@ impl AppState {
                             let msg = err.to_string();
                             st.citeproc_js_error = Some(msg.clone());
                             st.toast(
-                                "citeproc-js download failed",
+                                zn_i18n::t(zn_i18n::MsgId::ToastCiteprocDownloadFailed).to_string(),
                                 Some(msg),
                                 ToastKind::Error,
                                 cx,
@@ -2478,7 +2571,7 @@ impl AppState {
         {
             let _ = select_after_install;
             self.toast(
-                "Automatic citeproc-js install is available in Zinc Desktop",
+                zn_i18n::t(zn_i18n::MsgId::ToastCiteprocDesktopOnly).to_string(),
                 None,
                 ToastKind::Info,
                 cx,
@@ -2540,7 +2633,7 @@ impl AppState {
                                     "Removed user-installed citeproc_commonjs.js."
                                 };
                                 st.toast(
-                                    "Removed citeproc-js",
+                                    zn_i18n::t(zn_i18n::MsgId::ToastCiteprocRemoved).to_string(),
                                     Some(detail.to_owned()),
                                     ToastKind::Info,
                                     cx,
@@ -2551,7 +2644,7 @@ impl AppState {
                             let msg = err.to_string();
                             st.citeproc_js_error = Some(msg.clone());
                             st.toast(
-                                "Could not remove citeproc-js",
+                                zn_i18n::t(zn_i18n::MsgId::ToastCiteprocRemoveErr).to_string(),
                                 Some(msg),
                                 ToastKind::Error,
                                 cx,
@@ -2714,7 +2807,7 @@ impl AppState {
             if self.auto_download_zotero_translators {
                 if !self.translator_sync_busy {
                     self.toast(
-                        "Downloading optional Zotero translators…",
+                        zn_i18n::t(zn_i18n::MsgId::ToastTranslatorsDownloading).to_string(),
                         None,
                         ToastKind::Info,
                         cx,
@@ -2724,7 +2817,7 @@ impl AppState {
             } else if !self.translator_hint_shown {
                 self.translator_hint_shown = true;
                 self.toast(
-                    "Saved as basic webpage — enable optional Zotero translators in Settings > Plugins for richer metadata on sites like this",
+                    zn_i18n::t(zn_i18n::MsgId::ToastSavedBasicWebpageHint).to_string(),
                     None,
                     ToastKind::Info,
                     cx,
@@ -2784,7 +2877,7 @@ impl AppState {
                                 None => format!("{} web translators synced", synced.web_count),
                             };
                             st.toast(
-                                format!("Synced {} Zotero translators", synced.count),
+                                zn_i18n::tf(zn_i18n::MsgId::ToastSyncedZoteroTranslators, &[("count", zn_i18n::Arg::Int(synced.count as i64))]),
                                 Some(detail),
                                 ToastKind::Success,
                                 cx,
@@ -2793,7 +2886,7 @@ impl AppState {
                         Err(err) => {
                             let msg = err.to_string();
                             st.translator_sync_error = Some(msg.clone());
-                            st.toast("Translator sync failed", Some(msg), ToastKind::Error, cx);
+                            st.toast(zn_i18n::t(zn_i18n::MsgId::ToastTranslatorSyncFailed).to_string(), Some(msg), ToastKind::Error, cx);
                         }
                     }
                     st.sync_translator_status_bridge();
@@ -2805,7 +2898,7 @@ impl AppState {
         #[cfg(target_arch = "wasm32")]
         {
             self.toast(
-                "Zotero translator sync is only available in Zinc Desktop",
+                zn_i18n::t(zn_i18n::MsgId::ToastTranslatorSyncDesktopOnly).to_string(),
                 None,
                 ToastKind::Info,
                 cx,
@@ -2830,8 +2923,8 @@ impl AppState {
                     self.sync_translator_status_bridge();
                     if removed {
                         self.toast(
-                            "Removed synced Zotero translators",
-                            Some("URL capture now uses Zinc's built-in Rust extractor and any installed WASM plugins.".into()),
+                            zn_i18n::t(zn_i18n::MsgId::ToastTranslatorsRemoved).to_string(),
+                            Some(zn_i18n::t(zn_i18n::MsgId::ToastTranslatorsRemovedDetail).to_string().into()),
                             ToastKind::Info,
                             cx,
                         );
@@ -2842,7 +2935,7 @@ impl AppState {
                     let msg = err.to_string();
                     self.translator_sync_error = Some(msg.clone());
                     self.toast(
-                        "Could not remove translators",
+                        zn_i18n::t(zn_i18n::MsgId::ToastTranslatorsRemoveErr).to_string(),
                         Some(msg),
                         ToastKind::Error,
                         cx,
@@ -3640,8 +3733,8 @@ impl AppState {
             .map(|c| c.name.clone())
         else {
             self.toast(
-                format!("No coloured tag in slot {slot_1_to_9}"),
-                Some("Right-click a tag and choose Assign Colour to map slots 1–9.".into()),
+                zn_i18n::tf(zn_i18n::MsgId::ToastNoTagInSlot, &[("slot", zn_i18n::Arg::Int(slot_1_to_9 as i64))]),
+                Some(zn_i18n::t(zn_i18n::MsgId::ToastTagSlotAssignHint).to_string().into()),
                 ToastKind::Info,
                 cx,
             );
@@ -3688,7 +3781,7 @@ impl AppState {
                 self.reload_after_write(cx);
             }
             Err(e) => self.toast(
-                "Could not change the star",
+                zn_i18n::t(zn_i18n::MsgId::ToastStarChangeErr).to_string(),
                 Some(e.to_string()),
                 ToastKind::Error,
                 cx,
@@ -3896,7 +3989,7 @@ impl AppState {
             }
             Err(e) => {
                 self.toast(
-                    "Could not save field",
+                    zn_i18n::t(zn_i18n::MsgId::ToastSaveFieldErr).to_string(),
                     Some(e.to_string()),
                     ToastKind::Error,
                     cx,
@@ -4072,7 +4165,7 @@ impl AppState {
             .collect();
         if active.is_empty() {
             self.toast(
-                "Add at least one search condition",
+                zn_i18n::t(zn_i18n::MsgId::ToastAddSearchCondition).to_string(),
                 None,
                 ToastKind::Error,
                 cx,
@@ -4224,7 +4317,7 @@ impl AppState {
                 update_saved_search(&*self.db, key, &json!({ "name": clean }), &SystemClock)
             {
                 self.toast(
-                    "Could not rename saved search",
+                    zn_i18n::t(zn_i18n::MsgId::ToastRenameSavedSearchErr).to_string(),
                     Some(e.to_string()),
                     ToastKind::Error,
                     cx,
@@ -4246,7 +4339,7 @@ impl AppState {
         if !key.starts_with("MEM") {
             if let Err(e) = delete_saved_search(&*self.db, key) {
                 self.toast(
-                    "Could not delete saved search",
+                    zn_i18n::t(zn_i18n::MsgId::ToastDeleteSavedSearchErr).to_string(),
                     Some(e.to_string()),
                     ToastKind::Error,
                     cx,
@@ -4260,7 +4353,7 @@ impl AppState {
             self.view = LibraryView::MyLibrary;
         }
         self.reload_after_write(cx);
-        self.toast("Deleted saved search", None, ToastKind::Success, cx);
+        self.toast(zn_i18n::t(zn_i18n::MsgId::ToastDeletedSavedSearch).to_string(), None, ToastKind::Success, cx);
     }
 
     pub fn card_view_config(&self) -> CardViewConfig {
@@ -4363,7 +4456,7 @@ impl AppState {
             }
             Err(e) => {
                 self.toast(
-                    "Could not create item",
+                    zn_i18n::t(zn_i18n::MsgId::ToastCreateItemErr).to_string(),
                     Some(e.to_string()),
                     ToastKind::Error,
                     cx,
@@ -4730,9 +4823,9 @@ impl AppState {
                 };
                 self.toast(
                     if deleted {
-                        "Could not move to Trash"
+                        zn_i18n::t(zn_i18n::MsgId::ToastMoveTrashErr).to_string()
                     } else {
-                        "Could not restore from Trash"
+                        zn_i18n::t(zn_i18n::MsgId::ToastRestoreTrashErr).to_string()
                     },
                     Some(detail),
                     ToastKind::Error,
@@ -4746,11 +4839,11 @@ impl AppState {
         }
         self.toast(
             if deleted {
-                "Moved to Trash"
+                zn_i18n::t(zn_i18n::MsgId::ToastMovedToTrash).to_string()
             } else {
-                "Restored from Trash"
+                zn_i18n::t(zn_i18n::MsgId::ToastRestoredFromTrash).to_string()
             },
-            Some(format!("{} item(s)", changes.len())),
+            Some(zn_i18n::tf(zn_i18n::MsgId::ToastItemCountPlain, &[("count", zn_i18n::Arg::Int(changes.len() as i64))])),
             ToastKind::Success,
             cx,
         );
@@ -4798,7 +4891,7 @@ impl AppState {
                 self.services.acknowledge_db_self_write();
                 self.reload_after_write(cx);
             }
-            Err(e) => self.toast("Could not save tag colour", Some(e), ToastKind::Error, cx),
+            Err(e) => self.toast(zn_i18n::t(zn_i18n::MsgId::ToastSaveTagColorErr).to_string(), Some(e), ToastKind::Error, cx),
         }
     }
 
@@ -4949,7 +5042,7 @@ impl AppState {
                 true
             }
             Err(msg) => {
-                self.toast("Couldn't open this file", Some(msg), ToastKind::Error, cx);
+                self.toast(zn_i18n::t(zn_i18n::MsgId::ToastOpenFileErr).to_string(), Some(msg), ToastKind::Error, cx);
                 false
             }
         }
@@ -5144,12 +5237,12 @@ impl AppState {
                 }
                 self.services.acknowledge_db_self_write();
                 self.reload_after_write(cx);
-                self.toast(format!("Undid {label}"), None, ToastKind::Info, cx);
+                self.toast(zn_i18n::tf(zn_i18n::MsgId::ToastUndidLabel, &[("label", zn_i18n::Arg::Text(&label))]), None, ToastKind::Info, cx);
                 true
             }
             Err(err) => {
                 self.undo_stack.restore_undo(entry);
-                self.toast("Could not undo", Some(err), ToastKind::Error, cx);
+                self.toast(zn_i18n::t(zn_i18n::MsgId::ToastUndoErr).to_string(), Some(err), ToastKind::Error, cx);
                 false
             }
         }
@@ -5173,12 +5266,12 @@ impl AppState {
                 }
                 self.services.acknowledge_db_self_write();
                 self.reload_after_write(cx);
-                self.toast(format!("Redid {label}"), None, ToastKind::Info, cx);
+                self.toast(zn_i18n::tf(zn_i18n::MsgId::ToastRedidLabel, &[("label", zn_i18n::Arg::Text(&label))]), None, ToastKind::Info, cx);
                 true
             }
             Err(err) => {
                 self.undo_stack.push_redo(entry);
-                self.toast("Could not redo", Some(err), ToastKind::Error, cx);
+                self.toast(zn_i18n::t(zn_i18n::MsgId::ToastRedoErr).to_string(), Some(err), ToastKind::Error, cx);
                 false
             }
         }
@@ -5486,7 +5579,7 @@ impl AppState {
             let _ = this.update(cx, |st, cx| {
                 if let Err(err) = synced {
                     st.toast(
-                        "Could not change how Zinc starts in the background",
+                        zn_i18n::t(zn_i18n::MsgId::ToastBgStartErr).to_string(),
                         Some(format!("{err:#}")),
                         ToastKind::Error,
                         cx,
@@ -5508,7 +5601,7 @@ impl AppState {
         self.services.apply_zotero_compat_settings(settings.clone());
         if let Err(err) = zn_engine_ctl::zotero_compat::save_zotero_compat_settings(&settings) {
             self.toast(
-                "Could not save Zotero port settings",
+                zn_i18n::t(zn_i18n::MsgId::ToastZoteroPortErr).to_string(),
                 Some(err.to_string()),
                 ToastKind::Error,
                 cx,
@@ -5720,8 +5813,8 @@ impl AppState {
             self.integrations_busy = None;
             let _ = install;
             self.toast(
-                "Desktop only",
-                Some("Installing the Microsoft Word add-in requires the desktop app.".to_owned()),
+                zn_i18n::t(zn_i18n::MsgId::SettingsStatusDesktopOnly).to_string(),
+                Some(zn_i18n::t(zn_i18n::MsgId::ToastWordAddinDesktopOnly).to_string().to_owned()),
                 ToastKind::Info,
                 cx,
             );
@@ -5785,6 +5878,11 @@ impl AppState {
     /// How to load the folder from [`Self::get_browser_extension`] in Chrome or Edge.
     pub const BROWSER_EXTENSION_STEPS: &str = "In Chrome or Edge, open chrome://extensions, turn on Developer mode, choose Load unpacked and paste the folder's path. After a Zinc update, click Reload in the extension.";
 
+    /// Localized browser extension installation steps.
+    pub fn browser_extension_steps() -> gpui::SharedString {
+        zn_ui_theme::tr(zn_i18n::MsgId::StateBrowserExtensionSteps)
+    }
+
     /// Give the person the browser extension: the folder to load in the browser, its path on the
     /// clipboard, or the download page when this copy of Zinc ships no extension.
     pub fn get_browser_extension(&mut self, cx: &mut Context<Self>) {
@@ -5804,7 +5902,7 @@ impl AppState {
                     ));
                     cx.open_with_system(&folder);
                     st.toast(
-                        "Extension folder ready, path copied",
+                        zn_i18n::t(zn_i18n::MsgId::ToastExtFolderReady).to_string(),
                         Some(Self::BROWSER_EXTENSION_STEPS.to_owned()),
                         ToastKind::Success,
                         cx,
@@ -5814,7 +5912,7 @@ impl AppState {
                     cx.open_url(DOWNLOADS);
                 }
                 Err(error) => st.toast(
-                    "Could not prepare the extension folder",
+                    zn_i18n::t(zn_i18n::MsgId::ToastExtFolderErr).to_string(),
                     Some(error),
                     ToastKind::Error,
                     cx,
@@ -5837,8 +5935,8 @@ impl AppState {
             self.integrations_busy = None;
             let _ = install;
             self.toast(
-                "Desktop only",
-                Some("Installing the Browser Connector host requires the desktop app.".to_owned()),
+                zn_i18n::t(zn_i18n::MsgId::SettingsStatusDesktopOnly).to_string(),
+                Some(zn_i18n::t(zn_i18n::MsgId::ToastConnectorHostDesktopOnly).to_string().to_owned()),
                 ToastKind::Info,
                 cx,
             );
@@ -6026,7 +6124,7 @@ impl AppState {
         };
         if let Err(err) = answer_res {
             self.toast(
-                "Word processor dialog failed",
+                zn_i18n::t(zn_i18n::MsgId::ToastWordDialogFailed).to_string(),
                 Some(err),
                 ToastKind::Error,
                 cx,
@@ -6313,7 +6411,7 @@ impl AppState {
                         .cloned()
                         .unwrap_or_else(|| format!("{} item(s)", keys.len()));
                     self.toast(
-                        "Saved from Browser Connector",
+                        zn_i18n::t(zn_i18n::MsgId::ToastSavedFromConnector).to_string(),
                         Some(label),
                         ToastKind::Success,
                         cx,
@@ -6467,7 +6565,7 @@ impl AppState {
             let outside = self.services.db_changed_outside();
             self.reload_changed_library(cx);
             if outside {
-                self.toast("Library updated externally", None, ToastKind::Info, cx);
+                self.toast(zn_i18n::t(zn_i18n::MsgId::ToastLibraryUpdatedExternally).to_string(), None, ToastKind::Info, cx);
             }
         }
 
@@ -6488,7 +6586,7 @@ impl AppState {
             self.fulltext_progress = next_ft;
             if just_finished {
                 self.toast(
-                    format!("Full-text lookup finished ({found}/{total} found)"),
+                    zn_i18n::tf(zn_i18n::MsgId::ToastFulltextLookupFinished, &[("found", zn_i18n::Arg::Int(found as i64)), ("total", zn_i18n::Arg::Int(total as i64))]),
                     None,
                     if found > 0 {
                         ToastKind::Success
@@ -6577,10 +6675,11 @@ impl AppState {
         }
         self.sync_status = SyncState::Synced("Authorized via OAuth".into());
         self.toast(
-            "Zotero browser authorization received",
-            Some(format!(
-                "Callback token {preview}… captured. You may also paste a personal API key directly."
-            )),
+            zn_i18n::t(zn_i18n::MsgId::ToastZoteroAuthReceived).to_string(),
+            Some(zn_i18n::tf(
+                    zn_i18n::MsgId::ToastCallbackTokenCaptured,
+                    &[("preview", zn_i18n::Arg::Ltr(&preview))],
+                )),
             ToastKind::Success,
             cx,
         );
@@ -6627,18 +6726,19 @@ impl AppState {
                 match zn_ui_theme::platform::open_external_url_in_app(&auth_url, cx) {
                     Ok(()) => {
                         self.toast(
-                            "Opened Zotero authorization in browser",
-                            Some(format!(
-                                "Listening on {callback_url} — approve in browser or paste your Zotero API key below."
-                            )),
+                            zn_i18n::t(zn_i18n::MsgId::ToastZoteroAuthOpened).to_string(),
+                            Some(zn_i18n::tf(
+                    zn_i18n::MsgId::ToastListeningCallbackUrl,
+                    &[("url", zn_i18n::Arg::Ltr(&callback_url))],
+                )),
                             ToastKind::Info,
                             cx,
                         );
                     }
                     Err(e) => {
                         self.toast(
-                            "Could not open system browser",
-                            Some(format!("{e} (you can paste a Zotero API key directly)")),
+                            zn_i18n::t(zn_i18n::MsgId::ChromeToastOpenBrowserErr).to_string(),
+                            Some(zn_i18n::tf(zn_i18n::MsgId::ToastPasteZoteroKeyFallback, &[("err", zn_i18n::Arg::Text(&e.to_string()))])),
                             ToastKind::Error,
                             cx,
                         );
@@ -6647,7 +6747,7 @@ impl AppState {
             }
             Err(err) => {
                 self.toast(
-                    "Could not start local OAuth listener",
+                    zn_i18n::t(zn_i18n::MsgId::ToastOauthListenerErr).to_string(),
                     Some(err),
                     ToastKind::Error,
                     cx,
@@ -6681,7 +6781,7 @@ impl AppState {
                     self.sync_status = SyncState::Synced(outcome.message.clone());
                 }
                 self.toast(
-                    "Sync conflict resolved",
+                    zn_i18n::t(zn_i18n::MsgId::ToastSyncConflictResolved).to_string(),
                     Some(outcome.message),
                     ToastKind::Success,
                     cx,
@@ -6690,7 +6790,7 @@ impl AppState {
             Err(err) => {
                 self.sync_conflicts = self.services.sync_conflicts();
                 self.toast(
-                    "Could not resolve sync conflict",
+                    zn_i18n::t(zn_i18n::MsgId::ToastSyncConflictErr).to_string(),
                     Some(err),
                     ToastKind::Error,
                     cx,
@@ -6726,7 +6826,7 @@ impl AppState {
         let count = entries.len();
         if count == 0 {
             self.toast(
-                "No items queued for full-text lookup",
+                zn_i18n::t(zn_i18n::MsgId::ToastNoItemsFulltext).to_string(),
                 None,
                 ToastKind::Info,
                 cx,
@@ -6737,7 +6837,7 @@ impl AppState {
             .start_fulltext_batch_configured(entries, self.fulltext_settings.clone());
         self.fulltext_progress = self.services.fulltext_progress();
         self.toast(
-            format!("Finding full text for {count} item(s)…"),
+            zn_i18n::tf(zn_i18n::MsgId::ToastFindingFulltextCount, &[("count", zn_i18n::Arg::Int(count as i64))]),
             None,
             ToastKind::Info,
             cx,
@@ -6910,7 +7010,7 @@ impl AppState {
                     .map(|l| l.total)
                     .unwrap_or(0);
                 if count == 0 {
-                    self.toast("The Trash is empty", None, ToastKind::Info, cx);
+                    self.toast(zn_i18n::t(zn_i18n::MsgId::ToastTrashIsEmpty).to_string(), None, ToastKind::Info, cx);
                 } else {
                     self.open_dialog = Some(ActiveDialog::ConfirmEmptyTrash { count });
                     cx.notify();
@@ -7005,8 +7105,8 @@ impl AppState {
                 #[cfg(target_arch = "wasm32")]
                 {
                     self.toast(
-                        "Open .bib file",
-                        Some("Standalone .bib mode requires the desktop app.".to_owned()),
+                        zn_i18n::t(zn_i18n::MsgId::ToastOpenBibTitle).to_string(),
+                        Some(zn_i18n::t(zn_i18n::MsgId::ToastStandaloneBibDesktopOnly).to_string().to_owned()),
                         ToastKind::Info,
                         cx,
                     );
@@ -7111,7 +7211,7 @@ impl AppState {
             | MenuAction::MoveAttachmentFiles { .. }
             | MenuAction::ConvertAttachmentToStored(_)
             | MenuAction::AttachNewestFile(_) => self.toast(
-                "File actions are not available in the browser version",
+                zn_i18n::t(zn_i18n::MsgId::ToastFileActionsNoBrowser).to_string(),
                 None,
                 ToastKind::Info,
                 cx,
@@ -7395,7 +7495,7 @@ impl AppState {
         }
         match failure {
             Some(e) => self.toast(
-                "Could not add every item to the collection",
+                zn_i18n::t(zn_i18n::MsgId::ToastAddCollectionPartialErr).to_string(),
                 Some(e),
                 ToastKind::Error,
                 cx,
@@ -7412,7 +7512,7 @@ impl AppState {
         let keys: Vec<String> = dedup_keys(&self.selected_keys);
         if keys.len() < 2 {
             self.toast(
-                "Select at least 2 items to relate",
+                zn_i18n::t(zn_i18n::MsgId::ToastRelateNeedTwo).to_string(),
                 None,
                 ToastKind::Info,
                 cx,
@@ -7421,9 +7521,9 @@ impl AppState {
         }
         if keys.len() > MAX_RELATE_ITEMS {
             self.toast(
-                format!("Select up to {MAX_RELATE_ITEMS} papers to relate"),
+                zn_i18n::tf(zn_i18n::MsgId::ToastRelateMaxPapers, &[("max", zn_i18n::Arg::Int(MAX_RELATE_ITEMS as i64))]),
                 Some(
-                    "Every paper gets linked to every other, so relating more than 100 at once would create too many links."
+                    zn_i18n::t(zn_i18n::MsgId::ToastRelateTooManyDetail).to_string()
                         .to_owned(),
                 ),
                 ToastKind::Info,
@@ -7434,7 +7534,7 @@ impl AppState {
         match zn_db::db::items::relate_items(&*self.db, &keys) {
             Ok(pairs) if pairs.is_empty() => {
                 self.toast(
-                    "Those papers are already related",
+                    zn_i18n::t(zn_i18n::MsgId::ToastAlreadyRelated).to_string(),
                     None,
                     ToastKind::Info,
                     cx,
@@ -7448,7 +7548,7 @@ impl AppState {
                 self.services.acknowledge_db_self_write();
                 self.reload_after_write(cx);
                 self.toast(
-                    format!("Related {} items", keys.len()),
+                    zn_i18n::tf(zn_i18n::MsgId::ToastRelatedItemsCount, &[("count", zn_i18n::Arg::Int(keys.len() as i64))]),
                     None,
                     ToastKind::Success,
                     cx,
@@ -7456,7 +7556,7 @@ impl AppState {
             }
             Err(err) => {
                 self.toast(
-                    "Couldn't relate selected items",
+                    zn_i18n::t(zn_i18n::MsgId::ToastRelateErr).to_string(),
                     Some(err.to_string()),
                     ToastKind::Error,
                     cx,
@@ -7473,7 +7573,7 @@ impl AppState {
         let keys: Vec<String> = dedup_keys(&self.selected_keys);
         if keys.len() < 2 {
             self.toast(
-                "Select at least 2 items to unrelate",
+                zn_i18n::t(zn_i18n::MsgId::ToastUnrelateNeedTwo).to_string(),
                 None,
                 ToastKind::Info,
                 cx,
@@ -7482,7 +7582,7 @@ impl AppState {
         }
         match zn_db::db::items::unrelate_items(&*self.db, &keys) {
             Ok(pairs) if pairs.is_empty() => {
-                self.toast("Those papers aren't related", None, ToastKind::Info, cx);
+                self.toast(zn_i18n::t(zn_i18n::MsgId::ToastNotRelated).to_string(), None, ToastKind::Info, cx);
             }
             Ok(pairs) => {
                 self.undo_stack.push(
@@ -7495,7 +7595,7 @@ impl AppState {
                 self.services.acknowledge_db_self_write();
                 self.reload_after_write(cx);
                 self.toast(
-                    format!("Unrelated {} items", keys.len()),
+                    zn_i18n::tf(zn_i18n::MsgId::ToastUnrelatedItemsCount, &[("count", zn_i18n::Arg::Int(keys.len() as i64))]),
                     None,
                     ToastKind::Success,
                     cx,
@@ -7503,7 +7603,7 @@ impl AppState {
             }
             Err(err) => {
                 self.toast(
-                    "Couldn't unrelate selected items",
+                    zn_i18n::t(zn_i18n::MsgId::ToastUnrelateErr).to_string(),
                     Some(err.to_string()),
                     ToastKind::Error,
                     cx,
@@ -7521,7 +7621,7 @@ impl AppState {
             Ok(added) => added,
             Err(err) => {
                 self.toast(
-                    "Could not add the tag to the selected items",
+                    zn_i18n::t(zn_i18n::MsgId::ToastAddTagSelectedErr).to_string(),
                     Some(err.to_string()),
                     ToastKind::Error,
                     cx,
@@ -7565,7 +7665,7 @@ impl AppState {
             .filter(|t| !t.trim().is_empty());
         let Some(text) = text else {
             self.toast(
-                "The clipboard has no text to import",
+                zn_i18n::t(zn_i18n::MsgId::ToastClipboardNoImportText).to_string(),
                 None,
                 ToastKind::Info,
                 cx,
@@ -7593,7 +7693,7 @@ impl AppState {
         {
             let _ = text;
             self.toast(
-                "Import from Clipboard is not available in browser mode",
+                zn_i18n::t(zn_i18n::MsgId::ToastClipboardImportNoBrowser).to_string(),
                 None,
                 ToastKind::Info,
                 cx,
@@ -7613,7 +7713,7 @@ impl AppState {
         {
             let _ = format_hint;
             self.toast(
-                "File path import is not available in browser mode",
+                zn_i18n::t(zn_i18n::MsgId::ToastFilePathImportNoBrowser).to_string(),
                 Some(path_str.to_owned()),
                 ToastKind::Info,
                 cx,
@@ -7624,7 +7724,7 @@ impl AppState {
             let p = PathBuf::from(path_str.trim());
             if !p.exists() {
                 self.toast(
-                    "File not found",
+                    zn_i18n::t(zn_i18n::MsgId::ToastFileNotFound).to_string(),
                     Some(path_str.to_owned()),
                     ToastKind::Error,
                     cx,
@@ -7644,7 +7744,7 @@ impl AppState {
             if is_endnote_native {
                 if let Err(e) = self.import_endnote_path(&p, cx) {
                     self.toast(
-                        "EndNote library import failed",
+                        zn_i18n::t(zn_i18n::MsgId::ToastEndnoteImportFailed).to_string(),
                         Some(e),
                         ToastKind::Error,
                         cx,
@@ -7658,7 +7758,7 @@ impl AppState {
             if is_citavi_native {
                 if let Err(e) = self.import_citavi_path(&p, cx) {
                     self.toast(
-                        "Citavi project import failed",
+                        zn_i18n::t(zn_i18n::MsgId::ToastCitaviImportFailed).to_string(),
                         Some(e),
                         ToastKind::Error,
                         cx,
@@ -7672,7 +7772,7 @@ impl AppState {
             if is_papers3_native {
                 if let Err(e) = self.import_papers3_path(&p, cx) {
                     self.toast(
-                        "Papers 3 library import failed",
+                        zn_i18n::t(zn_i18n::MsgId::ToastPapers3ImportFailed).to_string(),
                         Some(e),
                         ToastKind::Error,
                         cx,
@@ -7695,7 +7795,7 @@ impl AppState {
             {
                 if let Err(e) = self.import_mendeley_path(&p, cx) {
                     self.toast(
-                        "Mendeley Desktop import failed",
+                        zn_i18n::t(zn_i18n::MsgId::ToastMendeleyImportFailed).to_string(),
                         Some(e),
                         ToastKind::Error,
                         cx,
@@ -7719,7 +7819,7 @@ impl AppState {
         #[cfg(not(target_arch = "wasm32"))]
         if self.async_ui_ops_ok() {
             if self.export_in_progress {
-                self.toast("Export already in progress", None, ToastKind::Info, cx);
+                self.toast(zn_i18n::t(zn_i18n::MsgId::ToastExportAlreadyRunning).to_string(), None, ToastKind::Info, cx);
                 return;
             }
             self.export_in_progress = true;
@@ -7815,7 +7915,7 @@ impl AppState {
         let scope = self.take_export_scope();
         let Some(keys) = scope.keys(&*self.db) else {
             self.toast(
-                "Export failed",
+                zn_i18n::t(zn_i18n::MsgId::ToastExportFailed).to_string(),
                 Some(UNREADABLE_EXPORT.to_owned()),
                 ToastKind::Error,
                 cx,
@@ -7850,14 +7950,14 @@ impl AppState {
                 {
                     if let Err(e) = std::fs::write(dest_path, &content) {
                         self.toast(
-                            "Could not write export file",
+                            zn_i18n::t(zn_i18n::MsgId::ToastWriteExportErr).to_string(),
                             Some(e.to_string()),
                             ToastKind::Error,
                             cx,
                         );
                     } else {
                         self.toast(
-                            format!("Exported {} item(s)", keys.len()),
+                            zn_i18n::tf(zn_i18n::MsgId::ToastExportedItems, &[("count", zn_i18n::Arg::Ltr(&keys.len().to_string()))]),
                             Some(dest_path.to_owned()),
                             ToastKind::Success,
                             cx,
@@ -7871,7 +7971,7 @@ impl AppState {
                 }
             }
             Err(e) => {
-                self.toast("Export failed", Some(e.to_string()), ToastKind::Error, cx);
+                self.toast(zn_i18n::t(zn_i18n::MsgId::ToastExportFailed).to_string(), Some(e.to_string()), ToastKind::Error, cx);
             }
         }
     }
@@ -7951,7 +8051,7 @@ impl AppState {
                 self.sync_plugins_ui();
             }
             self.toast(
-                "Blocked plugin disabled",
+                zn_i18n::t(zn_i18n::MsgId::ToastBlockedPluginDisabled).to_string(),
                 Some(disabled_names.join(", ")),
                 ToastKind::Error,
                 cx,
@@ -7985,7 +8085,7 @@ impl AppState {
             if let Some(entry) = self.plugin_blocklist.check_plugin(plugin_id, &version) {
                 if entry.severity == zn_plugin_sup::BlockSeverity::Hard {
                     self.toast(
-                        "Plugin is blocked",
+                        zn_i18n::t(zn_i18n::MsgId::ToastPluginIsBlocked).to_string(),
                         Some(format!("{name} ({version}): {}", entry.reason)),
                         ToastKind::Error,
                         cx,
@@ -7996,6 +8096,7 @@ impl AppState {
         }
         if let Some(p) = self.plugins.plugins.iter_mut().find(|p| p.id == plugin_id) {
             p.enabled = next_enabled;
+            let locale_gen_before = zn_i18n::active_generation();
             if let Ok(mut ph) = self.plugin_host.lock() {
                 let _ = ph.set_enabled(plugin_id, next_enabled);
                 if next_enabled {
@@ -8004,6 +8105,9 @@ impl AppState {
             }
             self.sync_plugins_ui();
             self.refresh_plugin_sections(cx);
+            if zn_i18n::active_generation() != locale_gen_before {
+                self.apply_theme(cx);
+            }
             cx.notify();
         }
     }
@@ -8013,6 +8117,7 @@ impl AppState {
         path: &Path,
         cx: &mut Context<Self>,
     ) -> Result<String, String> {
+        let locale_gen_before = zn_i18n::active_generation();
         let install_res = self
             .plugin_host
             .lock()
@@ -8032,12 +8137,15 @@ impl AppState {
                 };
                 self.sync_plugins_ui();
                 self.refresh_plugin_sections(cx);
-                self.toast(format!("Installed {name}"), desc, ToastKind::Success, cx);
+                if zn_i18n::active_generation() != locale_gen_before {
+                    self.apply_theme(cx);
+                }
+                self.toast(zn_i18n::tf(zn_i18n::MsgId::ToastInstalledNamed, &[("name", zn_i18n::Arg::Text(&name))]), desc, ToastKind::Success, cx);
                 Ok(name)
             }
             Err(err) => {
                 self.toast(
-                    "Could not install plugin",
+                    zn_i18n::t(zn_i18n::MsgId::ToastInstallPluginErr).to_string(),
                     Some(err.clone()),
                     ToastKind::Error,
                     cx,
@@ -8052,6 +8160,7 @@ impl AppState {
         plugin_id: &str,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        let locale_gen_before = zn_i18n::active_generation();
         let uninstall_res = self
             .plugin_host
             .lock()
@@ -8065,12 +8174,15 @@ impl AppState {
             Ok(name) => {
                 self.sync_plugins_ui();
                 self.refresh_plugin_sections(cx);
-                self.toast(format!("Uninstalled {name}"), None, ToastKind::Success, cx);
+                if zn_i18n::active_generation() != locale_gen_before {
+                    self.apply_theme(cx);
+                }
+                self.toast(zn_i18n::tf(zn_i18n::MsgId::ToastUninstalledNamed, &[("name", zn_i18n::Arg::Text(&name))]), None, ToastKind::Success, cx);
                 Ok(())
             }
             Err(err) => {
                 self.toast(
-                    "Could not uninstall plugin",
+                    zn_i18n::t(zn_i18n::MsgId::ToastUninstallPluginErr).to_string(),
                     Some(err.clone()),
                     ToastKind::Error,
                     cx,
@@ -8097,10 +8209,13 @@ impl AppState {
                 self.refresh_duplicates_async(cx);
             }
             self.toast(
-                "Merged duplicate set",
-                Some(format!(
-                    "Kept {keep_key}, trashed {} duplicate(s)",
-                    to_trash.len()
+                zn_i18n::t(zn_i18n::MsgId::ToastMergedDuplicateSet).to_string(),
+                Some(zn_i18n::tf(
+                    zn_i18n::MsgId::ToastKeptTrashedDuplicates,
+                    &[
+                        ("key", zn_i18n::Arg::Ltr(&keep_key)),
+                        ("count", zn_i18n::Arg::Int(to_trash.len() as i64)),
+                    ],
                 )),
                 ToastKind::Success,
                 cx,

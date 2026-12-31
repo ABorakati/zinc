@@ -15,6 +15,7 @@ use gpui::{
     IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Subscription,
     Window, anchored, deferred, div, px,
 };
+use zn_i18n::MsgId;
 use zn_services::bbt_service::{
     AutoExport, AutoExportStatus, BbtExportFormat, BbtSettings, DoiAndUrl, FormulaPreview,
     quick_copy_name,
@@ -22,7 +23,7 @@ use zn_services::bbt_service::{
 use zn_ui_state::{AppState, Collection, ToastKind};
 use zn_ui_theme::{
     ButtonVariant, TextInputEvent, ThemeTokens, ZnTextInput, button, format_number, icon,
-    toggle_switch, with_alpha,
+    toggle_switch, tr, tr_args, tr_plural, with_alpha,
 };
 
 use crate::controls::{choice_dropdown_str, segmented, setting_row, setting_row_block};
@@ -164,8 +165,8 @@ fn commit(this: &mut SettingsView, field: Field, text: String, cx: &mut Context<
             }
             _ => state.update(cx, |s, cx| {
                 s.toast(
-                    "Enter a number of seconds",
-                    Some("Use 0 or more, for example 5.".to_owned()),
+                    tr(MsgId::SettingsBbtEnterSeconds),
+                    Some(tr(MsgId::SettingsBbtSecondsHint).to_string()),
                     ToastKind::Error,
                     cx,
                 );
@@ -176,7 +177,7 @@ fn commit(this: &mut SettingsView, field: Field, text: String, cx: &mut Context<
                 let why = this_error(&text).or_else(|| this.bbt.preview.error.clone());
                 state.update(cx, |s, cx| {
                     s.toast(
-                        "The formula is not valid",
+                        tr(MsgId::SettingsBbtFormulaInvalid),
                         why,
                         ToastKind::Error,
                         cx,
@@ -199,7 +200,7 @@ fn commit(this: &mut SettingsView, field: Field, text: String, cx: &mut Context<
 
 fn this_error(text: &str) -> Option<String> {
     if text.trim().is_empty() {
-        Some("Type a formula such as auth.lower + shorttitle(3,3) + year.".to_owned())
+        Some(tr(MsgId::SettingsBbtFormulaEmptyHint).to_string())
     } else {
         None
     }
@@ -266,7 +267,7 @@ impl BbtSettingsUi {
         self.preview = if text.trim().is_empty() {
             FormulaPreview {
                 ok: false,
-                error: Some("The formula is empty".to_owned()),
+                error: Some(tr(MsgId::SettingsBbtFormulaEmpty).to_string()),
                 ..Default::default()
             }
         } else {
@@ -334,7 +335,7 @@ pub(crate) fn render_row(
                     });
                 })
                 .into_any_element();
-            setting_row(meta.label, meta.description, last, ctrl, theme)
+            setting_row(crate::sections::localized_setting_label(meta).as_ref(), crate::sections::localized_setting_description(meta).as_deref(), last, ctrl, theme)
         }
         "bbt.fold" => toggle_row(meta, last, "settings-bbt-fold", s.citekey_fold, "citekeyFold", &state, theme),
         "bbt.case" => toggle_row(
@@ -387,13 +388,16 @@ pub(crate) fn render_row(
         ),
         "bbt.doi_url" => {
             let st = state.clone();
+            let lbl_both = tr(MsgId::SettingsBbtDoiUrlBoth);
+            let lbl_doi = tr(MsgId::SettingsBbtDoiUrlDoi);
+            let lbl_url = tr(MsgId::SettingsBbtDoiUrlUrl);
             let ctrl = segmented(
                 "settings-bbt-doi-url",
                 s.doi_and_url,
                 &[
-                    (DoiAndUrl::Both, "Keep both"),
-                    (DoiAndUrl::Doi, "DOI only"),
-                    (DoiAndUrl::Url, "URL only"),
+                    (DoiAndUrl::Both, lbl_both.as_ref()),
+                    (DoiAndUrl::Doi, lbl_doi.as_ref()),
+                    (DoiAndUrl::Url, lbl_url.as_ref()),
                 ],
                 theme,
                 move |v, _window, cx| {
@@ -408,7 +412,7 @@ pub(crate) fn render_row(
                 },
             )
             .into_any_element();
-            setting_row(meta.label, meta.description, last, ctrl, theme)
+            setting_row(crate::sections::localized_setting_label(meta).as_ref(), crate::sections::localized_setting_description(meta).as_deref(), last, ctrl, theme)
         }
         "bbt.notes" => toggle_row(meta, last, "settings-bbt-notes", s.export_notes, "exportNotes", &state, theme),
         "bbt.extra_note" => toggle_row(
@@ -443,18 +447,18 @@ pub(crate) fn render_row(
             cx,
         ),
         "bbt.postscript" => setting_row(
-            meta.label,
-            meta.description,
+            crate::sections::localized_setting_label(meta).as_ref(),
+            crate::sections::localized_setting_description(meta).as_deref(),
             last,
             div()
                 .text_size(px(11. * theme.scale))
                 .text_color(theme.muted_foreground)
-                .child("Off")
+                .child(zn_ui_theme::tr(zn_i18n::MsgId::CommonOff))
                 .into_any_element(),
             theme,
         ),
         "bbt.autoexports" => auto_exports_row(ui, meta, last, theme, cx),
-        _ => setting_row(meta.label, meta.description, last, div().into_any_element(), theme),
+        _ => setting_row(crate::sections::localized_setting_label(meta).as_ref(), crate::sections::localized_setting_description(meta).as_deref(), last, div().into_any_element(), theme),
     }
 }
 
@@ -475,7 +479,7 @@ fn toggle_row(
             });
         })
         .into_any_element();
-    setting_row(meta.label, meta.description, last, ctrl, theme)
+    setting_row(crate::sections::localized_setting_label(meta).as_ref(), crate::sections::localized_setting_description(meta).as_deref(), last, ctrl, theme)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -501,7 +505,7 @@ fn text_row(
         row = row.child(
             button(
                 SharedString::from(format!("settings-bbt-apply-{}", field.setting())),
-                "Apply",
+                zn_ui_theme::tr(zn_i18n::MsgId::CommonApply),
                 None,
                 ButtonVariant::Outline,
                 28.,
@@ -512,7 +516,7 @@ fn text_row(
             })),
         );
     }
-    setting_row(meta.label, meta.description, last, row.into_any_element(), theme)
+    setting_row(crate::sections::localized_setting_label(meta).as_ref(), crate::sections::localized_setting_description(meta).as_deref(), last, row.into_any_element(), theme)
 }
 
 fn note_line(text: String, color: gpui::Hsla, theme: &ThemeTokens) -> Div {
@@ -534,24 +538,33 @@ fn formula_row(
     let dirty = draft != s.citekey_format;
     let selected = ui.state.read(cx).primary_selected.is_some();
     let preview_line = if ui.preview.ok {
-        note_line(
-            format!(
-                "Preview{}: {}",
-                if selected { " for the selected item" } else { "" },
-                ui.preview
-                    .preview
-                    .clone()
-                    .filter(|p| !p.is_empty())
-                    .unwrap_or_else(|| "(empty)".to_owned())
-            ),
-            theme.muted_foreground,
-            theme,
-        )
+        let preview_key = ui
+            .preview
+            .preview
+            .clone()
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| tr(MsgId::SettingsBbtEmptyPreview).to_string());
+        let line = if selected {
+            tr_args(
+                MsgId::SettingsBbtPreviewSelected,
+                &[("key", preview_key.as_str())],
+            )
+        } else {
+            tr_args(MsgId::SettingsBbtPreview, &[("key", preview_key.as_str())])
+        };
+        note_line(line.to_string(), theme.muted_foreground, theme)
     } else {
         let msg = ui.preview.error.clone().unwrap_or_default();
         note_line(
             match ui.preview.position {
-                Some(p) if p >= 0 => format!("{msg} (at character {})", p + 1),
+                Some(p) if p >= 0 => {
+                    let pos_s = (p + 1).to_string();
+                    tr_args(
+                        MsgId::SettingsBbtErrorAtChar,
+                        &[("msg", msg.as_str()), ("pos", pos_s.as_str())],
+                    )
+                    .to_string()
+                }
                 _ => msg,
             },
             theme.destructive,
@@ -564,7 +577,7 @@ fn formula_row(
         buttons = buttons.child(
             button(
                 "settings-bbt-save-formula",
-                "Save formula",
+                zn_ui_theme::tr(zn_i18n::MsgId::SettingsBbtSaveFormula),
                 Some("save"),
                 ButtonVariant::Primary,
                 28.,
@@ -579,7 +592,7 @@ fn formula_row(
         buttons = buttons.child(
             button(
                 "settings-bbt-revert-formula",
-                "Revert",
+                zn_ui_theme::tr(zn_i18n::MsgId::SettingsBbtRevert),
                 None,
                 ButtonVariant::Outline,
                 28.,
@@ -599,7 +612,7 @@ fn formula_row(
         .child(ui.formula_input.clone())
         .child(preview_line)
         .child(buttons);
-    setting_row_block(meta.label, meta.description, last, ctrl.into_any_element(), theme)
+    setting_row_block(crate::sections::localized_setting_label(meta).as_ref(), crate::sections::localized_setting_description(meta).as_deref(), last, ctrl.into_any_element(), theme)
 }
 
 fn refresh_row(
@@ -617,28 +630,34 @@ fn refresh_row(
         (refreshing, progress, stale)
     };
     let description = if refreshing {
-        "Regenerating unpinned citation keys in the background. You can keep using your library."
-            .to_owned()
+        tr(MsgId::SettingsBbtRegeneratingDesc).to_string()
     } else if stale > 0 {
-        format!(
-            "{stale} citation key{} out of date with the formula. Refresh all citation keys to regenerate {}.",
-            if stale == 1 { " is" } else { "s are" },
-            if stale == 1 { "it" } else { "them" },
+        let stale_s = stale.to_string();
+        tr_plural(
+            MsgId::SettingsBbtStaleKeysDesc,
+            stale as u64,
+            &[("n", stale_s.as_str())],
         )
+        .to_string()
     } else {
-        meta.description.unwrap_or("").to_owned()
+        crate::sections::localized_setting_description(meta)
+            .map(|s| s.to_string())
+            .unwrap_or_default()
     };
     let label = if refreshing {
         match progress {
-            Some((done, total)) if total > 0 => format!(
-                "Refreshing ({} / {})\u{2026}",
-                format_number(done as i64),
-                format_number(total as i64),
-            ),
-            _ => "Refreshing\u{2026}".to_owned(),
+            Some((done, total)) if total > 0 => {
+                let done_s = format_number(done as i64);
+                let total_s = format_number(total as i64);
+                tr_args(
+                    MsgId::SettingsBbtRefreshingProgress,
+                    &[("done", done_s.as_str()), ("total", total_s.as_str())],
+                )
+            }
+            _ => tr(MsgId::SettingsBbtRefreshing),
         }
     } else {
-        "Refresh all citation keys".to_owned()
+        tr(MsgId::SetRowBbtRefreshAllLbl)
     };
     let state = ui.state.clone();
     let mut btn = button(
@@ -660,7 +679,13 @@ fn refresh_row(
             state.update(cx, |s, cx| s.bbt_refresh_citekeys(None, cx));
         });
     }
-    setting_row(meta.label, Some(description.as_str()), last, btn.into_any_element(), theme)
+    setting_row(
+        crate::sections::localized_setting_label(meta).as_ref(),
+        Some(description.as_str()),
+        last,
+        btn.into_any_element(),
+        theme,
+    )
 }
 
 fn quick_copy_row(
@@ -675,11 +700,22 @@ fn quick_copy_row(
     let toggle = cx.entity();
     let close = cx.entity();
     let state = ui.state.clone();
+    let lbl_cite_key = tr(MsgId::SettingsBbtCitationKey);
+    let quick_copy_options: Vec<(&'static str, &str, Option<&str>)> = QUICK_COPY_OPTIONS
+        .iter()
+        .map(|&(k, lbl, ex)| {
+            if k == "key" {
+                (k, lbl_cite_key.as_ref(), ex)
+            } else {
+                (k, lbl, ex)
+            }
+        })
+        .collect();
     let ctrl = choice_dropdown_str(
         "settings-bbt-quick-copy",
         220.,
         &quick_copy_name(s.quick_copy),
-        QUICK_COPY_OPTIONS,
+        &quick_copy_options,
         open,
         theme,
         move |_window, cx| {
@@ -703,7 +739,7 @@ fn quick_copy_row(
         },
     )
     .into_any_element();
-    setting_row(meta.label, meta.description, last, ctrl, theme)
+    setting_row(crate::sections::localized_setting_label(meta).as_ref(), crate::sections::localized_setting_description(meta).as_deref(), last, ctrl, theme)
 }
 
 /// Where a collection sits: "Parent / Child".
@@ -751,23 +787,31 @@ fn default_file_name(scope_label: &str, format: &str) -> String {
 fn status_text(e: &AutoExport) -> String {
     let status = match e.status {
         AutoExportStatus::Error => match &e.error {
-            Some(m) => format!("Error: {m}"),
-            None => "Error".to_owned(),
+            Some(m) => tr_args(MsgId::SettingsBbtErrorMsg, &[("msg", m.as_str())]).to_string(),
+            None => tr(MsgId::ChromeSyncStateError).to_string(),
         },
-        AutoExportStatus::Pending => "Waiting to export".to_owned(),
-        AutoExportStatus::Running => "Exporting\u{2026}".to_owned(),
-        AutoExportStatus::Idle | AutoExportStatus::Done => "Up to date".to_owned(),
+        AutoExportStatus::Pending => tr(MsgId::SettingsBbtWaitingExport).to_string(),
+        AutoExportStatus::Running => tr(MsgId::SettingsBbtExporting).to_string(),
+        AutoExportStatus::Idle | AutoExportStatus::Done => tr(MsgId::ChromeDiagUpToDate).to_string(),
     };
     let last = match &e.last_export {
-        Some(t) => format!(
-            " \u{b7} last export {}",
-            t.replace('T', " ").trim_end_matches('Z').chars().take(16).collect::<String>()
-        ),
-        None => " \u{b7} not exported yet".to_owned(),
+        Some(t) => {
+            let when: String = t.replace('T', " ").trim_end_matches('Z').chars().take(16).collect();
+            tr_args(MsgId::SettingsBbtLastExport, &[("when", when.as_str())]).to_string()
+        }
+        None => tr(MsgId::SettingsBbtNotExportedYet).to_string(),
     };
     let count = e
         .count
-        .map(|n| format!(" \u{b7} {n} item{}", if n == 1 { "" } else { "s" }))
+        .map(|n| {
+            let n_s = n.to_string();
+            tr_plural(
+                MsgId::SettingsBbtItemCountSuffix,
+                n as u64,
+                &[("n", n_s.as_str())],
+            )
+            .to_string()
+        })
         .unwrap_or_default();
     format!("{status}{last}{count}")
 }
@@ -786,14 +830,18 @@ fn auto_exports_row(
     let mut col = div().flex().flex_col().gap(px(10.)).w_full();
     if exports.is_empty() {
         col = col.child(note_line(
-            "No automatic exports yet.".to_owned(),
+            tr(MsgId::SettingsBbtNoAutoExports).to_string(),
             theme.muted_foreground,
             theme,
         ));
     }
     for e in &exports {
         let id = e.id;
-        let trigger = if e.trigger == "idle" { "When idle" } else { "On change" };
+        let trigger = if e.trigger == "idle" {
+            tr(MsgId::SettingsBbtWhenIdle)
+        } else {
+            tr(MsgId::SettingsBbtOnChange)
+        };
         let is_bib = matches!(
             e.format,
             BbtExportFormat::BetterBibtex | BbtExportFormat::BetterBiblatex
@@ -812,7 +860,7 @@ fn auto_exports_row(
             .child(
                 button(
                     SharedString::from(format!("settings-bbt-export-{id}")),
-                    "Export now",
+                    zn_ui_theme::tr(zn_i18n::MsgId::SettingsBbtExportNow),
                     None,
                     ButtonVariant::Outline,
                     26.,
@@ -825,7 +873,7 @@ fn auto_exports_row(
             .child(
                 button(
                     SharedString::from(format!("settings-bbt-remove-{id}")),
-                    "Remove",
+                    zn_ui_theme::tr(zn_i18n::MsgId::CommonRemove),
                     None,
                     ButtonVariant::Outline,
                     26.,
@@ -859,7 +907,7 @@ fn auto_exports_row(
                         div()
                             .text_size(px(12. * theme.scale))
                             .text_color(theme.foreground)
-                            .child("Two-way sync"),
+                            .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsBbtTwoWaySync)),
                     ),
             );
         }
@@ -885,9 +933,9 @@ fn auto_exports_row(
                         format_label(e.format.as_str()),
                         e.scope_name,
                         if bidirectional {
-                            " \u{b7} Two-way sync"
+                            tr(MsgId::SettingsBbtTwoWaySyncSuffix)
                         } else {
-                            ""
+                            SharedString::new_static("")
                         }
                     ),
                     theme.muted_foreground,
@@ -908,12 +956,12 @@ fn auto_exports_row(
 
     // ---- the form
     let scope_label = match &ui.add_scope {
-        None => "Whole library".to_owned(),
+        None => tr(MsgId::ChatWholeLibrary).to_string(),
         Some(k) => collections
             .iter()
             .find(|c| &c.key == k)
             .map(|c| collection_label(&collections, c))
-            .unwrap_or_else(|| "Whole library".to_owned()),
+            .unwrap_or_else(|| tr(MsgId::ChatWholeLibrary).to_string()),
     };
     let format_toggle = cx.entity();
     let format_close = cx.entity();
@@ -944,10 +992,15 @@ fn auto_exports_row(
     );
     let scope_dd = scope_dropdown(ui, &collections, &scope_label, theme, cx);
     let st_trigger = cx.entity();
+    let lbl_on_change = tr(MsgId::SettingsBbtOnChange);
+    let lbl_when_idle = tr(MsgId::SettingsBbtWhenIdle);
     let trigger_seg = segmented(
         "settings-bbt-add-trigger",
         ui.add_idle,
-        &[(false, "On change"), (true, "When idle")],
+        &[
+            (false, lbl_on_change.as_ref()),
+            (true, lbl_when_idle.as_ref()),
+        ],
         theme,
         move |idle, _window, cx| {
             st_trigger.update(cx, |this, cx| {
@@ -971,7 +1024,7 @@ fn auto_exports_row(
         path_row = path_row.child(
             button(
                 "settings-bbt-choose-folder",
-                "Choose folder\u{2026}",
+                zn_ui_theme::tr(zn_i18n::MsgId::SettingsBbtChooseFolder),
                 None,
                 ButtonVariant::Outline,
                 28.,
@@ -983,7 +1036,7 @@ fn auto_exports_row(
                     files: false,
                     directories: true,
                     multiple: false,
-                    prompt: Some("Export into this folder".into()),
+                    prompt: Some(zn_ui_theme::tr(zn_i18n::MsgId::SettingsBbtExportIntoFolder)),
                 });
                 cx.spawn(async move |this: WeakEntity<SettingsView>, cx: &mut AsyncApp| {
                     if let Ok(Ok(Some(paths))) = rx.await
@@ -1004,7 +1057,7 @@ fn auto_exports_row(
     path_row = path_row.child(
         button(
             "settings-bbt-add-export",
-            "Add",
+            zn_ui_theme::tr(zn_i18n::MsgId::CommonAdd),
             None,
             if can_add {
                 ButtonVariant::Primary
@@ -1052,7 +1105,7 @@ fn auto_exports_row(
                     div()
                         .text_size(px(12. * theme.scale))
                         .text_color(theme.foreground)
-                        .child("Two-way sync"),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsBbtTwoWaySync)),
                 ),
         );
     }
@@ -1068,12 +1121,12 @@ fn auto_exports_row(
                     .text_size(px(12.5 * theme.scale))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.foreground)
-                    .child("Add an automatic export"),
+                    .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsBbtAddAutoExport)),
             )
             .child(form_controls)
             .child(path_row),
     );
-    setting_row_block(meta.label, meta.description, last, col.into_any_element(), theme)
+    setting_row_block(crate::sections::localized_setting_label(meta).as_ref(), crate::sections::localized_setting_description(meta).as_deref(), last, col.into_any_element(), theme)
 }
 
 /// A drop-down of "Whole library" and the library's collections (their keys are not fixed text,
@@ -1143,7 +1196,7 @@ fn scope_dropdown(
             .p(px(4.))
             .shadow(theme.raised_shadow());
         let mut options: Vec<(Option<String>, String)> =
-            vec![(None, "Whole library".to_owned())];
+            vec![(None, tr(MsgId::ChatWholeLibrary).to_string())];
         let mut labelled: Vec<(String, String)> = collections
             .iter()
             .map(|c| (c.key.clone(), collection_label(collections, c)))

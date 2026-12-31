@@ -99,7 +99,7 @@ impl ServerTools {
             .ok_or_else(unavailable)?;
         let failed = |error: ureq::Error| match error {
             ureq::Error::Timeout(_) => HostError::Unavailable(
-                "Zinc did not answer in time. It may still be working on this.".to_owned(),
+                zn_i18n::t(zn_i18n::MsgId::AppChatToolTimeout).to_string(),
             ),
             _ => unavailable(),
         };

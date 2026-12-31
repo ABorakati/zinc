@@ -20,11 +20,13 @@ use zn_ui_state::{
     DragSidebarSectionPayload, Library, LibraryView, MenuAction, PopupMenuItem, SavedSearchInfo,
     SidebarSection, TagColor, TagCount,
 };
+use zn_i18n::MsgId;
 use zn_ui_theme::{
-    ElasticScroll, ScrollEdges, ScrollInertia, TextInputEvent, ThemeTokens, WhenExt, ZnTextInput,
+    DirExt, ElasticScroll, LogicalStyled, ScrollEdges, ScrollInertia, TextInputEvent, ThemeTokens,
+    WhenExt, ZnTextInput,
     bidi::{auto_bidi, is_rtl},
-    collection_folder_color, count_badge, elastic_viewport_with_inertia, hot_call,
-    icon, is_context_menu_key, is_tab_key, parse_hex_color, sidebar_glow_layer, with_alpha,
+    collection_folder_color, count_badge, elastic_viewport_with_inertia, hot_call, icon,
+    is_context_menu_key, is_tab_key, parse_hex_color, sidebar_glow_layer, tr, with_alpha,
 };
 
 use crate::top_bar::topbar_tooltip;
@@ -35,8 +37,8 @@ const TAG_LIMIT: usize = 500;
 fn groups_menu(st: &AppState, library_id: Option<i64>) -> Vec<PopupMenuItem> {
     let group = st.libraries.iter().find(|lib| Some(lib.id) == library_id && lib.group_id.is_some());
     let any_hidden = st.libraries.iter().any(|lib| !lib.removed && st.is_group_hidden(lib));
-    let entry = |label: &str, icon: Option<&str>, checked, disabled, action| PopupMenuItem::Action {
-        label: label.into(),
+    let entry = |label: String, icon: Option<&str>, checked, disabled, action| PopupMenuItem::Action {
+        label,
         icon: icon.map(Into::into),
         shortcut: None,
         checked,
@@ -45,12 +47,22 @@ fn groups_menu(st: &AppState, library_id: Option<i64>) -> Vec<PopupMenuItem> {
         action,
     };
     let hide = group.map(|lib| {
-        let (label, icon) = if st.is_group_hidden(lib) { ("Show Group", "eye") } else { ("Hide Group", "eye-off") };
-        entry(label, Some(icon), false, false, MenuAction::ToggleGroupHidden(lib.id))
+        let (msg, icon) = if st.is_group_hidden(lib) {
+            (MsgId::SidebarShowGroup, "eye")
+        } else {
+            (MsgId::SidebarHideGroup, "eye-off")
+        };
+        entry(tr(msg).to_string(), Some(icon), false, false, MenuAction::ToggleGroupHidden(lib.id))
     });
     // It can always be switched off, also when no group is hidden any more.
     let shown = st.show_hidden_groups;
-    let show_hidden = entry("Show Hidden Groups", None, shown, !shown && !any_hidden, MenuAction::ToggleShowHiddenGroups);
+    let show_hidden = entry(
+        tr(MsgId::SidebarShowHiddenGroups).to_string(),
+        None,
+        shown,
+        !shown && !any_hidden,
+        MenuAction::ToggleShowHiddenGroups,
+    );
     hide.into_iter().chain([show_hidden]).collect()
 }
 
@@ -58,7 +70,7 @@ fn groups_menu(st: &AppState, library_id: Option<i64>) -> Vec<PopupMenuItem> {
 fn saved_search_menu(k: String, nm: String) -> Vec<PopupMenuItem> {
     let mut menu = vec![
         PopupMenuItem::Action {
-            label: "Edit Search…".into(),
+            label: tr(MsgId::SidebarEditSearch).to_string(),
             icon: Some("pencil".into()),
             shortcut: None,
             checked: false,
@@ -67,7 +79,7 @@ fn saved_search_menu(k: String, nm: String) -> Vec<PopupMenuItem> {
             action: MenuAction::EditSavedSearch(k.clone()),
         },
         PopupMenuItem::Action {
-            label: "Duplicate".into(),
+            label: tr(MsgId::SidebarDuplicate).to_string(),
             icon: Some("copy".into()),
             shortcut: None,
             checked: false,
@@ -76,7 +88,7 @@ fn saved_search_menu(k: String, nm: String) -> Vec<PopupMenuItem> {
             action: MenuAction::DuplicateSavedSearch(k.clone()),
         },
         PopupMenuItem::Action {
-            label: "Rename…".into(),
+            label: tr(MsgId::SidebarRenameEllipsis).to_string(),
             icon: Some("pen-line".into()),
             shortcut: None,
             checked: false,
@@ -91,7 +103,7 @@ fn saved_search_menu(k: String, nm: String) -> Vec<PopupMenuItem> {
     menu.extend(copy_view_link_entry(LibraryView::SavedSearch(k.clone())));
     menu.push(PopupMenuItem::Separator);
     menu.push(PopupMenuItem::Action {
-        label: "Delete".into(),
+        label: tr(MsgId::CommonDelete).to_string(),
         icon: Some("trash-2".into()),
         shortcut: None,
         checked: false,
@@ -135,7 +147,7 @@ impl Focusable for SidebarView {
     }
 }
 
-struct DragSectionGhost(&'static str);
+struct DragSectionGhost(SharedString);
 
 impl Render for DragSectionGhost {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -151,7 +163,7 @@ impl Render for DragSectionGhost {
             .text_size(px(10.5 * theme.scale))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(theme.popover_foreground)
-            .child(self.0)
+            .child(self.0.clone())
     }
 }
 
@@ -202,10 +214,23 @@ impl SidebarView {
         .detach();
 
         let tag_filter_input = cx.new(|cx| {
-            ZnTextInput::new("Filter tags…", cx)
+            ZnTextInput::new(tr(MsgId::SidebarFilterTagsPlaceholder), cx)
                 .with_transparent_bg()
                 .with_font_size(12.5)
         });
+
+        let tag_input_for_locale = tag_filter_input.clone();
+        let mut last_tag_locale_gen = zn_i18n::active_generation();
+        cx.observe(&state, move |_this, _st, cx| {
+            let cur_gen = zn_i18n::active_generation();
+            if cur_gen != last_tag_locale_gen {
+                last_tag_locale_gen = cur_gen;
+                tag_input_for_locale.update(cx, |inp, cx| {
+                    inp.set_placeholder(tr(MsgId::SidebarFilterTagsPlaceholder), cx);
+                });
+            }
+        })
+        .detach();
 
         cx.subscribe(
             &tag_filter_input,
@@ -391,7 +416,13 @@ impl SidebarView {
                 self.show_nav_target(target, cx);
                 true
             }
-            "left" | "right" => self.step_tree(key == "right", cx),
+            "left" | "right" => {
+                let expand = matches!(
+                    cx.global::<ThemeTokens>().dir.horizontal_nav(key),
+                    Some(zn_ui_theme::LogicalStep::Forward)
+                );
+                self.step_tree(expand, cx)
+            }
             // `=` is the same key as `+` without Shift.
             "+" | "=" => {
                 self.state.update(cx, |st, cx| {
@@ -501,7 +532,7 @@ impl SidebarView {
                 LibraryView::Trash => (
                     180.,
                     vec![PopupMenuItem::Action {
-                        label: "Empty Trash…".into(),
+                        label: tr(MsgId::MenuEmptyTrash).to_string(),
                         icon: Some("trash-2".into()),
                         shortcut: None,
                         checked: false,
@@ -531,7 +562,7 @@ impl SidebarView {
                     let n = col.name;
                     let mut menu = vec![
                         PopupMenuItem::Action {
-                            label: "Open in New Tab".into(),
+                            label: tr(MsgId::SidebarOpenInNewTab).to_string(),
                             icon: Some("library".into()),
                             shortcut: None,
                             checked: false,
@@ -544,7 +575,11 @@ impl SidebarView {
                         },
                         PopupMenuItem::Separator,
                         PopupMenuItem::Action {
-                            label: if is_pinned { "Unpin" } else { "Pin to top" }.into(),
+                            label: if is_pinned {
+                    tr(MsgId::SidebarUnpin).to_string()
+                } else {
+                    tr(MsgId::SidebarPinToTop).to_string()
+                },
                             icon: Some(if is_pinned { "pin-off" } else { "pin" }.into()),
                             shortcut: None,
                             checked: false,
@@ -553,7 +588,7 @@ impl SidebarView {
                             action: MenuAction::TogglePinCollection(k.clone()),
                         },
                         PopupMenuItem::Action {
-                            label: "New subcollection…".into(),
+                            label: tr(MsgId::SidebarNewSubcollection).to_string(),
                             icon: Some("folder-plus".into()),
                             shortcut: None,
                             checked: false,
@@ -562,7 +597,7 @@ impl SidebarView {
                             action: MenuAction::OpenNewCollectionDialog(Some(k.clone())),
                         },
                         PopupMenuItem::Action {
-                            label: "Rename…".into(),
+                            label: tr(MsgId::SidebarRenameEllipsis).to_string(),
                             icon: Some("pencil".into()),
                             shortcut: None,
                             checked: false,
@@ -574,7 +609,7 @@ impl SidebarView {
                             },
                         },
                         PopupMenuItem::Action {
-                            label: "Export collection…".into(),
+                            label: tr(MsgId::SidebarExportCollection).to_string(),
                             icon: Some("download".into()),
                             shortcut: None,
                             checked: false,
@@ -589,7 +624,7 @@ impl SidebarView {
                     menu.extend(copy_view_link_entry(LibraryView::Collection(k.clone())));
                     if is_nested {
                         menu.push(PopupMenuItem::Action {
-                            label: "Move to top level".into(),
+                            label: tr(MsgId::SidebarMoveToTopLevel).to_string(),
                             icon: Some("corner-left-up".into()),
                             shortcut: None,
                             checked: false,
@@ -600,7 +635,7 @@ impl SidebarView {
                     }
                     menu.push(PopupMenuItem::Separator);
                     menu.push(PopupMenuItem::Action {
-                        label: "Delete collection…".into(),
+                        label: tr(MsgId::SidebarDeleteCollection).to_string(),
                         icon: Some("trash-2".into()),
                         shortcut: None,
                         checked: false,
@@ -612,7 +647,7 @@ impl SidebarView {
                         },
                     });
                     menu.push(PopupMenuItem::Action {
-                        label: "Delete collection and items…".into(),
+                        label: tr(MsgId::SidebarDeleteCollectionAndItems).to_string(),
                         icon: Some("trash-2".into()),
                         shortcut: None,
                         checked: false,
@@ -633,7 +668,7 @@ impl SidebarView {
                     190.,
                     vec![
                         PopupMenuItem::Action {
-                            label: "New Collection…".into(),
+                            label: tr(MsgId::MenuNewCollection).to_string(),
                             icon: Some("folder-plus".into()),
                             shortcut: None,
                             checked: false,
@@ -642,7 +677,7 @@ impl SidebarView {
                             action: MenuAction::OpenNewCollectionDialog(None),
                         },
                         PopupMenuItem::Action {
-                            label: "New Saved Search…".into(),
+                            label: tr(MsgId::MenuNewSavedSearch).to_string(),
                             icon: Some("search".into()),
                             shortcut: None,
                             checked: false,
@@ -896,7 +931,7 @@ impl SidebarView {
         let mut root = div()
             .id("sidebar-root")
             .role(Role::Tree)
-            .aria_label("Libraries and collections")
+            .aria_label(tr(MsgId::SidebarLibrariesAndCollectionsAria))
             .min_w_0()
             .flex()
             .flex_col()
@@ -1014,7 +1049,10 @@ impl SidebarView {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.primary_deep)
                             .whitespace_nowrap()
-                            .child(format!("{count} selected")),
+                            .child(zn_ui_theme::tf(
+                        MsgId::SidebarSelectedCount,
+                        &[("count", zn_i18n::Arg::Int(count as i64))],
+                    )),
                     ),
             )
             .child(
@@ -1037,7 +1075,7 @@ impl SidebarView {
                             st.clear_multi_view_selection(cx);
                         });
                     }))
-                    .child("Clear"),
+                    .child(tr(MsgId::ListClear)),
             )
     }
 
@@ -1066,11 +1104,20 @@ impl SidebarView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let (id, label) = match section {
-            SidebarSection::Library => ("sidebar-hdr-library", "LIBRARY"),
-            SidebarSection::SavedSearches => ("sidebar-hdr-searches", "SAVED SEARCHES"),
-            SidebarSection::Collections => ("sidebar-hdr-collections", "COLLECTIONS"),
-            SidebarSection::GroupLibraries => ("sidebar-hdr-groups", "GROUP LIBRARIES"),
+            SidebarSection::Library => ("sidebar-hdr-library", tr(MsgId::SidebarHdrLibrary)),
+            SidebarSection::SavedSearches => (
+                "sidebar-hdr-searches",
+                tr(MsgId::SidebarHdrSavedSearches),
+            ),
+            SidebarSection::Collections => {
+                ("sidebar-hdr-collections", tr(MsgId::SidebarHdrCollections))
+            }
+            SidebarSection::GroupLibraries => (
+                "sidebar-hdr-groups",
+                tr(MsgId::SidebarHdrGroupLibraries),
+            ),
         };
+        let ghost_label = label.clone();
         let toggle = cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_section(section, cx));
         section_header(id, label, None, open, action, theme, toggle)
             .debug_selector(move || id.to_owned())
@@ -1080,7 +1127,7 @@ impl SidebarView {
                 }))
             })
             .on_drag(DragSidebarSectionPayload(section), move |_, _pos, _window, cx| {
-                cx.new(|_| DragSectionGhost(label))
+                cx.new(|_| DragSectionGhost(ghost_label.clone()))
             })
             .on_drop::<DragSidebarSectionPayload>(cx.listener(
                 move |this, dragged: &DragSidebarSectionPayload, _window, cx| {
@@ -1118,7 +1165,7 @@ impl SidebarView {
             sec = sec
                 .child(self.render_special_row(
                     "nav-my-library",
-                    "My Library",
+                    tr(MsgId::SidebarMyLibrary),
                     "library",
                     snap.is_view_selected(1, &LibraryView::MyLibrary),
                     None,
@@ -1129,7 +1176,7 @@ impl SidebarView {
                 ))
                 .child(self.render_special_row(
                     "nav-unfiled",
-                    "Unfiled",
+                    tr(MsgId::SidebarUnfiled),
                     "inbox",
                     snap.is_view_selected(1, &LibraryView::Unfiled),
                     None,
@@ -1140,7 +1187,7 @@ impl SidebarView {
                 ))
                 .child(self.render_special_row(
                     "nav-publications",
-                    "My Publications",
+                    tr(MsgId::SidebarMyPublications),
                     "book-user",
                     snap.is_view_selected(1, &LibraryView::Publications),
                     None,
@@ -1151,7 +1198,7 @@ impl SidebarView {
                 ))
                 .child(self.render_special_row(
                     "nav-trash",
-                    "Trash",
+                    tr(MsgId::SidebarTrash),
                     "trash-2",
                     snap.is_view_selected(1, &LibraryView::Trash),
                     None,
@@ -1162,7 +1209,7 @@ impl SidebarView {
                 ))
                 .child(self.render_special_row(
                     "nav-duplicates",
-                    "Duplicate Items",
+                    tr(MsgId::SidebarDuplicateItems),
                     "copy",
                     snap.is_view_selected(1, &LibraryView::Duplicates),
                     (snap.duplicate_count > 0).then_some(snap.duplicate_count),
@@ -1180,7 +1227,7 @@ impl SidebarView {
     fn render_special_row(
         &self,
         id: &'static str,
-        label: &'static str,
+        label: SharedString,
         icon_name: &'static str,
         selected: bool,
         count: Option<i64>,
@@ -1205,10 +1252,11 @@ impl SidebarView {
             .id(id)
             .debug_selector(move || id.into())
             .role(Role::TreeItem)
-            .aria_label(label)
+            .aria_label(label.clone())
             .aria_selected(selected)
             .when(selected, |d| d.aria_active_descendant())
             .flex()
+            .flex_row_dir(theme.dir)
             .min_h(px(28.))
             .mb(px(1.))
             .w_full()
@@ -1216,8 +1264,8 @@ impl SidebarView {
             .gap(px(4.))
             .rounded(px(theme.radius_md))
             .border_1()
-            .pl(px(24.))
-            .pr(px(8.))
+            .ps(theme.dir, px(24.))
+            .pe(theme.dir, px(8.))
             .cursor_pointer()
             .when(selected, |d| {
                 d.bg(theme.background)
@@ -1279,6 +1327,7 @@ impl SidebarView {
                         FontWeight::NORMAL
                     })
                     .text_color(label_color)
+                    .text_start(theme.dir)
                     .child(label),
             );
 
@@ -1296,7 +1345,7 @@ impl SidebarView {
                             pos,
                             180.,
                             vec![PopupMenuItem::Action {
-                                label: "Empty Trash…".into(),
+                                label: tr(MsgId::MenuEmptyTrash).to_string(),
                                 icon: Some("trash-2".into()),
                                 shortcut: None,
                                 checked: false,
@@ -1335,7 +1384,7 @@ impl SidebarView {
             .rounded(px(theme.radius_md))
             .cursor_pointer()
             .hover(move |s| s.bg(accent))
-            .tooltip(topbar_tooltip("New saved search"))
+            .tooltip(topbar_tooltip(tr(MsgId::SidebarNewSavedSearchTip)))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.state.update(cx, |st, cx| {
                     st.run_menu_action(MenuAction::OpenSavedSearchBuilderForSave, cx);
@@ -1360,7 +1409,7 @@ impl SidebarView {
                         .py(px(4.))
                         .text_size(px(12. * theme.scale))
                         .text_color(theme.muted_foreground)
-                        .child("No saved searches"),
+                        .child(tr(MsgId::SidebarNoSavedSearches)),
                 );
             }
             let ordered_searches: Rc<[LibraryView]> = searches
@@ -1502,15 +1551,15 @@ impl SidebarView {
             .rounded(px(theme.radius_md))
             .cursor_pointer()
             .hover(move |s| s.bg(accent))
-            .tooltip(topbar_tooltip("Sort collections"))
+            .tooltip(topbar_tooltip(tr(MsgId::SidebarSortCollections)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
                     let pos = ev.position;
-                    let mut items = vec![PopupMenuItem::Heading("Sort collections".into())];
+                    let mut items = vec![PopupMenuItem::Heading(tr(MsgId::SidebarSortCollections).to_string())];
                     for &k in CollectionSortKey::ALL {
                         items.push(PopupMenuItem::Action {
-                            label: k.label().into(),
+                            label: k.label_tr().to_string(),
                             icon: None,
                             shortcut: None,
                             checked: current_sort == k,
@@ -1544,15 +1593,15 @@ impl SidebarView {
             .rounded(px(theme.radius_md))
             .cursor_pointer()
             .hover(move |s| s.bg(accent))
-            .tooltip(topbar_tooltip("Group collections"))
+            .tooltip(topbar_tooltip(tr(MsgId::SidebarGroupCollections)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
                     let pos = ev.position;
-                    let mut items = vec![PopupMenuItem::Heading("Group collections".into())];
+                    let mut items = vec![PopupMenuItem::Heading(tr(MsgId::SidebarGroupCollections).to_string())];
                     for &g in CollectionGroupKey::ALL {
                         items.push(PopupMenuItem::Action {
-                            label: g.label().into(),
+                            label: g.label_tr().to_string(),
                             icon: None,
                             shortcut: None,
                             checked: current_group == g,
@@ -1563,7 +1612,7 @@ impl SidebarView {
                     }
                     items.push(PopupMenuItem::Separator);
                     items.push(PopupMenuItem::Action {
-                        label: "New section…".into(),
+                        label: tr(MsgId::SidebarNewSection).to_string(),
                         icon: Some("folder-plus".into()),
                         shortcut: None,
                         checked: false,
@@ -1596,7 +1645,7 @@ impl SidebarView {
             .rounded(px(theme.radius_md))
             .cursor_pointer()
             .hover(move |s| s.bg(accent))
-            .tooltip(topbar_tooltip("New collection"))
+            .tooltip(topbar_tooltip(tr(MsgId::SidebarNewCollectionTip)))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.state.update(cx, |st, cx| {
                     st.open_dialog = Some(ActiveDialog::NewCollection {
@@ -1653,7 +1702,7 @@ impl SidebarView {
                         .py(px(4.))
                         .text_size(px(12. * theme.scale))
                         .text_color(theme.muted_foreground)
-                        .child("No collections"),
+                        .child(tr(MsgId::SidebarNoCollectionsShort)),
                 );
             } else {
                 let mut seen_col_keys = HashSet::new();
@@ -1788,7 +1837,7 @@ impl SidebarView {
                             185.,
                             vec![
                                 PopupMenuItem::Action {
-                                    label: "Rename section…".into(),
+                                    label: tr(MsgId::SidebarRenameSection).to_string(),
                                     icon: Some("pencil".into()),
                                     shortcut: None,
                                     checked: false,
@@ -1799,7 +1848,7 @@ impl SidebarView {
                                     ),
                                 },
                                 PopupMenuItem::Action {
-                                    label: "Delete section".into(),
+                                    label: tr(MsgId::SidebarDeleteSection).to_string(),
                                     icon: Some("trash-2".into()),
                                     shortcut: None,
                                     checked: false,
@@ -1883,11 +1932,11 @@ impl SidebarView {
         if has_children {
             chevron_slot = chevron_slot
                 .role(Role::DisclosureTriangle)
-                .aria_label(if expanded {
-                    "Collapse subcollections"
+                .aria_label(tr(if expanded {
+                    MsgId::A11yCollapseSubcollections
                 } else {
-                    "Expand subcollections"
-                })
+                    MsgId::A11yExpandSubcollections
+                }))
                 .aria_expanded(expanded)
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1903,7 +1952,7 @@ impl SidebarView {
                     if expanded {
                         "chevron-down"
                     } else {
-                        "chevron-right"
+                        theme.dir.directional_icon("chevron-right")
                     },
                     14.,
                     theme.muted_foreground,
@@ -1917,6 +1966,7 @@ impl SidebarView {
             .id(("col-row", idx))
             .debug_selector(move || format!("col-row-{idx}"))
             .flex()
+            .flex_row_dir(theme.dir)
             .flex_1()
             .min_w_0()
             .min_h(px(26.))
@@ -1963,7 +2013,7 @@ impl SidebarView {
                         FontWeight::NORMAL
                     })
                     .text_color(label_color)
-                    .when(col_rtl, |d| d.text_right())
+                    .when(col_rtl || theme.dir.is_rtl(), |d| d.text_right())
                     .child(col_display_name),
             );
 
@@ -2008,6 +2058,7 @@ impl SidebarView {
             .when(has_children, |d| d.aria_expanded(expanded))
             .when(selected, |d| d.aria_active_descendant())
             .flex()
+            .flex_row_dir(theme.dir)
             .min_h(px(28.))
             .mb(px(1.))
             .w_full()
@@ -2015,8 +2066,8 @@ impl SidebarView {
             .gap(px(6.))
             .rounded(px(theme.radius_md))
             .border_1()
-            .pl(px(6. + row.depth as f32 * 14.))
-            .pr(px(8.))
+            .ps(theme.dir, px(6. + row.depth as f32 * 14.))
+            .pe(theme.dir, px(8.))
             .when(selected, |d| {
                 d.bg(theme.background)
                     .border_color(theme.pill_ring_color())
@@ -2070,7 +2121,7 @@ impl SidebarView {
                         let library_id = st.library_id;
                         let mut menu = vec![
                             PopupMenuItem::Action {
-                                label: "Open in New Tab".into(),
+                                label: tr(MsgId::SidebarOpenInNewTab).to_string(),
                                 icon: Some("library".into()),
                                 shortcut: None,
                                 checked: false,
@@ -2084,9 +2135,9 @@ impl SidebarView {
                             PopupMenuItem::Separator,
                             PopupMenuItem::Action {
                                 label: if is_pinned {
-                                    "Unpin".into()
+                                    tr(MsgId::SidebarUnpin).to_string()
                                 } else {
-                                    "Pin to top".into()
+                                    tr(MsgId::SidebarPinToTop).to_string()
                                 },
                                 icon: Some(if is_pinned { "pin-off" } else { "pin" }.into()),
                                 shortcut: None,
@@ -2096,7 +2147,7 @@ impl SidebarView {
                                 action: MenuAction::TogglePinCollection(k.clone()),
                             },
                             PopupMenuItem::Action {
-                                label: "Change colour…".into(),
+                                label: tr(MsgId::SidebarChangeColour).to_string(),
                                 icon: Some("palette".into()),
                                 shortcut: None,
                                 checked: false,
@@ -2108,7 +2159,7 @@ impl SidebarView {
                                 },
                             },
                             PopupMenuItem::Action {
-                                label: "Change icon…".into(),
+                                label: tr(MsgId::SidebarChangeIcon).to_string(),
                                 icon: Some("shapes".into()),
                                 shortcut: None,
                                 checked: false,
@@ -2123,7 +2174,7 @@ impl SidebarView {
 
                         if !is_nested {
                             menu.push(PopupMenuItem::Action {
-                                label: "Move to section…".into(),
+                                label: tr(MsgId::SidebarMoveToSection).to_string(),
                                 icon: Some("folder-tree".into()),
                                 shortcut: None,
                                 checked: false,
@@ -2136,7 +2187,7 @@ impl SidebarView {
                             });
                         } else {
                             menu.push(PopupMenuItem::Action {
-                                label: "Move to top level".into(),
+                                label: tr(MsgId::SidebarMoveToTopLevel).to_string(),
                                 icon: Some("corner-left-up".into()),
                                 shortcut: None,
                                 checked: false,
@@ -2148,7 +2199,7 @@ impl SidebarView {
 
                         menu.push(PopupMenuItem::Separator);
                         menu.push(PopupMenuItem::Action {
-                            label: "New subcollection…".into(),
+                            label: tr(MsgId::SidebarNewSubcollection).to_string(),
                             icon: Some("folder-plus".into()),
                             shortcut: None,
                             checked: false,
@@ -2157,7 +2208,7 @@ impl SidebarView {
                             action: MenuAction::OpenNewCollectionDialog(Some(k.clone())),
                         });
                         menu.push(PopupMenuItem::Action {
-                            label: "Rename…".into(),
+                            label: tr(MsgId::SidebarRenameEllipsis).to_string(),
                             icon: Some("pencil".into()),
                             shortcut: None,
                             checked: false,
@@ -2169,7 +2220,7 @@ impl SidebarView {
                             },
                         });
                         menu.push(PopupMenuItem::Action {
-                            label: "Export collection…".into(),
+                            label: tr(MsgId::SidebarExportCollection).to_string(),
                             icon: Some("download".into()),
                             shortcut: None,
                             checked: false,
@@ -2183,7 +2234,7 @@ impl SidebarView {
                         menu.extend(copy_view_link_entry(LibraryView::Collection(k.clone())));
                         menu.push(PopupMenuItem::Separator);
                         menu.push(PopupMenuItem::Action {
-                            label: "Delete collection…".into(),
+                            label: tr(MsgId::SidebarDeleteCollection).to_string(),
                             icon: Some("trash-2".into()),
                             shortcut: None,
                             checked: false,
@@ -2195,7 +2246,7 @@ impl SidebarView {
                             },
                         });
                         menu.push(PopupMenuItem::Action {
-                            label: "Delete collection and items…".into(),
+                            label: tr(MsgId::SidebarDeleteCollectionAndItems).to_string(),
                             icon: Some("trash-2".into()),
                             shortcut: None,
                             checked: false,
@@ -2261,11 +2312,12 @@ impl SidebarView {
             if group_libs.is_empty() {
                 sec = sec.child(
                     div()
-                        .pl(px(24.))
+                        .ps(theme.dir, px(24.))
                         .py(px(4.))
                         .text_size(px(12. * theme.scale))
                         .text_color(theme.muted_foreground)
-                        .child("All groups are hidden"),
+                        .text_start(theme.dir)
+                        .child(tr(MsgId::SidebarAllGroupsHidden)),
                 );
             }
             let group_ids: Rc<[i64]> = group_libs.iter().map(|(l, _)| l.id).collect::<Vec<_>>().into();
@@ -2288,6 +2340,7 @@ impl SidebarView {
                     .id(("group-lib", idx))
                     .debug_selector(move || format!("group-lib-{lib_id}"))
                     .flex()
+                    .flex_row_dir(theme.dir)
                     .min_h(px(28.))
                     .mb(px(1.))
                     .w_full()
@@ -2295,8 +2348,8 @@ impl SidebarView {
                     .gap(px(6.))
                     .rounded(px(theme.radius_md))
                     .border_1()
-                    .pl(px(24.))
-                    .pr(px(8.))
+                    .ps(theme.dir, px(24.))
+                    .pe(theme.dir, px(8.))
                     .cursor_pointer()
                     .when(selected, |d| {
                         d.bg(theme.background)
@@ -2386,7 +2439,7 @@ impl SidebarView {
                         .justify_center()
                         .rounded(px(theme.radius_md))
                         .hover(move |s| s.bg(accent))
-                        .tooltip(topbar_tooltip("Show group"))
+                        .tooltip(topbar_tooltip(tr(MsgId::SidebarShowGroupTooltip)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.state.update(cx, |st, cx| st.toggle_group_hidden(lib_id, cx));
                         }))
@@ -2429,13 +2482,13 @@ impl SidebarView {
             .rounded(px(theme.radius_md))
             .cursor_pointer()
             .hover(move |s| s.bg(accent))
-            .tooltip(topbar_tooltip("Tag options"))
+            .tooltip(topbar_tooltip(tr(MsgId::SidebarTagOptions)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
                     let pos = ev.position;
                     let mut items = vec![PopupMenuItem::Action {
-                        label: "Display Automatic".into(),
+                        label: tr(MsgId::SidebarDisplayAutomatic).to_string(),
                         icon: None,
                         shortcut: None,
                         checked: show_auto,
@@ -2445,7 +2498,7 @@ impl SidebarView {
                     }];
                     if has_filter {
                         items.push(PopupMenuItem::Action {
-                            label: "Deselect All".into(),
+                            label: tr(MsgId::SidebarDeselectAll).to_string(),
                             icon: Some("x".into()),
                             shortcut: None,
                             checked: false,
@@ -2456,7 +2509,7 @@ impl SidebarView {
                     }
                     items.push(PopupMenuItem::Separator);
                     items.push(PopupMenuItem::Action {
-                        label: "Delete Automatic Tags in This Library…".into(),
+                        label: tr(MsgId::SidebarDeleteAutomaticTags).to_string(),
                         icon: Some("trash-2".into()),
                         shortcut: None,
                         checked: false,
@@ -2484,7 +2537,7 @@ impl SidebarView {
 
         pane = pane.child(section_header(
             "sidebar-hdr-tags",
-            "TAGS",
+            tr(MsgId::SidebarHdrTags),
             Some("tag"),
             snap.tags_section_open,
             Some(menu_btn),
@@ -2575,11 +2628,11 @@ impl SidebarView {
                     .text_size(px(12. * theme.scale))
                     .text_color(theme.muted_foreground)
                     .child(if snap.tags_loading {
-                        "Loading tags…"
+                        tr(MsgId::SidebarLoadingTags)
                     } else if !has_visible_tags {
-                        "No tags"
+                        tr(MsgId::SidebarNoTags)
                     } else {
-                        "No matching tags"
+                        tr(MsgId::SidebarNoMatchingTags)
                     }),
             );
         } else {
@@ -2651,7 +2704,7 @@ impl SidebarView {
                             let pos = ev.position;
                             let t = tag_for_menu.clone();
                             let mut items = vec![PopupMenuItem::Action {
-                                label: "Assign Color (1–9)…".into(),
+                                label: tr(MsgId::SidebarAssignColorSlots).to_string(),
                                 icon: Some("palette".into()),
                                 shortcut: None,
                                 checked: false,
@@ -2661,7 +2714,7 @@ impl SidebarView {
                             }];
                             if has_color {
                                 items.push(PopupMenuItem::Action {
-                                    label: "Remove colour".into(),
+                                    label: tr(MsgId::SidebarRemoveColour).to_string(),
                                     icon: Some("circle-slash".into()),
                                     shortcut: None,
                                     checked: false,
@@ -2671,7 +2724,7 @@ impl SidebarView {
                                 });
                             }
                             items.push(PopupMenuItem::Action {
-                                label: "Rename Tag…".into(),
+                                label: tr(MsgId::SidebarRenameTag).to_string(),
                                 icon: Some("pencil".into()),
                                 shortcut: None,
                                 checked: false,
@@ -2680,7 +2733,7 @@ impl SidebarView {
                                 action: MenuAction::OpenRenameTagDialog(t.clone()),
                             });
                             items.push(PopupMenuItem::Action {
-                                label: "Merge into Tag…".into(),
+                                label: tr(MsgId::SidebarMergeIntoTag).to_string(),
                                 icon: Some("git-merge".into()),
                                 shortcut: None,
                                 checked: false,
@@ -2690,7 +2743,7 @@ impl SidebarView {
                             });
                             items.push(PopupMenuItem::Separator);
                             items.push(PopupMenuItem::Action {
-                                label: "Delete Tag…".into(),
+                                label: tr(MsgId::SidebarDeleteTagEllipsis).to_string(),
                                 icon: Some("trash-2".into()),
                                 shortcut: None,
                                 checked: false,
@@ -2760,7 +2813,10 @@ impl SidebarView {
                         .px(px(6.))
                         .text_size(px(12. * theme.scale))
                         .text_color(theme.muted_foreground)
-                        .child(format!("+ {} more", total_filtered - TAG_LIMIT)),
+                        .child(zn_ui_theme::tf(
+                        MsgId::SidebarPlusMore,
+                        &[("count", zn_i18n::Arg::Int((total_filtered - TAG_LIMIT) as i64))],
+                    )),
                 );
             }
         }
@@ -2795,31 +2851,33 @@ impl Render for SidebarView {
 
 fn section_header(
     id: &'static str,
-    label: &'static str,
+    label: impl Into<SharedString>,
     leading_icon: Option<&'static str>,
     open: bool,
     action: Option<gpui::AnyElement>,
     theme: &ThemeTokens,
     on_toggle: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> Stateful<Div> {
+    let label: SharedString = label.into();
     let hover_bg = theme.border_soft;
     let glass = theme.glass;
     let mut toggle = div()
         .id(id)
         .flex()
+        .flex_row_dir(theme.dir)
         .flex_1()
         .min_w_0()
         .overflow_hidden()
         .items_center()
         .gap(px(5.))
-        .pl(px(8.))
-        .pr(px(4.))
+        .ps(theme.dir, px(8.))
+        .pe(theme.dir, px(4.))
         .py(px(4.))
         .child(icon(
             if open {
                 "chevron-down"
             } else {
-                "chevron-right"
+                theme.dir.directional_icon("chevron-right")
             },
             12.,
             theme.muted_foreground,
@@ -2838,6 +2896,7 @@ fn section_header(
             .text_size(px(10.5 * theme.scale))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(theme.muted_foreground)
+            .text_start(theme.dir)
             .whitespace_nowrap()
             .child(label),
     );
@@ -2846,6 +2905,7 @@ fn section_header(
         .id(SharedString::from(format!("{id}-row")))
         .relative()
         .flex()
+        .flex_row_dir(theme.dir)
         .flex_none()
         .min_h(px(26.))
         .mb(px(4.))
@@ -2855,7 +2915,7 @@ fn section_header(
         .justify_between()
         .gap(px(4.))
         .rounded(px(theme.radius_md))
-        .pr(px(4.))
+        .pe(theme.dir, px(4.))
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
         .active(move |s| {
@@ -3183,6 +3243,7 @@ pub(crate) fn hash_theme_sig(st: &AppState, theme: Option<&ThemeTokens>) -> u64 
     if let Some(t) = theme {
         t.dark.hash(&mut h);
         t.scale.to_bits().hash(&mut h);
+        t.locale_generation.hash(&mut h);
         t.base_size.to_bits().hash(&mut h);
         t.primary.h.to_bits().hash(&mut h);
         t.primary.s.to_bits().hash(&mut h);

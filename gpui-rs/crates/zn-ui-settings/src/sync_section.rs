@@ -8,11 +8,12 @@
 
 use gpui::prelude::*;
 use gpui::{div, px, App, Context, Div, Entity, IntoElement, ParentElement, Styled};
+use zn_i18n::MsgId;
 use zn_ui_state::{
     key_storage_note, AppState, SyncFileStorage, SyncFilesMode, WebDavCheck, ZOTERO_KEYS_URL,
 };
 use zn_ui_theme::text_input::ZnTextInput;
-use zn_ui_theme::{button, toggle_switch, ButtonVariant, ThemeTokens};
+use zn_ui_theme::{button, toggle_switch, tr, tr_args, ButtonVariant, ThemeTokens};
 
 use crate::controls::{segmented, setting_row, setting_row_block, status_badge, BadgeTone};
 use crate::sections::SettingMeta;
@@ -75,8 +76,8 @@ pub(crate) fn render_row(
             )
         }
         _ => setting_row(
-            meta.label,
-            meta.description,
+            crate::sections::localized_setting_label(meta).as_ref(),
+            crate::sections::localized_setting_description(meta).as_deref(),
             last,
             div().into_any_element(),
             theme,
@@ -121,16 +122,20 @@ fn account_row(
         .items_center()
         .gap(px(8.));
     if account.key_set {
+        let acct_label = account.account_label();
         badges = badges
             .child(status_badge(
-                format!("Signed in \u{b7} {}", account.account_label()),
+                tr_args(
+                    MsgId::SettingsSyncSignedInAccount,
+                    &[("account", acct_label.as_str())],
+                ),
                 BadgeTone::Success,
                 theme,
             ))
             .child(
                 button(
                     "settings-zotero-remove-key",
-                    "Remove key",
+                    zn_ui_theme::tr(zn_i18n::MsgId::SettingsRemoveKey),
                     Some("log-out"),
                     ButtonVariant::Outline,
                     26.,
@@ -144,11 +149,10 @@ fn account_row(
                 }),
             );
     } else {
-        badges = badges.child(status_badge("Not signed in", BadgeTone::Muted, theme));
+        badges = badges.child(status_badge(zn_ui_theme::tr(zn_i18n::MsgId::SettingsStatusNotSignedIn).as_ref(), BadgeTone::Muted, theme));
     }
     if account.busy {
-        badges = badges.child(status_badge(
-            "Checking key\u{2026}",
+        badges = badges.child(status_badge(zn_ui_theme::tr(zn_i18n::MsgId::SettingsCheckingKey),
             BadgeTone::Primary,
             theme,
         ));
@@ -161,9 +165,9 @@ fn account_row(
 
     // The field never shows a saved key again: it starts empty, and who is linked is named above.
     let connect_label = if account.key_set {
-        "Replace key"
+        tr(MsgId::SettingsReplaceKey)
     } else {
-        "Connect"
+        tr(MsgId::ChromeConnectBtn)
     };
     col = col.child(
         div()
@@ -207,7 +211,7 @@ fn account_row(
             .child(
                 button(
                     "settings-zotero-signin",
-                    "Sign in via Browser\u{2026}",
+                    zn_ui_theme::tr(zn_i18n::MsgId::SettingsSignInViaBrowser),
                     Some("external-link"),
                     ButtonVariant::Ghost,
                     28.,
@@ -229,7 +233,7 @@ fn account_row(
         col = col.child(
             button(
                 "settings-zotero-switch-account",
-                "Switch to this account\u{2026}",
+                zn_ui_theme::tr(zn_i18n::MsgId::SettingsSwitchToAccount),
                 Some("users"),
                 ButtonVariant::Outline,
                 26.,
@@ -249,9 +253,11 @@ fn account_row(
     }
 
     col = col.child(note_line(
-        format!(
-            "Create a key at {ZOTERO_KEYS_URL} with library read/write access and file access."
-        ),
+        tr_args(
+            MsgId::SettingsSyncCreateKeyHint,
+            &[("url", ZOTERO_KEYS_URL)],
+        )
+        .to_string(),
         theme,
     ));
     if let Some(note) = key_storage_note() {
@@ -259,8 +265,8 @@ fn account_row(
     }
 
     setting_row_block(
-        meta.label,
-        meta.description,
+        crate::sections::localized_setting_label(meta).as_ref(),
+        crate::sections::localized_setting_description(meta).as_deref(),
         last,
         col.into_any_element(),
         theme,
@@ -275,13 +281,16 @@ fn files_row(
     snap: &SettingsSnapshot,
     theme: &ThemeTokens,
 ) -> Div {
+    let lbl_off = tr(MsgId::CommonOff);
+    let lbl_dl = tr(MsgId::SettingsSyncFilesDownloadOnly);
+    let lbl_sync = tr(MsgId::SettingsSyncFilesDownloadUpload);
     let ctrl = segmented(
         "settings-zotero-files",
         snap.zotero_sync.settings.files,
         &[
-            (SyncFilesMode::Off, "Off"),
-            (SyncFilesMode::Download, "Download only"),
-            (SyncFilesMode::Sync, "Download and upload"),
+            (SyncFilesMode::Off, lbl_off.as_ref()),
+            (SyncFilesMode::Download, lbl_dl.as_ref()),
+            (SyncFilesMode::Sync, lbl_sync.as_ref()),
         ],
         theme,
         {
@@ -292,7 +301,7 @@ fn files_row(
         },
     )
     .into_any_element();
-    setting_row(meta.label, meta.description, last, ctrl, theme)
+    setting_row(crate::sections::localized_setting_label(meta).as_ref(), crate::sections::localized_setting_description(meta).as_deref(), last, ctrl, theme)
 }
 
 /// Where attachment files are kept, and the WebDAV server when it is one.
@@ -306,12 +315,13 @@ fn file_storage_row(
     cx: &Context<SettingsView>,
 ) -> Div {
     let settings = &snap.zotero_sync.settings;
+    let lbl_webdav = tr(MsgId::SettingsSyncWebdavServer);
     let choice = segmented(
         "settings-sync-file-storage",
         settings.file_storage,
         &[
             (SyncFileStorage::Zotero, "zotero.org"),
-            (SyncFileStorage::WebDav, "WebDAV server"),
+            (SyncFileStorage::WebDav, lbl_webdav.as_ref()),
         ],
         theme,
         {
@@ -331,8 +341,8 @@ fn file_storage_row(
         col = webdav_server(col, view, state, snap, theme, cx);
     }
     setting_row_block(
-        meta.label,
-        meta.description,
+        crate::sections::localized_setting_label(meta).as_ref(),
+        crate::sections::localized_setting_description(meta).as_deref(),
         last,
         col.into_any_element(),
         theme,
@@ -351,8 +361,12 @@ pub(crate) fn update_password_hint(
     let saved = state
         .read(cx)
         .is_saved_webdav_server(address.read(cx).text(), user.read(cx).text());
-    let hint = if saved { "********" } else { "Password" };
-    if password.read(cx).placeholder() != hint {
+    let hint = if saved {
+        gpui::SharedString::new_static("********")
+    } else {
+        tr(MsgId::SettingsLabelPassword)
+    };
+    if password.read(cx).placeholder() != hint.as_ref() {
         password.update(cx, |input, cx| input.set_placeholder(hint, cx));
     }
 }
@@ -383,7 +397,7 @@ fn webdav_server(
             .child(
                 button(
                     "settings-sync-webdav-save",
-                    "Save and test",
+                    zn_ui_theme::tr(zn_i18n::MsgId::SettingsSaveAndTest),
                     Some("shield-check"),
                     ButtonVariant::Primary,
                     28.,
@@ -416,7 +430,7 @@ fn webdav_server(
             div().flex().child(
                 button(
                     "settings-sync-webdav-remove",
-                    "Remove server",
+                    zn_ui_theme::tr(zn_i18n::MsgId::SettingsRemoveServer),
                     Some("trash-2"),
                     ButtonVariant::Ghost,
                     26.,
@@ -437,22 +451,28 @@ fn webdav_server(
     let badge = |text: &str, tone| div().flex().child(status_badge(text.to_owned(), tone, theme));
     col = match &snap.zotero_sync.webdav_check {
         WebDavCheck::NotChecked if settings.webdav_url.is_empty() => {
-            col.child(badge("Not set up", BadgeTone::Muted))
+            col.child(badge(zn_ui_theme::tr(zn_i18n::MsgId::SettingsStatusNotSetUp).as_ref(), BadgeTone::Muted))
         }
         WebDavCheck::NotChecked => col.child(note_line(
-            "Your password is saved. Type a new one only to replace it.".to_owned(),
+            tr(MsgId::SettingsSyncPasswordSavedHint).to_string(),
             theme,
         )),
-        WebDavCheck::Checking => col.child(badge("Checking\u{2026}", BadgeTone::Primary)),
-        WebDavCheck::Works => col.child(badge("The server works", BadgeTone::Success)),
+        WebDavCheck::Checking => col.child(badge(zn_ui_theme::tr(zn_i18n::MsgId::SettingsStatusChecking).as_ref(), BadgeTone::Primary)),
+        WebDavCheck::Works => col.child(badge(zn_ui_theme::tr(zn_i18n::MsgId::SettingsStatusServerWorks).as_ref(), BadgeTone::Success)),
         WebDavCheck::FolderMissing(folder) => col
             .child(note_line(
                 if folder.ends_with("/zotero/zotero/") {
-                    format!(
-                        "The server works, but the folder {folder} does not exist. Zinc adds /zotero to the address, as Zotero does, so leave it out."
+                    tr_args(
+                        MsgId::SettingsSyncWebdavFolderZoteroHint,
+                        &[("folder", folder.as_str())],
                     )
+                    .to_string()
                 } else {
-                    format!("The server works, but the folder {folder} does not exist yet.")
+                    tr_args(
+                        MsgId::SettingsSyncWebdavFolderMissing,
+                        &[("folder", folder.as_str())],
+                    )
+                    .to_string()
                 },
                 theme,
             ))
@@ -460,7 +480,7 @@ fn webdav_server(
                 div().flex().child(
                     button(
                         "settings-sync-webdav-create",
-                        "Create folder",
+                        zn_ui_theme::tr(zn_i18n::MsgId::SettingsCreateFolder),
                         Some("folder-plus"),
                         ButtonVariant::Outline,
                         26.,
@@ -475,27 +495,30 @@ fn webdav_server(
                     }),
                 ),
             ),
-        WebDavCheck::Failed(message) => {
-            col.child(error_line(format!("This did not work: {message}."), theme))
-        }
+        WebDavCheck::Failed(message) => col.child(error_line(
+            tr_args(
+                MsgId::SettingsSyncWebdavError,
+                &[("message", message.as_str())],
+            )
+            .to_string(),
+            theme,
+        )),
     };
     if live_address.starts_with("http://")
         || settings.webdav_url.trim().to_ascii_lowercase().starts_with("http://")
     {
         col = col.child(note_line(
-            "This address starts with http://, so your password and files are sent unencrypted."
-                .to_owned(),
+            tr(MsgId::SettingsSyncHttpUnencryptedWarn).to_string(),
             theme,
         ));
     }
     match settings.files {
         SyncFilesMode::Off => col.child(note_line(
-            "No files are synced now: Attachment files is set to Off.".to_owned(),
+            tr(MsgId::SettingsSyncFilesOffNote).to_string(),
             theme,
         )),
         SyncFilesMode::Download => col.child(note_line(
-            "Files you add here are not uploaded: Attachment files is set to Download only."
-                .to_owned(),
+            tr(MsgId::SettingsSyncFilesDownloadNote).to_string(),
             theme,
         )),
         SyncFilesMode::Sync => col,
@@ -513,7 +536,7 @@ fn toggle_row(
     let ctrl = toggle_switch(id, checked, theme)
         .on_click(move |_ev, _window, cx| on_toggle(!checked, cx))
         .into_any_element();
-    setting_row(meta.label, meta.description, last, ctrl, theme)
+    setting_row(crate::sections::localized_setting_label(meta).as_ref(), crate::sections::localized_setting_description(meta).as_deref(), last, ctrl, theme)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

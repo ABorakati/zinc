@@ -22,22 +22,23 @@ pub(crate) const IMPORT_FORMATS: &[(&str, &str)] = &[
     ("mendeley", "Mendeley Desktop"),
 ];
 
-pub(crate) fn import_placeholder_for_format(format: &str) -> &'static str {
-    match format {
-        "bibtex" | "biblatex" => "Path to a BibTeX or BibLaTeX file",
-        "ris" => "Path to a RIS file",
-        "csljson" | "better-csl-json" => "Path to a CSL JSON file",
-        "rdf" => "Path to a Zotero RDF file",
-        "mods" => "Path to a MODS XML file",
-        "endnote-xml" => "Path to an EndNote XML file",
-        "refer-endnote" => "Path to a Refer or EndNote file",
-        "pubmed-xml" => "Path to a PubMed XML file",
-        "medline" => "Path to a MEDLINE file",
-        "csv" => "Path to a CSV file",
-        "sqlite" => "Path to a Zotero library file",
-        "mendeley" => "Path to a Mendeley Desktop library",
-        _ => "Path to a reference file",
-    }
+pub(crate) fn import_placeholder_for_format(format: &str) -> gpui::SharedString {
+    use zn_i18n::MsgId;
+    zn_ui_theme::tr(match format {
+        "bibtex" | "biblatex" => MsgId::ImportPhBibtex,
+        "ris" => MsgId::ImportPhRis,
+        "csljson" | "better-csl-json" => MsgId::ImportPhCslJson,
+        "rdf" => MsgId::ImportPhRdf,
+        "mods" => MsgId::ImportPhMods,
+        "endnote-xml" => MsgId::ImportPhEndnoteXml,
+        "refer-endnote" => MsgId::ImportPhReferEndnote,
+        "pubmed-xml" => MsgId::ImportPhPubmedXml,
+        "medline" => MsgId::ImportPhMedline,
+        "csv" => MsgId::ImportPhCsv,
+        "sqlite" => MsgId::ImportPhZoteroLib,
+        "mendeley" => MsgId::ImportPhMendeleyLib,
+        _ => MsgId::ImportPhRefFile,
+    })
 }
 
 pub(crate) fn duplicate_policy_control(
@@ -55,7 +56,7 @@ pub(crate) fn duplicate_policy_control(
                 .text_size(px(11.5 * theme.scale))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.muted_foreground)
-                .child("When a duplicate is found"),
+                .child(zn_ui_theme::tr(zn_i18n::MsgId::ChromeImportDuplicatePolicy)),
         )
         .child(
             div()
@@ -64,7 +65,7 @@ pub(crate) fn duplicate_policy_control(
                 .child(
                     button(
                         "import-duplicates-skip",
-                        "Skip it",
+                        zn_ui_theme::tr(zn_i18n::MsgId::ChromeSkipItBtn),
                         None,
                         if import_duplicates {
                             ButtonVariant::Outline
@@ -82,7 +83,7 @@ pub(crate) fn duplicate_policy_control(
                 .child(
                     button(
                         "import-duplicates-keep",
-                        "Import anyway",
+                        zn_ui_theme::tr(zn_i18n::MsgId::ChromeImportAnywayBtn),
                         None,
                         if import_duplicates {
                             ButtonVariant::Primary

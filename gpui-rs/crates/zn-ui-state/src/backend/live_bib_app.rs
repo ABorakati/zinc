@@ -40,10 +40,6 @@ use super::AppState;
 const LIVE_BIB_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 #[cfg(not(target_arch = "wasm32"))]
-const LIVE_BIB_PAUSED_STATUS: &str =
-    "Sync paused: the .bib file is empty or has an unfinished entry";
-
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone)]
 struct SavedMainLibrary {
     db_path: String,
@@ -117,9 +113,9 @@ fn take_recovery_notice(notice: &Path) -> Option<String> {
         .collect::<Vec<_>>()
         .join(", ");
     (!copies.is_empty()).then(|| {
-        format!(
-            "Zinc could not write your last changes into your .bib file when it closed. They \
-             are in {copies}. Copy what you need into your file, then delete the copy."
+        zn_i18n::tf(
+            zn_i18n::MsgId::StateLiveBibUnsavedCopies,
+            &[("copies", zn_i18n::Arg::Ltr(&copies))],
         )
     })
 }
@@ -129,7 +125,7 @@ impl LiveBibAppState {
     pub(crate) fn mark_dirty(&mut self) {
         if self.session.is_some() {
             self.dirty = true;
-            self.last_status = "Unsaved changes".to_owned();
+            self.last_status = zn_i18n::t(zn_i18n::MsgId::StateLiveBibUnsaved).to_string();
         }
     }
 
@@ -190,7 +186,8 @@ impl AppState {
                 true,
             )?;
             state.live_bib.session = Some(session);
-            state.live_bib.last_status = "Live two-way sync".to_owned();
+            state.live_bib.last_status =
+                zn_i18n::t(zn_i18n::MsgId::StateLiveBibLiveTwoWay).to_string();
             state.live_bib.dirty = false;
             state.live_bib.last_poll = Some(Instant::now());
             Ok(state)
@@ -215,7 +212,7 @@ impl AppState {
                     self.live_bib.session = Some(existing);
                     let msg = format!("Could not save current .bib file before switching: {err}");
                     self.toast(
-                        "Could not save .bib file",
+                        zn_i18n::t(zn_i18n::MsgId::ToastSaveBibErr).to_string(),
                         Some(msg.clone()),
                         ToastKind::Error,
                         cx,
@@ -229,7 +226,7 @@ impl AppState {
                 Err(err) => {
                     let msg = err.to_string();
                     self.toast(
-                        "Could not open .bib file",
+                        zn_i18n::t(zn_i18n::MsgId::AppDesktopOpenBibErr).to_string(),
                         Some(msg.clone()),
                         ToastKind::Error,
                         cx,
@@ -254,7 +251,8 @@ impl AppState {
 
             let file_name = file_name_for_path(&session.bib_path);
             self.live_bib.session = Some(session);
-            self.live_bib.last_status = "Live two-way sync".to_owned();
+            self.live_bib.last_status =
+                zn_i18n::t(zn_i18n::MsgId::StateLiveBibLiveTwoWay).to_string();
             self.live_bib.dirty = false;
             self.live_bib.last_poll = Some(Instant::now());
 
@@ -264,10 +262,11 @@ impl AppState {
 
             let count = self.items.len();
             self.toast(
-                format!("Opened {file_name}"),
-                Some(format!(
-                    "Loaded {count} {} with live two-way sync",
-                    if count == 1 { "entry" } else { "entries" }
+                zn_i18n::tf(zn_i18n::MsgId::ToastOpenedFile, &[("name", zn_i18n::Arg::Ltr(&file_name))]),
+                Some(zn_i18n::tp(
+                    zn_i18n::MsgId::ToastLoadedBibEntries,
+                    count as i64,
+                    &[("count", zn_i18n::Arg::Int(count as i64))],
                 )),
                 ToastKind::Success,
                 cx,
@@ -293,7 +292,7 @@ impl AppState {
                 self.live_bib.session = Some(session);
                 let msg = format!("Could not save .bib file before returning: {err}");
                 self.toast(
-                    "Could not save .bib file",
+                    zn_i18n::t(zn_i18n::MsgId::ToastSaveBibErr).to_string(),
                     Some(msg.clone()),
                     ToastKind::Error,
                     cx,
@@ -307,7 +306,7 @@ impl AppState {
                 Err(msg) => {
                     self.live_bib.session = Some(session);
                     self.toast(
-                        "Could not return to library",
+                        zn_i18n::t(zn_i18n::MsgId::ToastReturnToLibErr).to_string(),
                         Some(msg.clone()),
                         ToastKind::Error,
                         cx,
@@ -350,7 +349,7 @@ impl AppState {
             let path = session.bib_path.display().to_string();
             let file_name = file_name_for_path(&session.bib_path);
             let last_status = if self.live_bib.last_status.is_empty() {
-                "Live two-way sync".to_owned()
+                zn_i18n::t(zn_i18n::MsgId::StateLiveBibLiveTwoWay).to_string()
             } else {
                 self.live_bib.last_status.clone()
             };
@@ -388,8 +387,8 @@ impl AppState {
                     self.live_bib.last_status = format!("Saved ({written} entries)");
                     self.live_bib.last_poll = Some(Instant::now());
                     self.toast(
-                        "Saved .bib file",
-                        Some(format!("Saved ({written} entries)")),
+                        zn_i18n::t(zn_i18n::MsgId::ToastSavedBib).to_string(),
+                        Some(zn_i18n::tf(zn_i18n::MsgId::ToastSavedBibEntries, &[("count", zn_i18n::Arg::Int(written as i64))])),
                         ToastKind::Success,
                         cx,
                     );
@@ -397,7 +396,7 @@ impl AppState {
                 Err(err) => {
                     let msg = err.to_string();
                     self.live_bib.last_status = format!("Save failed: {msg}");
-                    self.toast("Could not save .bib file", Some(msg), ToastKind::Error, cx);
+                    self.toast(zn_i18n::t(zn_i18n::MsgId::ToastSaveBibErr).to_string(), Some(msg), ToastKind::Error, cx);
                 }
             }
             cx.notify();
@@ -457,14 +456,14 @@ impl AppState {
                     self.services.acknowledge_db_self_write();
                     self.toast(
                         if bidirectional {
-                            "Two-way sync enabled"
+                            zn_i18n::t(zn_i18n::MsgId::ToastTwoWaySyncEnabled).to_string()
                         } else {
-                            "Two-way sync disabled"
+                            zn_i18n::t(zn_i18n::MsgId::ToastTwoWaySyncDisabled).to_string()
                         },
                         Some(if bidirectional {
-                            "External edits to this .bib file will sync back into Zinc.".to_owned()
+                            zn_i18n::t(zn_i18n::MsgId::ToastTwoWaySyncEnabledDesc).to_string().to_owned()
                         } else {
-                            "Zinc will only export changes out to this .bib file.".to_owned()
+                            zn_i18n::t(zn_i18n::MsgId::ToastTwoWaySyncDisabledDesc).to_string().to_owned()
                         }),
                         ToastKind::Info,
                         cx,
@@ -472,11 +471,11 @@ impl AppState {
                     cx.notify();
                 }
                 Ok(false) => {
-                    self.toast("Automatic export not found", None, ToastKind::Error, cx);
+                    self.toast(zn_i18n::t(zn_i18n::MsgId::ToastAutoExportNotFound).to_string(), None, ToastKind::Error, cx);
                 }
                 Err(err) => {
                     self.toast(
-                        "Could not update two-way sync",
+                        zn_i18n::t(zn_i18n::MsgId::ToastUpdateTwoWaySyncErr).to_string(),
                         Some(err.to_string()),
                         ToastKind::Error,
                         cx,
@@ -488,7 +487,7 @@ impl AppState {
         {
             let _ = (id, bidirectional);
             self.toast(
-                "Two-way sync requires the desktop app",
+                zn_i18n::t(zn_i18n::MsgId::ToastTwoWaySyncDesktopOnly).to_string(),
                 None,
                 ToastKind::Info,
                 cx,
@@ -533,7 +532,7 @@ impl AppState {
             && let Some(message) = recovery_notice_path().and_then(|p| take_recovery_notice(&p))
         {
             self.toast(
-                "Unsaved .bib changes were kept",
+                zn_i18n::t(zn_i18n::MsgId::ToastUnsavedBibKept).to_string(),
                 Some(message),
                 ToastKind::Error,
                 cx,
@@ -662,10 +661,15 @@ impl AppState {
                     st.services.acknowledge_db_self_write();
                     st.reload_all_async(cx);
                     st.toast(
-                        "Synced linked .bib file",
-                        Some(format!(
-                            "Reloaded from disk (+{total_added} ~{total_updated} -{total_removed})"
-                        )),
+                        zn_i18n::t(zn_i18n::MsgId::ToastSyncedLinkedBib).to_string(),
+                        Some(zn_i18n::tf(
+                                zn_i18n::MsgId::ToastReloadedFromDisk,
+                                &[
+                                    ("added", zn_i18n::Arg::Int(total_added as i64)),
+                                    ("updated", zn_i18n::Arg::Int(total_updated as i64)),
+                                    ("removed", zn_i18n::Arg::Int(total_removed as i64)),
+                                ],
+                            )),
                         ToastKind::Info,
                         cx,
                     );
@@ -695,18 +699,21 @@ impl AppState {
                 self.live_bib.session = Some(session);
                 return match outcome {
                     Ok(LiveBibSyncOutcome::Unchanged) => {
-                        if self.live_bib.last_status != LIVE_BIB_PAUSED_STATUS {
+                        let paused = zn_i18n::t(zn_i18n::MsgId::StateLiveBibPausedBanner);
+                        if self.live_bib.last_status != paused.as_str() {
                             return false;
                         }
-                        self.live_bib.last_status = "Live two-way sync".to_owned();
+                        self.live_bib.last_status =
+                            zn_i18n::t(zn_i18n::MsgId::StateLiveBibLiveTwoWay).to_string();
                         cx.notify();
                         true
                     }
                     Ok(LiveBibSyncOutcome::Paused { .. }) => {
-                        if self.live_bib.last_status == LIVE_BIB_PAUSED_STATUS {
+                        let paused = zn_i18n::t(zn_i18n::MsgId::StateLiveBibPausedBanner);
+                        if self.live_bib.last_status == paused.as_str() {
                             return false;
                         }
-                        self.live_bib.last_status = LIVE_BIB_PAUSED_STATUS.to_owned();
+                        self.live_bib.last_status = paused.to_string();
                         cx.notify();
                         true
                     }
@@ -788,9 +795,14 @@ impl AppState {
                 self.reload_items_sync();
                 self.load_selected_detail_sync();
                 self.toast(
-                    "Synced linked .bib file",
-                    Some(format!(
-                        "Reloaded from disk (+{total_added} ~{total_updated} -{total_removed})"
+                    zn_i18n::t(zn_i18n::MsgId::ToastSyncedLinkedBib).to_string(),
+                    Some(zn_i18n::tf(
+                        zn_i18n::MsgId::ToastReloadedFromDisk,
+                        &[
+                            ("added", zn_i18n::Arg::Int(total_added as i64)),
+                            ("updated", zn_i18n::Arg::Int(total_updated as i64)),
+                            ("removed", zn_i18n::Arg::Int(total_removed as i64)),
+                        ],
                     )),
                     ToastKind::Info,
                     cx,
@@ -812,10 +824,10 @@ impl AppState {
     fn toast_bib_paused(&mut self, path: &Path, cx: &mut Context<Self>) {
         let file = file_name_for_path(path);
         self.toast(
-            "Two-way sync paused",
-            Some(format!(
-                "{file} is empty or has an unfinished entry. Nothing is written to it until \
-                 it is complete."
+            zn_i18n::t(zn_i18n::MsgId::ToastTwoWaySyncPaused).to_string(),
+            Some(zn_i18n::tf(
+                zn_i18n::MsgId::StateLiveBibUnfinishedEntry,
+                &[("file", zn_i18n::Arg::Ltr(&file))],
             )),
             ToastKind::Info,
             cx,
@@ -829,7 +841,7 @@ impl AppState {
             return;
         }
         self.toast(
-            "Removed entries were kept",
+            zn_i18n::t(zn_i18n::MsgId::ToastRemovedEntriesKept).to_string(),
             Some(format!(
                 "{kept} entries disappeared from the .bib file at once, so their items were \
                  kept. Delete them in Zinc if you meant to remove them; otherwise they return \

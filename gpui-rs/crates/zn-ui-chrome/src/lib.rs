@@ -16,7 +16,8 @@ pub use overlays::edge_cite_sidebar::{
     EdgeCiteSidebarView,
 };
 pub use overlays::integration_dialog::{
-    integration_dialog_desired_size, integration_dialog_window_spec, IntegrationDialogView,
+    integration_dialog_desired_size, integration_dialog_window_spec,
+    integration_dialog_window_title, IntegrationDialogView,
 };
 pub use overlays::OverlayHostView;
 pub use sidebar::SidebarView;

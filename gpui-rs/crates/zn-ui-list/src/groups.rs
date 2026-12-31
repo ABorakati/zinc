@@ -3,7 +3,9 @@ use std::collections::HashMap;
 use gpui::{Hsla, rgb};
 use serde_json::Value;
 use zn_ui_state::{AppState, ChildSummary, GroupBy, ItemSummary};
-use zn_ui_theme::{ThemeTokens, attachment_icon, is_web_snapshot_content_type, item_type_label};
+use zn_ui_theme::{
+    ThemeTokens, attachment_icon, is_web_snapshot_content_type, localized_item_type_label,
+};
 
 pub const STAR_TAG: &str = "Starred";
 
@@ -128,27 +130,29 @@ fn month_prefix(iso: &str) -> Option<String> {
 }
 
 pub fn group_label(by: GroupBy, value: Option<&str>) -> String {
+    use zn_i18n::MsgId;
+    use zn_ui_theme::tr;
     let v = value.unwrap_or("").trim();
     if v.is_empty() {
         return match by {
-            GroupBy::Year => "No date",
-            GroupBy::Publication => "No publication",
-            GroupBy::FirstAuthor => "No author",
-            GroupBy::HasPdf => "No file",
-            GroupBy::Language => "No language",
-            GroupBy::Publisher => "No publisher",
-            GroupBy::DateAdded | GroupBy::DateModified => "Unknown",
-            _ => "Other",
+            GroupBy::Year => tr(MsgId::ListGroupNoDate),
+            GroupBy::Publication => tr(MsgId::ListGroupNoPublication),
+            GroupBy::FirstAuthor => tr(MsgId::ListGroupNoAuthor),
+            GroupBy::HasPdf => tr(MsgId::ListGroupNoFile),
+            GroupBy::Language => tr(MsgId::ListGroupNoLanguage),
+            GroupBy::Publisher => tr(MsgId::ListGroupNoPublisher),
+            GroupBy::DateAdded | GroupBy::DateModified => tr(MsgId::ListGroupUnknown),
+            _ => tr(MsgId::ListGroupOther),
         }
-        .to_owned();
+        .to_string();
     }
 
     match by {
-        GroupBy::ItemType => item_type_label(v).to_owned(),
+        GroupBy::ItemType => localized_item_type_label(v).to_string(),
         GroupBy::DateAdded | GroupBy::DateModified => format_month_label(v),
         GroupBy::HasPdf => match v {
-            "0" => "Has PDF".to_owned(),
-            _ => "Other file".to_owned(),
+            "0" => tr(MsgId::GroupByHasPdf).to_string(),
+            _ => tr(MsgId::ListGroupOtherFile).to_string(),
         },
         _ => v.to_owned(),
     }
@@ -204,13 +208,15 @@ fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
     h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
-pub fn open_label(content_type: &str) -> &'static str {
+pub fn open_label(content_type: &str) -> gpui::SharedString {
+    use zn_i18n::MsgId;
+    use zn_ui_theme::tr;
     if contains_ascii_ci(content_type, "epub") {
-        "Open EPUB"
+        tr(MsgId::ItemMenuOpenEpub)
     } else if is_web_snapshot_content_type(content_type) {
-        "Open snapshot"
+        tr(MsgId::ItemMenuOpenSnapshot)
     } else {
-        "Open PDF"
+        tr(MsgId::ItemMenuOpenPdf)
     }
 }
 
@@ -300,21 +306,23 @@ pub fn child_look(child: &ChildSummary, theme: &ThemeTokens) -> (&'static str, H
 }
 
 pub fn child_label(child: &ChildSummary) -> String {
+    use zn_i18n::MsgId;
+    use zn_ui_theme::tr;
     let t = child.title.trim();
     if !t.is_empty() {
         return t.to_owned();
     }
     if child.item_type == "note" {
-        return "Untitled note".to_owned();
+        return tr(MsgId::ListUntitledNote).to_string();
     }
     let ct = child.content_type.as_deref().unwrap_or("");
     if contains_ascii_ci(ct, "pdf") {
-        "PDF Attachment".to_owned()
+        tr(MsgId::ListPdfAttachment).to_string()
     } else if contains_ascii_ci(ct, "epub") {
-        "EPUB Attachment".to_owned()
+        tr(MsgId::ListEpubAttachment).to_string()
     } else if is_web_snapshot_content_type(ct) {
-        "Snapshot".to_owned()
+        tr(MsgId::ListSnapshot).to_string()
     } else {
-        "Attachment".to_owned()
+        tr(MsgId::ListChildAttachment).to_string()
     }
 }

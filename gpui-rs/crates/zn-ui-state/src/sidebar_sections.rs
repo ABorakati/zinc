@@ -36,13 +36,22 @@ impl SidebarSection {
         }
     }
 
-    pub const fn label(self) -> &'static str {
+    pub const fn msg_id(self) -> zn_i18n::MsgId {
+        use zn_i18n::MsgId;
         match self {
-            Self::Library => "Library",
-            Self::SavedSearches => "Saved Searches",
-            Self::Collections => "Collections",
-            Self::GroupLibraries => "Group Libraries",
+            Self::Library => MsgId::SidebarLibrary,
+            Self::SavedSearches => MsgId::SidebarSavedSearches,
+            Self::Collections => MsgId::SidebarCollections,
+            Self::GroupLibraries => MsgId::SidebarGroupLibraries,
         }
+    }
+
+    pub fn display_label(self) -> gpui::SharedString {
+        zn_ui_theme::tr(self.msg_id())
+    }
+
+    pub fn label(self) -> &'static str {
+        self.msg_id().english()
     }
 }
 

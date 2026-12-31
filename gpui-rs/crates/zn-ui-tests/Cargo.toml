@@ -16,6 +16,7 @@ zn-base.workspace = true
 zn-db.workspace = true
 zn-search.workspace = true
 zn-test-fixtures = { path = "../zn-test-fixtures" }
+zn-i18n = { path = "../zn-i18n" }
 zn-ui-theme = { path = "../zn-ui-theme" }
 zn-ui-state = { path = "../zn-ui-state" }
 zn-ui-chrome = { path = "../zn-ui-chrome" }

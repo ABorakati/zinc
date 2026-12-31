@@ -11,6 +11,7 @@ use gpui::{
     ScrollEvent, SharedString, StatefulInteractiveElement, Styled, TextRun, UniformListScrollHandle,
     Window, canvas, div, point, px, relative, size, uniform_list,
 };
+use zn_i18n::MsgId;
 use zn_ui_state::{
     AppState, ChildSummary, DragItemsPayload, GroupBy, ItemSummary, LibraryView, MenuAction,
     PluginColumnAlign, PluginColumnDef, SortDir, SortLevel, TableColumnAction, ViewMode,
@@ -18,9 +19,10 @@ use zn_ui_state::{
 use zn_ui_state::backend::is_plugin_column_id;
 use zn_ui_theme::bidi::{Dir, bidi_isolate, field_direction};
 use zn_ui_theme::{
-    ScrollEdges, ThemeTokens, WhenExt, attachment_icon, elastic_listener, focus_ring_shadows,
-    format_number, glow_layer_rounded, icon, inertia_listener, item_type_icon, item_type_label,
-    list_checkbox, mix_hsla, parse_hex_color, stretch_layer, with_alpha,
+    DirExt, LogicalStyled, ScrollEdges, ThemeTokens, WhenExt, attachment_icon, elastic_listener,
+    focus_ring_shadows, format_number, glow_layer_rounded, icon, inertia_listener, item_type_icon,
+    list_checkbox, localized_item_type_label, mix_hsla, parse_hex_color, stretch_layer, tr,
+    with_alpha,
 };
 
 use crate::a11y::{RowClick, row_name};
@@ -30,7 +32,8 @@ use crate::groups::{
     STAR_TAG, child_label, child_look, compute_groups, date10, field_str, webpage_of,
 };
 use crate::menus::{
-    canonical_column_id, column_label, column_picker_menu, is_plugin_enabled, item_context_menu,
+    canonical_column_id, column_picker_menu, is_plugin_enabled, item_context_menu,
+    localized_column_label,
 };
 
 const HEADER_H: f32 = 32.0;
@@ -114,6 +117,7 @@ pub(crate) enum ColAlign {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ColumnSpec {
     pub id: &'static str,
+    #[allow(dead_code, reason = "canonical English label kept alongside ALL_COLUMNS spec")]
     pub label: &'static str,
     pub sort_key: Option<&'static str>,
     pub default_width: f32,
@@ -371,9 +375,7 @@ pub(crate) fn resolve_columns(st: &AppState) -> Vec<TableCol> {
             .copied()
             .unwrap_or(default_w);
         let width = clamp_col_width(raw_w);
-        let label = spec
-            .map(|s| s.label.to_owned())
-            .unwrap_or_else(|| column_label(id).to_owned());
+        let label = localized_column_label(id).to_string();
         let sort_key = spec.and_then(|s| s.sort_key.map(str::to_owned));
         let align = spec.map(|s| s.align).unwrap_or(ColAlign::Left);
         let header_icon = spec.and_then(|s| s.header_icon);
@@ -488,7 +490,7 @@ fn cell_text(st: &AppState, col: &TableCol, item: &ItemSummary) -> String {
     match canonical_column_id(&col.id) {
         "title" => {
             if item.title.trim().is_empty() {
-                "(untitled)".to_owned()
+                tr(MsgId::ListUntitledItem).to_string()
             } else {
                 item.title.clone()
             }
@@ -496,7 +498,7 @@ fn cell_text(st: &AppState, col: &TableCol, item: &ItemSummary) -> String {
         "creator" => item.creators_summary.clone(),
         "year" => item.year.map(|y| y.to_string()).unwrap_or_default(),
         "publication" => item.publication.clone().unwrap_or_default(),
-        "itemType" => item_type_label(&item.item_type).to_owned(),
+        "itemType" => localized_item_type_label(&item.item_type).to_string(),
         "citationKey" => extract_citation_key(item).unwrap_or_default(),
         "DOI" => field_str(item, "DOI").unwrap_or_default(),
         "tags" => item
@@ -1262,9 +1264,9 @@ pub(crate) fn render_table_view(
         let some_selected =
             st.show_list_checkboxes && !st.selected_keys.is_empty() && !all_selected;
         let empty_msg: gpui::SharedString = match st.view {
-            LibraryView::Publications => "No items in My Publications".into(),
-            LibraryView::Trash => "Trash is empty".into(),
-            LibraryView::Duplicates => "No duplicate items".into(),
+            LibraryView::Publications => tr(MsgId::ListEmptyPublications),
+            LibraryView::Trash => tr(MsgId::ListEmptyTrashTitle),
+            LibraryView::Duplicates => tr(MsgId::ListEmptyDuplicates),
             _ => crate::empty_list_message(st),
         };
         (
@@ -1614,7 +1616,7 @@ fn render_table_header(
     let state_ctx = state.clone();
 
     let mut cols_strip = div()
-        .flex()
+        .flex_row_dir(theme.dir)
         .h_full()
         .items_center()
         .on_children_prepainted(move |children_bounds, _window, _cx| {
@@ -1654,18 +1656,18 @@ fn render_table_header(
             .role(Role::ColumnHeader)
             .aria_label(col.label.clone())
             .relative()
-            .flex()
+            .flex_row_dir(theme.dir)
             .flex_none()
             .w(px(col.width))
             .h_full()
             .items_center()
             .gap(px(4.))
-            .pl(px(8.))
-            .pr(px(10.))
-            .border_r_1()
+            .ps(theme.dir, px(8.))
+            .pe(theme.dir, px(10.))
+            .border_e_1(theme.dir)
             .border_color(with_alpha(theme.border, 0.40))
             .overflow_hidden()
-            .when(col.align == ColAlign::Right, |d| d.justify_end())
+            .when(col.align == ColAlign::Right, |d| d.justify_end_dir(theme.dir))
             .when(col.align == ColAlign::Center, |d| d.justify_center())
             .on_drag(
                 drag_payload,
@@ -1748,7 +1750,7 @@ fn render_table_header(
             );
         }
 
-        // 6px-wide drag-to-resize handle on the right edge of every column header
+        // 6px-wide drag-to-resize handle on the trailing edge of every column header
         let resize_key = col.id.clone();
         let col_w = col.width;
         cell = cell.child(
@@ -1756,7 +1758,7 @@ fn render_table_header(
                 .id(("table-col-resize", c_idx))
                 .absolute()
                 .top_0()
-                .right_0()
+                .inset_e(theme.dir, px(0.))
                 .bottom_0()
                 .w(px(6.))
                 .cursor(CursorStyle::ResizeLeftRight)
@@ -1786,7 +1788,7 @@ fn render_table_header(
         .left(px(scroll_x))
         .w(px(total_width))
         .min_w(relative(1.))
-        .flex()
+        .flex_row_dir(theme.dir)
         .items_center();
 
     if show_checkboxes {
@@ -1805,9 +1807,9 @@ fn render_table_header(
                 .border_color(with_alpha(theme.border, 0.40))
                 .cursor_pointer()
                 .tooltip(crate::cards::tag_tooltip(if all_selected || some_selected {
-                    "Deselect all"
+                    tr(MsgId::ListDeselectAll)
                 } else {
-                    "Select all"
+                    tr(MsgId::ListSelectAll)
                 }))
                 .hover(move |s| s.bg(hover_bg))
                 .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
@@ -1934,7 +1936,7 @@ fn render_table_group_row(
     div()
         .id(("table-group-row", row_idx))
         .relative()
-        .flex()
+        .flex_row_dir(theme.dir)
         .flex_none()
         .h(px(row_height(theme)))
         .w(px(total_width))
@@ -1964,7 +1966,7 @@ fn render_table_group_row(
         })
         .child(icon(
             if collapsed {
-                "chevron-right"
+                theme.dir.directional_icon("chevron-right")
             } else {
                 "chevron-down"
             },
@@ -2052,7 +2054,7 @@ fn render_table_row(
     let expanded = has_children && st.expanded_items.contains(&item.key);
 
     let title_str = if item.title.trim().is_empty() {
-        "(untitled)".to_owned()
+        tr(MsgId::ListUntitledItem).to_string()
     } else {
         item.title.clone()
     };
@@ -2089,7 +2091,7 @@ fn render_table_row(
         .when(has_children, |d| d.aria_expanded(expanded))
         .when(is_primary_active, |d| d.aria_active_descendant())
         .relative()
-        .flex()
+        .flex_row_dir(theme.dir)
         .flex_none()
         .h(px(row_height(theme)))
         .w(px(total_width))
@@ -2103,7 +2105,7 @@ fn render_table_row(
             d.bg(selected_bg).child(
                 div()
                     .absolute()
-                    .left_0()
+                    .inset_s(theme.dir, px(0.))
                     .top_0()
                     .bottom_0()
                     .w(px(2.))
@@ -2171,7 +2173,7 @@ fn render_table_row(
                         .map(|it| {
                             if let Some(main) = st.main_file_to_open(it) {
                                 let title = if it.title.trim().is_empty() {
-                                    "(untitled)".to_owned()
+                                    zn_ui_theme::tr(zn_i18n::MsgId::ListUntitled).to_string()
                                 } else {
                                     it.title.clone()
                                 };
@@ -2275,9 +2277,9 @@ fn render_table_row(
                             .tab_index(0)
                             .role(Role::DisclosureTriangle)
                             .aria_label(if expanded {
-                                "Collapse attachments and notes"
+                                tr(MsgId::ListCollapseChildren)
                             } else {
-                                "Expand attachments and notes"
+                                tr(MsgId::ListExpandChildren)
                             })
                             .aria_expanded(expanded)
                             .flex()
@@ -2305,7 +2307,7 @@ fn render_table_row(
                                 if expanded {
                                     "chevron-down"
                                 } else {
-                                    "chevron-right"
+                                    theme.dir.directional_icon("chevron-right")
                                 },
                                 11.,
                                 theme.muted_foreground,
@@ -2346,7 +2348,7 @@ fn render_table_row(
                 };
 
                 div()
-                    .flex()
+                    .flex_row_dir(theme.dir)
                     .flex_none()
                     .w(px(col.width))
                     .h_full()
@@ -2608,7 +2610,11 @@ fn render_table_child_row(
         .when(a11y, |d| {
             d.aria_label(format!(
                 "{label}, {}",
-                if is_attachment { "Attachment" } else { "Note" }
+                if is_attachment {
+                    tr(MsgId::ListChildAttachment)
+                } else {
+                    tr(MsgId::ListChildNote)
+                }
             ))
         })
         .aria_selected(child_selected)
