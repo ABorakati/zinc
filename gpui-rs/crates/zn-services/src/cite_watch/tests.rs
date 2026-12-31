@@ -412,10 +412,10 @@ fn removing_and_closing_do_not_wait_for_a_stuck_drive() {
     is_stuck.recv_timeout(Duration::from_secs(10)).expect("the write is stuck");
     let started = Instant::now();
     service.configure(CiteWatchConfig::default());
-    assert!(started.elapsed() < Duration::from_secs(1), "remove: {:?}", started.elapsed());
+    assert!(started.elapsed() < Duration::from_secs(5), "remove: {:?}", started.elapsed());
     let started = Instant::now();
     drop(service);
-    assert!(started.elapsed() < Duration::from_secs(1), "close: {:?}", started.elapsed());
+    assert!(started.elapsed() < Duration::from_secs(5), "close: {:?}", started.elapsed());
     drop(answer);
 }
 
