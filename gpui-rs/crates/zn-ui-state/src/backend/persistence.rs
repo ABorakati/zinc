@@ -255,6 +255,7 @@ impl AppState {
                 style_list_group: self.style_list_group,
                 card_density: self.card_density,
                 card_tile_mode: self.card_tile_mode,
+                child_order: self.child_order,
                 card_fetch_site_icons: self.card_fetch_site_icons,
                 show_unread_dots: self.show_unread_dots,
                 show_card_tags: self.show_card_tags,

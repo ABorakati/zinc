@@ -12,16 +12,18 @@ use gpui::{
 use serde_json::Value;
 use zn_i18n::MsgId;
 use zn_ui_state::{
-    AppState, CardDensity, CardTileMode, CardViewConfig, ChildSummary, CitationCopy,
+    AppState, CardDensity, CardTileMode, CardViewConfig, ChildOrder, ChildSummary, CitationCopy,
     DragItemsPayload, GroupBy, ItemSummary, LibraryView, MenuAction, ViewMode,
 };
 use zn_ui_theme::bidi::{bidi_isolate, field_direction, safe_truncate_chars, Dir};
 use zn_ui_theme::{
     elastic_listener, focus_ring_shadows, format_number, glow_layer_rounded, icon,
     inertia_listener, item_type_icon, item_type_label, list_checkbox, localized_item_type_label,
-    mix_hsla, parse_hex_color, pressable, stretch_layer, tr, with_alpha, DirExt, LogicalStyled,
-    ScrollEdges, ThemeTokens, WhenExt,
+    main_file_label, mix_hsla, parse_hex_color, pressable, stretch_layer, tr, with_alpha, DirExt,
+    LogicalStyled, ScrollEdges, ThemeTokens, WhenExt,
 };
+
+use zn_ui_state::attachment_kind::{in_order, main_file_to_label};
 
 use crate::a11y::{row_name, RowClick};
 use crate::card_thumbs::{pdf_attachment_key, render_card_tile, resolve_card_tile, CardTile};
@@ -53,6 +55,7 @@ pub(crate) enum CardListRow {
         child: ChildSummary,
         child_index: usize,
         is_last: bool,
+        is_main: bool,
     },
 }
 
@@ -1339,6 +1342,7 @@ pub(crate) fn build_card_rows(st: &AppState) -> Vec<CardListRow> {
         &st.collapsed_groups,
         &st.expanded_items,
         &st.item_children,
+        st.child_order,
     )
 }
 
@@ -1350,6 +1354,7 @@ pub(crate) fn build_card_rows_from(
     collapsed_groups: &HashSet<String>,
     expanded_items: &HashSet<String>,
     item_children: &HashMap<String, Vec<ChildSummary>>,
+    child_order: ChildOrder,
 ) -> Vec<CardListRow> {
     let mut rows = Vec::with_capacity(items.len());
     if group_by != GroupBy::None {
@@ -1368,6 +1373,7 @@ pub(crate) fn build_card_rows_from(
                         idx,
                         expanded_items,
                         item_children,
+                        child_order,
                         &mut rows,
                     );
                 }
@@ -1375,7 +1381,7 @@ pub(crate) fn build_card_rows_from(
         }
     } else {
         for idx in 0..items.len() {
-            push_card_item_and_children(items, idx, expanded_items, item_children, &mut rows);
+            push_card_item_and_children(items, idx, expanded_items, item_children, child_order, &mut rows);
         }
     }
     rows
@@ -1386,6 +1392,7 @@ fn push_card_item_and_children(
     idx: usize,
     expanded_items: &HashSet<String>,
     item_children: &HashMap<String, Vec<ChildSummary>>,
+    child_order: ChildOrder,
     rows: &mut Vec<CardListRow>,
 ) {
     let Some(item) = items.get(idx) else {
@@ -1400,13 +1407,15 @@ fn push_card_item_and_children(
     if expanded {
         if let Some(children) = item_children.get(&item.key) {
             let count = children.len();
-            for (c_idx, child) in children.iter().enumerate() {
+            let main = main_file_to_label(children);
+            for (c_idx, child) in in_order(children, child_order).into_iter().enumerate() {
                 rows.push(CardListRow::Child {
                     parent_index: idx,
                     parent_key: item.key.clone(),
                     child: child.clone(),
                     child_index: c_idx,
                     is_last: c_idx + 1 == count,
+                    is_main: main == Some(child.key.as_str()),
                 });
             }
         }
@@ -1516,8 +1525,10 @@ fn card_structure_sig(
     collapsed_groups: &HashSet<String>,
     expanded_items: &HashSet<String>,
     item_children: &HashMap<String, Vec<ChildSummary>>,
+    child_order: ChildOrder,
 ) -> u64 {
     let mut hasher = DefaultHasher::new();
+    child_order.hash(&mut hasher);
     collapsed_groups.len().hash(&mut hasher);
     let mut collapsed_acc = 0u64;
     for key in collapsed_groups {
@@ -1537,6 +1548,9 @@ fn card_structure_sig(
                 child.item_type.hash(&mut h);
                 child.title.hash(&mut h);
                 child.content_type.hash(&mut h);
+                // Both can change which file is the main one.
+                child.link_mode.hash(&mut h);
+                child.has_file.hash(&mut h);
                 child.annotation_count.hash(&mut h);
             }
         }
@@ -1620,6 +1634,7 @@ fn card_sync_state(st: &AppState) -> CardListSyncState {
             &st.collapsed_groups,
             &st.expanded_items,
             &st.item_children,
+            st.child_order,
         ),
         avg_card_h_bits: 0,
     }
@@ -1893,6 +1908,7 @@ pub(crate) fn render_cards_view(
                 &st.collapsed_groups,
                 &st.expanded_items,
                 &st.item_children,
+                st.child_order,
             );
             if can_defer_non_structural_reload(
                 is_scrolling,
@@ -2255,6 +2271,7 @@ fn render_card_list_row(
             child,
             child_index,
             is_last,
+            is_main,
         }) => render_card_child_row(
             &this.state,
             parent_key,
@@ -2263,6 +2280,7 @@ fn render_card_list_row(
             *child_index,
             row_idx,
             *is_last,
+            *is_main,
             compact,
             crate::scrollbar::card_child_height(compact, theme.scale),
             &this.focus_handle,
@@ -3782,6 +3800,7 @@ fn render_card_child_row(
     child_index: usize,
     row_idx: usize,
     is_last: bool,
+    is_main: bool,
     compact: bool,
     row_h: f32,
     focus_handle: &FocusHandle,
@@ -3821,12 +3840,13 @@ fn render_card_child_row(
     } else {
         tr(MsgId::ListChildNote).to_string()
     };
+    let main_note = if is_main { format!(", {}", tr(MsgId::ListChildMainFile)) } else { String::new() };
 
     let mut inner = div()
         .id(row_id)
         .debug_selector(|| "card-child-row".into())
         .role(Role::ListItem)
-        .when(a11y, |d| d.aria_label(format!("{label}, {kind_subtitle}")))
+        .when(a11y, |d| d.aria_label(format!("{label}, {kind_subtitle}{main_note}")))
         .aria_selected(child_selected)
         .when(child_selected, |d| d.aria_active_descendant())
         .flex()
@@ -3899,12 +3919,20 @@ fn render_card_child_row(
                 .gap(px(2.))
                 .child(
                     div()
+                        .flex()
                         .min_w_0()
-                        .text_size(px(13. * theme.scale))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.foreground)
-                        .truncate()
-                        .child(label.clone()),
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_size(px(13. * theme.scale))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.foreground)
+                                .truncate()
+                                .child(label.clone()),
+                        )
+                        .when(is_main, |d| d.child(main_file_label(theme))),
                 )
                 .child(
                     div()
@@ -4198,6 +4226,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_cards_are_built_again_when_another_file_becomes_the_main_one() {
+        let sig = |has_file: bool, link_mode: &str| {
+            let mut child = sample_child("PDF00001", "attachment", "One");
+            child.has_file = has_file;
+            child.link_mode = Some(link_mode.to_owned());
+            let open = HashSet::from(["ITEM0001".to_owned()]);
+            let children = HashMap::from([("ITEM0001".to_owned(), vec![child])]);
+            card_structure_sig(&HashSet::new(), &open, &children, ChildOrder::ByDate)
+        };
+        assert_eq!(sig(true, "linked_file"), sig(true, "linked_file"));
+        assert_ne!(sig(true, "linked_file"), sig(false, "linked_file"));
+        assert_ne!(sig(true, "linked_file"), sig(true, "linked_url"));
+    }
+
     fn sample_child(key: &str, item_type: &str, title: &str) -> ChildSummary {
         ChildSummary {
             key: key.into(),
@@ -4258,6 +4301,7 @@ mod tests {
             &collapsed_groups,
             &expanded_items,
             &item_children,
+            ChildOrder::default(),
         );
 
         assert_eq!(rows.len(), 6);
@@ -4316,6 +4360,7 @@ mod tests {
             &HashSet::new(),
             &expanded,
             &children,
+            ChildOrder::default(),
         );
 
         assert_eq!(rows.len(), 3);
@@ -4375,6 +4420,7 @@ mod tests {
             show_abstract: true,
             show_tags: true,
             tile: CardTileMode::Off,
+            child_order: ChildOrder::default(),
             fetch_site_icons: false,
             show_checkbox: false,
             show_star: true,
@@ -4739,6 +4785,7 @@ mod tests {
                 child: sample_child("C1", "note", "N"),
                 child_index: 0,
                 is_last: true,
+                is_main: false,
             },
             row(2),
         ];

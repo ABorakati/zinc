@@ -221,6 +221,16 @@ pub enum CardTileMode {
     PdfOnly,
 }
 
+/// The order of the attachments of a paper, and of its notes, in the list and in the item pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ChildOrder {
+    /// The oldest one first.
+    #[default]
+    ByDate,
+    ByTitle,
+}
+
 /// When Zinc makes the previews of the papers around the selected one ahead (`Settings > Layout`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -256,6 +266,7 @@ pub struct CardViewConfig {
     pub show_abstract: bool,
     pub show_tags: bool,
     pub tile: CardTileMode,
+    pub child_order: ChildOrder,
     pub fetch_site_icons: bool,
     pub show_checkbox: bool,
     pub show_star: bool,
@@ -1538,6 +1549,8 @@ pub struct PersistedPrefs {
     pub card_density: CardDensity,
     #[serde(default)]
     pub card_tile_mode: CardTileMode,
+    #[serde(default)]
+    pub child_order: ChildOrder,
     #[serde(default = "default_true")]
     pub card_fetch_site_icons: bool,
     pub show_unread_dots: bool,
@@ -1805,6 +1818,7 @@ impl Default for PersistedPrefs {
             style_list_group: StyleGroupBy::None,
             card_density: CardDensity::Comfortable,
             card_tile_mode: CardTileMode::default(),
+            child_order: ChildOrder::default(),
             card_fetch_site_icons: true,
             show_unread_dots: true,
             show_card_tags: true,

@@ -4620,6 +4620,11 @@
     "ask.place.line": "第 {line} 行",
     "ask.place.lines": "第 {first}–{last} 行",
     "ask.place.paragraph": "“{name}”部分",
-    "ask.provider_charges": "文本会发送给语音提供方，可能产生费用。"
+    "ask.provider_charges": "文本会发送给语音提供方，可能产生费用。",
+    "list.child.main_file": "主文件",
+    "list.child.main_label": "主文件",
+    "card.child_order": "文献的文件和笔记",
+    "card.child_order.date": "按日期",
+    "card.child_order.title": "按标题"
   }
 }

@@ -160,6 +160,8 @@ pub struct ItemPaneView {
     /// Rubber-band stretch when the item pane's body is scrolled past its top or bottom.
     pub(crate) elastic: ElasticScroll,
     pub(crate) open_note_key: Option<String>,
+    /// The open note and the title it had when it was opened. By title, the note stays there while its text changes.
+    pub(crate) open_note_place: RefCell<Option<(String, String)>>,
     pub(crate) note_view_mode: NoteViewMode,
     pub(crate) note_color_panel: NoteColorPanel,
     pub(crate) expanded_creators: bool,
@@ -444,6 +446,7 @@ impl ItemPaneView {
             panel_scroll: ScrollHandle::new(),
             elastic: ElasticScroll::new(),
             open_note_key: None,
+            open_note_place: RefCell::new(None),
             note_view_mode: NoteViewMode::Rich,
             note_color_panel: NoteColorPanel::None,
             expanded_creators: false,
@@ -1666,13 +1669,10 @@ impl ItemPaneView {
     /// Hold the card of an attachment at the top, after its section was brought there. For the first attachment the
     /// section stays at the top, with its heading and buttons.
     fn hold_attachment(&mut self, key: String, cx: &gpui::App) {
-        let mut atts: Vec<_> = {
-            let s = self.state.read(cx);
-            let children = s.selected_detail.iter().flat_map(|d| &d.children);
-            children.filter(|c| c.item_type == "attachment").cloned().collect()
-        };
-        zn_ui_state::attachment_kind::put_main_file_first(&mut atts);
-        let later = atts.iter().skip(1).any(|a| a.key == key);
+        let s = self.state.read(cx);
+        let children = s.selected_detail.as_ref().map(|d| zn_ui_state::attachment_kind::in_order(&d.children, s.child_order));
+        let mut later = children.into_iter().flatten().filter(|c| c.item_type == "attachment").skip(1);
+        let later = later.any(|a| a.key == key);
         if later {
             self.body_tail_space.set(self.pane_size.get().1);
         }

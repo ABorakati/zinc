@@ -4866,6 +4866,11 @@
     "ask.place.line": "line {line}",
     "ask.place.lines": "lines {first}–{last}",
     "ask.place.paragraph": "the {name}",
-    "ask.provider_charges": "The text is sent to the voice's provider, which may charge for it."
+    "ask.provider_charges": "The text is sent to the voice's provider, which may charge for it.",
+    "list.child.main_file": "Main file",
+    "list.child.main_label": "Main",
+    "card.child_order": "Files and notes of a paper",
+    "card.child_order.date": "By date",
+    "card.child_order.title": "By title"
   }
 }

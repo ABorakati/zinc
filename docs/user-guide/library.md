@@ -36,6 +36,7 @@ In the **List** (Cards) view, every card uses the **Folio Split** layout:
 
 - **Card density**: **Comfortable** or **Compact**.
 - **Right-side preview** (tile mode): **PDF & Site** (`PDF + Website`), **PDF only**, or **Off**.
+- **Files and notes of a paper**: **By date** (the default, the oldest one first) or **By title**. This is the order in the List and Classic views and in the item pane, for the attachments and for the notes. In the list, the attachments always come before the notes.
 - **Fetch website favicons** (`card_fetch_site_icons`): on by default; turn off if you do not want Zinc to fetch favicons from websites in your library.
 - **Fields**: toggle the star button, tag badges, venue/publication, abstract snippet, DOI, citation key, item type & attachment icons, unread dots, and selection checkboxes. When any item is selected, clicking the box at the top of the list deselects everything first.
 - **Action buttons**: turn the action bar on or off, and toggle individual actions (**Open / Find PDF**, **Open webpage**, **Cite**, **Quick Copy**).
@@ -61,7 +62,7 @@ When the list is narrow, the **Group**, **Sort** and **Add level** labels give w
 
 An item that has attachments or notes shows a twisty, a small chevron. In the **List** view it sits under the item type icon. In the **Classic** view it sits at the left of the Title cell. Items with no attachments or notes have no twisty.
 
-Click the twisty to open or close the item. An open item shows one child row for each attachment and each note. Clicking the twisty does not select the item. Open items stay open when you switch between **List** and **Classic** or move to another list. They close when you close the app.
+Click the twisty to open or close the item. An open item shows one child row for each attachment, and then one for each note, by the date they were added. To change the order, choose **Tools > Customize Cards…**, or click **Customise** in the List view. If a paper has several files, the label **Main** marks the one that **Open PDF** opens, here and in the item pane. Clicking the twisty does not select the item. Open items stay open when you switch between **List** and **Classic** or move to another list. They close when you close the app.
 
 A child row shows an icon and a title. The icon tells the kind: PDF, EPUB, snapshot, web link or note. An attachment with no title gets a name from its kind: "PDF", "EPUB", "Snapshot", "Web link" or "Attachment". A note with no title shows "Note". In the **List** view, an attachment that has annotations also shows a highlighter icon and the number of annotations.
 
@@ -343,7 +344,7 @@ When an item's main attachment is a PDF, you can preview its pages both in the i
 ![The item pane preview showing two pages of a PDF side by side](../screenshots/preview-two-pages-light.png)
 
 - EPUBs, snapshots and links get no PDF page preview (web items and snapshots show compact source preview cards in the header instead). Double-click a card, or an attachment in the **Files** section, to open it.
-- In the **Files** section, each attachment has a folder button, which shows the file in Finder, Explorer or your file manager, and a **More actions** menu with the same entries as a right-click on the attachment in the list (see [Attachments and notes under an item](#attachments-and-notes-under-an-item)). The file that **Open PDF** opens comes first.
+- In the **Files** section, each attachment has a folder button, which shows the file in Finder, Explorer or your file manager, and a **More actions** menu with the same entries as a right-click on the attachment in the list (see [Attachments and notes under an item](#attachments-and-notes-under-an-item)). If a paper has several files, the label **Main** marks the one that **Open PDF** opens.
 - Click an attachment below an item in the list to scroll the item pane to it.
 - An attachment whose file is not on this computer is crossed out and labelled **Missing**. Zinc looks again each time you select the item.
 - A large file, or one that is only in the cloud (for example OneDrive "online-only"), can take several seconds to load.

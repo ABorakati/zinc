@@ -2337,13 +2337,22 @@ pub fn render_notes_section(
     cx: &mut Context<ItemPaneView>,
 ) -> Div {
     let parent_key = data_str(detail, "key").to_owned();
-    let notes: Vec<&ChildSummary> = detail
-        .children
-        .iter()
+    let child_order = view.state.read(cx).child_order;
+    let open_note_key = view.open_note_key.clone();
+    let mut by_place = detail.children.clone();
+    let open_note = by_place.iter_mut().find(|c| open_note_key.as_deref() == Some(c.key.as_str()));
+    let mut place = view.open_note_place.borrow_mut();
+    match (open_note, place.as_ref()) {
+        (Some(note), Some((key, title))) if *key == note.key => note.title.clone_from(title),
+        (note, _) => *place = note.map(|note| (note.key.clone(), note.title.clone())),
+    }
+    drop(place);
+    let notes: Vec<&ChildSummary> = zn_ui_state::attachment_kind::in_order(&by_place, child_order)
+        .into_iter()
         .filter(|c| c.item_type == "note")
+        .filter_map(|placed| detail.children.iter().find(|c| c.key == placed.key))
         .collect();
     let notes_count = notes.len() as i64;
-    let open_note_key = view.open_note_key.clone();
 
     let add_btn = render_small_action_btn(
         "ip-notes-add-head",
@@ -2533,6 +2542,7 @@ pub fn render_notes_section(
                     .child(
                         div()
                             .id(SharedString::from(format!("ip-note-row-{nk}")))
+                            .debug_selector(|| format!("ip-note-row-{nk}"))
                             .flex()
                             .w_full()
                             .items_center()
@@ -2709,13 +2719,13 @@ pub fn render_attachments_section(
     let parent_key = data_str(detail, "key").to_owned();
     let parent_title = data_str(detail, "title").to_owned();
     let is_standalone_att = data_str(detail, "itemType") == "attachment";
-    let mut atts: Vec<ChildSummary> = detail
-        .children
-        .iter()
+    let child_order = view.state.read(cx).child_order;
+    let atts: Vec<ChildSummary> = zn_ui_state::attachment_kind::in_order(&detail.children, child_order)
+        .into_iter()
         .filter(|c| c.item_type == "attachment")
         .cloned()
         .collect();
-    zn_ui_state::attachment_kind::put_main_file_first(&mut atts);
+    let main_file = zn_ui_state::attachment_kind::main_file_to_label(&detail.children);
     let count = atts.len() as i64;
     let attach_form = view.attach_form;
     let is_demo = view.state.read(cx).is_demo;
@@ -3035,6 +3045,7 @@ pub fn render_attachments_section(
                     view,
                     att,
                     is_file && files <= crate::previews::MAX_PREVIEWS,
+                    main_file == Some(att.key.as_str()),
                     (&parent_key, &parent_title),
                     theme,
                     cx,

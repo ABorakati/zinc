@@ -15,6 +15,11 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Customise the view you are in (#130, suggested by @alberti42):** the button in the sort bar is now only an icon and leaves more room for the sort levels. The Classic view has it too, with its own options: the columns and the selection checkboxes. The entry in the tools menu follows the view as well.
 - **Attachments before notes (#128, @alberti42):** the item pane now shows the attachments of a paper before its notes, as Zotero does. If you changed the order of the sections, yours stays. To change it, choose **Edit layout** in the Tools menu, and drag the grip on the heading of a section.
 
+### Changed
+
+- **A label for the main file (#129, @alberti42):** if a paper has several files, the label **Main** marks the one that **Open PDF** opens. It no longer moves to the top: the attachments are shown by the date they were added, and in the list the notes come after them.
+- **Sort the files and notes of a paper (#129, @alberti42):** under **Customise**, choose **By date** or **By title**. **Open PDF** opens the same file in both orders.
+
 ## [0.10.0] - 2026-12-31
 
 ### Added
