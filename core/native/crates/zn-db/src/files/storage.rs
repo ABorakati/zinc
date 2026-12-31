@@ -2162,6 +2162,29 @@ pub struct PlannedName {
     pub renamed: bool,
 }
 
+/// The name that the files of a paper get, without an extension. `None` when the paper has nothing to make it from.
+fn paper_file_name(db: &dyn SqlBackend, s: &StorageView, paper: &str) -> CoreResult<Option<String>> {
+    if !s.file_pattern.is_empty() {
+        let name = crate::files::zotmoov::pattern_file_name(
+            db,
+            &s.file_pattern,
+            Some(paper),
+            &s.undefined_str,
+            s.strip_diacritics,
+        )?;
+        if name.is_some() {
+            return Ok(name);
+        }
+    }
+    let rows = db.query_rows(
+        "SELECT creators_summary, year, title FROM items WHERE key = ?",
+        &[SqlValue::Text(paper.to_owned())],
+    )?;
+    Ok(rows
+        .first()
+        .and_then(|p| base_name_for(p.get_str("creators_summary"), p.get_i64("year"), p.get_str("title"))))
+}
+
 pub fn planned_name(
     db: &dyn SqlBackend,
     s: &StorageView,
@@ -2172,37 +2195,10 @@ pub fn planned_name(
     let mut renamed = false;
     if s.rename
         && let Some(pk) = parent_key.filter(|k| !k.is_empty())
+        && let Some(base) = paper_file_name(db, s, pk)?
     {
-        let pattern_base = if s.file_pattern.is_empty() {
-            None
-        } else {
-            crate::files::zotmoov::pattern_file_name(
-                db,
-                &s.file_pattern,
-                Some(pk),
-                &s.undefined_str,
-                s.strip_diacritics,
-            )?
-        };
-        if let Some(base) = pattern_base {
-            out = format!("{base}{}", path_extname(name));
-            renamed = true;
-        } else {
-            let rows = db.query_rows(
-                "SELECT creators_summary, year, title FROM items WHERE key = ?",
-                &[SqlValue::Text(pk.to_owned())],
-            )?;
-            if let Some(p) = rows.first()
-                && let Some(base) = base_name_for(
-                    p.get_str("creators_summary"),
-                    p.get_i64("year"),
-                    p.get_str("title"),
-                )
-            {
-                out = format!("{base}{}", path_extname(name));
-                renamed = true;
-            }
-        }
+        out = format!("{base}{}", path_extname(name));
+        renamed = true;
     }
     if s.strip_diacritics {
         out = strip_accents(&out);
@@ -3103,7 +3099,7 @@ pub fn plan_relocate(
             continue;
         }
 
-        let dir: String;
+        let mut dir: String;
         let mut name = path_basename(from).to_owned();
         let mut title = None;
         if to_own {
@@ -3136,10 +3132,28 @@ pub fn plan_relocate(
                 push_skip("the subfolder pattern leaves the storage folder", None);
                 continue;
             }
-            let p = planned_name(db, &s, &name, parent_key)?;
-            name = fit_name(&dir, &p.name);
-            if p.renamed && s.rename_title && !copy {
-                title = Some(name.clone());
+            if let Some(paper) = parent_key.filter(|_| is_agent_file(&name)) {
+                // It must keep its name, which is the same for every paper: a folder tells them apart.
+                let mut folder = paper_file_name(db, &s, paper)?.unwrap_or_else(|| paper.to_owned());
+                if s.strip_diacritics {
+                    folder = strip_accents(&folder);
+                }
+                let first = join_path(&dir, &[&fit_name(&dir, &folder)]);
+                dir.clone_from(&first);
+                for i in 2..1000 {
+                    if same_on_disk(&path_dirname(from), &dir)
+                        || unique_name_for_plan(&dir, &name, &taken, from, exists, file_size) == name
+                    {
+                        break;
+                    }
+                    dir = format!("{first} ({i})");
+                }
+            } else {
+                let p = planned_name(db, &s, &name, parent_key)?;
+                name = fit_name(&dir, &p.name);
+                if p.renamed && s.rename_title && !copy {
+                    title = Some(name.clone());
+                }
             }
         }
 

@@ -2681,9 +2681,9 @@ impl OverlayHostView {
                     MsgId::SecurityMove
                 });
                 let option = agent_files.map(|ticked| {
-                    let label = tr(MsgId::DialogOrganizeCopyAiNotes);
+                    let label = tr(if is_copy { MsgId::DialogOrganizeCopyAiNotes } else { MsgId::DialogOrganizeMoveAiNotes });
                     let toggle = |this: &mut Self, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                        this.state.update(cx, |st, cx| st.toggle_copy_agent_files(cx));
+                        this.state.update(cx, |st, cx| st.toggle_agent_files(cx));
                     };
                     div()
                         .flex()
@@ -2691,14 +2691,14 @@ impl OverlayHostView {
                         .items_center()
                         .gap(px(8.))
                         .child(
-                            zn_ui_theme::list_checkbox("dialog-copy-ai-notes", ticked, false, theme)
+                            zn_ui_theme::list_checkbox("dialog-include-ai-notes", ticked, false, theme)
                                 .aria_label(label.clone())
-                                .debug_selector(|| "dialog-copy-ai-notes".into())
+                                .debug_selector(|| "dialog-include-ai-notes".into())
                                 .on_click(cx.listener(toggle)),
                         )
                         .child(
                             div()
-                                .id("dialog-copy-ai-notes-label")
+                                .id("dialog-include-ai-notes-label")
                                 .cursor_pointer()
                                 .text_size(px(13. * theme.scale))
                                 .text_color(theme.popover_foreground)

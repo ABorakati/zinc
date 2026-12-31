@@ -2204,6 +2204,7 @@ define_messages! {
     SecurityConvert => { key: "security.btn.convert", en: "Convert", security: Critical },
     DialogOrganizeCopySummary => { key: "dialog.organize.copy_summary", en: "Copy {count} file ({size}) to {dir}", en_other: "Copy {count} files ({size}) to {dir}", args: ["count", "size", "dir"], security: Critical },
     DialogOrganizeCopyAiNotes => { key: "dialog.organize.copy_ai_notes", en: "Also copy the AI notes", security: Critical },
+    DialogOrganizeMoveAiNotes => { key: "dialog.organize.move_ai_notes", en: "Also move the AI notes", security: Critical },
     DialogOrganizeMoveSummary => { key: "dialog.organize.move_summary", en: "Move {count} file ({size}) to {dir}", en_other: "Move {count} files ({size}) to {dir}", args: ["count", "size", "dir"], security: Critical },
     DialogOrganizeToStoredSummary => { key: "dialog.organize.to_stored_summary", en: "Convert {count} file ({size}) to stored files in {dir}", en_other: "Convert {count} files ({size}) to stored files in {dir}", args: ["count", "size", "dir"], security: Critical },
     DialogOrganizeSkippedNote => { key: "dialog.organize.skipped_note", en: "{count} skipped: {reason}", args: ["count", "reason"], security: Critical },

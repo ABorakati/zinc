@@ -1125,6 +1125,7 @@
     "dialog.new_section.desc": "Organise top-level collections into collapsible sidebar sections.",
     "dialog.new_subcollection.title": "New Subcollection",
     "dialog.organize.copy_ai_notes": "Also copy the AI notes",
+    "dialog.organize.move_ai_notes": "Also move the AI notes",
     "dialog.organize.copy_summary": {
       "one": "Copy {count} file ({size}) to {dir}",
       "other": "Copy {count} files ({size}) to {dir}"

@@ -663,7 +663,7 @@ mod native {
             mut keys: Vec<String>,
             copy: bool,
             dir: String,
-            copy_agent_files: bool,
+            include_agent_files: bool,
             cx: &mut Context<Self>,
         ) {
             let Some(db_path) = self.attachment_db_file().map(str::to_owned) else {
@@ -677,17 +677,15 @@ mod native {
             };
             let mut agent_files = None;
             let mut chosen = keys.clone();
-            if copy {
-                let all = self.with_agent_files(&keys);
-                if attachment_keys(&*self.db, &keys).is_empty() {
-                    // The papers have no other files, so there is nothing to choose.
-                    keys.clone_from(&all);
+            let all = self.with_agent_files(&keys);
+            if attachment_keys(&*self.db, &keys).is_empty() {
+                // The papers have no other files, so there is nothing to choose.
+                keys.clone_from(&all);
+                chosen = all;
+            } else if all.len() > keys.len() {
+                agent_files = Some(include_agent_files);
+                if include_agent_files {
                     chosen = all;
-                } else if all.len() > keys.len() {
-                    agent_files = Some(copy_agent_files);
-                    if copy_agent_files {
-                        chosen = all;
-                    }
                 }
             }
             let request = OrganizeRequest {
@@ -730,8 +728,8 @@ mod native {
             }
         }
 
-        /// The checkbox for the agent files in the dialog of "Copy Files to Folder…".
-        pub fn toggle_copy_agent_files(&mut self, cx: &mut Context<Self>) {
+        /// The checkbox for the agent files in the dialogs of "Copy Files to Folder…" and "Move Files to Folder…".
+        pub fn toggle_agent_files(&mut self, cx: &mut Context<Self>) {
             if let Some(ActiveDialog::ConfirmMoveAttachments {
                 keys,
                 target_dir,
@@ -776,7 +774,7 @@ mod native {
                 return;
             }
             if let Some(target_dir) = dir {
-                self.open_move_confirm_dialog(keys, copy, target_dir, false, cx);
+                self.open_move_confirm_dialog(keys, copy, target_dir, !copy, cx);
                 return;
             }
             let start = self.attachment_storage().dir;
@@ -809,7 +807,7 @@ mod native {
                         );
                         return;
                     };
-                    state.open_move_confirm_dialog(keys, copy, dir, false, cx);
+                    state.open_move_confirm_dialog(keys, copy, dir, !copy, cx);
                 });
             })
             .detach();
@@ -1358,7 +1356,7 @@ mod wasm_stubs {
             );
         }
 
-        pub fn toggle_copy_agent_files(&mut self, _: &mut Context<Self>) {}
+        pub fn toggle_agent_files(&mut self, _: &mut Context<Self>) {}
 
         pub fn confirm_move_attachments(&mut self, cx: &mut Context<Self>) {
             self.toast(
