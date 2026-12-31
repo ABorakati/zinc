@@ -26,8 +26,8 @@ impl ItemSection {
         ItemSection::Info,
         ItemSection::Abstract,
         ItemSection::Attachments,
-        ItemSection::Notes,
         ItemSection::AgentFiles,
+        ItemSection::Notes,
         ItemSection::Collections,
         ItemSection::Tags,
         ItemSection::Related,
@@ -355,7 +355,7 @@ mod tests {
         let merged = merge_section_order(&saved);
         assert_eq!(
             ids(&merged),
-            vec!["tags", "abstract", "info", "attachments", "notes", "agent-files", "collections", "related"]
+            vec!["tags", "abstract", "info", "attachments", "agent-files", "notes", "collections", "related"]
         );
     }
 
@@ -390,10 +390,10 @@ mod tests {
     #[test]
     fn step_skips_sections_shown_elsewhere() {
         let mut o = ItemSection::DEFAULT_ORDER.to_vec();
-        // Attachments is shown in its own panel: it is not in the item pane.
-        let visible: Vec<ItemSection> =
-            o.iter().copied().filter(|s| *s != ItemSection::Attachments).collect();
-        // Notes moves up past the hidden Attachments, landing before Abstract's neighbour.
+        // Attachments is shown in its own panel, and the paper has no AI notes: neither is in the item pane.
+        let hidden = [ItemSection::Attachments, ItemSection::AgentFiles];
+        let visible: Vec<ItemSection> = o.iter().copied().filter(|s| !hidden.contains(s)).collect();
+        // Notes moves up past the hidden sections, landing before Abstract's neighbour.
         assert!(step_section(&mut o, &visible, ItemSection::Notes, -1));
         let shown: Vec<_> = o.iter().copied().filter(|s| visible.contains(s)).collect();
         assert_eq!(shown[1], ItemSection::Notes);

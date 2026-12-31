@@ -263,7 +263,7 @@ fn agent_files_have_a_section_of_their_own_until_the_user_switches_it_off(cx: &m
         r.cx.read(|cx| r.view.read(cx).test_files_of(section, cx))
     };
     let mut with_agent_files = default_sections();
-    with_agent_files.insert(4, AgentFiles);
+    with_agent_files.insert(3, AgentFiles);
     assert_eq!(r.drawn(), with_agent_files);
     assert_eq!(files(&r, AgentFiles), [notes.clone()], "the file name counts, not the title");
     assert!(files(&r, Attachments).contains(&other) && !files(&r, Attachments).contains(&notes));
@@ -302,7 +302,7 @@ fn agent_files_have_a_section_of_their_own_until_the_user_switches_it_off(cx: &m
     // Moving the attachments there takes the agent files along.
     r.menu_move(Attachments, SectionMove::Down);
     r.select_first_item();
-    assert_eq!(r.drawn(), vec![Info, Abstract, Notes, Collections, Attachments, AgentFiles, Tags, Related]);
+    assert_eq!(r.drawn(), vec![Info, Abstract, Notes, Attachments, AgentFiles, Collections, Tags, Related]);
     r.state.update(r.cx, |s, cx| s.reset_item_section_order(cx));
 
     r.state.update(r.cx, |s, cx| {

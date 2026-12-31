@@ -330,8 +330,8 @@ Below the splitter, a tab row jumps between sections of the scrolling metadata p
 | **Details** | Editable fields of the item (click a field to edit it) with inline frequency-ranked **auto-suggest** for authors, journals, publishers, and places, plus **View on PubMed** / **View on PMC** chips when a PMID or PMCID is present. Changing the item type changes the available fields. |
 | **Abstract** | The abstract. |
 | **Files** | Attachments (PDFs, snapshots, links), with a preview of the PDF's pages at the top. |
-| **Notes** | Child notes of the item; see [Notes and web tabs](notes-and-web-tabs.md). |
 | **AI notes** | Only for items that have them: the [files in which assistants keep their notes](mcp.md#ai-notes). |
+| **Notes** | Child notes of the item; see [Notes and web tabs](notes-and-web-tabs.md). |
 | **Collections** | The collections the item belongs to. |
 | **Tags** | The item's tags. |
 | **Related** | Segmented **Linked**, **Similar** (instant local vector similarity), **Cited By**, and **Related** (OpenAlex discovery with citation counts, **In Library** badges, and one-click **+ Add**) sub-tabs. |
