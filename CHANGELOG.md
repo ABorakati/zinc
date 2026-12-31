@@ -17,6 +17,8 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 
+- **Programs must ask before they change your library. Scripts that write need an update:** until now, any program on your computer could change your library through Zotero's local address (`/api/users/...` and `/api/groups/...`, ports 23119 and 23120) without Zinc asking, although the guide said that it could only read. Now Zinc asks you, as Zotero 10 does: **Deny**, **Allow** for one change, or **Always Allow**. You can take a permission back under **Settings > Integrations > Programs that may change your library**. Reading, the browser save button, Word and LibreOffice work as before. **If you wrote a script that changes the library this way, it now gets the error 428 or 401** until it asks for a key. [The guide](https://aborakati.github.io/zinc/user-guide/zotero-plugins/#if-you-write-scripts) shows how, and tools made for Zotero 10, such as `pyzotero` 1.18, already do it. Better BibTeX requests that change something (`autoexport.add`, `collection.scanAUX`, `item.regenerate_key`) ask each time.
+- **AI Chat asks before the assistant uses the `zinc` command to change your library:** before, only changes with Zinc's own tools asked. Commands that only read, and commands you run yourself, do not ask. An assistant that wants to can still get around this; [the guide](https://aborakati.github.io/zinc/user-guide/ai-chat/#what-approval-does-not-cover) says how.
 - **All AI settings on one page (idea by @alberti42 in #122):** **Settings > AI** now holds AI Chat, the tools for other AI apps, and search by meaning (semantic search), which was under General before. Your settings stay as they are.
 - **Double-click the preview of a card (#125, @alberti42):** in the List view, one click on the picture of a PDF opened it. Now one click selects the paper and a double-click opens the PDF, as in the item pane. The icon of a website works the same way. A PDF without a paper opens with a double-click on its card too.
 - **Sharp previews at every size (#112, @alberti42):** the pages in the item pane, at the top and under **Files**, are now drawn for the exact size they have on your screen. While you resize the item pane they are stretched, and they no longer flicker.
@@ -25,6 +27,8 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **Tools made for Zotero 10 can add papers through the local address:** `pyzotero` and Zotero MCP servers refused to write to Zinc, or said that a paper was not added when it was. Zinc now sends the `Zotero-Server-ID` and the list of new keys that they look for.
+- **Keys in the log:** with the most detailed log level (`ZN_LOG=trace`), Zinc wrote whole requests, with their keys, into its log file. It no longer does.
 - **Folded sections stay folded (#124, @alberti42):** **Saved Searches** and **Group Libraries** in the sidebar were open again after each start. Zinc now remembers them. A link and a new saved search open the section they belong to.
 - **An emptied field stays empty (#127, @alberti42):** if you deleted the text of a field in the item pane, such as the date, and then clicked elsewhere, the old text came back. Now Zinc saves the empty field, as it already did with `Enter`. A title keeps its text.
 - **AI Chat uses only Zinc's own tools:** tools that plugins bring stay out of AI Chat until you can allow them for each plugin. The user guide no longer mentions a setting for this that does not exist yet.

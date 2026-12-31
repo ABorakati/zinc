@@ -8,6 +8,8 @@ The setting **Let other AI apps use your library** (**Settings > AI**) is for ap
 
 Commands such as `add-items`, `update-item` and `trash-item` change your library at once, without asking. Try them on a copy first if you are writing a script (see [Another library](#another-library)).
 
+There is one exception: when the assistant of Zinc's own [AI Chat](ai-chat.md) runs such a command, Zinc asks you first. Commands that only read never ask. See [What approval does not cover](ai-chat.md#what-approval-does-not-cover) for how Zinc notices this and why an assistant can get around it.
+
 ## Add the command
 
 1. Open **Settings > Integrations > Command line** and click **Add command**. The first-run screen offers it too.

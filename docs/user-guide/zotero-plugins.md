@@ -35,7 +35,8 @@ Open **Settings** (**Ctrl+,**) > **Integrations** to see live port status and co
 | --- | --- | --- |
 | **Live Zotero Port Status** | — | Live badges for **Zotero HTTP Port (23119)** and **Word Processor Port (23116)**: *Active*, *Port busy* (with guidance when Zotero holds it), *Starting…* or *Off*. |
 | **Use Zotero's HTTP port (23119)** | On | Answers the official Zotero Connector, Better BibTeX tools and Zotero 10 integrations on `127.0.0.1:23119`. |
-| **Enable Zotero 10 Local API (`/api/users/0`)** | On | Serves Zotero 10's Local Web API v3 on port 23119 (and on Zinc's local API port 23120), for reading and changing your library. When active, shows `http://127.0.0.1:23119/api/users/0/items` with a **Copy URL** button. |
+| **Enable Zotero 10 Local API (`/api/users/0`)** | On | Serves Zotero 10's Local Web API v3 on port 23119 (and on Zinc's local API port 23120), for reading your library. A program that wants to change it [has to ask you first](#programs-that-want-to-change-your-library). When active, shows `http://127.0.0.1:23119/api/users/0/items` with a **Copy URL** button. |
+| **Programs that may change your library** | None | The programs you gave **Always Allow**, with the name each one gave itself and the day. **Remove** ends it at once. |
 | **Use Zotero's Word Processor port (23116)** | On | Lets the official LibreOffice Zotero plugin and WordCraft insert and refresh citations directly from Zinc. |
 | **When Zinc closes** | Quit completely | Chooses whether closing the window stops Zinc completely, hands off to a tiny **Background daemon**, or keeps Zinc in the **System tray**. |
 | **Start Zinc's citation engine when an app needs it** | On, or off when Zotero is on your computer | Lets Word, LibreOffice, WordCraft and your browser use your library while Zinc is closed. See [below](#citing-while-zinc-is-closed). |
@@ -50,7 +51,7 @@ With **Start Zinc's citation engine when an app needs it** on, you do not have t
 - **Before you delete Zinc**, turn the switch off so that your computer stops listening for it.
 - **While documents or note folders are watched** ([Citations](citations.md)), the engine also starts when you sign in and does not stop after 15 minutes, because no app asks for it. Closing the Zinc window leaves it running, even with **Quit completely** (not on macOS, where Zinc itself stays open). Without any other background setting it does not use Zotero's ports. When you remove the last document and folder, this ends. **Start background service at login** stays as you set it.
 
-**When a program asks for access.** A program that wants to use your library, or to open an attachment that can run code, needs your permission. If the Zinc window is closed, a small window asks you. Choose **Allow access** only if you started that program yourself just now. If you refuse or do not answer within a minute, no new window opens for a minute, and for longer each time it happens again. Open Zinc to be asked again at once.
+**When a program asks for access.** A program that wants to use or change your library, or to open an attachment that can run code, needs your permission. If the Zinc window is closed, a small window asks you. Choose **Allow access** only if you started that program yourself just now. If you refuse or do not answer within a minute, no new window opens for a minute, and for longer each time it happens again. Open Zinc to be asked again at once.
 
 ## Keeping plugins working when the window is closed
 
@@ -148,16 +149,64 @@ curl "http://127.0.0.1:23119/api/users/0/items?format=bibtex&limit=10"
 
 - **Raycast, Alfred and third-party Zotero MCP servers** that query Zotero's local API on port 23119.
 
-### Who can use it
+### Programs that want to change your library
 
-- **Reading and changing:** programs and browser extensions on your computer can read your library through it (`GET`, `HEAD`) and change it (`POST`, `PUT`, `PATCH`, `DELETE`), without a token and without Zinc asking. Turn the setting off if you do not want that.
-- **Local only:** Zinc accepts only loopback `Host` headers (`127.0.0.1`, `localhost`, `[::1]`) and blocks ordinary web pages. Browser extensions and local desktop apps work normally.
+Any program on your computer can **read** your library through this address. To **change** it, a program needs a key, and only you can give it one. This works as in Zotero 10, so a tool made for Zotero 10 needs no changes.
+
+When a program asks, Zinc shows **Let a program change your library?** with the name the program gives itself. If the Zinc window is closed and Zinc runs in the background, a small window asks. You can choose:
+
+- **Deny:** the program gets no key. Closing the question, `Escape` and no answer within a minute mean the same.
+- **Allow:** the program can make one change. One change can concern many papers.
+- **Always Allow:** the program can change anything, also later, until you click **Remove** next to its name under **Settings > Integrations > Programs that may change your library**.
+
+The buttons that say yes work only after the question has been in front for a moment without typing, so you cannot agree by accident.
+
+- **The name is only what the program says.** Zinc cannot check it. Say yes only if you started the program yourself just now.
+- **Browser extensions** need a key here too. The save button of the Zotero Connector and of Zinc's own extension uses another address and works as before, without a question.
+- **Web pages** can neither read, change nor ask. Zinc accepts only requests to `127.0.0.1`, `localhost` or `[::1]`.
+- **Not more than five questions a minute.** After you say no twice in a row, Zinc asks nothing for a minute, then for longer each time. The program is told when to try again.
+
+**What this does not protect against.** A program that runs on your computer under your name can also open the library file itself, or use a key that another program saved. The question stops programs and AI assistants that behave normally from changing your library without your knowledge. It does not stop malware.
+
+#### If you write scripts
+
+Before this version, a script could write to `/api/users/...` and `/api/groups/...` without a key. Now it gets an error until you change it:
+
+| Answer | Meaning |
+| --- | --- |
+| `428` | The `Zotero-Server-ID` header is missing. Every answer has it, for example the one to `GET /api/` |
+| `412` | The `Zotero-Server-ID` is of another library, or the paper changed in the meantime |
+| `401` | The key is missing, was used up or was removed. Ask for a new one |
+| `429` | Too many questions. Wait as long as `Retry-After` says |
+
+With `pyzotero` 1.18 or later:
+
+```python
+from pyzotero import zotero
+zot = zotero.Zotero(0, "user", local=True)
+answer = zot.authorize_local("My script")   # Zinc asks you
+zot.create_items([{"itemType": "book", "title": "A new book"}])
+```
+
+If you chose **Always Allow**, save `answer["key"]` where only you can read it, and pass it as `local_api_key` the next time. A script that runs while you are away needs such a key, because nobody can answer the question.
+
+With `curl`:
+
+```bash
+id=$(curl -si http://127.0.0.1:23119/api/ | tr -d '\r' | awk 'tolower($1) == "zotero-server-id:" {print $2}')
+curl -X POST http://127.0.0.1:23119/api/local/authorize \
+  -H "Zotero-Server-ID: $id" -H "Content-Type: application/json" -d '{"appName": "My script"}'
+curl -X POST http://127.0.0.1:23119/api/users/0/items \
+  -H "Zotero-Server-ID: $id" -H "Zotero-API-Key: the key from the last answer" \
+  -H "Content-Type: application/json" -d '[{"itemType": "book", "title": "A new book"}]'
+```
 
 ## Troubleshooting
 
 - **A plugin says "Zotero is not running".** Open **Settings > Integrations** and check **Live Zotero Port Status**. Make sure the matching port toggle is turned on and shows **Active**. If you closed Zinc, set **When Zinc closes** to **Background daemon** or **System tray**.
 - **Badge shows "Port 23119 busy" or "Port 23116 busy".** Zotero (or another application) is currently holding that port. Close Zotero; Zinc takes over automatically within a second.
 - **Local API returns HTTP 403.** Turn on **Enable Zotero 10 Local API (`/api/users/0`)** under **Settings > Integrations**, or make sure your tool is not sending a web-page `Origin` header.
+- **A script gets HTTP 428 or 401.** It wants to change your library and has no key. See [If you write scripts](#if-you-write-scripts).
 - **LibreOffice dialog did not pop to the front.** When running in **Background daemon** mode, Zinc opens a window automatically to display the picker. If your desktop focus-stealing prevention keeps it behind LibreOffice, switch to the Zinc window or use **System tray** mode.
 
 For technical details on routes, headers, wire framing and CLI flags, see [Zotero port compatibility & background daemon](../developer-guide/zotero-port-compat.md).

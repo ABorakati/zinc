@@ -112,7 +112,9 @@ The export extensions understood are `bibtex`, `biblatex`, `bib`, `json`, `csljs
 
 `format=` values for CAYW: `cite` (the default; also `latex`, `natbib`, `citep`, `citet`), `biblatex`, `key`, `pandoc`, `mmd`, `textcite`, `asciidoctor-bibtex`, `typst`, `org-mode`, `jupyter`, and the data formats (`json` and formatted output). Use `command=` to change the LaTeX command and `brackets=1` for Pandoc brackets.
 
-JSON-RPC methods: `api.ready`, `user.groups`, `item.search`, `item.citationkey`, `item.attachments`, `item.collections`, `item.notes`, `item.bibliography`, `item.regenerate_key`, `item.export`, `item.pandoc_filter` and `autoexport.add`. The `item.*` methods are also reachable as `items.*`. Zinc has a single library, so the library arguments accept "My Library", `0`, `1` or `*`; groups do not exist.
+JSON-RPC methods: `api.ready`, `user.groups`, `item.search`, `item.citationkey`, `item.attachments`, `item.collections`, `item.notes`, `item.bibliography`, `item.regenerate_key`, `item.export`, `item.pandoc_filter`, `collection.scanAUX` and `autoexport.add`. The `item.*` methods are also reachable as `items.*`. Zinc has a single library, so the library arguments accept "My Library", `0`, `1` or `*`; groups do not exist.
+
+`autoexport.add`, `collection.scanAUX` and `item.regenerate_key` change something, so Zinc asks you each time a program calls one of them, and says what it wants to do. If you refuse, or do not answer within a minute, the program gets a JSON-RPC error and nothing is changed. The other methods only read and never ask.
 
 Example, with the app running and Zotero closed:
 

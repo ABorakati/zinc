@@ -139,9 +139,14 @@ In a chat limited to some papers, changes are suggested as edits that you **Appr
 
 ### What approval does not cover
 
-The question above is asked for Zinc's own tools in the chat. The assistant is also a program on your computer, with your user permissions. If it can run commands or use other tools, it can read and change your library without Zinc asking, for example with the [`zinc` command](command-line.md), with a [Zinc MCP server](mcp.md) you added to the assistant yourself, through the local connections Zinc opens for other programs (the Zotero-style ones on your computer ask for no access token), or by changing the library's files.
+The question above is asked for Zinc's own tools in the chat. The assistant is also a program on your computer, with your user permissions. If it can run commands or use other tools, it can reach your library in other ways. Zinc asks you in two of them:
 
-What stands in the way is the assistant's own permission questions. A mode that never asks, such as **Bypass permissions** or **Full access**, removes them, and other modes may let some commands through. **Allow suggested edits** and **Only what I choose** limit Zinc's tools, not these other ways. Use a mode that asks, read what it asks, and keep a backup of your library.
+- **The [`zinc` command](command-line.md).** When the assistant uses it to change something, Zinc shows **Let the assistant change your library?** with what the command would do. Commands that only read do not ask, commands added by plugins always do, and nothing is asked when you run the command yourself.
+- **The local address for Zotero tools.** Every program needs [your permission](zotero-plugins.md#programs-that-want-to-change-your-library) to change your library there.
+
+**An assistant can get around these questions.** Zinc recognises the assistant's `zinc` command by a mark it leaves in the assistant's environment and, on Linux and macOS, by the programs that started the command. An assistant that removes the mark and starts the command in another way is not asked. It can also use a [Zinc MCP server](mcp.md) you added to it yourself, save papers through the address of the browser button, or change the library's files. The questions are for assistants that behave normally.
+
+What stands in the way of the rest is the assistant's own permission questions. A mode that never asks, such as **Bypass permissions** or **Full access**, removes them, and other modes may let some commands through. **Allow suggested edits** and **Only what I choose** limit Zinc's tools, not these other ways. Use a mode that asks, read what it asks, and keep a backup of your library.
 
 ## Questions from the assistant
 
