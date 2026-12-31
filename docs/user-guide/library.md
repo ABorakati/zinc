@@ -146,7 +146,7 @@ Right-click an item (or a selection) for the menu — nested entries such as **A
 - **Mark as Read** and **Mark as Unread**;
 - **Show in collection…**, **Add to collection** (prepends up to 5 **Recently Used** collections with full folder paths), **Relate Items** / **Unrelate Items** (with two or more items selected), **Copy DOI**, **Copy Link** (see [Links to papers](#links-to-papers));
 - **Show in My Publications** or **Remove from My Publications**;
-- entries for adding notes and attachments, **Duplicate Item**, [**Copy to…**](#copy-items-to-another-library), **Merge Items…** (with two or more items selected), **Copy Bibliography**, **Copy Citation**, **Retrieve Metadata for PDF**, **Create Parent Item…**, **Rename File from Parent Metadata** and **Edit Title…** (for a file that lies directly in a collection) where they apply;
+- entries for adding notes and attachments, **Duplicate Item**, [**Copy to…**](#copy-items-to-another-library), **Merge Items…** (with two or more items selected), **Copy Bibliography**, **Copy Citation**, **Retrieve Metadata for PDF**, **Create Parent Item…**, **Rename File from Parent Metadata**, **Rename File…** (for one paper: renames its main file, the one that **Open PDF** opens) and **Edit Title…** (for a file that lies directly in a collection) where they apply;
 - **Move to Trash**.
 
 ### Links to papers

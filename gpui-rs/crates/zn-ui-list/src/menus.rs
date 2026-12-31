@@ -834,15 +834,19 @@ fn item_menu_entry_items(
                     false,
                     MenuAction::RenameAttachmentFromMetadata(keys.to_vec()),
                 ));
-                out.push(action_item(
-                    tr(MsgId::ItemMenuRenameFile),
-                    Some("edit"),
-                    None,
-                    false,
-                    false,
-                    false,
-                    MenuAction::RenameAttachmentFile(keys.to_vec()),
-                ));
+                if keys.len() == 1
+                    && let Some(file) = st.file_to_rename(item)
+                {
+                    out.push(action_item(
+                        tr(MsgId::ItemMenuRenameFile),
+                        Some("edit"),
+                        None,
+                        false,
+                        false,
+                        false,
+                        MenuAction::RenameAttachmentFile(vec![file]),
+                    ));
+                }
                 out.push(action_item(
                     tr(MsgId::ItemMenuMoveFilesToFolder),
                     Some("folder-open"),

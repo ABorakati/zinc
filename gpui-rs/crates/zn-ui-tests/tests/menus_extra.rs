@@ -115,6 +115,22 @@ fn seed_three(fixture: &TempLibraryFixture) {
     );
 }
 
+fn seed_attachment(fixture: &TempLibraryFixture, key: &str, parent: &str, link_mode: &str, content_type: &str) {
+    let data = json!({"linkMode": link_mode, "contentType": content_type});
+    seed_item(fixture, key, "attachment", key, data, OLD, 0, Some(parent));
+    let path = match link_mode {
+        "linked_url" => SqlValue::Null,
+        _ => SqlValue::Text(format!("/tmp/{key}.bin")),
+    };
+    let text = |s: &str| SqlValue::Text(s.to_owned());
+    let db = fixture.open_db().expect("open fixture");
+    db.execute(
+        "INSERT INTO attachments(item_key, link_mode, content_type, path) VALUES(?, ?, ?, ?)",
+        &[text(key), text(link_mode), text(content_type), path],
+    )
+    .expect("insert attachment");
+}
+
 // ---------------------------------------------------------------- menu helpers
 
 fn labels(items: &[PopupMenuItem]) -> Vec<String> {
@@ -1156,7 +1172,6 @@ fn everything_the_old_menu_offered_is_still_reachable(cx: &mut TestAppContext) {
             "Refresh Citation Key",
             "Duplicate Item",
             "Rename File from Parent Metadata",
-            "Rename File…",
             "Show File",
             "Move Files to Folder…",
             "Copy Files to Folder…",
@@ -1178,6 +1193,56 @@ fn everything_the_old_menu_offered_is_still_reachable(cx: &mut TestAppContext) {
         click(&h, cx, "Customise menu…");
         let st = h.state.read(cx);
         assert!(st.settings_open && st.settings_section == "general");
+    });
+}
+
+#[gpui::test]
+fn rename_file_renames_the_main_file_of_one_paper(cx: &mut TestAppContext) {
+    const WORD: &str = "application/msword";
+    const MANY: &str = "MENUD004";
+    let fixture = TempLibraryFixture::empty("menus-extra-rename-main").expect("fixture");
+    seed_three(&fixture);
+    seed_item(&fixture, MANY, "book", "Two Word files", json!({}), OLD, 0, None);
+    for (key, parent, link_mode, content_type) in [
+        ("FILEA001", ALPHA, "imported_file", WORD),
+        ("LINKA002", ALPHA, "linked_url", "text/html"),
+        ("FILEB001", BETA, "imported_file", WORD),
+        ("FILEB002", BETA, "imported_file", "application/epub+zip"),
+        ("FILEB003", BETA, "linked_file", "application/pdf"),
+        ("FILED001", MANY, "imported_file", WORD),
+        ("FILED002", MANY, "imported_file", WORD),
+    ] {
+        seed_attachment(&fixture, key, parent, link_mode, content_type);
+    }
+    crate::run_test_app_with_fixture(cx, fixture, |fixture, cx| {
+        let h = ZnTestHarness::from_fixture(fixture, cx).expect("open fixture");
+        for (selected, file) in [
+            (vec![ALPHA], Some("FILEA001")),
+            (vec![BETA], Some("FILEB003")),
+            (vec![MANY], None),
+            (vec![BARE], None),
+            (vec![BETA, BARE], None),
+        ] {
+            h.state.update(cx, |st, _| {
+                st.selected_keys = selected.iter().map(|key| (*key).to_owned()).collect();
+                st.primary_selected = st.selected_keys.first().cloned();
+            });
+            open_menu_for(&h, cx, selected[0]);
+            click(&h, cx, "More ›");
+            let labels = menu_labels(&h, cx);
+            assert!(labels.contains(&"Rename File from Parent Metadata".to_owned()), "{labels:?}");
+            assert_eq!(labels.contains(&"Rename File…".to_owned()), file.is_some(), "{selected:?}: {labels:?}");
+            if let Some(file) = file {
+                click(&h, cx, "Rename File…");
+                match &h.state.read(cx).open_dialog {
+                    Some(zn_ui_state::ActiveDialog::RenameAttachmentFile { keys, current_name }) => {
+                        assert_eq!((keys.as_slice(), current_name), (&[file.to_owned()][..], &format!("{file}.bin")));
+                    }
+                    other => panic!("expected the dialog, got {other:?}"),
+                }
+                h.state.update(cx, |st, _| st.open_dialog = None);
+            }
+        }
     });
 }
 

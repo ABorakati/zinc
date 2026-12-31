@@ -7,6 +7,7 @@ use gpui::Context;
 use serde_json::Value;
 use zn_db::db::attachments::get_attachment_with_base;
 use zn_db::db::items::{ChildSummary, ItemSummary, get_item_detail};
+use zn_db::files::zotmoov::attachment_keys_of;
 use zn_i18n::{Arg, MsgId};
 use zn_ui_theme::{is_web_snapshot_content_type, tf, tr};
 
@@ -221,6 +222,21 @@ impl AppState {
                 && super::attachment_files::attachment_files_writable(self.attachment_library_id(key))
                 && self.attachment_current_path(&[key.to_owned()]).is_some()
         }
+    }
+
+    /// The file that "Rename File…" renames for `item`: its main file. An item without one, such as a paper with a Word
+    /// file, needs to have only one file.
+    pub fn file_to_rename(&self, item: &ItemSummary) -> Option<String> {
+        self.main_file_to_open(item).or_else(|| self.only_file_of(&item.key))
+    }
+
+    fn only_file_of(&self, key: &str) -> Option<String> {
+        let mut files = attachment_keys_of(&*self.db, &[key.to_owned()]).unwrap_or_default();
+        files.retain(|key| {
+            get_attachment_with_base(&*self.db, key, None)
+                .is_ok_and(|found| found.is_some_and(|found| found.link_mode != "linked_url"))
+        });
+        files.pop().filter(|_| files.is_empty())
     }
 
     /// "Open in Zinc" and "Open in Default App" of `item`, for the file that its "Open PDF" opens.
