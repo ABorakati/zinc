@@ -1625,4 +1625,445 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn assembled_english_sentences_match_main_for_counts_and_missing_parts() {
+        let _ = set_locale_preference(Some("en"));
+
+        // 1. Advanced search count & matching labels (0, 1, 2, 5) + showing suffix
+        for (id, sing, plur) in [
+            (MsgId::AdvSearchCountItems, "item", "items"),
+            (MsgId::AdvSearchCountAttachments, "attachment", "attachments"),
+            (MsgId::AdvSearchCountAnnotations, "annotation", "annotations"),
+            (MsgId::AdvSearchCountNotes, "note", "notes"),
+            (MsgId::AdvSearchMatchingItems, "matching item", "matching items"),
+            (MsgId::AdvSearchMatchingAttachments, "matching attachment", "matching attachments"),
+            (MsgId::AdvSearchMatchingAnnotations, "matching annotation", "matching annotations"),
+            (MsgId::AdvSearchMatchingNotes, "matching note", "matching notes"),
+        ] {
+            for n in [0_i64, 1, 2, 5] {
+                let expected = format!("{n} {}", if n == 1 { sing } else { plur });
+                assert_eq!(tp(id, n, &[("count", Arg::Int(n))]), expected);
+            }
+        }
+        assert_eq!(
+            tf(
+                MsgId::AdvSearchCountShowing,
+                &[("base", Arg::Text("5 items")), ("shown", Arg::Int(2))],
+            ),
+            "5 items (showing 2)"
+        );
+
+        // 2. Chat scope-limited attachment line (1 paper vs 1+N papers)
+        assert_eq!(
+            tf(MsgId::AppChatScopeLimitedOne, &[("first", Arg::Text("Paper A"))]),
+            "This chat is limited to some papers, so the assistant cannot open \u{201c}Paper A\u{201d}. Press Change below and choose Whole library to allow it."
+        );
+        for n in [1_i64, 2, 5] {
+            assert_eq!(
+                tf(
+                    MsgId::AppChatScopeLimitedMore,
+                    &[("first", Arg::Text("Paper A")), ("count", Arg::Int(n))],
+                ),
+                format!(
+                    "This chat is limited to some papers, so the assistant cannot open \u{201c}Paper A\u{201d} and {n} more. Press Change below and choose Whole library to allow it."
+                )
+            );
+        }
+
+        // 3. Chat edits to review, add items waiting, plugin collections, cite cluster, relative time
+        for (id, one, many) in [
+            (MsgId::ChatEditsToReview, "{n} edit to review", "{n} edits to review"),
+            (
+                MsgId::ChromeAddMoreWaiting,
+                "{n} more item is waiting after this one.",
+                "{n} more items are waiting after this one.",
+            ),
+            (
+                MsgId::ChromePluginHostColAvailCount,
+                "{n} collection available",
+                "{n} collections available",
+            ),
+            (MsgId::ChromeTimeMinutesAgo, "{n} minute ago", "{n} minutes ago"),
+            (MsgId::ChromeTimeHoursAgo, "{n} hour ago", "{n} hours ago"),
+            (MsgId::ChromeTimeDaysAgo, "{n} day ago", "{n} days ago"),
+            (MsgId::CiteClusterCount, "{n} item in cluster", "{n} items in cluster"),
+            (
+                MsgId::IntAnnotsSelectedGroup,
+                "{n} annotation selected — groups by paper & merges pages",
+                "{n} annotations selected — groups by paper & merges pages",
+            ),
+            (
+                MsgId::IntBibIncludedDesc,
+                "{n} reference included. Click an entry to omit or restore it.",
+                "{n} references included. Click an entry to omit or restore it.",
+            ),
+            (MsgId::IntCountAnnotsSel, "{n} annotation selected", "{n} annotations selected"),
+            (MsgId::IntCountItemsSel, "{n} item selected", "{n} items selected"),
+            (MsgId::IntCountReadyPaste, "{n} item · Ready to paste", "{n} items · Ready to paste"),
+            (MsgId::ReaderOcrPagesNoText, "{n} page has no text.", "{n} pages have no text."),
+            (MsgId::ReaderReadingViewHeader, "Reading view · {n} page", "Reading view · {n} pages"),
+            (
+                MsgId::ReaderReadingViewHeader2Col,
+                "Reading view · {n} page · 2-column reflow",
+                "Reading view · {n} pages · 2-column reflow",
+            ),
+            (
+                MsgId::ReaderToastAddedNoteWithAnnots,
+                "Added a note with {n} annotation to the item",
+                "Added a note with {n} annotations to the item",
+            ),
+            (
+                MsgId::ToastLoadedBibEntries,
+                "Loaded {n} entry with live two-way sync",
+                "Loaded {n} entries with live two-way sync",
+            ),
+            (
+                MsgId::ToastRefreshedCitekeys,
+                "Refreshed {n} citation key",
+                "Refreshed {n} citation keys",
+            ),
+            (
+                MsgId::ToastRegeneratedCitekeys,
+                "Regenerated {n} citation key",
+                "Regenerated {n} citation keys",
+            ),
+            (
+                MsgId::TrashConfirmDeleteAutoTagsBody,
+                "{n} automatic tag will be removed from all items in your library. Manually added tags are kept.",
+                "{n} automatic tags will be removed from all items in your library. Manually added tags are kept.",
+            ),
+            (
+                MsgId::TrashConfirmDeletePermTitle,
+                "Permanently delete {n} item?",
+                "Permanently delete {n} items?",
+            ),
+            (
+                MsgId::TrashConfirmDeletePermBody,
+                "{n} item will be deleted for good and removed from your Zotero library at the next sync. This cannot be undone.",
+                "{n} items will be deleted for good and removed from your Zotero library at the next sync. This cannot be undone.",
+            ),
+            (
+                MsgId::TrashConfirmMoveTitle,
+                "Move {n} item to the Trash?",
+                "Move {n} items to the Trash?",
+            ),
+        ] {
+            for n in [0_i64, 1, 2, 5] {
+                let tmpl = if n == 1 { one } else { many };
+                let expected = tmpl.replace("{n}", &n.to_string());
+                assert_eq!(tp(id, n, &[("count", Arg::Int(n))]), expected, "id={id:?} n={n}");
+            }
+        }
+
+        // 4. Trash confirm permanent deletion with children (1 item + extra vs many items + extra)
+        for extra in [1_i64, 2, 5] {
+            let suffix = if extra == 1 {
+                "1 attached file, note or annotation set that belongs to"
+            } else {
+                "attached files, notes or annotation sets that belong to"
+            };
+            let exp_one = if extra == 1 {
+                format!(
+                    "1 item and {suffix} it will be deleted for good and removed from your Zotero library at the next sync. This cannot be undone."
+                )
+            } else {
+                format!(
+                    "1 item and {extra} {suffix} it will be deleted for good and removed from your Zotero library at the next sync. This cannot be undone."
+                )
+            };
+            assert_eq!(
+                tp(MsgId::TrashConfirmDeletePermBodyOneWithChildren, extra, &[("extra", Arg::Int(extra))]),
+                exp_one
+            );
+            for items in [0_i64, 2, 5] {
+                let exp_many = if extra == 1 {
+                    format!(
+                        "{items} items and {suffix} them will be deleted for good and removed from your Zotero library at the next sync. This cannot be undone."
+                    )
+                } else {
+                    format!(
+                        "{items} items and {extra} {suffix} them will be deleted for good and removed from your Zotero library at the next sync. This cannot be undone."
+                    )
+                };
+                assert_eq!(
+                    tp(
+                        MsgId::TrashConfirmDeletePermBodyManyWithChildren,
+                        extra,
+                        &[("items", Arg::Int(items)), ("extra", Arg::Int(extra))],
+                    ),
+                    exp_many
+                );
+            }
+        }
+        for n in [0_i64, 1, 2, 5] {
+            let expected = format!(
+                "Remove {n} {} from \"Reading\"?",
+                if n == 1 { "item" } else { "items" }
+            );
+            assert_eq!(
+                tp(
+                    MsgId::TrashConfirmRemoveColTitle,
+                    n,
+                    &[("count", Arg::Int(n)), ("name", Arg::Text("Reading"))],
+                ),
+                expected
+            );
+        }
+
+        // 5. Chat question bounds & limits (with/without min/max)
+        assert_eq!(
+            tf(MsgId::ChatQuestionRangeChars, &[("min", Arg::Text("2")), ("max", Arg::Text("5"))]),
+            "2 to 5 characters"
+        );
+        assert_eq!(
+            tf(MsgId::ChatQuestionAtLeastChars, &[("min", Arg::Text("2"))]),
+            "At least 2 characters"
+        );
+        assert_eq!(
+            tf(MsgId::ChatQuestionAtMostChars, &[("max", Arg::Text("1"))]),
+            "At most 1 characters"
+        );
+        assert_eq!(
+            tf(MsgId::ChatQuestionRangeChoices, &[("min", Arg::Text("1")), ("max", Arg::Text("5"))]),
+            "1 to 5 choices"
+        );
+        assert_eq!(
+            tf(MsgId::ChatQuestionAtLeastChoices, &[("min", Arg::Text("1"))]),
+            "At least 1 choices"
+        );
+        assert_eq!(
+            tf(MsgId::ChatQuestionAtMostChoices, &[("max", Arg::Text("2"))]),
+            "At most 2 choices"
+        );
+        let at_least_0 = tf(MsgId::ChatQuestionAtLeast, &[("min", Arg::Text("0"))]).to_lowercase();
+        assert_eq!(
+            tf(MsgId::ChatQuestionHintNumberBounds, &[("bounds", Arg::Text(&at_least_0))]),
+            "A number: at least 0"
+        );
+        let range_1_5 = tf(
+            MsgId::ChatQuestionRangeTo,
+            &[("min", Arg::Text("1")), ("max", Arg::Text("5"))],
+        )
+        .to_lowercase();
+        assert_eq!(
+            tf(MsgId::ChatQuestionHintWholeNumberBounds, &[("bounds", Arg::Text(&range_1_5))]),
+            "A whole number: 1 to 5"
+        );
+
+        // 6. First-sync warning (with/without Zotero dir; push off, push waiting 0/1/2/5; local)
+        let backup_no_dir = t(MsgId::DialogFirstSyncBackupNoDir);
+        assert_eq!(
+            backup_no_dir.as_ref(),
+            "Make a backup first: close Zotero, then copy the whole Zotero data folder to another place."
+        );
+        let backup_with_dir = tf(
+            MsgId::DialogFirstSyncBackupWithDir,
+            &[("folder", Arg::Ltr("/home/zotero"))],
+        );
+        assert_eq!(
+            backup_with_dir,
+            "Make a backup first: close Zotero, then copy the whole Zotero data folder (/home/zotero) to another place."
+        );
+        assert_eq!(
+            tf(MsgId::DialogFirstSyncZoteroOrgNoPush, &[("backup", Arg::Text(&backup_no_dir))]),
+            format!(
+                "Sending is off, so for now this only changes your library in Zinc.\n\nZinc copies its own library before it syncs, but going back to that copy does not undo changes on zotero.org.\n\n{backup_no_dir}"
+            )
+        );
+        assert_eq!(
+            tf(MsgId::DialogFirstSyncZoteroOrgPush, &[("backup", Arg::Text(&backup_with_dir))]),
+            format!(
+                "What you change or delete in Zinc is also changed or deleted on zotero.org, and then in Zotero on all your computers. This includes your group libraries, where it changes for the other members too.\n\nZinc copies its own library before it syncs, but going back to that copy does not undo changes on zotero.org.\n\n{backup_with_dir}"
+            )
+        );
+        for n in [1_i64, 2, 5] {
+            let expected = format!(
+                "What you change or delete in Zinc is also changed or deleted on zotero.org, and then in Zotero on all your computers. This includes your group libraries, where it changes for the other members too. {n} {} made in Zinc {} waiting and will be sent now.\n\nZinc copies its own library before it syncs, but going back to that copy does not undo changes on zotero.org.\n\n{backup_no_dir}",
+                if n == 1 { "change" } else { "changes" },
+                if n == 1 { "is" } else { "are" },
+            );
+            assert_eq!(
+                tp(
+                    MsgId::DialogFirstSyncZoteroOrgPushWaiting,
+                    n,
+                    &[("count", Arg::Int(n)), ("backup", Arg::Text(&backup_no_dir))],
+                ),
+                expected
+            );
+        }
+        assert_eq!(
+            tf(MsgId::DialogFirstSyncLocalZoteroBody, &[("backup", Arg::Text(&backup_no_dir))]),
+            format!(
+                "Changes and deletions made in Zotero will also be made in your library in Zinc. Zinc copies its library first, so you can go back.\n\nZinc only reads Zotero's library. Writing into it is a separate switch, and it starts off.\n\n{backup_no_dir}"
+            )
+        );
+
+        // 7. Organize attachment files summaries (0, 1, 2, 5)
+        for (id, prefix, prep) in [
+            (MsgId::DialogOrganizeCopySummary, "Copy", "to"),
+            (MsgId::DialogOrganizeMoveSummary, "Move", "to"),
+            (MsgId::DialogOrganizeToStoredSummary, "Convert", "to stored files in"),
+        ] {
+            for n in [0_i64, 1, 2, 5] {
+                let expected = format!(
+                    "{prefix} {n} {} (1.5 MB) {prep} /papers",
+                    if n == 1 { "file" } else { "files" }
+                );
+                assert_eq!(
+                    tp(
+                        id,
+                        n,
+                        &[
+                            ("count", Arg::Int(n)),
+                            ("size", Arg::Ltr("1.5 MB")),
+                            ("dir", Arg::Ltr("/papers")),
+                        ],
+                    ),
+                    expected
+                );
+            }
+        }
+
+        // 8. Integration bibliography included + omitted (0, 1, 2, 5)
+        for n in [0_i64, 1, 2, 5] {
+            assert_eq!(
+                tp(
+                    MsgId::IntBibIncludedWithOmitted,
+                    n,
+                    &[("count", Arg::Int(n)), ("omitted", Arg::Int(2))],
+                ),
+                format!(
+                    "{n} {} included, 2 omitted. Click an entry to omit or restore it.",
+                    if n == 1 { "reference" } else { "references" }
+                )
+            );
+        }
+
+        // 9. Semantic search result count, reader read-aloud page-of, doc scanner
+        for n in [0_i64, 1, 2, 5] {
+            let s = n.to_string();
+            assert_eq!(
+                tp(MsgId::ListSemanticResultCount, n, &[("formatted", Arg::Ltr(&s))]),
+                format!("{n} {}", if n == 1 { "result" } else { "results" })
+            );
+        }
+        assert_eq!(
+            tf(MsgId::ReaderReadAloudPageOfHeading, &[("page", Arg::Int(2)), ("pages", Arg::Int(5))]),
+            "Page 2 of 5 · heading"
+        );
+        assert_eq!(
+            tf(MsgId::ReaderReadAloudPageOfEquation, &[("page", Arg::Int(2)), ("pages", Arg::Int(5))]),
+            "Page 2 of 5 · equation"
+        );
+        assert_eq!(
+            tf(
+                MsgId::DocScanNotesLeftAsIs,
+                &[
+                    ("base", Arg::Text("5 note(s), 2 with Zinc citations")),
+                    ("count", Arg::Int(1)),
+                    ("problems", Arg::Text("a.md: bad key")),
+                ],
+            ),
+            "5 note(s), 2 with Zinc citations · 1 left as they are: a.md: bad key"
+        );
+
+        // 10. Settings counts (BBT stale keys, fulltext proxies, watched folders, Zotero local)
+        for n in [0_i64, 1, 2, 5] {
+            let ns = n.to_string();
+            assert_eq!(
+                tp(MsgId::SettingsBbtStaleKeysDesc, n, &[("n", Arg::Text(&ns))]),
+                format!(
+                    "{n} citation {} out of date with the formula. Refresh all citation keys to regenerate {}.",
+                    if n == 1 { "key is" } else { "keys are" },
+                    if n == 1 { "it" } else { "them" },
+                )
+            );
+            assert_eq!(
+                tp(MsgId::SettingsFulltextProxyRulesCount, n, &[("n", Arg::Text(&ns))]),
+                format!(
+                    "{n} browser-detected proxy {} active in General > Proxies.",
+                    if n == 1 { "rule" } else { "rules" }
+                )
+            );
+            assert_eq!(
+                tp(MsgId::SettingsWatchedCountBadge, n, &[("n", Arg::Text(&ns))]),
+                format!("Watching {n} {}", if n == 1 { "folder" } else { "folders" })
+            );
+            assert_eq!(
+                tp(MsgId::SettingsZlChangesWaiting, n, &[("n", Arg::Text(&ns))]),
+                format!("{n} {} waiting to write", if n == 1 { "change" } else { "changes" })
+            );
+        }
+        assert_eq!(
+            tf(MsgId::SettingsBbtPreviewSelected, &[("key", Arg::Text("(empty)"))]),
+            "Preview for the selected item: (empty)"
+        );
+
+        // 11. Drop files (0, 2, 5 + 1 uses dedicated singular messages)
+        assert_eq!(
+            tf(MsgId::StateDropAttachOne, &[("title", Arg::Text("(untitled)"))]),
+            "Attach to \u{201c}(untitled)\u{201d}"
+        );
+        assert_eq!(
+            tf(MsgId::StateDropAddNewOne, &[("place", Arg::Text("My Library"))]),
+            "Add as a new item to \u{201c}My Library\u{201d}"
+        );
+        for n in [0_i64, 2, 5] {
+            assert_eq!(
+                tp(
+                    MsgId::StateDropAttachMany,
+                    n,
+                    &[("count", Arg::Int(n)), ("title", Arg::Text("Paper"))],
+                ),
+                format!("Attach {n} files to \u{201c}Paper\u{201d}")
+            );
+            assert_eq!(
+                tp(
+                    MsgId::StateDropAddNewMany,
+                    n,
+                    &[("count", Arg::Int(n)), ("place", Arg::Text("My Library"))],
+                ),
+                format!("Add as {n} new items to \u{201c}My Library\u{201d}")
+            );
+        }
+
+        // 12. Permission question claimant & allowed programs (with/without name & origin)
+        assert_eq!(t(MsgId::QuestionClaimantUnnamed).as_ref(), "A program on this computer");
+        assert_eq!(
+            tf(MsgId::QuestionClaimantNamed, &[("name", Arg::Text("Obsidian"))]),
+            "A program that calls itself \u{201c}Obsidian\u{201d}"
+        );
+        assert_eq!(
+            tf(
+                MsgId::QuestionClaimantUnnamedExt,
+                &[("origin", Arg::Ltr("chrome-extension://abc"))],
+            ),
+            "A program on this computer and says that it is the browser extension chrome-extension://abc"
+        );
+        assert_eq!(
+            tf(
+                MsgId::QuestionClaimantNamedExt,
+                &[
+                    ("name", Arg::Text("Connector")),
+                    ("origin", Arg::Ltr("chrome-extension://abc")),
+                ],
+            ),
+            "A program that calls itself \u{201c}Connector\u{201d} and says that it is the browser extension chrome-extension://abc"
+        );
+        assert_eq!(
+            tf(MsgId::SettingsPortAllowedOn, &[("day", Arg::Ltr("2026-12-31"))]),
+            "Allowed on 2026-12-31"
+        );
+        assert_eq!(
+            tf(
+                MsgId::SettingsPortAllowedOnOrigin,
+                &[
+                    ("day", Arg::Ltr("2026-12-31")),
+                    ("origin", Arg::Ltr("chrome-extension://abc")),
+                ],
+            ),
+            "Allowed on 2026-12-31, chrome-extension://abc"
+        );
+    }
 }

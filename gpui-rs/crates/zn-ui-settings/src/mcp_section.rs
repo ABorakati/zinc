@@ -918,9 +918,8 @@ fn old_client_json_config_path(client: McpClient) -> Option<PathBuf> {
 }
 
 /// What the switch for other AI apps leaves open while it is off. The Word add-in is Windows only.
-fn word_note(allowed: bool, windows: bool) -> Option<&'static str> {
-    (windows && !allowed)
-        .then_some("The Word add-in has AI tools of its own, which this switch does not turn off yet.")
+fn word_note(allowed: bool, windows: bool) -> Option<String> {
+    (windows && !allowed).then(|| tr(MsgId::SettingsMcpWordAddinNote).to_string())
 }
 
 /// Does the setup of an AI app on this computer name Zinc? Only asked at the first start, to keep a
@@ -1435,15 +1434,19 @@ pub(crate) fn render_mcp_row(
             .into_any_element()
     };
     #[cfg(target_arch = "wasm32")]
-    let switch = status_badge("Desktop only", BadgeTone::Muted, theme).into_any_element();
+    let switch = status_badge(tr(MsgId::SettingsStatusDesktopOnly), BadgeTone::Muted, theme).into_any_element();
     // The browser edition always shows the setup, to copy it.
     let show_setup = allowed || cfg!(target_arch = "wasm32");
-    let description = [meta.description, word_note(show_setup, cfg!(target_os = "windows"))]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let row = setting_row(meta.label, Some(&description), last || show_setup, switch, theme);
+    let description = [
+        crate::sections::localized_setting_description(meta).map(|s| s.to_string()),
+        word_note(show_setup, cfg!(target_os = "windows")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" ");
+    let label = crate::sections::localized_setting_label(meta);
+    let row = setting_row(label.as_ref(), Some(&description), last || show_setup, switch, theme);
     if !show_setup {
         return row;
     }

@@ -2080,6 +2080,7 @@ pub fn localized_section_label(id: SectionId) -> gpui::SharedString {
         #[cfg(not(target_arch = "wasm32"))]
         SectionId::FullText => tr(MsgId::SettingsSecFullText),
         SectionId::Plugins => tr(MsgId::SettingsSecPlugins),
+        SectionId::Ai => tr(MsgId::SettingsSecAi),
         SectionId::Integrations => tr(MsgId::SettingsSecIntegrations),
         SectionId::Shortcuts => tr(MsgId::SettingsSecShortcuts),
         SectionId::Updates => tr(MsgId::SettingsSecUpdates),
@@ -2107,6 +2108,7 @@ pub fn localized_section_description(id: SectionId) -> gpui::SharedString {
         #[cfg(not(target_arch = "wasm32"))]
         SectionId::FullText => tr(MsgId::SettingsSecFullTextDesc),
         SectionId::Plugins => tr(MsgId::SettingsSecPluginsDesc),
+        SectionId::Ai => tr(MsgId::SettingsSecAiDesc),
         SectionId::Integrations => tr(MsgId::SettingsSecIntegrationsDesc),
         SectionId::Shortcuts => tr(MsgId::SettingsSecShortcutsDesc),
         SectionId::Updates => tr(MsgId::SettingsSecUpdatesDesc),
@@ -2122,7 +2124,9 @@ pub fn localized_group_label(group: &'static str) -> gpui::SharedString {
     use zn_ui_theme::tr;
     match group {
         "AI Chat" => tr(MsgId::SettingsGrpAiChat),
-        "AI Tools (MCP)" => tr(MsgId::SettingsGrpAiToolsMcp),
+        "Other AI apps" => tr(MsgId::SettingsGrpOtherAiApps),
+        "Command line" => tr(MsgId::SettingsGrpCommandLine),
+        "Search by meaning (semantic search)" => tr(MsgId::SetRowGeneralGraphicsEmbeddingsGpuLbl),
         "Adding items" => tr(MsgId::SettingsGrpAddingItems),
         "Attachments" => tr(MsgId::ColAttachments),
         "Automatic exports" => tr(MsgId::SettingsGrpAutomaticExports),
@@ -2320,6 +2324,7 @@ pub fn localized_setting_label(meta: &SettingMeta) -> gpui::SharedString {
         "integrations.mcp" => tr(MsgId::SetRowIntegrationsMcpLbl),
         "integrations.terminal_command" => tr(MsgId::SetRowIntegrationsTerminalCommandLbl),
         "integrations.ai_skill" => tr(MsgId::SetRowIntegrationsAiSkillLbl),
+        "ai.search_by_meaning" => tr(MsgId::SetRowGeneralGraphicsEmbeddingsGpuLbl),
         "shortcuts.reference" => tr(MsgId::SetRowShortcutsReferenceLbl),
         "updates.version" => tr(MsgId::SetRowUpdatesVersionLbl),
         "updates.channel" => tr(MsgId::SetRowUpdatesChannelLbl),
@@ -2503,6 +2508,7 @@ pub fn localized_setting_description(meta: &SettingMeta) -> Option<gpui::SharedS
         "integrations.mcp" => Some(tr(MsgId::SetRowIntegrationsMcpDesc)),
         "integrations.terminal_command" => Some(tr(MsgId::SetRowIntegrationsTerminalCommandDesc)),
         "integrations.ai_skill" => Some(tr(MsgId::SetRowIntegrationsAiSkillDesc)),
+        "ai.search_by_meaning" => Some(tr(MsgId::SetRowAiSearchByMeaningDesc)),
         "shortcuts.reference" => Some(tr(MsgId::SetRowShortcutsReferenceDesc)),
         "updates.version" => Some(tr(MsgId::SetRowUpdatesVersionDesc)),
         "updates.channel" => Some(tr(MsgId::SetRowUpdatesChannelDesc)),

@@ -56,8 +56,13 @@ pub(crate) fn current_label(option: &DynamicConfigOptionView) -> String {
     }
 }
 
-fn on_off(on: bool) -> &'static str {
-    if on { "On" } else { "Off" }
+fn on_off(on: bool) -> String {
+    zn_i18n::t(if on {
+        zn_i18n::MsgId::FirstRunBadgeOn
+    } else {
+        zn_i18n::MsgId::CommonOff
+    })
+    .to_string()
 }
 
 /// Whether `option` is a mode in which the assistant no longer asks anything.

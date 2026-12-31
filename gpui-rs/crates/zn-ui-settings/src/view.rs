@@ -3274,12 +3274,8 @@ impl SettingsView {
                     );
                 let moved = match sec_id {
                     _ if searching => None,
-                    SectionId::General => {
-                        Some("Search by meaning (semantic search) is now on the")
-                    }
-                    SectionId::Integrations => {
-                        Some("AI Chat and the tools for other AI apps are now on the")
-                    }
+                    SectionId::General => Some(tr(MsgId::SettingsMovedSemanticToAi)),
+                    SectionId::Integrations => Some(tr(MsgId::SettingsMovedAiChatToAi)),
                     _ => None,
                 };
                 if let Some(text) = moved {
@@ -3324,7 +3320,7 @@ impl SettingsView {
     /// One line on a page that settings have left, with a link to the AI page.
     fn render_ai_page_link(
         &self,
-        text: &'static str,
+        text: SharedString,
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -3344,7 +3340,7 @@ impl SettingsView {
                     .id("settings-open-ai-page")
                     .debug_selector(|| "settings-open-ai-page".into())
                     .role(Role::Link)
-                    .aria_label("Open the AI page")
+                    .aria_label(tr(MsgId::SettingsOpenAiPageAria))
                     .tab_index(0)
                     .rounded(px(theme.radius_sm))
                     .cursor_pointer()
@@ -3354,7 +3350,7 @@ impl SettingsView {
                     .on_click(cx.listener(|this, _ev, _window, cx| {
                         this.select_section(SectionId::Ai, cx);
                     }))
-                    .child("AI page"),
+                    .child(tr(MsgId::SettingsAiPageLink)),
             )
     }
 
@@ -7367,8 +7363,8 @@ impl SettingsView {
                 wp_tone,
             ),
             (
-                SharedString::from("Other AI apps (MCP server)"),
-                "Lets AI apps you connected, such as Claude Code, use your library".into(),
+                tr(MsgId::SettingsSvcOtherAiAppsTitle),
+                tr(MsgId::SettingsSvcMcpDesc).to_string(),
                 if cfg!(target_arch = "wasm32") {
                     tr(MsgId::SettingsStatusDesktopOnly).to_string()
                 } else if !snap.other_ai_apps {

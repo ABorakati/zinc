@@ -6521,7 +6521,7 @@ impl ChatSidebarView {
                     div()
                         .text_size(theme.text_size(TextSize::Xs))
                         .text_color(colors.fg_muted)
-                        .child("Turn on AI Chat in Settings > AI."),
+                        .child(zn_ui_theme::tr(zn_i18n::MsgId::ChatTurnOnInSettings)),
                 )
                 .into_any_element();
         }
@@ -6958,10 +6958,11 @@ impl ChatSidebarView {
             Some(fit) => fit.assistant.clone(),
             None => Some(self.compact_assistant_label()),
         };
-        let assistant_tip = SharedString::from(format!(
-            "Assistant: {}",
-            sanitize_display_text(self.assistant_name(), 48, false)
-        ));
+        let assistant_name = sanitize_display_text(self.assistant_name(), 48, false);
+        let assistant_tip = zn_ui_theme::tf(
+            zn_i18n::MsgId::ChatAssistantTip,
+            &[("name", zn_i18n::Arg::Text(&assistant_name))],
+        );
         let asks_in_words = match &fit {
             Some(fit) => fit.asks_in_words,
             None => self.sidebar_width >= px(400.),
@@ -7146,14 +7147,14 @@ impl ChatSidebarView {
             .children(prompt_picker.map(|picker| div().flex_none().child(picker)))
             .child(div().flex_none().child(perm_control))
             .when(self.asks_first, |row| {
-                const TIP: &str = "This assistant asks before it changes files or runs commands.";
+                let tip = zn_ui_theme::tr(zn_i18n::MsgId::ChatAsksFirstTip);
                 row.child(
                     div()
                         .id("sidebar-asks-first")
                         .debug_selector(|| "sidebar-asks-first".into())
                         .role(gpui::Role::Label)
-                        .aria_label(TIP)
-                        .tooltip(Tooltip::text(TIP))
+                        .aria_label(tip.clone())
+                        .tooltip(Tooltip::text(tip))
                         .flex_none()
                         .flex()
                         .items_center()
@@ -7166,7 +7167,9 @@ impl ChatSidebarView {
                                 .size(IconSize::Xs)
                                 .color(colors.fg_muted),
                         )
-                        .when(asks_in_words, |el| el.child("Asks first")),
+                        .when(asks_in_words, |el| {
+                            el.child(zn_ui_theme::tr(zn_i18n::MsgId::ChatAsksFirst))
+                        }),
                 )
             })
             .child(

@@ -1415,7 +1415,7 @@ fn mode_option(modes: &SessionModesSummary) -> DynamicConfigOptionView {
         .collect();
     DynamicConfigOptionView {
         id: MODE_OPTION_ID.to_owned(),
-        name: "Mode".to_owned(),
+        name: zn_i18n::t(zn_i18n::MsgId::ChatMode).to_string(),
         description: None,
         category: Some("mode".to_owned()),
         kind: DynamicConfigKindView::Select {
@@ -4823,10 +4823,14 @@ impl ChatController {
             } if matches!(operation.as_str(), "set_config_option" | "set_mode") => {
                 // Nothing was changed here, so the menus still show what is in use.
                 log::warn!("assistant refused a change: {message}");
-                self.status_banner = Some(format!(
-                    "{} did not accept the change: {}",
-                    self.selected_name(),
-                    error_sentence(&message)
+                let err = error_sentence(&message);
+                let name = self.selected_name();
+                self.status_banner = Some(zn_i18n::tf(
+                    zn_i18n::MsgId::AppChatRefusedChange,
+                    &[
+                        ("name", zn_i18n::Arg::Text(&name)),
+                        ("err", zn_i18n::Arg::Text(&err)),
+                    ],
                 ));
                 self.restore_next();
                 self.dirty = true;
@@ -5008,9 +5012,10 @@ impl ChatController {
             return;
         };
         self.overdue = restoring.asked;
-        self.status_banner = Some(format!(
-            "{} did not answer in time, so not all your saved settings were restored. Check them under the message box.",
-            self.selected_name()
+        let name = self.selected_name();
+        self.status_banner = Some(zn_i18n::tf(
+            zn_i18n::MsgId::AppChatSettingsTimeout,
+            &[("name", zn_i18n::Arg::Text(&name))],
         ));
         self.finish_connect();
     }
@@ -5047,18 +5052,25 @@ impl ChatController {
         self.finish_connect();
     }
 
-    fn selected_name(&self) -> &str {
+    fn selected_name(&self) -> std::borrow::Cow<'_, str> {
         self.selected_agent_id
             .as_deref()
             .and_then(|id| self.agents.iter().find(|a| a.id == id))
-            .map_or("The assistant", |a| a.display_name.as_str())
+            .map_or_else(
+                || {
+                    std::borrow::Cow::Owned(
+                        zn_i18n::t(zn_i18n::MsgId::ChatQuestionAskerDefault).to_string(),
+                    )
+                },
+                |a| std::borrow::Cow::Borrowed(a.display_name.as_str()),
+            )
     }
 
     /// The session is ready for questions.
     fn finish_connect(&mut self) {
         self.connect_started_at = None;
         self.connection = AgentConnectionState::Connected {
-            agent_name: self.selected_name().to_owned(),
+            agent_name: self.selected_name().into_owned(),
             protocol_version: Some("1".to_owned()),
         };
         self.sync_bridge_flags();
@@ -5077,9 +5089,17 @@ impl ChatController {
         }) else {
             return;
         };
-        self.status_banner = Some(format!(
-            "{} has no model set up. {}",
-            known.display_name, known.login_workflow
+        let steps = match known.id {
+            AgentId::OpenCode => zn_i18n::t(zn_i18n::MsgId::AppChatLoginOpenCode),
+            AgentId::OhMyPi => zn_i18n::t(zn_i18n::MsgId::AppChatLoginOhMyPi),
+            _ => return,
+        };
+        self.status_banner = Some(zn_i18n::tf(
+            zn_i18n::MsgId::AppChatNoModelSetup,
+            &[
+                ("name", zn_i18n::Arg::Text(known.display_name)),
+                ("steps", zn_i18n::Arg::Text(&steps)),
+            ],
         ));
     }
 
@@ -5087,10 +5107,11 @@ impl ChatController {
     fn agent_error(&self, raw: &str) -> String {
         log::warn!("assistant error: {raw}");
         let err = error_sentence(raw);
+        let name = self.selected_name();
         zn_i18n::tf(
             zn_i18n::MsgId::AppChatReportedProblem,
             &[
-                ("name", zn_i18n::Arg::Text(self.selected_name())),
+                ("name", zn_i18n::Arg::Text(&name)),
                 ("err", zn_i18n::Arg::Text(&err)),
             ],
         )

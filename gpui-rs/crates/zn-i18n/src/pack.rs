@@ -14,10 +14,10 @@ use crate::{Arg, SharedText, TextDir};
 
 /// Hard safety limit on a single language pack's `manifest.json` size (64 KiB).
 pub const MAX_MANIFEST_JSON_BYTES: usize = 64 * 1024;
-/// Hard safety limit on a single language pack's JSON catalogue size (512 KiB).
-pub const MAX_PACK_JSON_BYTES: usize = 512 * 1024;
+/// Hard safety limit on a single language pack's JSON catalogue size (2 MiB).
+pub const MAX_PACK_JSON_BYTES: usize = 2 * 1024 * 1024;
 /// Hard safety limit on the number of entries in a language pack.
-pub const MAX_PACK_ENTRIES: usize = 4096;
+pub const MAX_PACK_ENTRIES: usize = 8192;
 /// Hard safety limit on a single translated message string (UTF-8 bytes).
 pub const MAX_MESSAGE_BYTES: usize = 1024;
 

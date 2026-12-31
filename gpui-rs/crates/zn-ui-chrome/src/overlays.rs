@@ -7572,7 +7572,7 @@ fn dialog_a11y_role_and_label(dialog: &ActiveDialog) -> (Role, String) {
             tf(MsgId::DialogA11yDeleteSavedSearch, &[("name", Arg::Text(name))]),
         ),
         ActiveDialog::Question(prompt) => {
-            (Role::AlertDialog, crate::question::title(prompt).to_owned())
+            (Role::AlertDialog, crate::question::title(prompt).to_string())
         }
         ActiveDialog::ConfirmDeleteTag { tag } => (
             Role::AlertDialog,

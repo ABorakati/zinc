@@ -84,13 +84,14 @@ pub fn open_prompt_window(
     then: impl FnOnce(anyhow::Result<WindowHandle<PromptView>>, &mut App) + 'static,
 ) -> Task<()> {
     let title = question::title(prompt);
+    let title_for_wire = title.clone();
     let bounds = Bounds::centered(None, size(px(WIDTH), px(height(prompt))), cx);
     let prompt = prompt.clone();
     let attempt = Attempt::new(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
-                title: Some(title.into()),
+                title: Some(title),
                 appears_transparent: false,
                 traffic_light_position: None,
             }),
@@ -107,7 +108,8 @@ pub fn open_prompt_window(
         move |_window, cx| cx.new(|cx| PromptView::new(&prompt, on_answer, cx)),
     );
     window_open::open_window(vec![attempt], cx, move |opened, cx| {
-        let opened = opened.and_then(|handle| wire_prompt_window(handle, title, cx));
+        let opened =
+            opened.and_then(|handle| wire_prompt_window(handle, title_for_wire.as_ref(), cx));
         then(opened, cx);
     })
 }

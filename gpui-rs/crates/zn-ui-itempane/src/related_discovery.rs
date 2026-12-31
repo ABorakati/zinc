@@ -918,8 +918,8 @@ pub(crate) fn render_similar_in_library(
             render_status_card(
                 "alert-circle",
                 theme.muted_foreground,
-                "Search by meaning (semantic search) is off",
-                Some("Turn it on in Settings > AI to see similar items.".to_owned()),
+                zn_ui_theme::tr(zn_i18n::MsgId::RelatedSemOff).as_ref(),
+                Some(zn_ui_theme::tr(zn_i18n::MsgId::RelatedSemOffDesc).to_string()),
                 None,
                 theme,
             )

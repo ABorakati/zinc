@@ -102,9 +102,9 @@ const BUNDLED_COMPONENTS: &[BundledComponent] = &[
         url: "https://github.com/jpswalsh/academicons",
     },
     BundledComponent {
-        name: "LobeHub Icons and the Oh My Pi mark",
-        purpose: "Logos of the assistants and models in AI Chat.",
-        license: "MIT",
+        name: BundledText::Static("LobeHub Icons and the Oh My Pi mark"),
+        purpose: BundledText::Msg(MsgId::SettingsAboutLobeIconsPurpose),
+        license: BundledText::Static("MIT"),
         url: "https://github.com/lobehub/lobe-icons",
     },
 ];

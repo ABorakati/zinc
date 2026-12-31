@@ -2128,7 +2128,7 @@ impl AppState {
     pub fn set_other_ai_apps(&mut self, allowed: bool, cx: &mut Context<Self>) {
         if let Err(err) = zn_engine_ctl::ai_apps::set_allowed(allowed) {
             self.toast(
-                "Could not save the setting for other AI apps",
+                zn_i18n::t(zn_i18n::MsgId::ToastSaveOtherAiAppsErr).to_string(),
                 Some(format!("{err:#}")),
                 ToastKind::Error,
                 cx,
@@ -6083,7 +6083,7 @@ impl AppState {
     pub fn remove_local_api_program(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Err(err) = self.services.local_api_keys().remove(id) {
             self.toast(
-                "Could not remove the program",
+                zn_i18n::t(zn_i18n::MsgId::ToastRemoveProgramErr).to_string(),
                 Some(format!("{err:#}")),
                 ToastKind::Error,
                 cx,

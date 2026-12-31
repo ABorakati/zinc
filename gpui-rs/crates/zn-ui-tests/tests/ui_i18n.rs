@@ -1529,6 +1529,7 @@ fn security_surfaces_use_only_critical_messages() {
     // 1. Whole-file security prompt surfaces.
     for rel in [
         "zn-gpui-app/src/prompt_window.rs",
+        "zn-ui-chrome/src/question.rs",
         "zn-ui-chrome/src/overlays/plugin_install.rs",
         "zn-ui-chrome/src/overlays/trash_confirm_dialog.rs",
     ] {
@@ -1549,8 +1550,7 @@ fn security_surfaces_use_only_critical_messages() {
         ("zn-ui-chrome/src/overlays.rs", "ActiveDialog::ConfirmMoveAttachments {"),
         ("zn-ui-chrome/src/overlays.rs", "ActiveDialog::ConfirmConvertToStored { keys, summary } =>"),
         ("zn-ui-chrome/src/overlays.rs", "ActiveDialog::ConfirmEmptyTrash { count } =>"),
-        ("zn-ui-chrome/src/overlays.rs", "ActiveDialog::ConfirmProgramOpen(pending) =>"),
-        ("zn-ui-chrome/src/overlays.rs", "ActiveDialog::ConfirmClientPairing(pending) =>"),
+        ("zn-ui-chrome/src/overlays.rs", "ActiveDialog::Question(prompt) =>"),
         ("zn-ui-chrome/src/overlays.rs", "ActiveDialog::ConfirmDeleteCollection { key, name } =>"),
         ("zn-ui-chrome/src/overlays.rs", "ActiveDialog::ConfirmDeleteCollectionAndItems { key, name } =>"),
         ("zn-ui-chrome/src/overlays.rs", "ActiveDialog::ConfirmDeleteTag { tag } =>"),
@@ -1565,6 +1565,7 @@ fn security_surfaces_use_only_critical_messages() {
         ("zn-chat-ui/src/sidebar.rs", "fn render_proposals_overlay("),
         ("zn-chat-ui/src/sidebar.rs", "if confirming_remove"),
         ("zn-ui-reader/src/reader_view.rs", "let page_op_prompt = self.pending_page_op.map(|op|"),
+        ("zn-ui-settings/src/zotero_port_section.rs", "fn allowed_programs("),
         ("zn-ui-settings/src/view.rs", "let mut actions_row = div().flex().flex_row().items_center().gap(px(6.));\n            if confirming"),
     ];
 
@@ -1682,6 +1683,15 @@ fn security_surfaces_use_only_critical_messages() {
         MsgId::ChatProposalAddNote,
         MsgId::ChatProposalKindAddTags,
         MsgId::ChatProposalKindRemoveTags,
+        MsgId::ChatAsksFirst,
+        MsgId::ChatAsksFirstTip,
+        MsgId::FirstRunAiChatDesc,
+        MsgId::SetRowIntegrationsMcpLbl,
+        MsgId::SetRowIntegrationsMcpDesc,
+        MsgId::SettingsPortEnableLocalApiDesc,
+        MsgId::SettingsMcpWordAddinNote,
+        MsgId::ToastSaveOtherAiAppsErr,
+        MsgId::ToastRemoveProgramErr,
         MsgId::CommonDelete,
     ] {
         if id.spec().security != SecurityClass::Critical {
@@ -2704,6 +2714,44 @@ fn qps_ploc_renders_translated_surfaces_without_english_leaks(cx: &mut TestAppCo
             keys: vec!["ATT1".into()],
             summary: tr(MsgId::ItemMenuConvertLinkedToStored).to_string(),
         },
+        ActiveDialog::Question(zn_engine_ctl::PendingPrompt::ClientPairing(
+            zn_engine_ctl::PendingClientPairing {
+                id: "q-pair".into(),
+                client_name: "Notes Tool".into(),
+                origin: Some("chrome-extension://abc".into()),
+            },
+        )),
+        ActiveDialog::Question(zn_engine_ctl::PendingPrompt::ProgramOpen(
+            zn_engine_ctl::PendingProgramOpen {
+                id: "q-open".into(),
+                attachment_key: "ATT1".into(),
+                title: "setup.sh".into(),
+                path: "/tmp/setup.sh".into(),
+            },
+        )),
+        ActiveDialog::Question(zn_engine_ctl::PendingPrompt::AssistantCommand(
+            zn_engine_ctl::PendingAssistantCommand {
+                id: "q-cmd".into(),
+                title: "tag 2 papers".into(),
+                details: vec![("Tags".into(), "review".into())],
+            },
+        )),
+        ActiveDialog::Question(zn_engine_ctl::PendingPrompt::LibraryChange(
+            zn_engine_ctl::PendingLibraryChange {
+                id: "q-lib-0".into(),
+                program: "Notes Tool".into(),
+                origin: None,
+                changes: Vec::new(),
+            },
+        )),
+        ActiveDialog::Question(zn_engine_ctl::PendingPrompt::LibraryChange(
+            zn_engine_ctl::PendingLibraryChange {
+                id: "q-lib-2".into(),
+                program: "curl/8".into(),
+                origin: None,
+                changes: vec!["add 1 item".into(), "tag 2 items".into()],
+            },
+        )),
     ];
     for dialog in dialogs {
         vcx.update(|_, cx| {
@@ -2735,6 +2783,7 @@ fn qps_ploc_renders_translated_surfaces_without_english_leaks(cx: &mut TestAppCo
         "files",
         "fulltext",
         "plugins",
+        "ai",
         "integrations",
         "shortcuts",
         "updates",

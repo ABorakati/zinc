@@ -2223,7 +2223,7 @@ pub fn render_semantic_hits_view(
         } else if !st.semantic.enabled {
             (
                 "alert-circle",
-                SharedString::from("Search by meaning (semantic search) is off. Turn it on in Settings > AI."),
+                zn_ui_theme::tr(zn_i18n::MsgId::ListSemanticDisabled),
             )
         } else {
             ("search", zn_ui_theme::tr(zn_i18n::MsgId::ListSemanticNoMatches))

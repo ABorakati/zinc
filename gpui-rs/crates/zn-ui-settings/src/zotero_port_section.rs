@@ -410,22 +410,33 @@ fn allowed_programs(
                 .text_size(px(12.5 * theme.scale))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.foreground)
-                .child("Programs that may change your library"),
+                .child(tr(MsgId::SettingsPortAllowedProgramsTitle)),
         )
         .child(muted(if programs.is_empty() {
-            "None. When a program asks and you choose Always Allow, it appears here.".to_owned()
+            tr(MsgId::SettingsPortAllowedProgramsEmpty).to_string()
         } else {
-            "You chose Always Allow for these. The names are what the programs call themselves. \
-             After Remove, a program has to ask again."
-                .to_owned()
+            tr(MsgId::SettingsPortAllowedProgramsDesc).to_string()
         }));
     let rows = programs.into_iter().enumerate().map(|(ix, program)| {
         let state = state.clone();
         let day = program.allowed_at.split('T').next().unwrap_or_default();
-        let mut details = format!("Allowed on {day}");
-        if let Some(origin) = &program.origin {
-            details.push_str(&format!(", {origin}"));
-        }
+        let details = match &program.origin {
+            Some(origin) => zn_i18n::tf(
+                MsgId::SettingsPortAllowedOnOrigin,
+                &[
+                    ("day", zn_i18n::Arg::Ltr(day)),
+                    ("origin", zn_i18n::Arg::Ltr(origin)),
+                ],
+            ),
+            None => zn_i18n::tf(
+                MsgId::SettingsPortAllowedOn,
+                &[("day", zn_i18n::Arg::Ltr(day))],
+            ),
+        };
+        let remove_aria = zn_i18n::tf(
+            MsgId::SettingsPortRemoveProgramAria,
+            &[("program", zn_i18n::Arg::Text(&program.program))],
+        );
         div()
             .debug_selector(move || format!("local-api-program-{ix}"))
             .flex()
@@ -456,13 +467,13 @@ fn allowed_programs(
             .child(
                 button(
                     ("settings-local-api-remove", ix),
-                    "Remove",
+                    tr(MsgId::SettingsPortRemoveProgramBtn),
                     None,
                     ButtonVariant::Outline,
                     24.,
                     theme,
                 )
-                .aria_label(format!("Remove {}", program.program))
+                .aria_label(remove_aria)
                 .debug_selector(move || format!("local-api-remove-{ix}"))
                 .on_click(move |_, _, cx| {
                     state.update(cx, |s, cx| s.remove_local_api_program(&program.id, cx));
@@ -633,7 +644,7 @@ pub(crate) fn render_zotero_port_row(
         let mut local_api_block = div().flex().flex_col().gap(px(6.)).w_full().child(
             render_toggle_row(
                 tr(MsgId::SettingsPortEnableLocalApi),
-                "Let programs on this computer, such as Obsidian plugins, Raycast and pyzotero, read your library on port 23119. A program that wants to change it has to ask you first.",
+                tr(MsgId::SettingsPortEnableLocalApiDesc),
                 local_api_toggle,
                 theme,
             ),
