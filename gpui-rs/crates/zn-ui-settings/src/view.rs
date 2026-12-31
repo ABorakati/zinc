@@ -2736,7 +2736,11 @@ impl SettingsView {
             .disk_reads
             .get_or_insert_with(|| Rc::new(DiskReads::read(state)));
         let snap = SettingsSnapshot::from_state(state, Rc::clone(disk));
-        if snap.settings_section == SectionId::Integrations && !snap.integrations_loaded {
+        if matches!(
+            snap.settings_section,
+            SectionId::Integrations | SectionId::Ai
+        ) && !snap.integrations_loaded
+        {
             self.state
                 .update(cx, |s, cx| s.refresh_integrations_status(false, cx));
         }
@@ -3113,16 +3117,7 @@ impl SettingsView {
             .max_w(px(if wide_page { CITE_PAGE_MAX_PX } else { 768. }))
             .w_full();
 
-        let semantic_matches_query = searching
-            && tokens.iter().any(|t| {
-                let lower = t.to_ascii_lowercase();
-                ["semantic", "hybrid", "embed", "bekko", "vector", "6012"]
-                    .iter()
-                    .any(|kw| kw.contains(lower.as_str()) || lower.contains(kw))
-            });
-        let mut rendered_semantic_card = false;
-
-        if shown_sections.is_empty() && !semantic_matches_query {
+        if shown_sections.is_empty() {
             container = container.child(
                 div()
                     .flex()
@@ -3182,31 +3177,20 @@ impl SettingsView {
                             .text_color(theme.muted_foreground)
                             .child(meta.description),
                     );
-                if sec_id == SectionId::General && (!searching || semantic_matches_query) {
-                    rendered_semantic_card = true;
-                    sec_col = sec_col.child(self.render_semantic_search_card(snap, theme, cx));
+                let moved = match sec_id {
+                    _ if searching => None,
+                    SectionId::General => Some("Search by meaning (semantic search) is now on the"),
+                    SectionId::Integrations => {
+                        Some("AI Chat and the tools for other AI apps are now on the")
+                    }
+                    _ => None,
+                };
+                if let Some(text) = moved {
+                    sec_col = sec_col.child(self.render_ai_page_link(text, theme, cx));
                 }
                 sec_col = sec_col.child(card);
 
                 container = container.child(sec_col);
-            }
-
-            if semantic_matches_query && !rendered_semantic_card {
-                container = container.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .pt(px(24.))
-                        .w_full()
-                        .child(
-                            div()
-                                .text_size(px(16. * theme.scale))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.foreground)
-                                .child("Semantic & Hybrid Search"),
-                        )
-                        .child(self.render_semantic_search_card(snap, theme, cx)),
-                );
             }
         }
 
@@ -3238,6 +3222,43 @@ impl SettingsView {
             wrapper = wrapper.child(thumb);
         }
         wrapper
+    }
+
+    /// One line on a page that settings have left, with a link to the AI page.
+    fn render_ai_page_link(
+        &self,
+        text: &'static str,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let ring = focus_ring_shadows(theme);
+        div()
+            .mt(px(8.))
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_x(px(4.))
+            .text_size(px(12. * theme.scale))
+            .text_color(theme.muted_foreground)
+            .child(text)
+            .child(
+                div()
+                    .id("settings-open-ai-page")
+                    .debug_selector(|| "settings-open-ai-page".into())
+                    .role(Role::Link)
+                    .aria_label("Open the AI page")
+                    .tab_index(0)
+                    .rounded(px(theme.radius_sm))
+                    .cursor_pointer()
+                    .text_color(theme.primary)
+                    .hover(|s| s.underline())
+                    .focus_visible(move |s| s.shadow(ring))
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.select_section(SectionId::Ai, cx);
+                    }))
+                    .child("AI page"),
+            )
     }
 
     fn render_section_card(
@@ -6837,12 +6858,12 @@ impl SettingsView {
         list
     }
 
-    fn render_semantic_search_card(
+    fn render_search_by_meaning(
         &self,
+        meta: &'static SettingMeta,
         snap: &SettingsSnapshot,
         theme: &ThemeTokens,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
+    ) -> Div {
         let model_label = if snap.semantic_model_name.trim().is_empty() {
             "bekko-embedding-v1-a8m"
         } else {
@@ -6924,35 +6945,6 @@ impl SettingsView {
             });
         })
         .into_any_element();
-
-        let header = div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(8.))
-            .py(px(12.))
-            .w_full()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(icon("sparkles", 15., theme.primary))
-                    .child(
-                        div()
-                            .text_size(px(14. * theme.scale))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.foreground)
-                            .child("Semantic & Hybrid Search"),
-                    ),
-            )
-            .child(status_badge(
-                "Zotero #6012 compatible · 256-dim int8",
-                BadgeTone::Primary,
-                theme,
-            ));
 
         let stat_pill = |label: &str, value: String| {
             div()
@@ -7066,25 +7058,15 @@ impl SettingsView {
                     .child(rebuild_btn),
             );
 
-        let _ = cx;
         div()
-            .id("settings-semantic-search-card")
-            .debug_selector(|| "settings-semantic-search-card".into())
-            .mt(px(16.))
+            .debug_selector(|| "settings-search-by-meaning".into())
             .w_full()
             .flex()
             .flex_col()
-            .rounded(px(theme.radius_md))
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.card)
-            .px(px(16.))
             .pb(px(4.))
-            .child(header)
-            .child(divider(theme))
             .child(setting_row(
-                "Enable semantic & hybrid search",
-                Some("Combine keyword matching with local vector similarity to find papers by meaning"),
+                meta.label,
+                meta.description,
                 false,
                 enable_ctrl,
                 theme,

@@ -828,10 +828,10 @@ fn capture_semantic_search_showcase() {
         &out_dir.join("s02-itempane-similar-in-library.png"),
     );
 
-    // 3. Settings -> General -> Semantic & Hybrid Search card
+    // 3. Settings -> AI
     cx.update(|app| {
         state.update(app, |st, cx| {
-            st.settings_section = "general".into();
+            st.settings_section = "ai".into();
             cx.notify();
         });
     });
@@ -959,7 +959,7 @@ fn capture_v080_docs_screenshots() {
             &out_dir.join(format!("split-tab-view-{suffix}.png")),
         );
 
-        // 4. Settings -> General showing Semantic & Hybrid Search ON by default
+        // 4. Settings -> AI
         cx.update(|app| {
             state.update(app, |st, cx| {
                 st.close_tab_split(cx);
@@ -968,13 +968,16 @@ fn capture_v080_docs_screenshots() {
                 }
                 st.left_open = true;
                 st.right_open = true;
-                st.open_settings(Some("general"), cx);
+                st.open_settings(Some("ai"), cx);
             });
         });
+        // Past the connection details, which show paths of this computer.
+        cx.run_until_parked();
+        scroll_at(&mut cx, win, point(px(900.0), px(500.0)), -4000.0);
         draw_and_save(
             &mut cx,
             win,
-            &out_dir.join(format!("settings-semantic-general-{suffix}.png")),
+            &out_dir.join(format!("settings-ai-{suffix}.png")),
         );
 
         let _ = std::fs::remove_file(out_dir.join("_warmup_v080.png"));

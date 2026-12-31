@@ -753,8 +753,48 @@ fn updates_and_about_sections_switch_render_and_search_cleanly(cx: &mut TestAppC
     rig.set_query("");
 
     // Round-trip switching across all four Dec 5–9 sections.
-    for sec in ["plugins", "integrations", "updates", "about"] {
+    for sec in ["plugins", "ai", "integrations", "updates", "about"] {
         rig.switch_section(sec);
+    }
+}
+
+#[gpui::test]
+fn the_pages_that_ai_settings_left_link_to_the_ai_page(cx: &mut TestAppContext) {
+    let mut rig = open_settings_rig(cx, "ai-page-links", "general", |_| {});
+    for page in ["general", "integrations"] {
+        rig.switch_section(page);
+        for moved in ["settings-search-by-meaning", "settings-ai-chat-enabled"] {
+            assert!(rig.cx.debug_bounds(moved).is_none(), "{moved} on {page}");
+        }
+        let link = rig
+            .cx
+            .debug_bounds("settings-open-ai-page")
+            .unwrap_or_else(|| panic!("no link on {page}"));
+        rig.cx.simulate_click(link.center(), gpui::Modifiers::default());
+        rig.draw();
+        assert_eq!(rig.cx.read(|cx| rig.state.read(cx).settings_section.clone()), "ai");
+        for moved in ["settings-search-by-meaning", "settings-ai-chat-enabled"] {
+            assert!(rig.cx.debug_bounds(moved).is_some(), "{moved} is missing");
+        }
+        assert!(rig.cx.debug_bounds("settings-open-ai-page").is_none());
+    }
+
+    // The switches work on their new page, also in a narrow window.
+    rig.cx.simulate_resize(size(px(480.), px(2400.)));
+    for (switch, on) in [("settings-semantic-enabled", false), ("settings-ai-chat-enabled", true)] {
+        rig.cx.run_until_parked();
+        let bounds = rig.cx.debug_bounds(switch).expect(switch);
+        assert!(bounds.right() <= px(480.0), "{switch} is cut off: {bounds:?}");
+        rig.cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        rig.cx.run_until_parked();
+        let now = rig.cx.read(|cx| {
+            let st = rig.state.read(cx);
+            match switch {
+                "settings-semantic-enabled" => st.semantic.enabled,
+                _ => st.ai_chat.enabled,
+            }
+        });
+        assert_eq!(now, on, "{switch}");
     }
 }
 
@@ -885,7 +925,7 @@ fn integrations_ai_skill_row_renders_states_and_toggles_in_temp_home(cx: &mut Te
     use zn_engine_ctl::ai_skill::{AiSkill, SkillPlace};
     use zn_engine_ctl::terminal_command::BundledCommand;
 
-    let mut rig = open_settings_rig(cx, "dec-integrations-ai-skill", "integrations", |_| {});
+    let mut rig = open_settings_rig(cx, "dec-integrations-ai-skill", "ai", |_| {});
     let temp_home = rig.fixture.dir.join("fake-home");
     fs::create_dir_all(&temp_home).expect("create fake home");
     let fake_zinc = rig.fixture.dir.join("bin").join("zinc.exe");

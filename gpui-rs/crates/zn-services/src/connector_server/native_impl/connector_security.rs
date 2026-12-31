@@ -818,7 +818,7 @@ mod tests {
         assert_eq!(mcp_json["client"], "mcp");
         let mcp_err = mcp_json["error"].as_str().unwrap_or("");
         assert!(
-            mcp_err.contains("Settings > Integrations > AI Assistants (MCP)"),
+            mcp_err.contains("Settings > AI > Other AI apps"),
             "{mcp_err}"
         );
 

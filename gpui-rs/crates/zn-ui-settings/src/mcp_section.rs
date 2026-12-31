@@ -1,4 +1,4 @@
-//! Settings > Integrations > AI Tools (MCP Server).
+//! Settings > AI > Other AI apps: AI Tools (MCP Server).
 //!
 //! Explains Zinc's built-in Model Context Protocol (MCP) server (Streamable HTTP + stdio),
 //! shows live status and copyable connection details, and provides tailored setup instructions
@@ -21,7 +21,7 @@ use crate::controls::{BadgeTone, filter_chip, setting_row_block, status_badge};
 use crate::sections::SettingMeta;
 use crate::view::SettingsView;
 
-/// Supported AI clients in the Settings > Integrations > AI Tools (MCP Server) selector.
+/// Supported AI clients in the Settings > AI > Other AI apps selector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum McpClient {
     #[default]
@@ -1223,7 +1223,7 @@ fn render_endpoint_row(
         )
 }
 
-/// Render Settings > Integrations > AI Tools (MCP Server).
+/// Render Settings > AI > Other AI apps: AI Tools (MCP Server).
 ///
 /// Performs no file I/O per frame; assistant config files are only read or updated when the user
 /// clicks an Add or Remove button.
@@ -2697,7 +2697,7 @@ mod tests {
             "pi",
         ] {
             let tokens = query_tokens(query);
-            let hits = matching_settings_for_section(SectionId::Integrations, &tokens);
+            let hits = matching_settings_for_section(SectionId::Ai, &tokens);
             assert!(
                 hits.iter().any(|m| m.id == "integrations.mcp"),
                 "query '{query}' should match integrations.mcp"

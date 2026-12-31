@@ -1404,8 +1404,8 @@ impl AppState {
     pub fn rebuild_semantic_index(&mut self, cx: &mut Context<Self>) {
         if !self.semantic.enabled {
             self.toast(
-                "Semantic search is turned off",
-                Some("Enable Semantic & Hybrid Search in Settings to build the index.".to_owned()),
+                "Search by meaning (semantic search) is off",
+                Some("Turn it on in Settings > AI to build the index.".to_owned()),
                 ToastKind::Info,
                 cx,
             );

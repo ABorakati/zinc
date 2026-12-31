@@ -14,6 +14,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 
+- **All AI settings on one page (idea by @alberti42 in #122):** **Settings > AI** now holds AI Chat, the tools for other AI apps, and search by meaning (semantic search), which was under General before. Your settings stay as they are.
 - **Double-click the preview of a card (#125, @alberti42):** in the List view, one click on the picture of a PDF opened it. Now one click selects the paper and a double-click opens the PDF, as in the item pane. The icon of a website works the same way. A PDF without a paper opens with a double-click on its card too.
 - **Sharp previews at every size (#112, @alberti42):** the pages in the item pane, at the top and under **Files**, are now drawn for the exact size they have on your screen. While you resize the item pane they are stretched, and they no longer flicker.
 - **The same width everywhere in the item pane (#112, @alberti42):** the sections are now as wide as the preview at the top, and a PDF under **Files** no longer has a second grey frame. Its pages grow with the item pane.

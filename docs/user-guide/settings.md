@@ -78,19 +78,6 @@ For finer per-card controls — including venue/publication, abstract snippet, D
 
 ## General
 
-### Semantic & Hybrid Search
-
-Shown at the top of **Settings > General**. Compatible with Zotero `#6012` (`bekko-embedding-v1-a8m`, 256-dim int8) — existing Zotero `embeddings.sqlite` indices are imported automatically without re-indexing.
-
-![Semantic & Hybrid Search settings at the top of General](../screenshots/settings-semantic-general-dark.png)
-
-| Setting | What it does | Default / options |
-| --- | --- | --- |
-| Enable semantic & hybrid search | Combine keyword matching with local vector similarity to find papers by meaning in the Library, New Tab page, and the Item Pane's **Similar** tab. Turning it off hides Semantic mode while preserving stored vectors on disk so re-enabling resumes immediately. | **On** |
-| Include PDF full-text chunks | Embed titles, abstracts, tags, and notes by default (~0.3 MB per 1,000 papers); turn on to also chunk and embed PDF full text. | Off |
-| Download Model (button) | Downloads `hotchpotch/bekko-embedding-v1-a8m` (about 202 MB) in the background for local AI search, using the graphics card on Windows, macOS, and Linux when available and falling back to the processor automatically. | On demand (built-in fast local search works immediately before download) |
-| Rebuild Index (button) | Re-embeds new or changed items in the background without blocking the interface. | |
-
 ### Window
 
 | Setting | What it does | Default / options |
@@ -131,9 +118,9 @@ See [Locate engines](locate-engines.md).
 
 | Setting | What it does | Default / options |
 | --- | --- | --- |
-| Graphics acceleration | Use the graphics card for PDF pages, local AI search and reading scanned pages. Choose **CPU only** if your graphics driver is slow or unstable. The window itself always uses the graphics card. | **Auto**, CPU only |
+| Graphics acceleration | Use the graphics card for PDF pages, [search by meaning](#ai) and reading scanned pages. Choose **CPU only** if your graphics driver is slow or unstable. The window itself always uses the graphics card. | **Auto**, CPU only |
 | PDF page rendering | Draw PDF pages on the graphics card. Zinc uses the processor for pages the graphics card cannot draw. | **On** |
-| Local AI search | Run local AI search on the graphics card (desktop app only). Applies to the next search or index update. | **On** |
+| Search by meaning (semantic search) | Run search by meaning on the graphics card (desktop app only). Applies to the next search or index update. | **On** |
 | Scanned PDF text recognition (OCR) | Read scanned pages on the graphics card when Zinc uses its downloaded models (desktop app only). Windows and macOS use their own text recognition instead. | **On** |
 
 ## Reader
@@ -294,9 +281,32 @@ Where the library, Zotero's data and the attachments live. The storage rows are 
 | Attach newest file from | The folder (for example Downloads) used by **Attach Newest File**. Switch: ask for the file name first. | None; ask: Off |
 | Update feeds automatically | Not available yet. | |
 
+## AI
+
+[AI Chat](ai-chat.md), [tools for other AI apps](mcp.md), and search by meaning (semantic search).
+
+| Setting | What it does | Default / options |
+| --- | --- | --- |
+| AI Chat | Turns the desktop [AI Chat](ai-chat.md) sidebar on or off. Uses Claude Code, Codex, Antigravity or another Agent Client Protocol assistant, which you can install from a list and sign in to from the chat. It can search your whole library and asks before each change. The text it reads goes to that assistant's provider. | Off |
+| AI Tools (MCP server) | Shows the local HTTP (`http://127.0.0.1:23120/mcp`) and stdio (`zinc-gpui --mcp-stdio`) connection details with one-click **Add** and **Remove** buttons for Claude Desktop, Claude Code, Cursor, Antigravity and Pi, and copyable setup for ChatGPT and Codex. Zinc only updates or removes its own `"zinc"` entry and leaves your other settings untouched. See [MCP for AI agents](mcp.md). | |
+| AI assistant skill | Adds or removes a `SKILL.md` file in `~/.claude/skills/zinc` and `~/.agents/skills/zinc` so AI assistants know how to use `zinc` (even when `zinc` is not on your `PATH`). See [Command line](command-line.md#ai-assistant-skill). | Off until you add it |
+
+### Search by meaning (semantic search)
+
+Finds papers by what they are about as well as by the words in them. Compatible with Zotero `#6012` (`bekko-embedding-v1-a8m`, 256-dim int8) — existing Zotero `embeddings.sqlite` indices are imported automatically without re-indexing.
+
+![The AI page of Settings](../screenshots/settings-ai-dark.png)
+
+| Setting | What it does | Default / options |
+| --- | --- | --- |
+| Search by meaning (semantic search) | Combine keyword matching with local vector similarity to find papers by meaning in the Library, New Tab page, and the Item Pane's **Similar** tab. Turning it off hides Semantic mode while preserving stored vectors on disk so re-enabling resumes immediately. | **On** |
+| Include PDF full-text chunks | Embed titles, abstracts, tags, and notes by default (~0.3 MB per 1,000 papers); turn on to also chunk and embed PDF full text. | Off |
+| Download Model (button) | Downloads `hotchpotch/bekko-embedding-v1-a8m` (about 202 MB) in the background for search by meaning, using the graphics card on Windows, macOS, and Linux when available and falling back to the processor automatically. | On demand (built-in fast local search works immediately before download) |
+| Rebuild Index (button) | Re-embeds new or changed items in the background without blocking the interface. | |
+
 ## Integrations
 
-Zotero port compatibility, background service, word processors, browser connectors and AI tools (MCP). See [Existing Zotero plugins & tools](zotero-plugins.md), [Word add-in](word.md), [Adding items](adding-items.md#the-browser-connector) and [MCP for AI agents](mcp.md).
+Zotero port compatibility, background service, word processors, browser connectors and the `zinc` command. See [Existing Zotero plugins & tools](zotero-plugins.md), [Word add-in](word.md) and [Adding items](adding-items.md#the-browser-connector). The settings for AI are on the [AI](#ai) page.
 
 | Setting | What it does | Default / options |
 | --- | --- | --- |
@@ -309,8 +319,7 @@ Zotero port compatibility, background service, word processors, browser connecto
 | Microsoft Word add-in | Windows only. A Zinc sidebar in Word: search, insert citations and a bibliography (Zotero-compatible). Buttons: **Install Microsoft Word add-in**, then **Reinstall** and **Uninstall**. Staged outside Zinc's versioned app folder (`%LOCALAPPDATA%\zinc-word-addin\`) so Zinc auto-updates succeed even while Word is open. Close Word when first installing, reinstalling, or uninstalling. Also displays live LibreOffice & WordCraft port status. See [Word add-in](word.md). | Installed if you kept the installer's Word component |
 | Browser connector (Chrome / Edge / Brave / Vivaldi / Firefox) | Cross-platform native-messaging host **`zinc-host`** (`org.zinc.connector_host`) for the unified **Zinc Web** extension (saves pages with the app closed, opens items via **Open in Zinc** / **Open in Web**, and opens your library in a browser tab). **Install Browser Connector** installs the host and browser manifests; **Reinstall** / **Uninstall** manage it afterwards. From version 0.9.4, **Get Zinc Extension** sets up an unpacked copy that Zinc updates with the app (no zip needed; click **Reload** in the Zinc popup after an update). Keep **Developer mode** on. Bundled in Desktop installers and automatically kept up to date on Desktop startup (preserving custom/unpacked extension IDs). On Windows, Linux and macOS the official Zotero Connector also works over port 23119. See [Adding items](adding-items.md#the-browser-connector). | |
 | Notify on startup if connectors are not installed | Shows a non-blocking startup notification when the Microsoft Word add-in or Browser connector is missing, with one-click install buttons, **Integrations Settings**, and **Never ask again**. Turn this back on here if you previously clicked **Never ask again**. | On |
-| AI Tools (MCP server) | Shows the local HTTP (`http://127.0.0.1:23120/mcp`) and stdio (`zinc-gpui --mcp-stdio`) connection details with one-click **Add** and **Remove** buttons for Claude Desktop, Claude Code, Cursor, Antigravity and Pi, and copyable setup for ChatGPT and Codex. Zinc only updates or removes its own `"zinc"` entry and leaves your other settings untouched. See [MCP for AI agents](mcp.md). **Command line** adds or removes the `zinc` command for terminals, and **AI assistant skill** adds or removes a `SKILL.md` file in `~/.claude/skills/zinc` and `~/.agents/skills/zinc` so AI assistants know how to use `zinc` (even when `zinc` is not on your `PATH`). See [Command line](command-line.md). | Both the command and the skill are off until you add them |
-| AI Chat | Turns the desktop [AI Chat](ai-chat.md) sidebar on or off. Uses Claude Code, Codex, Antigravity or another Agent Client Protocol assistant, which you can install from a list and sign in to from the chat. It can search your whole library and asks before each change. The text it reads goes to that assistant's provider. | Off |
+| Command line | Adds or removes the `zinc` command for terminals. See [Command line](command-line.md). | Off until you add it |
 
 ## Experimental
 
@@ -353,7 +362,7 @@ Install and manage sandboxed WebAssembly plugins (`zinc:plugin@0.1.0`), WASM web
 | Setting | What it does | Default / options |
 | --- | --- | --- |
 | Plugin security (**Install Plugin…**, **Manage Plugins…**) | Shows Wasmtime sandbox status, installs a `.znplugin` / `.zplugin` / `.zip` package or folder, or opens the Plugin Manager modal. | Sandbox active |
-| Installed plugins (*each plugin*) | Shows the plugin's name, version, verification badge, description and permissions, with an enable/disable switch, two-step **Uninstall**, and (where declared) an **Offer tools to AI agents** MCP toggle. | Enabled after install |
+| Installed plugins (*each plugin*) | Shows the plugin's name, version, verification badge, description and permissions, with an enable/disable switch and two-step **Uninstall**. | Enabled after install |
 | WASM web extractors (**Install Extractor Plugin…**) | Displays the active URL capture priority order and lists every installed `.znplugin` implementing `zinc:plugin/web-extractor@0.1.0` with its priority, URL rule count and active status. | None installed |
 | Optional Zotero site translators (**Download / Update Translators**, **Open Folder**, **Remove**) | Downloads or refreshes upstream `zotero/translators` (AGPL-3.0, unbundled) into `<data_dir>/translators` and hot-reloads the catalog without restarting Zinc; shows installed count, commit SHA and last sync date. | Not installed |
 | Prefer installed Zotero site translators over built-in HTML extractor | When off, Zinc's built-in pure-Rust HTML extractor handles scholarly pages first and uses installed Zotero translators on sparse/bespoke sites. Turn on to let installed site translators run before built-in extraction (still behind dedicated WASM extractors, falling back to Rust if a translator declines). | Off |

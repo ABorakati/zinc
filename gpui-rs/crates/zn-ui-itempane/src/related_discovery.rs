@@ -913,8 +913,8 @@ pub(crate) fn render_similar_in_library(
             render_status_card(
                 "alert-circle",
                 theme.muted_foreground,
-                "Semantic search is turned off",
-                Some("Enable Semantic & Hybrid Search in Settings to see similar items.".to_owned()),
+                "Search by meaning (semantic search) is off",
+                Some("Turn it on in Settings > AI to see similar items.".to_owned()),
                 None,
                 theme,
             )

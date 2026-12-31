@@ -11,7 +11,7 @@ AI Chat is only in the desktop app (Windows, Linux and macOS), not in the browse
 AI Chat stays off until you turn it on in one of two places:
 
 - Step 4 (**AI**) of [First run](first-run.md).
-- **Settings > Integrations > AI Chat**.
+- **Settings > AI > AI Chat**.
 
 An **AI Chat** button then appears in the bottom status bar. While AI Chat is off, the button is hidden, no assistant starts and nothing is sent over the network.
 

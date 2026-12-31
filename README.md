@@ -83,7 +83,7 @@ Zinc has a built-in connection for AI assistants (an MCP server with **33 built-
 
 ### Zinc on the command line
 
-The same tools also work as a `zinc` command, for you and for AI assistants that run commands, if you prefer that to MCP. Add it in **Settings > Integrations > AI Tools**. Search your library, add a list of DOIs, tag papers or export a reference list, also while Zinc is closed. See the [command-line guide](docs/user-guide/command-line.md).
+The same tools also work as a `zinc` command, for you and for AI assistants that run commands, if you prefer that to MCP. Add it in **Settings > Integrations > Command line**. Search your library, add a list of DOIs, tag papers or export a reference list, also while Zinc is closed. See the [command-line guide](docs/user-guide/command-line.md).
 
 ### Still your Zotero library
 
@@ -124,7 +124,7 @@ Zinc keeps a Zotero-format library (items, collections, tags, notes, annotations
 - Two views: **Folio Split Cards** (variable per-item heights with zero empty rows, responsive 4-tier reflow across Narrow/Medium/Wide/Spacious panes, always-visible controls, aligned tabular publication years, lazy PDF page-1 thumbnails and frameless website/publisher favicons pre-warmed on add) and a **Classic** sortable table. In both, an item with attachments or notes has a twisty that opens them as child rows under it, as in Zotero; right-click a child row (or press `Shift+F10`) for its own menu, including **Open in Default App**, **Show in folder**, **Rename File…** and **Move to Trash** for just that item.
 - **Make the list yours**: open **Customise Cards** (or **Settings > Layout**) to pick **Comfortable** or **Compact** density, right-side preview mode (**PDF & Site**, **PDF only**, **Off**), website favicon fetching, selection checkboxes (the top box deselects first when anything is selected), individual fields and individual action buttons (**Open / Find PDF**, **Open webpage**, **Cite**, **Quick Copy**); pick the table's columns from Zotero's full list plus any **Plugin Columns** added by installed plugins, group the list by year, item type or publication, sort on up to four levels, and drag or stack panes in Edit layout mode. The **Item Pane** is resizable with a hover-glow splitter, remembers your chosen PDF preview height (with **Fit height to page** and double-click to open), gives each attachment one card under **Files** (main file first, with a scroll lock padlock and **More actions** menu), remembers collapsed sections, and keeps each paper on the active section tab. Under Settings, Appearance, Sidebars, show, hide and reorder the sidebar groups and the item pane's sections. Unread items get a dot.
 - **Organise collections your way**: give each collection a **colour** and an **icon** (book, star, flask, microscope and more), **pin** favourites to the top, and **group collections into your own named sections**, or group them by colour.
-- **Semantic & Hybrid search (Zotero `#6012` compatible)**: search by meaning even with zero overlapping keywords, find similar papers locally in the Item Pane (**Similar**), import existing Zotero `embeddings.sqlite` vectors without re-indexing, and run optional local AI embeddings asynchronously off the UI thread on the graphics card across Windows, macOS, and Linux (falling back to the processor automatically). Toggleable on/off (on by default) at the top of **Settings > General**.
+- **Semantic & Hybrid search (Zotero `#6012` compatible)**: search by meaning even with zero overlapping keywords, find similar papers locally in the Item Pane (**Similar**), import existing Zotero `embeddings.sqlite` vectors without re-indexing, and run optional local AI embeddings asynchronously off the UI thread on the graphics card across Windows, macOS, and Linux (falling back to the processor automatically). On by default; turn it off in **Settings > AI**.
 - **Quick search, structured syntax & nested Advanced Search**: quick search across title/creator/year, all fields, full text (jumping straight to the exact matching PDF and page), or Semantic & Hybrid — with structured shorthands (`by:`, `after:`, `before:`, `tag:`, boolean operators), accent- and typographic-insensitive matching, and redesigned Advanced Search with nested `ALL`/`ANY` groups and result levels (Top-Level Items, Attachments, Annotations, Notes).
 - **Links and previews**: a `zinc://` link in your notes or another program selects an item or opens its PDF at a page or highlight. Preview two pages side by side. The previews of nearby papers are drawn in advance, so they appear at once. Drop a file on an item to attach it, and drag sidebar headings into your own order.
 - **Batch editing, auto-suggest & discovery**: inline frequency-ranked auto-suggest for authors, journals, publishers, and places; multi-item batch metadata editing; **Cited By** and **Related** discovery alongside local **Similar** papers in the Item Pane; **View on PubMed** / **View on PMC** quick links; Recently Used collections; multi-item Relate/Unrelate; coloured tags, duplicate detection and merging, trash, and **My Publications**.
@@ -146,7 +146,7 @@ Zinc keeps a Zotero-format library (items, collections, tags, notes, annotations
 
 ### AI Chat
 
-Optional and off by default. Turn it on during first setup or in **Settings > Integrations** (desktop app only).
+Optional and off by default. Turn it on during first setup or in **Settings > AI** (desktop app only).
 
 - **Your whole library**: it searches all your papers and notes by default and can use the same library tools as outside assistants. You can limit a chat to some papers.
 - **Your own assistant**: use Claude Code, Codex, Antigravity or another assistant. Install one from a searchable list and sign in from the chat.
@@ -225,8 +225,8 @@ Built in, no plugin to install:
 | Semantic & Hybrid Search with relevance bars and match badges | 2-Pane Split Tab View (Library + PDF Reader side-by-side) |
 | ![New Tab card view](docs/screenshots/new-tab-launcher-light.png) | ![Full-screen Note Editor tab](docs/screenshots/note-editor-tab-dark.png) |
 | Simplified Card-view New Tab (`+` / `Ctrl+T`) with full search options | Full-screen Note Editor & Reader tab (Edit / Read / Source) |
-| ![Settings General Semantic Search](docs/screenshots/settings-semantic-general-dark.png) | ![Floating Add Citation picker over WordCraft](docs/screenshots/citation-picker-expanded.png) |
-| Settings > General: Semantic & Hybrid Search (ON by default, local GPU/CPU AI search) | Standalone floating citation picker (LibreOffice / WordCraft) |
+| ![The AI page of Settings](docs/screenshots/settings-ai-dark.png) | ![Floating Add Citation picker over WordCraft](docs/screenshots/citation-picker-expanded.png) |
+| Settings > AI: AI Chat, tools for other AI apps, and search by meaning (semantic search) | Standalone floating citation picker (LibreOffice / WordCraft) |
 | ![Citation Manager](docs/screenshots/citation-manager-light.png) | ![Citation Manager sidebar](docs/screenshots/citation-manager-sidebar-dark.png) |
 | Citation Manager: cite from any app, also with Zinc closed (`Ctrl+Alt+K`) | The same as a sidebar at the edge of the screen, dark theme |
 

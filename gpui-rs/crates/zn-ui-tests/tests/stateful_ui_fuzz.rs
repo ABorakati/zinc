@@ -54,6 +54,7 @@ const SETTINGS_SECTIONS: &[&str] = &[
     "files",
     "fulltext",
     "plugins",
+    "ai",
     "integrations",
     "shortcuts",
     "updates",

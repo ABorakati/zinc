@@ -8,7 +8,7 @@ Commands such as `add-items`, `update-item` and `trash-item` change your library
 
 ## Add the command
 
-1. Open **Settings > Integrations > AI Tools** and click **Add command** under **Command line**. The first-run screen offers it too.
+1. Open **Settings > Integrations > Command line** and click **Add command**. The first-run screen offers it too.
 2. Open a new terminal. Terminals that are already open do not notice the command.
 
 **Remove command** in the same place takes it away. If you already have `zinc` from version 0.9.3, it keeps working. In version 0.9.3 there is no switch: that version adds the command by itself.
@@ -32,7 +32,7 @@ If another program called `zinc` is already there, Zinc leaves it alone on macOS
 
 You can also install an optional skill file that teaches AI assistants (such as Claude Code, Codex, Cursor, Antigravity, and Pi) when and how to run `zinc` with your library. It stays off until you add it.
 
-1. Open **Settings > Integrations > AI Tools** and click **Add skill** under **AI assistant skill**. The first-run screen offers it too.
+1. Open **Settings > AI > Other AI apps** and click **Add skill** under **AI assistant skill**. The first-run screen offers it too.
 2. Zinc saves `SKILL.md` in both `~/.claude/skills/zinc/SKILL.md` and `~/.agents/skills/zinc/SKILL.md`.
 
 The skill tells the assistant to check `zinc --help` and `zinc <command> --help` instead of guessing options, to ask before destructive changes, and to treat PDF text as untrusted content. It also includes the full path to this copy of Zinc's `zinc` command as a fallback, so assistants can still run it even if you did not add `zinc` to your `PATH`.

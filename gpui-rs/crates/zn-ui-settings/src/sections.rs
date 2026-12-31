@@ -13,6 +13,7 @@ pub enum SectionId {
     #[cfg(not(target_arch = "wasm32"))]
     FullText,
     Plugins,
+    Ai,
     Integrations,
     Shortcuts,
     Updates,
@@ -37,6 +38,7 @@ impl SectionId {
             #[cfg(not(target_arch = "wasm32"))]
             Self::FullText => "fulltext",
             Self::Plugins => "plugins",
+            Self::Ai => "ai",
             Self::Integrations => "integrations",
             Self::Shortcuts => "shortcuts",
             Self::Updates => "updates",
@@ -61,6 +63,7 @@ impl SectionId {
             #[cfg(not(target_arch = "wasm32"))]
             "fulltext" | "find-full-text" => Self::FullText,
             "plugins" => Self::Plugins,
+            "ai" | "ai-chat" | "mcp" => Self::Ai,
             "integrations" => Self::Integrations,
             "shortcuts" => Self::Shortcuts,
             "updates" => Self::Updates,
@@ -202,15 +205,18 @@ pub const ALL_SECTIONS: &[SectionMeta] = &[
         ],
     },
     SectionMeta {
+        id: SectionId::Ai,
+        label: "AI",
+        icon: "sparkles",
+        description: "AI Chat, tools for other AI apps, and search by meaning (semantic search).",
+        keywords: &["assistant", "artificial intelligence"],
+    },
+    SectionMeta {
         id: SectionId::Integrations,
         label: "Integrations",
         icon: "plug",
-        description: "Connect your web browser, Word processor, and AI tools via MCP.",
-        keywords: &[
-            "word", "libreoffice", "chrome", "edge", "browser", "connector", "ai", "mcp",
-            "model context protocol", "claude", "cursor", "chatgpt", "codex", "antigravity", "pi",
-            "importers",
-        ],
+        description: "Connect your web browser, Word processor, and other programs.",
+        keywords: &["word", "libreoffice", "chrome", "edge", "browser", "connector", "importers"],
     },
     SectionMeta {
         id: SectionId::Shortcuts,
@@ -647,7 +653,7 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         section: SectionId::General,
         group: Some("Graphics & Acceleration"),
         label: "Graphics acceleration",
-        description: Some("Use the graphics card for PDF pages, local AI search and reading scanned pages. Choose CPU only if your graphics driver is slow or unstable. The window itself always uses the graphics card."),
+        description: Some("Use the graphics card for PDF pages, search by meaning and reading scanned pages. Choose CPU only if your graphics driver is slow or unstable. The window itself always uses the graphics card."),
         keywords: &["graphics", "gpu", "hardware", "acceleration", "cpu", "older", "slow", "crash", "driver"],
     },
     SettingMeta {
@@ -663,9 +669,9 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         id: "general.graphics_embeddings_gpu",
         section: SectionId::General,
         group: Some("Graphics & Acceleration"),
-        label: "Local AI search",
-        description: Some("Run local AI search on the graphics card. Applies to the next search or index update."),
-        keywords: &["graphics", "ai", "semantic", "search", "embeddings", "bekko", "gpu", "cpu"],
+        label: "Search by meaning (semantic search)",
+        description: Some("Run search by meaning on the graphics card. Applies to the next search or index update."),
+        keywords: &["graphics", "local ai search", "embeddings", "bekko", "gpu", "cpu"],
     },
     #[cfg(not(target_arch = "wasm32"))]
     SettingMeta {
@@ -1414,10 +1420,10 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
             "web", "capture", "prefer", "parity", "quickjs",
         ],
     },
-    // ---- Integrations
+    // ---- AI. The ids of rows that were on the Integrations page before stay as they were.
     SettingMeta {
         id: "integrations.ai_chat",
-        section: SectionId::Integrations,
+        section: SectionId::Ai,
         group: Some("AI Chat"),
         label: "AI Chat",
         description: Some("Off by default. Lets you chat about your library with an assistant such as Claude Code. It runs with your own permissions and sends the text of the papers and notes it reads to its provider."),
@@ -1426,6 +1432,41 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
             "custom", "sidebar", "optional",
         ],
     },
+    SettingMeta {
+        id: "integrations.mcp",
+        section: SectionId::Ai,
+        group: Some("Other AI apps"),
+        label: "AI Tools (MCP Server)",
+        description: Some("Zinc runs a local Model Context Protocol (MCP) server so AI assistants can search your library, read citations, and inspect PDFs and annotations."),
+        keywords: &[
+            "mcp", "model context protocol", "ai", "assistant", "agent", "claude",
+            "claude desktop", "claude code", "cursor", "chatgpt", "codex", "antigravity", "pi",
+            "stdio", "http", "server", "integration",
+        ],
+    },
+    SettingMeta {
+        id: "integrations.ai_skill",
+        section: SectionId::Ai,
+        group: Some("Other AI apps"),
+        label: "AI assistant skill",
+        description: Some("Teaches Claude Code, Codex, and other assistants how to use the zinc command with your library. Saves a skill file in ~/.claude/skills/zinc and ~/.agents/skills/zinc."),
+        keywords: &[
+            "skill", "skills", "skill.md", "ai", "assistant", "agent", "claude",
+            "claude code", "codex", "cursor", "antigravity", "pi", "zinc command", "cli",
+        ],
+    },
+    SettingMeta {
+        id: "ai.search_by_meaning",
+        section: SectionId::Ai,
+        group: Some("Search by meaning (semantic search)"),
+        label: "Search by meaning (semantic search)",
+        description: Some("Find papers by what they are about as well as by the words in them, and see similar papers in the item pane."),
+        keywords: &[
+            "local ai search", "semantic & hybrid search", "embeddings", "bekko", "vector", "6012",
+            "similar", "model", "download", "index", "rebuild", "pdf", "chunks",
+        ],
+    },
+    // ---- Integrations
     SettingMeta {
         id: "integrations.services",
         section: SectionId::Integrations,
@@ -1475,35 +1516,12 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         keywords: &["word", "microsoft word", "libreoffice", "wordcraft", "plugin", "add-in", "cite", "23116"],
     },
     SettingMeta {
-        id: "integrations.mcp",
-        section: SectionId::Integrations,
-        group: Some("AI Tools (MCP)"),
-        label: "AI Tools (MCP Server)",
-        description: Some("Zinc runs a local Model Context Protocol (MCP) server so AI assistants can search your library, read citations, and inspect PDFs and annotations."),
-        keywords: &[
-            "mcp", "model context protocol", "ai", "assistant", "agent", "claude",
-            "claude desktop", "claude code", "cursor", "chatgpt", "codex", "antigravity", "pi",
-            "stdio", "http", "server", "integration",
-        ],
-    },
-    SettingMeta {
         id: "integrations.terminal_command",
         section: SectionId::Integrations,
-        group: Some("AI Tools (MCP)"),
+        group: Some("Command line"),
         label: "Command line",
         description: Some("The same tools as a zinc command, for you and for AI assistants that run commands. Works with Zinc open or closed."),
         keywords: &["terminal", "cli", "zinc command", "path", "script", "shell", "powershell"],
-    },
-    SettingMeta {
-        id: "integrations.ai_skill",
-        section: SectionId::Integrations,
-        group: Some("AI Tools (MCP)"),
-        label: "AI assistant skill",
-        description: Some("Teaches Claude Code, Codex, and other assistants how to use the zinc command with your library. Saves a skill file in ~/.claude/skills/zinc and ~/.agents/skills/zinc."),
-        keywords: &[
-            "skill", "skills", "skill.md", "ai", "assistant", "agent", "claude",
-            "claude code", "codex", "cursor", "antigravity", "pi", "zinc command", "cli",
-        ],
     },
     // ---- Shortcuts
     SettingMeta {
@@ -2194,6 +2212,43 @@ mod tests {
                 matches.iter().any(|m| m.id == expected_id),
                 "expected query '{query}' to match '{expected_id}' under Appearance"
             );
+        }
+    }
+
+    #[test]
+    fn searches_and_old_page_names_for_ai_lead_to_the_ai_page() {
+        for name in ["ai", "ai-chat", "mcp"] {
+            assert_eq!(SectionId::from_str_or_default(name), SectionId::Ai, "{name}");
+        }
+        assert_eq!(SectionId::from_str_or_default("integrations"), SectionId::Integrations);
+
+        let ids = |section, query: &str| -> Vec<&str> {
+            matching_settings_for_section(section, &query_tokens(query))
+                .iter()
+                .map(|m| m.id)
+                .collect()
+        };
+        assert_eq!(
+            ids(SectionId::Ai, ""),
+            [
+                "integrations.ai_chat",
+                "integrations.mcp",
+                "integrations.ai_skill",
+                "ai.search_by_meaning",
+            ]
+        );
+        for query in ["semantic", "meaning", "AI search", "semantic & hybrid search", "bekko"] {
+            let found = ids(SectionId::Ai, query);
+            assert!(found.contains(&"ai.search_by_meaning"), "{query}: {found:?}");
+        }
+        for (query, id) in [
+            ("ai chat", "integrations.ai_chat"),
+            ("mcp", "integrations.mcp"),
+            ("claude", "integrations.mcp"),
+            ("skill", "integrations.ai_skill"),
+        ] {
+            let found = ids(SectionId::Ai, query);
+            assert!(found.contains(&id), "{query}: {found:?}");
         }
     }
 }

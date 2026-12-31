@@ -1270,7 +1270,7 @@ fn render_step_ai(
             "AI Chat",
             chat_badge,
             chat_tone,
-            "Ask about your papers in a sidebar, with links to the exact lines. It uses Claude Code, Codex or Antigravity with the sign-in you already have. The text of the papers and notes you choose goes to that provider, and changes to your library need your approval. You can turn it on or off later in Settings > Integrations.",
+            "Ask about your papers in a sidebar, with links to the exact lines. It uses Claude Code, Codex or Antigravity with the sign-in you already have. The text of the papers and notes you choose goes to that provider, and changes to your library need your approval. You can turn it on or off later in Settings > AI.",
             chat_actions,
             theme,
         ))
@@ -1280,7 +1280,7 @@ fn render_step_ai(
             "AI Assistants & Command Line",
             ai_badge,
             ai_tone,
-            "Let Claude, ChatGPT or another assistant work with your library in Settings > Integrations > AI Tools. You can also add the zinc command for a terminal, or add a skill that teaches assistants how to use it.",
+            "Let Claude, ChatGPT or another assistant work with your library in Settings > AI > Other AI apps. You can also add the zinc command for a terminal, or add a skill that teaches assistants how to use it.",
             ai_actions,
             theme,
         ))

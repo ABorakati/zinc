@@ -195,7 +195,7 @@ pub fn unauthorized_response_for(req: &ApiRequest) -> ApiResponse {
 
     if path == "/mcp" || path.starts_with("/mcp/") {
         return build_unauthorized_response(json!({
-            "error": "Access token required for Zinc MCP. Copy the Authorization: Bearer header from Zinc Settings > Integrations > AI Assistants (MCP).",
+            "error": "Access token required for Zinc MCP. Copy the Authorization: Bearer header from Zinc Settings > AI > Other AI apps.",
             "code": "AUTH_REQUIRED",
             "client": "mcp"
         }));
@@ -734,7 +734,7 @@ mod tests {
             assert_eq!(body["client"], "mcp");
             assert_eq!(
                 body["error"],
-                "Access token required for Zinc MCP. Copy the Authorization: Bearer header from Zinc Settings > Integrations > AI Assistants (MCP)."
+                "Access token required for Zinc MCP. Copy the Authorization: Bearer header from Zinc Settings > AI > Other AI apps."
             );
         }
 

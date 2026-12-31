@@ -2198,7 +2198,7 @@ pub fn render_semantic_hits_view(
         } else if !st.semantic.enabled {
             (
                 "alert-circle",
-                "Semantic search is turned off — enable it in Settings".to_owned(),
+                "Search by meaning (semantic search) is off. Turn it on in Settings > AI.".to_owned(),
             )
         } else {
             ("search", "No semantic or keyword matches".to_owned())

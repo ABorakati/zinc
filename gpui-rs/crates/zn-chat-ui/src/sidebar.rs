@@ -6063,7 +6063,7 @@ impl ChatSidebarView {
                     div()
                         .text_size(theme.text_size(TextSize::Xs))
                         .text_color(colors.fg_muted)
-                        .child("Turn on AI Chat in Settings > Integrations."),
+                        .child("Turn on AI Chat in Settings > AI."),
                 )
                 .into_any_element();
         }

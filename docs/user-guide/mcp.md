@@ -15,7 +15,7 @@ Use agents with care. They can edit and trash items (the library server) or rewr
 
 ### Connecting
 
-The easiest way to connect an assistant is **Settings > Integrations > AI Tools** in Zinc:
+The easiest way to connect an assistant is **Settings > AI > Other AI apps** in Zinc:
 
 - **One-click add and remove:** **Claude Desktop**, **Claude Code**, **Cursor**, **Antigravity**, and **Pi** each have **Add** and **Remove** buttons. Zinc adds or updates only its own `"zinc"` entry and leaves your other tools and settings untouched. If a `"zinc"` entry already exists that Zinc did not create (or that you customised), Zinc leaves it alone and tells you.
 - **Copy to set up:** **ChatGPT** and **Codex** provide copyable setup commands and settings.
@@ -36,7 +36,7 @@ claude mcp add zinc --scope user -- <path-to>/zinc-gpui --mcp-stdio
 
 Replace `<path-to>/zinc-gpui` with the full path to the Zinc program (`zinc-gpui.exe` on Windows, or your `.AppImage` file on Linux). Zinc starts without a window, answers the assistant, and quits when the assistant does. It opens the library Zinc normally opens; to use another one, add its path after `--mcp-stdio`, for example `--mcp-stdio <path-to>/library.sqlite` (**Settings > Files and folders > Library location** shows where yours is). Register only one of the two under a given name.
 
-The HTTP endpoint is stateless (JSON responses, POST only; a GET answers 405). It accepts only loopback `Host` headers, rejects any request with a browser `Origin` that is not its own, and requires your per-user access token in `Authorization: Bearer <token>` (or `X-Zinc-Token`). Zinc generates this token automatically in its settings folder (`api-token`, readable only by your user account); **Settings > Integrations / MCP** shows the ready-to-use HTTP setup with the token. Non-browser clients send no `Origin` and are fine once they include the token.
+The HTTP endpoint is stateless (JSON responses, POST only; a GET answers 405). It accepts only loopback `Host` headers, rejects any request with a browser `Origin` that is not its own, and requires your per-user access token in `Authorization: Bearer <token>` (or `X-Zinc-Token`). Zinc generates this token automatically in its settings folder (`api-token`, readable only by your user account); **Settings > AI > Other AI apps** shows the ready-to-use HTTP setup with the token. Non-browser clients send no `Origin` and are fine once they include the token.
 
 ### Tools
 

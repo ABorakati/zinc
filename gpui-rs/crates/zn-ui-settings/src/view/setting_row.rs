@@ -227,6 +227,7 @@ impl SettingsView {
                 crate::read_aloud_section::render_row(&self.read_aloud, meta, last, theme, cx)
             }
             id if id.starts_with("about.") => self.about.render_row(meta, last, theme, state, cx),
+            "ai.search_by_meaning" => self.render_search_by_meaning(meta, snap, theme),
             id if id.starts_with("appearance.") => {
                 self.render_appearance_setting_row(meta, last, snap, theme, state, cx)
             }
@@ -3058,6 +3059,7 @@ impl SettingsView {
             "integrations.ai_chat" => {
                 #[cfg(not(target_arch = "wasm32"))]
                 let ctrl = toggle_switch("settings-ai-chat-enabled", snap.ai_chat_enabled, theme)
+                    .debug_selector(|| "settings-ai-chat-enabled".into())
                     .on_click(move |_ev, _window, cx| {
                         state.update(cx, |s, cx| s.set_ai_chat_enabled(!s.ai_chat.enabled, cx));
                     })
