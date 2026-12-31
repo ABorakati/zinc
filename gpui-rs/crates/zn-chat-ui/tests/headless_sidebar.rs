@@ -3708,6 +3708,11 @@ fn the_option_buttons_stay_inside_a_narrow_message_box(cx: &mut TestAppContext) 
             });
             assert!(footer.size.height <= px(40.), "{width} {busy}: {footer:?}");
             assert!(send.right() <= composer.right(), "{width} {busy}: {send:?}");
+            // A mode that asks nothing keeps its value, in the warning colour, at every width.
+            let value = cx
+                .debug_bounds("row-option-mode-warning")
+                .expect("warned mode value");
+            assert!(value.size.width >= px(20.), "{width} {busy}: {value:?}");
             for button in ["row-option-mode", "row-option-model", "row-option-effort"] {
                 let drawn = cx.debug_bounds(button).expect(button);
                 assert!(

@@ -55,9 +55,59 @@ fn main() {
         .cloned()
         .collect();
 
+    // What happens to the first change of a setting. `silent`: never answered. `late`:
+    // answered after the next one. `late-in-order`: answered just before the next one.
+    // `changes`: never answered, and a new list is sent instead.
+    let setting = env::var("ZN_TEST_SETTING").unwrap_or_default();
+    let mut first_change_seen = false;
+    let mut held: Option<String> = None;
+    let mut queued: Option<String> = None;
+
     let mut lines = stdin.lock().lines();
-    while let Some(Ok(line)) = lines.next() {
-        let trimmed = line.trim();
+    loop {
+        let line = match queued.take() {
+            Some(line) => line,
+            None => match lines.next() {
+                Some(Ok(line)) => line,
+                _ => break,
+            },
+        };
+        let mut trimmed = line.trim().to_owned();
+        if !setting.is_empty()
+            && (trimmed.contains("session/set_config_option")
+                || trimmed.contains("session/set_mode"))
+        {
+            if !first_change_seen {
+                first_change_seen = true;
+                match setting.as_str() {
+                    "late" | "late-in-order" => held = Some(trimmed),
+                    "changes" => write_json(
+                        &mut out,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "sess-stdio-1",
+                                "update": {
+                                    "sessionUpdate": "config_option_update",
+                                    "configOptions": rich_options("yolo", "model-b", &current_effort)
+                                }
+                            }
+                        }),
+                    ),
+                    _ => {}
+                }
+                continue;
+            }
+            if let Some(first) = held.take() {
+                if setting == "late" {
+                    queued = Some(first);
+                } else {
+                    queued = Some(std::mem::replace(&mut trimmed, first));
+                }
+            }
+        }
+        let trimmed = trimmed.as_str();
         if trimmed.is_empty() {
             continue;
         }
@@ -717,7 +767,7 @@ fn rich_options(mode: &str, model: &str, effort: &str) -> Value {
         })
     };
     let mut all = vec![
-        option("mode", "mode", mode, &["default", "yolo", "locked"]),
+        option("mode", "mode", mode, &["default", "plan", "yolo", "locked"]),
         option("model", "model", model, &["model-a", "model-b"]),
     ];
     if model == "model-a" {

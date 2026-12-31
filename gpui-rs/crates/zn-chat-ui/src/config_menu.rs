@@ -60,7 +60,7 @@ fn on_off(on: bool) -> &'static str {
 }
 
 /// Whether `option` is a mode in which the assistant no longer asks anything.
-pub(crate) fn never_asks(option: &DynamicConfigOptionView) -> bool {
+pub fn never_asks(option: &DynamicConfigOptionView) -> bool {
     option.category.as_deref() == Some("mode")
         && matches!(
             &option.kind,
@@ -253,6 +253,7 @@ pub(crate) fn dropdown(
     let button_id = id.clone();
     let trigger = move |toggle: Rc<dyn Fn(&mut Window, &mut App)>| {
         let selector = button_id.clone();
+        let selector_of_warning = SharedString::from(format!("{button_id}-warning"));
         let button = div()
             .id(ElementId::from((ElementId::from(button_id), "button")))
             .debug_selector(move || selector.to_string())
@@ -278,8 +279,10 @@ pub(crate) fn dropdown(
             .tooltip(Tooltip::text(name))
             .child(icon.size(IconSize::Sm).color(fg))
             .when_some(label, |button, (label, room)| {
+                let warned = selector_of_warning.clone();
                 button.child(
                     div()
+                        .when(warns, |label| label.debug_selector(move || warned.to_string()))
                         .when_some(room, |label, room| label.max_w(room))
                         .truncate()
                         .child(label),

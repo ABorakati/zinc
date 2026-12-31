@@ -26,6 +26,7 @@ pub mod sidebar;
 pub mod widget;
 pub mod widgets;
 
+pub use config_menu::never_asks;
 pub use contract::{
     ActiveTurnState, AddonDownloadView, AddonSetupPhase, AddonSetupView, AgentAuthStatus,
     AgentConnectionState, AgentDescriptor, AgentProviderKind, ChatContextSnapshot,

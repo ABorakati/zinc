@@ -95,6 +95,8 @@ const DEFAULT_SESSION_TTL_MS: u64 = 4 * 60 * 60 * 1000;
 const MAX_PREAMBLE_ITEMS: usize = 25;
 /// Default timeout before an in-progress assistant connection fails cleanly.
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a new session may take to get the user's choices back before the chat opens anyway.
+const RESTORE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Timeout for a plugin-initiated research workflow turn on the connected agent.
 const BRIDGE_TURN_TIMEOUT: Duration = Duration::from_secs(60);
 /// Most citation previews one snapshot may carry.
@@ -1423,6 +1425,23 @@ fn bounded(text: &str, max_bytes: usize) -> String {
     sanitize_display_text(text, max_bytes, false)
 }
 
+/// A new session getting the user's choices back.
+struct Restoring {
+    /// The options already asked for.
+    tried: BTreeSet<String>,
+    /// The last request sent, which has no answer yet.
+    asked: Option<(String, SessionConfigValue)>,
+    started: std::time::Instant,
+}
+
+/// A value in the form the preferences keep.
+fn saved_form(value: SessionConfigValue) -> serde_json::Value {
+    match value {
+        SessionConfigValue::ValueId(id) => serde_json::Value::String(id),
+        SessionConfigValue::Boolean(on) => serde_json::Value::Bool(on),
+    }
+}
+
 /// `saved` as the value to set on `option`, if the assistant offers it and it is not set.
 fn restorable(
     option: &DynamicConfigOptionView,
@@ -2343,9 +2362,14 @@ pub struct ChatController {
     session_modes: Option<SessionModesSummary>,
     config_options: Vec<DynamicConfigOptionView>,
     chosen_options: ChosenOptions,
-    /// While a new session gets the user's choices back: the options already asked for. The
-    /// chat counts as connected, and shows the menus, after that.
-    restoring: Option<BTreeSet<String>>,
+    /// While a new session gets the user's choices back. The chat counts as connected, and
+    /// shows the menus, after that.
+    restoring: Option<Restoring>,
+    restore_timeout: Duration,
+    /// The request the chat stopped waiting for. Its answer may still come.
+    overdue: Option<(String, SessionConfigValue)>,
+    /// What the user picked in this session, the latest for each option.
+    picked: BTreeMap<String, serde_json::Value>,
     permission_posture: PermissionPosture,
     scope_mode: ChatScopeMode,
     trust_warning: TrustWarningState,
@@ -2467,6 +2491,9 @@ impl ChatController {
             config_options: Vec::new(),
             chosen_options: config.chosen_options,
             restoring: None,
+            restore_timeout: RESTORE_TIMEOUT,
+            overdue: None,
+            picked: BTreeMap::new(),
             permission_posture: PermissionPosture::ReadAndProposals,
             scope_mode: ChatScopeMode::WholeLibrary,
             trust_warning: TrustWarningState {
@@ -3920,6 +3947,7 @@ impl ChatController {
 
         self.check_session_expiry();
         self.check_connect_timeout();
+        self.check_restore_timeout();
         self.poll_addon();
         self.poll_catalog();
         self.poll_removal();
@@ -4038,10 +4066,7 @@ impl ChatController {
             ai_chat_enabled: self.enabled,
             agents: capped_agents,
             selected_agent_id: self.selected_agent_id.clone(),
-            config_options: match self.restoring {
-                Some(_) => Vec::new(),
-                None => self.config_options.clone(),
-            },
+            config_options: self.shown_options(),
             asks_first,
             pending_permissions,
             pending_changes: self.waiting.clone(),
@@ -4333,7 +4358,15 @@ impl ChatController {
                 {
                     self.explain_missing_model();
                 }
-                self.restoring = Some(BTreeSet::new());
+                // The session is there; from here on only the choices are waited for.
+                self.connect_started_at = None;
+                self.overdue = None;
+                self.picked.clear();
+                self.restoring = Some(Restoring {
+                    tried: BTreeSet::new(),
+                    asked: None,
+                    started: std::time::Instant::now(),
+                });
                 self.restore_next();
                 self.dirty = true;
             }
@@ -4355,7 +4388,13 @@ impl ChatController {
                 if self.restoring.is_some() {
                     self.restore_next();
                 } else {
-                    self.remember(config_id.unwrap_or_else(|| MODE_OPTION_ID.to_owned()), value);
+                    let id = config_id.unwrap_or_else(|| MODE_OPTION_ID.to_owned());
+                    let answered = (id, value);
+                    let late = self.overdue.take_if(|asked| *asked == answered).is_some();
+                    self.remember(answered.0, answered.1);
+                    if late {
+                        self.pick_again();
+                    }
                 }
             }
             SessionEvent::MessageChunk(chunk) => {
@@ -4764,6 +4803,29 @@ impl ChatController {
         }
     }
 
+    /// The options as the chat shows them: none while a new session gets the user's choices
+    /// back. A mode that asks nothing, sent and not answered, may already be in force, so it
+    /// is shown until the user picks another.
+    fn shown_options(&self) -> Vec<DynamicConfigOptionView> {
+        if self.restoring.is_some() {
+            return Vec::new();
+        }
+        let mut options = self.config_options.clone();
+        if let Some((id, SessionConfigValue::ValueId(mode))) = &self.overdue
+            && !self.picked.contains_key(id)
+            && let Some(option) = options.iter_mut().find(|o| o.id == *id)
+        {
+            let mut unanswered = option.clone();
+            if let DynamicConfigKindView::Select { current_value, .. } = &mut unanswered.kind {
+                current_value.clone_from(mode);
+            }
+            if zn_chat_ui::never_asks(&unanswered) {
+                *option = unanswered;
+            }
+        }
+        options
+    }
+
     /// Takes the complete new list: config options, or else the older session modes.
     fn apply_config_options(&mut self, config_options: &[ConfigOptionSummary]) {
         if !config_options.is_empty() {
@@ -4793,20 +4855,22 @@ impl ChatController {
 
     /// The user picked a value in a menu.
     fn choose(&mut self, config_id: String, value: SessionConfigValue) {
-        if self.restoring.is_none() && self.send_setting(config_id, value) {
+        if self.restoring.is_none() && self.send_setting(config_id.clone(), value.clone()) {
+            self.picked.insert(config_id, saved_form(value));
             self.status_banner = None;
             self.dirty = true;
         }
     }
 
-    /// Keeps what the user chose, once the assistant accepted it, for later chats.
+    /// Keeps what the user chose, once the assistant accepted it, for later chats. An answer to
+    /// anything else, such as a restore the chat gave up on, changes nothing that is kept.
     fn remember(&mut self, config_id: String, value: SessionConfigValue) {
+        let value = saved_form(value);
+        if self.picked.get(&config_id) != Some(&value) {
+            return;
+        }
         let Some(agent) = self.selected_agent_id.clone() else {
             return;
-        };
-        let value = match value {
-            SessionConfigValue::ValueId(id) => serde_json::Value::String(id),
-            SessionConfigValue::Boolean(on) => serde_json::Value::Bool(on),
         };
         let chosen = self.chosen_options.entry(agent).or_default();
         if chosen.get(&config_id) != Some(&value) {
@@ -4820,10 +4884,47 @@ impl ChatController {
             .retain(|agent, _| !agent.starts_with("custom-"));
     }
 
+    /// A late answer of a given-up restore puts the saved value in use: asks again for what the
+    /// user has picked since, the model first.
+    fn pick_again(&self) {
+        let is_model = |o: &&DynamicConfigOptionView| o.category.as_deref() == Some("model");
+        let options = &self.config_options;
+        for option in options
+            .iter()
+            .filter(is_model)
+            .chain(options.iter().filter(|o| !is_model(o)))
+        {
+            if let Some(value) = self
+                .picked
+                .get(&option.id)
+                .and_then(|picked| restorable(option, picked))
+            {
+                self.send_setting(option.id.clone(), value);
+            }
+        }
+    }
+
+    /// An assistant that does not answer must not hold up the chat.
+    fn check_restore_timeout(&mut self) {
+        let timeout = self.restore_timeout;
+        let Some(restoring) = self
+            .restoring
+            .take_if(|r| r.started.elapsed() >= timeout)
+        else {
+            return;
+        };
+        self.overdue = restoring.asked;
+        self.status_banner = Some(format!(
+            "{} did not answer in time, so not all your saved settings were restored. Check them under the message box.",
+            self.selected_name()
+        ));
+        self.finish_connect();
+    }
+
     /// Gives a new session the user's choices back, one at a time: each answer is a new list.
     /// The model goes first, since other options can depend on it.
     fn restore_next(&mut self) {
-        let Some(tried) = &self.restoring else {
+        let Some(tried) = self.restoring.as_ref().map(|r| &r.tried) else {
             return;
         };
         let saved = self
@@ -4840,8 +4941,9 @@ impl ChatController {
                 .find_map(|o| Some((o.id.clone(), restorable(o, saved.get(&o.id)?)?)))
         });
         if let Some((id, value)) = next {
-            if let Some(tried) = &mut self.restoring {
-                tried.insert(id.clone());
+            if let Some(restoring) = &mut self.restoring {
+                restoring.tried.insert(id.clone());
+                restoring.asked = Some((id.clone(), value.clone()));
             }
             if self.send_setting(id, value) {
                 return;
@@ -5623,6 +5725,166 @@ mod tests {
         assert_eq!(
             serde_json::to_value(saved.expect("saved")).expect("json"),
             serde_json::json!({ "fixture": { "model": "model-b" } })
+        );
+        ctrl.shutdown();
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// `options_ctrl` with a fixture that holds back the answer to the first change
+    /// (`ZN_TEST_SETTING`), and little patience for it.
+    fn unanswering_ctrl(
+        ws: &Path,
+        config: &str,
+        setting: &str,
+        chosen: &serde_json::Value,
+    ) -> ChatController {
+        let mut ctrl = options_ctrl(ws, config, "model-a", chosen.clone());
+        let env = &mut ctrl.commands.get_mut("fixture").expect("fixture").env;
+        env.insert("ZN_TEST_SETTING".to_owned(), setting.to_owned());
+        ctrl.restore_timeout = Duration::from_millis(200);
+        ctrl
+    }
+
+    const NOT_RESTORED: &str = "Fixture Agent did not answer in time, so not all your saved settings were restored. Check them under the message box.";
+
+    #[test]
+    fn a_choice_without_an_answer_does_not_hold_up_the_chat() {
+        // `session/set_config_option`, then `session/set_mode`.
+        for (config, saved, in_use) in [
+            (
+                "rich",
+                serde_json::json!({ "model": "model-b" }),
+                &["mode=default", "model=model-a", "effort=low"][..],
+            ),
+            (
+                "modes",
+                serde_json::json!({ "session/mode": "plan" }),
+                &["session/mode=default"][..],
+            ),
+        ] {
+            let ws = temp_workspace(&format!("silent-{config}"));
+            let mut ctrl = unanswering_ctrl(&ws, config, "silent", &saved);
+            ctrl.handle_event(make_env(ChatSidebarEvent::AcknowledgeTrustWarning {
+                agent_id: "fixture".to_owned(),
+            }));
+            // Asked before the chat is connected, so it has to be sent afterwards.
+            submit(&mut ctrl, "go");
+            wait_for(&mut ctrl, Duration::from_secs(5), idle);
+            assert!(
+                transcript(&ctrl).contains("model:model-a|mode:default"),
+                "{}",
+                transcript(&ctrl)
+            );
+            assert_eq!(ctrl.status_banner.as_deref(), Some(NOT_RESTORED));
+            assert_eq!(shown_values(&mut ctrl), in_use);
+            assert_eq!(
+                serde_json::to_value(&ctrl.chosen_options["fixture"]).expect("json"),
+                saved
+            );
+            ctrl.shutdown();
+            let _ = std::fs::remove_dir_all(&ws);
+        }
+    }
+
+    #[test]
+    fn a_late_answer_does_not_undo_what_the_user_picked_meanwhile() {
+        // `late`: the user's change is answered before the held one, which is applied last.
+        // `late-in-order`: the held one is answered first.
+        for setting in ["late", "late-in-order"] {
+            for (config, option, saved, pick) in [
+                ("rich", "mode", "yolo", "plan"),
+                ("modes", MODE_OPTION_ID, "plan", "default"),
+            ] {
+                let ws = temp_workspace(&format!("{setting}-{config}"));
+                let chosen = serde_json::json!({ option: saved });
+                let mut ctrl = unanswering_ctrl(&ws, config, setting, &chosen);
+                connect_and_ack(&mut ctrl);
+                choose(&mut ctrl, option, pick);
+                wait_for(&mut ctrl, Duration::from_secs(5), |c| {
+                    c.overdue.is_none()
+                        && c.chosen_options["fixture"][option] == pick
+                        && matches!(
+                            &c.config_options[0].kind,
+                            DynamicConfigKindView::Select { current_value, .. }
+                                if current_value == pick
+                        )
+                });
+                // What the assistant itself says it is using.
+                submit(&mut ctrl, "go");
+                wait_for(&mut ctrl, Duration::from_secs(5), idle);
+                assert!(
+                    transcript(&ctrl).contains(&format!("mode:{pick}")),
+                    "{setting} {config}: {}",
+                    transcript(&ctrl)
+                );
+                assert_eq!(ctrl.chosen_options["fixture"][option], pick);
+                ctrl.shutdown();
+                let _ = std::fs::remove_dir_all(&ws);
+            }
+        }
+    }
+
+    #[test]
+    fn a_remembered_mode_that_asks_nothing_shows_from_the_first_moment_of_each_chat() {
+        let ws = temp_workspace("remembered-no-questions");
+        // A new controller with the saved choice: Zinc after a restart.
+        let saved = serde_json::json!({ "mode": "yolo" });
+        let mut ctrl = options_ctrl(&ws, "rich", "model-a", saved);
+        ctrl.resume = true;
+        ctrl.handle_event(make_env(ChatSidebarEvent::AcknowledgeTrustWarning {
+            agent_id: "fixture".to_owned(),
+        }));
+        ctrl.handle_event(make_env(ChatSidebarEvent::ConnectAgent {
+            agent_id: "fixture".to_owned(),
+        }));
+        for chat in ["after a restart", "new chat"] {
+            if chat == "new chat" {
+                ctrl.handle_event(make_env(ChatSidebarEvent::NewChat));
+                assert!(ctrl.shown_options().is_empty(), "{chat}");
+            }
+            // Every state the row can draw: no menus yet, or the warned mode. Never another.
+            wait_for(&mut ctrl, Duration::from_secs(5), |c| {
+                let options = c.shown_options();
+                let connected = matches!(c.connection, AgentConnectionState::Connected { .. });
+                assert_eq!(options.is_empty(), !connected, "{chat}");
+                assert!(options.first().is_none_or(zn_chat_ui::never_asks), "{chat}");
+                connected
+            });
+        }
+        ctrl.shutdown();
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn a_mode_that_asks_nothing_stays_shown_while_its_answer_is_missing() {
+        let ws = temp_workspace("unanswered-no-questions");
+        let saved = serde_json::json!({ "mode": "yolo" });
+        let mut ctrl = unanswering_ctrl(&ws, "rich", "silent", &saved);
+        connect_and_ack(&mut ctrl);
+        // The assistant never said it changed, and may have.
+        assert_eq!(shown_values(&mut ctrl)[0], "mode=yolo");
+        assert_eq!(ctrl.status_banner.as_deref(), Some(NOT_RESTORED));
+        choose(&mut ctrl, "mode", "plan");
+        wait_for(&mut ctrl, Duration::from_secs(5), |c| {
+            c.chosen_options["fixture"]["mode"] == "plan"
+        });
+        assert_eq!(shown_values(&mut ctrl)[0], "mode=plan");
+        ctrl.shutdown();
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn options_that_change_while_a_saved_choice_waits_are_the_ones_shown() {
+        let ws = temp_workspace("changed-while-waiting");
+        let saved = serde_json::json!({ "model": "model-b", "effort": "high" });
+        // Instead of answering, the assistant sends a list without the thinking level.
+        let mut ctrl = unanswering_ctrl(&ws, "rich", "changes", &saved);
+        connect_and_ack(&mut ctrl);
+        assert_eq!(shown_values(&mut ctrl), ["mode=yolo", "model=model-b"]);
+        assert_eq!(ctrl.status_banner.as_deref(), Some(NOT_RESTORED));
+        assert_eq!(
+            serde_json::to_value(&ctrl.chosen_options["fixture"]).expect("json"),
+            saved
         );
         ctrl.shutdown();
         let _ = std::fs::remove_dir_all(&ws);
