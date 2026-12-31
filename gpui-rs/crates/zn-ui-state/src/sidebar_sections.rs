@@ -95,7 +95,8 @@ impl AppState {
         groups.filter(|l| self.show_hidden_groups || !self.is_group_hidden(l) || self.is_library_open(l.id))
     }
 
-    /// Hide a group in the sidebar, or show it again. Hiding the open one goes to My Library.
+    /// Hide a group in the sidebar, or show it again. A group that leaves the list is closed: if nothing else is
+    /// selected, My Library opens.
     pub fn toggle_group_hidden(&mut self, library_id: i64, cx: &mut Context<Self>) {
         let Some(group_id) = self.libraries.iter().find(|l| l.id == library_id).and_then(|l| l.group_id) else {
             return;
@@ -104,8 +105,13 @@ impl AppState {
             self.hidden_groups.remove(place);
         } else {
             self.hidden_groups.push(group_id);
-            if self.is_library_open(library_id) {
-                self.switch_library(1, LibraryView::MyLibrary, cx);
+            if !self.show_hidden_groups {
+                while let Some((id, view)) = self.selected_views.iter().find(|(id, _)| *id == library_id).cloned() {
+                    self.toggle_select_view(id, view, cx);
+                }
+                if self.library_id == library_id {
+                    self.switch_library(1, LibraryView::MyLibrary, cx);
+                }
             }
         }
         self.save_prefs_now();

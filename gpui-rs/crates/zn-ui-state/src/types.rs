@@ -821,6 +821,8 @@ pub enum MenuAction {
     ConfirmEmptyTrash,
     ToggleShowAutoTags,
     ToggleShowHiddenGroups,
+    /// Hide the group library with this id in the sidebar, or show it again.
+    ToggleGroupHidden(i64),
     ClearTagFilter,
     OpenTagColorPicker(String),
     ConfirmDeleteTag(String),

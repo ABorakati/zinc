@@ -32,6 +32,29 @@ use crate::top_bar::topbar_tooltip;
 const TAG_LIMIT: usize = 500;
 
 /// The right-click menu of a saved search.
+/// The menu of the Group Libraries heading, and of one group.
+fn groups_menu(st: &AppState, library_id: Option<i64>) -> Vec<PopupMenuItem> {
+    let group = st.libraries.iter().find(|lib| Some(lib.id) == library_id && lib.group_id.is_some());
+    let any_hidden = st.libraries.iter().any(|lib| !lib.removed && st.is_group_hidden(lib));
+    let entry = |label: &str, icon: Option<&str>, checked, disabled, action| PopupMenuItem::Action {
+        label: label.into(),
+        icon: icon.map(Into::into),
+        shortcut: None,
+        checked,
+        danger: false,
+        disabled,
+        action,
+    };
+    let hide = group.map(|lib| {
+        let (label, icon) = if st.is_group_hidden(lib) { ("Show Group", "eye") } else { ("Hide Group", "eye-off") };
+        entry(label, Some(icon), false, false, MenuAction::ToggleGroupHidden(lib.id))
+    });
+    // It can always be switched off, also when no group is hidden any more.
+    let shown = st.show_hidden_groups;
+    let show_hidden = entry("Show Hidden Groups", None, shown, !shown && !any_hidden, MenuAction::ToggleShowHiddenGroups);
+    hide.into_iter().chain([show_hidden]).collect()
+}
+
 fn saved_search_menu(k: String, nm: String) -> Vec<PopupMenuItem> {
     let mut menu = vec![
         PopupMenuItem::Action {
@@ -487,6 +510,7 @@ impl SidebarView {
                         action: MenuAction::ConfirmEmptyTrash,
                     }],
                 ),
+                LibraryView::MyLibrary if st.library_id != 1 => (190., groups_menu(st, Some(st.library_id))),
                 LibraryView::SavedSearch(k) => {
                     let Some(search) = st.saved_searches.iter().find(|s| s.key == k) else {
                         return;
@@ -1051,7 +1075,9 @@ impl SidebarView {
         section_header(id, label, None, open, action, theme, toggle)
             .debug_selector(move || id.to_owned())
             .when(section == SidebarSection::GroupLibraries, |d| {
-                d.on_mouse_down(MouseButton::Right, cx.listener(Self::open_groups_menu))
+                d.on_mouse_down(MouseButton::Right, cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    this.state.update(cx, |st, cx| st.open_popup_menu(ev.position, 190., groups_menu(st, None), cx));
+                }))
             })
             .on_drag(DragSidebarSectionPayload(section), move |_, _pos, _window, cx| {
                 cx.new(|_| DragSectionGhost(label))
@@ -1066,21 +1092,6 @@ impl SidebarView {
                     }
                 },
             ))
-    }
-
-    fn open_groups_menu(&mut self, ev: &MouseDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        self.state.update(cx, |st, cx| {
-            let show_hidden = PopupMenuItem::Action {
-                label: "Show Hidden Groups".into(),
-                icon: None,
-                shortcut: None,
-                checked: st.show_hidden_groups,
-                danger: false,
-                disabled: !st.libraries.iter().any(|lib| !lib.removed && st.is_group_hidden(lib)),
-                action: MenuAction::ToggleShowHiddenGroups,
-            };
-            st.open_popup_menu(ev.position, 190., vec![show_hidden], cx);
-        });
     }
 
     fn move_section(&self, section: SidebarSection, target: SidebarSection, cx: &mut Context<Self>) {
@@ -2336,6 +2347,11 @@ impl SidebarView {
                             }
                         });
                         window.focus(&this.focus_handle, cx);
+                    }))
+                    .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        this.state.update(cx, |st, cx| {
+                            st.open_popup_menu(ev.position, 190., groups_menu(st, Some(lib_id)), cx);
+                        });
                     }))
                     .child(sidebar_glow_layer(theme, 8.))
                     .child(icon("users", 16., icon_color))
