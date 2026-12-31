@@ -68,7 +68,7 @@ pub enum BackgroundServiceMode {
 pub struct ZoteroCompatSettings {
     /// Listen on Zotero's HTTP connector / BBT / Local API port (127.0.0.1:23119).
     pub zotero_port_enabled: bool,
-    /// Serve Zotero 10 read-only Local Web API v3 (/api/users/0/...) on port 23119 & 23120.
+    /// Serve Zotero 10 Local Web API v3 (/api/users/0/...) on port 23119 & 23120.
     pub zotero_local_api_enabled: bool,
     /// Listen on Zotero's Word Processor integration TCP port (127.0.0.1:23116) for LibreOffice & WordCraft.
     pub word_processor_port_enabled: bool,
@@ -1171,7 +1171,7 @@ pub fn answer_engine_prompt(
     api_port: u16,
     key: &str,
     id: &str,
-    approved: bool,
+    answer: crate::PromptAnswer,
 ) -> anyhow::Result<()> {
     let mut req = local_daemon_agent(Duration::from_secs(5))
         .post(format!("http://127.0.0.1:{api_port}/api/internal/prompt"))
@@ -1180,7 +1180,7 @@ pub fn answer_engine_prompt(
     if let Some(token) = crate::local_auth::load_token() {
         req = req.header("Authorization", &format!("Bearer {token}"));
     }
-    let resp = req.send(serde_json::json!({ "id": id, "approved": approved }).to_string())?;
+    let resp = req.send(serde_json::json!({ "id": id, "answer": answer }).to_string())?;
     anyhow::ensure!(
         resp.status().is_success(),
         "the engine did not take the answer (HTTP {})",

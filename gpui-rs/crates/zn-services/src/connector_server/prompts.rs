@@ -1,15 +1,17 @@
 //! Questions only the person at the computer may answer: whether a program may use the library
-//! (`POST /api/auth/pair`) and whether a file that can run code may be opened.
+//! (`POST /api/auth/pair`) or change it over Zotero's addresses (`library_changes.rs`), and whether
+//! a file that can run code may be opened.
 //!
 //! The desktop app polls the open question and shows it in its window. The headless engine has no
 //! window, so it opens one for the question. That window proves with a key, which it alone gets
 //! from the engine, that it is the one asking: without this a program could answer its own
 //! question over HTTP.
 
+use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use zn_engine_ctl::PendingPrompt;
+use zn_engine_ctl::{PendingPrompt, PromptAnswer};
 
 use crate::api_routes::integration::{DialogWindow, now_ms};
 
@@ -21,6 +23,10 @@ const UI_POLL_TTL_MS: i64 = 60_000;
 /// time, so that a program that keeps asking cannot keep opening windows.
 const COOL_DOWN_MS: i64 = 60_000;
 const MAX_COOL_DOWN_MS: i64 = 60 * 60_000;
+/// Zotero's limit for `POST /api/local/authorize`: this many questions...
+const MAX_CHANGE_QUESTIONS: usize = 5;
+/// ...in this time.
+const CHANGE_QUESTIONS_MS: i64 = 60_000;
 /// How often a waiting question checks on its window.
 const CHECK_EVERY: Duration = Duration::from_millis(250);
 
@@ -29,14 +35,16 @@ pub type PromptWake = Box<dyn Fn(&str) -> anyhow::Result<()> + Send>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PromptOutcome {
-    Approved,
+    /// Yes, and `always`: also in the future.
+    Approved { always: bool },
     Denied,
     TimedOut,
     NoUiAttached,
     /// Another question is open.
     Busy,
-    /// The engine asked recently and was not approved.
-    CoolingDown,
+    /// Zinc asked recently and was not approved, or asked too often. It asks again after this
+    /// many seconds.
+    CoolingDown(u64),
 }
 
 #[derive(Default)]
@@ -45,10 +53,55 @@ struct Queue {
     /// The one open question.
     active: Option<PendingPrompt>,
     /// The answer to it.
-    answer: Option<bool>,
+    answer: Option<PromptAnswer>,
     next_id: u64,
     /// Set in the headless engine.
     window: Option<EngineWindow>,
+    changes: ChangeQuestions,
+}
+
+/// Keeps programs that want to change the library from asking all the time. Any local program can
+/// ask, and as names can be made up, the limits are for all of them together.
+#[derive(Default)]
+struct ChangeQuestions {
+    /// When the last ones were asked.
+    asked: VecDeque<i64>,
+    /// Questions in a row that were not approved.
+    refusals: u32,
+    closed_until: i64,
+}
+
+impl ChangeQuestions {
+    /// Until when no question may be asked at `now`.
+    fn closed_until(&mut self, now: i64) -> Option<i64> {
+        while self.asked.front().is_some_and(|at| now - at >= CHANGE_QUESTIONS_MS) {
+            self.asked.pop_front();
+        }
+        let full = self.asked.len() >= MAX_CHANGE_QUESTIONS;
+        let until = self.asked.front().filter(|_| full).map_or(0, |at| at + CHANGE_QUESTIONS_MS);
+        Some(until.max(self.closed_until)).filter(|until| now < *until)
+    }
+
+    /// The first refusal has no consequence, so a slip can be put right at once.
+    fn answered(&mut self, approved: bool, now: i64) {
+        if approved {
+            self.refusals = 0;
+            return;
+        }
+        if self.refusals > 0 {
+            self.closed_until = now + cool_down(self.refusals - 1);
+        }
+        self.refusals += 1;
+    }
+}
+
+/// How long nothing is asked after `before` earlier pauses.
+fn cool_down(before: u32) -> i64 {
+    (COOL_DOWN_MS << before.min(10)).min(MAX_COOL_DOWN_MS)
+}
+
+fn seconds_left(until: i64, now: i64) -> u64 {
+    u64::try_from((until - now + 999) / 1000).unwrap_or(0).max(1)
 }
 
 struct EngineWindow {
@@ -59,10 +112,20 @@ struct EngineWindow {
     closed_until: i64,
 }
 
-#[derive(Default)]
 pub(super) struct PromptGate {
     queue: Mutex<Queue>,
     changed: Condvar,
+    answer_ms: i64,
+}
+
+impl Default for PromptGate {
+    fn default() -> Self {
+        Self {
+            queue: Mutex::default(),
+            changed: Condvar::new(),
+            answer_ms: ANSWER_MS,
+        }
+    }
 }
 
 impl PromptGate {
@@ -87,16 +150,16 @@ impl PromptGate {
     pub(super) fn poll(&self) -> Option<PendingPrompt> {
         let mut queue = self.lock();
         queue.last_poll = now_ms();
-        queue.active.clone()
+        queue.active.clone().filter(|_| queue.answer.is_none())
     }
 
     /// Answers the open question. `false` if it is no longer `id`.
-    pub(super) fn resolve(&self, id: &str, approved: bool) -> bool {
+    pub(super) fn resolve(&self, id: &str, answer: PromptAnswer) -> bool {
         let mut queue = self.lock();
         if queue.answer.is_some() || queue.active.as_ref().is_none_or(|open| open.id() != id) {
             return false;
         }
-        queue.answer = Some(approved);
+        queue.answer = Some(answer);
         self.changed.notify_all();
         true
     }
@@ -113,7 +176,7 @@ impl PromptGate {
     pub(super) fn cancel(&self) {
         let mut queue = self.lock();
         if queue.active.is_some() && queue.answer.is_none() {
-            queue.answer = Some(false);
+            queue.answer = Some(PromptAnswer::Refuse);
             self.changed.notify_all();
         }
     }
@@ -126,26 +189,36 @@ impl PromptGate {
             return PromptOutcome::Busy;
         }
         match &queue.window {
-            Some(window) if created < window.closed_until => return PromptOutcome::CoolingDown,
+            Some(window) if created < window.closed_until => {
+                return PromptOutcome::CoolingDown(seconds_left(window.closed_until, created));
+            }
             None if created - queue.last_poll > UI_POLL_TTL_MS => {
                 return PromptOutcome::NoUiAttached;
             }
             _ => {}
         }
+        let id = format!("prompt-{}", queue.next_id + 1);
+        let prompt = build(id.clone());
+        let is_change = matches!(prompt, PendingPrompt::LibraryChange(_));
+        if is_change {
+            if let Some(until) = queue.changes.closed_until(created) {
+                return PromptOutcome::CoolingDown(seconds_left(until, created));
+            }
+            queue.changes.asked.push_back(created);
+        }
         queue.next_id += 1;
-        let id = format!("prompt-{}", queue.next_id);
-        queue.active = Some(build(id.clone()));
+        queue.active = Some(prompt);
 
         let outcome = loop {
             let now = now_ms();
-            if let Some(approved) = queue.answer {
-                break if approved {
-                    PromptOutcome::Approved
-                } else {
-                    PromptOutcome::Denied
+            if let Some(answer) = queue.answer {
+                break match answer {
+                    PromptAnswer::Refuse => PromptOutcome::Denied,
+                    PromptAnswer::Allow => PromptOutcome::Approved { always: false },
+                    PromptAnswer::AlwaysAllow => PromptOutcome::Approved { always: true },
                 };
             }
-            if now - created >= ANSWER_MS {
+            if now - created >= self.answer_ms {
                 break PromptOutcome::TimedOut;
             }
             let polled = queue.last_poll;
@@ -162,14 +235,16 @@ impl PromptGate {
         };
         queue.active = None;
         queue.answer = None;
+        let approved = matches!(outcome, PromptOutcome::Approved { .. });
         if let Some(window) = &mut queue.window {
-            if outcome == PromptOutcome::Approved {
+            if approved {
                 window.refusals = 0;
             } else {
-                let wait = COOL_DOWN_MS << window.refusals.min(10);
-                window.closed_until = now_ms() + wait.min(MAX_COOL_DOWN_MS);
+                window.closed_until = now_ms() + cool_down(window.refusals);
                 window.refusals += 1;
             }
+        } else if is_change {
+            queue.changes.answered(approved, now_ms());
         }
         outcome
     }
@@ -182,7 +257,9 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
-    use zn_engine_ctl::{PendingClientPairing, PendingProgramOpen};
+    use zn_engine_ctl::{PendingClientPairing, PendingLibraryChange, PendingProgramOpen};
+
+    const YES: PromptOutcome = PromptOutcome::Approved { always: false };
 
     fn pairing(id: String) -> PendingPrompt {
         PendingPrompt::ClientPairing(PendingClientPairing {
@@ -219,7 +296,8 @@ mod tests {
                 let asked =
                     opened.load(Ordering::SeqCst) == nth && gate.lock().active.is_some();
                 if asked && let Some(prompt) = gate.poll() {
-                    assert!(gate.resolve(prompt.id(), approved));
+                    let answer = if approved { PromptAnswer::Allow } else { PromptAnswer::Refuse };
+                    assert!(gate.resolve(prompt.id(), answer));
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(5));
@@ -233,12 +311,12 @@ mod tests {
         let (gate, opened) = engine();
         for n in 1..=2 {
             let window = answer(&gate, (&opened, n), true);
-            assert_eq!(gate.ask(pairing), PromptOutcome::Approved);
+            assert_eq!(gate.ask(pairing), YES);
             window.join().expect("window");
             assert_eq!(opened.load(Ordering::SeqCst), n);
         }
         assert!(gate.poll().is_none(), "the answered question is gone");
-        assert!(!gate.resolve("prompt-1", true), "a late answer changes nothing");
+        assert!(!gate.resolve("prompt-1", PromptAnswer::Allow), "a late answer changes nothing");
     }
 
     #[test]
@@ -250,7 +328,7 @@ mod tests {
             assert_eq!(gate.ask(pairing), PromptOutcome::Denied);
             window.join().expect("window");
             for _ in 0..20 {
-                assert_eq!(gate.ask(pairing), PromptOutcome::CoolingDown);
+                assert!(matches!(gate.ask(pairing), PromptOutcome::CoolingDown(1..)));
             }
             assert_eq!(opened.load(Ordering::SeqCst), n);
             let mut queue = gate.lock();
@@ -261,10 +339,10 @@ mod tests {
         assert_eq!(waits, [1, 2, 4], "minutes");
 
         let window = answer(&gate, (&opened, 4), true);
-        assert_eq!(gate.ask(pairing), PromptOutcome::Approved);
+        assert_eq!(gate.ask(pairing), YES);
         window.join().expect("window");
         let window = answer(&gate, (&opened, 5), true);
-        assert_eq!(gate.ask(pairing), PromptOutcome::Approved, "no wait after a yes");
+        assert_eq!(gate.ask(pairing), YES, "no wait after a yes");
         window.join().expect("window");
     }
 
@@ -282,14 +360,14 @@ mod tests {
             .attach_within(100);
         }
         assert_eq!(gate.ask(pairing), PromptOutcome::NoUiAttached);
-        assert_eq!(gate.ask(pairing), PromptOutcome::CoolingDown);
+        assert!(matches!(gate.ask(pairing), PromptOutcome::CoolingDown(1..)));
         assert_eq!(opened.load(Ordering::SeqCst), 1);
 
         let gate = PromptGate::default();
         gate.open_windows_with(Box::new(|_| Err(anyhow::anyhow!("no display"))))
             .expect("key");
         assert_eq!(gate.ask(pairing), PromptOutcome::NoUiAttached);
-        assert_eq!(gate.ask(pairing), PromptOutcome::CoolingDown);
+        assert!(matches!(gate.ask(pairing), PromptOutcome::CoolingDown(1..)));
     }
 
     #[test]
@@ -330,9 +408,82 @@ mod tests {
         let window = answer(&gate, app, true);
         assert_eq!(
             gate.ask(pairing),
-            PromptOutcome::Approved,
+            YES,
             "the open app asks again without a wait"
         );
         window.join().expect("window");
+    }
+
+    fn change(id: String) -> PendingPrompt {
+        PendingPrompt::LibraryChange(PendingLibraryChange {
+            id,
+            program: "Tool".to_owned(),
+            origin: None,
+            changes: Vec::new(),
+        })
+    }
+
+    /// Asks in the app, with a window that answers at once.
+    fn ask_app(gate: &Arc<PromptGate>, answer: PromptAnswer) -> PromptOutcome {
+        gate.poll();
+        std::thread::scope(|scope| {
+            let asked = scope.spawn(|| gate.ask(change));
+            while !asked.is_finished() {
+                if let Some(prompt) = gate.poll() {
+                    gate.resolve(prompt.id(), answer);
+                    assert!(gate.poll().is_none(), "an answered question is not shown again");
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            asked.join().expect("ask")
+        })
+    }
+
+    #[test]
+    fn no_answer_is_a_no() {
+        let gate = PromptGate { answer_ms: 50, ..PromptGate::default() };
+        gate.poll();
+        assert_eq!(gate.ask(change), PromptOutcome::TimedOut);
+        assert!(gate.poll().is_none(), "the question is gone");
+        assert!(!gate.resolve("prompt-1", PromptAnswer::AlwaysAllow), "too late for a yes");
+    }
+
+    #[test]
+    fn five_questions_a_minute_about_changes_and_then_none() {
+        let gate = Arc::new(PromptGate::default());
+        assert_eq!(ask_app(&gate, PromptAnswer::AlwaysAllow), PromptOutcome::Approved { always: true });
+        for _ in 0..4 {
+            assert_eq!(ask_app(&gate, PromptAnswer::Allow), YES);
+        }
+        for _ in 0..50 {
+            assert!(matches!(ask_app(&gate, PromptAnswer::Allow), PromptOutcome::CoolingDown(50..=60)));
+        }
+        let window = answer(&gate, (&Arc::default(), 0), true);
+        assert_eq!(gate.ask(pairing), YES, "other questions have their own limits");
+        window.join().expect("window");
+        gate.lock().changes.asked[0] -= CHANGE_QUESTIONS_MS; // the oldest is a minute ago
+        assert_eq!(ask_app(&gate, PromptAnswer::Allow), YES);
+        assert!(matches!(ask_app(&gate, PromptAnswer::Allow), PromptOutcome::CoolingDown(_)));
+    }
+
+    #[test]
+    fn a_program_that_is_refused_twice_has_to_wait_longer_each_time() {
+        let gate = Arc::new(PromptGate::default());
+        assert_eq!(ask_app(&gate, PromptAnswer::Refuse), PromptOutcome::Denied);
+        let mut waits = Vec::new();
+        for _ in 0..8 {
+            assert_eq!(ask_app(&gate, PromptAnswer::Refuse), PromptOutcome::Denied);
+            let PromptOutcome::CoolingDown(wait) = ask_app(&gate, PromptAnswer::Allow) else {
+                panic!("asked again at once");
+            };
+            waits.push((wait + 30) / 60);
+            let mut queue = gate.lock();
+            queue.changes.closed_until = 0; // the time passes
+            queue.changes.asked.clear();
+        }
+        assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60], "minutes");
+        assert_eq!(ask_app(&gate, PromptAnswer::Allow), YES);
+        assert_eq!(ask_app(&gate, PromptAnswer::Refuse), PromptOutcome::Denied);
+        assert_eq!(ask_app(&gate, PromptAnswer::Allow), YES, "a slip after a yes has no consequence");
     }
 }

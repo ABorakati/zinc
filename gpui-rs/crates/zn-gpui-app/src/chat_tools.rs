@@ -66,6 +66,13 @@ impl ServerTools {
         }
     }
 
+    /// The port of the server, as text.
+    pub(crate) fn port(&self) -> Option<String> {
+        let held = self.server.read().unwrap_or_else(|e| e.into_inner());
+        let (_, port) = held.as_ref()?.access.0.rsplit_once(':')?;
+        Some(port.trim_end_matches('/').to_owned())
+    }
+
     fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, HostError> {
         let unavailable = || HostError::Unavailable(NOT_RUNNING.to_owned());
         let Server { access: (url, key), secrets } = self

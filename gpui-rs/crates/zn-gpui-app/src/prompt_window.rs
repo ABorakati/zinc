@@ -1,115 +1,57 @@
-//! The headless engine's question window: may a program use the library, may a file that can run
-//! code be opened. The desktop app asks the same questions inside its own window.
-//!
-//! The window can appear while the person is typing somewhere else, so no key approves by
-//! default and the approving button does nothing for the first moment.
-
-use std::time::Duration;
+//! The headless engine's question window: may a program use or change the library, may a file that
+//! can run code be opened. The desktop app asks the same questions in a dialog of its own window.
 
 use gpui::{
-    App, Bounds, Context, FocusHandle, FontWeight, KeyDownEvent, Render, SharedString, Task,
-    TitlebarOptions, Window, WindowBounds, WindowDecorations, WindowHandle, WindowKind,
-    WindowOptions, div, prelude::*, px, size,
+    App, Bounds, Context, Entity, FocusHandle, KeyDownEvent, Render, Task, TitlebarOptions, Window,
+    WindowBounds, WindowDecorations, WindowHandle, WindowKind, WindowOptions, div, prelude::*, px,
+    size,
 };
-use zn_engine_ctl::PendingPrompt;
-use zn_ui_theme::{ButtonVariant, ThemeTokens, button, icon};
+use zn_engine_ctl::{PendingPrompt, PromptAnswer};
+use zn_ui_chrome::question::{self, QuestionView};
+use zn_ui_theme::ThemeTokens;
 
 use crate::window_open::{self, Attempt};
 
 const WIDTH: f32 = 460.0;
-const HEIGHT: f32 = 230.0;
-/// The approving button works only after the window has been visible this long.
-const ARM_AFTER: Duration = Duration::from_millis(800);
 
-type OnAnswer = Box<dyn FnOnce(bool, &mut App)>;
-
-struct Wording {
-    title: &'static str,
-    body: String,
-    refuse: &'static str,
-    approve: &'static str,
-}
-
-fn wording(prompt: &PendingPrompt) -> Wording {
+fn height(prompt: &PendingPrompt) -> f32 {
     match prompt {
-        PendingPrompt::ClientPairing(pairing) => {
-            let name = pairing.client_name.trim();
-            let who = match pairing.origin.as_deref().map(str::trim) {
-                Some(origin) if !origin.is_empty() => format!("\u{201c}{name}\u{201d} ({origin})"),
-                _ => format!(
-                    "A program on this computer that calls itself \u{201c}{name}\u{201d}"
-                ),
-            };
-            Wording {
-                title: "Allow access to Zinc?",
-                body: format!(
-                    "{who} is asking for access to your Zinc library and local tools. Only allow \
-                     this if you started it yourself just now."
-                ),
-                refuse: "Don't allow",
-                approve: "Allow access",
-            }
-        }
-        PendingPrompt::ProgramOpen(open) => {
-            let title = match open.title.trim() {
-                "" => open.attachment_key.as_str(),
-                title => title,
-            };
-            Wording {
-                title: "Open program or script?",
-                body: format!(
-                    "\u{201c}{title}\u{201d} ({}) can run code on your computer. Only open files \
-                     you trust.",
-                    open.path
-                ),
-                refuse: "Don't open",
-                approve: "Open anyway",
-            }
-        }
+        PendingPrompt::LibraryChange(change) if change.changes.len() > 1 => 380.0,
+        PendingPrompt::AssistantCommand(_) => 380.0,
+        PendingPrompt::LibraryChange(_) => 290.0,
+        PendingPrompt::ProgramOpen(_) | PendingPrompt::ClientPairing(_) => 230.0,
     }
 }
 
 pub struct PromptView {
-    wording: Wording,
+    question: Entity<QuestionView>,
     focus: FocusHandle,
-    armed: bool,
-    on_answer: Option<OnAnswer>,
 }
 
 impl PromptView {
     pub fn new(
         prompt: &PendingPrompt,
-        on_answer: impl FnOnce(bool, &mut App) + 'static,
+        on_answer: impl FnOnce(PromptAnswer, &mut App) + 'static,
         cx: &mut Context<Self>,
     ) -> Self {
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(ARM_AFTER).await;
-            let _ = this.update(cx, |view, cx| {
-                view.armed = true;
-                cx.notify();
-            });
-        })
-        .detach();
         Self {
-            wording: wording(prompt),
+            question: cx.new(|_| QuestionView::new(prompt, true, on_answer)),
             focus: cx.focus_handle(),
-            armed: false,
-            on_answer: Some(Box::new(on_answer)),
         }
     }
 
-    fn answer(&mut self, approved: bool, cx: &mut App) {
-        if approved && !self.armed {
-            return;
-        }
-        if let Some(on_answer) = self.on_answer.take() {
-            on_answer(approved, cx);
-        }
+    fn refuse(&mut self, cx: &mut App) {
+        self.question.update(cx, |question, cx| question.answer(PromptAnswer::Refuse, cx));
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.question.update(cx, |question, cx| question.typed(&ev.keystroke, cx)) {
+            window.focus(&self.focus, cx);
+            cx.stop_propagation();
+            return;
+        }
         match ev.keystroke.key.as_str() {
-            "escape" => self.answer(false, cx),
+            "escape" => self.refuse(cx),
             "tab" if ev.keystroke.modifiers.shift => window.focus_prev(cx),
             "tab" => window.focus_next(cx),
             _ => return,
@@ -120,85 +62,29 @@ impl PromptView {
 
 impl Render for PromptView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.global::<ThemeTokens>().clone();
-        let approve = button(
-            "prompt-approve",
-            self.wording.approve,
-            None,
-            ButtonVariant::Danger,
-            30.,
-            &theme,
-        )
-        .debug_selector(|| "prompt-approve".to_owned())
-        .when(!self.armed, |b| b.opacity(0.5))
-        .on_click(cx.listener(|this, _, _, cx| this.answer(true, cx)));
-        let refuse = button(
-            "prompt-refuse",
-            self.wording.refuse,
-            None,
-            ButtonVariant::Outline,
-            30.,
-            &theme,
-        )
-        .debug_selector(|| "prompt-refuse".to_owned())
-        .on_click(cx.listener(|this, _, _, cx| this.answer(false, cx)));
-
+        let theme = cx.global::<ThemeTokens>();
         div()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .size_full()
-            .flex()
-            .flex_col()
-            .justify_between()
-            .gap(px(14.))
             .p(px(22.))
             .bg(theme.canvas)
-            .text_color(theme.foreground)
             .font_family(theme.font_sans.clone())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(icon("shield-check", 20., theme.primary))
-                    .child(
-                        div()
-                            .font_family(theme.font_title.clone())
-                            .text_size(px(16. * theme.scale))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(self.wording.title),
-                    ),
-            )
-            .child(
-                div()
-                    .id("prompt-body")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .text_size(px(13. * theme.scale))
-                    .child(SharedString::from(self.wording.body.clone())),
-            )
-            .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap(px(8.))
-                    .child(refuse)
-                    .child(approve),
-            )
+            .child(self.question.clone())
     }
 }
 
-/// Opens the window. `on_answer` runs once: with `true` only for a press of the approving button,
-/// with `false` also when the window is closed. `then` gets the window, or why there is none.
+/// Opens the window. `on_answer` runs once: with a yes only for a press of its button, and with
+/// [`PromptAnswer::Refuse`] also when the window is closed. `then` gets the window, or why there is
+/// none.
 pub fn open_prompt_window(
     prompt: &PendingPrompt,
-    on_answer: impl FnOnce(bool, &mut App) + 'static,
+    on_answer: impl FnOnce(PromptAnswer, &mut App) + 'static,
     cx: &mut App,
     then: impl FnOnce(anyhow::Result<WindowHandle<PromptView>>, &mut App) + 'static,
 ) -> Task<()> {
-    let title = wording(prompt).title;
-    let bounds = Bounds::centered(None, size(px(WIDTH), px(HEIGHT)), cx);
+    let title = question::title(prompt);
+    let bounds = Bounds::centered(None, size(px(WIDTH), px(height(prompt))), cx);
     let prompt = prompt.clone();
     let attempt = Attempt::new(
         WindowOptions {
@@ -238,7 +124,7 @@ fn wire_prompt_window(
         cx.activate(true);
         let view = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_window, cx| {
-            let _ = view.update(cx, |view, cx| view.answer(false, cx));
+            let _ = view.update(cx, |view, cx| view.refuse(cx));
             true
         });
     })?;
@@ -253,29 +139,28 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use gpui::{Modifiers, TestAppContext, VisualTestContext};
-    use zn_engine_ctl::PendingClientPairing;
+    use gpui::{KeyUpEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext};
+    use zn_engine_ctl::PendingLibraryChange;
+    use zn_ui_chrome::question::ARM_AFTER;
 
     use super::*;
 
-    fn pairing(origin: Option<&str>) -> PendingPrompt {
-        PendingPrompt::ClientPairing(PendingClientPairing {
-            id: "prompt-1".to_owned(),
-            client_name: "Notes Tool".to_owned(),
-            origin: origin.map(str::to_owned),
-        })
-    }
-
-    fn open(cx: &mut TestAppContext) -> (Rc<RefCell<Vec<bool>>>, VisualTestContext) {
+    fn open(cx: &mut TestAppContext) -> (Rc<RefCell<Vec<PromptAnswer>>>, VisualTestContext) {
         cx.update(|cx| cx.set_global(ThemeTokens::default()));
         let answers = Rc::new(RefCell::new(Vec::new()));
         let log = Rc::clone(&answers);
         let opened = Rc::new(RefCell::new(None));
+        let prompt = PendingPrompt::LibraryChange(PendingLibraryChange {
+            id: "prompt-1".to_owned(),
+            program: "Notes Tool".to_owned(),
+            origin: None,
+            changes: Vec::new(),
+        });
         cx.update(|cx| {
             let opened = Rc::clone(&opened);
             open_prompt_window(
-                &pairing(None),
-                move |approved, _| log.borrow_mut().push(approved),
+                &prompt,
+                move |answer, _| log.borrow_mut().push(answer),
                 cx,
                 move |window, _| *opened.borrow_mut() = Some(window.expect("window")),
             )
@@ -294,40 +179,74 @@ mod tests {
         vcx.run_until_parked();
     }
 
+    /// Presses and releases each key: a button takes Enter and Space when they are released.
+    fn type_keys(vcx: &mut VisualTestContext, keys: &'static str) {
+        for key in keys.split(' ') {
+            let keystroke = Keystroke::parse(key).unwrap();
+            vcx.simulate_keystrokes(key);
+            vcx.simulate_event(KeyUpEvent { keystroke });
+            vcx.run_until_parked();
+        }
+    }
+
+    fn wait(vcx: &mut VisualTestContext) {
+        vcx.executor().advance_clock(ARM_AFTER);
+        vcx.run_until_parked();
+    }
+
     #[gpui::test]
     fn typing_never_approves_and_neither_does_a_click_the_window_appeared_under(
         cx: &mut TestAppContext,
     ) {
         let (answers, mut vcx) = open(cx);
-        press(&mut vcx, "prompt-approve");
-        vcx.executor().advance_clock(ARM_AFTER);
-        vcx.run_until_parked();
-        for key in ["enter", "space", "y", "a"] {
-            vcx.simulate_keystrokes(key);
-        }
+        press(&mut vcx, "question-approve");
+        press(&mut vcx, "question-always");
+        wait(&mut vcx);
+        type_keys(&mut vcx, "enter space y a");
+        // Text with tabs in it: the focus reaches the buttons, and the next letter takes it back.
+        type_keys(&mut vcx, "a tab tab b space c tab tab tab enter d enter e space");
         assert!(answers.borrow().is_empty());
 
-        press(&mut vcx, "prompt-approve");
-        press(&mut vcx, "prompt-refuse");
-        assert_eq!(*answers.borrow(), [true], "one answer, from the click");
+        press(&mut vcx, "question-approve");
+        assert!(answers.borrow().is_empty(), "somebody typed a moment ago");
+        wait(&mut vcx);
+        press(&mut vcx, "question-approve");
+        press(&mut vcx, "question-refuse");
+        assert_eq!(*answers.borrow(), [PromptAnswer::Allow], "one answer, from the click");
+    }
+
+    #[gpui::test]
+    fn the_click_that_brings_the_window_to_the_front_does_not_approve(cx: &mut TestAppContext) {
+        let (answers, mut vcx) = open(cx);
+        wait(&mut vcx);
+        vcx.deactivate_window();
+        vcx.run_until_parked();
+        press(&mut vcx, "question-always");
+        vcx.update(|window, _| window.activate_window());
+        vcx.run_until_parked();
+        press(&mut vcx, "question-always");
+        assert!(answers.borrow().is_empty());
+        wait(&mut vcx);
+        press(&mut vcx, "question-always");
+        assert_eq!(*answers.borrow(), [PromptAnswer::AlwaysAllow]);
+    }
+
+    #[gpui::test]
+    fn the_keyboard_can_answer_on_purpose(cx: &mut TestAppContext) {
+        let (answers, mut vcx) = open(cx);
+        wait(&mut vcx);
+        type_keys(&mut vcx, "tab tab tab enter");
+        assert_eq!(*answers.borrow(), [PromptAnswer::Allow]);
     }
 
     #[gpui::test]
     fn escape_and_closing_the_window_refuse(cx: &mut TestAppContext) {
         let (answers, mut vcx) = open(cx);
         vcx.simulate_keystrokes("escape");
-        assert_eq!(*answers.borrow(), [false]);
+        assert_eq!(*answers.borrow(), [PromptAnswer::Refuse]);
 
         let (answers, mut vcx) = open(cx);
         vcx.simulate_close();
-        assert_eq!(*answers.borrow(), [false]);
-    }
-
-    #[test]
-    fn a_program_without_an_origin_is_not_presented_as_what_it_claims_to_be() {
-        let local = wording(&pairing(None)).body;
-        assert!(local.starts_with("A program on this computer that calls itself"));
-        let extension = wording(&pairing(Some("chrome-extension://abc"))).body;
-        assert!(extension.contains("chrome-extension://abc"));
+        assert_eq!(*answers.borrow(), [PromptAnswer::Refuse]);
     }
 }

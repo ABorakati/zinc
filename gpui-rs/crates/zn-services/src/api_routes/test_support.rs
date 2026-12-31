@@ -59,6 +59,7 @@ impl TestServer {
             db_path: Some(db_file.to_string_lossy().into_owned()),
         })
         .expect("start local server");
+        server.ui_selection().local_api_keys().keep_in(dir.join("local-api-keys.json"));
         let config = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .max_redirects(0)

@@ -866,6 +866,8 @@ fn normalise_path(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use zn_engine_ctl::{PendingPrompt, PromptAnswer};
+
     use super::*;
     use crate::api_routes::test_support::{Reply, TestServer};
     use zn_base::traits::{SqlBackend, SqlValue};
@@ -1570,13 +1572,13 @@ mod tests {
 
         // When the Zinc app UI is polling and declines the confirmation prompt, the program is not opened.
         let ui = Arc::clone(srv.server.ui_selection());
-        assert!(ui.poll_pending_program_open().is_none());
+        assert!(ui.poll_pending_prompt().is_none());
         let ui_deny = Arc::clone(&ui);
         let deny_worker = std::thread::spawn(move || {
             for _ in 0..200 {
-                if let Some(pending) = ui_deny.poll_pending_program_open() {
+                if let Some(PendingPrompt::ProgramOpen(pending)) = ui_deny.poll_pending_prompt() {
                     assert_eq!(pending.title, "tool.exe");
-                    assert!(ui_deny.resolve_pending_program_open(&pending.id, false));
+                    assert!(ui_deny.answer_pending_prompt(&pending.id, PromptAnswer::Refuse));
                     return;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -1597,9 +1599,9 @@ mod tests {
         let ui_allow = Arc::clone(&ui);
         let allow_worker = std::thread::spawn(move || {
             for _ in 0..200 {
-                if let Some(pending) = ui_allow.poll_pending_program_open() {
+                if let Some(PendingPrompt::ProgramOpen(pending)) = ui_allow.poll_pending_prompt() {
                     assert_eq!(pending.title, "tool.exe");
-                    assert!(ui_allow.resolve_pending_program_open(&pending.id, true));
+                    assert!(ui_allow.answer_pending_prompt(&pending.id, PromptAnswer::Allow));
                     return;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));

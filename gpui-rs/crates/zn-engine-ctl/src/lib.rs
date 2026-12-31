@@ -6,20 +6,25 @@
 pub mod ai_apps;
 pub mod ai_skill;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod assistant_command;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod browser_extension;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod engine_activity;
 pub mod integrations;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod listen_sockets;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod local_api_keys;
 pub mod local_auth;
 mod prompts;
 pub mod terminal_command;
 pub mod zotero_compat;
 
-#[cfg(not(target_arch = "wasm32"))]
-pub use prompts::PendingPrompt;
-pub use prompts::{PendingClientPairing, PendingIntegrationDialog, PendingProgramOpen};
+pub use prompts::{
+    PendingAssistantCommand, PendingClientPairing, PendingIntegrationDialog, PendingLibraryChange,
+    PendingProgramOpen, PendingPrompt, PromptAnswer, clean_claim,
+};
 
 /// Standard Zotero / Zinc local connector port.
 pub const DEFAULT_CONNECTOR_PORT: u16 = 23119;

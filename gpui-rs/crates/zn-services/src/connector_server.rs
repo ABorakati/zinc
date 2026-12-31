@@ -100,9 +100,9 @@ use zn_base::util::base64::encode_base64;
 use zn_base::util::sha256::Sha256;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_engine_ctl::integrations::handle_integrations_api;
+use zn_engine_ctl::{DEFAULT_CONNECTOR_PORT, PendingPrompt, PromptAnswer};
 #[cfg(not(target_arch = "wasm32"))]
-use zn_engine_ctl::PendingPrompt;
-use zn_engine_ctl::{DEFAULT_CONNECTOR_PORT, PendingClientPairing, PendingProgramOpen};
+use zn_engine_ctl::{PendingClientPairing, PendingProgramOpen};
 
 #[cfg(target_arch = "wasm32")]
 use zn_cite_runtime as _;
@@ -1070,9 +1070,11 @@ pub struct UiSelectionState {
     /// Where the "Other AI apps" switch is saved. Tests set their own file.
     #[cfg(not(target_arch = "wasm32"))]
     ai_settings_file: std::sync::OnceLock<PathBuf>,
-    /// The one open question to the person: opening a program, or `POST /api/auth/pair`.
+    /// The one open question to the person, see `prompts.rs`.
     #[cfg(not(target_arch = "wasm32"))]
     prompts: PromptGate,
+    #[cfg(not(target_arch = "wasm32"))]
+    local_api_keys: zn_engine_ctl::local_api_keys::LocalApiKeys,
     /// Whether Zotero 10 Local API endpoints (`/api/users/...`, `/api/groups/...`) are enabled.
     zotero_local_api_enabled: AtomicBool,
     /// What the servers sharing this state are doing, for the on-demand engine's idle exit.
@@ -1140,6 +1142,8 @@ impl Default for UiSelectionState {
             ai_settings_file: std::sync::OnceLock::new(),
             #[cfg(not(target_arch = "wasm32"))]
             prompts: PromptGate::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            local_api_keys: Default::default(),
             zotero_local_api_enabled: AtomicBool::new(true),
             #[cfg(not(target_arch = "wasm32"))]
             activity: Arc::default(),
@@ -1220,15 +1224,12 @@ impl UiSelectionState {
         self.ai_settings_file.set(file).expect("set before the first request");
     }
 
-    /// Polls for a pending executable/script open confirmation prompt from the local API.
-    /// Calling this marks the Zinc GUI as alive to confirm program-open requests.
-    pub fn poll_pending_program_open(&self) -> Option<PendingProgramOpen> {
+    /// The question that waits for the person, for the window to show. Calling this tells the
+    /// servers that there is a window.
+    pub fn poll_pending_prompt(&self) -> Option<PendingPrompt> {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            match self.prompts.poll() {
-                Some(PendingPrompt::ProgramOpen(prompt)) => Some(prompt),
-                _ => None,
-            }
+            self.prompts.poll()
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -1236,17 +1237,23 @@ impl UiSelectionState {
         }
     }
 
-    /// Resolves a pending executable/script open confirmation prompt (`true` = open, `false` = cancel).
-    pub fn resolve_pending_program_open(&self, id: &str, approved: bool) -> bool {
+    /// Answers the question `id`. `false` when it no longer waits.
+    pub fn answer_pending_prompt(&self, id: &str, answer: PromptAnswer) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.prompts.resolve(id, approved)
+            self.prompts.resolve(id, answer)
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (id, approved);
+            let _ = (id, answer);
             false
         }
+    }
+
+    /// The keys with which other programs change the library over Zotero's local API.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn local_api_keys(&self) -> &zn_engine_ctl::local_api_keys::LocalApiKeys {
+        &self.local_api_keys
     }
 
     /// Asks the running Zinc desktop UI to confirm opening an executable or script attachment.
@@ -1266,45 +1273,17 @@ impl UiSelectionState {
                     path: path.to_owned(),
                 })
             }) {
-                PromptOutcome::Approved => ProgramOpenDecision::Approved,
+                PromptOutcome::Approved { .. } => ProgramOpenDecision::Approved,
                 PromptOutcome::Denied => ProgramOpenDecision::Denied,
                 PromptOutcome::TimedOut | PromptOutcome::Busy => ProgramOpenDecision::TimedOut,
                 PromptOutcome::NoUiAttached => ProgramOpenDecision::NoUiAttached,
-                PromptOutcome::CoolingDown => ProgramOpenDecision::CoolingDown,
+                PromptOutcome::CoolingDown(_) => ProgramOpenDecision::CoolingDown,
             }
         }
         #[cfg(target_arch = "wasm32")]
         {
             let _ = (attachment_key, title, path);
             ProgramOpenDecision::NoUiAttached
-        }
-    }
-
-    /// Polls for a pending one-time client pairing prompt from `POST /api/auth/pair`.
-    pub fn poll_pending_client_pairing(&self) -> Option<PendingClientPairing> {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            match self.prompts.poll() {
-                Some(PendingPrompt::ClientPairing(prompt)) => Some(prompt),
-                _ => None,
-            }
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            None
-        }
-    }
-
-    /// Resolves a pending one-time client pairing prompt (`true` = issue token, `false` = decline).
-    pub fn resolve_pending_client_pairing(&self, id: &str, approved: bool) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.prompts.resolve(id, approved)
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = (id, approved);
-            false
         }
     }
 
@@ -1323,12 +1302,12 @@ impl UiSelectionState {
                     origin: origin.map(str::to_owned),
                 })
             }) {
-                PromptOutcome::Approved => ClientPairingDecision::Approved(self.access_token()),
+                PromptOutcome::Approved { .. } => ClientPairingDecision::Approved(self.access_token()),
                 PromptOutcome::Denied => ClientPairingDecision::Denied,
                 PromptOutcome::TimedOut => ClientPairingDecision::TimedOut,
                 PromptOutcome::NoUiAttached => ClientPairingDecision::NoUiAttached,
                 PromptOutcome::Busy => ClientPairingDecision::Busy,
-                PromptOutcome::CoolingDown => ClientPairingDecision::CoolingDown,
+                PromptOutcome::CoolingDown(_) => ClientPairingDecision::CoolingDown,
             }
         }
         #[cfg(target_arch = "wasm32")]
@@ -1546,7 +1525,7 @@ impl UiSelectionState {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn begin_self_write(&self) -> Option<crate::DbSelfWriteGuard> {
+    pub(crate) fn begin_self_write(&self) -> Option<crate::DbSelfWriteGuard> {
         let state = self.self_writes.lock().unwrap_or_else(|e| e.into_inner());
         state.as_ref().map(crate::DbSelfWriteState::begin)
     }
@@ -1974,24 +1953,14 @@ impl ConnectorServerHandle {
         self.ui_selection.access_token()
     }
 
-    /// Polls for a pending in-app confirmation before opening an executable or script attachment.
-    pub fn poll_pending_program_open(&self) -> Option<PendingProgramOpen> {
-        self.ui_selection.poll_pending_program_open()
+    /// See [`UiSelectionState::poll_pending_prompt`].
+    pub fn poll_pending_prompt(&self) -> Option<PendingPrompt> {
+        self.ui_selection.poll_pending_prompt()
     }
 
-    /// Resolves a pending in-app confirmation before opening an executable or script attachment.
-    pub fn resolve_pending_program_open(&self, id: &str, approved: bool) -> bool {
-        self.ui_selection.resolve_pending_program_open(id, approved)
-    }
-
-    /// Polls for a pending one-time client pairing prompt (`POST /api/auth/pair`).
-    pub fn poll_pending_client_pairing(&self) -> Option<PendingClientPairing> {
-        self.ui_selection.poll_pending_client_pairing()
-    }
-
-    /// Resolves a pending one-time client pairing prompt (`POST /api/auth/pair`).
-    pub fn resolve_pending_client_pairing(&self, id: &str, approved: bool) -> bool {
-        self.ui_selection.resolve_pending_client_pairing(id, approved)
+    /// See [`UiSelectionState::answer_pending_prompt`].
+    pub fn answer_pending_prompt(&self, id: &str, answer: PromptAnswer) -> bool {
+        self.ui_selection.answer_pending_prompt(id, answer)
     }
 
     /// Registers or clears the plugin MCP bridge served on this server's `/mcp` endpoint.
@@ -2153,20 +2122,14 @@ impl ConnectorServerHandle {
         self.ui_selection.access_token()
     }
 
-    pub fn poll_pending_program_open(&self) -> Option<PendingProgramOpen> {
-        self.ui_selection.poll_pending_program_open()
+    /// See [`UiSelectionState::poll_pending_prompt`].
+    pub fn poll_pending_prompt(&self) -> Option<PendingPrompt> {
+        self.ui_selection.poll_pending_prompt()
     }
 
-    pub fn resolve_pending_program_open(&self, id: &str, approved: bool) -> bool {
-        self.ui_selection.resolve_pending_program_open(id, approved)
-    }
-
-    pub fn poll_pending_client_pairing(&self) -> Option<PendingClientPairing> {
-        self.ui_selection.poll_pending_client_pairing()
-    }
-
-    pub fn resolve_pending_client_pairing(&self, id: &str, approved: bool) -> bool {
-        self.ui_selection.resolve_pending_client_pairing(id, approved)
+    /// See [`UiSelectionState::answer_pending_prompt`].
+    pub fn answer_pending_prompt(&self, id: &str, answer: PromptAnswer) -> bool {
+        self.ui_selection.answer_pending_prompt(id, answer)
     }
 
     pub fn set_plugin_mcp_bridge(&self, bridge: Option<Arc<dyn PluginMcpBridge>>) {
@@ -2274,27 +2237,19 @@ impl crate::ServicesManager {
         self.ui_selection.access_token()
     }
 
-    /// Polls for a pending executable/script open confirmation prompt from the local API.
-    pub fn poll_pending_program_open(&self) -> Option<PendingProgramOpen> {
-        self.ui_selection.poll_pending_program_open()
+    /// See [`UiSelectionState::poll_pending_prompt`].
+    pub fn poll_pending_prompt(&self) -> Option<PendingPrompt> {
+        self.ui_selection.poll_pending_prompt()
     }
 
-    /// Resolves a pending executable/script open confirmation prompt (`true` = open, `false` = cancel).
-    pub fn resolve_pending_program_open(&self, id: &str, approved: bool) -> bool {
-        self.ui_selection.resolve_pending_program_open(id, approved)
-    }
-
-    /// Polls for a pending one-time client pairing prompt from `POST /api/auth/pair`.
-    pub fn poll_pending_client_pairing(&self) -> Option<PendingClientPairing> {
-        self.ui_selection.poll_pending_client_pairing()
-    }
-
-    /// Resolves a pending one-time client pairing prompt (`true` = issue token, `false` = decline).
-    pub fn resolve_pending_client_pairing(&self, id: &str, approved: bool) -> bool {
-        self.ui_selection.resolve_pending_client_pairing(id, approved)
+    /// See [`UiSelectionState::answer_pending_prompt`].
+    pub fn answer_pending_prompt(&self, id: &str, answer: PromptAnswer) -> bool {
+        self.ui_selection.answer_pending_prompt(id, answer)
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+mod library_changes;
 #[cfg(not(target_arch = "wasm32"))]
 mod prompts;
 #[cfg(not(target_arch = "wasm32"))]
@@ -2432,6 +2387,20 @@ struct ServerShared {
     mcp_ref_update_busy: AtomicBool,
 }
 
+impl ServerShared {
+    /// The library's `Zotero-Server-ID`. Waits for the writer only the first time, to make one.
+    fn server_id(&self) -> CoreResult<String> {
+        if let Some(reader) = &self.selection_reader
+            && let Some(id) = crate::api_routes::zotero_local_api::saved_server_id(
+                &*lock_ignoring_poison(reader),
+            )?
+        {
+            return Ok(id);
+        }
+        crate::api_routes::zotero_local_api::server_id(&*lock_ignoring_poison(&self.writer), &self.ui_selection)
+    }
+}
+
 /// A request on its way to a worker, checked and with its body.
 struct Job {
     lane: Lane,
@@ -2521,6 +2490,19 @@ impl Front {
                 ref_upd_call,
                 self.shared.ref_updates.as_ref(),
             );
+        }
+        // Questions to the person wait on the connection's own thread, never in a lane.
+        if api.path == super::library_changes::AUTHORIZE_PATH {
+            let server_id = self.shared.server_id();
+            let res = super::library_changes::authorize(&self.shared.ui_selection, &api, server_id);
+            return http_response(&api, res);
+        }
+        if api.path == zn_engine_ctl::assistant_command::ASK_PATH {
+            let res = super::library_changes::allow_command(&self.shared.ui_selection, &api);
+            return http_response(&api, res);
+        }
+        if let Some(refused) = super::library_changes::ask_before(&self.shared.ui_selection, &api) {
+            return http_response(&api, refused);
         }
         let lane = classify_lane(&api.method, &api.path);
         let queue = match lane {
@@ -3276,16 +3258,17 @@ fn route_request(
                     .unwrap_or_default();
                 let answer = (
                     body.get("id").and_then(Value::as_str),
-                    body.get("approved").and_then(Value::as_bool),
+                    body.get("answer")
+                        .and_then(|answer| PromptAnswer::deserialize(answer).ok()),
                 );
                 match answer {
-                    (Some(id), Some(approved)) if ui_selection.prompts.resolve(id, approved) => {
+                    (Some(id), Some(answer)) if ui_selection.prompts.resolve(id, answer) => {
                         json_resp(200, &json!({ "ok": true }))
                     }
                     (Some(_), Some(_)) => {
                         json_resp(409, &json!({ "error": "this question is no longer open" }))
                     }
-                    _ => json_resp(400, &json!({ "error": "id and approved are required" })),
+                    _ => json_resp(400, &json!({ "error": "id and answer are required" })),
                 }
             }
             _ => json_resp(405, &json!({ "error": "method not allowed" })),
@@ -3313,14 +3296,7 @@ fn route_request(
             .as_deref()
             .and_then(|b| serde_json::from_slice::<Value>(b).ok())
             .and_then(|v| v.get("client").and_then(Value::as_str).map(str::to_owned))
-            .map(|raw| {
-                raw.chars()
-                    .filter(|c| !c.is_control())
-                    .take(80)
-                    .collect::<String>()
-                    .trim()
-                    .to_owned()
-            })
+            .map(|raw| zn_engine_ctl::clean_claim(&raw, 80))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Local client".to_owned());
         return match ui_selection.request_client_pairing(&client_name, origin) {
@@ -8851,7 +8827,7 @@ mod worker_pool_tests {
                 assert_eq!(pairing.origin.as_deref(), Some("chrome-extension://testext"));
 
                 // A program with the access token can neither read nor answer the question.
-                let answer = json!({ "id": prompt.id(), "approved": true }).to_string();
+                let answer = json!({ "id": prompt.id(), "answer": "allow" }).to_string();
                 for guess in ["", token.as_str()] {
                     let refused = agent
                         .post(&format!("{base}/api/internal/prompt"))
@@ -8919,14 +8895,14 @@ mod worker_pool_tests {
 
         // With UI polling: declining returns 403 and no token.
         let ui = Arc::clone(server.ui_selection());
-        assert!(ui.poll_pending_client_pairing().is_none());
+        assert!(ui.poll_pending_prompt().is_none());
         let ui_deny = Arc::clone(&ui);
         let deny_t = std::thread::spawn(move || {
             for _ in 0..200 {
-                if let Some(p) = ui_deny.poll_pending_client_pairing() {
+                if let Some(PendingPrompt::ClientPairing(p)) = ui_deny.poll_pending_prompt() {
                     assert_eq!(p.client_name, "Zinc Browser Extension");
                     assert_eq!(p.origin.as_deref(), Some("chrome-extension://testext"));
-                    assert!(ui_deny.resolve_pending_client_pairing(&p.id, false));
+                    assert!(ui_deny.answer_pending_prompt(&p.id, PromptAnswer::Refuse));
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -8946,8 +8922,8 @@ mod worker_pool_tests {
         let ui_allow = Arc::clone(&ui);
         let allow_t = std::thread::spawn(move || {
             for _ in 0..200 {
-                if let Some(p) = ui_allow.poll_pending_client_pairing() {
-                    assert!(ui_allow.resolve_pending_client_pairing(&p.id, true));
+                if let Some(p) = ui_allow.poll_pending_prompt() {
+                    assert!(ui_allow.answer_pending_prompt(p.id(), PromptAnswer::Allow));
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(10));

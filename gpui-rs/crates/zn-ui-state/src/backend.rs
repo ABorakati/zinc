@@ -642,6 +642,11 @@ pub struct AppState {
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)]
     pub ai_skill_test_place: Option<zn_engine_ctl::ai_skill::SkillPlace>,
+    /// Programs that may change the library over Zotero's local API without asking again.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub local_api_programs: Vec<zn_engine_ctl::local_api_keys::AllowedProgram>,
+    #[cfg(not(target_arch = "wasm32"))]
+    local_api_programs_revision: Option<u64>,
     /// Active startup reminder banner when Word add-in and/or Browser connector is not installed.
     pub connector_setup_notice: Option<zn_engine_ctl::integrations::ConnectorSetupNotice>,
     /// Set when a word processor requests an interactive dialog so the desktop window raises itself.
@@ -1880,6 +1885,10 @@ impl AppState {
             ai_skill: AiSkill::default(),
             #[cfg(not(target_arch = "wasm32"))]
             ai_skill_test_place: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            local_api_programs: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            local_api_programs_revision: None,
             connector_setup_notice: None,
             duplicate_groups: Vec::new(),
             duplicates_loading: false,
@@ -5885,27 +5894,64 @@ impl AppState {
         self.services.access_token()
     }
 
-    /// Approve or deny a pending request to open an executable/script attachment from the local API.
-    pub fn resolve_program_open(&mut self, id: &str, approved: bool, cx: &mut Context<Self>) {
-        self.services.resolve_pending_program_open(id, approved);
-        if matches!(
-            &self.open_dialog,
-            Some(ActiveDialog::ConfirmProgramOpen(cur)) if cur.id == id
-        ) {
+    /// Answer the question of a program that waits as `id`.
+    pub fn answer_question(
+        &mut self,
+        id: &str,
+        answer: zn_engine_ctl::PromptAnswer,
+        cx: &mut Context<Self>,
+    ) {
+        self.services.answer_pending_prompt(id, answer);
+        if matches!(&self.open_dialog, Some(ActiveDialog::Question(open)) if open.id() == id) {
             self.open_dialog = None;
         }
         cx.notify();
     }
 
-    /// Approve or deny a pending local-client / browser-extension pairing request.
-    pub fn resolve_client_pairing(&mut self, id: &str, approved: bool, cx: &mut Context<Self>) {
-        self.services.resolve_pending_client_pairing(id, approved);
-        if matches!(
-            &self.open_dialog,
-            Some(ActiveDialog::ConfirmClientPairing(cur)) if cur.id == id
-        ) {
-            self.open_dialog = None;
+    /// Show the question of a program that waits, unless another dialog is open, and take it away
+    /// when nobody answered in time. Returns whether something changed.
+    fn poll_question(&mut self) -> bool {
+        let waiting = self.services.poll_pending_prompt();
+        match (&self.open_dialog, waiting) {
+            (Some(ActiveDialog::Question(open)), Some(waiting)) if open.id() == waiting.id() => false,
+            (None | Some(ActiveDialog::Question(_)), Some(waiting)) => {
+                self.open_dialog = Some(ActiveDialog::Question(waiting));
+                self.pending_window_activate = true;
+                true
+            }
+            (Some(ActiveDialog::Question(_)), None) => {
+                self.open_dialog = None;
+                true
+            }
+            _ => false,
         }
+    }
+
+    /// Read the programs that may change the library again after one was added or removed.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn poll_local_api_programs(&mut self) -> bool {
+        let keys = self.services.local_api_keys();
+        let revision = keys.revision();
+        if self.local_api_programs_revision == Some(revision) {
+            return false;
+        }
+        self.local_api_programs_revision = Some(revision);
+        self.local_api_programs = keys.programs();
+        true
+    }
+
+    /// Take the permission to change the library from a program.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn remove_local_api_program(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Err(err) = self.services.local_api_keys().remove(id) {
+            self.toast(
+                "Could not remove the program",
+                Some(format!("{err:#}")),
+                ToastKind::Error,
+                cx,
+            );
+        }
+        self.poll_local_api_programs();
         cx.notify();
     }
 
@@ -6318,27 +6364,10 @@ impl AppState {
             &self.open_dialog,
             Some(ActiveDialog::IntegrationDialog(d)) if d.kind == UNIVERSAL_CITE_DIALOG_KIND
         );
-        if let Some(pending_open) = self.services.poll_pending_program_open() {
-            let already_showing = matches!(
-                &self.open_dialog,
-                Some(ActiveDialog::ConfirmProgramOpen(cur)) if cur.id == pending_open.id
-            );
-            if !already_showing && self.open_dialog.is_none() {
-                self.open_dialog = Some(ActiveDialog::ConfirmProgramOpen(pending_open));
-                self.pending_window_activate = true;
-                should_notify = true;
-            }
-        }
-        if let Some(pending_pair) = self.services.poll_pending_client_pairing() {
-            let already_showing = matches!(
-                &self.open_dialog,
-                Some(ActiveDialog::ConfirmClientPairing(cur)) if cur.id == pending_pair.id
-            );
-            if !already_showing && self.open_dialog.is_none() {
-                self.open_dialog = Some(ActiveDialog::ConfirmClientPairing(pending_pair));
-                self.pending_window_activate = true;
-                should_notify = true;
-            }
+        should_notify |= self.poll_question();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            should_notify |= self.poll_local_api_programs();
         }
         if let Some(pending_dlg) = self.services.poll_pending_integration_dialog() {
             self.services_rt.remote_daemon_dialog_id = None;

@@ -658,6 +658,12 @@ impl ServicesManager {
         api_routes::integration::set_dialog_wake(&self.ui_selection, wake);
     }
 
+    /// The keys with which other programs change the library over Zotero's local API.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn local_api_keys(&self) -> &zn_engine_ctl::local_api_keys::LocalApiKeys {
+        self.ui_selection.local_api_keys()
+    }
+
     /// Opens a window for a question only the person may answer: a program asking for access, or
     /// for opening a file that can run code (headless engine only).
     #[cfg(not(target_arch = "wasm32"))]

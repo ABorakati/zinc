@@ -5,6 +5,7 @@ pub mod export_full_dialog;
 mod advanced_search;
 pub mod first_run;
 pub mod overlays;
+pub mod question;
 pub mod sidebar;
 pub mod top_bar;
 

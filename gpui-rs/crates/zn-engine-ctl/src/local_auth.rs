@@ -9,7 +9,8 @@
 //!
 //! Zotero-compatible routes (`/connector/*`, `/better-bibtex/*`, `/api/users/*`, `/api/groups*`)
 //! stay accessible without the Zinc token so upstream Zotero connectors and word-processor
-//! plugins keep working.
+//! plugins keep working. A program that changes the library over `/api/users` or `/api/groups`
+//! needs a key that the person gave it (`local_api_keys`).
 
 use std::path::PathBuf;
 
@@ -109,11 +110,14 @@ pub fn extract_request_token(req: &ApiRequest) -> Option<&str> {
     None
 }
 
-fn is_zotero_local_api_path(path: &str) -> bool {
+/// Whether `path` belongs to Zotero's local API. Its writes need a key from `local_api_keys`,
+/// not this token.
+pub fn is_zotero_local_api_path(path: &str) -> bool {
     path == "/api/users"
         || path.starts_with("/api/users/")
         || path == "/api/groups"
         || path.starts_with("/api/groups/")
+        || path == "/api/local/authorize"
 }
 
 /// Is `path` (with or without a query) the address of Zinc's tools for AI apps?
@@ -129,7 +133,8 @@ pub fn is_mcp_path(path: &str) -> bool {
 /// - `/api/browser/db` (all methods — dumps the full SQLite library)
 /// - `/zotero-next/integration/*` (internal dialog queue & dialog secrets)
 /// - Every write (`POST`, `PUT`, `PATCH`, `DELETE`) under `/api/*`, except:
-///   - Zotero 10 Local Web API v3 (`/api/users/*`, `/api/groups*`)
+///   - Zotero 10 Local Web API v3 (`/api/users/*`, `/api/groups*`, `/api/local/authorize`), whose
+///     writes need a key of their own
 ///   - In-app confirmed pairing (`/api/auth/pair`)
 ///
 /// Unprotected routes (kept compatible with Zotero connectors, word-processor plugins, CORS
@@ -341,7 +346,8 @@ mod native {
         Ok(())
     }
 
-    fn write_owner_only_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    /// Replaces `path` in one step with a file that only this user can read.
+    pub(crate) fn write_owner_only_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
         static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
         let parent = path
             .parent()
@@ -516,6 +522,8 @@ mod native {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use native::write_owner_only_atomic;
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{
     generate_token, load_or_create_token, load_or_create_token_at, load_token,

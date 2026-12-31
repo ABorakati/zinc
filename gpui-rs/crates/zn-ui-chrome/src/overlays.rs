@@ -150,6 +150,7 @@ pub struct OverlayHostView {
     pending_import_format: Option<String>,
     #[cfg(target_arch = "wasm32")]
     export_format: String,
+    question: Option<(String, Entity<crate::question::QuestionView>)>,
     #[cfg(not(target_arch = "wasm32"))]
     export_dialog: Option<(String, Entity<ExportFullDialog>)>,
     doc_scanner_dialog: Option<Entity<crate::doc_scanner_dialog::DocumentScannerDialog>>,
@@ -621,6 +622,7 @@ impl OverlayHostView {
             pending_import_format: None,
             #[cfg(target_arch = "wasm32")]
             export_format: "bibtex".into(),
+            question: None,
             #[cfg(not(target_arch = "wasm32"))]
             export_dialog: None,
             doc_scanner_dialog: None,
@@ -710,12 +712,8 @@ impl OverlayHostView {
                 st.answer_integration_dialog(&pending.id, &pending.secret, None, cx);
                 return;
             }
-            if let Some(ActiveDialog::ConfirmProgramOpen(pending)) = st.open_dialog.clone() {
-                st.resolve_program_open(&pending.id, false, cx);
-                return;
-            }
-            if let Some(ActiveDialog::ConfirmClientPairing(pending)) = st.open_dialog.clone() {
-                st.resolve_client_pairing(&pending.id, false, cx);
+            if let Some(ActiveDialog::Question(prompt)) = st.open_dialog.clone() {
+                st.answer_question(prompt.id(), zn_engine_ctl::PromptAnswer::Refuse, cx);
                 return;
             }
             if matches!(st.open_dialog, Some(ActiveDialog::ReferenceUpdates)) {
@@ -1304,6 +1302,13 @@ impl OverlayHostView {
         if !self.has_open_dialog(cx) {
             return false;
         }
+        if matches!(self.state.read(cx).open_dialog, Some(ActiveDialog::Question(_)))
+            && let Some((_, question)) = &self.question
+            && question.update(cx, |question, cx| question.typed(ks, cx))
+        {
+            window.focus(&self.dialog_focus_handle, cx);
+            return true;
+        }
         if let Some(reverse) = is_tab_key(ks) {
             trap_focus_in_container(&self.dialog_focus_handle, reverse, window, cx);
             return true;
@@ -1402,9 +1407,7 @@ impl OverlayHostView {
             }
             // A program asked, so this can appear while the person is typing: only the button
             // approves.
-            Some(ActiveDialog::ConfirmProgramOpen(_) | ActiveDialog::ConfirmClientPairing(_)) => {
-                true
-            }
+            Some(ActiveDialog::Question(_)) => true,
             // To be read, not to be skipped with Enter.
             Some(ActiveDialog::ConfirmFirstSync(_)) => true,
             Some(ActiveDialog::ConfirmDeleteTag { tag }) => {
@@ -2323,7 +2326,7 @@ impl OverlayHostView {
             | ActiveDialog::ExportLibrary { .. }
             | ActiveDialog::CollectionStylePicker { .. } => 480.,
             ActiveDialog::ZoteroSignIn | ActiveDialog::SyncStatus => 490.,
-            ActiveDialog::AddItems(_) => 460.,
+            ActiveDialog::AddItems(_) | ActiveDialog::Question(_) => 460.,
             ActiveDialog::ShortcutHelp
             | ActiveDialog::DiagnosticReport
             | ActiveDialog::FirstRun
@@ -2449,62 +2452,8 @@ impl OverlayHostView {
                 )
                 .into_any_element()
             }
-            ActiveDialog::ConfirmProgramOpen(pending) => {
-                let id = pending.id.clone();
-                let title = if pending.title.trim().is_empty() {
-                    pending.attachment_key.clone()
-                } else {
-                    pending.title.clone()
-                };
-                let body = format!(
-                    "\"{title}\" ({}) can run code on your computer. Only open files you trust.",
-                    pending.path
-                );
-                self.render_confirm_dialog(
-                    "Open program or script?",
-                    body,
-                    "Open anyway",
-                    theme,
-                    cx.listener(move |this, _, _, cx| {
-                        let req_id = id.clone();
-                        this.state.update(cx, |st, cx| {
-                            st.resolve_program_open(&req_id, true, cx);
-                        });
-                    }),
-                    cx,
-                )
-                .into_any_element()
-            }
-            ActiveDialog::ConfirmClientPairing(pending) => {
-                let id = pending.id.clone();
-                let client = if pending.client_name.trim().is_empty() {
-                    "A local application".to_owned()
-                } else {
-                    pending.client_name.clone()
-                };
-                let origin_note = pending
-                    .origin
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|o| format!(" ({o})"))
-                    .unwrap_or_default();
-                let body = format!(
-                    "{client}{origin_note} is asking for access to your Zinc library and local tools. Only allow clients you started yourself."
-                );
-                self.render_confirm_dialog(
-                    "Allow access to Zinc?",
-                    body,
-                    "Allow access",
-                    theme,
-                    cx.listener(move |this, _, _, cx| {
-                        let req_id = id.clone();
-                        this.state.update(cx, |st, cx| {
-                            st.resolve_client_pairing(&req_id, true, cx);
-                        });
-                    }),
-                    cx,
-                )
-                .into_any_element()
+            ActiveDialog::Question(prompt) => {
+                crate::question::show(&mut self.question, &self.state, prompt, cx)
             }
             ActiveDialog::ConfirmDeleteTag { tag } => {
                 let tag_name = tag.clone();
@@ -7527,14 +7476,9 @@ fn dialog_a11y_role_and_label(dialog: &ActiveDialog) -> (Role, String) {
             Role::AlertDialog,
             format!("Delete saved search \"{name}\"?"),
         ),
-        ActiveDialog::ConfirmProgramOpen(_) => (
-            Role::AlertDialog,
-            "Open program or script?".to_owned(),
-        ),
-        ActiveDialog::ConfirmClientPairing(_) => (
-            Role::AlertDialog,
-            "Allow access to Zinc?".to_owned(),
-        ),
+        ActiveDialog::Question(prompt) => {
+            (Role::AlertDialog, crate::question::title(prompt).to_owned())
+        }
         ActiveDialog::ConfirmDeleteTag { tag } => {
             (Role::AlertDialog, format!("Delete tag \"{tag}\"?"))
         }
@@ -8357,8 +8301,7 @@ fn dialog_identity_tag(dialog: &ActiveDialog) -> String {
         }
         ActiveDialog::ConfirmDeleteTag { tag } => format!("del-tag:{tag}"),
         ActiveDialog::ConfirmDeleteSavedSearch { key, .. } => format!("del-search:{key}"),
-        ActiveDialog::ConfirmProgramOpen(p) => format!("program-open:{}", p.id),
-        ActiveDialog::ConfirmClientPairing(p) => format!("client-pair:{}", p.id),
+        ActiveDialog::Question(prompt) => format!("question:{}", prompt.id()),
         ActiveDialog::TrashConfirm(action) => format!("trash-confirm:{}", action.identity()),
         ActiveDialog::AddItems(add) => format!("add-items:{}", add.prompt.identity()),
         ActiveDialog::CustomizeCards => "customize-cards".into(),
@@ -9371,12 +9314,13 @@ mod tests {
 
         // A program asks for access while the person types: Enter must not say yes.
         state.update(vcx, |st, cx| {
-            st.open_dialog = Some(ActiveDialog::ConfirmClientPairing(
-                zn_engine_ctl::PendingClientPairing {
+            st.open_dialog = Some(ActiveDialog::Question(
+                zn_engine_ctl::PendingPrompt::LibraryChange(zn_engine_ctl::PendingLibraryChange {
                     id: "prompt-1".to_owned(),
-                    client_name: "Tool".to_owned(),
+                    program: "Tool".to_owned(),
                     origin: None,
-                },
+                    changes: Vec::new(),
+                }),
             ));
             cx.notify();
         });

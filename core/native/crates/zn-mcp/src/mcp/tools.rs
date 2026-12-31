@@ -684,7 +684,13 @@ pub struct McpOptions<'a> {
     pub use_global_plugin_tools: bool,
     /// Timeout in milliseconds for plugin tool calls (used by hosts that enforce async timeouts).
     pub call_timeout_ms: Option<u64>,
+    /// Asked before each tool runs, with its name and arguments. An error is the caller's answer,
+    /// and the tool does not run.
+    pub may_call: Option<&'a MayCall<'a>>,
 }
+
+/// See [`McpOptions::may_call`].
+pub type MayCall<'a> = dyn Fn(&dyn SqlBackend, &str, &Value) -> Result<(), String> + 'a;
 
 impl<'a> McpOptions<'a> {
     pub fn with_global_plugins() -> Self {
@@ -1446,6 +1452,11 @@ pub fn call_any_tool(
     args: &Value,
     opts: &McpOptions<'_>,
 ) -> ToolResult {
+    if let Some(may_call) = opts.may_call
+        && let Err(why) = may_call(db, name, args)
+    {
+        return ToolResult::fail(why);
+    }
     if BUILTIN_TOOL_NAMES.contains(&name) {
         return call_builtin_tool(db, name, args, opts);
     }

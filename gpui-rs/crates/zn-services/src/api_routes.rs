@@ -70,7 +70,11 @@ pub(crate) fn handle(ctx: &RouteCtx<'_>, req: &ApiRequest) -> Option<ApiResponse
     if tail.starts_with("sync/") || tail.starts_with("websync/") {
         return sync::handle(ctx, req);
     }
-    if tail.starts_with("users/") || tail == "groups" || tail.starts_with("groups/") {
+    if tail.is_empty()
+        || tail.starts_with("users/")
+        || tail == "groups"
+        || tail.starts_with("groups/")
+    {
         return zotero_local_api::handle(ctx, req, ctx.ui_selection.zotero_local_api_enabled());
     }
     library::handle(ctx, req)

@@ -4,6 +4,9 @@
 //! Raycast/Alfred, Pandoc/LaTeX scripts, third-party Zotero MCP servers) talking to Zinc's local
 //! HTTP server on port 23119 using Zotero Web API v3 envelopes, headers, filtering, pagination,
 //! export formats, and guarded write endpoints (items, collections, tags, synced settings).
+//!
+//! As in Zotero 10, reading is open and every write needs `Zotero-Server-ID` and a key that the
+//! person gave the program (`connector_server/library_changes.rs`, `zn_engine_ctl::local_api_keys`).
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -41,8 +44,11 @@ use zn_search::searches::types::SavedSearch;
 use zn_zport::bbt_rpc::export_better_format;
 
 use super::RouteCtx;
+use crate::connector_server::UiSelectionState;
 
 const ZOTERO_API_VERSION: &str = "3";
+/// Says only that this is the local API, and which one.
+const ROOT_PATH: &str = "/api/";
 const ZOTERO_CLIENT_VERSION: &str = "10.0.0";
 const ZINC_CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_CLIENT_VERSION_LEN: usize = 64;
@@ -55,20 +61,27 @@ const ANY_SKIP: &str = "('key', 'itemType', 'parentItem', 'dateAdded', 'dateModi
 
 /// Dispatches Zotero Local Web API v3 requests (`/api/users/...` and `/api/groups...`).
 ///
-/// Returns `None` for any path outside `/api/users/...` and `/api/groups` / `/api/groups/...`.
+/// Returns `None` for any path outside `/api/`, `/api/users/...` and `/api/groups` / `/api/groups/...`.
 pub(crate) fn handle(ctx: &RouteCtx<'_>, req: &ApiRequest, enabled: bool) -> Option<ApiResponse> {
     if !matches_local_api_path(&req.path) {
         return None;
     }
+    let server_id = match server_id(ctx.db, ctx.ui_selection) {
+        Ok(id) => id,
+        Err(err) => return Some(core_err_resp(&err, None)),
+    };
+    Some(with_server_id(answer(ctx, req, enabled, &server_id), &server_id))
+}
 
+fn answer(ctx: &RouteCtx<'_>, req: &ApiRequest, enabled: bool, server_id: &str) -> ApiResponse {
     if !enabled {
         let res = text_response(403, "text/plain; charset=utf-8", "Local API is not enabled");
-        return Some(with_zotero_headers(res, None, Some(0)));
+        return with_zotero_headers(res, None, Some(0));
     }
 
     let method = req.method.to_ascii_uppercase();
     if let Some(rejection) = guard_request(req, &method) {
-        return Some(with_zotero_headers(rejection, None, Some(0)));
+        return with_zotero_headers(rejection, None, Some(0));
     }
 
     if !matches!(
@@ -76,20 +89,129 @@ pub(crate) fn handle(ctx: &RouteCtx<'_>, req: &ApiRequest, enabled: bool) -> Opt
         "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE"
     ) {
         let res = json_response(405, &json!({ "error": "Method not allowed" }));
-        return Some(with_zotero_headers(res, None, Some(0)));
+        return with_zotero_headers(res, None, Some(0));
     }
 
     let effective_req = split_raw_query(req);
-    let mut res = dispatch(ctx, effective_req.as_ref(), &method);
+    if let Some(refused) = refuse_server_id(req, server_id)
+        .or_else(|| refuse_api_version(effective_req.as_ref()))
+    {
+        return refused;
+    }
+    let mut res = if effective_req.path == ROOT_PATH {
+        text_response(200, "text/plain", "Nothing to see here.")
+    } else {
+        dispatch(ctx, effective_req.as_ref(), &method)
+    };
     if method == "HEAD" {
         res.body.clear();
     }
-    Some(res)
+    res
+}
+
+/// Name of the server ID in the library's `meta` table. As in Zotero it belongs to the library,
+/// so another library, or a new one, is another server for a program that remembers versions.
+const SERVER_ID_META: &str = "zotero_local_api_server_id";
+/// As in Zotero.
+const SERVER_ID_CHARS: usize = 12;
+
+pub(crate) fn saved_server_id(db: &dyn SqlBackend) -> CoreResult<Option<String>> {
+    let rows = db.query_rows(
+        "SELECT value FROM meta WHERE name = ?",
+        &[SqlValue::Text(SERVER_ID_META.to_owned())],
+    )?;
+    Ok(rows.first().and_then(|row| row.get_str("value")).map(str::to_owned))
+}
+
+/// The ID of this library for `Zotero-Server-ID`, made the first time it is needed.
+pub(crate) fn server_id(db: &dyn SqlBackend, ui: &UiSelectionState) -> CoreResult<String> {
+    if let Some(id) = saved_server_id(db)? {
+        return Ok(id);
+    }
+    let mut id = zn_engine_ctl::local_auth::generate_token()
+        .map_err(|err| CoreError::http(500, err.to_string()))?;
+    id.truncate(SERVER_ID_CHARS);
+    // Not a change of the library that the window has to know about.
+    let _self_write = ui.begin_self_write();
+    // The servers of the other ports may do the same at this moment. The first one counts.
+    db.execute(
+        "INSERT INTO meta(name, value) VALUES(?, ?) ON CONFLICT(name) DO NOTHING",
+        &[SqlValue::Text(SERVER_ID_META.to_owned()), SqlValue::Text(id.clone())],
+    )?;
+    Ok(saved_server_id(db)?.unwrap_or(id))
+}
+
+/// The headers of every answer of Zotero's local API.
+pub(crate) fn with_server_id(mut res: ApiResponse, server_id: &str) -> ApiResponse {
+    if !res.headers.contains_key("Zotero-API-Version") {
+        res = with_zotero_headers(res, None, None);
+    }
+    res.headers.insert("Zotero-Server-ID".to_owned(), server_id.to_owned());
+    res
+}
+
+/// A program that names a server must mean this one, and one that writes must name it.
+pub(crate) fn refuse_server_id(req: &ApiRequest, server_id: &str) -> Option<ApiResponse> {
+    let refuse = |status, message: &str| Some(text_response(status, "text/plain", message));
+    match header(req, "zotero-server-id").filter(|id| !id.is_empty()) {
+        Some(id) if id == server_id => None,
+        Some(_) => refuse(412, "Zotero-Server-ID does not match this server"),
+        None if is_write_method(&req.method) => refuse(428, "Zotero-Server-ID not provided"),
+        None => None,
+    }
+}
+
+fn is_write_method(method: &str) -> bool {
+    ["POST", "PUT", "PATCH", "DELETE"]
+        .iter()
+        .any(|write| method.eq_ignore_ascii_case(write))
+}
+
+/// `None` when the request has a key that allows a change, which uses up a key for one change.
+/// The key can come in the places where Zotero looks for it, in the same order.
+fn refuse_key(ctx: &RouteCtx<'_>, req: &ApiRequest) -> Option<ApiResponse> {
+    let bearer = || {
+        let (scheme, key) = header(req, "authorization")?.trim().split_once(char::is_whitespace)?;
+        scheme.eq_ignore_ascii_case("bearer").then(|| key.trim())
+    };
+    let key = header(req, "zotero-api-key")
+        .filter(|key| !key.is_empty())
+        .or_else(|| req.query.get("key").map(String::as_str).filter(|key| !key.is_empty()))
+        .or_else(bearer)
+        .filter(|key| !key.is_empty());
+    let Some(key) = key else {
+        let mut res = text_response(
+            401,
+            "text/plain",
+            "API key required -- POST /api/local/authorize to obtain one",
+        );
+        res.headers.insert(
+            "WWW-Authenticate".to_owned(),
+            "Zotero-API-Key realm=\"Zotero Local API\"".to_owned(),
+        );
+        return Some(res);
+    };
+    (!ctx.ui_selection.local_api_keys().accept(key))
+        .then(|| text_response(401, "text/plain", "Invalid or expired API key"))
+}
+
+/// Only `/api/` answers whatever version was asked for, so a program can find out this one.
+fn refuse_api_version(req: &ApiRequest) -> Option<ApiResponse> {
+    let asked = header(req, "zotero-api-version")
+        .or_else(|| req.query.get("v").map(String::as_str))
+        .map(str::trim)
+        .filter(|version| !version.is_empty() && *version != ZOTERO_API_VERSION)?;
+    (req.path != ROOT_PATH).then(|| {
+        text_response(501, "text/plain", format!("API version not implemented: {asked}"))
+    })
 }
 
 fn matches_local_api_path(raw_path: &str) -> bool {
     let path = raw_path.split_once('?').map_or(raw_path, |(p, _)| p);
-    path.starts_with("/api/users/") || path == "/api/groups" || path.starts_with("/api/groups/")
+    path == ROOT_PATH
+        || path.starts_with("/api/users/")
+        || path == "/api/groups"
+        || path.starts_with("/api/groups/")
 }
 
 fn split_raw_query(req: &ApiRequest) -> Cow<'_, ApiRequest> {
@@ -109,22 +231,12 @@ fn split_raw_query(req: &ApiRequest) -> Cow<'_, ApiRequest> {
     })
 }
 
-/// Rejects cross-origin browser CSRF attempts, non-loopback `Host` headers, and unsupported
-/// `Zotero-API-Version` values.
+/// Rejects cross-origin browser CSRF attempts and non-loopback `Host` headers.
 fn guard_request(req: &ApiRequest, method: &str) -> Option<ApiResponse> {
     if let Some(host) = header(req, "host")
         && !is_loopback_host(host)
     {
         return Some(json_response(403, &json!({ "error": "Forbidden host" })));
-    }
-
-    if let Some(api_ver) = header(req, "zotero-api-version")
-        && api_ver.trim() != ZOTERO_API_VERSION
-    {
-        return Some(json_response(
-            400,
-            &json!({ "error": format!("Unsupported Zotero-API-Version: {}", api_ver.trim()) }),
-        ));
     }
 
     let is_write = !matches!(method, "GET" | "HEAD" | "OPTIONS");
@@ -382,6 +494,9 @@ fn dispatch_write_scope(
     last_mod: i64,
     tracked_cv: Option<&str>,
 ) -> ApiResponse {
+    if let Some(refused) = refuse_key(ctx, req) {
+        return refused;
+    }
     if let Err(e) = assert_writable(ctx.db, scope.library_id) {
         return core_err_resp_cv(&e, Some(last_mod), tracked_cv);
     }
@@ -2032,15 +2147,26 @@ fn handle_post_items(
         None
     };
 
-    let resp = json_response(
+    let resp = multi_write_response(successful, failed);
+    Ok((resp, new_ver, cv_out))
+}
+
+/// Zotero's answer to a write of several objects: `successful` has each new object and `success`
+/// only its key. Programs look at either.
+fn multi_write_response(successful: Map<String, Value>, failed: Map<String, Value>) -> ApiResponse {
+    let success: Map<String, Value> = successful
+        .iter()
+        .map(|(index, object)| (index.clone(), object["key"].clone()))
+        .collect();
+    json_response(
         200,
         &json!({
             "successful": successful,
+            "success": success,
             "unchanged": {},
             "failed": failed
         }),
-    );
-    Ok((resp, new_ver, cv_out))
+    )
 }
 
 fn handle_put_or_patch_item(
@@ -2510,14 +2636,7 @@ fn handle_post_collections(
         None
     };
 
-    let resp = json_response(
-        200,
-        &json!({
-            "successful": successful,
-            "unchanged": {},
-            "failed": failed
-        }),
-    );
+    let resp = multi_write_response(successful, failed);
     Ok((resp, new_ver, cv_out))
 }
 
@@ -3482,7 +3601,6 @@ mod tests {
     use zn_search::searches::store::{create_saved_search, SystemClock};
 
     use super::*;
-    use crate::connector_server::UiSelectionState;
 
     fn req(method: &str, path: &str, query: &[(&str, &str)]) -> ApiRequest {
         let mut q = BTreeMap::new();
@@ -3512,6 +3630,17 @@ mod tests {
 
     fn obj(v: Value) -> Map<String, Value> {
         v.as_object().unwrap().clone()
+    }
+
+    /// Like [`super::handle`], with what a program that may change the library sends.
+    fn handle(ctx: &RouteCtx<'_>, req: &ApiRequest, enabled: bool) -> Option<ApiResponse> {
+        let mut req = req.clone();
+        if is_write_method(&req.method) {
+            let key = ctx.ui_selection.local_api_keys().issue("Test", None, false).unwrap();
+            req.headers.insert("zotero-api-key".to_owned(), key);
+            req.headers.insert("zotero-server-id".to_owned(), server_id(ctx.db, ctx.ui_selection).unwrap());
+        }
+        super::handle(ctx, &req, enabled)
     }
 
     fn seed_db() -> RusqliteBackend {
@@ -4220,6 +4349,9 @@ mod tests {
             let post_j = json_body(&post_res);
             assert_eq!(post_j["successful"]["0"]["key"], json!("CUSTOM01"));
             assert_eq!(post_j["successful"]["0"]["version"], json!(8));
+            assert_eq!(post_j["success"]["0"], json!("CUSTOM01"));
+            assert_eq!(post_j["success"]["1"], post_j["successful"]["1"]["key"]);
+            assert!(post_j["success"].get("2").is_none());
             assert!(post_j["successful"]["1"]["key"].is_string());
             assert_eq!(post_j["failed"]["2"]["code"], json!(400));
             assert_eq!(post_j["unchanged"], json!({}));
@@ -4386,6 +4518,7 @@ mod tests {
             assert_eq!(create_res.status, 200);
             let cj = json_body(&create_res);
             assert_eq!(cj["successful"]["0"]["key"], json!("NEWCOL01"));
+            assert_eq!(cj["success"]["0"], json!("NEWCOL01"));
             assert_eq!(cj["successful"]["1"]["data"]["parentCollection"], json!("NEWCOL01"));
             assert_eq!(cj["failed"]["2"]["code"], json!(400));
 
@@ -4620,7 +4753,7 @@ mod tests {
             assert_eq!(hdr(&get_after, "X-Zinc-Client-Version"), Some("2.1.0"));
             assert_eq!(hdr(&get_after, "Zotero-API-Version"), Some("3"));
 
-            // Unsupported Zotero-API-Version rejected with 400.
+            // An unknown Zotero-API-Version is refused as in Zotero.
             let bad_ver = handle(
                 ctx,
                 &req_with(
@@ -4633,7 +4766,7 @@ mod tests {
                 true,
             )
             .unwrap();
-            assert_eq!(bad_ver.status, 400);
+            assert_eq!(bad_ver.status, 501);
         });
     }
 }

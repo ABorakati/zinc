@@ -6,8 +6,8 @@
 //! close behavior (quit, background daemon, or system tray), and start-at-login.
 
 use gpui::{
-    ClipboardItem, Context, Div, Entity, FontWeight, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px,
+    ClipboardItem, Context, Div, Entity, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 use zn_engine_ctl::zotero_compat::on_demand::EngineStart;
 use zn_engine_ctl::zotero_compat::{BackgroundServiceMode, ZoteroPortState};
@@ -19,7 +19,7 @@ use crate::controls::{BadgeTone, segmented, setting_row_block, status_badge};
 use crate::sections::SettingMeta;
 use crate::view::SettingsView;
 
-/// Sample read-only Zotero 10 Local API endpoint served on port 23119 when enabled.
+/// Sample Zotero 10 Local API endpoint served on port 23119 when enabled.
 pub(crate) const ZOTERO_LOCAL_API_ITEMS_URL: &str = "http://127.0.0.1:23119/api/users/0/items";
 
 /// Which Zotero-compatible local port a status row represents.
@@ -384,6 +384,102 @@ fn render_toggle_row(
         .child(div().flex().flex_none().items_center().child(control))
 }
 
+/// The programs that got "Always Allow" for changing the library, each with a way to end that.
+#[cfg(not(target_arch = "wasm32"))]
+fn allowed_programs(
+    state: &Entity<AppState>,
+    theme: &ThemeTokens,
+    cx: &Context<SettingsView>,
+) -> Option<Div> {
+    let programs = state.read(cx).local_api_programs.clone();
+    let muted = |text: String| {
+        div()
+            .text_size(px(11.5 * theme.scale))
+            .line_height(px(16. * theme.scale))
+            .text_color(theme.muted_foreground)
+            .child(text)
+    };
+    let heading = div()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .child(
+            div()
+                .text_size(px(12.5 * theme.scale))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.foreground)
+                .child("Programs that may change your library"),
+        )
+        .child(muted(if programs.is_empty() {
+            "None. When a program asks and you choose Always Allow, it appears here.".to_owned()
+        } else {
+            "You chose Always Allow for these. The names are what the programs call themselves. \
+             After Remove, a program has to ask again."
+                .to_owned()
+        }));
+    let rows = programs.into_iter().enumerate().map(|(ix, program)| {
+        let state = state.clone();
+        let day = program.allowed_at.split('T').next().unwrap_or_default();
+        let mut details = format!("Allowed on {day}");
+        if let Some(origin) = &program.origin {
+            details.push_str(&format!(", {origin}"));
+        }
+        div()
+            .debug_selector(move || format!("local-api-program-{ix}"))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .w_full()
+            .rounded(px(theme.radius_md))
+            .border_1()
+            .border_color(theme.border_soft)
+            .bg(theme.card)
+            .px(px(10.))
+            .py(px(7.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(12.5 * theme.scale))
+                            .text_color(theme.foreground)
+                            .child(program.program.clone()),
+                    )
+                    .child(muted(details).truncate()),
+            )
+            .child(
+                button(
+                    ("settings-local-api-remove", ix),
+                    "Remove",
+                    None,
+                    ButtonVariant::Outline,
+                    24.,
+                    theme,
+                )
+                .aria_label(format!("Remove {}", program.program))
+                .debug_selector(move || format!("local-api-remove-{ix}"))
+                .on_click(move |_, _, cx| {
+                    state.update(cx, |s, cx| s.remove_local_api_program(&program.id, cx));
+                }),
+            )
+    });
+    Some(div().flex().flex_col().gap(px(6.)).w_full().child(heading).children(rows))
+}
+
+/// Other programs do not reach the library in a browser.
+#[cfg(target_arch = "wasm32")]
+fn allowed_programs(
+    _: &Entity<AppState>,
+    _: &ThemeTokens,
+    _: &Context<SettingsView>,
+) -> Option<Div> {
+    None
+}
+
 /// Render Settings > Integrations > Zotero port & background service.
 pub(crate) fn render_zotero_port_row(
     state: &Entity<AppState>,
@@ -535,7 +631,7 @@ pub(crate) fn render_zotero_port_row(
         let mut local_api_block = div().flex().flex_col().gap(px(6.)).w_full().child(
             render_toggle_row(
                 "Enable Zotero 10 Local API (/api/users/0)",
-                "Let programs and browser extensions on this computer, such as Obsidian plugins, Raycast and pyzotero, read and change your library on port 23119.",
+                "Let programs on this computer, such as Obsidian plugins, Raycast and pyzotero, read your library on port 23119. A program that wants to change it has to ask you first.",
                 local_api_toggle,
                 theme,
             ),
@@ -653,6 +749,8 @@ pub(crate) fn render_zotero_port_row(
             ))
             .child(divider(theme))
             .child(local_api_block)
+            .child(divider(theme))
+            .children(allowed_programs(state, theme, cx))
             .child(divider(theme))
             .child(render_toggle_row(
                 "Use Zotero's Word Processor port (23116)",
@@ -901,6 +999,7 @@ mod tests {
             "libreoffice",
             "wordcraft",
             "local api",
+            "programs permission",
             "tray",
             "login",
             "citation engine",

@@ -4198,6 +4198,11 @@ impl ChatController {
                 };
                 let mut env = command.env;
                 add_path(&mut env, self.path_env().0.as_deref());
+                // The `zinc` command asks the user first when it finds this.
+                env.insert(
+                    zn_engine_ctl::assistant_command::ASSISTANT_ENV.to_owned(),
+                    self.server_tools.port().unwrap_or_default(),
+                );
                 let launch = SessionLaunchConfig {
                     command: AcpCommandSpec {
                         executable: command.executable,
@@ -5318,6 +5323,22 @@ mod tests {
         ctrl.handle_event(make_env(ChatSidebarEvent::DisconnectAgent));
         ctrl.refresh_agents();
         assert!(!connecting(&ctrl), "the user disconnected it");
+        ctrl.shutdown();
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn the_assistant_carries_the_mark_that_makes_the_zinc_command_ask() {
+        let ws = temp_workspace("mark");
+        let mut ctrl = make_ctrl(true, seed_db(), &ws);
+        ctrl.set_local_server(Some(("http://127.0.0.1:24680".to_owned(), "key".to_owned())));
+        ack(&mut ctrl);
+        let name = zn_engine_ctl::assistant_command::ASSISTANT_ENV;
+        submit(&mut ctrl, &format!("echo-env {name}"));
+        wait_for(&mut ctrl, Duration::from_secs(10), |c| c.active_turn.is_none());
+        let reply = &ctrl.messages.last().unwrap().markdown;
+        assert!(reply.contains("value=24680"), "{reply}");
+        assert!(!zn_engine_ctl::assistant_command::run_by_assistant(), "Zinc itself has no mark");
         ctrl.shutdown();
         let _ = std::fs::remove_dir_all(&ws);
     }

@@ -1936,23 +1936,56 @@ fn parse_aux_citations(text: &str) -> Vec<String> {
     out
 }
 
-pub fn has_state_changing_method(body: &Value) -> bool {
-    let one = |v: &Value| {
-        v.get("method")
-            .and_then(Value::as_str)
-            .is_some_and(|m| {
-                matches!(
-                    m,
-                    "autoexport.add"
-                        | "collection.scanAUX"
-                        | "item.regenerate_key"
-                        | "items.regenerate_key"
-                )
-            })
+/// A JSON-RPC call that changes something, with what its parameters say it is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateChange<'a> {
+    /// `autoexport.add`: writes the collection to a file and keeps that file up to date.
+    AutoExport { collection: &'a str, path: &'a str },
+    /// `collection.scanAUX`: the collection then has only the papers cited in the file.
+    ScanAux { collection: &'a str, aux: &'a str },
+    /// `item.regenerate_key`
+    RegenerateKeys { papers: usize },
+}
+
+fn changes_state(method: &str) -> bool {
+    matches!(
+        canonical_method_name(method),
+        Some("autoexport.add" | "collection.scanAUX" | "item.regenerate_key")
+    )
+}
+
+fn state_change(call: &Value) -> Option<StateChange<'_>> {
+    let method = canonical_method_name(call.get("method")?.as_str()?)?;
+    if !changes_state(method) {
+        return None;
+    }
+    let names = param_names_for(method)?;
+    let param = |name: &str| match call.get("params") {
+        Some(Value::Object(map)) => map.get(name),
+        Some(Value::Array(list)) => list.get(names.iter().position(|n| *n == name)?),
+        _ => None,
     };
+    let text = |name: &str| param(name).and_then(Value::as_str).unwrap_or("");
+    Some(match method {
+        "autoexport.add" => StateChange::AutoExport {
+            collection: text("collection"),
+            path: text("path"),
+        },
+        "collection.scanAUX" => StateChange::ScanAux {
+            collection: text("collection"),
+            aux: text("aux"),
+        },
+        _ => StateChange::RegenerateKeys {
+            papers: param("citekeys").and_then(Value::as_array).map_or(0, Vec::len),
+        },
+    })
+}
+
+/// What the calls of a request (one, or a batch) would change; empty when they only read.
+pub fn state_changes(body: &Value) -> Vec<StateChange<'_>> {
     match body {
-        Value::Array(arr) => arr.iter().any(one),
-        _ => one(body),
+        Value::Array(calls) => calls.iter().filter_map(state_change).collect(),
+        call => state_change(call).into_iter().collect(),
     }
 }
 
@@ -2062,15 +2095,7 @@ fn handle_one_rpc(
         return json!({ "jsonrpc": "2.0", "error": { "code": INVALID_REQUEST, "message": "Invalid Request" }, "id": null });
     };
 
-    if read_only
-        && matches!(
-            method_raw,
-            "autoexport.add"
-                | "collection.scanAUX"
-                | "item.regenerate_key"
-                | "items.regenerate_key"
-        )
-    {
+    if read_only && changes_state(method_raw) {
         return json!({
             "jsonrpc": "2.0",
             "error": { "code": INVALID_REQUEST, "message": format!("{method_raw} changes data and must be sent with POST") },
@@ -3024,7 +3049,7 @@ pub fn handle_bbt_request(
                         return Ok(zn_base::http::json_response(200, &rpc_parse_error(&msg)));
                     }
                 };
-                if !is_get && has_state_changing_method(&body) {
+                if !is_get && !state_changes(&body).is_empty() {
                     let ct = header(req, "content-type").unwrap_or("");
                     if !is_json_content_type(ct) {
                         return Ok(zn_base::http::json_response(

@@ -59,13 +59,6 @@ pub(super) fn body_error(error: BodyReadError) -> Response {
     Response::new(status, body)
 }
 
-fn is_zotero_local_api_path(path: &str) -> bool {
-    path == "/api/users"
-        || path.starts_with("/api/users/")
-        || path == "/api/groups"
-        || path.starts_with("/api/groups/")
-}
-
 fn is_internal_api_path(path: &str) -> bool {
     path == "/api/internal" || path.starts_with("/api/internal/")
 }
@@ -76,7 +69,7 @@ pub(super) fn reject_request(req: &ApiRequest) -> Option<ApiResponse> {
     }
     if req.path.starts_with("/connector/")
         || req.path.starts_with("/better-bibtex/")
-        || is_zotero_local_api_path(&req.path)
+        || zn_engine_ctl::local_auth::is_zotero_local_api_path(&req.path)
     {
         return zn_zport::index::gate(req);
     }

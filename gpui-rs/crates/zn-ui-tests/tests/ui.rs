@@ -47,6 +47,7 @@ mod item_pane_sections;
 mod item_section_panels;
 mod keyboard_shortcuts;
 mod library_backups;
+mod library_permission;
 mod list_accessibility;
 mod list_scrollbar;
 mod live_bib_ui;

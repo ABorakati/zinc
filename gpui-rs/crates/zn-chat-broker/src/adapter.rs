@@ -539,25 +539,8 @@ impl HostReadPort for ZincHostAdapter {
         if keys.is_empty() {
             return Ok(HashMap::new());
         }
-        let keys = json!(keys).to_string();
         exec_on(self.reader.as_ref(), move |db| {
-            let rows = db
-                .query_rows(
-                    "SELECT key, title AS name FROM items
-                     WHERE key IN (SELECT value FROM json_each(?1))
-                     UNION ALL
-                     SELECT key, name FROM collections
-                     WHERE key IN (SELECT value FROM json_each(?1))",
-                    &[SqlValue::Text(keys)],
-                )
-                .map_err(core_err_to_host)?;
-            Ok(rows
-                .iter()
-                .filter_map(|r| {
-                    let name = r.get_str("name").filter(|n| !n.is_empty())?;
-                    Some((r.get_str("key")?.to_owned(), name.to_owned()))
-                })
-                .collect())
+            crate::library_tools::names_of(db, &keys).map_err(core_err_to_host)
         })
     }
 

@@ -568,9 +568,9 @@ fn run_prompt_window() {
             let answer_id = id.clone();
             crate::prompt_window::open_prompt_window(
                 &prompt,
-                move |approved, cx| {
+                move |answer, cx| {
                     if let Err(err) = zn_engine_ctl::zotero_compat::answer_engine_prompt(
-                        api_port, &answer_key, &answer_id, approved,
+                        api_port, &answer_key, &answer_id, answer,
                     ) {
                         eprintln!("zinc-gpui --confirm-prompt: {err:#}");
                     }
@@ -603,6 +603,25 @@ fn run_prompt_window() {
             })
             .detach();
         });
+}
+
+/// The `zinc` command of AI Chat's assistant asks before it changes something, by the same rules as
+/// the tools of the chat.
+fn ask_before_command(
+    db: &dyn zn_base::traits::SqlBackend,
+    tool: &str,
+    args: &serde_json::Value,
+) -> Result<(), String> {
+    // A plugin says itself what its tools do, so for them there is always a question.
+    let def = zn_mcp::mcp::tools::builtin_tool_defs()
+        .iter()
+        .find(|def| def.name == tool)
+        .and_then(|def| serde_json::to_value(def).ok())
+        .unwrap_or_else(|| serde_json::json!({ "name": tool }));
+    match zn_chat_broker::change_to_allow(db, &def, args) {
+        Some((title, details)) => zn_engine_ctl::assistant_command::ask(&title, &details),
+        None => Ok(()),
+    }
 }
 
 /// Things besides open requests that keep an on-demand engine running.
@@ -3077,7 +3096,9 @@ pub fn run(first_picture_drawn: Option<extern "C" fn()>) {
             let base_dir_resolver = || zn_services::mcp_effective_base_dir(Some(&path), None);
             let forbidden_dirs = || zn_services::mcp_forbidden_output_dirs(Some(&path), None);
             let plugin_provider = StdioPluginToolProvider::discover(&path);
+            let ask_first = !for_ai_app && zn_engine_ctl::assistant_command::run_by_assistant();
             let opts = zn_mcp::mcp::tools::McpOptions {
+                may_call: ask_first.then_some(&ask_before_command as _),
                 base_dir_resolver: Some(&base_dir_resolver),
                 forbidden_output_dirs: Some(&forbidden_dirs),
                 allow_relative_output_paths: true,

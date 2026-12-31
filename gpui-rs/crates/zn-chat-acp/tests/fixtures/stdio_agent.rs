@@ -464,6 +464,23 @@ fn main() {
                         );
                         continue;
                     }
+                    if let Some((_, name)) = raw_prompt_text.split_once("echo-env ") {
+                        let value = env::var(name.trim()).unwrap_or_else(|_| "none".to_owned());
+                        write_json(
+                            &mut out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "sess-stdio-1",
+                                    "update": {
+                                        "sessionUpdate": "agent_message_chunk",
+                                        "content": { "type": "text", "text": format!("value={value}") }
+                                    }
+                                }
+                            }),
+                        );
+                    }
                     if raw_prompt_text.contains("echo-prompt") {
                         write_json(
                             &mut out,

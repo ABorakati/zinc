@@ -10,6 +10,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
+use zn_base::error::CoreResult;
+use zn_base::traits::{SqlBackend, SqlValue};
 
 use crate::error::BrokerError;
 use crate::host::HostError;
@@ -320,6 +322,44 @@ pub(crate) fn needs_approval(def: &Value, args: &Value) -> bool {
     }
 }
 
+/// What the user has to allow before `def` runs with `args`, for a caller that asks in its own way:
+/// a title, and label and value lines with papers and collections by name. `None` if the call
+/// changes nothing.
+pub fn change_to_allow(
+    db: &dyn SqlBackend,
+    def: &Value,
+    args: &Value,
+) -> Option<(String, Vec<(String, String)>)> {
+    if !needs_approval(def, args) {
+        return None;
+    }
+    // Without the names, the lines show the keys.
+    let names = names_of(db, &keys_in(args)).unwrap_or_default();
+    Some((title(def, args), details(def, args, &names)))
+}
+
+/// Titles of papers and names of collections.
+pub(crate) fn names_of(db: &dyn SqlBackend, keys: &[String]) -> CoreResult<HashMap<String, String>> {
+    if keys.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = db.query_rows(
+        "SELECT key, title AS name FROM items
+         WHERE key IN (SELECT value FROM json_each(?1))
+         UNION ALL
+         SELECT key, name FROM collections
+         WHERE key IN (SELECT value FROM json_each(?1))",
+        &[SqlValue::Text(json!(keys).to_string())],
+    )?;
+    Ok(rows
+        .iter()
+        .filter_map(|r| {
+            let name = r.get_str("name").filter(|n| !n.is_empty())?;
+            Some((r.get_str("key")?.to_owned(), name.to_owned()))
+        })
+        .collect())
+}
+
 /// Whether some call of this tool needs no approval, so a read-only conversation gets it too.
 pub(crate) fn can_read(def: &Value) -> bool {
     hint(def, "readOnlyHint")
@@ -550,6 +590,20 @@ mod tests {
             ("Tags", "a, ABCD1234"),
         ];
         assert_eq!(lines, expected.map(|(a, b)| (a.to_owned(), b.to_owned())));
+    }
+
+    #[test]
+    fn a_change_is_described_with_names_from_the_library_and_reading_is_none() {
+        let db = zn_db::db::rusqlite_backend::RusqliteBackend::open_library(":memory:").unwrap();
+        db.execute("INSERT INTO collections(key, name) VALUES('COLL0001', 'Thesis')", &[]).unwrap();
+        let args = json!({ "collectionKey": "COLL0001" });
+        let (title, details) =
+            change_to_allow(&db, &def("add_to_collection", false, false), &args).unwrap();
+        assert_eq!(title, "Add to collection");
+        assert_eq!(details, [("Collection".to_owned(), "Thesis".to_owned())]);
+        assert!(change_to_allow(&db, &def("get_item", true, false), &args).is_none());
+        // What a plugin says about its tool does not come from here: no hints, so it asks.
+        assert!(change_to_allow(&db, &json!({ "name": "some_plugin__read" }), &json!({})).is_some());
     }
 
     #[test]
