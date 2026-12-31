@@ -1258,6 +1258,11 @@ impl PluginUiHost {
         self.shared.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Identity of the current plugin lifecycle, advanced when its views are cleared.
+    pub fn plugin_generation(&self, plugin_id: &str) -> u64 {
+        self.lock().generation(plugin_id)
+    }
+
     // ---- waiting
 
     /// Run `f`, a call into `plugin_id`, on a thread that may block until the user answers: `alert`, `confirm`,
