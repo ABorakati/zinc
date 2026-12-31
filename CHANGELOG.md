@@ -10,6 +10,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 - **Give a file a title (#120, @alberti42):** right-click a file and choose **Edit Title…**. The file keeps its name. When you rename a file, a title that was only its old name now changes with it, as in Zotero.
 - **Hide groups you do not need (#126, @alberti42):** right-click a group in the sidebar and choose **Hide Group**. Right-click **Group Libraries** and choose **Show Hidden Groups** to see them again. Hidden groups still sync.
+- **A switch for other AI apps:** **Settings > AI > Let other AI apps use your library** lets AI apps you connected, such as Claude Code, use your library, or stops them all at once. If you already use Zinc, it is on and your apps stay connected. New users start with it off.
 - **Plugin actions beside selected PDF text (#99, @letrangerj):** plugins with Reader access can add buttons to the floating text selection popup, for tools such as translation or dictionaries.
 
 ### Changed

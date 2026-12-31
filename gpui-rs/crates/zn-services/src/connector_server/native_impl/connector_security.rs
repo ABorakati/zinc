@@ -106,7 +106,8 @@ pub(super) fn reject_request(req: &ApiRequest) -> Option<ApiResponse> {
 }
 
 /// Runs the Host/Origin/Content-Type guards and, for protected routes (`/api` writes, `/mcp`,
-/// `/api/browser/db`, `/zotero-next/integration/*`), enforces the per-user access token.
+/// `/api/browser/db`, `/zotero-next/integration/*`), enforces the per-user access token. `/mcp`
+/// also takes the key of AI Chat, and refuses everybody else while other AI apps are turned off.
 pub(super) fn reject_request_with_auth(
     req: &ApiRequest,
     ui_selection: &UiSelectionState,
@@ -115,10 +116,22 @@ pub(super) fn reject_request_with_auth(
         return Some(rejected);
     }
     if zn_engine_ctl::local_auth::requires_access_token(req) {
-        let valid = zn_engine_ctl::local_auth::extract_request_token(req)
-            .is_some_and(|candidate| ui_selection.verify_access_token(candidate));
-        if !valid {
+        let token = zn_engine_ctl::local_auth::extract_request_token(req);
+        let is_mcp = zn_engine_ctl::local_auth::is_mcp_path(&req.path);
+        if is_mcp && token.is_some_and(|candidate| ui_selection.verify_chat_key(candidate)) {
+            return None;
+        }
+        if !token.is_some_and(|candidate| ui_selection.verify_access_token(candidate)) {
             return Some(zn_engine_ctl::local_auth::unauthorized_response_for(req));
+        }
+        if is_mcp && !ui_selection.other_ai_apps_allowed() {
+            return Some(zn_base::http::json_response(
+                403,
+                &serde_json::json!({
+                    "error": zn_engine_ctl::ai_apps::OTHER_APPS_OFF,
+                    "code": "OTHER_AI_APPS_OFF",
+                }),
+            ));
         }
     }
     None
@@ -230,6 +243,63 @@ mod tests {
             }
         }
         (status, headers, body.to_owned())
+    }
+
+    #[test]
+    fn turning_other_ai_apps_off_closes_mcp_on_both_ports_for_all_but_ai_chat() {
+        let file = std::env::temp_dir().join(format!("zn_other_ai_apps_{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let mut services = crate::ServicesManager::new();
+        services.ui_selection.set_ai_settings_file(file.clone());
+        let ports = services.start_dual(0, 0, None).expect("local servers");
+        let (token, chat) = (services.access_token(), services.chat_key());
+        assert!(!chat.is_empty() && chat != token);
+
+        let send = |port: u16, method: &str, path: &str, key: &str, body: &str| {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            write!(
+                stream,
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).unwrap();
+            let (status, _, body) = parse_http_response(&String::from_utf8_lossy(&raw));
+            (status, body)
+        };
+        let list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let selection = r#"{"kind":"library"}"#;
+
+        // No saved choice (somebody who used Zinc before the switch), off, and on again.
+        for (choice, allowed) in [(None, true), (Some(false), false), (Some(true), true)] {
+            if let Some(choice) = choice {
+                zn_engine_ctl::ai_apps::set_allowed_in(&file, choice).unwrap();
+            }
+            for port in [ports.0, ports.1] {
+                let (status, body) = send(port, "POST", "/mcp", &token, list);
+                assert_eq!(status, if allowed { 200 } else { 403 }, "{choice:?}: {body}");
+                assert_eq!(body.contains("search_library"), allowed);
+                assert_eq!(body.contains("Settings > AI > Other AI apps"), !allowed, "{body}");
+
+                let (status, body) = send(port, "POST", "/mcp", &chat, list);
+                assert_eq!(status, 200, "AI Chat keeps its tools: {body}");
+                assert!(body.contains("search_library"));
+                let (status, body) = send(port, "POST", "/mcp", "wrong", list);
+                assert_eq!(status, 401, "says nothing about the switch: {body}");
+
+                // Word, the browser and Zotero's programs do not notice the switch.
+                assert_eq!(send(port, "POST", "/api/ui/selection", &token, selection).0, 200);
+                for path in ["/api/ui/selection", "/connector/ping", "/api/users/0/items"] {
+                    assert_eq!(send(port, "GET", path, &token, "").0, 200, "{path}");
+                }
+                // The chat's key opens nothing else.
+                assert_eq!(send(port, "POST", "/api/ui/selection", &chat, selection).0, 401);
+                assert_eq!(send(port, "GET", "/api/browser/db", &chat, "").0, 401);
+            }
+        }
+        services.stop_connector();
+        let _ = std::fs::remove_file(&file);
     }
 
     fn parse_json_body(body: &str) -> serde_json::Value {

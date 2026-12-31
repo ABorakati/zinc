@@ -1064,6 +1064,12 @@ pub struct UiSelectionState {
     pub(crate) bbt_hints: Mutex<crate::bbt_service::BbtUiHints>,
     /// Per-user local API access token required on `/api` writes, `/mcp`, and `/api/browser/db`.
     access_token: Mutex<String>,
+    /// See [`Self::chat_key`].
+    #[cfg(not(target_arch = "wasm32"))]
+    chat_key: std::sync::OnceLock<String>,
+    /// Where the "Other AI apps" switch is saved. Tests set their own file.
+    #[cfg(not(target_arch = "wasm32"))]
+    ai_settings_file: std::sync::OnceLock<PathBuf>,
     /// The one open question to the person: opening a program, or `POST /api/auth/pair`.
     #[cfg(not(target_arch = "wasm32"))]
     prompts: PromptGate,
@@ -1129,6 +1135,10 @@ impl Default for UiSelectionState {
             bbt_hints: Mutex::new(crate::bbt_service::BbtUiHints::default()),
             access_token: Mutex::new(zn_engine_ctl::local_auth::resolve_server_token()),
             #[cfg(not(target_arch = "wasm32"))]
+            chat_key: std::sync::OnceLock::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            ai_settings_file: std::sync::OnceLock::new(),
+            #[cfg(not(target_arch = "wasm32"))]
             prompts: PromptGate::default(),
             zotero_local_api_enabled: AtomicBool::new(true),
             #[cfg(not(target_arch = "wasm32"))]
@@ -1171,6 +1181,43 @@ impl UiSelectionState {
     pub fn verify_access_token(&self, candidate: &str) -> bool {
         let expected = self.access_token.lock().unwrap_or_else(|e| e.into_inner());
         zn_engine_ctl::local_auth::verify_token(&expected, candidate)
+    }
+
+    /// Key of AI Chat for `/mcp`, and for nothing else. It is made when the chat first needs it,
+    /// is never written down and ends with the program. With it the chat keeps its tools while the
+    /// "Other AI apps" switch is off. Empty (and never accepted) if the system has no random numbers.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn chat_key(&self) -> String {
+        self.chat_key
+            .get_or_init(|| {
+                zn_engine_ctl::local_auth::generate_token().unwrap_or_else(|err| {
+                    log::error!("zn-services: AI Chat has no tools: {err:#}");
+                    String::new()
+                })
+            })
+            .clone()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn verify_chat_key(&self, candidate: &str) -> bool {
+        self.chat_key
+            .get()
+            .is_some_and(|key| zn_engine_ctl::local_auth::verify_token(key, candidate))
+    }
+
+    /// May AI apps other than Zinc's own chat use `/mcp`? Read from the settings file each time,
+    /// so the switch counts at once, also in the background service and in other open windows.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn other_ai_apps_allowed(&self) -> bool {
+        zn_engine_ctl::ai_apps::allowed_in(
+            self.ai_settings_file
+                .get_or_init(zn_engine_ctl::ai_apps::settings_file_path),
+        )
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn set_ai_settings_file(&self, file: PathBuf) {
+        self.ai_settings_file.set(file).expect("set before the first request");
     }
 
     /// Polls for a pending executable/script open confirmation prompt from the local API.

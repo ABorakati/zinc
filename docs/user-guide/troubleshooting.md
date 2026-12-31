@@ -62,6 +62,10 @@ The Word add-in and the Word MCP server are Windows only.
 - **"Track Changes locked: citations can't be changed".** Tracking is locked in the document. Unlock it under **Review > Track Changes > Lock Tracking**, or work on a copy ([Tables and Track Changes](word.md#tables-and-track-changes)).
 - **An agent gets 401 from the Word MCP.** It needs the bearer token from the add-in's token file, and requests from a browser (with an `Origin` header) are refused ([MCP](mcp.md)).
 
+## Other AI apps
+
+- **"Zinc does not let other AI apps use the library now", or an assistant cannot connect to Zinc.** Turn on **Settings > AI > Let other AI apps use your library**, then restart or reconnect the assistant ([MCP](mcp.md#turn-it-on)).
+
 ## Sync
 
 - **Changes do not reach zotero.org.** Check that **Send changes to zotero.org** is on and that your API key allows writing. If local Zotero uses the same account, Zinc reads Zotero directly and sends its own changes through zotero.org ([Sync](sync.md#using-both-together)).

@@ -4,6 +4,8 @@ Type `zinc` in a terminal or a script to search and change your Zinc library. It
 
 It is not a separate app. It has no window, and it passes each command to Zinc, which does the work. The commands are the same tools that AI assistants get ([MCP for AI agents](mcp.md)).
 
+The setting **Let other AI apps use your library** (**Settings > AI**) is for apps connected through MCP. It does not turn off `zinc`: an assistant that may run commands on your computer can still use it.
+
 Commands such as `add-items`, `update-item` and `trash-item` change your library at once, without asking. Try them on a copy first if you are writing a script (see [Another library](#another-library)).
 
 ## Add the command

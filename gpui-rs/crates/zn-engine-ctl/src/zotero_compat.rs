@@ -218,7 +218,7 @@ pub fn save_zotero_compat_settings_in(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn write_file_atomic(target: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+pub(crate) fn write_file_atomic(target: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
 
     let parent = target

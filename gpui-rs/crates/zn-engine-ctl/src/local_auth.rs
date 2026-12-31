@@ -116,6 +116,12 @@ fn is_zotero_local_api_path(path: &str) -> bool {
         || path.starts_with("/api/groups/")
 }
 
+/// Is `path` (with or without a query) the address of Zinc's tools for AI apps?
+pub fn is_mcp_path(path: &str) -> bool {
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    path == "/mcp" || path.starts_with("/mcp/")
+}
+
 /// Returns `true` when `req` must carry a valid per-user access token.
 ///
 /// Protected routes:
@@ -140,7 +146,7 @@ pub fn requires_access_token(req: &ApiRequest) -> bool {
     if method == "OPTIONS" {
         return false;
     }
-    if path == "/mcp" || path.starts_with("/mcp/") {
+    if is_mcp_path(path) {
         return true;
     }
     if path == "/api/browser/db" {
@@ -193,7 +199,7 @@ pub fn unauthorized_response_for(req: &ApiRequest) -> ApiResponse {
     let path = req.path.split(['?', '#']).next().unwrap_or(&req.path);
     let origin = header(req, "origin").map(str::trim);
 
-    if path == "/mcp" || path.starts_with("/mcp/") {
+    if is_mcp_path(path) {
         return build_unauthorized_response(json!({
             "error": "Access token required for Zinc MCP. Copy the Authorization: Bearer header from Zinc Settings > AI > Other AI apps.",
             "code": "AUTH_REQUIRED",

@@ -20,11 +20,18 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_ANSWER_BYTES: u64 = 32 * 1024 * 1024;
 const NOT_RUNNING: &str = "Zinc's local connection is not running.";
 
-/// Zinc's local server. No `Debug` output shows the token.
+/// Zinc's local server. No `Debug` output shows the key.
 pub(crate) struct ServerTools {
-    /// Address and access token.
-    server: RwLock<Option<(String, String)>>,
+    server: RwLock<Option<Server>>,
     agent: ureq::Agent,
+}
+
+#[derive(Clone)]
+struct Server {
+    /// Address and the chat's own key.
+    access: (String, String),
+    /// The key, and the access token that other programs use.
+    secrets: Vec<String>,
 }
 
 impl std::fmt::Debug for ServerTools {
@@ -49,14 +56,19 @@ impl ServerTools {
 
     pub(crate) fn set_server(&self, server: Option<(String, String)>) {
         let mut held = self.server.write().unwrap_or_else(|e| e.into_inner());
-        if *held != server {
-            *held = server;
+        if held.as_ref().map(|server| &server.access) != server.as_ref() {
+            *held = server.map(|access| {
+                let mut secrets = vec![access.1.clone()];
+                secrets.extend(zn_engine_ctl::local_auth::load_token());
+                secrets.retain(|secret| !secret.is_empty());
+                Server { access, secrets }
+            });
         }
     }
 
     fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, HostError> {
         let unavailable = || HostError::Unavailable(NOT_RUNNING.to_owned());
-        let (url, token) = self
+        let Server { access: (url, key), secrets } = self
             .server
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -77,7 +89,7 @@ impl ServerTools {
             .timeout_global(Some(timeout))
             .build()
             .header("Content-Type", "application/json")
-            .header("Authorization", format!("Bearer {token}"))
+            .header("Authorization", format!("Bearer {key}"))
             .send(body.as_str())
             .map_err(failed)?;
         let mut text = response
@@ -87,8 +99,10 @@ impl ServerTools {
             .read_to_string()
             .map_err(failed)?;
         // An assistant sends what it reads to its provider.
-        if !token.is_empty() && text.contains(&token) {
-            text = text.replace(&token, "[hidden]");
+        for secret in &secrets {
+            if text.contains(secret) {
+                text = text.replace(secret, "[hidden]");
+            }
         }
         let unreadable = || HostError::Internal("Zinc's answer could not be read.".to_owned());
         let mut answer: Value = serde_json::from_str(&text).map_err(|_| unreadable())?;
@@ -210,7 +224,7 @@ mod tests {
 
         let server = Arc::new(ServerTools::new());
         let tools = KnownTools::new(server.clone());
-        server.set_server(Some((url.clone(), services.access_token())));
+        server.set_server(Some((url.clone(), services.chat_key())));
         let listed = tools.list().expect("tools");
         assert!(listed.iter().any(|t| t["name"] == "search_library"));
         assert!(tools.contains("add_items"));
@@ -301,7 +315,7 @@ mod tests {
         let server = Arc::new(ServerTools::new());
         server.set_server(Some((
             services.connector_base_url().expect("address"),
-            services.access_token(),
+            services.chat_key(),
         )));
         let offered = server.list().expect("tools");
         assert!(offered.iter().any(|t| t["name"] == TOOL), "nothing to test");

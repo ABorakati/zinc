@@ -969,11 +969,10 @@ fn capture_v080_docs_screenshots() {
                 st.left_open = true;
                 st.right_open = true;
                 st.open_settings(Some("ai"), cx);
+                // The connection details show paths of this computer.
+                st.other_ai_apps = false;
             });
         });
-        // Past the connection details, which show paths of this computer.
-        cx.run_until_parked();
-        scroll_at(&mut cx, win, point(px(900.0), px(500.0)), -4000.0);
         draw_and_save(
             &mut cx,
             win,

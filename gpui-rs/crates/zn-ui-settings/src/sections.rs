@@ -1436,10 +1436,10 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         id: "integrations.mcp",
         section: SectionId::Ai,
         group: Some("Other AI apps"),
-        label: "AI Tools (MCP Server)",
-        description: Some("Zinc runs a local Model Context Protocol (MCP) server so AI assistants can search your library, read citations, and inspect PDFs and annotations."),
+        label: "Let other AI apps use your library",
+        description: Some("AI apps you connected, such as Claude Code, can search and change your library. They can do this without Zinc asking you."),
         keywords: &[
-            "mcp", "model context protocol", "ai", "assistant", "agent", "claude",
+            "mcp", "model context protocol", "ai tools", "mcp server", "assistant", "agent", "claude",
             "claude desktop", "claude code", "cursor", "chatgpt", "codex", "antigravity", "pi",
             "stdio", "http", "server", "integration",
         ],

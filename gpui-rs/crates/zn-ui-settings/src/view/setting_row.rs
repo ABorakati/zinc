@@ -3030,6 +3030,7 @@ impl SettingsView {
                 setting_row(meta.label, meta.description, last, ctrl, theme)
             }
             "integrations.mcp" => crate::mcp_section::render_mcp_row(
+                snap.other_ai_apps,
                 self.mcp_client,
                 &state,
                 meta,

@@ -457,7 +457,7 @@ The core has an MCP server with **33 built-in tools** (bulk adding with `add_ite
 - over HTTP at `/mcp` on the core's loopback address (port 23120) while the app runs, and
 - over stdio with the app closed: `zinc-gpui --mcp-stdio [path-to-library.sqlite]`. Zinc starts without a window, answers the assistant and quits when the assistant does. The formatting tools (`format_bibliography` and `format_document`) use the formatter chosen in Settings > Cite, which is citeproc-rs by default.
 
-The Word add-in has its own MCP server for the open document. The core's server accepts loopback connections only. Setup commands for Claude Code and the full tool list are in [MCP for AI agents](docs/user-guide/mcp.md) (user guide) and `core/MCP.md`.
+The Word add-in has its own MCP server for the open document. The core's server accepts loopback connections only. Turn the core's server on for your assistants in **Settings > AI > Let other AI apps use your library** (off for new users). Setup commands for Claude Code and the full tool list are in [MCP for AI agents](docs/user-guide/mcp.md) (user guide) and `core/MCP.md`.
 
 ## Building from source
 

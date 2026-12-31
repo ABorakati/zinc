@@ -13,6 +13,14 @@ Use agents with care. They can edit and trash items (the library server) or rewr
 
 ## Library MCP
 
+### Turn it on
+
+Turn on **Settings > AI > Let other AI apps use your library**. It is off when you start with Zinc. If you used Zinc before this setting existed, it is on, so an assistant you connected keeps working.
+
+An assistant you connect here can search and change your library without Zinc asking you. Turn the setting off to stop all of them at once, over HTTP and stdio, also while Zinc is closed. An assistant that is connected at that moment stops within a few seconds. After you turn the setting on again, you may have to restart or reconnect it.
+
+The setting does not change [AI Chat](ai-chat.md), the [`zinc` command](command-line.md), the Word MCP below, or what Word and your browser do with Zinc.
+
 ### Connecting
 
 The easiest way to connect an assistant is **Settings > AI > Other AI apps** in Zinc:

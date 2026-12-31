@@ -3035,22 +3035,34 @@ pub fn run(first_picture_drawn: Option<extern "C" fn()>) {
     }
     // MCP over stdio: AI apps that launch a command (rather than connect to a URL) start
     // `zinc-gpui --mcp-stdio [library.sqlite]`. Serves the library on stdin/stdout without a
-    // window, so it works while Zinc is closed, and exits when the AI app closes the pipe.
+    // window, so it works while Zinc is closed, and exits when the AI app closes the pipe or the
+    // person turns other AI apps off. `--command-stdio` is the same for the `zinc` command, which
+    // that switch does not concern.
     {
         let mut args = std::env::args().skip(1);
-        if args.next().as_deref() == Some("--mcp-stdio") {
+        let mode = args.next();
+        let for_ai_app = mode.as_deref() == Some("--mcp-stdio");
+        if for_ai_app || mode.as_deref() == Some("--command-stdio") {
+            let mode = mode.unwrap_or_default();
+            let refused = || -> ! {
+                eprintln!("{}", zn_engine_ctl::ai_apps::OTHER_APPS_OFF);
+                std::process::exit(1);
+            };
+            if for_ai_app && !zn_engine_ctl::ai_apps::allowed() {
+                refused();
+            }
             let path = match (args.next(), args.next()) {
                 (Some(p), None) => p,
                 // Use the same library selection as desktop startup.
                 (None, None) => match resolve_default_db_path(None, false) {
                     Some(p) => p,
                     None => {
-                        eprintln!("zinc-gpui --mcp-stdio: no library found; pass its path");
+                        eprintln!("zinc-gpui {mode}: no library found; pass its path");
                         std::process::exit(2);
                     }
                 },
                 _ => {
-                    eprintln!("usage: zinc-gpui --mcp-stdio [library.sqlite]");
+                    eprintln!("usage: zinc-gpui {mode} [library.sqlite]");
                     std::process::exit(2);
                 }
             };
@@ -3076,10 +3088,17 @@ pub fn run(first_picture_drawn: Option<extern "C" fn()>) {
                 use_global_plugin_tools: false,
                 ..Default::default()
             };
-            match zn_mcp::mcp::stdio::run_stdio_db_with_options(&path, &opts) {
+            let served = if for_ai_app {
+                let requests = crate::ai_apps::WhileAllowed::stdin(zn_engine_ctl::ai_apps::allowed);
+                zn_mcp::mcp::stdio::run_db_with_reader(&path, &opts, requests)
+            } else {
+                zn_mcp::mcp::stdio::run_stdio_db_with_options(&path, &opts)
+            };
+            match served {
+                Ok(()) if for_ai_app && !zn_engine_ctl::ai_apps::allowed() => refused(),
                 Ok(()) => std::process::exit(0),
                 Err(err) => {
-                    eprintln!("zinc-gpui --mcp-stdio: {err}");
+                    eprintln!("zinc-gpui {mode}: {err}");
                     std::process::exit(1);
                 }
             }
@@ -3120,6 +3139,8 @@ pub fn run(first_picture_drawn: Option<extern "C" fn()>) {
     } else {
         resolve_default_db_path(launch.db_path.clone(), launch.demo)
     };
+    // Before anything of this start leaves a trace: later starts would take a new user for an old one.
+    crate::ai_apps::settle_first_start(resolved_db_path.as_deref());
     let scripted = crate::scripted::requested(resolved_db_path.as_deref());
 
     // One main window per library. A second start raises the first one and ends here, before it

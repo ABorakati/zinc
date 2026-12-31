@@ -799,6 +799,31 @@ fn the_pages_that_ai_settings_left_link_to_the_ai_page(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+fn the_switch_for_other_ai_apps_is_saved_and_shows_their_setup_only_when_on(
+    cx: &mut TestAppContext,
+) {
+    let mut rig = open_settings_rig(cx, "ai-other-apps", "ai", |_| {});
+    for (width, on) in [(480., false), (1200., true)] {
+        rig.cx.simulate_resize(size(px(width), px(2400.)));
+        rig.cx.run_until_parked();
+        assert_eq!(rig.cx.debug_bounds("settings-mcp-setup").is_some(), !on);
+        let switch = rig.cx.debug_bounds("settings-other-ai-apps").expect("switch");
+        assert!(switch.right() <= px(width), "cut off: {switch:?}");
+        rig.cx.simulate_click(switch.center(), gpui::Modifiers::default());
+        rig.draw();
+        assert_eq!(rig.cx.read(|cx| rig.state.read(cx).other_ai_apps), on);
+        assert_eq!(zn_engine_ctl::ai_apps::allowed(), on, "saved");
+        assert_eq!(rig.cx.debug_bounds("settings-mcp-setup").is_some(), on);
+    }
+
+    // Another window of Zinc changed it: opening the page again shows that.
+    zn_engine_ctl::ai_apps::set_allowed(false).unwrap();
+    rig.state.update(rig.cx, |st, cx| st.open_settings(Some("ai"), cx));
+    rig.draw();
+    assert!(rig.cx.debug_bounds("settings-mcp-setup").is_none());
+}
+
+#[gpui::test]
 fn updates_section_loads_channel_and_auto_download_extra_settings(cx: &mut TestAppContext) {
     let mut rig = open_settings_rig(cx, "dec-updates-extra-ini", "updates", |fixture| {
         fs::write(

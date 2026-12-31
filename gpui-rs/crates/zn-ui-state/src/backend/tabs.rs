@@ -967,6 +967,8 @@ impl AppState {
         // Ensure all bundled UI font choices are available when Appearance settings open.
         zn_ui_theme::register_bundled_fonts(cx);
         self.settings_open = true;
+        // Another open window may have changed it.
+        self.other_ai_apps = Self::read_other_ai_apps();
         if let Some(s) = section {
             self.settings_section = s.to_owned();
         }

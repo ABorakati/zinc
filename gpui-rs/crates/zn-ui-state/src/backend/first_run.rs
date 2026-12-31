@@ -168,7 +168,7 @@ impl AppState {
                 return Err(msg);
             }
         }
-        match self.open_as_library(&path) {
+        match self.open_as_library(&path, false) {
             Ok(opened) => {
                 cx.notify();
                 Ok(opened)
@@ -205,7 +205,7 @@ impl AppState {
             );
             return Err(msg);
         }
-        match self.open_as_library(path) {
+        match self.open_as_library(path, true) {
             Ok(opened) => {
                 cx.notify();
                 Ok(opened)
@@ -272,7 +272,7 @@ impl AppState {
                 return Err(msg);
             }
         }
-        let opened = match self.open_as_library(&path) {
+        let opened = match self.open_as_library(&path, false) {
             Ok(opened) => opened,
             Err(e) => {
                 self.toast(
@@ -322,7 +322,7 @@ impl AppState {
                 return Err(msg);
             }
         }
-        let opened = match self.open_as_library(&path) {
+        let opened = match self.open_as_library(&path, false) {
             Ok(opened) => opened,
             Err(e) => {
                 self.toast(
@@ -368,11 +368,16 @@ impl AppState {
     /// Save the pick and open the file in this process: the state becomes the library's, so
     /// every view follows it and the first-run page closes (`open_dialog` starts empty).
     /// `open_fast` makes the one first-write backup first, and refuses to open the library
-    /// when that backup cannot be made.
-    fn open_as_library(&mut self, path: &str) -> Result<String, String> {
+    /// when that backup cannot be made. `existing`: the person had this library before.
+    fn open_as_library(&mut self, path: &str, existing: bool) -> Result<String, String> {
         let next = Self::open_fast(Some(path.to_owned()), false)
             .map_err(|e| format!("Could not open the library ({e:#})."))?;
         *self = next;
+        let ai_settings = zn_engine_ctl::ai_apps::settings_file_path();
+        if let Err(e) = zn_engine_ctl::ai_apps::first_library(&ai_settings, existing) {
+            eprintln!("Could not save the setting for other AI apps: {e:#}");
+        }
+        self.other_ai_apps = Self::read_other_ai_apps();
         if let Err(e) = save_library_setting(path, &DirInput::default()) {
             return Err(format!(
                 "The library opened, but its location could not be saved ({e})."

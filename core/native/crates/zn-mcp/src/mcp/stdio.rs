@@ -83,6 +83,17 @@ pub fn run_stdio_db_with(
 /// [`McpOptions`] (bibliography formatter, plugin tools, filesystem/base directory hooks).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_stdio_db_with_options(db_path: &str, opts: &McpOptions<'_>) -> CoreResult<()> {
+    run_db_with_reader(db_path, opts, std::io::stdin().lock())
+}
+
+/// Like [`run_stdio_db_with_options`], with the requests from `reader`: the caller ends the server
+/// by ending the input, which never cuts off a request that is being worked on.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn run_db_with_reader(
+    db_path: &str,
+    opts: &McpOptions<'_>,
+    reader: impl BufRead,
+) -> CoreResult<()> {
     if !std::path::Path::new(db_path).exists() {
         return Err(CoreError::InvalidInput(format!(
             "database not found: {db_path}"
@@ -90,7 +101,7 @@ pub fn run_stdio_db_with_options(db_path: &str, opts: &McpOptions<'_>) -> CoreRe
     }
     let db = zn_db::db::rusqlite_backend::RusqliteBackend::open_library(db_path)?;
     db.execute_batch("PRAGMA journal_mode = WAL;")?;
-    serve_stdio(&db, opts)
+    serve_reader_writer(&db, opts, reader, std::io::stdout().lock())
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

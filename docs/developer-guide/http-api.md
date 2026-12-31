@@ -80,6 +80,8 @@ Each request gets a new `seq`, and `GET /api/ui/selection` returns the latest as
 
 `core/src/mcp/http.ts` serves a stateless Streamable HTTP MCP endpoint at `POST /mcp` on the same server (GET answers 405). It requires a loopback `Host` and rejects a browser `Origin` that is not exactly the server's own origin. The tools are defined in `core/src/mcp/server.ts`. A stdio transport that opens the SQLite file directly, and so works with the app closed, is `core/scripts/mcp-stdio.ts --db <path>`. For the user-facing setup and tool list see [MCP](../user-guide/mcp.md).
 
+In the desktop app, `/mcp` also follows the switch **Settings > AI > Let other AI apps use your library**. While it is off, a request with the right access token gets `403 {"error": "...", "code": "OTHER_AI_APPS_OFF"}`. AI Chat uses a key of its own, which exists only in memory and opens only `/mcp`. The switch is `otherApps` in `ai.json` in the settings folder (`gpui-rs/crates/zn-engine-ctl/src/ai_apps.rs`). The servers read that file on each request and `zinc-gpui --mcp-stdio` reads it for each line and every 2 seconds, so the switch needs no message between processes. No file, or no `otherApps`, means on; only a first start on a computer without any trace of Zinc saves "off".
+
 The Word add-in has a separate MCP server on port 23125; it is not part of the core.
 
 ## Zotero ports: 23119 (HTTP) & 23116 (Word Processor TCP)

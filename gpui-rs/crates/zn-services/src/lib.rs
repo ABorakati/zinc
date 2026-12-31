@@ -368,6 +368,12 @@ impl ServicesManager {
         Ok((bound_connector, bound_api))
     }
 
+    /// Key with which AI Chat uses the tools of the local server, see [`UiSelectionState::chat_key`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn chat_key(&self) -> String {
+        self.ui_selection.chat_key()
+    }
+
     /// Start the local HTTP & Word Processor servers honouring persisted [`ZoteroCompatSettings`].
     pub fn start_with_compat(
         &mut self,

@@ -145,6 +145,36 @@ fn choosing_create_makes_and_opens_a_library(cx: &mut TestAppContext) {
     });
 }
 
+/// Whoever opens a library they already had used Zinc before, so their AI apps stay connected.
+#[gpui::test]
+fn other_ai_apps_start_off_with_a_new_library_and_on_with_an_existing_one(
+    cx: &mut TestAppContext,
+) {
+    use zn_engine_ctl::ai_apps;
+    let fixture = TempLibraryFixture::empty("first-run-ai-apps").expect("fixture");
+    let source = db_path(&fixture);
+    crate::run_test_app_with_fixture(cx, fixture, move |_fixture, cx| {
+        let file = ai_apps::settings_file_path();
+        for existing in [false, true] {
+            let _ = fs::remove_file(&file);
+            ai_apps::first_start(&file, || false).expect("a computer without Zinc");
+            let state = cx.new(|_| {
+                AppState::open_fast(Some(":memory:".to_owned()), false).expect("empty session")
+            });
+            state.update(cx, |st, cx| {
+                assert!(!st.other_ai_apps, "off while the first-run page is open");
+                if existing {
+                    st.open_first_run_library(&source, cx).expect("open");
+                } else {
+                    st.create_first_run_library(cx).expect("create");
+                }
+                assert_eq!(st.other_ai_apps, existing);
+            });
+            assert_eq!(ai_apps::allowed(), existing, "saved for the next start");
+        }
+    });
+}
+
 #[gpui::test]
 fn choosing_open_opens_the_picked_library_and_refuses_zotero_s_own_database(
     cx: &mut TestAppContext,

@@ -24,7 +24,8 @@ struct McpClient {
 impl McpClient {
     fn spawn(exe: &Path, library: Option<&str>) -> Result<Self, String> {
         let mut cmd = Command::new(exe);
-        cmd.arg("--mcp-stdio")
+        // Not `--mcp-stdio`: that is for AI apps and refuses while they are turned off in Zinc.
+        cmd.arg("--command-stdio")
             .args(library)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

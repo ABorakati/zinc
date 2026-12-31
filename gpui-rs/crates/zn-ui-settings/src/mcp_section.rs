@@ -8,7 +8,7 @@
 #[cfg(any(not(target_arch = "wasm32"), test))]
 use std::path::{Path, PathBuf};
 
-use gpui::prelude::FluentBuilder;
+use gpui::prelude::{FluentBuilder, InteractiveElement as _};
 use gpui::{
     ClipboardItem, Context, Div, Entity, FontWeight, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, px,
@@ -17,7 +17,7 @@ use serde_json::json;
 use zn_ui_state::{AppState, ToastKind};
 use zn_ui_theme::{ButtonVariant, ThemeTokens, button, divider, icon};
 
-use crate::controls::{BadgeTone, filter_chip, setting_row_block, status_badge};
+use crate::controls::{BadgeTone, filter_chip, setting_row, status_badge};
 use crate::sections::SettingMeta;
 use crate::view::SettingsView;
 
@@ -849,6 +849,40 @@ fn client_json_config_path(client: McpClient) -> Option<PathBuf> {
     }
 }
 
+/// What the switch for other AI apps leaves open while it is off. The Word add-in is Windows only.
+fn word_note(allowed: bool, windows: bool) -> Option<&'static str> {
+    (windows && !allowed)
+        .then_some("The Word add-in has AI tools of its own, which this switch does not turn off yet.")
+}
+
+/// Does the setup of an AI app on this computer name Zinc? Only asked at the first start, to keep a
+/// connection that outlived Zinc's own settings. An isolated run never looks at the user's files.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn zinc_is_set_up_in_another_app() -> bool {
+    if zn_ui_theme::platform::config_dir_override().is_some() {
+        return false;
+    }
+    let codex = env_non_empty("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| user_home_dir().map(|home| home.join(".codex")))
+        .map(|dir| dir.join("config.toml"));
+    McpClient::ALL
+        .iter()
+        .filter_map(|&client| client_json_config_path(client))
+        .chain(codex)
+        .any(|path| names_zinc(&path))
+}
+
+/// Looks for how AI apps reach Zinc, in any setup format.
+#[cfg(not(target_arch = "wasm32"))]
+fn names_zinc(config: &Path) -> bool {
+    std::fs::read_to_string(config).is_ok_and(|text| {
+        ["--mcp-stdio", ":23120/mcp", ":23119/mcp"]
+            .iter()
+            .any(|sign| text.contains(sign))
+    })
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn client_json_server_entry(
     client: McpClient,
@@ -1228,6 +1262,7 @@ fn render_endpoint_row(
 /// Performs no file I/O per frame; assistant config files are only read or updated when the user
 /// clicks an Add or Remove button.
 pub(crate) fn render_mcp_row(
+    allowed: bool,
     selected_client: McpClient,
     state: &Entity<AppState>,
     meta: &'static SettingMeta,
@@ -1236,6 +1271,30 @@ pub(crate) fn render_mcp_row(
     theme: &ThemeTokens,
     cx: &mut Context<SettingsView>,
 ) -> Div {
+    #[cfg(not(target_arch = "wasm32"))]
+    let switch = {
+        let state = state.clone();
+        zn_ui_theme::toggle_switch("settings-other-ai-apps", allowed, theme)
+            .debug_selector(|| "settings-other-ai-apps".into())
+            .on_click(move |_ev, _window, cx| {
+                state.update(cx, |s, cx| s.set_other_ai_apps(!s.other_ai_apps, cx));
+            })
+            .into_any_element()
+    };
+    #[cfg(target_arch = "wasm32")]
+    let switch = status_badge("Desktop only", BadgeTone::Muted, theme).into_any_element();
+    // The browser edition always shows the setup, to copy it.
+    let show_setup = allowed || cfg!(target_arch = "wasm32");
+    let description = [meta.description, word_note(show_setup, cfg!(target_os = "windows"))]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let row = setting_row(meta.label, Some(&description), last || show_setup, switch, theme);
+    if !show_setup {
+        return row;
+    }
+
     let mcp_url = mcp_http_url();
     let exe_path = resolved_exe_path();
     let stdio_cmd = format_stdio_command(&exe_path);
@@ -1941,16 +2000,19 @@ pub(crate) fn render_mcp_row(
         .child(divider(theme))
         .child(client_body);
 
-    let ctrl = div()
-        .flex()
-        .flex_col()
-        .gap(px(10.))
-        .w_full()
-        .child(server_card)
-        .child(setup_card)
-        .into_any_element();
-
-    setting_row_block(meta.label, meta.description, last, ctrl, theme)
+    row.child(
+        div()
+            .debug_selector(|| "settings-mcp-setup".into())
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .w_full()
+            .min_w_0()
+            .pb(px(12.))
+            .child(server_card)
+            .child(setup_card),
+    )
+    .when(!last, |row| row.child(divider(theme)))
 }
 
 #[cfg(test)]
@@ -1969,6 +2031,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp test dir");
         dir
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn every_setup_that_zinc_offers_is_recognised_as_a_connection_to_zinc() {
+        let dir = unique_temp_dir("names_zinc");
+        let file = dir.join("config");
+        assert!(!names_zinc(&file), "no file");
+        std::fs::write(&file, r#"{"mcpServers": {"other": {"command": "node"}}}"#).unwrap();
+        assert!(!names_zinc(&file));
+        for &client in McpClient::ALL {
+            let spec = client_setup_spec(client, "http://127.0.0.1:23120/mcp", "/opt/zinc-gpui");
+            for setup in [spec.command, spec.alt_command, spec.config_snippet]
+                .into_iter()
+                .flatten()
+            {
+                std::fs::write(&file, &setup).unwrap();
+                assert!(names_zinc(&file), "{client:?}: {setup}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_switch_for_other_ai_apps_names_word_only_on_windows_and_only_when_off() {
+        assert!(word_note(false, true).is_some_and(|note| note.contains("Word add-in")));
+        for (allowed, windows) in [(true, true), (true, false), (false, false)] {
+            assert_eq!(word_note(allowed, windows), None);
+        }
     }
 
     #[test]

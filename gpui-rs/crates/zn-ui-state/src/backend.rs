@@ -311,6 +311,8 @@ pub struct AppState {
     #[cfg(not(target_arch = "wasm32"))]
     research_bridge: Option<Arc<dyn zn_wasm_runtime::ResearchWorkflowBridge>>,
     pub ai_chat: crate::types::AiChatPrefs,
+    /// The "Other AI apps" switch as last read; the servers read its file themselves.
+    pub other_ai_apps: bool,
     #[cfg(not(target_arch = "wasm32"))]
     plugin_reader_host: zn_wasm_runtime::PluginReaderHost,
     /// Event bus of the current runtime, separately locked so pointer input never waits for guest code.
@@ -1593,6 +1595,7 @@ impl AppState {
             #[cfg(not(target_arch = "wasm32"))]
             research_bridge: None,
             ai_chat: prefs.ai_chat.clone(),
+            other_ai_apps: Self::read_other_ai_apps(),
             #[cfg(not(target_arch = "wasm32"))]
             plugin_reader_host,
             #[cfg(not(target_arch = "wasm32"))]
@@ -2044,10 +2047,36 @@ impl AppState {
         cx.notify();
     }
 
-    /// Address and access token of Zinc's local server, for the tools of AI Chat.
+    /// Address of Zinc's local server and the key of AI Chat for its tools.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn local_server_access(&self) -> Option<(String, String)> {
-        Some((self.services.api_base_url()?, self.services.access_token()))
+        Some((self.services.api_base_url()?, self.services.chat_key()))
+    }
+
+    /// The saved "Other AI apps" switch. The browser edition serves no other apps.
+    pub(crate) fn read_other_ai_apps() -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            zn_engine_ctl::ai_apps::allowed()
+        }
+        #[cfg(target_arch = "wasm32")]
+        false
+    }
+
+    /// Lets AI apps other than Zinc's own chat use the library, or stops them. Counts at once for
+    /// every way they connect: the window, the background service and commands they started.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_other_ai_apps(&mut self, allowed: bool, cx: &mut Context<Self>) {
+        if let Err(err) = zn_engine_ctl::ai_apps::set_allowed(allowed) {
+            self.toast(
+                "Could not save the setting for other AI apps",
+                Some(format!("{err:#}")),
+                ToastKind::Error,
+                cx,
+            );
+        }
+        self.other_ai_apps = Self::read_other_ai_apps();
+        cx.notify();
     }
 
     /// Drain the items the item menu queued for AI Chat.

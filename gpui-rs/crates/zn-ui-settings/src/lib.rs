@@ -20,6 +20,8 @@ mod watched_folders_section;
 mod zotero_local_section;
 mod zotero_port_section;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use mcp_section::zinc_is_set_up_in_another_app;
 pub use sections::{
     ALL_SHORTCUTS, SectionId, SettingMeta, ShortcutEntry, matching_settings_for_section,
     query_tokens, section_match_count,
