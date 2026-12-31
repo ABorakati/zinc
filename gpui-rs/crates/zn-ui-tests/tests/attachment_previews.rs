@@ -15,7 +15,7 @@ use gpui::{
 use zn_base::traits::{SqlBackend, SqlValue};
 use zn_db::db::libraries::USER_LIBRARY;
 use zn_ui_itempane::ItemPaneView;
-use zn_ui_state::{ActiveDialog, AppState, MenuAction, PopupMenuItem, PreparePreviews};
+use zn_ui_state::{ActiveDialog, AppState, ChildOrder, MenuAction, PopupMenuItem, PreparePreviews};
 use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture, find_repo_demo_pdf, seed_keys};
 
 const PARENT: &str = seed_keys::ITEM_LANCET;
@@ -1321,6 +1321,19 @@ fn the_main_file_keeps_its_place_and_has_a_label(cx: &mut TestAppContext) {
     assert!(tops[0] < tops[1] && tops[1] < tops[2], "{tops:?}");
     let label = r.cx.debug_bounds("main-file-label").expect("the label").top();
     assert!((label - tops[1]).abs() < px(12.), "{label:?} is on the card of the first PDF: {tops:?}");
+
+    // By title, the other PDF comes first. The same file has the label, and opens.
+    r.state.update(r.cx, |s, cx| {
+        s.patch_item_field("PDFTWO", "title", "A first name".into(), cx);
+        s.set_child_order(ChildOrder::ByTitle);
+        cx.notify();
+    });
+    r.settle_n(8);
+    let tops = ["ip-att-more-PDFTWO", "ip-att-more-PAGE", "ip-att-more-PDFONE"].map(|id| r.cx.debug_bounds(id).expect(id).top());
+    assert!(tops[0] < tops[1] && tops[1] < tops[2], "{tops:?}");
+    let label = r.cx.debug_bounds("main-file-label").expect("the label").top();
+    assert!((label - tops[2]).abs() < px(12.), "{label:?} is on the card of the first PDF: {tops:?}");
+    assert_eq!(r.cx.read(|cx| r.state.read(cx).main_file_of(PARENT)).as_deref(), Some("PDFONE"));
 }
 
 /// The oldest PDF of the article is gone, and a newer one is there: **Open PDF**, the preview at the top and the label
@@ -1368,4 +1381,30 @@ fn a_pdf_that_exists_goes_before_an_older_one_that_is_gone(cx: &mut TestAppConte
         s.run_menu_action(MenuAction::OpenItemPrimary(PARENT.to_owned()), cx);
         assert_eq!(s.active_tab, zn_ui_state::ActiveTab::Reader("PDFGOOD1".to_owned()));
     });
+}
+
+#[gpui::test]
+fn the_notes_of_a_paper_are_sorted_by_date_or_by_title(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let db = r._fixture.open_db().expect("open db");
+    db.execute("DELETE FROM items WHERE parent_key = ?1", &[text(PARENT)]).expect("no attachments");
+    for (key, title, date) in [("NOTEOLD1", "Second by title", "2026-01-01"), ("NOTENEW1", "First by title", "2026-01-02")] {
+        db.execute(
+            "INSERT INTO items(key, item_type, parent_key, title, data, date_added, date_modified, deleted, library_id)
+             VALUES(?, 'note', ?, ?, '{}', ?, ?, 0, 1)",
+            &[text(key), text(PARENT), text(title), text(date), text(date)],
+        )
+        .expect("insert a note");
+    }
+    drop(db);
+    for (order, old_first) in [(ChildOrder::ByDate, true), (ChildOrder::ByTitle, false)] {
+        r.state.update(r.cx, |s, cx| {
+            s.load_selected_detail_sync();
+            s.set_child_order(order);
+            cx.notify();
+        });
+        r.settle_n(3);
+        let [old, new] = ["ip-note-row-NOTEOLD1", "ip-note-row-NOTENEW1"].map(|id| r.cx.debug_bounds(id).expect(id).top());
+        assert_eq!(old < new, old_first, "{order:?}");
+    }
 }

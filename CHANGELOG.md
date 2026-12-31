@@ -28,6 +28,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Less memory:** Zinc keeps the previews it prepared in much less memory, and reserves less for drawing PDFs. On Linux it also returns memory that it no longer needs. Previews appear as quickly as before.
 - **Safer questions in AI Chat:** **Allow** works only after the question has been in its place for a moment without typing, so a click or key meant for something else is not an answer. Dialogs, menus and messages of plugins wait while Zinc asks whether an assistant or a program may do something.
 - **A label for the main file (@alberti42):** if a paper has several files, the label **Main** marks the one that **Open PDF** opens. It no longer moves to the top: the attachments are shown by the date they were added, and in the list the notes come after them.
+- **Sort the files and notes of a paper (@alberti42):** under **Customise**, choose **By date** or **By title**. **Open PDF** opens the same file in both orders.
 
 ### Fixed
 

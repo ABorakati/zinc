@@ -4686,6 +4686,9 @@
     "state.web_sync.err.read_key": "Could not read your Zotero API key",
     "state.web_sync.err.unlock_keychain": "Unlock the keychain, or enter the key again in Settings, under Sync.",
     "list.child.main_file": "Main file",
-    "list.child.main_label": "Main"
+    "list.child.main_label": "Main",
+    "card.child_order": "Files and notes of a paper",
+    "card.child_order.date": "By date",
+    "card.child_order.title": "By title"
   }
 }

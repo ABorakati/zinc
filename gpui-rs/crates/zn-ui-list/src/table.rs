@@ -25,7 +25,7 @@ use zn_ui_theme::{
     with_alpha,
 };
 
-use zn_ui_state::attachment_kind::main_file_to_label;
+use zn_ui_state::attachment_kind::{in_order, main_file_to_label};
 
 use crate::a11y::{RowClick, row_name};
 use crate::ItemsPaneView;
@@ -458,7 +458,7 @@ fn push_item_and_children(st: &AppState, idx: usize, rows: &mut Vec<TableRow>) {
     if has_children && st.expanded_items.contains(&item.key) {
         if let Some(children) = st.item_children.get(&item.key) {
             let main = main_file_to_label(children);
-            for child in children {
+            for child in in_order(children, st.child_order) {
                 rows.push(TableRow::Child {
                     parent_index: idx,
                     parent_key: item.key.clone(),

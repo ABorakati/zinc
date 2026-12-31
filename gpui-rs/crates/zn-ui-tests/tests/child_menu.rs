@@ -8,7 +8,7 @@ use zn_base::traits::{SqlBackend as _, SqlValue};
 use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 use zn_ui_list::ItemsPaneView;
 use zn_ui_state::backend::menus_extra::ExtraAction;
-use zn_ui_state::{AppState, GroupBy, LibraryView, MenuAction, PopupMenuItem, QuickSearchMode, ViewMode};
+use zn_ui_state::{AppState, ChildOrder, GroupBy, LibraryView, MenuAction, PopupMenuItem, QuickSearchMode, ViewMode};
 
 const ITEM: &str = "PARENT01";
 
@@ -547,7 +547,7 @@ fn an_attachment_without_an_address_or_a_file_says_so(cx: &mut TestAppContext) {
     assert_eq!(titles, ["This attachment has no file on this computer"]);
 }
 
-/// The attachments come before the notes, both by date. The main file keeps its place and has a label.
+/// The attachments come before the notes, in the order chosen under **Customise**. The main file keeps its label.
 #[gpui::test]
 fn the_main_file_has_a_label_in_both_views(cx: &mut TestAppContext) {
     for mode in [ViewMode::Cards, ViewMode::Table] {
@@ -560,7 +560,26 @@ fn the_main_file_has_a_label_in_both_views(cx: &mut TestAppContext) {
             s.toggle_item_children(ITEM, cx);
         });
         r.cx.run_until_parked();
-        assert_eq!(r.children(), ["ATTGONE1", "ATTLINK1", "ATTPDF01", "NOTE0001"]);
+        for (order, rows) in [
+            (ChildOrder::ByDate, ["ATTGONE1", "ATTLINK1", "ATTPDF01", "NOTE0001"]),
+            (ChildOrder::ByTitle, ["ATTGONE1", "ATTPDF01", "ATTLINK1", "NOTE0001"]),
+        ] {
+            r.state.update(r.cx, |s, cx| {
+                s.set_child_order(order);
+                cx.notify();
+            });
+            r.cx.run_until_parked();
+            let drawn = rows.map(|_| {
+                r.cx.simulate_keystrokes("down");
+                r.cx.run_until_parked();
+                r.selected().unwrap_or_default()
+            });
+            assert_eq!(drawn, rows, "{mode:?}, {order:?}");
+            for _ in rows {
+                r.cx.simulate_keystrokes("up");
+                r.cx.run_until_parked();
+            }
+        }
 
         let label = r.cx.debug_bounds("main-file-label").expect("the label").center();
         r.cx.simulate_click(label, Modifiers::default());
@@ -570,7 +589,6 @@ fn the_main_file_has_a_label_in_both_views(cx: &mut TestAppContext) {
         // A single file needs no label.
         r.state.update(r.cx, |s, cx| s.delete_permanently(&["ATTGONE1".to_owned()], cx));
         r.cx.run_until_parked();
-        assert_eq!(r.children(), ["ATTLINK1", "ATTPDF01", "NOTE0001"]);
         assert!(r.cx.debug_bounds("main-file-label").is_none(), "{mode:?}");
     }
 }

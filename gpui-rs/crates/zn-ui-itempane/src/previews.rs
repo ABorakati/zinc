@@ -1138,9 +1138,9 @@ impl ItemPaneView {
         detail: &ItemDetail,
         cx: &mut Context<Self>,
     ) {
-        let mut atts: Vec<ChildSummary> = detail
-            .children
-            .iter()
+        let child_order = self.state.read(cx).child_order;
+        let mut atts: Vec<ChildSummary> = zn_ui_state::attachment_kind::in_order(&detail.children, child_order)
+            .into_iter()
             .filter(|c| c.item_type == "attachment")
             .cloned()
             .collect();

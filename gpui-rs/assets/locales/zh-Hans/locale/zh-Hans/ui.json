@@ -4440,6 +4440,9 @@
     "state.web_sync.err.read_key": "无法读取您的 Zotero API 密钥",
     "state.web_sync.err.unlock_keychain": "请解锁钥匙串，或在“设置”中的“同步”下重新输入密钥。",
     "list.child.main_file": "主文件",
-    "list.child.main_label": "主文件"
+    "list.child.main_label": "主文件",
+    "card.child_order": "文献的文件和笔记",
+    "card.child_order.date": "按日期",
+    "card.child_order.title": "按标题"
   }
 }

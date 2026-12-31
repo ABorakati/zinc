@@ -5123,6 +5123,9 @@
     "state.web_sync.err.read_key": "تعذرت قراءة مفتاح Zotero API الخاص بك",
     "state.web_sync.err.unlock_keychain": "افتح سلسلة المفاتيح، أو أعد إدخال المفتاح في الإعدادات ضمن المزامنة.",
     "list.child.main_file": "الملف الرئيسي",
-    "list.child.main_label": "رئيسي"
+    "list.child.main_label": "رئيسي",
+    "card.child_order": "ملفات الورقة وملاحظاتها",
+    "card.child_order.date": "حسب التاريخ",
+    "card.child_order.title": "حسب العنوان"
   }
 }

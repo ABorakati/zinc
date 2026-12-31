@@ -7,6 +7,7 @@
 use std::collections::HashSet;
 
 use gpui::Context;
+use zn_ui_state::attachment_kind::in_order;
 use zn_ui_state::{AppState, GroupBy, LibraryView};
 
 use crate::ItemsPaneView;
@@ -79,7 +80,7 @@ impl ItemsPaneView {
 /// The key and the type of the attachment or note to select once `child_key` is gone: the one below it, else the one
 /// above it.
 pub(crate) fn row_after_removal(st: &AppState, parent_key: &str, child_key: &str) -> Option<(String, String)> {
-    let children = st.item_children.get(parent_key)?;
+    let children = in_order(st.item_children.get(parent_key)?, st.child_order);
     let at = children.iter().position(|c| c.key == child_key)?;
     let next = children.get(at + 1).or_else(|| children.get(at.checked_sub(1)?))?;
     Some((next.key.clone(), next.item_type.clone()))

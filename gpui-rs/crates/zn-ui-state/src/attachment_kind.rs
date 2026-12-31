@@ -4,6 +4,7 @@
 //! The reader also opens the file types that installed plugins add (DjVu, ...): those count as
 //! [`AttachmentKind::Pdf`] here, and [`plugin_document_format`] tells which plugin reads them.
 
+use crate::ChildOrder;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -69,9 +70,14 @@ fn main_file_rank(c: &ChildSummary) -> Option<(u8, bool)> {
     Some((rank, !c.has_file))
 }
 
-/// Puts the attachments of an item before its notes. Both keep their order.
-pub fn put_attachments_before_notes(children: &mut [ChildSummary]) {
-    children.sort_by_key(|c| c.item_type != "attachment");
+/// The attachments of an item and then its notes, each in `order`. `children` are in the order they were added.
+pub fn in_order(children: &[ChildSummary], order: ChildOrder) -> Vec<&ChildSummary> {
+    let mut sorted: Vec<&ChildSummary> = children.iter().collect();
+    if order == ChildOrder::ByTitle {
+        sorted.sort_by_cached_key(|c| c.title.to_lowercase());
+    }
+    sorted.sort_by_key(|c| c.item_type != "attachment");
+    sorted
 }
 
 fn main_mime(content_type: &str) -> String {

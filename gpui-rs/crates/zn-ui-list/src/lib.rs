@@ -31,6 +31,7 @@ use gpui::{
     Role, ScrollStrategy, StatefulInteractiveElement, Styled, StyledText, Subscription,
     UniformListScrollHandle, Window, div, point, px,
 };
+use zn_ui_state::attachment_kind::in_order;
 use zn_ui_state::backend::child_menu::CHILD_MENU_W;
 use zn_ui_state::{
     ActiveAdvancedSearch, ActiveTab, AppState, CardDensity, CardTileMode, CardViewConfig,
@@ -1380,8 +1381,7 @@ impl ItemsPaneView {
             if let Some(first) = st
                 .item_children
                 .get(&parent_key)
-                .and_then(|kids| kids.first())
-                .cloned()
+                .and_then(|kids| in_order(kids, st.child_order).first().map(|&first| first.clone()))
             {
                 let mode = st.view_mode;
                 select_child_in_state(
@@ -2675,7 +2675,7 @@ fn visible_nav_entries(st: &AppState) -> Vec<ListNavEntry> {
         });
         if (item.attachment_count + item.note_count) > 0 && st.expanded_items.contains(&key) {
             if let Some(children) = st.item_children.get(&key) {
-                for child in children {
+                for child in in_order(children, st.child_order) {
                     out.push(ListNavEntry::Child {
                         parent_index: item_index,
                         parent_key: key.clone(),

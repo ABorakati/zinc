@@ -12,7 +12,7 @@ use gpui::{
 use serde_json::Value;
 use zn_i18n::MsgId;
 use zn_ui_state::{
-    AppState, CardDensity, CardTileMode, CardViewConfig, ChildSummary, CitationCopy,
+    AppState, CardDensity, CardTileMode, CardViewConfig, ChildOrder, ChildSummary, CitationCopy,
     DragItemsPayload, GroupBy, ItemSummary, LibraryView, MenuAction, ViewMode,
 };
 use zn_ui_theme::bidi::{bidi_isolate, field_direction, safe_truncate_chars, Dir};
@@ -23,7 +23,7 @@ use zn_ui_theme::{
     LogicalStyled, ScrollEdges, ThemeTokens, WhenExt,
 };
 
-use zn_ui_state::attachment_kind::main_file_to_label;
+use zn_ui_state::attachment_kind::{in_order, main_file_to_label};
 
 use crate::a11y::{row_name, RowClick};
 use crate::card_thumbs::{pdf_attachment_key, render_card_tile, resolve_card_tile, CardTile};
@@ -1342,6 +1342,7 @@ pub(crate) fn build_card_rows(st: &AppState) -> Vec<CardListRow> {
         &st.collapsed_groups,
         &st.expanded_items,
         &st.item_children,
+        st.child_order,
     )
 }
 
@@ -1353,6 +1354,7 @@ pub(crate) fn build_card_rows_from(
     collapsed_groups: &HashSet<String>,
     expanded_items: &HashSet<String>,
     item_children: &HashMap<String, Vec<ChildSummary>>,
+    child_order: ChildOrder,
 ) -> Vec<CardListRow> {
     let mut rows = Vec::with_capacity(items.len());
     if group_by != GroupBy::None {
@@ -1371,6 +1373,7 @@ pub(crate) fn build_card_rows_from(
                         idx,
                         expanded_items,
                         item_children,
+                        child_order,
                         &mut rows,
                     );
                 }
@@ -1378,7 +1381,7 @@ pub(crate) fn build_card_rows_from(
         }
     } else {
         for idx in 0..items.len() {
-            push_card_item_and_children(items, idx, expanded_items, item_children, &mut rows);
+            push_card_item_and_children(items, idx, expanded_items, item_children, child_order, &mut rows);
         }
     }
     rows
@@ -1389,6 +1392,7 @@ fn push_card_item_and_children(
     idx: usize,
     expanded_items: &HashSet<String>,
     item_children: &HashMap<String, Vec<ChildSummary>>,
+    child_order: ChildOrder,
     rows: &mut Vec<CardListRow>,
 ) {
     let Some(item) = items.get(idx) else {
@@ -1404,7 +1408,7 @@ fn push_card_item_and_children(
         if let Some(children) = item_children.get(&item.key) {
             let count = children.len();
             let main = main_file_to_label(children);
-            for (c_idx, child) in children.iter().enumerate() {
+            for (c_idx, child) in in_order(children, child_order).into_iter().enumerate() {
                 rows.push(CardListRow::Child {
                     parent_index: idx,
                     parent_key: item.key.clone(),
@@ -1521,8 +1525,10 @@ fn card_structure_sig(
     collapsed_groups: &HashSet<String>,
     expanded_items: &HashSet<String>,
     item_children: &HashMap<String, Vec<ChildSummary>>,
+    child_order: ChildOrder,
 ) -> u64 {
     let mut hasher = DefaultHasher::new();
+    child_order.hash(&mut hasher);
     collapsed_groups.len().hash(&mut hasher);
     let mut collapsed_acc = 0u64;
     for key in collapsed_groups {
@@ -1625,6 +1631,7 @@ fn card_sync_state(st: &AppState) -> CardListSyncState {
             &st.collapsed_groups,
             &st.expanded_items,
             &st.item_children,
+            st.child_order,
         ),
         avg_card_h_bits: 0,
     }
@@ -1898,6 +1905,7 @@ pub(crate) fn render_cards_view(
                 &st.collapsed_groups,
                 &st.expanded_items,
                 &st.item_children,
+                st.child_order,
             );
             if can_defer_non_structural_reload(
                 is_scrolling,
@@ -4275,6 +4283,7 @@ mod tests {
             &collapsed_groups,
             &expanded_items,
             &item_children,
+            ChildOrder::default(),
         );
 
         assert_eq!(rows.len(), 6);
@@ -4333,6 +4342,7 @@ mod tests {
             &HashSet::new(),
             &expanded,
             &children,
+            ChildOrder::default(),
         );
 
         assert_eq!(rows.len(), 3);
@@ -4392,6 +4402,7 @@ mod tests {
             show_abstract: true,
             show_tags: true,
             tile: CardTileMode::Off,
+            child_order: ChildOrder::default(),
             fetch_site_icons: false,
             show_checkbox: false,
             show_star: true,

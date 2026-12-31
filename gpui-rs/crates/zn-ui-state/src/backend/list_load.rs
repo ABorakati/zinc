@@ -581,16 +581,14 @@ pub fn load_children_for_parents(
     }
     for children in out.values_mut() {
         find_files_to_choose_from(db, db_path, base_dir, children);
-        crate::attachment_kind::put_attachments_before_notes(children);
     }
     out
 }
 
 impl AppState {
-    /// Replace the attachments and notes that the list shows below an item, the attachments first.
+    /// Replace the attachments and notes that the list shows below an item.
     pub(super) fn set_item_children(&mut self, key: &str, mut children: Vec<ChildSummary>) {
         self.find_files(&mut children);
-        crate::attachment_kind::put_attachments_before_notes(&mut children);
         self.item_children.insert(key.to_owned(), children);
         self.note_children_change(key);
     }

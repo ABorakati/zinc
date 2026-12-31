@@ -2337,9 +2337,9 @@ pub fn render_notes_section(
     cx: &mut Context<ItemPaneView>,
 ) -> Div {
     let parent_key = data_str(detail, "key").to_owned();
-    let notes: Vec<&ChildSummary> = detail
-        .children
-        .iter()
+    let child_order = view.state.read(cx).child_order;
+    let notes: Vec<&ChildSummary> = zn_ui_state::attachment_kind::in_order(&detail.children, child_order)
+        .into_iter()
         .filter(|c| c.item_type == "note")
         .collect();
     let notes_count = notes.len() as i64;
@@ -2533,6 +2533,7 @@ pub fn render_notes_section(
                     .child(
                         div()
                             .id(SharedString::from(format!("ip-note-row-{nk}")))
+                            .debug_selector(|| format!("ip-note-row-{nk}"))
                             .flex()
                             .w_full()
                             .items_center()
@@ -2709,9 +2710,9 @@ pub fn render_attachments_section(
     let parent_key = data_str(detail, "key").to_owned();
     let parent_title = data_str(detail, "title").to_owned();
     let is_standalone_att = data_str(detail, "itemType") == "attachment";
-    let atts: Vec<ChildSummary> = detail
-        .children
-        .iter()
+    let child_order = view.state.read(cx).child_order;
+    let atts: Vec<ChildSummary> = zn_ui_state::attachment_kind::in_order(&detail.children, child_order)
+        .into_iter()
         .filter(|c| c.item_type == "attachment")
         .cloned()
         .collect();

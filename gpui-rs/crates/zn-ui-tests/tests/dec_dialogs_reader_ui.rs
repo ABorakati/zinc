@@ -1011,9 +1011,11 @@ fn customise_cards_keeps_reset_and_done_visible_in_a_short_window(cx: &mut TestA
     };
     click(vcx, "card-opt-fetch-site-icons");
     click(vcx, "card-tile-pdf");
+    click(vcx, "child-order-title");
     let custom = state.read_with(vcx, |st, _| st.card_view_config());
     assert!(!custom.fetch_site_icons);
     assert_eq!(custom.tile, CardTileMode::PdfOnly);
+    assert_eq!(custom.child_order, zn_ui_state::ChildOrder::ByTitle);
     let reload = || {
         AppState::open(Some(":memory:".into()), false)
             .expect("reload isolated preferences")

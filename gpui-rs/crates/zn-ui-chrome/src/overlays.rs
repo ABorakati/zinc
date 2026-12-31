@@ -14,7 +14,7 @@ use gpui::{
 };
 use zn_ui_state::{
     ActiveDialog, ActiveTab, AppState, SyncPartner, COLLECTION_ICONS, COLLECTION_PALETTE, CardDensity,
-    CardTileMode, ConflictResolution, MenuAction, NotificationEntry, OpenMenu,
+    CardTileMode, ChildOrder, ConflictResolution, MenuAction, NotificationEntry, OpenMenu,
     PendingExternalAttachment, PendingUpdateNotificationAction, PopupMenuItem, SyncConflictChoice,
     SyncState, TOAST_VISIBLE_LIMIT, ToastKind, ToastMessage, UpdateNotificationPhase, ViewMode,
     notifications_now_ms, palette_hex, parse_date_ms,
@@ -3739,6 +3739,17 @@ impl OverlayHostView {
                 theme,
                 &self.state,
                 |st, mode| st.card_tile_mode = mode,
+            ))
+            .child(card_choice_row(
+                heading(tr(MsgId::CardChildOrder)),
+                cards.child_order,
+                &[
+                    ("child-order-date", tr(MsgId::CardChildOrderDate), ChildOrder::ByDate),
+                    ("child-order-title", tr(MsgId::CardChildOrderTitle), ChildOrder::ByTitle),
+                ],
+                theme,
+                &self.state,
+                AppState::set_child_order,
             ))
             .child(toggle(
                 "card-opt-fetch-site-icons",

@@ -425,6 +425,7 @@ pub struct AppState {
     pub view_mode: ViewMode,
     pub card_density: CardDensity,
     pub card_tile_mode: CardTileMode,
+    pub child_order: ChildOrder,
     pub card_fetch_site_icons: bool,
     pub show_card_tags: bool,
     pub show_card_star: bool,
@@ -1725,6 +1726,7 @@ impl AppState {
             view_mode: prefs.view_mode,
             card_density: prefs.card_density,
             card_tile_mode: prefs.card_tile_mode,
+            child_order: prefs.child_order,
             card_fetch_site_icons: prefs.card_fetch_site_icons,
             show_card_tags: prefs.show_card_tags,
             show_card_star: prefs.show_card_star,
@@ -4362,6 +4364,7 @@ impl AppState {
             show_abstract: self.show_card_abstract,
             show_tags: self.show_card_tags,
             tile: self.card_tile_mode,
+            child_order: self.child_order,
             fetch_site_icons: self.card_fetch_site_icons,
             show_checkbox: self.show_list_checkboxes,
             show_star: self.show_card_star,
@@ -4386,9 +4389,17 @@ impl AppState {
         cx.notify();
     }
 
+    /// Sort the attachments and notes of each paper in another way, in the list and in the item pane.
+    pub fn set_child_order(&mut self, order: ChildOrder) {
+        self.child_order = order;
+        self.bump_items_revision();
+        self.item_pane_changed();
+    }
+
     fn restore_card_defaults(&mut self) {
         self.card_density = CardDensity::Comfortable;
         self.card_tile_mode = CardTileMode::default();
+        self.set_child_order(ChildOrder::default());
         self.card_fetch_site_icons = true;
         self.show_card_tags = true;
         self.show_card_star = true;
