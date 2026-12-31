@@ -1577,7 +1577,7 @@ impl ZincApp {
                         if let Some(ctrl) = this.chat_controller.as_ref() {
                             let st = state.read(cx);
                             ctrl.set_attachments_base_dir(st.attachments_base_dir.as_deref());
-                            ctrl.set_local_server(st.local_server_access());
+                            ctrl.set_local_server(st.local_server_access(), st.services_starting());
                         }
                         let items = state.update(cx, |st, _| st.take_pending_chat_items());
                         if !items.is_empty() {
@@ -6926,8 +6926,9 @@ impl ZincApp {
                 library_tools: None,
             },
         );
-        ctrl.set_helper_model(self.state.read(cx).ai_chat.helper_model.clone());
-        ctrl.set_local_server(self.state.read(cx).local_server_access());
+        let st = self.state.read(cx);
+        ctrl.set_helper_model(st.ai_chat.helper_model.clone());
+        ctrl.set_local_server(st.local_server_access(), st.services_starting());
         let bridge = ctrl.research_bridge();
         self.state.update(cx, |st, _| {
             st.set_research_workflow_bridge(Some(bridge));

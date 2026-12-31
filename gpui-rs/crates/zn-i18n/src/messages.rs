@@ -3828,7 +3828,7 @@ define_messages! {
     AppChatScopeChanged => { key: "app.chat.scope_changed", en: "What the chat can open has changed. Your next message starts a new session." },
     AppChatSessionExpired => { key: "app.chat.session_expired", en: "Your chat session expired. Reconnect to continue." },
     AppChatCouldNotStartAgent => { key: "app.chat.could_not_start_agent", en: "Could not start {agent}: {err}", args: ["agent", "err"] },
-    AppChatLocalConnLimited => { key: "app.chat.local_conn_limited", en: "Zinc's local connection is not running, so the assistant can only {can}. It cannot add, organise or export anything. Restart Zinc to get this back.", args: ["can"] },
+    AppChatLocalConnLimited => { key: "app.chat.local_conn_limited", en: "Zinc's local connection is not running, so the assistant can only {can}. It cannot add, organise or export anything. Start a new chat to try again. If this stays, restart Zinc.", args: ["can"] },
     AppChatCanReadAndSuggest => { key: "app.chat.can_read_and_suggest", en: "read papers and suggest edits" },
     AppChatCanReadOnly => { key: "app.chat.can_read_only", en: "read papers" },
     AppChatStoppedUnexpectedly => { key: "app.chat.stopped_unexpectedly", en: "Assistant stopped unexpectedly (exit code {code}).", args: ["code"] },

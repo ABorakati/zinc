@@ -140,7 +140,7 @@
     "app.chat.could_not_send": "Could not send question: {err}",
     "app.chat.could_not_start_agent": "Could not start {agent}: {err}",
     "app.chat.folder_full_path_hint": "Type the full path of a folder, such as ~/.local/bin.",
-    "app.chat.local_conn_limited": "Zinc's local connection is not running, so the assistant can only {can}. It cannot add, organise or export anything. Restart Zinc to get this back.",
+    "app.chat.local_conn_limited": "Zinc's local connection is not running, so the assistant can only {can}. It cannot add, organise or export anything. Start a new chat to try again. If this stays, restart Zinc.",
     "app.chat.no_such_folder": "There is no such folder.",
     "app.chat.permission_changed": "Permission policy changed. Previous session was closed; reconnect to continue.",
     "app.chat.pick_assistant_first": "Pick an assistant before asking.",

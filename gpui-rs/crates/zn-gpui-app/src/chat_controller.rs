@@ -2745,9 +2745,14 @@ impl ChatController {
         }
     }
 
-    /// Zinc's local server and its access token, for Zinc's own tools.
-    pub fn set_local_server(&self, server: Option<(String, String)>) {
-        self.server_tools.set_server(server);
+    /// Zinc's local server and its access token, for Zinc's own tools. A chat that connects while
+    /// Zinc is `starting` it waits for it, so that the assistant gets all tools.
+    pub fn set_local_server(&self, server: Option<(String, String)>, starting: bool) {
+        if starting {
+            self.server_tools.set_starting();
+        } else {
+            self.server_tools.set_server(server);
+        }
     }
 
     fn note_problem(&mut self, problem: Option<String>) {
@@ -3340,6 +3345,7 @@ impl ChatController {
     }
 
     fn disconnect_and_shutdown_broker(&mut self) {
+        self.server_tools.set_server(None);
         self.disconnect_agent_only("assistant disabled or app exiting");
         if let Some(tx) = self.broker_tx.take() {
             let _ = tx.send(BrokerOp::Shutdown);
@@ -3359,6 +3365,8 @@ impl ChatController {
     /// Explicitly kills any running agent process, revokes all broker sessions,
     /// and waits for background teardown (call on app exit or test cleanup).
     pub fn shutdown(&mut self) {
+        // Nothing may still wait for it: the threads are joined below.
+        self.server_tools.set_server(None);
         self.bump_gen();
         self.fail_active_bridge_turn(ResearchBridgeError::Cancelled);
         self.refuse_changes();
@@ -5800,7 +5808,7 @@ mod tests {
     fn the_assistant_carries_the_mark_that_makes_the_zinc_command_ask() {
         let ws = temp_workspace("mark");
         let mut ctrl = make_ctrl(true, seed_db(), &ws);
-        ctrl.set_local_server(Some(("http://127.0.0.1:24680".to_owned(), "key".to_owned())));
+        ctrl.set_local_server(Some(("http://127.0.0.1:24680".to_owned(), "key".to_owned())), false);
         ack(&mut ctrl);
         let name = zn_engine_ctl::assistant_command::ASSISTANT_ENV;
         submit(&mut ctrl, &format!("echo-env {name}"));
@@ -6266,7 +6274,7 @@ mod tests {
     fn a_job_session_carries_the_mark_that_makes_the_zinc_command_ask() {
         let ws = temp_workspace("helper-mark");
         let mut ctrl = make_ctrl(true, seed_db(), &ws);
-        ctrl.set_local_server(Some(("http://127.0.0.1:24680".to_owned(), "key".to_owned())));
+        ctrl.set_local_server(Some(("http://127.0.0.1:24680".to_owned(), "key".to_owned())), false);
         ack(&mut ctrl);
         let name = zn_engine_ctl::assistant_command::ASSISTANT_ENV;
         let start = ctrl.helper_for("fixture", Vec::new()).expect("a helper");

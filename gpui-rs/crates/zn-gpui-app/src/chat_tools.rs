@@ -6,7 +6,7 @@
 //! from the UI thread.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -19,12 +19,22 @@ const LIST_TIMEOUT: Duration = Duration::from_secs(10);
 /// An import or a search for full text can take minutes.
 const CALL_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_ANSWER_BYTES: u64 = 32 * 1024 * 1024;
+/// Zinc starts its plugins before its local server, and a chat can be opened before that.
+const START_WAIT: Duration = Duration::from_secs(15);
 const NOT_RUNNING: &str = "Zinc's local connection is not running.";
 
 /// Zinc's local server. No `Debug` output shows the key.
 pub(crate) struct ServerTools {
-    server: RwLock<Option<Server>>,
+    place: Mutex<Place>,
+    started: Condvar,
     agent: ureq::Agent,
+}
+
+enum Place {
+    /// Zinc is still starting it.
+    Starting,
+    Off,
+    At(Server),
 }
 
 #[derive(Clone)]
@@ -50,27 +60,56 @@ impl ServerTools {
             .timeout_connect(Some(CONNECT_TIMEOUT))
             .build();
         Self {
-            server: RwLock::new(None),
+            place: Mutex::new(Place::Off),
+            started: Condvar::new(),
             agent: config.into(),
         }
     }
 
+    fn place(&self) -> MutexGuard<'_, Place> {
+        self.place.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub(crate) fn set_server(&self, server: Option<(String, String)>) {
-        let mut held = self.server.write().unwrap_or_else(|e| e.into_inner());
-        if held.as_ref().map(|server| &server.access) != server.as_ref() {
-            *held = server.map(|access| {
+        let mut place = self.place();
+        match server {
+            Some(access) if matches!(&*place, Place::At(held) if held.access == access) => return,
+            Some(access) => {
                 let mut secrets = vec![access.1.clone()];
                 secrets.extend(zn_engine_ctl::local_auth::load_token());
                 secrets.retain(|secret| !secret.is_empty());
-                Server { access, secrets }
-            });
+                *place = Place::At(Server { access, secrets });
+            }
+            None => *place = Place::Off,
+        }
+        drop(place);
+        self.started.notify_all();
+    }
+
+    /// Zinc is starting the server: questions to it wait for a while instead of failing.
+    pub(crate) fn set_starting(&self) {
+        *self.place() = Place::Starting;
+    }
+
+    /// The server, after waiting for it while it starts.
+    fn server(&self) -> Option<Server> {
+        let (place, _) = self
+            .started
+            .wait_timeout_while(self.place(), START_WAIT, |place| matches!(place, Place::Starting))
+            .unwrap_or_else(|e| e.into_inner());
+        match &*place {
+            Place::At(server) => Some(server.clone()),
+            Place::Starting | Place::Off => None,
         }
     }
 
     /// The port of the server, as text.
     pub(crate) fn port(&self) -> Option<String> {
-        let held = self.server.read().unwrap_or_else(|e| e.into_inner());
-        let (_, port) = held.as_ref()?.access.0.rsplit_once(':')?;
+        let place = self.place();
+        let Place::At(server) = &*place else {
+            return None;
+        };
+        let (_, port) = server.access.0.rsplit_once(':')?;
         Some(port.trim_end_matches('/').to_owned())
     }
 
@@ -91,12 +130,7 @@ impl ServerTools {
 
     fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, HostError> {
         let unavailable = || HostError::Unavailable(NOT_RUNNING.to_owned());
-        let Server { access: (url, key), secrets } = self
-            .server
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .ok_or_else(unavailable)?;
+        let Server { access: (url, key), secrets } = self.server().ok_or_else(unavailable)?;
         let failed = |error: ureq::Error| match error {
             ureq::Error::Timeout(_) => HostError::Unavailable(
                 zn_i18n::t(zn_i18n::MsgId::AppChatToolTimeout).to_string(),
@@ -303,6 +337,42 @@ mod tests {
                 .handle_mcp_jsonrpc(&session.token, &request.to_string(), 1)
                 .expect("answer")
         }
+    }
+
+    #[test]
+    fn a_chat_opened_while_zinc_starts_waits_for_its_tools() {
+        let mut services = zn_services::ServicesManager::new();
+        let server = Arc::new(ServerTools::new());
+        server.set_starting();
+        assert_eq!(server.port(), None);
+        let asking = std::thread::spawn({
+            let tools = KnownTools::new(server.clone());
+            move || tools.list()
+        });
+        services
+            .start_connector(zn_services::ConnectorServerConfig {
+                port: 0,
+                fallback_ephemeral: true,
+                retry_preferred: false,
+                db_path: None,
+            })
+            .expect("local server");
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!asking.is_finished(), "it failed instead of waiting");
+        let url = services.connector_base_url().expect("address");
+        server.set_server(Some((url, services.chat_key())));
+        let listed = asking.join().unwrap().expect("tools");
+        assert!(listed.iter().any(|t| t["name"] == "add_items"));
+
+        // Zinc could not start it, or AI Chat was turned off: nothing keeps waiting.
+        server.set_starting();
+        let asking = std::thread::spawn({
+            let tools = KnownTools::new(server.clone());
+            move || tools.list()
+        });
+        server.set_server(None);
+        assert!(matches!(asking.join().unwrap(), Err(HostError::Unavailable(_))));
+        services.stop_connector();
     }
 
     #[test]

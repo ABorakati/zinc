@@ -3602,7 +3602,7 @@
     "app.chat.scope_changed": "聊天可访问的范围已更改。您的下一条消息将开始新会话。",
     "app.chat.session_expired": "您的聊天会话已过期，请重新连接以继续。",
     "app.chat.could_not_start_agent": "无法启动 {agent}：{err}",
-    "app.chat.local_conn_limited": "Zinc 的本地连接未运行，因此助手只能{can}，无法添加、整理或导出任何内容。重启 Zinc 即可恢复。",
+    "app.chat.local_conn_limited": "Zinc 的本地连接未运行，因此助手只能{can}，无法添加、整理或导出任何内容。请新建对话重试。如果问题仍然存在，请重启 Zinc。",
     "app.chat.can_read_and_suggest": "阅读论文并建议编辑",
     "app.chat.can_read_only": "阅读论文",
     "app.chat.stopped_unexpectedly": "助手意外停止（退出代码 {code}）。",
