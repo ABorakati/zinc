@@ -271,6 +271,12 @@ impl ItemPaneView {
         f32::from(-self.panel_scroll.offset().y)
     }
 
+    /// The keys of the files that a section shows for the selected item.
+    pub fn test_files_of(&self, section: zn_ui_state::ItemSection, cx: &gpui::App) -> Vec<String> {
+        let Some(detail) = self.state.read(cx).selected_detail.clone() else { return Vec::new() };
+        crate::sections::files_of(self, &detail, section, cx).into_iter().map(|c| c.key).collect()
+    }
+
     /// The attachment held at the top.
     pub fn test_held_attachment(&self) -> Option<String> {
         self.held_attachment.borrow().clone()

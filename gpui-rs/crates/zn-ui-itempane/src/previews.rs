@@ -29,7 +29,7 @@ use gpui::{
 };
 use web_time::Instant;
 use zn_ui_state::{
-    AttachmentKind, ChildSummary, ItemDetail, MenuAction, ToastKind, classify_attachment,
+    AttachmentKind, ChildSummary, ItemDetail, ItemSection, MenuAction, ToastKind, classify_attachment,
 };
 use zn_ui_state::backend::child_menu::CHILD_MENU_W;
 use zn_ui_theme::{ThemeTokens, icon, icon_button, main_file_label, with_alpha};
@@ -39,7 +39,7 @@ use crate::header::{is_double_click, page_arrows, page_label, pane_vertical_scro
 use crate::pdf_pages::{PdfPages, render_pages};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::pdf_pages::page_px;
-use crate::sections::resolve_attachment_path_and_url;
+use crate::sections::{files_of, resolve_attachment_path_and_url};
 use crate::util::{file_manager_name, reveal_in_file_manager};
 
 /// How many of an item's attachments get a preview card.
@@ -75,6 +75,8 @@ pub const HEADER_STAGE_THRESHOLD_H: f32 = 324.0;
 pub const HEADER_DEFAULT_EXPANDED_H: f32 = 356.0;
 /// Minimum item pane width (at scale 1.0) at which all 7 section tabs display text labels.
 pub const TAB_LABELS_MIN_WIDTH: f32 = 480.0;
+/// What the "AI notes" tab needs in addition, on a paper that has it.
+pub const AGENT_FILES_TAB_WIDTH: f32 = 100.0;
 /// Default collapsed (compact portrait thumbnail) and expanded heights of the header preview stage.
 pub(crate) const HEADER_PREVIEW_COLLAPSED_H: f32 = 154.0;
 /// Default measured width of the header preview stage before layout runs.
@@ -1138,19 +1140,15 @@ impl ItemPaneView {
         .detach();
     }
 
-    /// Start making the previews of the selected item's attachments that are not made yet.
+    /// Start making the previews of the files in this section that are not made yet.
     pub(crate) fn ensure_attachment_previews(
         &mut self,
         detail: &ItemDetail,
+        section: ItemSection,
         cx: &mut Context<Self>,
     ) {
-        let child_order = self.state.read(cx).child_order;
-        let mut atts: Vec<ChildSummary> = zn_ui_state::attachment_kind::in_order(&detail.children, child_order)
-            .into_iter()
-            .filter(|c| c.item_type == "attachment")
-            .cloned()
-            .collect();
-        // The same files as in `render_attachments_section`.
+        let mut atts = files_of(self, detail, section, cx);
+        // The same files as in `render_attachment_cards`.
         atts.retain(|c| c.link_mode.as_deref() != Some("linked_url"));
         #[cfg(not(target_arch = "wasm32"))]
         self.look_for_later_files(atts.iter().skip(MAX_PREVIEWS).map(|a| a.key.clone()).collect(), cx);

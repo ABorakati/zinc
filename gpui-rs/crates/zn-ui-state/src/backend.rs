@@ -500,6 +500,8 @@ pub struct AppState {
     pub two_page_files_preview: bool,
     /// When the previews of the papers around the selected one are made ahead.
     pub prepare_previews: PreparePreviews,
+    /// Whether the item pane shows agent files (`AGENTS.md`, `AGENTS-<name>.md`) in a section of their own.
+    pub agent_files_section: bool,
     /// Asks the system whether the computer runs on its battery. Tests give their own answer.
     pub on_battery: fn() -> bool,
     /// Order of the item pane's movable sections, top to bottom (all sections, saved with prefs).
@@ -1816,6 +1818,7 @@ impl AppState {
             two_page_preview: prefs.two_page_preview,
             two_page_files_preview: prefs.two_page_files_preview,
             prepare_previews: prefs.prepare_previews,
+            agent_files_section: prefs.agent_files_section,
             on_battery: crate::power::on_battery,
             item_section_order: merge_section_order(&prefs.item_section_order),
             sidebar_section_order: crate::sidebar_sections::merge_sidebar_order(
@@ -10134,6 +10137,7 @@ mod tests {
             link_mode: None,
             has_file: true,
             annotation_count: 0,
+            agent_file: false,
         };
         let children = vec![
             child("NOTE0001", "note", "paper.pdf", None),

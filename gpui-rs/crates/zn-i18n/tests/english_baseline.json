@@ -4877,6 +4877,10 @@
     "card.child_order.title": "By title",
     "chat.perm.shared_files_note": "{files}: Everyone in the group will see this file.",
     "chat.agent_file.created": "The assistant created “{title}”.",
-    "chat.agent_file.updated": "The assistant updated “{title}”."
+    "chat.agent_file.updated": "The assistant updated “{title}”.",
+    "itempane.section.ai_notes": "AI notes",
+    "itempane.no_ai_notes": "No AI notes",
+    "settings.row.integrations.agent_files_section.label": "Show AI notes in their own section",
+    "settings.row.integrations.agent_files_section.desc": "The item pane shows the files in which assistants keep their notes under \"AI notes\". When this is off, files such as AGENTS.md and AGENTS-<name>.md are shown together with the other attachments."
   }
 }

@@ -4254,6 +4254,7 @@ mod tests {
             link_mode: None,
             has_file: item_type == "attachment",
             annotation_count: 2,
+            agent_file: false,
         }
     }
 

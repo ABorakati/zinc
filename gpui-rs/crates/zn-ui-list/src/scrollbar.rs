@@ -1113,6 +1113,7 @@ mod tests {
                     link_mode: None,
                     has_file: false,
                     annotation_count: 0,
+                    agent_file: false,
                 },
                 child_index: 0,
                 is_last: true,

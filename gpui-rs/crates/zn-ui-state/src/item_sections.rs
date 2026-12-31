@@ -3,6 +3,7 @@
 
 use gpui::{Context, SharedString};
 
+use crate::ChildSummary;
 use crate::backend::AppState;
 
 /// One movable section of the item pane.
@@ -12,6 +13,8 @@ pub enum ItemSection {
     Abstract,
     Notes,
     Attachments,
+    /// The files in which assistants keep their notes. Shown only with [`AppState::agent_files_section`].
+    AgentFiles,
     Collections,
     Tags,
     Related,
@@ -19,11 +22,12 @@ pub enum ItemSection {
 
 impl ItemSection {
     /// Default top-to-bottom order.
-    pub const DEFAULT_ORDER: [ItemSection; 7] = [
+    pub const DEFAULT_ORDER: [ItemSection; 8] = [
         ItemSection::Info,
         ItemSection::Abstract,
         ItemSection::Attachments,
         ItemSection::Notes,
+        ItemSection::AgentFiles,
         ItemSection::Collections,
         ItemSection::Tags,
         ItemSection::Related,
@@ -36,6 +40,7 @@ impl ItemSection {
             Self::Abstract => "abstract",
             Self::Notes => "notes",
             Self::Attachments => "attachments",
+            Self::AgentFiles => "agent-files",
             Self::Collections => "collections",
             Self::Tags => "tags",
             Self::Related => "related",
@@ -49,6 +54,7 @@ impl ItemSection {
             Self::Abstract => "section:abstract",
             Self::Notes => "section:notes",
             Self::Attachments => "section:attachments",
+            Self::AgentFiles => "section:agent-files",
             Self::Collections => "section:collections",
             Self::Tags => "section:tags",
             Self::Related => "section:related",
@@ -68,6 +74,7 @@ impl ItemSection {
             Self::Abstract => "Abstract",
             Self::Notes => "Notes",
             Self::Attachments => "Attachments",
+            Self::AgentFiles => "AI notes",
             Self::Collections => "Collections",
             Self::Tags => "Tags",
             Self::Related => "Related",
@@ -82,6 +89,7 @@ impl ItemSection {
             Self::Abstract => MsgId::ItemPaneSecAbstract,
             Self::Notes => MsgId::ItemPaneSecNotes,
             Self::Attachments => MsgId::ItemPaneSecAttachments,
+            Self::AgentFiles => MsgId::ItemPaneSecAiNotes,
             Self::Collections => MsgId::SidebarCollections,
             Self::Tags => MsgId::ItemPaneSecTags,
             Self::Related => MsgId::ItemPaneSecRelated,
@@ -94,6 +102,7 @@ impl ItemSection {
             Self::Abstract => "align-left",
             Self::Notes => "sticky-note",
             Self::Attachments => "paperclip",
+            Self::AgentFiles => "sparkles",
             Self::Collections => "library",
             Self::Tags => "tag",
             Self::Related => "link-2",
@@ -103,7 +112,7 @@ impl ItemSection {
 
 /// Merge a saved order (ids as stored in the preferences) with the sections the app knows:
 /// unknown ids and repeats are dropped, sections missing from the saved order are appended in
-/// their default order.
+/// their default order. An order saved before there were agent files gets them after the attachments.
 pub fn merge_section_order(saved: &[String]) -> Vec<ItemSection> {
     let mut out: Vec<ItemSection> = Vec::with_capacity(ItemSection::DEFAULT_ORDER.len());
     for raw in saved {
@@ -113,12 +122,22 @@ pub fn merge_section_order(saved: &[String]) -> Vec<ItemSection> {
             }
         }
     }
+    let new = !out.contains(&ItemSection::AgentFiles);
     for s in ItemSection::DEFAULT_ORDER {
         if !out.contains(&s) {
             out.push(s);
         }
     }
+    if new {
+        put_agent_files_after_attachments(&mut out);
+    }
     out
+}
+
+fn put_agent_files_after_attachments(order: &mut Vec<ItemSection>) {
+    order.retain(|s| *s != ItemSection::AgentFiles);
+    let after = order.iter().position(|s| *s == ItemSection::Attachments).map_or(order.len(), |i| i + 1);
+    order.insert(after, ItemSection::AgentFiles);
 }
 
 /// Ids to store in the preferences. An empty list means the default order.
@@ -188,6 +207,16 @@ pub fn step_section(
 }
 
 impl AppState {
+    /// Whether the item pane shows this file under "AI notes" and not under "Attachments".
+    pub fn is_shown_as_agent_file(&self, child: &ChildSummary) -> bool {
+        self.agent_files_section && child.agent_file
+    }
+
+    fn has_agent_files_section(&self) -> bool {
+        let detail = self.selected_detail.as_ref();
+        detail.is_some_and(|d| d.children.iter().any(|c| self.is_shown_as_agent_file(c)))
+    }
+
     /// The sections the item pane shows, top to bottom (those shown in panels of their own are
     /// left out).
     pub fn item_pane_sections(&self) -> Vec<ItemSection> {
@@ -195,7 +224,20 @@ impl AppState {
             .iter()
             .copied()
             .filter(|s| !self.detached_sections.contains(s))
+            .filter(|s| *s != ItemSection::AgentFiles || self.has_agent_files_section())
             .collect()
+    }
+
+    /// Change the order. On a paper without agent files, their section is not shown: it then stays right after the
+    /// attachments if it was there.
+    fn reorder_sections(&mut self, change: impl FnOnce(&mut Vec<ItemSection>) -> bool) -> bool {
+        let together = [ItemSection::Attachments, ItemSection::AgentFiles];
+        let keep = !self.has_agent_files_section() && self.item_section_order.windows(2).any(|pair| pair == together);
+        let changed = change(&mut self.item_section_order);
+        if keep {
+            put_agent_files_after_attachments(&mut self.item_section_order);
+        }
+        changed
     }
 
     /// Put `section` right before `before` (or last), and save the order.
@@ -205,7 +247,7 @@ impl AppState {
         before: Option<ItemSection>,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !move_section_before(&mut self.item_section_order, section, before) {
+        if !self.reorder_sections(|order| move_section_before(order, section, before)) {
             return false;
         }
         self.save_prefs_now();
@@ -221,7 +263,7 @@ impl AppState {
         cx: &mut Context<Self>,
     ) -> bool {
         let visible = self.item_pane_sections();
-        if !step_section(&mut self.item_section_order, &visible, section, delta) {
+        if !self.reorder_sections(|order| step_section(order, &visible, section, delta)) {
             return false;
         }
         self.save_prefs_now();
@@ -313,8 +355,15 @@ mod tests {
         let merged = merge_section_order(&saved);
         assert_eq!(
             ids(&merged),
-            vec!["tags", "abstract", "info", "attachments", "notes", "collections", "related"]
+            vec!["tags", "abstract", "info", "attachments", "notes", "agent-files", "collections", "related"]
         );
+    }
+
+    #[test]
+    fn an_older_order_gets_the_agent_files_after_the_attachments() {
+        let saved = ["attachments", "info", "abstract", "notes", "collections", "tags", "related"];
+        let merged = merge_section_order(&saved.map(str::to_owned));
+        assert_eq!(ids(&merged)[..3], ["attachments", "agent-files", "info"]);
     }
 
     #[test]
@@ -323,7 +372,7 @@ mod tests {
         let mut o = ItemSection::DEFAULT_ORDER.to_vec();
         assert!(move_section_before(&mut o, ItemSection::Tags, Some(ItemSection::Info)));
         let stored = section_order_to_ids(&o);
-        assert_eq!(stored.len(), 7);
+        assert_eq!(stored.len(), 8);
         assert_eq!(merge_section_order(&stored), o);
     }
 

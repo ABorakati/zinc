@@ -4476,6 +4476,7 @@ mod tests {
             link_mode: Some("imported_file".to_owned()),
             has_file: true,
             annotation_count: 0,
+            agent_file: false,
         };
         for fulltext in [false, true] {
             let mut app = AppState::open(None, true).expect("demo state");

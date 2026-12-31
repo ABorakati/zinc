@@ -1478,6 +1478,14 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         ],
     },
     SettingMeta {
+        id: "integrations.agent_files_section",
+        section: SectionId::Ai,
+        group: Some("AI notes"),
+        label: "Show AI notes in their own section",
+        description: Some("The item pane shows the files in which assistants keep their notes under \"AI notes\". When this is off, files such as AGENTS.md and AGENTS-<name>.md are shown together with the other attachments."),
+        keywords: &["ai", "agent", "agents", "files", "notes", "assistant", "attachments", "section", "item pane"],
+    },
+    SettingMeta {
         id: "ai.search_by_meaning",
         section: SectionId::Ai,
         group: Some("Search by meaning (semantic search)"),
@@ -2135,6 +2143,7 @@ pub fn localized_group_label(group: &'static str) -> gpui::SharedString {
     use zn_ui_theme::tr;
     match group {
         "AI Chat" => tr(MsgId::SettingsGrpAiChat),
+        "AI notes" => tr(MsgId::ItemPaneSecAiNotes),
         "Other AI apps" => tr(MsgId::SettingsGrpOtherAiApps),
         "Command line" => tr(MsgId::SettingsGrpCommandLine),
         "Tools from plugins" => tr(MsgId::SetRowAiPluginToolsLbl),
@@ -2337,6 +2346,7 @@ pub fn localized_setting_label(meta: &SettingMeta) -> gpui::SharedString {
         "integrations.terminal_command" => tr(MsgId::SetRowIntegrationsTerminalCommandLbl),
         "integrations.ai_skill" => tr(MsgId::SetRowIntegrationsAiSkillLbl),
         "ai.plugin_tools" => tr(MsgId::SetRowAiPluginToolsLbl),
+        "integrations.agent_files_section" => tr(MsgId::SetRowAgentFilesSectionLbl),
         "ai.search_by_meaning" => tr(MsgId::SetRowGeneralGraphicsEmbeddingsGpuLbl),
         "shortcuts.reference" => tr(MsgId::SetRowShortcutsReferenceLbl),
         "updates.version" => tr(MsgId::SetRowUpdatesVersionLbl),
@@ -2522,6 +2532,7 @@ pub fn localized_setting_description(meta: &SettingMeta) -> Option<gpui::SharedS
         "integrations.terminal_command" => Some(tr(MsgId::SetRowIntegrationsTerminalCommandDesc)),
         "integrations.ai_skill" => Some(tr(MsgId::SetRowIntegrationsAiSkillDesc)),
         "ai.plugin_tools" => Some(tr(MsgId::SetRowAiPluginToolsDesc)),
+        "integrations.agent_files_section" => Some(tr(MsgId::SetRowAgentFilesSectionDesc)),
         "ai.search_by_meaning" => Some(tr(MsgId::SetRowAiSearchByMeaningDesc)),
         "shortcuts.reference" => Some(tr(MsgId::SetRowShortcutsReferenceDesc)),
         "updates.version" => Some(tr(MsgId::SetRowUpdatesVersionDesc)),
@@ -2752,6 +2763,7 @@ mod tests {
                 "integrations.mcp",
                 "integrations.ai_skill",
                 "ai.plugin_tools",
+                "integrations.agent_files_section",
                 "ai.search_by_meaning",
             ]
         );
