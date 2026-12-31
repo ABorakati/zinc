@@ -1548,6 +1548,9 @@ fn card_structure_sig(
                 child.item_type.hash(&mut h);
                 child.title.hash(&mut h);
                 child.content_type.hash(&mut h);
+                // Both can change which file is the main one.
+                child.link_mode.hash(&mut h);
+                child.has_file.hash(&mut h);
                 child.annotation_count.hash(&mut h);
             }
         }
@@ -4221,6 +4224,21 @@ mod tests {
             creators: None,
             tags: None,
         }
+    }
+
+    #[test]
+    fn the_cards_are_built_again_when_another_file_becomes_the_main_one() {
+        let sig = |has_file: bool, link_mode: &str| {
+            let mut child = sample_child("PDF00001", "attachment", "One");
+            child.has_file = has_file;
+            child.link_mode = Some(link_mode.to_owned());
+            let open = HashSet::from(["ITEM0001".to_owned()]);
+            let children = HashMap::from([("ITEM0001".to_owned(), vec![child])]);
+            card_structure_sig(&HashSet::new(), &open, &children, ChildOrder::ByDate)
+        };
+        assert_eq!(sig(true, "linked_file"), sig(true, "linked_file"));
+        assert_ne!(sig(true, "linked_file"), sig(false, "linked_file"));
+        assert_ne!(sig(true, "linked_file"), sig(true, "linked_url"));
     }
 
     fn sample_child(key: &str, item_type: &str, title: &str) -> ChildSummary {

@@ -2338,12 +2338,21 @@ pub fn render_notes_section(
 ) -> Div {
     let parent_key = data_str(detail, "key").to_owned();
     let child_order = view.state.read(cx).child_order;
-    let notes: Vec<&ChildSummary> = zn_ui_state::attachment_kind::in_order(&detail.children, child_order)
+    let open_note_key = view.open_note_key.clone();
+    let mut by_place = detail.children.clone();
+    let open_note = by_place.iter_mut().find(|c| open_note_key.as_deref() == Some(c.key.as_str()));
+    let mut place = view.open_note_place.borrow_mut();
+    match (open_note, place.as_ref()) {
+        (Some(note), Some((key, title))) if *key == note.key => note.title.clone_from(title),
+        (note, _) => *place = note.map(|note| (note.key.clone(), note.title.clone())),
+    }
+    drop(place);
+    let notes: Vec<&ChildSummary> = zn_ui_state::attachment_kind::in_order(&by_place, child_order)
         .into_iter()
         .filter(|c| c.item_type == "note")
+        .filter_map(|placed| detail.children.iter().find(|c| c.key == placed.key))
         .collect();
     let notes_count = notes.len() as i64;
-    let open_note_key = view.open_note_key.clone();
 
     let add_btn = render_small_action_btn(
         "ip-notes-add-head",

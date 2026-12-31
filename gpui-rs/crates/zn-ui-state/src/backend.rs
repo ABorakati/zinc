@@ -5069,7 +5069,7 @@ impl AppState {
     }
 
     /// The attachment to open for an item of the list. The list does not look at the disk, so when the item has several
-    /// files this may be another one than its `primary_attachment`: one of the same type that exists.
+    /// files this may be another one than its `primary_attachment`: one that exists, or one that a plugin opens.
     pub fn main_file_to_open(&self, item: &ItemSummary) -> Option<String> {
         let main = item.primary_attachment.as_ref()?;
         let other = (item.attachment_count > 1)
@@ -5078,7 +5078,6 @@ impl AppState {
             .and_then(|mut detail| {
                 self.find_files(&mut detail.children);
                 crate::attachment_kind::primary_attachment(&detail.children)
-                    .filter(|c| c.content_type.as_deref() == Some(main.content_type.as_str()))
                     .map(|c| c.key.clone())
             });
         Some(other.unwrap_or_else(|| main.key.clone()))

@@ -160,6 +160,8 @@ pub struct ItemPaneView {
     /// Rubber-band stretch when the item pane's body is scrolled past its top or bottom.
     pub(crate) elastic: ElasticScroll,
     pub(crate) open_note_key: Option<String>,
+    /// The open note and the title it had when it was opened. By title, the note stays there while its text changes.
+    pub(crate) open_note_place: RefCell<Option<(String, String)>>,
     pub(crate) note_view_mode: NoteViewMode,
     pub(crate) note_color_panel: NoteColorPanel,
     pub(crate) expanded_creators: bool,
@@ -444,6 +446,7 @@ impl ItemPaneView {
             panel_scroll: ScrollHandle::new(),
             elastic: ElasticScroll::new(),
             open_note_key: None,
+            open_note_place: RefCell::new(None),
             note_view_mode: NoteViewMode::Rich,
             note_color_panel: NoteColorPanel::None,
             expanded_creators: false,

@@ -27,6 +27,7 @@ use gpui::{
     list, point, px, rgb,
 };
 use serde_json::Value;
+use zn_ui_state::attachment_kind::primary_attachment;
 use zn_ui_state::backend::saved_search_full;
 use zn_ui_state::{
     ActiveAdvancedSearch, AppState, CardDensity, CardTileMode, CardViewConfig, GroupBy,
@@ -4206,8 +4207,8 @@ fn open_semantic_hit(
     }
 
     if let Some(att_key) = st.item_children.get(item_key).and_then(|kids| {
-        kids.iter()
-            .find(|c| c.item_type == "attachment")
+        primary_attachment(kids)
+            .or_else(|| kids.iter().find(|c| c.item_type == "attachment"))
             .map(|c| c.key.clone())
     }) {
         st.open_attachment_replacing_new_tab(&att_key, hit_title, item_key, tab_id, cx);
@@ -4287,8 +4288,8 @@ fn open_fulltext_hit(
     }
 
     if let Some(att_key) = st.item_children.get(&hit.key).and_then(|kids| {
-        kids.iter()
-            .find(|c| c.item_type == "attachment")
+        primary_attachment(kids)
+            .or_else(|| kids.iter().find(|c| c.item_type == "attachment"))
             .map(|c| c.key.clone())
     }) {
         st.open_attachment_replacing_new_tab(&att_key, hit_title, &hit.key, tab_id, cx);
@@ -4455,4 +4456,54 @@ fn meta_sep(size: Pixels, theme: &ThemeTokens) -> impl IntoElement {
         .text_size(size)
         .text_color(theme.muted_foreground)
         .child("·")
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use gpui::{AppContext as _, TestAppContext};
+    use zn_ui_state::ActiveTab;
+
+    use super::*;
+
+    /// The library lists none of the items here, so the main file comes from the files that are already read.
+    #[gpui::test]
+    fn a_hit_opens_the_main_file_and_not_the_oldest_one(cx: &mut TestAppContext) {
+        let file = |key: &str, content_type: &str| zn_ui_state::ChildSummary {
+            key: key.to_owned(),
+            item_type: "attachment".to_owned(),
+            title: key.to_owned(),
+            content_type: Some(content_type.to_owned()),
+            link_mode: Some("imported_file".to_owned()),
+            has_file: true,
+            annotation_count: 0,
+        };
+        for fulltext in [false, true] {
+            let mut app = AppState::open(None, true).expect("demo state");
+            app.items = Default::default();
+            app.item_children.insert(
+                "ARTICLE1".to_owned(),
+                vec![file("WEBPAGE1", "text/html"), file("MAINPDF1", "application/pdf")],
+            );
+            let state = cx.new(|_| app);
+            state.update(cx, |st, cx| {
+                if fulltext {
+                    let hit = SearchHit {
+                        key: "ARTICLE1".to_owned(),
+                        title: "An article".to_owned(),
+                        creators_summary: String::new(),
+                        year: None,
+                        snippet: String::new(),
+                        matched_in: Vec::new(),
+                        rank: 0.0,
+                        matched_attachment_key: None,
+                        matched_page: None,
+                    };
+                    open_fulltext_hit(st, &hit, 0, "", "tab", cx);
+                } else {
+                    open_semantic_hit(st, "ARTICLE1", None, "An article", 0, "", "tab", cx);
+                }
+                assert_eq!(st.active_tab, ActiveTab::Reader("MAINPDF1".to_owned()), "fulltext: {fulltext}");
+            });
+        }
+    }
 }

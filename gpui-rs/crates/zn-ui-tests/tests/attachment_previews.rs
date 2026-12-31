@@ -1383,6 +1383,43 @@ fn a_pdf_that_exists_goes_before_an_older_one_that_is_gone(cx: &mut TestAppConte
     });
 }
 
+/// The label and "Open PDF" agree when a plugin opens one of the files.
+#[gpui::test]
+fn the_main_file_can_be_one_that_a_plugin_opens(cx: &mut TestAppContext) {
+    use zn_wasm_runtime::document_format::{self as formats, DocumentFormatManifestConfig, DocumentFormatRegistration};
+    let r = rig(cx);
+    let db = r._fixture.open_db().expect("open db");
+    db.execute("DELETE FROM items WHERE parent_key = ?1", &[text(PARENT)]).expect("no attachments");
+    drop(db);
+    let page = write_file(&r._fixture, "page.html", b"<html></html>");
+    let scan = write_file(&r._fixture, "scan.znmainfile", b"scan");
+    seed_attachment(&r._fixture, "WEBPAGE1", "text/html", "page.html", &page);
+    seed_attachment(&r._fixture, "PLUGIN01", "application/x-zinc-main-file", "scan.znmainfile", &scan);
+    let manifest = serde_json::json!({
+        "document_format": { "label": "Scan", "extensions": ["znmainfile"], "mime_types": ["application/x-zinc-main-file"] }
+    });
+    let config = DocumentFormatManifestConfig::parse_from_manifest(&manifest).expect("manifest").expect("a format");
+    r.state.update(r.cx, |s, cx| {
+        s.reload_items_sync();
+        s.item_children.clear();
+        s.expanded_items.clear();
+        s.toggle_item_children(PARENT, cx);
+        let mut all: Vec<_> = formats::registered().iter().map(|f| (**f).clone()).collect();
+        all.push(DocumentFormatRegistration {
+            plugin_id: "main-file@zinc.test".into(),
+            plugin_name: "Scans".into(),
+            config,
+            wasm_path: "/nowhere/plugin.wasm".into(),
+            cwasm_path: "/nowhere/plugin.format.cwasm".into(),
+        });
+        formats::publish(all);
+        let label = zn_ui_state::attachment_kind::main_file_to_label(&s.item_children[PARENT]);
+        assert_eq!((label, s.main_file_of(PARENT).as_deref()), (Some("PLUGIN01"), Some("PLUGIN01")));
+        let others = formats::registered().iter().filter(|f| f.plugin_id != "main-file@zinc.test").map(|f| (**f).clone()).collect();
+        formats::publish(others);
+    });
+}
+
 #[gpui::test]
 fn the_notes_of_a_paper_are_sorted_by_date_or_by_title(cx: &mut TestAppContext) {
     let mut r = rig(cx);
@@ -1407,4 +1444,25 @@ fn the_notes_of_a_paper_are_sorted_by_date_or_by_title(cx: &mut TestAppContext) 
         let [old, new] = ["ip-note-row-NOTEOLD1", "ip-note-row-NOTENEW1"].map(|id| r.cx.debug_bounds(id).expect(id).top());
         assert_eq!(old < new, old_first, "{order:?}");
     }
+
+    // An open note keeps its place while its first words change, and moves when it is closed.
+    r.view.update_in(r.cx, |v, window, cx| v.test_edit_note("NOTEOLD1", window, cx));
+    r.settle_n(3);
+    let db = r._fixture.open_db().expect("open db");
+    db.execute("UPDATE items SET title = 'A new start' WHERE key = 'NOTEOLD1'", &[]).expect("other first words");
+    drop(db);
+    let old_first = |r: &mut Rig| {
+        r.state.update(r.cx, |s, cx| {
+            s.load_selected_detail_sync();
+            cx.notify();
+        });
+        r.settle_n(3);
+        let [old, new] = ["ip-note-row-NOTEOLD1", "ip-note-row-NOTENEW1"].map(|id| r.cx.debug_bounds(id).expect(id).top());
+        old < new
+    };
+    assert!(!old_first(&mut r), "while it is open");
+    r.view.update(r.cx, |v, cx| {
+        v.test_click_close(cx);
+    });
+    assert!(old_first(&mut r), "after it is closed");
 }

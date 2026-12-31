@@ -74,7 +74,7 @@ fn main_file_rank(c: &ChildSummary) -> Option<(u8, bool)> {
 pub fn in_order(children: &[ChildSummary], order: ChildOrder) -> Vec<&ChildSummary> {
     let mut sorted: Vec<&ChildSummary> = children.iter().collect();
     if order == ChildOrder::ByTitle {
-        sorted.sort_by_cached_key(|c| c.title.to_lowercase());
+        sorted.sort_by_cached_key(|c| c.title.trim().to_lowercase());
     }
     sorted.sort_by_key(|c| c.item_type != "attachment");
     sorted

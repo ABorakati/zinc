@@ -551,7 +551,7 @@ fn an_attachment_without_an_address_or_a_file_says_so(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_main_file_has_a_label_in_both_views(cx: &mut TestAppContext) {
     for mode in [ViewMode::Cards, ViewMode::Table] {
-        let mut r = rig(cx, mode);
+        let r = rig(cx, mode);
         let db = r._fixture.open_db().expect("db");
         db.execute("UPDATE items SET date_added = '2026-02-01T00:00:00Z' WHERE key = 'ATTPDF01'", &[]).expect("date");
         r.state.update(r.cx, |s, cx| {
