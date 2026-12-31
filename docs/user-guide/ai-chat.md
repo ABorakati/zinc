@@ -1,6 +1,6 @@
 # AI Chat
 
-AI Chat is an optional sidebar in Zinc's desktop app. It answers questions about your library, with links straight to the passages, figures, tables and notes it cites, and can do what outside assistants do over [MCP](mcp.md), with your approval for every change. It is off until you turn it on.
+AI Chat is an optional sidebar in Zinc's desktop app. It answers questions about your library, with links straight to the passages, figures, tables and notes it cites, and can do what outside assistants do over [MCP](mcp.md), with your approval for every change it makes with Zinc's tools ([what that does not cover](#what-approval-does-not-cover)). It is off until you turn it on.
 
 AI Chat is only in the desktop app (Windows, Linux and macOS), not in the browser edition. If you want an external assistant to connect to your library when Zinc is closed, use [MCP for AI agents](mcp.md) or the [command line](command-line.md) instead.
 
@@ -59,7 +59,9 @@ You sign in with the assistant's provider, not with Zinc. Zinc never reads or st
 
 ### OpenCode and Oh My Pi ask first
 
-On their own, these two can write files without asking, and OpenCode also runs commands. Zinc starts them so that they ask before they change files or run commands, and shows **Asks first** in the message box. What you allow them with **Always allow** is remembered by them. In Oh My Pi, a tool that you set to `allow` yourself still runs without asking. A command you added yourself under **Add it by its command** is started exactly as you wrote it.
+On their own, these two can write files without asking, and OpenCode also runs commands. Zinc starts them so that they ask before they change files or run commands, and shows **Asks first** in the message box. What you allow them with **Always allow** is remembered by them. In Oh My Pi, a tool that you set to `allow` yourself still runs without asking, and once you allow it to start helper agents, what they do is not asked about. In OpenCode, a permission that your configuration gives to one of its agents still applies. A command you added yourself under **Add it by its command** is started exactly as you wrote it.
+
+Zinc gives OpenCode these rules in the `OPENCODE_CONFIG_CONTENT` environment variable. If you set that variable yourself, what you put in it is not used in Zinc's chats: put those settings in OpenCode's configuration file instead.
 
 ### Limits of add-ons
 
@@ -74,9 +76,9 @@ The assistant decides which settings it offers, such as its **mode** (how much i
 
 You can change a setting while the assistant answers. If it does not accept the change, Zinc says so and keeps showing the value in use.
 
-Zinc remembers what you picked for each assistant and sets it again in your next chat, if the assistant still offers it. So a mode in which the assistant asks nothing stays on until you pick another one. The mode is always shown under the message box, in a warning colour for the modes Zinc knows to switch off all questions. A mode without the colour is not necessarily safe: read its description.
+Zinc remembers what you picked for each assistant, also a mode in which it asks nothing (such as Bypass permissions or Full access), and sets it again in your next chat and after a restart, if the assistant still offers it. So such a mode stays on until you pick another one. If the assistant does not answer within a few seconds, the chat opens without waiting and says that not all your settings were restored. The mode is always shown under the message box, in a warning colour for the modes Zinc knows to switch off all questions. A mode without the colour is not necessarily safe: read its description.
 
-The mode is the assistant's own. Whatever it is set to, Zinc still asks before the assistant changes your library through Zinc.
+The mode is the assistant's own. Whatever it is set to, Zinc still asks before the assistant changes your library with Zinc's tools. The assistant may have other ways to reach it: see [what approval does not cover](#what-approval-does-not-cover).
 
 ## What it can read
 
@@ -129,11 +131,17 @@ You can ask for changes, such as "add the tag *reviewed* to these papers" or "sa
 - **Don't allow** skips it and tells the assistant.
 - **Allow all** appears when several changes wait and none of them removes or replaces something.
 
-Nothing changes in your library until you allow it. To stop the assistant from asking for changes at all, turn off **Allow suggested edits** in **Chat settings**, or click the pencil in the message box.
+Zinc's tools change nothing until you allow it. To stop the assistant from asking for changes with them at all, turn off **Allow suggested edits** in **Chat settings**, or click the pencil in the message box.
 
 ![A change suggested in AI Chat, waiting for Allow or Don't allow](../screenshots/ai-chat-approve-light.png)
 
 In a chat limited to some papers, changes are suggested as edits that you **Approve** or **Reject**. If a paper changed in the meantime, Zinc offers **Review again** instead of overwriting your edit.
+
+### What approval does not cover
+
+The question above is asked for Zinc's own tools in the chat. The assistant is also a program on your computer, with your user permissions. If it can run commands or use other tools, it can read and change your library without Zinc asking, for example with the [`zinc` command](command-line.md), with a [Zinc MCP server](mcp.md) you added to the assistant yourself, through the local connections Zinc opens for other programs (the Zotero-style ones on your computer ask for no access token), or by changing the library's files.
+
+What stands in the way is the assistant's own permission questions. A mode that never asks, such as **Bypass permissions** or **Full access**, removes them, and other modes may let some commands through. **Allow suggested edits** and **Only what I choose** limit Zinc's tools, not these other ways. Use a mode that asks, read what it asks, and keep a backup of your library.
 
 ## Questions from the assistant
 
@@ -158,7 +166,7 @@ A request to use a tool shows every choice the assistant offers.
 ## Privacy and safety
 
 - **Your text goes to the assistant's provider.** The text of the papers, figures, tables and notes you let the assistant read is sent to that assistant's provider under your own account with them.
-- **No sandbox around the assistant.** The assistant is a separate program installed on your computer. It runs with your own user permissions, not in a Zinc sandbox.
+- **No sandbox around the assistant.** The assistant is a separate program installed on your computer. It runs with your own user permissions, not in a Zinc sandbox. See [what approval does not cover](#what-approval-does-not-cover).
 - **The first time you use an assistant**, Zinc shows a **Privacy and permissions** notice explaining this. Select an assistant, then click **Accept**. You can reopen it at any time from **Chat settings > Privacy notice**, or clear your acknowledgement with **Reset notice**.
 - **Answers can be wrong.** Check the linked passages, figures and tables before citing a claim.
 

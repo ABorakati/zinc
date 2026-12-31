@@ -153,7 +153,7 @@ Optional and off by default. Turn it on during first setup or in **Settings > AI
 - **Formulas, diagrams and interactive answers**: LaTeX formulas, Mermaid diagrams, sortable tables, charts, paper cards and choices to pick from. When an assistant has a question, pick an option or type your own answer.
 - **Linked answers**: citations open the exact line, figure or table in the reader.
 - **Add what matters**: selected papers, the open PDF and highlighted text go along with your question. Drag in papers, or attach files and images.
-- **Changes with your approval**: ask it to tag, edit, sort or write notes. Nothing changes until you click **Allow**. See [AI Chat](docs/user-guide/ai-chat.md).
+- **Changes with your approval**: ask it to tag, edit, sort or write notes. Zinc's tools change nothing until you click **Allow**. See [AI Chat](docs/user-guide/ai-chat.md).
 
 ### Notes and web
 
