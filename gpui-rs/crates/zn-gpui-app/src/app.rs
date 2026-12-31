@@ -7389,7 +7389,8 @@ impl ZincApp {
             return false;
         }
         let page_0based = chat_sidebar::parse_page_locator(locator).ok().flatten();
-        // Resolve full evidence (line range / figure / table) from cached PaperMarkdown if available.
+        // Resolve full evidence (line range / figure / table) when the paper's text is at hand.
+        // Otherwise the reader looks the line up in the background.
         let pdf_path = {
             let st = self.state.read(cx);
             st.reader_tabs
@@ -7399,8 +7400,7 @@ impl ZincApp {
         };
         let resolved_jump = match (pdf_path.as_deref(), locator) {
             (Some(path), Some(loc)) => {
-                crate::chat_controller::load_cached_paper_markdown(std::path::Path::new(path))
-                    .ok()
+                crate::chat_controller::cached_paper_markdown(std::path::Path::new(path))
                     .and_then(|cached| cached.1.resolve(loc))
                     .map(zn_ui_reader::ReaderJump::from_evidence)
             }
@@ -7454,10 +7454,9 @@ impl ZincApp {
                     .and_then(|tab| self.reader_views.get(&tab.id).cloned())
             };
             if let Some(rv) = reader_view {
-                let jump = resolved_jump
-                    .unwrap_or_else(|| zn_ui_reader::ReaderJump::from_pending(&pending, None));
-                rv.update(cx, |r, cx| {
-                    r.jump_to_evidence(jump, cx);
+                rv.update(cx, |r, cx| match resolved_jump {
+                    Some(jump) => r.jump_to_evidence(jump, cx),
+                    None => r.jump_to_locator(pending, cx),
                 });
             }
         }

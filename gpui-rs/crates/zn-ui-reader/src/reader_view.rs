@@ -3719,19 +3719,6 @@ impl ReaderView {
             }
         });
         if let Some(pending) = evidence_jump {
-            let Some(doc) = self.doc.clone() else {
-                return false;
-            };
-            let needs_words = pending
-                .locator
-                .as_deref()
-                .is_some_and(|l| !l.starts_with("p="))
-                && pending.words.is_empty()
-                && pending.rect.is_none();
-            if needs_words && !self.analysis_ready && doc.page_words.iter().all(Vec::is_empty) {
-                self.pending_evidence_locator = Some(pending);
-                return true;
-            }
             if pending.locator.is_some() {
                 return self.jump_to_locator(pending, cx);
             }
@@ -10699,12 +10686,23 @@ impl ReaderView {
 
     /// Go to a cited line, figure or table. The numbered text it refers to may still have to be
     /// made, which takes seconds for a long book, so the jump then follows from the background.
-    fn jump_to_locator(
+    pub fn jump_to_locator(
         &mut self,
         pending: zn_ui_state::PendingReaderJump,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(pm) = self.ensure_paper_markdown_background(cx) else {
+        // A page needs no text to be found.
+        let page = (pending.locator.as_deref())
+            .and_then(|loc| loc.strip_prefix("p=")?.parse::<usize>().ok()?.checked_sub(1));
+        if let Some(page) = page {
+            return self
+                .apply_evidence_jump_loaded(crate::paper_markdown::ReaderJump::page_only(page), cx);
+        }
+        // Just after opening, the document has no words yet: the jump follows with them.
+        let has_words = self.analysis_ready
+            || (self.doc.as_ref()).is_some_and(|doc| doc.page_words.iter().any(|w| !w.is_empty()));
+        let text = has_words.then(|| self.ensure_paper_markdown_background(cx)).flatten();
+        let Some(pm) = text else {
             self.pending_evidence_locator = Some(pending);
             return true;
         };

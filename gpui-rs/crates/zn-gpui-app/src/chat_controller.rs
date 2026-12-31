@@ -190,11 +190,11 @@ fn friendly_tool_label(raw: &str, tools: &KnownTools) -> String {
 type PaperCacheKey = (PathBuf, u64, u64);
 type PaperCacheValue = Arc<(PdfDocumentData, PaperMarkdown)>;
 
-/// Loads and caches a PDF's `PdfDocumentData` and numbered `PaperMarkdown` by file metadata.
-pub fn load_cached_paper_markdown(path: &Path) -> Result<PaperCacheValue, String> {
-    static CACHE: std::sync::OnceLock<
-        Mutex<std::collections::HashMap<PaperCacheKey, PaperCacheValue>>,
-    > = std::sync::OnceLock::new();
+static PAPER_CACHE: std::sync::LazyLock<
+    Mutex<std::collections::HashMap<PaperCacheKey, PaperCacheValue>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn paper_cache_key(path: &Path) -> Result<PaperCacheKey, String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("cannot stat PDF: {e}"))?;
     let mtime = meta
         .modified()
@@ -202,9 +202,20 @@ pub fn load_cached_paper_markdown(path: &Path) -> Result<PaperCacheValue, String
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
-    let key = (path.to_path_buf(), meta.len(), mtime);
-    let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
-    if let Ok(guard) = cache.lock()
+    Ok((path.to_path_buf(), meta.len(), mtime))
+}
+
+/// What [`load_cached_paper_markdown`] has of a PDF already. Reading a long one takes seconds, so
+/// the UI thread asks only for this.
+pub fn cached_paper_markdown(path: &Path) -> Option<PaperCacheValue> {
+    let key = paper_cache_key(path).ok()?;
+    PAPER_CACHE.lock().ok()?.get(&key).cloned()
+}
+
+/// Loads and caches a PDF's `PdfDocumentData` and numbered `PaperMarkdown` by file metadata.
+pub fn load_cached_paper_markdown(path: &Path) -> Result<PaperCacheValue, String> {
+    let key = paper_cache_key(path)?;
+    if let Ok(guard) = PAPER_CACHE.lock()
         && let Some(hit) = guard.get(&key)
     {
         return Ok(hit.clone());
@@ -212,7 +223,7 @@ pub fn load_cached_paper_markdown(path: &Path) -> Result<PaperCacheValue, String
     let doc = PdfDocumentData::from_path(path)?;
     let pm = build_paper_markdown(&doc);
     let entry = Arc::new((doc, pm));
-    if let Ok(mut guard) = cache.lock() {
+    if let Ok(mut guard) = PAPER_CACHE.lock() {
         // A very long book takes some 300 MB, so pages count as well as papers.
         let pages = guard.values().map(|c| c.0.page_count()).sum::<usize>();
         if guard.len() >= 8 || pages + entry.0.page_count() > zn_ui_reader::pdf_engine::TEXT_PAGE_LIMIT {
