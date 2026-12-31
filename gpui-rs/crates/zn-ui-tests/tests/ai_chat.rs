@@ -163,7 +163,12 @@ fn what_plugins_show_waits_while_the_chat_asks_the_user(cx: &mut TestAppContext)
     let fixture = TempLibraryFixture::empty("chat-guard").expect("temp library");
     let _env = EnvIsolationGuard::enter(Some(&fixture));
     let (app, state, vcx) = open_app(cx, &fixture, true);
-    state.update(vcx, |st, _| st.ai_chat.selected_agent_id = None);
+    // No assistant may start here: when it ends, the chat takes its questions back. Without a choice
+    // the chat takes the first one it finds, and starts it if its notice is read.
+    state.update(vcx, |st, _| {
+        st.ai_chat.selected_agent_id = None;
+        st.ai_chat.acknowledged_agents.clear();
+    });
     app.update(vcx, |app, cx| app.set_chat_sidebar_open(true, cx));
     draw(vcx);
     let host = state.read_with(vcx, |st, _| st.plugin_ui_host()).expect("plugin UI host");
