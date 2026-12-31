@@ -33,7 +33,7 @@ Key crates and files:
 | Port settings, login autostart & handoff helpers | `gpui-rs/crates/zn-engine-ctl/src/zotero_compat.rs` | `ZoteroCompatSettings`, `zotero-compat.json`, `ZoteroPortState`, OS login registration, daemon spawn/handoff and dialog wake/relay |
 | HTTP server (`23119` and `23120`) | `gpui-rs/crates/zn-services/src/connector_server.rs` | `ConnectorServerHandle`, Zotero connector routes, BBT routes, Local API dispatch, `/api/internal/{role,handoff}` |
 | Security gate & retry loop | `gpui-rs/crates/zn-services/src/connector_server/native_impl/connector_security.rs`, `core/native/crates/zn-zport/src/index.rs` | Loopback `Host` check, `Origin` / `Sec-Fetch-Site` gate, CORS headers, 250 ms preferred-port retry thread |
-| Zotero 10 Local Web API v3 | `gpui-rs/crates/zn-services/src/api_routes/zotero_local_api.rs` | Read-only `/api/users/:uid/*` and `/api/groups*` endpoints, envelopes, filtering, pagination and export formats |
+| Zotero 10 Local Web API v3 | `gpui-rs/crates/zn-services/src/api_routes/zotero_local_api.rs` | `/api/users/:uid/*` and `/api/groups*` endpoints, reads and writes, envelopes, filtering, pagination and export formats |
 | Word-processor TCP server (`23116`) | `gpui-rs/crates/zn-services/src/word_processor_server.rs` | Binary-framed TCP server for LibreOffice & WordCraft, `IntegrationState` bridge, 500 ms preferred-port retry thread |
 | Native integration dialogs | `gpui-rs/crates/zn-ui-chrome/src/overlays/integration_dialog.rs` | GPUI **Add Citation** and **Document Preferences** modals driven by the integration dialog queue |
 | Settings > Integrations UI | `gpui-rs/crates/zn-ui-settings/src/zotero_port_section.rs` | Live port badges, toggles, close-behavior selector, login autostart toggle and Local API URL copy |
@@ -66,7 +66,7 @@ If another process (typically Zotero) already holds `127.0.0.1:23119`:
 Implemented in `gpui-rs/crates/zn-services/src/api_routes/zotero_local_api.rs` and served on both port `23119` and port `23120` when `zotero_local_api_enabled` is true.
 
 - **Disabled state:** Returns `403 text/plain` (`Local API is not enabled`) with `X-Zotero-Version: 10.0.0` and `Zotero-API-Version: 3`.
-- **Read-only:** Only `GET` and `HEAD` are permitted; any other HTTP method returns `405 {"error": "Local API is read-only"}`.
+- **Writes:** besides `GET` and `HEAD`, `POST`, `PUT`, `PATCH` and `DELETE` change items, collections, tags and settings. They need no access token; a write with a web page's `Origin` returns `403`.
 
 ### Endpoints
 

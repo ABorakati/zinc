@@ -535,7 +535,7 @@ pub(crate) fn render_zotero_port_row(
         let mut local_api_block = div().flex().flex_col().gap(px(6.)).w_full().child(
             render_toggle_row(
                 "Enable Zotero 10 Local API (/api/users/0)",
-                "Let Obsidian plugins, Raycast, pyzotero, and third-party Zotero tools read your library on port 23119.",
+                "Let programs and browser extensions on this computer, such as Obsidian plugins, Raycast and pyzotero, read and change your library on port 23119.",
                 local_api_toggle,
                 theme,
             ),

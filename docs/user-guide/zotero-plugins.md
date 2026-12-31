@@ -35,7 +35,7 @@ Open **Settings** (**Ctrl+,**) > **Integrations** to see live port status and co
 | --- | --- | --- |
 | **Live Zotero Port Status** | — | Live badges for **Zotero HTTP Port (23119)** and **Word Processor Port (23116)**: *Active*, *Port busy* (with guidance when Zotero holds it), *Starting…* or *Off*. |
 | **Use Zotero's HTTP port (23119)** | On | Answers the official Zotero Connector, Better BibTeX tools and Zotero 10 integrations on `127.0.0.1:23119`. |
-| **Enable Zotero 10 Local API (`/api/users/0`)** | On | Serves Zotero 10's read-only Local Web API v3 on port 23119 (and on Zinc's local API port 23120). When active, shows `http://127.0.0.1:23119/api/users/0/items` with a **Copy URL** button. |
+| **Enable Zotero 10 Local API (`/api/users/0`)** | On | Serves Zotero 10's Local Web API v3 on port 23119 (and on Zinc's local API port 23120), for reading and changing your library. When active, shows `http://127.0.0.1:23119/api/users/0/items` with a **Copy URL** button. |
 | **Use Zotero's Word Processor port (23116)** | On | Lets the official LibreOffice Zotero plugin and WordCraft insert and refresh citations directly from Zinc. |
 | **When Zinc closes** | Quit completely | Chooses whether closing the window stops Zinc completely, hands off to a tiny **Background daemon**, or keeps Zinc in the **System tray**. |
 | **Start Zinc's citation engine when an app needs it** | On, or off when Zotero is on your computer | Lets Word, LibreOffice, WordCraft and your browser use your library while Zinc is closed. See [below](#citing-while-zinc-is-closed). |
@@ -126,7 +126,7 @@ On Windows, you can also use the dedicated **Zinc Connector** native-messaging e
 
 ## Zotero 10 Local Web API tools (Obsidian, pyzotero, Raycast)
 
-When **Enable Zotero 10 Local API (`/api/users/0`)** is on, Zinc answers read-only Zotero Web API v3 requests at `http://127.0.0.1:23119/api/users/0/...` (and `/api/groups/...` for synced group libraries).
+When **Enable Zotero 10 Local API (`/api/users/0`)** is on, Zinc answers Zotero Web API v3 requests at `http://127.0.0.1:23119/api/users/0/...` (and `/api/groups/...` for synced group libraries).
 
 Examples of tools that work with this endpoint:
 
@@ -148,10 +148,10 @@ curl "http://127.0.0.1:23119/api/users/0/items?format=bibtex&limit=10"
 
 - **Raycast, Alfred and third-party Zotero MCP servers** that query Zotero's local API on port 23119.
 
-### Read-only and loopback-only by design
+### Who can use it
 
-- **Read-only:** Only `GET` and `HEAD` requests are accepted; write methods (`POST`, `PUT`, `PATCH`, `DELETE`) return HTTP 405. Use Zinc's [MCP server](mcp.md) if you want an AI assistant to organise collections, tags or fields.
-- **Local only:** Zinc accepts only loopback `Host` headers (`127.0.0.1`, `localhost`, `[::1]`) and blocks ordinary web pages from reading your library. Browser extensions and local desktop apps work normally.
+- **Reading and changing:** programs and browser extensions on your computer can read your library through it (`GET`, `HEAD`) and change it (`POST`, `PUT`, `PATCH`, `DELETE`), without a token and without Zinc asking. Turn the setting off if you do not want that.
+- **Local only:** Zinc accepts only loopback `Host` headers (`127.0.0.1`, `localhost`, `[::1]`) and blocks ordinary web pages. Browser extensions and local desktop apps work normally.
 
 ## Troubleshooting
 
