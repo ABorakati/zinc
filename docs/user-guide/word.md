@@ -114,7 +114,7 @@ The add-in keeps `settings.json` in its own settings folder under `%APPDATA%`. B
 
 ## Using an AI agent with Word
 
-The add-in includes an MCP server so an agent can list, insert and edit citations in the open document. It is on by default and protected by a token. See [MCP for AI agents](mcp.md).
+The add-in includes an MCP server so an agent can list, insert and edit citations in the open document. It is protected by a token and follows **Settings > AI > Let other AI apps use your library** in Zinc. See [MCP for AI agents](mcp.md).
 
 ## Formatting engine
 

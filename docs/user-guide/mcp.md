@@ -19,7 +19,7 @@ Turn on **Settings > AI > Let other AI apps use your library**. It is off when y
 
 An assistant you connect here can search and change your library without Zinc asking you. Turn the setting off to stop all of them at once, over HTTP and stdio, also while Zinc is closed. An assistant that is connected at that moment stops within a few seconds. After you turn the setting on again, you may have to restart or reconnect it.
 
-The setting does not change [AI Chat](ai-chat.md), the [`zinc` command](command-line.md), the Word MCP below, or what Word and your browser do with Zinc.
+The setting also covers the [Word MCP](#word-mcp) below. It does not change [AI Chat](ai-chat.md), the [`zinc` command](command-line.md), citing in Word, or what your browser does with Zinc.
 
 ### Connecting
 
@@ -151,7 +151,15 @@ The same command is available in a terminal: [Command line](command-line.md#add-
 
 ## Word MCP
 
-The Word add-in (see [Word add-in](word.md)) runs its own MCP server so an agent can work on the document you have open in Word: find sources, insert and edit citations, build the bibliography and change the style. It exists only while Word is running with the add-in loaded, and is on by default. Citations are formatted as for any other document in Word, with the formatter chosen in Settings > Cite (see [Formatting mode](citations.md#formatting-mode)).
+The Word add-in (see [Word add-in](word.md)) runs its own MCP server so an agent can work on the document you have open in Word: find sources, insert and edit citations, build the bibliography and change the style. It exists only while Word is running with the add-in loaded. Citations are formatted as for any other document in Word, with the formatter chosen in Settings > Cite (see [Formatting mode](citations.md#formatting-mode)).
+
+### Turn it on or off
+
+The Word MCP follows **Settings > AI > Let other AI apps use your library** in Zinc, like the library MCP. While that is off, it refuses every assistant and says why. A change counts at once, also while Word is open. The sidebar and your citations are not affected.
+
+The add-in does not update together with Zinc, and an add-in from before this setting does not follow it. On Windows, **Settings > AI** tells you if yours is too old. To update it, close Word and click **Reinstall** under **Settings > Integrations**.
+
+To turn off only the Word MCP, use `mcpEnabled` below.
 
 ### Security
 
@@ -166,11 +174,11 @@ The Zinc Word add-in keeps `settings.json` in its settings folder under `%APPDAT
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `mcpEnabled` | on | Set to `false` to switch the Word MCP server off |
+| `mcpEnabled` | on | Set to `false` to switch only the Word MCP server off, whatever the setting in Zinc says |
 | `mcpPort` | `23125` | The port to listen on |
 | `mcpTimeoutMs` | `120000` | How long one tool call may take (5 seconds to 10 minutes) |
 
-Restart Word after changing them. If the port is taken (for example by a second Word instance), the server does not start, and the add-in itself keeps working.
+Restart Word after changing these. If the port is taken (for example by a second Word instance), the server does not start, and the add-in itself keeps working.
 
 ### Connecting
 
@@ -218,6 +226,6 @@ A typical agent flow is `search_library` to find the item keys, `insert_citation
 
 - **Library MCP: connection refused.** The app (or `bun core/src/server.ts --db <library>`) is not running, or something else is using port 23120. Use the stdio form instead.
 - **Word MCP: 401.** The bearer token is missing or wrong. Re-read the token file and re-register.
-- **Word MCP: 403.** The request carries an `Origin` header or a non-loopback `Host`; use a non-browser client.
+- **Word MCP: 403.** The request carries an `Origin` header or a non-loopback `Host`; use a non-browser client. If the answer has the code `OTHER_AI_APPS_OFF`, turn on **Settings > AI > Let other AI apps use your library** in Zinc.
 - **Word MCP: nothing listening on 23125.** Word is closed, the add-in is not loaded, `mcpEnabled` is off, or the port is in use. The add-in writes a small log named `addin.log` in its cache folder under `%LOCALAPPDATA%`; look for lines starting `mcp:`.
 - General problems: [Troubleshooting](troubleshooting.md).

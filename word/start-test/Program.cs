@@ -21,7 +21,7 @@ internal static class Program
     }
 }
 
-internal static class Tests
+internal static partial class Tests
 {
     static string _dir, _exe, _library;
     static int _port;
@@ -148,6 +148,8 @@ internal static class Tests
             words.Stop();
             Same(false, StandIn.Connects(port), "a port Word closed still answers");
         });
+
+        AddAiAppsTests(test);
 
         int failed = 0;
         foreach (var t in tests)

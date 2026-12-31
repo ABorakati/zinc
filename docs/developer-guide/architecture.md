@@ -156,7 +156,7 @@ Settings, state files and the default library live in per-OS directories: `%APPD
 | 23120 | `zn-services::connector_server` | Core HTTP API under `/api`, Zotero 10 Local Web API v3 (`/api/users/*`, `/api/groups*`), MCP endpoint `/mcp`, UI reveal routes (`/api/ui/reveal`, `/api/ui/selection`), and daemon handoff routes (`/api/internal/{role,handoff}`). If occupied, Zinc binds a free loopback port. |
 | 23119 | `zn-services::connector_server` | Zotero-compatible HTTP port for the official Zotero Connector extension, Better BibTeX HTTP/JSON-RPC endpoints, and Zotero 10's read-only Local Web API v3. Falls back to an ephemeral port if Zotero holds 23119 and retries every 250 ms. |
 | 23116 | `zn-services::word_processor_server` | Zotero-compatible binary-framed TCP port for the official LibreOffice Zotero plugin and WordCraft. Falls back to an ephemeral port if Zotero holds 23116 and retries every 500 ms. |
-| 23125 | `word/addin/McpServer.cs` | The Word add-in's own MCP server (bearer-token authenticated, loopback only, rejects requests with an `Origin` header). |
+| 23125 | `word/addin/McpServer.cs` | The Word add-in's own MCP server (bearer-token authenticated, loopback only, rejects requests with an `Origin` header). Follows the "Other AI apps" switch: `AiApps.cs` reads the same `ai.json` as the core on each request. |
 
 Details of the routes and protocols are in [HTTP API](http-api.md) and [Zotero port compatibility & background daemon](zotero-port-compat.md).
 

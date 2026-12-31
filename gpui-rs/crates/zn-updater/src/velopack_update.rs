@@ -29,6 +29,7 @@ use crate::updater::{
     decode_ed25519_key_and_sig, default_updates_dir, fetch_text, fetch_text_up_to, parse_version,
 };
 use zn_base::util::sha256::Sha256;
+use zn_engine_ctl::word_addin::parse_file_uri_windows_path;
 
 /// Environment variable overriding the Velopack update source for this build:
 /// either a local releases directory or an `http(s)://` feed URL.
@@ -454,9 +455,6 @@ const WORD_LOCKING_UPDATE_MSG: &str = "Close Microsoft Word and click Restart to
 Word is currently using Zinc's Word add-in files, which blocks the update.";
 
 #[cfg(target_os = "windows")]
-const WORD_ADDIN_PROGID_CLSID_KEY: &str = r"HKCU\Software\Classes\ZoteroNext.WordAddIn\CLSID";
-
-#[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Returns `true` when `tasklist.exe /FI "IMAGENAME eq WINWORD.EXE" /NH /FO CSV` output lists
@@ -470,104 +468,6 @@ fn csv_lists_winword(output: &str) -> bool {
             .and_then(|rest| rest.split('"').next())
             .is_some_and(|image| image.eq_ignore_ascii_case("WINWORD.EXE"))
     })
-}
-
-/// Extract a registry string value from `reg.exe query` output.
-/// When `value_name` is `None`, matches the key's default (`/ve`) `REG_SZ` line on any locale.
-#[cfg(any(target_os = "windows", test))]
-fn parse_reg_value(output: &str, value_name: Option<&str>) -> Option<String> {
-    for line in output.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("HKEY_") {
-            continue;
-        }
-        let rest = if let Some(expected) = value_name {
-            let Some(prefix) = trimmed.get(..expected.len()) else {
-                continue;
-            };
-            if !prefix.eq_ignore_ascii_case(expected) {
-                continue;
-            }
-            let after = &trimmed[expected.len()..];
-            if !after.starts_with(char::is_whitespace) {
-                continue;
-            }
-            after.trim_start()
-        } else {
-            let Some((_, after_type)) = trimmed.split_once("REG_SZ") else {
-                continue;
-            };
-            let val = after_type.trim();
-            if !val.is_empty() {
-                return Some(val.to_owned());
-            }
-            continue;
-        };
-        let mut parts = rest.splitn(2, char::is_whitespace);
-        let Some(reg_type) = parts.next() else {
-            continue;
-        };
-        if !reg_type.starts_with("REG_") {
-            continue;
-        }
-        if let Some(val) = parts.next().map(str::trim).filter(|v| !v.is_empty()) {
-            return Some(val.to_owned());
-        }
-    }
-    None
-}
-
-fn percent_decode_utf8(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-/// Convert a CLR COM `CodeBase` value (e.g. `file:///C:/Users/.../ZoteroNextWord.dll`) into a
-/// normalized Windows filesystem path string.
-fn parse_file_uri_windows_path(raw: &str) -> String {
-    let trimmed = raw.trim().trim_matches('"');
-    let without_scheme = if trimmed
-        .get(..8)
-        .is_some_and(|p| p.eq_ignore_ascii_case("file:///"))
-    {
-        &trimmed[8..]
-    } else if trimmed
-        .get(..17)
-        .is_some_and(|p| p.eq_ignore_ascii_case("file://localhost/"))
-    {
-        &trimmed[17..]
-    } else if trimmed
-        .get(..7)
-        .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
-    {
-        &trimmed[7..]
-    } else {
-        trimmed
-    };
-    percent_decode_utf8(without_scheme).replace('/', "\\")
 }
 
 /// Case-insensitive Windows directory containment check with separator boundary handling.
@@ -656,22 +556,8 @@ fn check_windows_apply_blockers(current_dir: &Path) -> Result<(), UpdateError> {
     if !winword_running {
         return Ok(());
     }
-    let Some(clsid_out) = run_silent_stdout("reg.exe", &["query", WORD_ADDIN_PROGID_CLSID_KEY, "/ve"])
-    else {
-        return Ok(());
-    };
-    let Some(clsid) = parse_reg_value(&clsid_out, None) else {
-        return Ok(());
-    };
-    let inproc_key = format!(r"HKCU\Software\Classes\CLSID\{clsid}\InprocServer32");
-    let Some(codebase_out) = run_silent_stdout("reg.exe", &["query", &inproc_key, "/v", "CodeBase"])
-    else {
-        return Ok(());
-    };
-    let Some(codebase) = parse_reg_value(&codebase_out, Some("CodeBase")) else {
-        return Ok(());
-    };
-    check_external_addin_lock_in_dir(current_dir, winword_running, Some(&codebase))
+    let codebase = zn_engine_ctl::word_addin::registered_codebase();
+    check_external_addin_lock_in_dir(current_dir, winword_running, codebase.as_deref())
 }
 
 /// Whether Velopack's updater may run silently, with no window of its own.
@@ -961,31 +847,6 @@ mod tests {
             "\"WINWORDPAD.EXE\",\"41812\",\"Console\",\"1\",\"10,000 K\"\r\n"
         ));
         assert!(!csv_lists_winword(""));
-    }
-
-    #[test]
-    fn parse_reg_value_extracts_default_and_codebase() {
-        let clsid_output = "\r\nHKEY_CURRENT_USER\\Software\\Classes\\ZoteroNext.WordAddIn\\CLSID\r\n    (Default)    REG_SZ    {D2A7E6B4-3C19-4F5E-9A08-71B6C4E2F853}\r\n\r\n";
-        assert_eq!(
-            parse_reg_value(clsid_output, None),
-            Some("{D2A7E6B4-3C19-4F5E-9A08-71B6C4E2F853}".to_owned())
-        );
-
-        let localized_default = "HKEY_CURRENT_USER\\Software\\Classes\\ZoteroNext.WordAddIn\\CLSID\r\n    (Standard)    REG_SZ    {D2A7E6B4-3C19-4F5E-9A08-71B6C4E2F853}\r\n";
-        assert_eq!(
-            parse_reg_value(localized_default, None),
-            Some("{D2A7E6B4-3C19-4F5E-9A08-71B6C4E2F853}".to_owned())
-        );
-
-        let codebase_output = "\r\nHKEY_CURRENT_USER\\Software\\Classes\\CLSID\\{D2A7E6B4-3C19-4F5E-9A08-71B6C4E2F853}\\InprocServer32\r\n    CodeBase    REG_SZ    file:///C:/Users/alice/AppData/Local/Zinc/current/word/addin/ZoteroNextWord.dll\r\n\r\n";
-        assert_eq!(
-            parse_reg_value(codebase_output, Some("CodeBase")),
-            Some(
-                "file:///C:/Users/alice/AppData/Local/Zinc/current/word/addin/ZoteroNextWord.dll"
-                    .to_owned()
-            )
-        );
-        assert_eq!(parse_reg_value(codebase_output, Some("Missing")), None);
     }
 
     #[test]

@@ -638,6 +638,9 @@ pub struct AppState {
     pub terminal_command: TerminalCommand,
     /// Whether the Zinc skill for AI assistants is installed; known once `integrations_loaded` is true.
     pub ai_skill: AiSkill,
+    /// Do the AI tools of the installed Word add-in follow `other_ai_apps`? `None`: no add-in, or not
+    /// known. Known once `integrations_loaded` is true.
+    pub word_addin_follows_ai_switch: Option<bool>,
     /// Overrides the home directory and bundled command for AI skill tests (never touches real `~/.claude` or `~/.agents`).
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)]
@@ -1878,6 +1881,7 @@ impl AppState {
             integrations_busy: None,
             terminal_command: TerminalCommand::default(),
             ai_skill: AiSkill::default(),
+            word_addin_follows_ai_switch: None,
             #[cfg(not(target_arch = "wasm32"))]
             ai_skill_test_place: None,
             connector_setup_notice: None,
@@ -5525,7 +5529,7 @@ impl AppState {
         {
             let skill_place = self.ai_skill_test_place.clone();
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-                let (probed, terminal_command, ai_skill) = cx
+                let (probed, terminal_command, ai_skill, word_follows) = cx
                     .background_executor()
                     .spawn(async move {
                         let ai_skill = match skill_place {
@@ -5536,6 +5540,7 @@ impl AppState {
                             zn_engine_ctl::integrations::integrations_status(),
                             zn_engine_ctl::terminal_command::status(),
                             ai_skill,
+                            zn_engine_ctl::word_addin::follows_ai_switch(),
                         )
                     })
                     .await;
@@ -5543,6 +5548,7 @@ impl AppState {
                     st.integrations_status = probed;
                     st.terminal_command = terminal_command;
                     st.ai_skill = ai_skill;
+                    st.word_addin_follows_ai_switch = word_follows;
                     st.integrations_loaded = true;
                     let missing = zn_engine_ctl::integrations::detect_missing_connectors_for_host(
                         &st.integrations_status,
@@ -5682,18 +5688,20 @@ impl AppState {
         #[cfg(not(target_arch = "wasm32"))]
         {
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-                let res = cx
+                let (res, word_follows) = cx
                     .background_executor()
                     .spawn(async move {
-                        if install {
+                        let res = if install {
                             zn_engine_ctl::integrations::install_word_addin()
                         } else {
                             zn_engine_ctl::integrations::uninstall_word_addin()
-                        }
+                        };
+                        (res, zn_engine_ctl::word_addin::follows_ai_switch())
                     })
                     .await;
                 let _ = this.update(cx, |st, cx| {
                     st.integrations_busy = None;
+                    st.word_addin_follows_ai_switch = word_follows;
                     match res {
                         Ok(updated) => {
                             st.integrations_status = updated;

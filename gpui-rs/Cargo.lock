@@ -12299,6 +12299,7 @@ dependencies = [
  "ureq",
  "velopack",
  "zn-base",
+ "zn-engine-ctl",
 ]
 
 [[package]]

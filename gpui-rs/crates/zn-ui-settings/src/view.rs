@@ -794,6 +794,7 @@ pub(crate) struct SettingsSnapshot {
     semantic_backend_label: String,
     ai_chat_enabled: bool,
     other_ai_apps: bool,
+    word_addin_follows_ai_switch: Option<bool>,
     #[cfg(not(target_arch = "wasm32"))]
     proxy_config: ProxyConfig,
 }
@@ -940,6 +941,7 @@ impl SettingsSnapshot {
             semantic_backend_label: s.semantic.active_backend_label.clone(),
             ai_chat_enabled: s.ai_chat.enabled,
             other_ai_apps: s.other_ai_apps,
+            word_addin_follows_ai_switch: s.word_addin_follows_ai_switch,
             #[cfg(not(target_arch = "wasm32"))]
             proxy_config: s.proxy_config().clone(),
         }

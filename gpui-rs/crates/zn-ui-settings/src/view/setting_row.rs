@@ -3031,6 +3031,11 @@ impl SettingsView {
             }
             "integrations.mcp" => crate::mcp_section::render_mcp_row(
                 snap.other_ai_apps,
+                crate::mcp_section::WordAddin {
+                    installed: cfg!(target_os = "windows")
+                        && (snap.integrations_status.word.installed || !snap.integrations_loaded),
+                    follows_switch: snap.word_addin_follows_ai_switch,
+                },
                 self.mcp_client,
                 &state,
                 meta,

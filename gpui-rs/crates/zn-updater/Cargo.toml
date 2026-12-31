@@ -19,6 +19,8 @@ ed25519-dalek = "3.0"
 log.workspace = true
 ureq.workspace = true
 velopack = { workspace = true, optional = true }
+# Where the Word add-in is registered.
+zn-engine-ctl = { path = "../zn-engine-ctl" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Asks whether this user may replace Zinc.app before a silent Velopack update.

@@ -24,6 +24,8 @@ namespace ZoteroNext.Word
     /// Security: every request needs "Authorization: Bearer &lt;token&gt;" (a random token kept once in
     /// %APPDATA%\zotero-next-word\mcp-token, readable by the user only; never logged); a request with a non-empty Origin header is
     /// refused (browsers send it; this stops DNS-rebinding pages); the Host header must name the loopback address.
+    /// While other AI apps are turned off in Zinc (<see cref="AiApps"/>) every request is refused. The port stays open, so that the app is told why
+    /// and the switch needs no restart of Word.
     ///
     /// Tools are defined in McpTools.json (embedded) and executed by the TypeScript agent API through <see cref="AgentHost"/> on Word's
     /// UI thread. Calls run one at a time. The tool list and input schemas are the single source for both sides.
@@ -405,6 +407,8 @@ namespace ZoteroNext.Word
             bool ok = auth.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) && FixedTimeEquals(auth.Substring(7).Trim(), _token);
             if (!ok) { WriteJson(s, 401, Json.Dump(Json.Map("error", "missing or wrong bearer token")), keep, "WWW-Authenticate: Bearer realm=\"zotero-next-word\"\r\n"); return keep; }
 
+            if (!AiApps.Allowed()) { WriteJson(s, 403, Json.Dump(Json.Map("error", AiApps.OffMessage, "code", AiApps.OffCode)), keep); return keep; }
+
             object parsed;
             try { parsed = Json.Parse(new UTF8Encoding(false).GetString(req.Body)); }
             catch { WriteJson(s, 400, Json.Dump(Rpc(null, null, Json.Map("code", -32700, "message", "Parse error"))), keep); return keep; }
@@ -505,7 +509,8 @@ namespace ZoteroNext.Word
             {
                 Log.Write("mcp: tools/call " + name);
                 var state = new CallState();
-                var run = OnUi(state, () => _agent.CallAsync(name, args, timeout));
+                // The call may have waited behind another one or a dialog in Word: what counts is the switch when it starts.
+                var run = OnUi(state, () => AiApps.Allowed() ? _agent.CallAsync(name, args, timeout) : Task.FromResult(Json.Map("ok", false, "error", AiApps.OffMessage)));
                 // the UI thread can be blocked (a modal dialog in Word): do not wait forever
                 if (!run.Wait(timeout + 40000))
                 {
