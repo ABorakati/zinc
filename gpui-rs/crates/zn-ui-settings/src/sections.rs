@@ -587,6 +587,16 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
             "snap",
         ],
     },
+    // The browser version starts with the library: it keeps no tabs.
+    #[cfg(not(target_arch = "wasm32"))]
+    SettingMeta {
+        id: "general.reopen_tabs",
+        section: SectionId::General,
+        group: Some("Window"),
+        label: "Reopen tabs at the start",
+        description: Some("Open the papers, notes and library tabs that were open when you last used Zinc."),
+        keywords: &["tabs", "restore", "session", "start", "startup", "last", "previous", "reopen"],
+    },
     SettingMeta {
         id: "general.quick_search",
         section: SectionId::General,
@@ -2240,6 +2250,7 @@ pub fn localized_setting_label(meta: &SettingMeta) -> gpui::SharedString {
         "general.sidebar" => tr(MsgId::SetRowGeneralSidebarLbl),
         "general.item_pane" => tr(MsgId::SetRowGeneralItemPaneLbl),
         "general.menubar" => tr(MsgId::SetRowGeneralMenubarLbl),
+        "general.reopen_tabs" => tr(MsgId::SetRowGeneralReopenTabsLbl),
         "general.custom_titlebar" => tr(MsgId::SetRowGeneralCustomTitlebarLbl),
         "general.quick_search" => tr(MsgId::SetRowGeneralQuickSearchLbl),
         "general.view_mode" => tr(MsgId::SetRowGeneralViewModeLbl),
@@ -2426,6 +2437,7 @@ pub fn localized_setting_description(meta: &SettingMeta) -> Option<gpui::SharedS
         "general.sidebar" => Some(tr(MsgId::SetRowGeneralSidebarDesc)),
         "general.item_pane" => Some(tr(MsgId::SetRowGeneralItemPaneDesc)),
         "general.menubar" => Some(tr(MsgId::SetRowGeneralMenubarDesc)),
+        "general.reopen_tabs" => Some(tr(MsgId::SetRowGeneralReopenTabsDesc)),
         "general.custom_titlebar" => Some(tr(MsgId::SetRowGeneralCustomTitlebarDesc)),
         "general.quick_search" => Some(tr(MsgId::SetRowGeneralQuickSearchDesc)),
         "general.view_mode" => Some(tr(MsgId::SetRowGeneralViewModeDesc)),

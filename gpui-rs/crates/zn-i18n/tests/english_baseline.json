@@ -3224,6 +3224,8 @@
     "settings.row.general.proxies_list.label": "Proxy addresses",
     "settings.row.general.quick_search.desc": "What the filter box above the item list searches.",
     "settings.row.general.quick_search.label": "Quick search mode",
+    "settings.row.general.reopen_tabs.desc": "Open the papers, notes and library tabs that were open when you last used Zinc.",
+    "settings.row.general.reopen_tabs.label": "Reopen tabs at the start",
     "settings.row.general.sidebar.desc": "Collections and tags on the left of the library. The top bar button toggles it too.",
     "settings.row.general.sidebar.label": "Show the sidebar",
     "settings.row.general.unread_dots.desc": "Show a small accent dot on items you have not opened yet.",

@@ -2619,6 +2619,15 @@ fn finish_startup_with_state(
         return;
     }
 
+    let main_window_stays = startup_error.is_none()
+        && !window_frame_disabled(
+            launch.demo,
+            std::env::var("ZN_AUTOMATION").ok().as_deref(),
+        );
+    if main_window_stays {
+        zn_ui_state::backend::reopen_tabs_after_first_picture(&app_state, had_prev_crash, cx);
+    }
+
     // Apply initial tab selection if requested via CLI
     let initial_tab = if launch.open_reader {
         "reader"
@@ -2664,11 +2673,7 @@ fn finish_startup_with_state(
         // Reopen where the window was last time, unless this is the demo library or an
         // automated run (`ZN_AUTOMATION`).
         // A stand-in state must not overwrite the saved frame.
-        remember_frame: startup_error.is_none()
-            && !window_frame_disabled(
-                launch.demo,
-                std::env::var("ZN_AUTOMATION").ok().as_deref(),
-            ),
+        remember_frame: main_window_stays,
         width: launch.width,
         height: launch.height,
         allow_background_handoff: !launch.demo && !is_automation && startup_error.is_none(),

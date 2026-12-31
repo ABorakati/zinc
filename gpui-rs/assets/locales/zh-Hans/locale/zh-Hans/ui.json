@@ -1094,6 +1094,8 @@
     "settings.row.general.item_pane.desc": "文献库右侧所选条目的详细信息。",
     "settings.row.general.menubar.label": "显示菜单栏",
     "settings.row.general.menubar.desc": "在窗口顶部显示经典菜单栏。",
+    "settings.row.general.reopen_tabs.label": "启动时重新打开标签页",
+    "settings.row.general.reopen_tabs.desc": "打开上次使用 Zinc 时打开的论文、笔记和文库标签页。",
     "settings.row.general.custom_titlebar.label": "主题化窗口标题栏",
     "settings.row.general.custom_titlebar.desc": "将窗口标题栏与窗口控制按钮合并到 Zinc 顶部栏以匹配当前主题。",
     "settings.row.general.quick_search.label": "快速搜索模式",

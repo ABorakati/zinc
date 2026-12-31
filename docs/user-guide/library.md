@@ -129,6 +129,7 @@ The top tab bar opens PDFs, full-screen notes, web views, additional Library tab
 - **Movable Library Tab, Pinning & Tabs Switcher:** drag any tab — including **Library** — anywhere in the tab bar to reorder it, right-click to **Pin Tab** (protecting it from closing), open extra Library tabs (**File > New Library Tab**), open independent secondary windows (**File > New Window** / `Ctrl+N`), reopen recently closed tabs (`Ctrl+Shift+T`), or jump across open and recently closed tabs with the searchable **Tabs Switcher** (`Ctrl+;` or the `⌄` button next to `+`).
 - **Global Undo & Redo (`Ctrl+Z` / `Ctrl+Y`):** undo and redo metadata edits, collection and tag changes, related-item links, trash actions, and PDF reader annotations from the **Edit** menu or keyboard. Undoing **Relate Selected** removes only the links that it made.
 - **Undo in text boxes:** while you type in a text field, `Ctrl+Z` (`Cmd+Z` on a Mac) takes back your last change there, and `Ctrl+Y` (`Cmd+Shift+Z`) brings it back.
+- **Reopen your tabs:** switch on **Settings > General > Reopen tabs at the start**, and the papers, notes and library tabs that were open last time are open again at the next start, in the same order, with their pins and split view. It is off by default. After a crash the tabs are there, but the library is shown.
 - Close the current tab with `Ctrl+W`, or switch tabs with `Ctrl+Tab`, `Ctrl+Shift+Tab`, and `Ctrl+1`–`Ctrl+9`.
 
 ![Simplified Card-view New Tab page with search options, scope filters, and quick actions](../screenshots/new-tab-launcher-light.png)

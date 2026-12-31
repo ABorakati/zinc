@@ -1242,6 +1242,8 @@
     "settings.row.general.item_pane.desc": "تفاصيل العنصر المحدد بجانب المكتبة.",
     "settings.row.general.menubar.label": "إظهار شريط القوائم",
     "settings.row.general.menubar.desc": "عرض شريط القوائم الكلاسيكي أعلى النافذة.",
+    "settings.row.general.reopen_tabs.label": "إعادة فتح علامات التبويب عند البدء",
+    "settings.row.general.reopen_tabs.desc": "افتح الأوراق والملاحظات وعلامات تبويب المكتبة التي كانت مفتوحة عند آخر استخدام لـ Zinc.",
     "settings.row.general.custom_titlebar.label": "شريط عنوان ملوّن بالسمة",
     "settings.row.general.custom_titlebar.desc": "دمج شريط عنوان النافذة وأزرار التحكم مع شريط Zinc العلوي ليتوافق مع السمة النشطة.",
     "settings.row.general.quick_search.label": "وضع البحث السريع",

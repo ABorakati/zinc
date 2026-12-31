@@ -31,6 +31,14 @@ impl TabsRuntimeState {
     }
 }
 
+/// Why an attachment does not open in a reader tab.
+pub(super) enum NotAReaderTab {
+    /// Its file is not at `expected`, nor anywhere else Zinc looks.
+    FileNotFound { expected: String },
+    /// Files of its kind open in another app.
+    OtherApp { path: Option<String> },
+}
+
 fn strip_note_html_preview(html: &str) -> String {
     let mut out = String::with_capacity(html.len().min(512));
     let mut in_tag = false;
@@ -109,6 +117,44 @@ impl AppState {
             cx.notify();
             return;
         }
+        let info = match self.reader_tab_info(att_key, title, item_key) {
+            Ok(info) => info,
+            Err(NotAReaderTab::FileNotFound { expected }) => {
+                self.toast(
+                    zn_i18n::t(zn_i18n::MsgId::ToastFileNotFound).to_string(),
+                    Some(zn_i18n::tf(
+                        zn_i18n::MsgId::ToastFileShouldBeAt,
+                        &[("path", zn_i18n::Arg::Ltr(&expected))],
+                    )),
+                    ToastKind::Error,
+                    cx,
+                );
+                return;
+            }
+            Err(NotAReaderTab::OtherApp { path }) => {
+                if let Some(path) = path.as_deref() {
+                    self.confirm_or_open_external_attachment(Path::new(path), Some(att_key), cx);
+                }
+                return;
+            }
+        };
+        self.reader_tabs.push(info);
+        let tab_ref = ActiveTab::Reader(att_key.to_owned());
+        self.sync_tab_strip_order();
+        if !self.tab_strip_order.contains(&tab_ref) {
+            self.tab_strip_order.push(tab_ref.clone());
+        }
+        self.route_activated_tab_in_split(&tab_ref);
+        cx.notify();
+    }
+
+    /// What a reader tab on the attachment shows: its file and the kind of file, looked up now.
+    pub(super) fn reader_tab_info(
+        &self,
+        att_key: &str,
+        title: &str,
+        item_key: &str,
+    ) -> Result<ReaderTabInfo, NotAReaderTab> {
         let att =
             get_attachment_with_base(&*self.db, att_key, self.attachments_base_dir.as_deref())
                 .ok()
@@ -189,16 +235,7 @@ impl AppState {
                             .to_string_lossy()
                             .into_owned()
                     });
-                self.toast(
-                    zn_i18n::t(zn_i18n::MsgId::ToastFileNotFound).to_string(),
-                    Some(zn_i18n::tf(
-                    zn_i18n::MsgId::ToastFileShouldBeAt,
-                    &[("path", zn_i18n::Arg::Ltr(&expected))],
-                )),
-                    ToastKind::Error,
-                    cx,
-                );
-                return;
+                return Err(NotAReaderTab::FileNotFound { expected });
             }
         }
         // When a web snapshot has no local file on disk (e.g. unsynced or stale `storage:` path),
@@ -208,10 +245,7 @@ impl AppState {
             file_path = None;
         }
         if kind == crate::attachment_kind::AttachmentKind::External {
-            if let Some(path) = file_path.as_deref() {
-                self.confirm_or_open_external_attachment(Path::new(path), Some(att_key), cx);
-            }
-            return;
+            return Err(NotAReaderTab::OtherApp { path: file_path });
         }
         let content_type = if kind == crate::attachment_kind::AttachmentKind::Image {
             crate::attachment_kind::image_mime_for(&stored_type, type_hint_path.as_deref())
@@ -235,20 +269,13 @@ impl AppState {
                 })
                 .unwrap_or_else(|| "application/pdf".into())
         };
-        self.reader_tabs.push(ReaderTabInfo {
+        Ok(ReaderTabInfo {
             id: att_key.to_owned(),
             item_key: item_key.to_owned(),
             title: title.to_owned(),
             file_path,
             content_type,
-        });
-        let tab_ref = ActiveTab::Reader(att_key.to_owned());
-        self.sync_tab_strip_order();
-        if !self.tab_strip_order.contains(&tab_ref) {
-            self.tab_strip_order.push(tab_ref.clone());
-        }
-        self.route_activated_tab_in_split(&tab_ref);
-        cx.notify();
+        })
     }
 
     pub fn close_reader_tab(&mut self, att_key: &str, cx: &mut Context<Self>) {

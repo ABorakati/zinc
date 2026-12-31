@@ -1321,6 +1321,8 @@ define_messages! {
     SetRowGeneralItemPaneDesc => { key: "settings.row.general.item_pane.desc", en: "Details of the selected item on the right of the library." },
     SetRowGeneralMenubarLbl => { key: "settings.row.general.menubar.label", en: "Show the menu bar" },
     SetRowGeneralMenubarDesc => { key: "settings.row.general.menubar.desc", en: "Display the classic menu strip at the top of the window." },
+    SetRowGeneralReopenTabsLbl => { key: "settings.row.general.reopen_tabs.label", en: "Reopen tabs at the start" },
+    SetRowGeneralReopenTabsDesc => { key: "settings.row.general.reopen_tabs.desc", en: "Open the papers, notes and library tabs that were open when you last used Zinc." },
     SetRowGeneralCustomTitlebarLbl => { key: "settings.row.general.custom_titlebar.label", en: "Themed window title bar" },
     SetRowGeneralCustomTitlebarDesc => { key: "settings.row.general.custom_titlebar.desc", en: "Merge the window title bar and window controls into Zinc's top bar so they match your active theme." },
     SetRowGeneralQuickSearchLbl => { key: "settings.row.general.quick_search.label", en: "Quick search mode" },
