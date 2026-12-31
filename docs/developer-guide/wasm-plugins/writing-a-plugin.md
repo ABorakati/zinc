@@ -129,6 +129,8 @@ Dialogs open non-blockingly via `ui.open-dialog`, and report their outcome (`{ b
 - **Rust**: `ui::open_dialog_with(&spec, |outcome| { ... })` or `ui::ask(title, content, "OK", |values| { ... })` registers a continuation callback invoked automatically by `Glue<P>` when the dialog's `close` event arrives.
 Read form values with `ui::field_text(&values, "name")` / `ui.fieldValue(values, "name")`.
 
+While Zinc asks the user whether an assistant or a program may do something, dialogs, menus and toasts of plugins wait. They appear when the question is answered, and a call such as `ui.confirm` or `ui.popup-menu` waits with them.
+
 ## Exposing tools to AI agents (MCP)
 
 A plugin can offer tools to AI agents through Zinc's MCP server: declare them in `manifest.json` (`mcp.tools`) or register them at run time, and answer calls in `mcp-handler.on-mcp-call` (JS `defineTool`, Rust `mcp::Tool`). It needs the `mcp.expose` permission and the user's per-plugin switch in Settings > Plugins, which is off by default. See [mcp.md](mcp.md) and the sample `plugin-api/samples/mcp-tools`.

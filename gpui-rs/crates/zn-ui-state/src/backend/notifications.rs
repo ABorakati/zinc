@@ -319,13 +319,8 @@ impl AppState {
         update_phase: Option<UpdateNotificationPhase>,
     ) {
         self.toasts.push(ToastMessage {
-            id,
-            title,
-            description: desc,
-            kind,
             update_phase,
-            action: None,
-            hide_token: 0,
+            ..ToastMessage::new(id, title, desc, kind)
         });
         if self.toasts.len() > TOAST_HISTORY_LIMIT {
             self.toasts.remove(0);

@@ -50,13 +50,14 @@ use ely_documents::MarkdownRenderer;
 use gpui::{
     Animation, AnimationExt as _, AppContext as _, Bounds, ClipboardEntry, ClipboardItem, Context,
     Div, Entity, EntityInputHandler as _, ExternalPaths, FocusHandle, FollowMode, FontWeight,
-    ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent, ListAlignment, ListOffset,
+    ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke, ListAlignment,
+    ListOffset,
     ListState, ObjectFit, ParentElement as _, Pixels, Render, ScrollHandle, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, Task, Window,
     canvas, div, ease_in_out, img, list, prelude::FluentBuilder as _, px, relative,
 };
 use gpui::{CursorStyle, DispatchPhase, MouseButton, MouseDownEvent, MouseMoveEvent};
-use zn_ui_theme::{ElasticScroll, ScrollEdges, elastic_viewport};
+use zn_ui_theme::{Arming, ElasticScroll, ScrollEdges, elastic_viewport};
 
 /// Key context of the pane. The host keeps its single-key and editing shortcuts out of it.
 pub const PANE_KEY_CONTEXT: &str = "ZnChat";
@@ -506,6 +507,11 @@ pub struct ChatSidebarView {
     /// The card of the oldest waiting question, which keeps what the user filled in.
     question: Option<(Entity<QuestionCard>, Subscription)>,
     pending_change_answers: BTreeMap<String, bool>,
+    /// The approvals that wait on screen, where they are, and whether they can be given yet.
+    approvals: Vec<String>,
+    approvals_at: Option<Bounds<Pixels>>,
+    approvals_focus: FocusHandle,
+    arming: Arming,
     expanded_change_details: BTreeSet<(String, usize)>,
     change_details_scroll: ScrollHandle,
     context_chips: Vec<ContextChipView>,
@@ -648,6 +654,9 @@ impl ChatSidebarView {
         transcript_list.set_follow_mode(FollowMode::Tail);
         let selection = cx.new(|_| Selection::default());
         cx.observe(&selection, |_, _, cx| cx.notify()).detach();
+        let sub_keys = cx.observe_keystrokes(|view, event, window, cx| {
+            view.key_pressed(&event.keystroke, window, cx);
+        });
         let mut view = Self {
             rev: 1,
             next_seq: Arc::new(AtomicU64::new(1)),
@@ -665,6 +674,10 @@ impl ChatSidebarView {
             pending_changes: Vec::new(),
             question: None,
             pending_change_answers: BTreeMap::new(),
+            approvals: Vec::new(),
+            approvals_at: None,
+            approvals_focus: cx.focus_handle(),
+            arming: Arming::default(),
             expanded_change_details: BTreeSet::new(),
             change_details_scroll: ScrollHandle::new(),
             context_chips: Vec::new(),
@@ -744,7 +757,7 @@ impl ChatSidebarView {
             queued_events: Arc::new(Mutex::new(Vec::new())),
             blocked_images,
             rejected_clicks: Arc::new(AtomicUsize::new(0)),
-            _subscriptions: vec![sub_composer, sub_catalog_search],
+            _subscriptions: vec![sub_composer, sub_catalog_search, sub_keys],
         };
 
         let _ = view.apply_snapshot(config.initial_snapshot, window, cx);
@@ -1187,13 +1200,61 @@ impl ChatSidebarView {
         self.pending_change_answers.get(id).copied()
     }
 
+    /// Whether the chat shows a question that only the user may answer.
+    pub fn waits_for_answer(&self) -> bool {
+        self.proposals_open
+            || !(self.pending_permissions.is_empty()
+                && self.pending_changes.is_empty()
+                && self.question.is_none())
+    }
+
+    /// Starts the wait of the approvals again when other ones show. Call it before they are drawn.
+    fn follow_approvals(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let permissions = self.pending_permissions.iter().map(|p| p.request_id.to_string());
+        let changes = self
+            .pending_changes
+            .iter()
+            .filter(|c| !self.pending_change_answers.contains_key(&c.id))
+            .map(|c| c.id.clone());
+        let shown: Vec<String> = permissions.chain(changes).collect();
+        if self.approvals != shown {
+            self.approvals = shown;
+            self.arming.reset();
+        }
+        if self.approvals.is_empty() {
+            self.approvals_at = None;
+        } else {
+            self.arming.follow(|view| &mut view.arming, window, cx);
+        }
+    }
+
+    /// The approvals were drawn at `bounds`. A click may have been meant for what was there before.
+    fn approvals_drawn(&mut self, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
+        let moved = self.approvals_at.replace(bounds).is_some_and(|before| before != bounds);
+        if moved && !self.approvals.is_empty() {
+            self.arming.restart(|view| &mut view.arming, cx);
+        }
+    }
+
+    /// Somebody types: neither the next key nor a click may give an approval.
+    fn key_pressed(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+        if self.approvals.is_empty() || !Arming::is_text(key) {
+            return;
+        }
+        self.arming.restart(|view| &mut view.arming, cx);
+        if self.approvals_focus.contains_focused(window, cx) {
+            self.focus_composer(window, cx);
+        }
+    }
+
     /// Records the user's answer for a pending change and emits `AnswerChange`.
-    /// Never overwrites an already-recorded answer for the same id.
+    /// Never overwrites an already-recorded answer for the same id. A yes counts only once the
+    /// question has been on screen for a moment (see [`Arming`]).
     pub fn answer_change(&mut self, id: &str, allow: bool, cx: &mut Context<Self>) -> bool {
         if !self.pending_changes.iter().any(|c| c.id == id) {
             return false;
         }
-        if self.pending_change_answers.contains_key(id) {
+        if self.pending_change_answers.contains_key(id) || (allow && !self.arming.armed()) {
             return false;
         }
         self.pending_change_answers.insert(id.to_owned(), allow);
@@ -1208,7 +1269,7 @@ impl ChatSidebarView {
     /// Allows every unanswered pending change when none in the batch is destructive.
     /// Returns the number of `AnswerChange` events emitted.
     pub fn answer_all_changes_allow(&mut self, cx: &mut Context<Self>) -> usize {
-        if self.pending_changes.iter().any(|c| c.destructive) {
+        if self.pending_changes.iter().any(|c| c.destructive) || !self.arming.armed() {
             return 0;
         }
         let ids: Vec<String> = self
@@ -3931,6 +3992,7 @@ impl ChatSidebarView {
                 )
                 .into_any_element()
         } else {
+            let armed = self.arming.armed();
             let weak_deny = cx.entity().downgrade();
             let weak_allow = cx.entity().downgrade();
             let weak_all = cx.entity().downgrade();
@@ -3943,7 +4005,7 @@ impl ChatSidebarView {
                 .flex_wrap()
                 .justify_end()
                 .gap(px(6.))
-                .child(
+                .child(div().debug_selector(|| "change-deny".into()).child(
                     Button::new(
                         SharedString::from(format!("change-deny-{}", change.id)),
                         "Don't allow",
@@ -3955,20 +4017,21 @@ impl ChatSidebarView {
                             this.answer_change(&id_deny, false, cx);
                         });
                     }),
-                )
+                ))
                 .when(!has_destructive && unanswered_count > 1, |el| {
-                    el.child(
+                    el.child(div().debug_selector(|| "change-allow-all".into()).child(
                         Button::new("change-allow-all", "Allow all")
                             .variant(ButtonVariant::Secondary)
                             .size(ControlSize::Sm)
+                            .disabled(!armed)
                             .on_click(move |_, _, cx| {
                                 let _ = weak_all.update(cx, |this, cx| {
                                     this.answer_all_changes_allow(cx);
                                 });
                             }),
-                    )
+                    ))
                 })
-                .child(
+                .child(div().debug_selector(|| "change-allow".into()).child(
                     Button::new(
                         SharedString::from(format!("change-allow-{}", change.id)),
                         "Allow",
@@ -3979,12 +4042,13 @@ impl ChatSidebarView {
                         ButtonVariant::Primary
                     })
                     .size(ControlSize::Sm)
+                    .disabled(!armed)
                     .on_click(move |_, _, cx| {
                         let _ = weak_allow.update(cx, |this, cx| {
                             this.answer_change(&id_allow, true, cx);
                         });
                     }),
-                )
+                ))
                 .into_any_element()
         };
 
@@ -4618,6 +4682,29 @@ impl ChatSidebarView {
             .child(body)
     }
 
+    fn render_approvals(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity().downgrade();
+        div()
+            .id("sidebar-approvals")
+            .flex_none()
+            .relative()
+            .track_focus(&self.approvals_focus)
+            .child(self.render_pending_permissions(cx))
+            .child(self.render_pending_changes(window, cx))
+            .when(!self.approvals.is_empty(), |approvals| {
+                approvals.child(
+                    canvas(
+                        move |bounds, _, cx| {
+                            let _ = view.update(cx, |view, cx| view.approvals_drawn(bounds, cx));
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+            })
+    }
+
     fn render_pending_permissions(&self, cx: &mut Context<Self>) -> impl IntoElement {
         if self.pending_permissions.is_empty() {
             return div().into_any_element();
@@ -4662,10 +4749,14 @@ impl ChatSidebarView {
                 .options
                 .iter()
                 .any(|o| o.kind == PermissionChoiceKind::Reject);
-            let answer = |button: Button, option_id: Option<String>| {
+            let answer = |button: Button, option_id: Option<String>, allows: bool| {
                 let weak = cx.entity().downgrade();
-                button.size(ControlSize::Sm).on_click(move |_, _, cx| {
+                let early = allows && !self.arming.armed();
+                button.size(ControlSize::Sm).disabled(early).on_click(move |_, _, cx| {
                     let _ = weak.update(cx, |this, cx| {
+                        if allows && !this.arming.armed() {
+                            return;
+                        }
                         this.emit_event(ChatSidebarEvent::RespondPermission {
                             request_id: req_id,
                             option_id: option_id.clone(),
@@ -4688,6 +4779,7 @@ impl ChatSidebarView {
                     )
                     .variant(ButtonVariant::Ghost),
                     None,
+                    false,
                 ));
             }
             for (ix, option) in req.options.iter().enumerate() {
@@ -4706,7 +4798,11 @@ impl ChatSidebarView {
                     div()
                         .debug_selector(move || format!("permission-option-{ix}"))
                         .max_w_full()
-                        .child(answer(button, Some(option.id.clone()))),
+                        .child(answer(
+                            button,
+                            Some(option.id.clone()),
+                            option.kind != PermissionChoiceKind::Reject,
+                        )),
                 );
             }
             box_el = box_el.child(
@@ -7238,6 +7334,7 @@ impl ChatSidebarView {
 
 impl Render for ChatSidebarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.follow_approvals(window, cx);
         if std::mem::take(&mut self.prompts_gone)
             && self.menu_focus.is_focused(window)
             && self.open_menu.borrow().as_deref() == Some(PROMPT_MENU)
@@ -7291,8 +7388,7 @@ impl Render for ChatSidebarView {
                 )))
             })
             .child(self.render_transcript_area(window, cx))
-            .child(self.render_pending_permissions(cx))
-            .child(self.render_pending_changes(window, cx))
+            .child(self.render_approvals(window, cx))
             .child(self.render_question())
             .child(self.render_pending_edits_chip(cx))
             .child(self.render_privacy_notice(cx))

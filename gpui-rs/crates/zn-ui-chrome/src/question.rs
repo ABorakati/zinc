@@ -3,23 +3,17 @@
 //! small window of its own (`zn-gpui-app/src/prompt_window.rs`).
 //!
 //! It can appear while the person is typing or clicking elsewhere. So nothing says yes by default,
-//! and the buttons that say yes do nothing until the window has been in front for a moment in which
-//! nobody typed.
-
-use std::time::Duration;
+//! and the buttons that say yes wait first (see [`Arming`]).
 
 use gpui::{
     AnyElement, App, Context, Entity, FontWeight, Keystroke, MouseButton, Render, Role, SharedString, Stateful,
-    Task, Window, div, prelude::*, px,
+    Window, div, prelude::*, px,
 };
 use zn_engine_ctl::{PendingPrompt, PromptAnswer};
 use zn_ui_state::AppState;
-use zn_ui_theme::{ButtonVariant, ThemeTokens, button, icon};
+use zn_ui_theme::{Arming, ButtonVariant, ThemeTokens, button, icon};
 
 use crate::OverlayHostView;
-
-/// How long the window is in front, without typing, before a button says yes.
-pub const ARM_AFTER: Duration = Duration::from_millis(800);
 
 type OnAnswer = Box<dyn FnOnce(PromptAnswer, &mut App)>;
 
@@ -145,9 +139,7 @@ pub struct QuestionView {
     wording: Wording,
     /// The text scrolls in the space there is, instead of the question growing with it.
     fills_window: bool,
-    armed: bool,
-    /// Runs until the buttons work.
-    arming: Option<Task<()>>,
+    arming: Arming,
     on_answer: Option<OnAnswer>,
 }
 
@@ -161,14 +153,13 @@ impl QuestionView {
         Self {
             wording: wording(prompt),
             fills_window,
-            armed: false,
-            arming: None,
+            arming: Arming::default(),
             on_answer: Some(Box::new(on_answer)),
         }
     }
 
     pub fn answer(&mut self, answer: PromptAnswer, cx: &mut App) {
-        if answer != PromptAnswer::Refuse && !self.armed {
+        if answer != PromptAnswer::Refuse && !self.arming.armed() {
             return;
         }
         if let Some(on_answer) = self.on_answer.take() {
@@ -179,44 +170,20 @@ impl QuestionView {
     /// Tells the question about a key. `true` if the person is typing, which was meant for
     /// something else: the caller then takes the focus from the buttons.
     pub fn typed(&mut self, key: &Keystroke, cx: &mut Context<Self>) -> bool {
-        let m = &key.modifiers;
-        if m.control || m.alt || m.platform {
-            return false;
+        let typing = Arming::is_text(key);
+        if typing {
+            self.arming.restart(|view| &mut view.arming, cx);
         }
-        if matches!(key.key.as_str(), "tab" | "enter" | "space" | "escape") {
-            return false;
-        }
-        self.arm_later(cx);
-        cx.notify();
-        true
-    }
-
-    fn arm_later(&mut self, cx: &mut Context<Self>) {
-        self.armed = false;
-        self.arming = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(ARM_AFTER).await;
-            let _ = this.update(cx, |view, cx| {
-                view.armed = true;
-                view.arming = None;
-                cx.notify();
-            });
-        }));
+        typing
     }
 }
 
 impl Render for QuestionView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Drawn again whenever the window comes to the front or leaves it. The click that brings it
-        // to the front is not an answer either.
-        if !window.is_window_active() {
-            self.armed = false;
-            self.arming = None;
-        } else if !self.armed && self.arming.is_none() {
-            self.arm_later(cx);
-        }
+        self.arming.follow(|view| &mut view.arming, window, cx);
 
         let theme = cx.global::<ThemeTokens>().clone();
-        let armed = self.armed;
+        let armed = self.arming.armed();
         let yes = |id: &'static str, label: &'static str, style, answer, cx: &mut Context<Self>| {
             answer_button(id, label, style, answer, &theme, cx).when(!armed, |b| {
                 // A click that comes too early must not leave the focus here either: the next

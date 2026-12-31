@@ -29,8 +29,9 @@ const QUESTION_WIDTH: f32 = 440.;
 const MENU_WIDTH: f32 = 240.;
 const MENU_ROW_HEIGHT: f32 = 28.;
 
-/// The view to add to the overlays this frame, or `None` while no plugin has anything on screen. Call it on
-/// every render of the host: the view lives only as long as it is asked for.
+/// The view to add to the overlays this frame, or `None` while no plugin has anything on screen or it waits
+/// (`AppState::holds_plugin_ui`). Call it on every render of the host: the view lives only as long as it is asked
+/// for.
 pub(crate) fn layer(
     state: &Entity<AppState>,
     window: &mut Window,
@@ -42,6 +43,7 @@ pub(crate) fn layer(
         host: None,
         surface: UiSurface::default(),
         shown: None,
+        held: false,
         fields: HashMap::new(),
         local: HashMap::new(),
         checkbox: false,
@@ -50,7 +52,8 @@ pub(crate) fn layer(
         restore_focus: None,
     });
     view.update(cx, |this, cx| this.refresh(window, cx));
-    view.read(cx).shown.is_some().then(|| view.clone())
+    let this = view.read(cx);
+    (this.shown.is_some() && !this.held).then(|| view.clone())
 }
 
 /// What is on top.
@@ -86,6 +89,8 @@ pub(crate) struct PluginHostDialogs {
     host: Option<PluginUiHost>,
     surface: UiSurface,
     shown: Option<Shown>,
+    /// Not drawn and without the keyboard for now; what is typed and chosen stays.
+    held: bool,
     /// Text boxes by the key of their node (the prompt's is empty).
     fields: HashMap<String, Field>,
     /// Choices of inputs without a name, and of tab rows, by node path.
@@ -364,10 +369,20 @@ impl PluginHostDialogs {
         if let Some(host) = self.state.read(cx).try_plugin_ui_host() {
             self.host = Some(host);
         }
+        let was_held = self.held;
+        self.held = self.state.read(cx).holds_plugin_ui();
+        if self.held {
+            if !was_held {
+                self.give_keys_back(window, cx);
+            }
+            return;
+        }
         let Some(host) = self.host.clone() else {
             return;
         };
-        let Some(surface) = host.surface_since(self.surface.revision) else {
+        // After a wait everything is looked at again, and the dialog on top gets the keyboard back.
+        let seen = if was_held { 0 } else { self.surface.revision };
+        let Some(surface) = host.surface_since(seen) else {
             return;
         };
         self.surface = surface;
@@ -376,10 +391,10 @@ impl PluginHostDialogs {
             None => self.surface.dialogs.last().map(|d| Shown::Dialog(d.instance)),
         };
         let appeared = shown != self.shown;
+        if was_held || (appeared && self.shown.is_none()) {
+            self.restore_focus = window.focused(cx);
+        }
         if appeared {
-            if self.shown.is_none() {
-                self.restore_focus = window.focused(cx);
-            }
             self.shown = shown;
             self.fields.clear();
             self.local.clear();
@@ -387,7 +402,7 @@ impl PluginHostDialogs {
             self.menu_at = window.mouse_position();
         }
         let first = self.sync_fields(&host, cx);
-        if appeared {
+        if appeared || was_held {
             let target = match shown {
                 Some(_) => Some(first.map_or_else(
                     || self.focus.clone(),
@@ -397,6 +412,21 @@ impl PluginHostDialogs {
             };
             if let Some(handle) = target {
                 window.focus(&handle, cx);
+            }
+        }
+    }
+
+    /// The keyboard must not stay in a dialog that is not drawn.
+    fn give_keys_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let inside = self.focus.contains_focused(window, cx)
+            || self
+                .fields
+                .values()
+                .any(|field| field.input.read(cx).focus_handle(cx).is_focused(window));
+        if inside {
+            match self.restore_focus.take() {
+                Some(handle) => window.focus(&handle, cx),
+                None => window.blur(cx),
             }
         }
     }
@@ -2089,6 +2119,7 @@ impl PluginHostDialogs {
             .child(
                 div()
                     .id("plugin-host-card")
+                    .debug_selector(|| "plugin-host-card".into())
                     .track_focus(&self.focus)
                     .tab_group()
                     .role(role)
@@ -2416,6 +2447,7 @@ impl PluginHostDialogs {
 
         let mut panel = div()
             .id("plugin-menu")
+            .debug_selector(|| "plugin-menu".into())
             .track_focus(&self.focus)
             .tab_group()
             .role(Role::Menu)

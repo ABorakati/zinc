@@ -2699,6 +2699,21 @@ impl ChatController {
         self.poll_changes();
     }
 
+    /// Test hook: shows a change that waits for an answer. Only without an assistant, which would
+    /// bring its own.
+    pub(crate) fn ask_for_test(&mut self, asks: bool) {
+        self.waiting.clear();
+        if asks {
+            self.waiting.push(PendingChangeView {
+                id: "test".to_owned(),
+                title: "Add tags".to_owned(),
+                details: Vec::new(),
+                destructive: false,
+            });
+        }
+        self.rev += 1;
+    }
+
     fn refuse_changes(&mut self) {
         if let (Some(changes), Some(scope)) = (&self.changes, &self.active_scope) {
             changes.refuse_waiting(&scope.session_id);

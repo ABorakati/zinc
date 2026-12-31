@@ -7,7 +7,7 @@ use gpui::{AppContext as _, Entity, IntoElement, KeyUpEvent, Keystroke, Modifier
 use serde_json::{Value, json};
 use zn_gpui_app::ZincApp;
 use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
-use zn_ui_chrome::question::ARM_AFTER;
+use zn_ui_theme::ARM_AFTER;
 use zn_ui_state::{ActiveDialog, AppState};
 
 struct Rig<'a> {

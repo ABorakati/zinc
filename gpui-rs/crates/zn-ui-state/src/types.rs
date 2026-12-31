@@ -706,6 +706,25 @@ pub struct ToastMessage {
     pub(crate) hide_token: u64,
 }
 
+impl ToastMessage {
+    pub(crate) fn new(
+        id: u64,
+        title: String,
+        description: Option<String>,
+        kind: ToastKind,
+    ) -> Self {
+        Self {
+            id,
+            title,
+            description,
+            kind,
+            update_phase: None,
+            action: None,
+            hide_token: 0,
+        }
+    }
+}
+
 /// One notification in the tray history, newest first.
 #[derive(Debug, Clone)]
 pub struct NotificationEntry {

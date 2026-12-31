@@ -159,7 +159,7 @@ When a program asks, Zinc shows **Let a program change your library?** with the 
 - **Allow:** the program can make one change. One change can concern many papers.
 - **Always Allow:** the program can change anything, also later, until you click **Remove** next to its name under **Settings > Integrations > Programs that may change your library**.
 
-The buttons that say yes work only after the question has been in front for a moment without typing, so you cannot agree by accident.
+The buttons that say yes work only after the question has been in front for a moment without typing, so you cannot agree by accident. Dialogs, menus and messages of [plugins](plugins.md) wait until you have answered.
 
 - **The name is only what the program says.** Zinc cannot check it. Say yes only if you started the program yourself just now.
 - **Browser extensions** need a key here too. The save button of the Zotero Connector and of Zinc's own extension uses another address and works as before, without a question.

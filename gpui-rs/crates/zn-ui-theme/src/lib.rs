@@ -1,3 +1,4 @@
+pub mod arming;
 pub mod assets;
 pub mod bidi;
 pub mod daily_log;
@@ -13,6 +14,7 @@ pub mod tokens;
 pub mod window_chrome;
 pub mod work_strip;
 
+pub use arming::{ARM_AFTER, Arming};
 pub use assets::{
     ZincAssets, ensure_font_choice_loaded, ensure_font_family_loaded, icon,
     register_bundled_fonts, register_initial_bundled_fonts,

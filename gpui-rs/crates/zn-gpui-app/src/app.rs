@@ -5525,8 +5525,18 @@ impl ZincApp {
         });
 
         #[cfg(not(target_arch = "wasm32"))]
-        let main_content: AnyElement = if self.chat_sidebar.open {
+        {
             self.sync_chat_sidebar_snapshot(window, cx);
+            // What plugins show waits as long as the chat asks something.
+            let asks = self.chat_sidebar.open
+                && self
+                    .chat_sidebar_view
+                    .as_ref()
+                    .is_some_and(|view| view.read(cx).waits_for_answer());
+            self.state.update(cx, |st, cx| st.set_chat_question_shown(asks, cx));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let main_content: AnyElement = if self.chat_sidebar.open {
             let drop_color = theme.primary;
             // Papers dragged from the list or the cards are attached to the next question.
             let chat_panel = div()
@@ -6983,6 +6993,16 @@ impl ZincApp {
     #[doc(hidden)]
     pub fn chat_has_keys_for_test(&self, window: &Window, cx: &App) -> bool {
         self.chat_has_keys(window, cx)
+    }
+
+    /// Test hook: lets the chat ask whether a change is allowed, or takes the question away.
+    #[doc(hidden)]
+    pub fn ask_in_chat_for_test(&mut self, asks: bool, cx: &mut Context<Self>) {
+        if let Some(ctrl) = &mut self.chat_controller {
+            ctrl.ask_for_test(asks);
+            self.chat_snapshot_dirty = true;
+            cx.notify();
+        }
     }
 
     /// Test hook: what the message box of the chat sidebar holds.

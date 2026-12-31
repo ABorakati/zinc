@@ -8,11 +8,14 @@ use gpui::{
     AppContext as _, Entity, Focusable as _, Modifiers, MouseButton, TestAppContext, VisualTestContext, point,
     px, size,
 };
+use serde_json::json;
 use zn_base::traits::{SqlBackend as _, SqlValue};
 use zn_gpui_app::ZincApp;
 use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 use zn_ui_state::item_sections::{ItemSection, SectionDestination};
-use zn_ui_state::{ActiveTab, AppState, PopupMenuItem, ReaderTabInfo};
+use zn_engine_ctl::{PendingLibraryChange, PendingPrompt};
+use zn_ui_state::backend::plugin_host_ui::dispatch_test_ui_import;
+use zn_ui_state::{ActiveDialog, ActiveTab, AppState, PopupMenuItem, ReaderTabInfo};
 
 /// A PDF of `pages` letter pages with a few lines of text each.
 fn text_pdf(pages: usize) -> Vec<u8> {
@@ -153,6 +156,111 @@ fn ai_chat_is_gone_while_it_is_off(cx: &mut TestAppContext) {
     draw(vcx);
     assert!(!app.read_with(vcx, |app, _| app.is_chat_sidebar_open()));
     assert!(vcx.debug_bounds("zinc-chat-drop").is_none());
+}
+
+#[gpui::test]
+fn what_plugins_show_waits_while_the_chat_asks_the_user(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("chat-guard").expect("temp library");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let (app, state, vcx) = open_app(cx, &fixture, true);
+    state.update(vcx, |st, _| st.ai_chat.selected_agent_id = None);
+    app.update(vcx, |app, cx| app.set_chat_sidebar_open(true, cx));
+    draw(vcx);
+    let host = state.read_with(vcx, |st, _| st.plugin_ui_host()).expect("plugin UI host");
+    let plain = |text: &str| json!({ "tag": "plain", "val": text });
+    let import = |func: &str, args: &[serde_json::Value]| {
+        dispatch_test_ui_import(&host, "test@zinc.example", func, args).expect("import")
+    };
+    let ask = |vcx: &mut VisualTestContext, asks: bool| {
+        app.update(vcx, |app, cx| app.ask_in_chat_for_test(asks, cx));
+        draw(vcx);
+    };
+    let toasts = |vcx: &mut VisualTestContext| -> Vec<String> {
+        state.read_with(vcx, |st, _| {
+            st.visible_toasts().iter().map(|toast| toast.title.clone()).collect()
+        })
+    };
+    let toast = |title: &str| {
+        json!({ "title": plain(title), "lines": [], "tone": "neutral", "durationMs": 5000, "actions": [] })
+    };
+
+    // A dialog the user types into, and a toast.
+    let form = json!({ "type": "form", "children": [{ "type": "text-input", "name": "tags", "autoFocus": true }] });
+    let dialog = json!({
+        "title": plain("Allow"), "content": form.to_string(), "buttons": [
+            { "id": "ok", "label": plain("Allow"), "role": "accept", "disabled": false, "closes": true, "isDefault": true },
+        ],
+        "resizable": false, "modal": true, "dismissOnEscape": true,
+    });
+    let open = import("open-dialog", &[dialog]).expect("a dialog");
+    import("show-toast", &[toast("Early")]);
+    draw(vcx);
+    vcx.simulate_input("half");
+    draw(vcx);
+    assert!(vcx.debug_bounds("plugin-host-card").is_some());
+    assert_eq!(toasts(vcx), ["Early"]);
+
+    ask(vcx, true);
+    assert!(vcx.debug_bounds("change-allow").is_some());
+    assert!(vcx.debug_bounds("plugin-host-card").is_none(), "the open dialog makes way");
+    assert!(toasts(vcx).is_empty());
+    // Neither the keys nor Escape reach what is hidden.
+    vcx.simulate_input("lost");
+    vcx.simulate_keystrokes("escape enter");
+    // A menu and a second toast come later. The menu's call waits for an answer.
+    let menu = std::thread::spawn({
+        let host = host.clone();
+        let at = json!({ "tag": "point", "val": { "x": 10.0, "y": 20.0 } });
+        let entry = json!({ "kind": "item", "id": "a", "label": plain("Allow"), "checked": false, "disabled": false, "hidden": false, "danger": false, "children": [] });
+        let entries = json!({ "roots": [0], "items": [entry] });
+        move || {
+            let plugin = "test@zinc.example";
+            host.interactive(plugin, || {
+                dispatch_test_ui_import(&host, plugin, "popup-menu", &[at, entries])
+            })
+        }
+    });
+    import("show-toast", &[toast("Late")]);
+    while host.surface_since(0).is_none_or(|surface| surface.request.is_none()) {
+        assert!(!menu.is_finished(), "the call waits for the user");
+        std::thread::yield_now();
+    }
+    // Also after a time in which toasts go away.
+    vcx.executor().advance_clock(Duration::from_secs(30));
+    draw(vcx);
+    assert!(vcx.debug_bounds("plugin-menu").is_none());
+    assert!(toasts(vcx).is_empty());
+
+    ask(vcx, false);
+    assert!(vcx.debug_bounds("plugin-menu").is_some());
+    assert_eq!(toasts(vcx), ["Early", "Late"]);
+    state.update(vcx, |st, cx| assert!(st.dismiss_plugin_ui(cx)));
+    assert_eq!(menu.join().unwrap().unwrap(), Some(serde_json::Value::Null));
+    draw(vcx);
+    assert!(vcx.debug_bounds("plugin-host-card").is_some());
+    let typed = host.dialog_form(open["$big"].as_str().and_then(|id| id.parse().ok()).expect("an instance"));
+    assert_eq!(typed[0].to_wit()["value"]["val"], "half", "what was typed is still there");
+    vcx.executor().advance_clock(Duration::from_secs(6));
+    draw(vcx);
+    assert!(toasts(vcx).is_empty());
+
+    // The question of a program outside the chat has the same protection.
+    state.update(vcx, |st, cx| {
+        st.open_dialog = Some(ActiveDialog::Question(PendingPrompt::LibraryChange(
+            PendingLibraryChange {
+                id: "prompt-1".to_owned(),
+                program: "Notes Tool".to_owned(),
+                origin: None,
+                changes: Vec::new(),
+            },
+        )));
+        cx.notify();
+    });
+    import("show-toast", &[toast("Over it")]);
+    draw(vcx);
+    assert!(vcx.debug_bounds("question-approve").is_some());
+    assert!(vcx.debug_bounds("plugin-host-card").is_none());
+    assert!(toasts(vcx).is_empty());
 }
 
 #[gpui::test]

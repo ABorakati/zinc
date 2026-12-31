@@ -141,7 +141,7 @@ mod tests {
 
     use gpui::{KeyUpEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext};
     use zn_engine_ctl::PendingLibraryChange;
-    use zn_ui_chrome::question::ARM_AFTER;
+    use zn_ui_theme::ARM_AFTER;
 
     use super::*;
 

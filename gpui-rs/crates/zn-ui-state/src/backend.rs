@@ -697,6 +697,12 @@ pub struct AppState {
     pub open_dialog: Option<ActiveDialog>,
     /// Toasts still on screen, oldest first; the overlay draws `visible_toasts`.
     pub toasts: Vec<ToastMessage>,
+    /// AI Chat shows a question that only the person may answer.
+    #[cfg(not(target_arch = "wasm32"))]
+    chat_question_shown: bool,
+    /// See [`Self::holds_plugin_ui`].
+    #[cfg(not(target_arch = "wasm32"))]
+    held_plugin_toasts: Option<Vec<plugin_host_ui::HeldToast>>,
     /// Notification history, newest first, capped at `TOAST_HISTORY_LIMIT`.
     pub notifications: Vec<NotificationEntry>,
     /// Notifications added since the tray last opened; the bell's unread badge.
@@ -1929,6 +1935,10 @@ impl AppState {
             open_menu: None,
             open_dialog: None,
             toasts: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            chat_question_shown: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            held_plugin_toasts: None,
             notifications: Vec::new(),
             unread_notifications: 0,
             notification_tray_open: false,

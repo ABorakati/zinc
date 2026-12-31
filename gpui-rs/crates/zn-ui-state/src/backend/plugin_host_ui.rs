@@ -26,12 +26,20 @@ pub use zn_wasm_runtime::WitUiEvent;
 
 use crate::backend::menus_extra::ExtraAction;
 use crate::backend::AppState;
-use crate::types::{ActiveTab, LibraryView, MenuAction, PopupMenuItem, ToastKind};
+use crate::types::{
+    ActiveDialog, ActiveTab, LibraryView, MenuAction, PopupMenuItem, ToastKind, ToastMessage,
+};
 
 /// Selected item keys a menu context carries (`extend.context.items`).
 const MENU_CONTEXT_ITEMS_MAX: usize = 2_000;
 
 const PLUGIN_TOAST_ID_BIT: u64 = 1 << 63;
+
+/// More plugin toasts than this do not wait.
+const HELD_TOASTS_MAX: usize = 20;
+
+/// A toast that waits, and for how many seconds it is then shown; without, until it is dismissed.
+pub(super) type HeldToast = (ToastMessage, Option<u64>);
 
 impl AppState {
     /// Returns the same UI-import host used by live plugin components.
@@ -48,6 +56,44 @@ impl AppState {
             .try_lock()
             .ok()
             .map(|host| host.plugin_ui_host())
+    }
+
+    /// Tells whether AI Chat shows a question that only the person may answer.
+    pub fn set_chat_question_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
+        if self.chat_question_shown != shown {
+            self.chat_question_shown = shown;
+            self.sync_held_plugin_toasts(cx);
+            cx.notify();
+        }
+    }
+
+    /// Whether the dialogs, menus and toasts of plugins wait: Zinc asks the person something, and
+    /// nothing a plugin draws may cover the question, look like it or take a click meant for it.
+    /// What waits is kept, and appears when the question is gone.
+    pub fn holds_plugin_ui(&self) -> bool {
+        self.chat_question_shown || matches!(self.open_dialog, Some(ActiveDialog::Question(_)))
+    }
+
+    fn sync_held_plugin_toasts(&mut self, cx: &mut Context<Self>) {
+        if !self.holds_plugin_ui() {
+            for (toast, secs) in self.held_plugin_toasts.take().unwrap_or_default() {
+                let id = toast.id;
+                self.toasts.push(toast);
+                if let Some(secs) = secs {
+                    self.schedule_toast_hide(id, secs, cx);
+                }
+            }
+        } else if self.held_plugin_toasts.is_none() {
+            let shown = std::mem::take(&mut self.toasts);
+            let (held, kept) = shown.into_iter().partition(|t| plugin_toast_instance(t.id).is_some());
+            let held: Vec<ToastMessage> = held;
+            self.toasts = kept;
+            let held = held.into_iter().map(|toast| {
+                let secs = toast.kind.auto_hide_secs();
+                (toast, secs)
+            });
+            self.held_plugin_toasts = Some(held.collect());
+        }
     }
 
     /// Carries out the queued plugin UI actions and returns those that are for mounted views (push,
@@ -210,6 +256,7 @@ impl AppState {
         host: &PluginUiHost,
         cx: &mut Context<Self>,
     ) -> Vec<UiAction> {
+        self.sync_held_plugin_toasts(cx);
         let mut views = Vec::new();
         let mut redraw = false;
         for action in host.drain_actions() {
@@ -223,7 +270,11 @@ impl AppState {
                     self.apply_plugin_toast(instance, &toast, cx);
                 }
                 UiAction::CloseToast { instance, .. } => {
-                    self.dismiss_toast(plugin_toast_state_id(instance), cx);
+                    let id = plugin_toast_state_id(instance);
+                    if let Some(held) = &mut self.held_plugin_toasts {
+                        held.retain(|(toast, _)| toast.id != id);
+                    }
+                    self.dismiss_toast(id, cx);
                 }
                 UiAction::OpenDialog {
                     plugin_id,
@@ -611,6 +662,10 @@ impl AppState {
     /// Escape: cancels the plugin question on screen, or closes the newest plugin dialog when it allows
     /// that. `true` when a plugin had something on screen, so nothing under it should react.
     pub fn dismiss_plugin_ui(&mut self, cx: &mut Context<Self>) -> bool {
+        // Nobody can want to close what does not show.
+        if self.holds_plugin_ui() {
+            return false;
+        }
         let Some(host) = self.try_plugin_ui_host() else {
             return false;
         };
@@ -647,6 +702,20 @@ impl AppState {
             _ => ToastKind::Info,
         };
 
+        let secs = toast
+            .duration_ms
+            .map(|ms| u64::from(ms).div_ceil(1000))
+            .or_else(|| kind.auto_hide_secs());
+        if let Some(held) = &mut self.held_plugin_toasts {
+            held.retain(|(toast, _)| toast.id != id);
+            if held.len() < HELD_TOASTS_MAX {
+                held.push((ToastMessage::new(id, title, description, kind), secs));
+            } else {
+                self.plugin_toast_expired(id);
+            }
+            return;
+        }
+
         if let Some(existing) = self.toasts.iter_mut().find(|t| t.id == id) {
             existing.title = title;
             existing.description = description;
@@ -656,9 +725,7 @@ impl AppState {
             self.push_toast(id, title, description, kind);
         }
 
-        if let Some(duration_ms) = toast.duration_ms {
-            self.schedule_toast_hide(id, u64::from(duration_ms).div_ceil(1000), cx);
-        } else if let Some(secs) = kind.auto_hide_secs() {
+        if let Some(secs) = secs {
             self.schedule_toast_hide(id, secs, cx);
         }
         cx.notify();

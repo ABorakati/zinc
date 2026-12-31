@@ -24,7 +24,7 @@ use gpui::{Point, Styled as _, div};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
-use zn_ui_theme::ElasticScroll;
+use zn_ui_theme::{ARM_AFTER, ElasticScroll};
 
 use zn_chat_ui::{
     ActiveTurnState, AddonDownloadView, AddonSetupPhase, AddonSetupView, AgentAuthStatus,
@@ -2083,122 +2083,147 @@ fn turn_timer_ticks_keeps_start_and_stops_when_turn_ends(cx: &mut TestAppContext
     .unwrap();
 }
 
+/// Waits until an approval on screen can be given.
+fn arm(cx: &mut VisualTestContext) {
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.executor().advance_clock(ARM_AFTER);
+    cx.run_until_parked();
+}
+
+fn changing(rev: u64, ids: &[&str]) -> ChatSidebarSnapshot {
+    let mut snapshot = connected_snapshot(Some("claude-code"));
+    snapshot.rev += rev;
+    snapshot.scope_mode = ChatScopeMode::WholeLibrary;
+    snapshot.pending_changes = ids
+        .iter()
+        .map(|id| PendingChangeView {
+            id: (*id).into(),
+            title: format!("Change {id}"),
+            details: vec![("Tags".into(), "alpha".into())],
+            destructive: id.starts_with("destroy"),
+        })
+        .collect();
+    snapshot
+}
+
+/// The changes answered since the last call, and how.
+fn answered(cx: &mut VisualTestContext, view: &Entity<ChatSidebarView>) -> Vec<(String, bool)> {
+    sent(cx, view)
+        .into_iter()
+        .filter_map(|event| match event {
+            ChatSidebarEvent::AnswerChange { id, allow } => Some((id, allow)),
+            _ => None,
+        })
+        .collect()
+}
+
 #[gpui::test]
 fn pending_changes_approval_events_and_destructive_guard(cx: &mut TestAppContext) {
-    cx.update(ely_core::init_for_tests);
-    let mut snap = connected_snapshot(Some("claude-code"));
-    snap.pending_changes = vec![
-        PendingChangeView {
-            id: "c1".into(),
-            title: "Add tags".into(),
-            details: vec![("Tags".into(), "alpha".into())],
-            destructive: false,
-        },
-        PendingChangeView {
-            id: "c2".into(),
-            title: "Add note".into(),
-            details: vec![("Note".into(), "beta".into())],
-            destructive: false,
-        },
-    ];
-    let (handle, view) = open_sidebar(
-        cx,
-        size(px(280.), px(460.)),
-        ChatSidebarConfig {
-            initial_snapshot: snap.clone(),
-            ..Default::default()
-        },
-    );
+    let (cx, view, _) = open_hosted(cx, changing(0, &["c1", "c2"]));
+    arm(cx);
+    view.update(cx, |v, cx| {
+        assert!(v.answer_change("c1", false, cx));
+        assert!(!v.answer_change("c1", true, cx), "must not double-answer");
+    });
+    assert_eq!(answered(cx, &view), [("c1".into(), false)]);
+    apply(cx, &view, changing(1, &["c1", "c2"]));
+    let kept = view.read_with(cx, |v, _| v.answered_change("c1"));
+    assert_eq!(kept, Some(false), "the answer survives a new snapshot with the same change");
 
-    cx.update_window(handle.into(), |_, window, cx| {
-        let _ = window.draw(cx);
-        view.update(cx, |v, cx| {
-            // Single answer emits AnswerChange and survives a refreshed snapshot with same id.
-            assert!(v.answer_change("c1", false, cx));
-            assert!(!v.answer_change("c1", true, cx), "must not double-answer");
-            assert_eq!(v.answered_change("c1"), Some(false));
-            assert_eq!(
-                v.drain_events()[0].event,
-                ChatSidebarEvent::AnswerChange {
-                    id: "c1".into(),
-                    allow: false,
-                }
-            );
-            v.apply_snapshot(snap.clone(), window, cx).unwrap();
-            assert_eq!(
-                v.answered_change("c1"),
-                Some(false),
-                "answer must survive refreshed snapshot with same id"
-            );
+    // Allow all answers what is left.
+    arm(cx);
+    assert_eq!(view.update(cx, |v, cx| v.answer_all_changes_allow(cx)), 1);
+    assert_eq!(answered(cx, &view), [("c2".into(), true)]);
 
-            // Allow all emits one event for each remaining unanswered change.
-            assert_eq!(v.answer_all_changes_allow(cx), 1);
-            assert_eq!(
-                v.drain_events()[0].event,
-                ChatSidebarEvent::AnswerChange {
-                    id: "c2".into(),
-                    allow: true,
-                }
-            );
+    apply(cx, &view, changing(2, &["a1", "a2"]));
+    arm(cx);
+    press(cx, "change-allow-all");
+    assert_eq!(answered(cx, &view), [("a1".into(), true), ("a2".into(), true)]);
 
-            // Fresh non-destructive batch: Allow all emits all entries.
-            let mut fresh = snap.clone();
-            fresh.pending_changes = vec![
-                PendingChangeView {
-                    id: "a1".into(),
-                    title: "Add tags".into(),
-                    details: vec![],
-                    destructive: false,
-                },
-                PendingChangeView {
-                    id: "a2".into(),
-                    title: "Add note".into(),
-                    details: vec![],
-                    destructive: false,
-                },
-            ];
-            v.apply_snapshot(fresh, window, cx).unwrap();
-            assert_eq!(v.answer_all_changes_allow(cx), 2);
-            let evs = v.drain_events();
-            assert_eq!(evs.len(), 2);
-            assert_eq!(
-                evs[0].event,
-                ChatSidebarEvent::AnswerChange {
-                    id: "a1".into(),
-                    allow: true,
-                }
-            );
-            assert_eq!(
-                evs[1].event,
-                ChatSidebarEvent::AnswerChange {
-                    id: "a2".into(),
-                    allow: true,
-                }
-            );
+    // Not when one of them destroys something.
+    apply(cx, &view, changing(3, &["d1", "destroy"]));
+    arm(cx);
+    assert!(cx.debug_bounds("change-allow-all").is_none());
+    assert_eq!(view.update(cx, |v, cx| v.answer_all_changes_allow(cx)), 0);
+    assert!(answered(cx, &view).is_empty());
+}
 
-            // Destructive batch refuses Allow all.
-            let mut danger = snap.clone();
-            danger.pending_changes = vec![
-                PendingChangeView {
-                    id: "d1".into(),
-                    title: "Add tags".into(),
-                    details: vec![],
-                    destructive: false,
-                },
-                PendingChangeView {
-                    id: "d2".into(),
-                    title: "Remove tags".into(),
-                    details: vec![("Tags".into(), "old".into())],
-                    destructive: true,
-                },
-            ];
-            v.apply_snapshot(danger, window, cx).unwrap();
-            assert_eq!(v.answer_all_changes_allow(cx), 0);
-            assert!(v.drain_events().is_empty());
-        });
-        let _ = window.draw(cx);
-    })
-    .unwrap();
+#[gpui::test]
+fn an_approval_takes_no_click_that_was_meant_for_something_else(cx: &mut TestAppContext) {
+    let (cx, view, _) = open_hosted(cx, changing(0, &["c1", "c2", "c3"]));
+    cx.simulate_resize(size(px(360.), px(720.)));
+    cx.run_until_parked();
+    press(cx, "change-allow");
+    press(cx, "change-allow-all");
+    assert!(answered(cx, &view).is_empty(), "the card has just appeared");
+
+    // The second click of a double-click meets the next change.
+    arm(cx);
+    press(cx, "change-allow");
+    press(cx, "change-allow");
+    assert_eq!(answered(cx, &view), [("c1".into(), true)]);
+
+    // One more change came, which "Allow all" would answer too.
+    arm(cx);
+    apply(cx, &view, changing(1, &["c1", "c2", "c3", "c4"]));
+    press(cx, "change-allow-all");
+    assert!(answered(cx, &view).is_empty(), "nobody can have read the new one");
+
+    // The card moves up when the message box grows.
+    arm(cx);
+    let before = cx.debug_bounds("change-allow").unwrap();
+    view.update(cx, |v, cx| v.fill_composer("one\ntwo\nthree\nfour", cx));
+    cx.run_until_parked();
+    let after = cx.debug_bounds("change-allow").unwrap();
+    assert_ne!(before, after);
+    press(cx, "change-allow");
+    assert!(answered(cx, &view).is_empty(), "the card has just moved");
+
+    // The click that brings the window to the front.
+    arm(cx);
+    cx.deactivate_window();
+    cx.run_until_parked();
+    press(cx, "change-allow");
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    press(cx, "change-allow");
+    assert!(answered(cx, &view).is_empty());
+
+    // Saying no works at once.
+    press(cx, "change-deny");
+    assert_eq!(answered(cx, &view), [("c2".into(), false)]);
+    arm(cx);
+    press(cx, "change-allow");
+    assert_eq!(answered(cx, &view), [("c3".into(), true)]);
+}
+
+#[gpui::test]
+fn typing_gives_no_approval(cx: &mut TestAppContext) {
+    let (cx, view, _) = open_hosted(cx, changing(0, &["c1"]));
+    arm(cx);
+    cx.update(|window, cx| view.update(cx, |v, cx| v.focus_composer(window, cx)));
+    cx.run_until_parked();
+    keys(cx, "a");
+    press(cx, "change-allow");
+    assert!(answered(cx, &view).is_empty(), "somebody typed a moment ago");
+
+    // With the keyboard the card can be answered on purpose. A letter takes the focus back, so
+    // that an Enter after it is not an answer.
+    let reach = |cx: &mut VisualTestContext| {
+        arm(cx);
+        cx.update(|window, cx| view.update(cx, |v, cx| v.focus_composer(window, cx)));
+        // The last button of the card is the one before the message box.
+        keys(cx, "shift-tab");
+    };
+    reach(cx);
+    keys(cx, "b");
+    arm(cx);
+    tap(cx, "enter");
+    assert!(answered(cx, &view).is_empty());
+    reach(cx);
+    tap(cx, "enter");
+    assert_eq!(answered(cx, &view), [("c1".into(), true)]);
 }
 
 #[gpui::test]
@@ -3412,16 +3437,22 @@ fn a_permission_card_offers_every_choice_by_its_name(cx: &mut TestAppContext) {
     for selector in ["permission-option-0", "permission-option-2"] {
         assert!(cx.debug_bounds(selector).is_some(), "{selector}");
     }
+    let chosen = |cx: &mut VisualTestContext| -> Vec<_> {
+        sent(cx, &view)
+            .into_iter()
+            .filter_map(|event| match event {
+                ChatSidebarEvent::RespondPermission { option_id, .. } => Some(option_id),
+                _ => None,
+            })
+            .collect()
+    };
     press(cx, "permission-option-1");
-    let chosen: Vec<_> = view
-        .read_with(cx, |v, _| v.drain_events())
-        .into_iter()
-        .filter_map(|e| match e.event {
-            ChatSidebarEvent::RespondPermission { option_id, .. } => Some(option_id),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(chosen, [Some("ask".to_owned())]);
+    assert_eq!(chosen(cx), [], "too early");
+    press(cx, "permission-option-2");
+    assert_eq!(chosen(cx), [Some("stay".to_owned())], "a refusal needs no wait");
+    arm(cx);
+    press(cx, "permission-option-1");
+    assert_eq!(chosen(cx), [Some("ask".to_owned())]);
 }
 
 #[gpui::test]

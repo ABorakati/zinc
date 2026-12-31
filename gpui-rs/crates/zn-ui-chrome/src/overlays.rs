@@ -8069,6 +8069,7 @@ struct OverlayObserveSnapshot {
     terminal_command: zn_engine_ctl::terminal_command::TerminalCommand,
     ai_skill: zn_engine_ctl::ai_skill::AiSkill,
     plugin_ui_rev: u64,
+    plugin_ui_held: bool,
     theme_sig: u64,
 }
 
@@ -8138,6 +8139,10 @@ impl OverlayObserveSnapshot {
             terminal_command: st.terminal_command,
             ai_skill: st.ai_skill,
             plugin_ui_rev,
+            #[cfg(not(target_arch = "wasm32"))]
+            plugin_ui_held: st.holds_plugin_ui(),
+            #[cfg(target_arch = "wasm32")]
+            plugin_ui_held: false,
             theme_sig,
         }
     }
