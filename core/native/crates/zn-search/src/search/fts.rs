@@ -1467,7 +1467,7 @@ mod tests {
         }
         assert_eq!(search_items(&db, "習深", SearchOpts::default()).unwrap().total, 0);
         let (everything, params, _) =
-            zn_db::db::items::quick_search_extended("学習", true, false, false);
+            zn_db::db::items::quick_search_extended(["学習"], true, false, false);
         let sql = format!("SELECT key FROM items i WHERE i.parent_key IS NULL AND {everything}");
         assert_eq!(db.query_rows(&sql, &params).unwrap().len(), 1);
     }
