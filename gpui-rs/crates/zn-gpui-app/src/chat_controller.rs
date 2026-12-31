@@ -63,6 +63,7 @@ use zn_chat_broker::{
 use zn_chat_discovery::{
     AddonHttp, AddonRequest, AgentAvailability, AgentCommand, AgentId, AgentStatus,
     CustomAgentConfig, KNOWN_AGENTS, NpmHttp, add_path, discover_report_with_local_root,
+    without_own_zinc_servers,
     search_path,
 };
 use zn_chat_ui::{
@@ -760,6 +761,8 @@ enum BrokerOp {
         attempt_id: u64,
         agent_id: String,
         command: AgentCommand,
+        /// Addresses of Zinc's own local server, which the assistant must not use by itself.
+        zinc_addresses: Vec<String>,
         scope_req: ScopeRequest,
         library_id: u64,
         workspace_dir: PathBuf,
@@ -805,6 +808,7 @@ enum BrokerOutcome {
         agent_id: String,
         active: ActiveChatSession,
         command: AgentCommand,
+        session_meta: Option<serde_json::Map<String, serde_json::Value>>,
         workspace_dir: PathBuf,
         scope_items: Vec<(String, String)>,
         note_keys: BTreeSet<String>,
@@ -1929,7 +1933,8 @@ fn spawn_broker_thread(
                     BrokerOp::OpenAndConnect {
                         attempt_id,
                         agent_id,
-                        command,
+                        mut command,
+                        zinc_addresses,
                         scope_req,
                         library_id,
                         workspace_dir,
@@ -2036,11 +2041,18 @@ fn spawn_broker_thread(
                         };
                         match res {
                             Ok((active, changes)) => {
+                                let known = KNOWN_AGENTS.iter().find(|a| a.registry_id == agent_id);
+                                let session_meta = without_own_zinc_servers(
+                                    known.map(|a| a.id),
+                                    &mut command,
+                                    &zinc_addresses,
+                                );
                                 let _ = out_tx.send(BrokerOutcome::SessionOpened {
                                     attempt_id,
                                     agent_id,
                                     active,
                                     command,
+                                    session_meta,
                                     workspace_dir,
                                     scope_items,
                                     note_keys,
@@ -3378,13 +3390,14 @@ impl ChatController {
             self.dirty = true;
             return false;
         }
-        let Some(command) = self.commands.get(&agent_id).cloned() else {
+        let Some(mut command) = self.commands.get(&agent_id).cloned() else {
             self.connection = AgentConnectionState::Error {
                 message: "This assistant is not ready to connect.".to_owned(),
             };
             self.dirty = true;
             return false;
         };
+        add_path(&mut command.env, self.path_env().0.as_deref());
         let scope_req = self.build_scope_request();
         self.disconnect_agent_only("reconnecting");
         let attempt_id = self.connect_gen;
@@ -3397,11 +3410,13 @@ impl ChatController {
         let lib_id = self.library_id;
         let posture = self.permission_posture;
         let ttl_ms = self.session_ttl_ms;
+        let zinc_addresses = self.server_tools.addresses();
         let tx = self.ensure_broker_thread();
         let _ = tx.send(BrokerOp::OpenAndConnect {
             attempt_id,
             agent_id,
             command,
+            zinc_addresses,
             scope_req,
             library_id: lib_id,
             workspace_dir: ws_dir,
@@ -4154,7 +4169,8 @@ impl ChatController {
                 attempt_id,
                 agent_id,
                 active,
-                command,
+                mut command,
+                session_meta,
                 workspace_dir,
                 scope_items,
                 note_keys,
@@ -4196,10 +4212,9 @@ impl ChatController {
                         RedactedSecret::new(format!("Bearer {}", active.token.expose_secret())),
                     )],
                 };
-                let mut env = command.env;
-                add_path(&mut env, self.path_env().0.as_deref());
-                // The `zinc` command asks the user first when it finds this.
-                env.insert(
+                // The `zinc` command asks the user first when it finds this, and the server the user
+                // may have added to the assistant (`--mcp-stdio`) does not start.
+                command.env.insert(
                     zn_engine_ctl::assistant_command::ASSISTANT_ENV.to_owned(),
                     self.server_tools.port().unwrap_or_default(),
                 );
@@ -4207,7 +4222,7 @@ impl ChatController {
                     command: AcpCommandSpec {
                         executable: command.executable,
                         argv: command.args,
-                        env_overrides: env,
+                        env_overrides: command.env,
                         cwd: workspace_dir,
                     },
                     client: ClientConfig {
@@ -4215,6 +4230,7 @@ impl ChatController {
                         permission_policy,
                         mcp_enforcement: McpEnforcement::Strict,
                         questions: true,
+                        session_meta,
                         ..ClientConfig::default()
                     },
                     mcp_servers: vec![mcp_spec],

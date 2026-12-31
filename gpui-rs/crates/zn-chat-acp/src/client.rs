@@ -163,7 +163,9 @@ impl AcpClient {
             .iter()
             .map(McpServerSpec::to_acp_mcp_server)
             .collect();
-        let req = NewSessionRequest::new(cwd.as_ref()).mcp_servers(acp_servers);
+        let req = NewSessionRequest::new(cwd.as_ref())
+            .mcp_servers(acp_servers)
+            .meta(self.config.session_meta.clone());
         let SessionSetup {
             session, response, ..
         } = self

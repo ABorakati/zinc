@@ -5,6 +5,7 @@
 //!   starts a program and never reads profiles, credentials or libraries.
 //! - An assistant without its add-on is reported with what is missing and is never launched.
 //! - [`addon`] is the only part that uses the network, and only after the user asked for it.
+//! - [`own_servers`] keeps an assistant in the chat off the servers of Zinc its user added to it.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
@@ -16,6 +17,7 @@ pub mod catalog;
 pub mod custom;
 pub mod error;
 pub mod known;
+pub mod own_servers;
 pub mod path_probe;
 pub mod search_path;
 
@@ -36,13 +38,14 @@ pub use known::{
     AgentAvailability, AgentDescriptor, AgentId, AgentStatus, DiscoveryReport, KNOWN_AGENTS,
     descriptor_for,
 };
+pub use own_servers::without_own_zinc_servers;
 pub use path_probe::{
     find_executable, find_first_executable, is_script_shim, is_valid_executable_file,
 };
 pub use search_path::add_path;
 
 /// Command specification for launching an already-installed ACP-speaking agent.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentCommand {
     pub name: String,
     pub executable: PathBuf,

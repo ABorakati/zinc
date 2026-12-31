@@ -31,6 +31,8 @@ pub struct ClientConfig {
     /// The host shows the assistant's questions: advertise form elicitation and emit
     /// [`SessionEvent::QuestionAsked`]. Only the background session worker asks them.
     pub questions: bool,
+    /// `_meta` of `session/new`: options that one assistant reads and others ignore.
+    pub session_meta: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 impl Default for ClientConfig {
@@ -44,6 +46,7 @@ impl Default for ClientConfig {
             permission_timeout: Duration::from_secs(60),
             shutdown_timeout: Duration::from_secs(2),
             questions: false,
+            session_meta: None,
         }
     }
 }

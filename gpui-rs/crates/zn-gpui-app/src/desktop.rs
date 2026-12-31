@@ -3067,6 +3067,13 @@ pub fn run(first_picture_drawn: Option<extern "C" fn()>) {
                 eprintln!("{}", zn_engine_ctl::ai_apps::OTHER_APPS_OFF);
                 std::process::exit(1);
             };
+            if for_ai_app && std::env::var_os(zn_engine_ctl::assistant_command::ASSISTANT_ENV).is_some() {
+                eprintln!(
+                    "This assistant runs in AI Chat, which already gives it Zinc's tools and asks \
+                     the user before each change."
+                );
+                std::process::exit(1);
+            }
             if for_ai_app && !zn_engine_ctl::ai_apps::allowed() {
                 refused();
             }

@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use zn_chat_broker::{HostError, LibraryTools, WAIT_TOOL};
+use zn_engine_ctl::{DEFAULT_API_PORT, DEFAULT_CONNECTOR_PORT, configured_api_port};
 use zn_mcp::mcp::tools::{BUILTIN_TOOL_NAMES, builtin_tool_defs};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -71,6 +72,21 @@ impl ServerTools {
         let held = self.server.read().unwrap_or_else(|e| e.into_inner());
         let (_, port) = held.as_ref()?.access.0.rsplit_once(':')?;
         Some(port.trim_end_matches('/').to_owned())
+    }
+
+    /// Every address a user may have given an assistant for Zinc's local server, such as
+    /// `http://127.0.0.1:23120/`.
+    pub(crate) fn addresses(&self) -> Vec<String> {
+        let mut ports = vec![DEFAULT_CONNECTOR_PORT, DEFAULT_API_PORT, configured_api_port()];
+        ports.extend(self.port().and_then(|port| port.parse::<u16>().ok()));
+        ports.sort_unstable();
+        ports.dedup();
+        ports
+            .into_iter()
+            .flat_map(|port| {
+                ["127.0.0.1", "localhost", "[::1]"].map(|host| format!("http://{host}:{port}/"))
+            })
+            .collect()
     }
 
     fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, HostError> {
@@ -232,6 +248,10 @@ mod tests {
         let server = Arc::new(ServerTools::new());
         let tools = KnownTools::new(server.clone());
         server.set_server(Some((url.clone(), services.chat_key())));
+        let addresses = server.addresses();
+        for known in [format!("{url}/"), "http://localhost:23120/".to_owned()] {
+            assert!(addresses.contains(&known), "{known} in {addresses:?}");
+        }
         let listed = tools.list().expect("tools");
         assert!(listed.iter().any(|t| t["name"] == "search_library"));
         assert!(tools.contains("add_items"));

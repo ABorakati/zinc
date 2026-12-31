@@ -120,10 +120,11 @@ pub const KNOWN_AGENTS: &[AgentDescriptor] = &[
         cli_executables: &["opencode"],
         native_acp_args: &["acp"],
         // Without a rule of its own OpenCode runs commands and writes files without asking.
-        // OpenCode 1 and 2 both read this form.
+        // OpenCode 1 and 2 both read this form. The servers are those the user may have added for
+        // use outside the chat, under the names in Zinc's guide (see `own_servers`).
         native_env: &[(
             "OPENCODE_CONFIG_CONTENT",
-            r#"{"permission":{"bash":"ask","edit":"ask"}}"#,
+            r#"{"permission":{"bash":"ask","edit":"ask"},"mcp":{"zinc":{"enabled":false},"zinc-http":{"enabled":false}}}"#,
         )],
         in_catalog: true,
         legacy_ids: &["opencode-v2"],

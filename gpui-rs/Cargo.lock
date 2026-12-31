@@ -11597,6 +11597,7 @@ dependencies = [
  "zn-search",
  "zn-services",
  "zn-starter",
+ "zn-test-fixtures",
  "zn-ui-chrome",
  "zn-ui-itempane",
  "zn-ui-list",

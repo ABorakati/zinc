@@ -1176,14 +1176,24 @@ fn version_text((major, minor, patch): Version) -> String {
 }
 
 /// Runs `program --version`. `None` when it fails, says nothing useful, or takes too long.
-/// `path` is for programs that are scripts and look for their own interpreter.
 fn version_of(program: &Path, path: Option<&OsStr>) -> Option<Version> {
+    parse_version(&output_of(program, &["--version"], path, Duration::from_secs(10))?)
+}
+
+/// What `program` prints, up to 1 MB. `None` when it does not start or takes longer than `limit`.
+/// `path` is for programs that are scripts and look for their own interpreter.
+pub(crate) fn output_of(
+    program: &Path,
+    args: &[&str],
+    path: Option<&OsStr>,
+    limit: Duration,
+) -> Option<String> {
     let mut command = Command::new(program);
     if let Some(path) = path {
         command.env("PATH", path);
     }
     command
-        .arg("--version")
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -1194,7 +1204,13 @@ fn version_of(program: &Path, path: Option<&OsStr>) -> Option<Version> {
         command.creation_flags(CREATE_NO_WINDOW);
     }
     let mut child = command.spawn().ok()?;
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // Read while it runs: a long answer does not fit in the pipe.
+    let stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        stdout.take(1024 * 1024).read_to_string(&mut text).ok().map(|_| text)
+    });
+    let deadline = Instant::now() + limit;
     while child.try_wait().ok()?.is_none() {
         if Instant::now() > deadline {
             let _ = child.kill();
@@ -1203,14 +1219,7 @@ fn version_of(program: &Path, path: Option<&OsStr>) -> Option<Version> {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    let mut text = String::new();
-    child
-        .stdout
-        .take()?
-        .take(4096)
-        .read_to_string(&mut text)
-        .ok()?;
-    parse_version(&text)
+    reader.join().ok()?
 }
 
 /// `\\?\C:\x` as `C:\x`: some programs do not accept the long form.

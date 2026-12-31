@@ -144,9 +144,26 @@ The question above is asked for Zinc's own tools in the chat. The assistant is a
 - **The [`zinc` command](command-line.md).** When the assistant uses it to change something, Zinc shows **Let the assistant change your library?** with what the command would do. Commands that only read do not ask, commands added by plugins always do, and nothing is asked when you run the command yourself.
 - **The local address for Zotero tools.** Every program needs [your permission](zotero-plugins.md#programs-that-want-to-change-your-library) to change your library there.
 
-**An assistant can get around these questions.** Zinc recognises the assistant's `zinc` command by a mark it leaves in the assistant's environment and, on Linux and macOS, by the programs that started the command. An assistant that removes the mark and starts the command in another way is not asked. It can also use a [Zinc MCP server](mcp.md) you added to it yourself, save papers through the address of the browser button, or change the library's files. The questions are for assistants that behave normally.
+**An assistant can get around these questions.** Zinc recognises the assistant's `zinc` command by a mark it leaves in the assistant's environment and, on Linux and macOS, by the programs that started the command. An assistant that removes the mark and starts the command in another way is not asked. It can also use [some Zinc MCP servers you added to it yourself](#zinc-servers-you-added-to-an-assistant), save papers through the address of the browser button, or change the library's files. The questions are for assistants that behave normally.
 
 What stands in the way of the rest is the assistant's own permission questions. A mode that never asks, such as **Bypass permissions** or **Full access**, removes them, and other modes may let some commands through. **Allow suggested edits** and **Only what I choose** limit Zinc's tools, not these other ways. Use a mode that asks, read what it asks, and keep a backup of your library.
+
+### Zinc servers you added to an assistant
+
+You may have [connected an assistant to Zinc](mcp.md) to use it outside the chat, for example in a terminal. In AI Chat the assistant does not need that connection, and through it, it could change your library without Zinc asking. So Zinc keeps the assistant off it in its chats, as far as the assistant allows. Your assistant's settings files are not changed, the connection works as before outside the chat, and other servers you added stay available.
+
+| Assistant | A server that starts Zinc (`--mcp-stdio`) | A server at Zinc's address (`http://127.0.0.1:23120/mcp`) |
+| --- | --- | --- |
+| Claude Code | Blocked | Blocked |
+| Codex | Blocked | Blocked |
+| OpenCode | Blocked | Blocked if it is named `zinc` or `zinc-http`, as in this guide |
+| Antigravity | Blocked | **Not blocked.** The **Add** button in **Settings > AI** sets up this kind |
+| Oh My Pi | Not used in a chat, unless you listed it under `mcp.acpServers`; then usually blocked | The same, but then **not blocked** |
+| Others | Blocked if the assistant passes its environment variables on to its servers | **Not blocked** |
+
+To close the rest too, turn off **Settings > AI > Let other AI apps use your library**. AI Chat keeps working. The Word add-in's own [MCP server](mcp.md#word-mcp) is not Zinc's library server and is not blocked here.
+
+For Codex, Zinc asks it for its list of servers (`codex mcp list`) at the start of a chat. This needs the `codex` program on your computer.
 
 ## Questions from the assistant
 

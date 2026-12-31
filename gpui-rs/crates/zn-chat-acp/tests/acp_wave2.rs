@@ -339,6 +339,7 @@ fn worker_streams_dynamic_models_modes_and_scoped_mcp() {
 
         let new_sess = peer.recv_json().expect("session/new");
         assert_eq!(new_sess["method"], "session/new");
+        assert_eq!(new_sess["params"]["_meta"], json!({ "someAgent": { "option": 1 } }));
         *seen_mcp_clone.lock().unwrap() = new_sess["params"]["mcpServers"].clone().into();
         peer.send_json(json!({
             "jsonrpc": "2.0",
@@ -471,8 +472,11 @@ fn worker_streams_dynamic_models_modes_and_scoped_mcp() {
         false
     );
 
-    let mut handle =
-        spawn_session_worker_with_streams(reader, writer, ClientConfig::default(), cwd.clone(), mcp);
+    let client = ClientConfig {
+        session_meta: json!({ "someAgent": { "option": 1 } }).as_object().cloned(),
+        ..ClientConfig::default()
+    };
+    let mut handle = spawn_session_worker_with_streams(reader, writer, client, cwd.clone(), mcp);
     let mut events = handle.take_events().expect("events");
 
     let init_ev = recv_event_timeout(&mut events, Duration::from_secs(3));
