@@ -664,6 +664,7 @@ mod tests {
                 h: 0.02,
                 line: (i / 10) as u32,
                 vertical: false,
+                style: Default::default(),
             })
             .collect()
     }
@@ -779,6 +780,7 @@ mod tests {
                 h: 0.02,
                 line: 0,
                 vertical: false,
+                style: Default::default(),
             },
             TextWord {
                 text: "self-".into(),
@@ -788,6 +790,7 @@ mod tests {
                 h: 0.02,
                 line: 0,
                 vertical: false,
+                style: Default::default(),
             },
             TextWord {
                 text: "attention".into(),
@@ -797,6 +800,7 @@ mod tests {
                 h: 0.02,
                 line: 1,
                 vertical: false,
+                style: Default::default(),
             },
             TextWord {
                 text: "ﬁelds".into(),
@@ -806,6 +810,7 @@ mod tests {
                 h: 0.02,
                 line: 1,
                 vertical: false,
+                style: Default::default(),
             },
         ];
         let page = PageFindText::from_words(&w).unwrap();

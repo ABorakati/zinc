@@ -350,6 +350,11 @@ impl OutlineGlyph {
         self.font.char_code_to_unicode(self.char_code)
     }
 
+    /// Zinc: whether the font is bold, and whether it is italic.
+    pub fn style(&self) -> (bool, bool) {
+        self.font.style()
+    }
+
     /// Return the raw font bytes and metadata, if available.
     pub fn font_data(&self) -> Option<OutlineFontData> {
         self.font.font_data()

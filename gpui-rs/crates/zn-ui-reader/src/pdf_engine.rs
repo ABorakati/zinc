@@ -180,6 +180,16 @@ pub struct TextWord {
     pub line: u32,
     /// True when extracted from 90°/270°-rotated vertical glyphs (e.g. margin stamps).
     pub vertical: bool,
+    pub style: WordStyle,
+}
+
+/// How a word is set.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WordStyle {
+    pub bold: bool,
+    pub italic: bool,
+    /// Tells fonts apart; zero when it is not known or the word has several.
+    pub font: u32,
 }
 
 /// Document outline (table of contents) entry.
@@ -3119,11 +3129,15 @@ struct GlyphBox {
     adv: f32,
     run: u32,
     vertical: bool,
+    style: WordStyle,
 }
 
+#[derive(Default)]
 struct TextCollector {
     glyphs: Vec<GlyphBox>,
     run: u32,
+    /// The style of every font seen.
+    styles: HashMap<u128, WordStyle>,
 }
 
 impl<'a> Device<'a> for TextCollector {
@@ -3156,9 +3170,20 @@ impl TextCollector {
             }
         }
 
-        let (font, raw_adv) = match glyph {
-            Glyph::Outline(o) => (o.identifier().font_key(), o.advance_width()),
-            Glyph::Type3(_) => (0, None),
+        let (font, raw_adv, style) = match glyph {
+            Glyph::Outline(o) => {
+                let font = o.identifier().font_key();
+                let style = *self.styles.entry(font).or_insert_with(|| {
+                    let (bold, italic) = o.style();
+                    WordStyle {
+                        bold,
+                        italic,
+                        font: font as u32 | 1,
+                    }
+                });
+                (font, o.advance_width(), style)
+            }
+            Glyph::Type3(_) => (0, None, WordStyle::default()),
         };
         let adv = raw_adv.filter(|a| *a > 0.0).map(f64::from);
         let adv_em = adv.map_or(0.0, |a| (a / UNITS_PER_EM) as f32);
@@ -3181,6 +3206,7 @@ impl TextCollector {
                     adv: adv_em,
                     run: self.run,
                     vertical,
+                    style,
                 });
             }
             return;
@@ -3219,6 +3245,7 @@ impl TextCollector {
             adv: adv_em,
             run: self.run,
             vertical,
+            style,
         });
     }
 }
@@ -3341,10 +3368,7 @@ fn extract_page_words<'a>(
         page.xref(),
         InterpreterSettings::default(),
     );
-    let mut col = TextCollector {
-        glyphs: Vec::new(),
-        run: 0,
-    };
+    let mut col = TextCollector::default();
     interpret_page(page, &mut ctx, &mut col);
 
     let rtl_lines = put_rtl_lines_from_left(&mut col.glyphs);
@@ -3381,6 +3405,7 @@ fn extract_page_words<'a>(
         y1: f32,
         line: u32,
         vertical: bool,
+        style: WordStyle,
         /// Its letters in `col.glyphs`.
         glyphs: Range<usize>,
     }
@@ -3439,6 +3464,11 @@ fn extract_page_words<'a>(
                 w.y0 = w.y0.min(g.y0);
                 w.x1 = w.x1.max(g.x1);
                 w.y1 = w.y1.max(g.y1);
+                w.style.bold &= g.style.bold;
+                w.style.italic &= g.style.italic;
+                if w.style.font != g.style.font {
+                    w.style.font = 0;
+                }
                 w.glyphs.end = i + 1;
             }
             None => {
@@ -3450,6 +3480,7 @@ fn extract_page_words<'a>(
                     y1: g.y1,
                     line,
                     vertical: g.vertical,
+                    style: g.style,
                     glyphs: i..i + 1,
                 })
             }
@@ -3512,6 +3543,7 @@ fn extract_page_words<'a>(
             h: unit((w.y1 - w.y0) / ph),
             line: w.line,
             vertical: w.vertical,
+            style: w.style,
         })
         .collect()
 }
@@ -3565,10 +3597,7 @@ fn extract_fallback_text_from_pdf(pdf: &Pdf, max_pages: usize, max_chars: usize)
                 page.xref(),
                 InterpreterSettings::default(),
             );
-            let mut col = TextCollector {
-                glyphs: Vec::new(),
-                run: 0,
-            };
+            let mut col = TextCollector::default();
             interpret_page(page, &mut ctx, &mut col);
             col.glyphs.into_iter().map(|g| g.text).collect::<String>()
         }))
@@ -4867,6 +4896,7 @@ mod tests {
             h: 0.012,
             line: 0,
             vertical: false,
+            style: Default::default(),
         }
     }
 

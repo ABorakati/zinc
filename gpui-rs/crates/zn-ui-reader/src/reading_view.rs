@@ -1146,6 +1146,11 @@ struct FlowLine {
     cells: Vec<TableCellSpan>,
     word_indices: Vec<usize>,
     word_runs: Vec<WordByteRun>,
+    /// Whether all its words are bold, and whether all are italic.
+    bold: bool,
+    italic: bool,
+    /// The one font of its words, or zero.
+    font: u32,
 }
 
 fn median_f32(values: &mut [f32]) -> Option<f32> {
@@ -2339,14 +2344,42 @@ fn region_looks_tabular(segs: &[&LineSegment<'_>], body_h: f32) -> bool {
     false
 }
 
+/// Whether `segs` are the lines of a justified column: nearly all start and end at the same
+/// places. The cells of a table do not, so such a column beside others is text and not a part of
+/// the table.
+fn is_justified_column(segs: &[&LineSegment<'_>], body_h: f32) -> bool {
+    let (x0, x1) = x_bounds(segs);
+    if x1 - x0 < 0.15 || count_distinct_y_rows(segs, body_h) < 6 {
+        return false;
+    }
+    let full = segs
+        .iter()
+        .filter(|s| s.x0 - x0 <= 0.012 && x1 - s.x1 <= 0.008)
+        .count();
+    full * 3 >= segs.len() * 2
+}
+
+/// Whether a region must not be cut into `left` and `right` because it is a table.
+fn is_uncut_table(
+    region: &[&LineSegment<'_>],
+    left: &[&LineSegment<'_>],
+    right: &[&LineSegment<'_>],
+    body_h: f32,
+) -> bool {
+    region_looks_tabular(region, body_h)
+        && !is_justified_column(left, body_h)
+        && !is_justified_column(right, body_h)
+}
+
 /// Find the strongest zero-crossing vertical whitespace gutter in `segs` (O(N log N) interval sweep).
 fn find_zero_crossing_vertical_cut(
     segs: &[&LineSegment<'_>],
     body_h: f32,
 ) -> Option<VerticalCut> {
-    if segs.len() < 4 || region_looks_tabular(segs, body_h) {
+    if segs.len() < 4 {
         return None;
     }
+    let tabular = region_looks_tabular(segs, body_h);
     let min_gutter_w = (body_h * 1.20).clamp(0.014, 0.038);
     let mut intervals: Vec<(f32, f32)> = segs.iter().map(|s| (s.x0, s.x1)).collect();
     intervals.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
@@ -2373,7 +2406,10 @@ fn find_zero_crossing_vertical_cut(
                 let (ly0, ly1) = y_bounds(&left);
                 let (ry0, ry1) = y_bounds(&right);
                 let y_overlap = ly1.min(ry1) - ly0.max(ry0);
-                if y_overlap > 0.0 {
+                let uncut = tabular
+                    && !is_justified_column(&left, body_h)
+                    && !is_justified_column(&right, body_h);
+                if y_overlap > 0.0 && !uncut {
                     let (left_x0, left_x1) = x_bounds(&left);
                     let (right_x0, right_x1) = x_bounds(&right);
                     let score = y_overlap
@@ -2541,6 +2577,63 @@ fn try_split_horizontal_table_boundary<'s, 'w>(
     Some((top, bot))
 }
 
+/// Two columns of text below or above a table: split between them, so that the table does not
+/// keep the lines of the columns together.
+fn try_split_table_from_columns<'s, 'w>(
+    segs: &[&'s LineSegment<'w>],
+    body_h: f32,
+) -> Option<(Vec<&'s LineSegment<'w>>, Vec<&'s LineSegment<'w>>)> {
+    const MIN_ROWS: usize = 5;
+    let rows = group_segments_by_y_row(segs, body_h);
+    if rows.iter().filter(|(_, row)| row.len() >= 3).count() < 2 {
+        return None;
+    }
+    let (x0, x1) = x_bounds(segs);
+    let middle = (x0 + x1) * 0.5;
+    let crosses = |s: &LineSegment<'_>, x: f32| s.x0 < x && s.x1 > x;
+    // How many rows from one end leave a common gap near the middle.
+    let columns = |rows: &mut dyn Iterator<Item = &Vec<&'s LineSegment<'w>>>| {
+        let rows: Vec<_> = rows.collect();
+        let count = |x: f32| {
+            rows.iter().take_while(|row| !row.iter().any(|s| crosses(s, x))).count()
+        };
+        (-8..=8)
+            .map(|step| middle + step as f32 * 0.005)
+            .map(|x| (count(x), x))
+            .max_by_key(|(count, _)| *count)
+            .filter(|(count, _)| *count >= MIN_ROWS && *count < rows.len())
+    };
+    let is_text = |part: &[&LineSegment<'_>], x: f32| {
+        [true, false].into_iter().all(|left| {
+            let side: Vec<&LineSegment<'_>> =
+                part.iter().copied().filter(|s| (s.x1 <= x) == left).collect();
+            let (x0, x1) = x_bounds(&side);
+            let mut widths: Vec<f32> = side.iter().map(|s| s.x1 - s.x0).collect();
+            count_distinct_y_rows(&side, body_h) >= MIN_ROWS
+                && x1 - x0 >= 0.2
+                && median_f32(&mut widths).is_some_and(|w| w >= (x1 - x0) * 0.7)
+        })
+    };
+    let flat = |rows: &[(f32, Vec<&'s LineSegment<'w>>)]| -> Vec<&'s LineSegment<'w>> {
+        rows.iter().flat_map(|(_, row)| row.iter().copied()).collect()
+    };
+    if let Some((count, x)) = columns(&mut rows.iter().rev().map(|(_, row)| row)) {
+        let (above, below) = rows.split_at(rows.len() - count);
+        let below = flat(below);
+        if is_text(&below, x) {
+            return Some((flat(above), below));
+        }
+    }
+    if let Some((count, x)) = columns(&mut rows.iter().map(|(_, row)| row)) {
+        let (above, below) = rows.split_at(count);
+        let above = flat(above);
+        if is_text(&above, x) {
+            return Some((above, flat(below)));
+        }
+    }
+    None
+}
+
 #[derive(Debug)]
 struct PremaskedPlan<'s, 'w> {
     cut_x: f32,
@@ -2671,7 +2764,7 @@ fn find_premasked_vertical_split<'s, 'w>(
         let mut any_symmetric_two_col = false;
 
         for (is_span, band) in &bands {
-            if *is_span || band.len() < 4 || region_looks_tabular(band, body_h) {
+            if *is_span || band.len() < 4 {
                 continue;
             }
             let left: Vec<&LineSegment<'_>> = band
@@ -2686,7 +2779,7 @@ fn find_premasked_vertical_split<'s, 'w>(
                 .collect();
             let left_rows = count_distinct_y_rows(&left, body_h);
             let right_rows = count_distinct_y_rows(&right, body_h);
-            if left_rows < 2 || right_rows < 2 {
+            if left_rows < 2 || right_rows < 2 || is_uncut_table(band, &left, &right, body_h) {
                 continue;
             }
             let (ly0, ly1) = y_bounds(&left);
@@ -2794,6 +2887,12 @@ fn xy_cut_segments<'s, 'w>(
         return out;
     }
 
+    if let Some((top, bot)) = try_split_table_from_columns(segs, body_h) {
+        let mut out = xy_cut_segments(&top, body_h, depth + 1);
+        out.extend(xy_cut_segments(&bot, body_h, depth + 1));
+        return out;
+    }
+
     // 1. Direct zero-crossing vertical gutter cut.
     if let Some(cut) = find_zero_crossing_vertical_cut(segs, body_h) {
         let left: Vec<&'s LineSegment<'w>> = segs
@@ -2823,24 +2922,26 @@ fn xy_cut_segments<'s, 'w>(
     // 2. Cross-layout pre-masking for pages mixing full-width spans with multi-column / sidebar bands.
     if let Some(plan) = find_premasked_vertical_split(segs, body_h) {
         let mut out: Vec<Vec<&'s LineSegment<'w>>> = Vec::new();
+        // Text over the full width, with the bands between that are no columns (the short last
+        // line of a paragraph, a formula): one region, so that its lines stay together.
+        let mut one_column: Vec<&'s LineSegment<'w>> = Vec::new();
         for (is_span, band) in plan.bands {
             if band.is_empty() {
                 continue;
             }
-            if is_span || band.len() < 4 || region_looks_tabular(&band, body_h) {
+            if is_span {
+                one_column.extend(band);
+                continue;
+            }
+            let (left, right): (Vec<_>, Vec<_>) = band
+                .iter()
+                .copied()
+                .partition(|s| (s.x0 + s.x1) * 0.5 < plan.cut_x);
+            if band.len() >= 4 && is_uncut_table(&band, &left, &right, body_h) {
+                out.extend((!one_column.is_empty()).then(|| std::mem::take(&mut one_column)));
                 out.push(band);
                 continue;
             }
-            let left: Vec<&'s LineSegment<'w>> = band
-                .iter()
-                .copied()
-                .filter(|s| (s.x0 + s.x1) * 0.5 < plan.cut_x)
-                .collect();
-            let right: Vec<&'s LineSegment<'w>> = band
-                .iter()
-                .copied()
-                .filter(|s| (s.x0 + s.x1) * 0.5 >= plan.cut_x)
-                .collect();
             let left_rows = count_distinct_y_rows(&left, body_h);
             let right_rows = count_distinct_y_rows(&right, body_h);
             let y_overlap = if !left.is_empty() && !right.is_empty() {
@@ -2850,7 +2951,7 @@ fn xy_cut_segments<'s, 'w>(
             } else {
                 0.0
             };
-            if left_rows >= 2 && right_rows >= 2 && y_overlap > 0.0 {
+            if band.len() >= 4 && left_rows >= 2 && right_rows >= 2 && y_overlap > 0.0 {
                 let right_first = is_asymmetric_left_sidebar(&left, &right)
                     || (is_rtl_segments(&left) && is_rtl_segments(&right));
                 let (first, second) = if right_first {
@@ -2858,14 +2959,24 @@ fn xy_cut_segments<'s, 'w>(
                 } else {
                     (left, right)
                 };
+                out.extend((!one_column.is_empty()).then(|| std::mem::take(&mut one_column)));
                 out.extend(xy_cut_segments(&first, body_h, depth + 1));
                 out.extend(xy_cut_segments(&second, body_h, depth + 1));
-            } else if band.len() < segs.len() {
-                out.extend(xy_cut_segments(&band, body_h, depth + 1));
+                continue;
+            }
+            let mut parts = if band.len() < segs.len() {
+                xy_cut_segments(&band, body_h, depth + 1)
             } else {
-                out.push(band);
+                vec![band]
+            };
+            if parts.len() > 1 {
+                out.extend((!one_column.is_empty()).then(|| std::mem::take(&mut one_column)));
+                out.append(&mut parts);
+            } else {
+                one_column.extend(parts.into_iter().flatten());
             }
         }
+        out.extend((!one_column.is_empty()).then_some(one_column));
         if !out.is_empty() {
             return out;
         }
@@ -2940,6 +3051,18 @@ fn words_subset_to_flow_lines(
         if text.is_empty() {
             continue;
         }
+        let all = |is: fn(&TextWord) -> bool| {
+            let mut words = row
+                .words
+                .iter()
+                .filter(|(_, w)| w.text.chars().any(char::is_alphabetic))
+                .peekable();
+            words.peek().is_some() && words.all(|(_, w)| is(w))
+        };
+        let mut fonts = (row.words.iter())
+            .filter(|(_, w)| w.text.chars().any(char::is_alphabetic))
+            .map(|(_, w)| w.style.font);
+        let font = fonts.next().filter(|first| fonts.all(|f| f == *first)).unwrap_or(0);
         lines.push(FlowLine {
             text,
             y: row.y,
@@ -2950,6 +3073,9 @@ fn words_subset_to_flow_lines(
             cells,
             word_indices,
             word_runs,
+            bold: all(|w| w.style.bold),
+            italic: all(|w| w.style.italic),
+            font,
         });
     }
     lines
@@ -3119,29 +3245,61 @@ pub(crate) fn speech_lines_for_test(words: &[TextWord]) -> Vec<String> {
     layout.speech_lines.into_iter().map(|l| l.text).collect()
 }
 
+/// The words of a running header or footer, without the page number and other digits in it.
 fn normalize_furniture_key(text: &str) -> String {
     text.split_whitespace()
-        .filter(|tok| !tok.chars().all(|c| c.is_ascii_digit()))
-        .map(str::to_ascii_lowercase)
+        .map(|tok| {
+            tok.trim_matches(|c: char| !c.is_alphabetic())
+                .chars()
+                .filter(|c| !c.is_ascii_digit())
+                .collect::<String>()
+                .to_lowercase()
+        })
+        .filter(|tok| !tok.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
 }
 
-fn collect_repeated_margin_furniture(
-    pages: &[Option<Arc<AnalyzedPageLayout>>],
-) -> (HashSet<String>, HashSet<String>) {
+/// Headers and footers that come back from page to page.
+#[derive(Default)]
+struct RunningLines {
+    top: HashSet<String>,
+    bottom: HashSet<String>,
+    /// Lines that open or close three pages or more at the same height. They may stand further
+    /// from the edge.
+    placed: HashMap<String, Vec<f32>>,
+}
+
+/// How far a running line may stand from the edge of the page when it keeps its height.
+const PLACED_FURNITURE_ZONE: f32 = 0.12;
+const PLACED_FURNITURE_SHIFT: f32 = 0.004;
+
+impl RunningLines {
+    fn has_placed(&self, key: &str, y: f32) -> bool {
+        self.placed
+            .get(key)
+            .is_some_and(|ys| ys.iter().any(|at| (at - y).abs() <= PLACED_FURNITURE_SHIFT))
+    }
+}
+
+fn collect_running_lines(pages: &[Option<Arc<AnalyzedPageLayout>>]) -> RunningLines {
     if pages.len() < 2 {
-        return (HashSet::new(), HashSet::new());
+        return RunningLines::default();
     }
     let mut top_counts: HashMap<String, usize> = HashMap::new();
     let mut bot_counts: HashMap<String, usize> = HashMap::new();
+    // Every line that opens or closes a page, with its height and page.
+    let mut outer: HashMap<String, Vec<(f32, usize)>> = HashMap::new();
 
-    for layout in pages.iter().flatten() {
+    for (page, layout) in pages.iter().enumerate() {
+        let Some(layout) = layout else {
+            continue;
+        };
         let mut seen_top = HashSet::new();
         let mut seen_bot = HashSet::new();
         for line in &layout.flow_lines {
             let key = normalize_furniture_key(&line.text);
-            if key.len() < 3 || key.len() > 96 {
+            if key.len() < 3 || key.len() > 160 {
                 continue;
             }
             if line.y < TOP_FURNITURE_MAX_Y && seen_top.insert(key.clone()) {
@@ -3150,19 +3308,55 @@ fn collect_repeated_margin_furniture(
                 *bot_counts.entry(key).or_insert(0) += 1;
             }
         }
+        let mut by_height: Vec<&FlowLine> = layout.flow_lines.iter().collect();
+        by_height.sort_by(|a, b| a.y.total_cmp(&b.y));
+        // The first and the last row, when they stand apart from the text: the first row of a
+        // table that comes back on every page does not.
+        let (Some(first), Some(last)) = (by_height.first(), by_height.last()) else {
+            continue;
+        };
+        let (first, last) = (first.y + first.h * 0.5, last.y - last.h * 0.5);
+        let after_first = by_height.iter().find(|l| l.y > first).map_or(1.0, |l| l.y);
+        let before_last = (by_height.iter().rev().find(|l| l.y < last)).map_or(0.0, |l| l.y + l.h);
+        for line in by_height {
+            let opens = line.y <= first
+                && line.y < PLACED_FURNITURE_ZONE
+                && after_first - (line.y + line.h) >= line.h * 0.7;
+            let closes = line.y >= last
+                && line.y > 1.0 - PLACED_FURNITURE_ZONE
+                && line.y - before_last >= line.h * 0.7;
+            if (opens || closes)
+                && line.text.len() <= 200
+                && parse_figure_callout(&line.text).is_none()
+            {
+                outer
+                    .entry(normalize_furniture_key(&line.text))
+                    .or_default()
+                    .push((line.y, page));
+            }
+        }
     }
 
-    let repeated_top = top_counts
-        .into_iter()
-        .filter(|(_, c)| *c >= 2)
-        .map(|(k, _)| k)
-        .collect();
-    let repeated_bot = bot_counts
-        .into_iter()
-        .filter(|(_, c)| *c >= 2)
-        .map(|(k, _)| k)
-        .collect();
-    (repeated_top, repeated_bot)
+    let twice = |counts: HashMap<String, usize>| {
+        counts.into_iter().filter(|(_, c)| *c >= 2).map(|(k, _)| k).collect()
+    };
+    let mut placed: HashMap<String, Vec<f32>> = HashMap::new();
+    for (key, mut at) in outer {
+        at.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let same_height = at.chunk_by(|a, b| b.0 - a.0 <= PLACED_FURNITURE_SHIFT);
+        let heights: Vec<f32> = same_height
+            .filter(|group| group.iter().map(|(_, page)| page).collect::<HashSet<_>>().len() >= 3)
+            .map(|group| group[group.len() / 2].0)
+            .collect();
+        if !heights.is_empty() {
+            placed.insert(key, heights);
+        }
+    }
+    RunningLines {
+        top: twice(top_counts),
+        bottom: twice(bot_counts),
+        placed,
+    }
 }
 
 fn looks_like_page_number_label(text: &str) -> bool {
@@ -3205,24 +3399,27 @@ fn looks_like_page_number_label(text: &str) -> bool {
     false
 }
 
-fn is_running_furniture(
-    line: &FlowLine,
-    repeated_top: &HashSet<String>,
-    repeated_bottom: &HashSet<String>,
-) -> bool {
+fn is_running_furniture(line: &FlowLine, running: &RunningLines) -> bool {
     let in_top = line.y < TOP_FURNITURE_MAX_Y;
     let in_bottom = line.y > BOTTOM_FURNITURE_MIN_Y;
+    let in_zone = line.y < PLACED_FURNITURE_ZONE || line.y > 1.0 - PLACED_FURNITURE_ZONE;
+    if !in_zone {
+        return false;
+    }
+    let key = normalize_furniture_key(&line.text);
+    if running.has_placed(&key, line.y) {
+        return true;
+    }
     if !in_top && !in_bottom {
         return false;
     }
     if looks_like_page_number_label(&line.text) {
         return true;
     }
-    let key = normalize_furniture_key(&line.text);
-    if in_top && repeated_top.contains(&key) {
+    if in_top && running.top.contains(&key) {
         return true;
     }
-    if in_bottom && repeated_bottom.contains(&key) {
+    if in_bottom && running.bottom.contains(&key) {
         return true;
     }
     // Single-page or cover running banner at the very top margin (e.g., "JOURNAL | DEMO EDITION").
@@ -3245,13 +3442,15 @@ fn is_references_heading(text: &str) -> bool {
     let stripped = strip_leading_section_number(trimmed)
         .unwrap_or(trimmed)
         .trim()
-        .trim_end_matches(':')
+        .trim_end_matches([':', '：'])
         .to_lowercase();
     matches!(
         stripped.as_str(),
         "references" | "bibliography" | "works cited" | "literature cited" | "reference list"
             | "supplementary references" | "supplemental references"
             | "literatur" | "literaturverzeichnis" | "références" | "bibliographie"
+            | "referencias" | "referências" | "bibliografia" | "bibliografía" | "riferimenti"
+            | "参考文献" | "參考文獻" | "منابع" | "المراجع"
     )
 }
 
@@ -3326,7 +3525,7 @@ fn looks_like_prose_not_heading(trimmed: &str, ratio: f32) -> bool {
     ) {
         return true;
     }
-    let word_count = trimmed.split_whitespace().count();
+    let word_count = word_count(trimmed);
     if ratio < 1.45 {
         // Headings don't end with commas, semicolons, or trailing hyphens, and don't carry inline
         // numeric citations like `[10–12]`.
@@ -3360,38 +3559,8 @@ fn looks_like_prose_not_heading(trimmed: &str, ratio: f32) -> bool {
     false
 }
 
-fn detect_heading_level(
-    text: &str,
-    h: f32,
-    body_h: f32,
-    page_index: usize,
-    in_references: bool,
-) -> Option<u8> {
-    let trimmed = text.trim();
-    let char_len = trimmed.chars().count();
-    if trimmed.is_empty() || char_len > 140 {
-        return None;
-    }
-    // Never classify Figure/Table callouts or bracketed/parenthesized citation entries as headings.
-    if parse_figure_callout(trimmed).is_some() {
-        return None;
-    }
-    if in_references && parse_explicit_reference_prefix(trimmed).is_some() {
-        return None;
-    }
-    if (trimmed.starts_with('[') || trimmed.starts_with('('))
-        && parse_explicit_reference_prefix(trimmed).is_some()
-    {
-        return None;
-    }
-
-    let ratio = if body_h > 0.0 { h / body_h } else { 1.0 };
-
-    if looks_like_prose_not_heading(trimmed, ratio) {
-        return None;
-    }
-
-    // Explicit canonical section headings even when font size matches body text (e.g., bold same-size).
+/// Whether a line is one of the usual section titles of a paper, with or without its number.
+fn is_canonical_section(trimmed: &str) -> bool {
     let lower_core = strip_leading_section_number(trimmed)
         .or_else(|| strip_leading_roman_section(trimmed))
         .unwrap_or(trimmed)
@@ -3399,7 +3568,7 @@ fn detect_heading_level(
         .trim_end_matches(':')
         .trim_end_matches('.')
         .to_ascii_lowercase();
-    let is_canonical_section = matches!(
+    matches!(
         lower_core.as_str(),
         "abstract"
             | "introduction"
@@ -3422,9 +3591,25 @@ fn detect_heading_level(
             | "bibliography"
             | "works cited"
             | "appendix"
-    );
+    )
+}
 
-    let numbered_depth = if let Some(rest) = strip_leading_section_number(trimmed) {
+/// Whether a line is words, and not the numbers of an axis or the pieces of a formula.
+fn mostly_letters(text: &str) -> bool {
+    let (mut letters, mut others) = (0usize, 0usize);
+    for c in text.chars().filter(|c| !c.is_whitespace()) {
+        if c.is_alphabetic() {
+            letters += 1;
+        } else if !c.is_ascii_punctuation() {
+            others += 1;
+        }
+    }
+    letters > 0 && letters >= others
+}
+
+/// How deep a section title with a number ("2.1 Data", "IV. Results", "B. Models") stands.
+fn numbered_heading_depth(trimmed: &str) -> Option<u8> {
+    if let Some(rest) = strip_leading_section_number(trimmed) {
         let prefix = trimmed[..trimmed.len() - rest.len()].trim();
         let dots = prefix.trim_end_matches('.').matches('.').count();
         let looks_like_title = !rest.is_empty()
@@ -3467,7 +3652,200 @@ fn detect_heading_level(
         looks_like_title.then_some(2)
     } else {
         None
+    }
+}
+
+/// The words of a line; for scripts without spaces, about what they would be.
+fn word_count(text: &str) -> usize {
+    let ideographs = text.chars().filter(|c| is_ideograph(*c)).count();
+    text.split_whitespace().count() + ideographs / 2
+}
+
+fn is_ideograph(c: char) -> bool {
+    matches!(c, '\u{3040}'..='\u{30FF}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}'
+        | '\u{F900}'..='\u{FAFF}' | '\u{20000}'..='\u{3FFFF}')
+}
+
+/// The heading level of a line, by the lines around it as well as by itself.
+///
+/// Lines that follow each other in one setting are text, however tall they are: the measure of
+/// the page's text can be off, but a heading has no four lines. A line in bold, or a numbered one
+/// in capitals or italics, is a heading at the size of the text when it stands alone above text.
+fn heading_level_in_flow(
+    lines: &[FlowLine],
+    region_of: &[usize],
+    at: usize,
+    (body_h, body_font): (f32, u32),
+    page_index: usize,
+    in_references: bool,
+) -> Option<u8> {
+    let line = &lines[at];
+    let level = detect_heading_level(&line.text, line.h, body_h, page_index, in_references);
+    let ratio = line.h / body_h.max(0.001);
+    if level.is_some() && ratio >= 1.42 {
+        return level;
+    }
+    let Range { start: first, end } = lines_set_alike(lines, region_of, body_font, at);
+    let run = &lines[first..end];
+    let run_chars: usize = run.iter().map(|l| l.text.chars().count()).sum();
+    if run.len() >= 4 || run_chars > 240 {
+        // But a title at the size of the text may stand on it without a space.
+        return level.filter(|_| is_canonical_section(&line.text));
+    }
+    let text = line.text.trim();
+    let own_font = line.font != 0 && body_font != 0 && line.font != body_font;
+    if level.is_some() {
+        // A formula makes a line of text taller than the others.
+        let looks_like_text = !line.bold
+            && !own_font
+            && word_count(text) >= 8
+            && numbered_heading_depth(text).is_none();
+        return level.filter(|_| !looks_like_text || run.len() == 1 && !fills_column(lines, region_of, at));
+    }
+    if in_references {
+        return None;
+    }
+
+    let letters = text.chars().filter(|c| c.is_alphabetic()).count();
+    let depth = numbered_heading_depth(text);
+    let capitals = letters >= 3 && !text.chars().any(char::is_lowercase);
+    let taller = ratio >= 1.08;
+    let set_apart = if ratio < 0.93 {
+        // The titles of the lowest level can be smaller than the text.
+        ratio >= 0.85 && depth.is_some() && (line.bold || line.italic)
+    } else {
+        let numbered = depth.is_some() && (line.italic || capitals);
+        line.bold || taller || numbered || (own_font && ratio >= 0.98)
     };
+    if !set_apart
+        || letters < 3
+        || word_count(text) > 16
+        || line.cells.len() > 1
+        || text.ends_with(['.', ',', ';', '-'])
+        || parse_figure_callout(text).is_some()
+        || looks_like_prose_not_heading(text, ratio)
+    {
+        return None;
+    }
+    // Above it ends a paragraph, and below it starts one.
+    let ends_above = first == 0
+        || region_of[first - 1] != region_of[at]
+        || line_ends_sentence(&lines[first - 1].text)
+        || lines[first].y - (lines[first - 1].y + lines[first - 1].h) >= line.h * 0.6;
+    let text_below = lines[end..]
+        .iter()
+        .take(3)
+        .find(|l| !l.bold && word_count(&l.text) >= 5 && l.cells.len() == 1);
+    // Bold stands for itself. Another font is also that of a label in a figure, so the line must
+    // stand where the text does.
+    let in_column = |below: &FlowLine| {
+        let middle = |l: &FlowLine| (l.x_start + l.x_end) * 0.5;
+        (below.x_start - line.x_start).abs() <= 0.025 || (middle(below) - middle(line)).abs() <= 0.02
+    };
+    let placed = text_below.is_some_and(|below| {
+        line.bold || depth.is_some() || (in_column(below) && (taller || below.font != line.font))
+    });
+    (ends_above && placed).then(|| depth.unwrap_or(3))
+}
+
+/// Whether a line is about as wide as the widest of its part of the page.
+fn fills_column(lines: &[FlowLine], region_of: &[usize], at: usize) -> bool {
+    let end = (lines.iter().zip(region_of))
+        .filter(|(_, region)| **region == region_of[at])
+        .fold(0.0f32, |end, (l, _)| end.max(l.x_end));
+    let width = end - lines[at].x_start;
+    lines[at].x_end >= end - width * 0.1
+}
+
+/// The lines around `at` that follow each other in the same setting.
+fn lines_set_alike(
+    lines: &[FlowLine],
+    region_of: &[usize],
+    body_font: u32,
+    at: usize,
+) -> Range<usize> {
+    // A line of text with a word in italics or a formula has no one font.
+    let same_font = |a: u32, b: u32| a == b || (a.min(b) == 0 && a.max(b) == body_font);
+    let follows = |a: usize, b: usize| {
+        let (above, below) = (&lines[a], &lines[b]);
+        region_of[a] == region_of[b]
+            && (above.h - below.h).abs() <= above.h * 0.05
+            && above.bold == below.bold
+            && same_font(above.font, below.font)
+            && (0.0..above.h * 2.0).contains(&(below.y - above.y))
+    };
+    let start = (0..at).rev().find(|&i| !follows(i, i + 1)).map_or(0, |i| i + 1);
+    let end = (at + 1..lines.len()).find(|&i| !follows(i - 1, i)).unwrap_or(lines.len());
+    start..end
+}
+
+/// Whether the line at `at` goes on with the heading that the line `before` starts or continues:
+/// the heading was too long for one line.
+fn heading_goes_on(
+    lines: &[FlowLine],
+    region_of: &[usize],
+    body_font: u32,
+    (before, at): (usize, usize),
+    column_end: f32,
+) -> bool {
+    let (prev, line) = (&lines[before], &lines[at]);
+    let run = lines_set_alike(lines, region_of, body_font, at);
+    if region_of[before] != region_of[at] || run.len() > 5 || is_canonical_section(&prev.text) {
+        return false;
+    }
+    let gap = line.y - (prev.y + prev.h);
+    let text = line.text.trim();
+    let alike = (line.h - prev.h).abs() <= prev.h * 0.05
+        && line.bold == prev.bold
+        && (-prev.h * 0.5..prev.h * 0.9).contains(&gap);
+    if !alike || numbered_heading_depth(text).is_some() || is_canonical_section(text) {
+        return false;
+    }
+    let first_word = text.split_whitespace().next().map_or(0, |w| w.chars().count());
+    let letter_w = (line.x_end - line.x_start) / text.chars().count().max(1) as f32;
+    let fits = prev.x_end + letter_w * (first_word + 1) as f32 <= column_end;
+    let centered = {
+        let middle = |l: &FlowLine| (l.x_start + l.x_end) * 0.5;
+        (middle(prev) - middle(line)).abs() <= 0.01 && (prev.x_start - line.x_start).abs() > 0.01
+    };
+    !fits || centered || text.starts_with(char::is_lowercase)
+}
+
+fn detect_heading_level(
+    text: &str,
+    h: f32,
+    body_h: f32,
+    page_index: usize,
+    in_references: bool,
+) -> Option<u8> {
+    let trimmed = text.trim();
+    let char_len = trimmed.chars().count();
+    if trimmed.is_empty() || char_len > 140 || !mostly_letters(trimmed) {
+        return None;
+    }
+    // Never classify Figure/Table callouts or bracketed/parenthesized citation entries as headings.
+    if parse_figure_callout(trimmed).is_some() {
+        return None;
+    }
+    if in_references && parse_explicit_reference_prefix(trimmed).is_some() {
+        return None;
+    }
+    if (trimmed.starts_with('[') || trimmed.starts_with('('))
+        && parse_explicit_reference_prefix(trimmed).is_some()
+    {
+        return None;
+    }
+
+    let ratio = if body_h > 0.0 { h / body_h } else { 1.0 };
+
+    if looks_like_prose_not_heading(trimmed, ratio) {
+        return None;
+    }
+
+    // Explicit canonical section headings even when font size matches body text (e.g., bold same-size).
+    let is_canonical_section = is_canonical_section(trimmed);
+
+    let numbered_depth = numbered_heading_depth(trimmed);
 
     if ratio >= 1.42 {
         return Some(1);
@@ -3830,6 +4208,20 @@ pub(crate) struct ProvenancedBlock {
     pub(crate) runs: Vec<WordByteRun>,
     pub(crate) y_top: f32,
     pub(crate) y_bottom: f32,
+    pub(crate) flow: Option<Flow>,
+}
+
+/// Where a paragraph stands in the text of its page, to tell whether the next one goes on with it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Flow {
+    page_index: usize,
+    /// Number of its column or other part of the page.
+    region: usize,
+    /// Left and right edge of that part.
+    column: (f32, f32),
+    line_h: f32,
+    /// Whether its last line reaches the end of the column.
+    last_line_full: bool,
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -3941,8 +4333,7 @@ fn try_consume_table_rows(
     body_h: f32,
     page_index: usize,
     min_rows: usize,
-    repeated_top: &HashSet<String>,
-    repeated_bottom: &HashSet<String>,
+    running: &RunningLines,
 ) -> Option<(usize, Vec<String>, Vec<Vec<String>>)> {
     let mut selected: Vec<&FlowLine> = Vec::new();
     let mut idx = start_idx;
@@ -3950,7 +4341,7 @@ fn try_consume_table_rows(
 
     while idx < lines.len() {
         let line = &lines[idx];
-        if is_running_furniture(line, repeated_top, repeated_bottom) {
+        if is_running_furniture(line, running) {
             idx += 1;
             continue;
         }
@@ -3983,6 +4374,7 @@ fn push_classified_block(
     y_top: f32,
     y_bottom: f32,
     heading_level: Option<u8>,
+    flow: Option<Flow>,
     refs: &mut ReferenceState,
     out: &mut Vec<ProvenancedBlock>,
 ) {
@@ -4007,6 +4399,7 @@ fn push_classified_block(
                 runs: shifted,
                 y_top,
                 y_bottom,
+                flow: None,
             });
             return;
         }
@@ -4022,6 +4415,7 @@ fn push_classified_block(
             runs: shifted,
             y_top,
             y_bottom,
+            flow: None,
         });
         return;
     }
@@ -4039,6 +4433,7 @@ fn push_classified_block(
             runs: shifted,
             y_top,
             y_bottom,
+            flow: None,
         });
         return;
     }
@@ -4083,6 +4478,7 @@ fn push_classified_block(
             runs: cap_runs,
             y_top,
             y_bottom,
+            flow: None,
         });
         return;
     }
@@ -4104,6 +4500,7 @@ fn push_classified_block(
                 runs: shifted,
                 y_top,
                 y_bottom,
+                flow: None,
             });
         } else {
             let idx = refs.next_index;
@@ -4118,6 +4515,7 @@ fn push_classified_block(
                 runs: shifted,
                 y_top,
                 y_bottom,
+                flow: None,
             });
         }
         return;
@@ -4134,6 +4532,7 @@ fn push_classified_block(
         runs: shifted,
         y_top,
         y_bottom,
+        flow,
     });
 }
 
@@ -4539,7 +4938,7 @@ fn flush_reference_list(refs: &mut ReferenceState, out: &mut Vec<ProvenancedBloc
         }
         let Some(index) = part.index else {
             let mut prose = ReferenceState::default();
-            push_classified_block(page_index, text, runs, y_top, y_bottom, None, &mut prose, out);
+            push_classified_block(page_index, text, runs, y_top, y_bottom, None, None, &mut prose, out);
             continue;
         };
         // The entry's number is shown by the list itself, so it is not repeated in its text.
@@ -4563,6 +4962,7 @@ fn flush_reference_list(refs: &mut ReferenceState, out: &mut Vec<ProvenancedBloc
             runs,
             y_top,
             y_bottom,
+            flow: None,
         });
     }
 }
@@ -4573,8 +4973,8 @@ fn build_blocks_for_page_internal(
     page_index: usize,
     cached_layout: Option<&AnalyzedPageLayout>,
     refs: &mut ReferenceState,
-    repeated_top: &HashSet<String>,
-    repeated_bottom: &HashSet<String>,
+    running: &RunningLines,
+    document_text: DocumentText,
     out: &mut Vec<ProvenancedBlock>,
 ) {
     let words = doc.words(page_index);
@@ -4602,6 +5002,7 @@ fn build_blocks_for_page_internal(
                             0.0,
                             1.0,
                             None,
+                            None,
                             refs,
                             out,
                         );
@@ -4627,6 +5028,7 @@ fn build_blocks_for_page_internal(
                     0.0,
                     1.0,
                     heading,
+                    None,
                     refs,
                     out,
                 );
@@ -4670,15 +5072,15 @@ fn build_blocks_for_page_internal(
     let mut weighted_prose: Vec<(f32, usize)> = body_lines
         .iter()
         .filter(|l| {
-            !is_running_furniture(l, repeated_top, repeated_bottom)
-                && l.text.split_whitespace().count() >= 4
+            !is_running_furniture(l, running)
+                && word_count(&l.text) >= 4
         })
         .map(|l| (l.h, l.text.chars().count().max(1)))
         .collect();
     if weighted_prose.is_empty() {
         weighted_prose = body_lines
             .iter()
-            .filter(|l| !is_running_furniture(l, repeated_top, repeated_bottom))
+            .filter(|l| !is_running_furniture(l, running))
             .map(|l| (l.h, l.text.chars().count().max(1)))
             .collect();
     }
@@ -4688,12 +5090,46 @@ fn build_blocks_for_page_internal(
             .map(|l| (l.h, l.text.chars().count().max(1)))
             .collect();
     }
+    // A page of figures or notes is measured against the text of the whole document.
     let body_h = weighted_median_f32(&mut weighted_prose)
         .unwrap_or(0.015)
+        .max(document_text.height)
         .max(0.008);
+
+    // The part of the page each line is in, and its edges.
+    let mut regions: Vec<(f32, f32)> = Vec::new();
+    let region_of: Vec<usize> = (flow_lines.iter())
+        .map(|line| {
+            match regions.last_mut() {
+                Some(region) if !line.force_break => {
+                    *region = (region.0.min(line.x_start), region.1.max(line.x_end));
+                }
+                _ => regions.push((line.x_start, line.x_end)),
+            }
+            regions.len() - 1
+        })
+        .collect();
+    let flow_at = |last: usize| {
+        let line = &flow_lines[last];
+        let region = region_of[last];
+        let (x0, x1) = regions[region];
+        let slack = (x1 - x0) * 0.1;
+        Flow {
+            page_index,
+            region,
+            column: (x0, x1),
+            line_h: line.h,
+            last_line_full: if rtl::has_rtl(&line.text) {
+                line.x_start <= x0 + slack
+            } else {
+                line.x_end >= x1 - slack
+            },
+        }
+    };
 
     let mut cur_text = String::new();
     let mut cur_runs: Vec<WordByteRun> = Vec::new();
+    let mut cur_last = 0usize;
     let mut cur_y_top = 0.0f32;
     let mut cur_y_bottom = 0.0f32;
     let mut cur_heading_level: Option<u8> = None;
@@ -4704,7 +5140,7 @@ fn build_blocks_for_page_internal(
     let mut i = 0usize;
     while i < flow_lines.len() {
         let line = &flow_lines[i];
-        if is_running_furniture(line, repeated_top, repeated_bottom) {
+        if is_running_furniture(line, running) {
             i += 1;
             continue;
         }
@@ -4719,8 +5155,7 @@ fn build_blocks_for_page_internal(
                         body_h,
                         page_index,
                         2,
-                        repeated_top,
-                        repeated_bottom,
+                        running,
                     ) {
                         if !cur_text.trim().is_empty() {
                             let text = std::mem::take(&mut cur_text);
@@ -4733,6 +5168,7 @@ fn build_blocks_for_page_internal(
                                 cur_y_top,
                                 cur_y_bottom,
                                 h_lvl,
+                                Some(flow_at(cur_last)),
                                 refs,
                                 out,
                             );
@@ -4758,6 +5194,7 @@ fn build_blocks_for_page_internal(
                             runs: Vec::new(),
                             y_top: tbl_y_top,
                             y_bottom: tbl_y_bottom,
+                            flow: None,
                         });
                         if let Some(last_tbl) = flow_lines.get(next_idx.saturating_sub(1)) {
                             prev_bottom = last_tbl.y + last_tbl.h;
@@ -4778,8 +5215,7 @@ fn build_blocks_for_page_internal(
                     body_h,
                     page_index,
                     3,
-                    repeated_top,
-                    repeated_bottom,
+                    running,
                 ) {
                     if !cur_text.trim().is_empty() {
                         let text = std::mem::take(&mut cur_text);
@@ -4792,6 +5228,7 @@ fn build_blocks_for_page_internal(
                             cur_y_top,
                             cur_y_bottom,
                             h_lvl,
+                            Some(flow_at(cur_last)),
                             refs,
                             out,
                         );
@@ -4813,6 +5250,7 @@ fn build_blocks_for_page_internal(
                         runs: Vec::new(),
                         y_top: tbl_y_top,
                         y_bottom: tbl_y_bottom,
+                        flow: None,
                     });
                     if let Some(last_tbl) = flow_lines.get(next_idx.saturating_sub(1)) {
                         prev_bottom = last_tbl.y + last_tbl.h;
@@ -4830,27 +5268,45 @@ fn build_blocks_for_page_internal(
             && refs.profile.and_then(|p| p.style).is_some_and(|style| {
                 reference_marker(&line.text) == Some((style, refs.next_index))
             });
-        let line_heading = detect_heading_level(
-            &line.text,
-            line.h,
-            body_h,
-            page_index,
-            refs.in_references || resumes,
-        );
+        let goes_on = cur_heading_level.is_some()
+            && heading_goes_on(
+                flow_lines,
+                &region_of,
+                document_text.font,
+                (cur_last, i),
+                regions[region_of[i]].1,
+            );
+        let line_heading = if goes_on {
+            cur_heading_level
+        } else {
+            heading_level_in_flow(
+                flow_lines,
+                &region_of,
+                i,
+                (body_h, document_text.font),
+                page_index,
+                refs.in_references || resumes,
+            )
+        };
         let starts_figure = parse_figure_callout(&line.text).is_some();
         let vertical_gap = if cur_text.is_empty() {
             0.0
         } else {
             line.y - prev_bottom
         };
+        // A line set further right starts a paragraph, unless the one before runs on to the end
+        // of the column: then it is a list item or an entry with its first line hung out.
         let is_indent_break = !cur_text.is_empty()
             && vertical_gap >= -body_h * 0.2
             && (line.x_start - prev_x_start) > 0.018
-            && prev_x_end < 0.86;
+            && prev_x_end < 0.86
+            && (line_ends_sentence(&flow_lines[cur_last].text)
+                || !flow_at(cur_last).last_line_full);
         let is_y_jump_break = !cur_text.is_empty()
             && (vertical_gap > body_h * 1.10 || vertical_gap < -body_h * 2.0);
 
         let should_flush = !cur_text.is_empty()
+            && !goes_on
             && (line.force_break
                 || is_y_jump_break
                 || is_indent_break
@@ -4870,6 +5326,7 @@ fn build_blocks_for_page_internal(
                 cur_y_top,
                 cur_y_bottom,
                 h_lvl,
+                Some(flow_at(cur_last)),
                 refs,
                 out,
             );
@@ -4928,6 +5385,7 @@ fn build_blocks_for_page_internal(
         prev_bottom = line.y + line.h;
         prev_x_start = line.x_start;
         prev_x_end = line.x_end;
+        cur_last = i;
         i += 1;
     }
 
@@ -4939,6 +5397,7 @@ fn build_blocks_for_page_internal(
             cur_y_top,
             cur_y_bottom,
             cur_heading_level,
+            Some(flow_at(cur_last)),
             refs,
             out,
         );
@@ -4969,59 +5428,124 @@ fn paragraph_continues_across_page(prev_text: &str, next_text: &str) -> bool {
     !matches!(last_ch, '.' | '?' | '!' | ':' | '”' | '"')
 }
 
-/// Merge split paragraphs across page breaks into continuous prose (rejoining hyphenated words
-/// and preserving exact `WordByteRun` provenance across the stitched boundary).
-fn stitch_cross_page_paragraphs(blocks: Vec<ProvenancedBlock>) -> Vec<ProvenancedBlock> {
-    let mut stitched: Vec<ProvenancedBlock> = Vec::with_capacity(blocks.len());
-    for pb in blocks {
-        if let ReflowBlock::Paragraph {
-            page_index: next_page,
-            text: next_text,
-            inline_citations: next_cites,
-        } = pb.block
-        {
-            let should_merge = matches!(
-                stitched.last().map(|p| &p.block),
-                Some(ReflowBlock::Paragraph {
-                    page_index: prev_page,
-                    text: prev_text,
-                    ..
-                }) if next_page > *prev_page && paragraph_continues_across_page(prev_text, &next_text)
-            );
-            if should_merge {
-                if let Some(prev_pb) = stitched.last_mut() {
-                    if let ReflowBlock::Paragraph {
-                        text: prev_text,
-                        inline_citations: prev_cites,
-                        ..
-                    } = &mut prev_pb.block
-                    {
-                        join_hyphenated_line_with_runs(
-                            prev_text,
-                            &mut prev_pb.runs,
-                            &next_text,
-                            &pb.runs,
-                        );
-                        *prev_cites = extract_inline_citations(prev_text);
-                        continue;
-                    }
+/// Whether two paragraphs have letters of one size.
+fn same_line_height(a: &Flow, b: &Flow) -> bool {
+    (a.line_h - b.line_h).abs() <= a.line_h.max(b.line_h) * 0.07
+}
+
+/// Whether two parts of the page are about as wide, as the columns of one text are.
+fn same_column_width(a: &Flow, b: &Flow) -> bool {
+    let (a, b) = (a.column.1 - a.column.0, b.column.1 - b.column.0);
+    a.min(b) >= a.max(b) * 0.7
+}
+
+/// Join the parts of paragraphs that a page, a column or a figure divides, over the captions,
+/// tables, notes and margin texts that stand between them. The runs keep every word's place.
+fn stitch_divided_paragraphs(blocks: Vec<ProvenancedBlock>) -> Vec<ProvenancedBlock> {
+    /// A paragraph may go on this many pages later: whole pages of figures can stand between.
+    const MAX_PAGES: usize = 2;
+    let mut out: Vec<ProvenancedBlock> = Vec::with_capacity(blocks.len());
+    // The last paragraph of the running text, and whether a figure or table stands after it.
+    let mut open: Option<(usize, bool)> = None;
+    for block in blocks {
+        let next = match &block.block {
+            ReflowBlock::Paragraph { text, .. } => text,
+            ReflowBlock::FigureCallout { .. } | ReflowBlock::Table { .. } => {
+                if let Some((_, over_figure)) = open.as_mut() {
+                    *over_figure = true;
                 }
+                out.push(block);
+                continue;
             }
-            stitched.push(ProvenancedBlock {
-                block: ReflowBlock::Paragraph {
-                    page_index: next_page,
-                    text: next_text,
-                    inline_citations: next_cites,
-                },
-                runs: pb.runs,
-                y_top: pb.y_top,
-                y_bottom: pb.y_bottom,
-            });
-        } else {
-            stitched.push(pb);
+            _ => {
+                open = None;
+                out.push(block);
+                continue;
+            }
+        };
+        let last = open.and_then(|(at, over_figure)| match (&out[at].block, out[at].flow) {
+            (ReflowBlock::Paragraph { text, .. }, Some(flow)) => Some((at, over_figure, text, flow)),
+            _ => None,
+        });
+        let (Some((at, over_figure, prev, before)), Some(flow)) = (last, block.flow) else {
+            open = block.flow.is_some().then_some((out.len(), false));
+            out.push(block);
+            continue;
+        };
+        let unfinished =
+            paragraph_continues_across_page(prev, next) && !line_ends_sentence(prev);
+        let near = flow.page_index <= before.page_index + MAX_PAGES;
+        let starts_lower = next.chars().next().is_some_and(char::is_lowercase);
+        // A part of one short line says nothing about the width of its column.
+        let alike = same_line_height(&before, &flow)
+            && (starts_lower || same_column_width(&before, &flow));
+        let divided =
+            over_figure || (flow.page_index, flow.region) != (before.page_index, before.region);
+        let goes_on = before.last_line_full || prev.ends_with('-') || starts_lower;
+        if unfinished && near && alike && divided && goes_on {
+            let ReflowBlock::Paragraph { text, .. } = block.block else {
+                continue;
+            };
+            let target = &mut out[at];
+            if let ReflowBlock::Paragraph {
+                text: prev,
+                inline_citations,
+                ..
+            } = &mut target.block
+            {
+                join_hyphenated_line_with_runs(prev, &mut target.runs, &text, &block.runs);
+                *inline_citations = extract_inline_citations(prev);
+            }
+            target.flow = Some(flow);
+            open = Some((at, false));
+            continue;
+        }
+        // A smaller text beside an unfinished paragraph (a note, a margin text) does not end it.
+        if !(unfinished && near && !alike && flow.line_h <= before.line_h * 1.07) {
+            open = Some((out.len(), false));
+        }
+        out.push(block);
+    }
+    out
+}
+
+/// How the text of a whole document is set.
+#[derive(Debug, Clone, Copy, Default)]
+struct DocumentText {
+    height: f32,
+    /// Its font, or zero when it is not known.
+    font: u32,
+}
+
+/// The height and font that most letters of a document have, without the reference list, which is
+/// set smaller and can be longer than a short paper.
+fn document_text(pages: &[Option<Arc<AnalyzedPageLayout>>]) -> DocumentText {
+    let mut in_references = false;
+    let mut fonts: HashMap<u32, usize> = HashMap::new();
+    // Letters by height, in steps of 2 %.
+    let mut letters: HashMap<i32, (usize, f32)> = HashMap::new();
+    for line in pages.iter().flatten().flat_map(|layout| &layout.flow_lines) {
+        if is_references_heading(&line.text) {
+            in_references = true;
+        } else if in_references && is_post_references_heading(&line.text) {
+            in_references = false;
+        }
+        if !in_references && line.h > 0.0 && word_count(&line.text) >= 6 {
+            let chars = line.text.chars().count();
+            let entry = letters.entry((line.h.ln() / 0.02).round() as i32).or_default();
+            entry.0 += chars;
+            entry.1 += line.h * chars as f32;
+            *fonts.entry(line.font).or_default() += chars;
         }
     }
-    stitched
+    DocumentText {
+        height: (letters.values())
+            .max_by_key(|(chars, _)| *chars)
+            .map_or(0.0, |(chars, sum)| sum / *chars as f32),
+        font: (fonts.into_iter().filter(|(font, _)| *font != 0))
+            .max_by_key(|(font, chars)| (*chars, *font))
+            .map_or(0, |(font, _)| font),
+    }
 }
 
 pub(crate) fn build_provenanced_blocks_cached(
@@ -5045,7 +5569,8 @@ pub(crate) fn build_provenanced_blocks_cached(
         }
     }
 
-    let (repeated_top, repeated_bottom) = collect_repeated_margin_furniture(&layouts);
+    let running = collect_running_lines(&layouts);
+    let document_text = document_text(&layouts);
     let mut out = Vec::new();
     let mut refs = ReferenceState::default();
 
@@ -5056,13 +5581,13 @@ pub(crate) fn build_provenanced_blocks_cached(
             page_index,
             layout_ref,
             &mut refs,
-            &repeated_top,
-            &repeated_bottom,
+            &running,
+            document_text,
             &mut out,
         );
     }
     flush_reference_list(&mut refs, &mut out);
-    (stitch_cross_page_paragraphs(out), has_two_col)
+    (stitch_divided_paragraphs(out), has_two_col)
 }
 
 /// Extract structured scholarly reflow blocks across every page of `doc`,
@@ -5087,14 +5612,13 @@ pub fn build_structured_blocks_for_page(
     }
     let mut out = Vec::new();
     let mut refs = ReferenceState::default();
-    let empty = HashSet::new();
     build_blocks_for_page_internal(
         doc,
         page_index,
         None,
         &mut refs,
-        &empty,
-        &empty,
+        &RunningLines::default(),
+        DocumentText::default(),
         &mut out,
     );
     flush_reference_list(&mut refs, &mut out);
@@ -6628,6 +7152,7 @@ fn interleave_unmatched_figures<'a>(
             runs: Vec::new(),
             y_top: 0.0,
             y_bottom: 1.0,
+            flow: None,
         })
         .collect();
     interleave_unmatched_figures_provenanced(prov, figures)
@@ -8191,6 +8716,7 @@ fn build_reading_doc_model(
             runs: Vec::new(),
             y_top: 0.0,
             y_bottom: 1.0,
+            flow: None,
         });
     }
     let link_candidates = doc
@@ -10479,6 +11005,7 @@ fn render_typography_bar(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pdf_engine::WordStyle;
 
     fn mk_word(text: &str, x: f32, y: f32, w: f32, h: f32, line: u32) -> TextWord {
         TextWord {
@@ -10489,6 +11016,7 @@ mod tests {
             h,
             line,
             vertical: false,
+            style: Default::default(),
         }
     }
 
@@ -10905,6 +11433,181 @@ mod tests {
             }
             other => panic!("expected separate Paragraph on p2, got {other:?}"),
         }
+    }
+
+    /// Lines of text below each other, stretched over a column but for the last one of a
+    /// paragraph (marked by a final `|`). `line` numbers go on from the words already there.
+    fn column(
+        page: &mut Vec<TextWord>,
+        (x0, x1): (f32, f32),
+        y: f32,
+        h: f32,
+        style: WordStyle,
+        texts: &[&str],
+    ) {
+        for (i, text) in texts.iter().enumerate() {
+            let line = page.last().map_or(0, |w| w.line + 1);
+            let short = text.ends_with('|');
+            let words: Vec<&str> = text.trim_end_matches('|').split(' ').collect();
+            let chars: usize = words.iter().map(|w| w.chars().count()).sum();
+            let gaps = words.len().saturating_sub(1).max(1) as f32;
+            let letter = if short { h * 0.4 } else { (x1 - x0 - gaps * h * 0.3) / chars as f32 };
+            let mut x = x0;
+            for word in words {
+                let w = letter * word.chars().count() as f32;
+                let mut placed = mk_word(word, x, y + i as f32 * h * 1.3, w, h, line);
+                placed.style = style;
+                page.push(placed);
+                x += w + h * 0.3;
+            }
+        }
+    }
+
+    const PLAIN: WordStyle = WordStyle { bold: false, italic: false, font: 1 };
+    const BOLD: WordStyle = WordStyle { bold: true, italic: false, font: 3 };
+    const LEFT: (f32, f32) = (0.10, 0.47);
+    const RIGHT: (f32, f32) = (0.53, 0.90);
+    const WIDE: (f32, f32) = (0.10, 0.90);
+
+    fn paragraphs(blocks: &[ReflowBlock]) -> Vec<&str> {
+        (blocks.iter())
+            .filter_map(|b| match b {
+                ReflowBlock::Paragraph { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn headings(blocks: &[ReflowBlock]) -> Vec<&str> {
+        (blocks.iter())
+            .filter_map(|b| match b {
+                ReflowBlock::Heading { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_paragraph_goes_on_in_the_next_column_over_a_note_and_a_caption() {
+        let mut page = Vec::new();
+        column(&mut page, LEFT, 0.20, 0.014, PLAIN, &[
+            "Samples were taken twice a day from",
+            "each of the wells and kept in the dark",
+            "until they were measured. The second",
+        ]);
+        column(&mut page, LEFT, 0.80, 0.010, PLAIN, &[
+            "1 The wells were dug in the spring by the group itself|",
+        ]);
+        column(&mut page, RIGHT, 0.20, 0.011, PLAIN, &["Figure 2. Water level in the wells.|"]);
+        column(&mut page, RIGHT, 0.30, 0.014, PLAIN, &[
+            "series was measured on the next day in",
+            "another room by the same person, who did",
+            "not know the first result.|",
+        ]);
+        let blocks = build_structured_blocks(&mk_doc(vec![page]));
+        let texts = paragraphs(&blocks);
+        assert!(
+            texts[0].ends_with(
+                "The second series was measured on the next day in another room by the same person, \
+                 who did not know the first result."
+            ),
+            "{texts:?}"
+        );
+        assert_eq!(texts.len(), 2, "the note stays on its own: {texts:?}");
+    }
+
+    #[test]
+    fn lines_over_the_full_width_stay_one_paragraph_between_short_ones() {
+        let mut page = Vec::new();
+        for (i, y) in [0.12, 0.30, 0.48, 0.66].into_iter().enumerate() {
+            column(&mut page, WIDE, y, 0.013, PLAIN, &[
+                "The field equations follow from the action when the metric and the connection are varied",
+                "as fields of their own, and they have to be solved together with the constraint that was",
+                "found above for the trace.|",
+            ]);
+            // A formula with its number at the right margin.
+            column(&mut page, (0.35, 0.50), y + 0.09, 0.013, PLAIN, &["R = 2 T|"]);
+            column(&mut page, (0.86, 0.90), y + 0.09, 0.013, PLAIN, &[&format!("({})|", i + 1)]);
+        }
+        let blocks = build_structured_blocks(&mk_doc(vec![page]));
+        let whole = (paragraphs(&blocks).iter())
+            .filter(|t| t.starts_with("The field") && t.ends_with("the trace."))
+            .count();
+        assert_eq!(whole, 4, "{blocks:?}");
+    }
+
+    #[test]
+    fn running_titles_a_little_inside_the_page_are_left_out() {
+        let page = |n: usize| {
+            let mut page = Vec::new();
+            column(&mut page, WIDE, 0.085, 0.011, PLAIN, &[&format!("{n} Rivers and wells in dry years|")]);
+            column(&mut page, WIDE, 0.13, 0.014, PLAIN, &[
+                "Rainfall in the valley was lower than in any of the years before, and the wells were dug deeper.",
+                &format!("In year {n} the level fell again.|"),
+            ]);
+            page
+        };
+        let blocks = build_structured_blocks(&mk_doc((10..14).map(page).collect()));
+        let all = format!("{blocks:?}");
+        assert!(!all.contains("dry years"), "{all}");
+        assert!(all.contains("In year 12 the level"), "{all}");
+    }
+
+    #[test]
+    fn the_first_row_of_a_table_on_every_page_is_kept() {
+        let page = |n: usize| {
+            let mut page = Vec::new();
+            for (row, cells) in [["Well", "Depth", "Level"], ["North", "12", "3.1"], ["South", "15", "2.8"]]
+                .into_iter()
+                .enumerate()
+            {
+                for (i, cell) in cells.into_iter().enumerate() {
+                    let x = 0.15 + 0.25 * i as f32;
+                    column(&mut page, (x, x + 0.1), 0.09 + 0.016 * row as f32, 0.013, PLAIN, &[&format!("{cell}|")]);
+                }
+            }
+            column(&mut page, WIDE, 0.30, 0.014, PLAIN, &[&format!("The table of year {n} is above.|")]);
+            page
+        };
+        let blocks = build_structured_blocks(&mk_doc((0..4).map(page).collect()));
+        assert_eq!(format!("{blocks:?}").matches("Depth").count(), 4, "{blocks:?}");
+    }
+
+    #[test]
+    fn text_is_no_heading_on_a_page_of_small_print() {
+        let mut first = Vec::new();
+        column(&mut first, WIDE, 0.10, 0.014, PLAIN, &["Rainfall in the valley was lower than in any of the years before this one"; 20]);
+        let mut second = Vec::new();
+        column(&mut second, WIDE, 0.10, 0.011, PLAIN, &["Note to the table above: levels are given in metres below the ground there"; 25]);
+        column(&mut second, WIDE, 0.70, 0.014, PLAIN, &[
+            "Three wells were dry at the end of the summer and had to be dug deeper",
+            "by the people of the village.|",
+        ]);
+        let blocks = build_structured_blocks(&mk_doc(vec![first, second]));
+        assert_eq!(headings(&blocks), [] as [&str; 0]);
+    }
+
+    #[test]
+    fn long_titles_are_joined_and_bold_titles_at_text_size_are_found() {
+        let mut page = Vec::new();
+        column(&mut page, WIDE, 0.08, 0.024, BOLD, &[
+            "Water levels of village wells in years",
+            "without rain|",
+        ]);
+        let text: &[&str] = &[
+            "Rainfall in the valley was lower than in any of the years before this one,",
+            "and the wells were dug deeper by the people of the village.|",
+        ];
+        column(&mut page, WIDE, 0.20, 0.014, PLAIN, text);
+        column(&mut page, WIDE, 0.26, 0.014, BOLD, &["Choice of the wells|"]);
+        column(&mut page, WIDE, 0.28, 0.014, PLAIN, text);
+        // A whole paragraph in bold is no title.
+        column(&mut page, WIDE, 0.40, 0.014, BOLD, &[text[0], text[0], text[0], text[0], text[1]]);
+        let blocks = build_structured_blocks(&mk_doc(vec![page]));
+        assert_eq!(
+            headings(&blocks),
+            ["Water levels of village wells in years without rain", "Choice of the wells"]
+        );
     }
 
     #[test]
@@ -11520,6 +12223,7 @@ mod tests {
             h: 0.015,
             line,
             vertical: false,
+            style: Default::default(),
         };
         let page0_words = vec![
             mk_word("After", 0.10, 0.20, 0.06, 0),

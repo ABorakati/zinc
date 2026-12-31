@@ -1583,6 +1583,7 @@ mod tests {
             h,
             line,
             vertical: false,
+            style: Default::default(),
         }
     }
 

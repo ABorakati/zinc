@@ -1,6 +1,8 @@
 use crate::GlyphId;
 use crate::program::FontProgram;
-use crate::standard_font::{StandardFont, StandardKind, select_standard_font};
+use crate::standard_font::{
+    StandardFont, StandardKind, select_standard_font, style_from_name_and_descriptor,
+};
 use crate::true_type::{Width, read_encoding, read_widths};
 use crate::{
     Encoding, FallbackFontQuery, glyph_name_to_unicode, normalized_glyph_name, read_to_unicode,
@@ -8,8 +10,9 @@ use crate::{
 use crate::{FontLoader, ProgramLoader};
 use hayro_cmap::{BfString, CMap};
 use hayro_syntax::object::Dict;
+use hayro_syntax::object::Name;
 use hayro_syntax::object::Stream;
-use hayro_syntax::object::dict::keys::{FONT_DESC, FONT_FILE, FONT_FILE3};
+use hayro_syntax::object::dict::keys::{BASE_FONT, FONT_DESC, FONT_FILE, FONT_FILE3};
 use rustc_hash::FxHashMap;
 
 #[derive(Debug)]
@@ -74,6 +77,14 @@ impl Type1Font {
         matches!(self.0, Kind::Standard(_))
     }
 
+    /// Zinc: whether the font is bold, and whether it is italic.
+    pub(crate) fn style(&self) -> (bool, bool) {
+        match &self.0 {
+            Kind::Standard(s) => (s.is_bold(), s.is_italic()),
+            Kind::Embedded(e) => e.style,
+        }
+    }
+
     pub(crate) fn glyph_stretch(&self, glyph: GlyphId, code: u8) -> f64 {
         match &self.0 {
             Kind::Standard(s) => s.glyph_stretch(glyph, code),
@@ -120,6 +131,8 @@ struct EmbeddedKind {
     missing_width: f32,
     encodings: FxHashMap<u8, String>,
     standard_font: Option<StandardFont>,
+    // Zinc: whether the font is bold, and whether it is italic.
+    style: (bool, bool),
 }
 
 impl EmbeddedKind {
@@ -133,8 +146,11 @@ impl EmbeddedKind {
         let (encoding, encodings) = read_encoding(dict);
         let (widths, missing_width) = read_widths(dict, &descriptor)?;
         let standard_font = select_standard_font(dict, &descriptor).map(|(f, _)| f);
+        let name = dict.get::<Name<'_>>(BASE_FONT);
+        let name = name.as_ref().map_or("", |n| n.as_str());
 
         Some(Self {
+            style: style_from_name_and_descriptor(name, &descriptor),
             program,
             encoding,
             widths,

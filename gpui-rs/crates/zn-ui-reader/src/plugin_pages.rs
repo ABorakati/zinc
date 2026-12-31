@@ -325,6 +325,7 @@ mod native {
                 h: w.height,
                 line: w.line,
                 vertical: false,
+                style: Default::default(),
             })
             .collect()
     }

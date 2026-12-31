@@ -655,6 +655,7 @@ mod tests {
             h: 0.012,
             line,
             vertical: false,
+            style: Default::default(),
         }
     }
 

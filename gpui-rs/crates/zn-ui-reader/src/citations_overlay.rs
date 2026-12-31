@@ -3022,6 +3022,7 @@ mod tests {
                 h: 0.015,
                 line,
                 vertical: false,
+                style: Default::default(),
             });
             x += w + 0.008;
         }

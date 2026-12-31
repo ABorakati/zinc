@@ -2457,6 +2457,7 @@ mod tests {
             h: 0.012,
             line,
             vertical: false,
+            style: Default::default(),
         };
         let page = vec![w("Water,", 0.1, 0), w("H2O,", 0.17, 0), w("boils.", 0.24, 0)];
         let doc = SpeechDocument::build([(0usize, page.as_slice())], &SpeechOptions::default());
@@ -2475,6 +2476,7 @@ mod tests {
             h: 0.012,
             line,
             vertical: false,
+            style: Default::default(),
         };
         let page0 = vec![
             w("First", 0.10, 0),

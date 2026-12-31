@@ -220,6 +220,10 @@ and path-handling fixes audited from `darkline/vendor/hayro-*.patch` and
   presentation forms.
 - **`src/true_type.rs` (`read_encoding`).** Use `saturating_add(1)` on
   `/Differences` codes to prevent signed overflow at `i64::MAX`.
+- **`src/lib.rs` & others (`OutlineGlyph::style`).** Say whether the font of a
+  glyph is bold or italic, by its data, its descriptor or its name (also the
+  names that TeX, URW and publishers use), for headings set in the size of the
+  text.
 - Already present in `0.6.0`: range-based `Widths<T>` (`BTreeMap`) and UCS2
   fallback for embedded fonts.
 

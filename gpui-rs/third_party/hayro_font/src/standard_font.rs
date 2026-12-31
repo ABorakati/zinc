@@ -389,14 +389,20 @@ pub(crate) fn select_standard_font(
 pub(crate) fn style_from_name_and_descriptor(name: &str, descriptor: &Dict<'_>) -> (bool, bool) {
     let lower = name.to_ascii_lowercase();
     let is_bold = descriptor.get::<u32>(FONT_WEIGHT).is_some_and(|w| w >= 700)
-        || ["bold", "demi", "black", "heavy"]
+        // Zinc: also the names of TeX (`CMBX10`), of URW (`NimbusRomNo9L-Medi`) and of
+        // publishers (`AdvOT1234.B`).
+        || ["bold", "demi", "black", "heavy", "cmbx", "sfbx", "cmssbx", "l-medi"]
             .iter()
-            .any(|weight| lower.contains(weight));
+            .any(|weight| lower.contains(weight))
+        || lower.ends_with(".b")
+        || lower.ends_with(".bi");
     let is_italic = descriptor
         .get::<f32>(ITALIC_ANGLE)
         .is_some_and(|a| a != 0.0)
         || lower.contains("italic")
-        || lower.contains("oblique");
+        || lower.contains("oblique")
+        || lower.ends_with(".i")
+        || lower.ends_with(".bi");
 
     (is_bold, is_italic)
 }

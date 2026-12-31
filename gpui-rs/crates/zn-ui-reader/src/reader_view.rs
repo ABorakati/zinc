@@ -12449,6 +12449,7 @@ mod evidence_jump_tests {
                     h: 0.014,
                     line,
                     vertical: false,
+                    style: Default::default(),
                 });
                 x += w + 0.008;
             }

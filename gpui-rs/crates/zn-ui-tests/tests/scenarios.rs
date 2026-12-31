@@ -909,6 +909,7 @@ fn mk_word(text: &str, x: f32, y: f32, w: f32, h: f32, line: u32) -> TextWord {
         h,
         line,
         vertical: false,
+        style: Default::default(),
     }
 }
 

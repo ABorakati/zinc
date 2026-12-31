@@ -144,6 +144,7 @@ fn text_words(page: &RecognisedPage) -> Vec<TextWord> {
             h: word.norm_rect[3],
             line: word.line_index,
             vertical: false,
+            style: Default::default(),
         })
         .collect()
 }

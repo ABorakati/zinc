@@ -391,6 +391,7 @@ mod tests {
                         h: 0.011,
                         line,
                         vertical: false,
+                        style: Default::default(),
                     });
                 }
                 line += 1;
@@ -469,6 +470,7 @@ mod tests {
                 h: 0.4,
                 line: 99,
                 vertical: true,
+                style: Default::default(),
             },
         );
         let text = compute_word_selection(&words, center(&words, "a13"), center(&words, "a24")).1;
@@ -484,6 +486,7 @@ mod tests {
             h,
             line,
             vertical: false,
+            style: Default::default(),
         }
     }
 

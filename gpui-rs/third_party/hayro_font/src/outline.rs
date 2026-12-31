@@ -3,7 +3,9 @@ use crate::cid::Type0Font;
 use crate::program::FontProgram;
 use crate::true_type::TrueTypeFont;
 use crate::type1::Type1Font;
+use crate::standard_font::style_from_name_and_descriptor;
 use hayro_cmap::BfString;
+use hayro_syntax::object::Dict;
 use std::rc::Rc;
 
 /// The data and metadata of an outline font.
@@ -63,6 +65,20 @@ impl OutlineFont {
             Self::Type1(t) => t.glyph_width(char_code.value as u8),
             Self::TrueType(t) => Some(t.glyph_width(char_code.value as u8)),
             Self::Type0(t) => Some(t.code_advance(char_code).x as f32),
+        }
+    }
+
+    /// Zinc: whether the font is bold, and whether it is italic, by its data or its name.
+    pub(crate) fn style(&self) -> (bool, bool) {
+        let named = |name: Option<&str>, weight: Option<u32>, italic: bool| {
+            let (bold, slanted) =
+                style_from_name_and_descriptor(name.unwrap_or_default(), &Dict::default());
+            (bold || weight.is_some_and(|w| w >= 600), slanted || italic)
+        };
+        match self {
+            Self::Type1(t) => t.style(),
+            Self::TrueType(t) => named(t.postscript_name(), t.weight(), t.is_italic()),
+            Self::Type0(t) => named(t.postscript_name(), t.weight(), t.is_italic()),
         }
     }
 

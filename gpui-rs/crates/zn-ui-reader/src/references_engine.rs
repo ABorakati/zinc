@@ -2069,6 +2069,7 @@ mod tests {
                     h: 0.016,
                     line: line_idx as u32,
                     vertical: false,
+                    style: Default::default(),
                 });
                 x += w + 0.008;
             }
@@ -2208,6 +2209,7 @@ mod tests {
                     h,
                     line,
                     vertical: false,
+                    style: Default::default(),
                 });
                 x += w + 0.008;
             }
