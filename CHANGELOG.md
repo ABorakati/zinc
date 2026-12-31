@@ -16,6 +16,9 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Choose the assistant's mode, model and more in AI Chat (#123, reported by @alberti42):** menus under the message box and in **Chat settings** change the settings the assistant offers, such as its mode, model and thinking level, and Zinc remembers your choice for the next chat. Assistants and models now show their logos. Before, they could only be read, and the mode was shown twice.
 - **OpenCode and Oh My Pi in AI Chat:** they are now listed like Claude Code and Codex when Zinc finds them on your computer. Zinc starts them so that they ask before they change files or run commands. If you added OpenCode before, from the list or by its command, it stays as it was.
 - **Ready-made prompts from plugins in AI Chat:** plugins can bring prompts, which you find in a menu at the message box. Picking one adds its text to your message, and you send it yourself. For plugin authors, the new guide *Prompts for AI Chat* shows how.
+- **Hear AI Chat answers:** **Read aloud** under a finished answer reads it with your Read Aloud voice, or one you choose in the chat settings. Tables, formulas, code and web addresses are said sensibly, and **Read with explanations** has a model put them into plain sentences first.
+- **Ask AI Chat to read a paper to you:** "read me the abstract" opens the PDF and starts Read Aloud there. Zinc asks first before it uses an online voice that may cost money.
+- **AI Chat can look at pages as pictures:** for scans, figures and formulas. It asks before more than 15 pages of a paper for one question, and again after 60. You can give this to another assistant or model in the chat settings.
 
 ### Changed
 
