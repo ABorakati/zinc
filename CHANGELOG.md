@@ -19,6 +19,10 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **A label for the main file (#129, @alberti42):** if a paper has several files, the label **Main** marks the one that **Open PDF** opens. It no longer moves to the top: the attachments are shown by the date they were added, and in the list the notes come after them.
 - **Sort the files and notes of a paper (#129, @alberti42):** with the **Customise** icon, choose **By date** or **By title**. **Open PDF** opens the same file in both orders.
 
+### Fixed
+
+- **Find Full Text no longer takes the PDF of another paper:** for a paper without a DOI, OpenAlex is searched by the title, and Zinc took the first result, even if it was another paper with a similar title. Now the title has to match.
+
 ## [0.10.0] - 2026-12-31
 
 ### Added

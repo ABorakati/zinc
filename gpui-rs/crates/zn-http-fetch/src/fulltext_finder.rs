@@ -392,12 +392,16 @@ fn query_openalex(
             return None;
         }
         let url = format!(
-            "https://api.openalex.org/works?search={}&per-page=1&mailto={}",
+            "https://api.openalex.org/works?search={}&per-page=5&mailto={}",
             percent_encode(q),
             percent_encode(POLITE_EMAIL)
         );
         let list = http_get_json(http, &url)?;
-        list.get("results")?.as_array()?.first()?.clone()
+        // The search also finds papers that only have some words in common.
+        let same = |work: &&Value| {
+            work["title"].as_str().is_some_and(|t| crate::fulltext_sources::equal_titles(t, q))
+        };
+        list.get("results")?.as_array()?.iter().find(same)?.clone()
     };
 
     let mut candidates = Vec::new();

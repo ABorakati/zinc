@@ -309,14 +309,32 @@ fn europe_pmc(http: &dyn HttpBackend, doi: Option<&str>, title: &str) -> Option<
     Some(urls)
 }
 
-fn equal_titles(left: &str, right: &str) -> bool {
-    let words = |s: &str| {
-        s.split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_lowercase()
-    };
-    words(left) == words(right)
+/// Whether two titles have the same words. Capitals, punctuation and tags such as `<i>` do not count.
+pub(crate) fn equal_titles(left: &str, right: &str) -> bool {
+    fn words(title: &str) -> String {
+        let mut out = String::with_capacity(title.len());
+        let mut rest = title;
+        while let Some(c) = rest.chars().next() {
+            let tag = rest.strip_prefix('<').and_then(|tag| {
+                let end = tag.find('>')?;
+                let name = tag[..end].trim_start_matches('/');
+                name.starts_with(|c: char| c.is_ascii_alphabetic()).then_some(&tag[end + 1..])
+            });
+            if let Some(after) = tag {
+                rest = after;
+                continue;
+            }
+            if c.is_alphanumeric() {
+                out.extend(c.to_lowercase());
+            } else if !out.ends_with(' ') {
+                out.push(' ');
+            }
+            rest = &rest[c.len_utf8()..];
+        }
+        out.trim().to_owned()
+    }
+    let left = words(left);
+    !left.is_empty() && left == words(right)
 }
 
 fn preprint(
@@ -784,6 +802,25 @@ mod tests {
             }],
             "/papers.example/core.pdf",
         );
+    }
+
+    #[test]
+    fn openalex_does_not_take_another_paper_with_a_similar_title() {
+        one_source(
+            FullTextSource::OpenAlex,
+            None,
+            None,
+            vec![Reply {
+                path: "/api.openalex.org/works?search=",
+                body: r#"{"results":[
+                {"title":"Example paper in children","best_oa_location":{"pdf_url":"https://papers.example/other.pdf"}},
+                {"title":"<i>Example</i> Paper.","best_oa_location":{"pdf_url":"https://papers.example/same.pdf"}}]}"#,
+            }],
+            "/papers.example/same.pdf",
+        );
+        assert!(!equal_titles("", "..."));
+        assert!(equal_titles("p < 0.05: a review", "P < 0.05 \u{2014} A Review"));
+        assert!(!equal_titles("COVID-19 in adults", "COVID-19 in children"));
     }
 
     #[test]
