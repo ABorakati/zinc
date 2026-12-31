@@ -44,7 +44,7 @@ A plugin can only perform actions its granted permissions allow. Registering men
 | `library.trash`, `library.erase` | Medium, High | Move items to the trash; delete them permanently. |
 | `library.files.read` | Medium | Read attachment files. |
 | `library.files.write` | High | Rename attachment files, and change a title that is only the name of the file (files Zinc leaves alone, such as those in Zotero's own folder, keep their names). |
-| `reader.ui` | Low | Add buttons and menu entries to the PDF reader. |
+| `reader.ui` | Low | Add buttons and menu entries to the PDF reader, also to the popup over selected text. |
 | `mcp.expose` | Medium | Offer tools to AI agents, once you turn on a switch for it (see below). |
 | web addresses | Shown by name | Connect to the listed hosts, and only those. |
 
@@ -69,7 +69,7 @@ Some plugins let Zinc's reader open file types it cannot open on its own — for
 
 ## Language packs
 
-From the next version, you can also install UI translations as data-only `.znplugin` language packs through **Settings > Plugins** or **Plugin Manager**. A language pack contains only a manifest and a JSON catalogue—no WebAssembly code and no permissions—so Zinc rejects any language pack that includes a `.wasm` file or asks for permissions. Once installed, the language appears immediately under **Settings > Appearance > Language**. See [Languages](languages.md) and [Translating Zinc](../developer-guide/translating-zinc.md).
+You can also install UI translations as data-only `.znplugin` language packs through **Settings > Plugins** or **Plugin Manager**. A language pack contains only a manifest and a JSON catalogue—no WebAssembly code and no permissions—so Zinc rejects any language pack that includes a `.wasm` file or asks for permissions. Once installed, the language appears immediately under **Settings > Appearance > Language**. See [Languages](languages.md) and [Translating Zinc](../developer-guide/translating-zinc.md).
 
 ## Web extractors and optional Zotero translators
 

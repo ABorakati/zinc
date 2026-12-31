@@ -1,6 +1,6 @@
 # Languages
 
-From the next version, Zinc's menus, buttons, dialogs, settings, tooltips, status bar and screen-reader labels can be shown in other languages, including right-to-left languages.
+Zinc's menus, buttons, dialogs, settings, tooltips, status bar and screen-reader labels can be shown in other languages, including right-to-left languages.
 
 ## Change the language
 
@@ -32,6 +32,7 @@ Changing the interface language never changes your library data:
 - Item titles, authors, abstracts, notes, tags and collection names
 - PDF, EPUB and web-snapshot text
 - File names and folder paths
+- What [AI Chat](ai-chat.md) tells the assistant, which stays in English. The questions Zinc asks you in the chat are translated, but names and values in them stay as they are.
 - Formatted citations and bibliographies (set citation language under **Settings > Cite > Language**)
 
 ## Install a language pack

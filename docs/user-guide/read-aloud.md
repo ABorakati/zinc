@@ -1,6 +1,6 @@
 # Read Aloud
 
-Zinc can read a PDF to you, shading the sentence and marking the word (or line) as it goes. It is written for papers: mathematics and chemical formulas are spelled out, and running headers, page numbers, citation markers and the reference list are skipped.
+Zinc can read a PDF to you, shading the sentence and marking the word (or line) as it goes. It is written for papers: mathematics and chemical formulas are spelled out, and running headers, page numbers, citation markers and the reference list are skipped. Text that you cannot see on the page, such as white letters on white paper, is left out.
 
 Read Aloud works in both **PDF View** and **Reading View** of the [reader](reader.md), across desktop (macOS, Windows, and Linux) and **Zinc Web** (using your browser's built-in voices).
 

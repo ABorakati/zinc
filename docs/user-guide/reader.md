@@ -17,7 +17,7 @@ Click **Open PDF** on an item, or choose **Open** from its menu, to open the PDF
 | Page appearance | Tint the pages (see [Page appearance](#page-appearance)). |
 | View menu | Page layout, page commands and Print (see below). |
 | Print (`Ctrl+P`) | Print the document. |
-| **Find in document** | Search the text of every page, including ligatures and words hyphenated across line breaks. The matches drop down under the search box, each shown in its sentence with the match in bold; click one to go there. Step through them with the arrows, `Enter` and `Shift+Enter`, `Up` and `Down`, or `F3` and `Shift+F3`; the list button folds the list away. Closing Find (`Esc` or ×) takes its highlights off the pages, and opening it again brings the last search back. On a narrow window the search box drops down from the Find button. |
+| **Find in document** | Search the text of every page, including ligatures and words hyphenated across line breaks. In Arabic and Persian text, the two forms of the same letter match each other, and vowel signs are ignored. The matches drop down under the search box, each shown in its sentence with the match in bold; click one to go there. Step through them with the arrows, `Enter` and `Shift+Enter`, `Up` and `Down`, or `F3` and `Shift+F3`; the list button folds the list away. Closing Find (`Esc` or ×) takes its highlights off the pages, and opening it again brings the last search back. On a narrow window the search box drops down from the Find button. |
 | Annotation tools | Highlight, underline, note, ink and eraser (see below). |
 | **Read aloud** (`Ctrl+Shift+Space`) | Listen to the document in PDF view or Reading view, with live sentence and word/line highlighting (see [Read Aloud](./read-aloud.md)). |
 | **Reading view** | Switch to the reflowed view (see below). |
@@ -134,7 +134,7 @@ An annotation you delete from a PDF stays hidden on this computer. **Save to PDF
 
 ### Making annotations
 
-Select text to get a small popup with **Copy**, **Cite Quote** (copies or inserts the highlighted quotation paired with its formatted citation and page number), **Ask AI** (when [AI Chat](ai-chat.md) is turned on; adds the quote and its location to the message box without sending), a row of colour swatches, **Highlight**, **Underline**, and a comment button (a highlight with a comment box ready to type in). Or pick a tool in the toolbar first:
+Select text to get a small popup with **Copy**, **Cite Quote** (copies or inserts the highlighted quotation paired with its formatted citation and page number), **Ask AI** (when [AI Chat](ai-chat.md) is turned on; adds the quote and its location to the message box without sending), a row of colour swatches, **Highlight**, **Underline**, and a comment button (a highlight with a comment box ready to type in). [Plugins](plugins.md) that may work with the reader can add their own buttons here, for example to translate the selection or look it up. Or pick a tool in the toolbar first:
 
 | Tool | What it does |
 |---|---|
@@ -157,6 +157,10 @@ The **Annotations** tab lists every annotation with its page, the highlighted te
 The **Reading view** button reflows the PDF into a single column of text for comfortable reading, keeping figures and tables in place. The structure comes from analysing the PDF's layout, which takes a moment on first use (a progress message shows). Use the **PDF** button to go back to the pages.
 
 ![The reading view, with a table from the paper kept in place](../screenshots/reading-view-table.png)
+
+- **Tables:** many tables with a caption and ruled lines are shown with their rows and columns, but not all. Check numbers against the **PDF** view.
+- **Hidden text:** some files hold text that you cannot see, such as white letters on white paper. Reading view, [Read Aloud](read-aloud.md) and [AI Chat](ai-chat.md) leave it out. The text of scanned pages is kept.
+- **Long documents:** Reading view shows up to 2,000 pages. For a longer document it says which pages are missing.
 
 In the Reading view you can:
 
