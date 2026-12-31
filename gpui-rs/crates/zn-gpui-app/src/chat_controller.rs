@@ -52,7 +52,7 @@ use zn_chat_acp::{
 use zn_chat_broker::{
     ActiveChatSession, AttachmentKey, BROKER_SERVER_NAME, BrokerConfig, BrokerError, ChangeQueue,
     HostError, ItemKey, LibraryAccess, LibraryExecutor, LibraryId, LibraryTools, LinkedBaseDir,
-    PaperReading, PaperSessions, PlaceRequest, ReadingVoice, SpeechPlace,
+    Looked, PaperReading, PaperSessions, PlaceRequest, ReadingVoice, SpeechPlace,
     LoopbackTransportConfig, MappedPassageLines, PaperFigureProjection,
     PaperFigureSummaryProjection, PaperFindHitProjection, PaperFindProjection, PaperLineProjection,
     PaperReadProjection, PaperSectionProjection, PdfBackend, PdfInspectProjection, PdfOutlineEntry,
@@ -341,6 +341,17 @@ impl PdfBackend for ZincPdfBackend {
         })
     }
 
+    fn page_picture(
+        &self,
+        _target: &ResourceTarget,
+        resolved_path: &str,
+        page: u32,
+    ) -> Result<String, HostError> {
+        render_pdf_file_page_for_chat(Path::new(resolved_path), page, 144.0, 1000)
+            .map(|(_, _, data)| data)
+            .map_err(|e| HostError::Unavailable(e.to_string()))
+    }
+
     fn speech_place(
         &self,
         resolved_path: &str,
@@ -426,7 +437,7 @@ impl PdfBackend for ZincPdfBackend {
                 parent_item_key: parent_item_key.clone(),
                 total_lines: ov.total_lines as u32,
                 needs_ocr: ov.needs_ocr,
-                notice: ov.notice.map(str::to_owned),
+                notice: scan_notice(ov.needs_ocr, ov.notice),
                 sections,
                 figures,
                 abstract_lines,
@@ -472,7 +483,7 @@ impl PdfBackend for ZincPdfBackend {
             parent_item_key: parent_item_key.clone(),
             total_lines: ov.total_lines as u32,
             needs_ocr: ov.needs_ocr,
-            notice: ov.notice.map(str::to_owned),
+            notice: scan_notice(ov.needs_ocr, ov.notice),
             sections,
             figures,
             abstract_lines: Vec::new(),
@@ -530,7 +541,7 @@ impl PdfBackend for ZincPdfBackend {
             query: query.to_owned(),
             total_lines: ov.total_lines as u32,
             needs_ocr: ov.needs_ocr,
-            notice: ov.notice.map(str::to_owned),
+            notice: scan_notice(ov.needs_ocr, ov.notice),
             matches,
         })
     }
@@ -1355,6 +1366,52 @@ fn change_view(change: WaitingChange) -> PendingChangeView {
     }
 }
 
+/// "Looked at pages 1\u{2013}5, 8 of 30" and the paper's title.
+fn looked_line(paper: &Looked) -> String {
+    use zn_i18n::{Arg, MsgId, tp};
+    let pages: BTreeSet<u32> = paper.pages.iter().copied().collect();
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for page in pages {
+        match runs.last_mut() {
+            Some((_, last)) if *last + 1 == page => *last = page,
+            _ => runs.push((page, page)),
+        }
+    }
+    let one = matches!(runs[..], [(a, b)] if a == b);
+    let runs: Vec<String> = runs
+        .iter()
+        .map(|&(a, b)| match a == b {
+            true => a.to_string(),
+            false => format!("{a}\u{2013}{b}"),
+        })
+        .collect();
+    let shown = runs.join(", ");
+    let count = if one { 1 } else { 2 };
+    let mut args = vec![("pages", Arg::Text(&shown)), ("title", Arg::Text(&paper.title))];
+    let total = paper.total.to_string();
+    let id = match paper.total {
+        0 => MsgId::AppChatLookedAt,
+        _ => {
+            args.push(("total", Arg::Text(&total)));
+            MsgId::AppChatLookedAtOf
+        }
+    };
+    tp(id, count, &args)
+}
+
+/// What is said about a paper whose pages have no text, for the assistant.
+fn scan_notice(needs_ocr: bool, notice: Option<&str>) -> Option<String> {
+    let notice = notice.map(str::to_owned);
+    if !needs_ocr {
+        return notice;
+    }
+    let hint = "Look at the pages with look_at_pages instead of guessing what they say.";
+    Some(match notice {
+        Some(notice) => format!("{notice} {hint}"),
+        None => hint.to_owned(),
+    })
+}
+
 /// The id of the menu Zinc draws for an assistant that reports only session modes.
 const MODE_OPTION_ID: &str = "session/mode";
 
@@ -2038,6 +2095,7 @@ fn spawn_broker_thread(
                                 ReadTool::GetFigure,
                                 ReadTool::SearchLibrary,
                                 ReadTool::SearchPassages,
+                                ReadTool::LookAtPages,
                                 ReadTool::ReadAloud,
                             ]),
                             allowed_proposal_kinds,
@@ -2406,6 +2464,10 @@ pub struct ChatController {
     papers: Option<Arc<PaperSessions>>,
     /// What reading aloud costs now, as the app last said.
     reading_voice: ReadingVoice,
+    /// Counts the questions sent, to tell their notes apart.
+    question_seq: u64,
+    /// The last [`PaperSessions::version`] shown.
+    seen_looks: u64,
     /// The changes of this session that wait for the user.
     waiting: Vec<PendingChangeView>,
     applied_changes: u64,
@@ -2542,6 +2604,8 @@ impl ChatController {
             reading_voice: ReadingVoice::Missing(
                 "Zinc has no voice to read with.".to_owned(),
             ),
+            question_seq: 0,
+            seen_looks: 0,
             waiting: Vec::new(),
             applied_changes: 0,
             agent_takes_images: false,
@@ -2741,7 +2805,8 @@ impl ChatController {
         }
     }
 
-    /// Takes over what the assistant asked Zinc to do with papers.
+    /// Takes over what the assistant asked Zinc to do with papers, and shows the pages it
+    /// looked at.
     fn poll_papers(&mut self) {
         let (Some(papers), Some(scope)) = (&self.papers, &self.active_scope) else {
             return;
@@ -2751,9 +2816,35 @@ impl ChatController {
         if self.active_turn.is_none() {
             papers.end_question(session);
         }
+        let version = papers.version();
+        let looked = (version != self.seen_looks).then(|| papers.looked(session));
+        self.seen_looks = version;
         for reading in readings {
             self.pending_actions.push(HostAction::ReadPaper(reading));
         }
+        for (attachment, paper) in looked.into_iter().flatten() {
+            self.show_looked(&attachment, &paper);
+        }
+    }
+
+    /// The line "Looked at pages 1\u{2013}12 of 30", above the answer it belongs to.
+    fn show_looked(&mut self, attachment: &str, paper: &Looked) {
+        let id = format!("looked-{}-{attachment}", self.question_seq);
+        let text = looked_line(paper);
+        if let Some(note) = self.messages.iter_mut().find(|m| m.id == id) {
+            note.markdown = text;
+        } else {
+            let note = ChatMessageSpec::new(id, ChatRole::Note, "Zinc", text);
+            let answer = self
+                .active_turn
+                .as_ref()
+                .and_then(|turn| turn.streaming_message_id.as_deref());
+            match answer.and_then(|answer| self.messages.iter().position(|m| m.id == answer)) {
+                Some(at) => self.messages.insert(at, note),
+                None => self.messages.push(note),
+            }
+        }
+        self.dirty = true;
     }
 
     /// What reading aloud would cost now.
@@ -3724,7 +3815,9 @@ impl ChatController {
             encode_base64,
         );
         if let (Some(papers), Some(scope)) = (&self.papers, &self.active_scope) {
+            self.question_seq += 1;
             papers.begin_question(&scope.session_id, self.reading_voice.clone());
+            papers.set_pictures(&scope.session_id, self.agent_takes_images);
         }
         let sent = worker.prompt_parts(parts);
         if !unreadable.is_empty() {
@@ -4493,6 +4586,12 @@ impl ChatController {
 
     fn apply_worker_event(&mut self, ev: SessionEvent) {
         match ev {
+            SessionEvent::Usage { used, size } => {
+                if let (Some(papers), Some(scope)) = (&self.papers, &self.active_scope) {
+                    let room = (size > 0).then(|| size.saturating_sub(used));
+                    papers.set_room(&scope.session_id, room);
+                }
+            }
             SessionEvent::Initialized { capabilities, .. } => {
                 self.agent_takes_images = capabilities.prompt_capabilities.image;
                 if let Some(id) = self.selected_agent_id.clone()
@@ -5876,6 +5975,8 @@ mod tests {
         let mut ctrl = make_ctrl(true, seed_db_with_pdf(Some(&pdf)), &ws);
         connect_and_ack(&mut ctrl);
         ctrl.set_reading_voice(ReadingVoice::Free);
+        // The fixture announces no pictures; say it takes them.
+        ctrl.agent_takes_images = true;
         // A question the assistant does not finish: it waits for a permission.
         let asks = serde_json::json!([{
             "jsonrpc": "2.0", "id": 900, "method": "session/request_permission",
@@ -5907,6 +6008,20 @@ mod tests {
         assert_eq!(reading.attachment_key, "PDFA1234");
         assert_eq!(reading.item_key, "ABCD1234");
         assert_eq!(reading.place.start.0, 0);
+
+        let seen = call_tool(
+            "look_at_pages",
+            serde_json::json!({ "key": "ABCD1234", "first": 1, "last": 2 }),
+        );
+        assert_eq!(seen.iter().filter(|c| c["type"] == "image").count(), 2, "{seen:?}");
+        ctrl.poll();
+        let note = ctrl
+            .messages
+            .iter()
+            .find(|m| m.role == ChatRole::Note && m.markdown.starts_with("Looked at"))
+            .expect("a line about the pages");
+        assert!(note.markdown.starts_with("Looked at pages 1\u{2013}2 of "), "{}", note.markdown);
+        assert!(note.markdown.ends_with(": Alpha Paper"), "{}", note.markdown);
     }
 
     /// A conversation with the fixture when it offers options (`ZN_TEST_CONFIG`), with what the

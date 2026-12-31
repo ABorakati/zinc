@@ -4695,6 +4695,8 @@
     "app.chat.answer.no_voice": "No voice yet. Set one up in Settings › Read Aloud.",
     "app.chat.answer.no_system_voice": "This computer has no system voice.",
     "app.chat.answer.server_no_voice": "Your server has no voice yet. Add one in Settings › Read Aloud.",
-    "app.chat.answer.nothing": "There is nothing to read in this answer."
+    "app.chat.answer.nothing": "There is nothing to read in this answer.",
+    "app.chat.looked_at": {"one": "Looked at page {pages}: {title}", "other": "Looked at pages {pages}: {title}"},
+    "app.chat.looked_at_of": {"one": "Looked at page {pages} of {total}: {title}", "other": "Looked at pages {pages} of {total}: {title}"}
   }
 }

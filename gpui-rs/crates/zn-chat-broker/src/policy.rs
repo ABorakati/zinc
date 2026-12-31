@@ -55,6 +55,8 @@ pub enum ReadTool {
     FindInPaper,
     GetFigure,
     SearchPassages,
+    /// Several pages of a PDF as pictures ([`crate::paper_tools`]).
+    LookAtPages,
     /// Read a paper aloud to the user ([`crate::paper_tools`]).
     ReadAloud,
 }
@@ -73,6 +75,7 @@ impl ReadTool {
             Self::FindInPaper => "find_in_paper",
             Self::GetFigure => "get_figure",
             Self::SearchPassages => "search_passages",
+            Self::LookAtPages => "look_at_pages",
             Self::ReadAloud => "read_aloud",
         }
     }
@@ -212,6 +215,20 @@ impl ReadTool {
                         }
                     },
                     "required": ["query"]
+                }),
+            ),
+            Self::LookAtPages => (
+                "Look at pages as pictures",
+                "See pages of an in-scope PDF as pictures: use it for scanned pages with no text, and for layout, figures or formulas the text does not give. Never guess what such a page says. Give the whole range you need in first and last: Zinc returns five pages per call. Looking at many pages costs the user much more than reading text, so Zinc asks them first; read the text where it is enough.",
+                json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "key": key_prop,
+                        "first": { "type": "integer", "minimum": 1, "maximum": MAX_PDF_PAGE },
+                        "last": { "type": "integer", "minimum": 1, "maximum": MAX_PDF_PAGE }
+                    },
+                    "required": ["key"]
                 }),
             ),
             Self::ReadAloud => (
@@ -434,6 +451,7 @@ pub fn parse_tool_name(name: &str) -> Result<ToolId, BrokerError> {
         "pdf_render_page" => Ok(ToolId::Read(ReadTool::PdfRenderPage)),
         "search_library" => Ok(ToolId::Read(ReadTool::SearchLibrary)),
         "read_paper" => Ok(ToolId::Read(ReadTool::ReadPaper)),
+        "look_at_pages" => Ok(ToolId::Read(ReadTool::LookAtPages)),
         "read_aloud" => Ok(ToolId::Read(ReadTool::ReadAloud)),
         "find_in_paper" => Ok(ToolId::Read(ReadTool::FindInPaper)),
         "get_figure" => Ok(ToolId::Read(ReadTool::GetFigure)),
@@ -579,6 +597,12 @@ pub(crate) enum ParsedReadCall {
         key: String,
         label: String,
     },
+    LookAtPages {
+        key: String,
+        first: u32,
+        /// `None` for one call's worth.
+        last: Option<u32>,
+    },
     ReadAloud {
         key: String,
         at: PlaceRequest,
@@ -622,6 +646,16 @@ pub(crate) fn parse_read_call(
         }
     };
     match tool {
+        ReadTool::LookAtPages => {
+            ensure_only_keys(obj, &["key", "first", "last"])?;
+            let key = require_key(obj)?;
+            let first = page_number("first", MAX_PDF_PAGE)?.unwrap_or(1);
+            let last = page_number("last", MAX_PDF_PAGE)?;
+            if last.is_some_and(|last| last < first) {
+                return Err(BrokerError::InvalidArgument("last must not be before first"));
+            }
+            Ok(ParsedReadCall::LookAtPages { key, first, last })
+        }
         ReadTool::ReadAloud => {
             ensure_only_keys(
                 obj,

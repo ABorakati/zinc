@@ -5132,6 +5132,8 @@
     "app.chat.answer.no_voice": "لا يوجد صوت بعد. أعِدّ صوتًا في الإعدادات › القراءة بصوت عالٍ.",
     "app.chat.answer.no_system_voice": "لا يوجد صوت نظام على هذا الحاسوب.",
     "app.chat.answer.server_no_voice": "لا يوجد صوت على خادمك بعد. أضف صوتًا في الإعدادات › القراءة بصوت عالٍ.",
-    "app.chat.answer.nothing": "لا يوجد ما يُقرأ في هذه الإجابة."
+    "app.chat.answer.nothing": "لا يوجد ما يُقرأ في هذه الإجابة.",
+    "app.chat.looked_at": {"zero": "اطّلع على الصفحات {pages}: {title}", "one": "اطّلع على الصفحة {pages}: {title}", "two": "اطّلع على الصفحتين {pages}: {title}", "few": "اطّلع على الصفحات {pages}: {title}", "many": "اطّلع على الصفحات {pages}: {title}", "other": "اطّلع على الصفحات {pages}: {title}"},
+    "app.chat.looked_at_of": {"zero": "اطّلع على الصفحات {pages} من {total}: {title}", "one": "اطّلع على الصفحة {pages} من {total}: {title}", "two": "اطّلع على الصفحتين {pages} من {total}: {title}", "few": "اطّلع على الصفحات {pages} من {total}: {title}", "many": "اطّلع على الصفحات {pages} من {total}: {title}", "other": "اطّلع على الصفحات {pages} من {total}: {title}"}
   }
 }

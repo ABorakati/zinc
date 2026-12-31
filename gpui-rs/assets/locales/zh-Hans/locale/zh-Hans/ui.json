@@ -4449,6 +4449,8 @@
     "app.chat.answer.no_voice": "尚无语音。请在“设置 › 朗读”中设置。",
     "app.chat.answer.no_system_voice": "此计算机没有系统语音。",
     "app.chat.answer.server_no_voice": "您的服务器尚无语音。请在“设置 › 朗读”中添加。",
-    "app.chat.answer.nothing": "此回答中没有可朗读的内容。"
+    "app.chat.answer.nothing": "此回答中没有可朗读的内容。",
+    "app.chat.looked_at": "已查看第 {pages} 页：{title}",
+    "app.chat.looked_at_of": "已查看第 {pages} 页（共 {total} 页）：{title}"
   }
 }

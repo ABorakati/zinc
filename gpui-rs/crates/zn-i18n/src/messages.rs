@@ -4653,6 +4653,8 @@ define_messages! {
     AppChatNoSystemVoice => { key: "app.chat.answer.no_system_voice", en: "This computer has no system voice." },
     AppChatServerNoVoice => { key: "app.chat.answer.server_no_voice", en: "Your server has no voice yet. Add one in Settings › Read Aloud." },
     AppChatNothingToRead => { key: "app.chat.answer.nothing", en: "There is nothing to read in this answer." },
+    AppChatLookedAt => { key: "app.chat.looked_at", en: "Looked at page {pages}: {title}", en_other: "Looked at pages {pages}: {title}", args: ["pages", "title"] },
+    AppChatLookedAtOf => { key: "app.chat.looked_at_of", en: "Looked at page {pages} of {total}: {title}", en_other: "Looked at pages {pages} of {total}: {title}", args: ["pages", "total", "title"] },
 }
 
 /// Lookup a [`MsgId`] from its JSON string key (used only when compiling a language pack,

@@ -26,7 +26,7 @@ use crate::host::{
 use crate::library_tools::{
     self, ChangeQueue, DEFAULT_APPROVAL_WAIT, LibraryTools, WAIT_TOOL, text_result,
 };
-use crate::paper_tools::{Looking, PaperSessions};
+use crate::paper_tools::{self, Looking, PAGES_PER_CALL, PaperSessions, Pictures};
 use crate::policy::{
     ParsedProposalCall, ParsedReadCall, ReadTool, ToolId, list_tools_for_scope,
     parse_proposal_call, parse_read_call, parse_tool_name,
@@ -34,7 +34,7 @@ use crate::policy::{
 use crate::proposal::{
     ImmutableProposal, ProposalDigest, ProposalId, ProposalSnapshot, ProposalStatus,
 };
-use crate::sanitize::{project_read_output, untrusted_meta};
+use crate::sanitize::{ProjectedToolOutput, project_read_output, untrusted_meta};
 use crate::scope::{LibraryAccess, ResourceTarget, ResourceVersion, SessionScope};
 use crate::token::{HostAuthority, SessionId, SessionToken, constant_time_eq, random_hex};
 
@@ -76,6 +76,25 @@ impl Default for BrokerConfig {
             approval_wait: DEFAULT_APPROVAL_WAIT,
         }
     }
+}
+
+/// The MCP answer for a projected read: its text, and its picture if it has one.
+fn tool_result(projected: ProjectedToolOutput, library: u64) -> Result<Value, BrokerError> {
+    let text = serde_json::to_string_pretty(&projected.structured_content)
+        .map_err(|_| BrokerError::HostFailed("failed to encode projected result".to_owned()))?;
+    let mut content = vec![json!({ "type": "text", "text": text })];
+    if let Some((mime_type, data_base64)) = projected.image {
+        content.push(json!({
+            "type": "image",
+            "mimeType": mime_type,
+            "data": data_base64,
+        }));
+    }
+    Ok(json!({
+        "content": content,
+        "structuredContent": projected.structured_content,
+        "_meta": untrusted_meta(library),
+    }))
 }
 
 /// Lifecycle state of a broker session.
@@ -1058,7 +1077,9 @@ impl ChatBroker {
                     self.verify_still_active(&session_id, now_ms)?;
                     return Ok(result);
                 }
+                // Zinc's own page pictures, which are counted, stand for the MCP server's.
                 if scope.is_whole_library()
+                    && name != ReadTool::PdfRenderPage.as_str()
                     && let Some(result) = self.call_library_tool(&session_id, &scope, name, &args)?
                 {
                     self.verify_still_active(&session_id, now_ms)?;
@@ -1105,7 +1126,9 @@ impl ChatBroker {
     fn list_tools(&self, scope: &SessionScope) -> Vec<Value> {
         let mut own = list_tools_for_scope(scope);
         // These can ask the user, and then the assistant has to ask for the answer.
-        let asks_itself = scope.is_read_tool_allowed(ReadTool::ReadAloud);
+        let asks_itself = [ReadTool::LookAtPages, ReadTool::ReadAloud]
+            .iter()
+            .any(|tool| scope.is_read_tool_allowed(*tool));
         let defs = scope
             .is_whole_library()
             .then(|| self.fetch_library_defs())
@@ -1122,12 +1145,20 @@ impl ChatBroker {
             .filter(|own| {
                 let name = library_tools::def_name(own);
                 !name.is_some_and(|n| n.starts_with("propose_"))
-                    && !defs.iter().any(|d| library_tools::def_name(d) == name)
+                    && (name == Some(ReadTool::PdfRenderPage.as_str())
+                        || !defs.iter().any(|d| library_tools::def_name(d) == name))
             })
             .collect();
+        let replaced = tools
+            .iter()
+            .any(|t| library_tools::def_name(t) == Some(ReadTool::PdfRenderPage.as_str()));
         tools.extend(
             defs.iter()
                 .filter(|def| asks || library_tools::can_read(def))
+                .filter(|def| {
+                    !replaced
+                        || library_tools::def_name(def) != Some(ReadTool::PdfRenderPage.as_str())
+                })
                 .cloned(),
         );
         if asks || asks_itself {
@@ -1164,9 +1195,12 @@ impl ChatBroker {
             return Ok(None);
         };
         if !library_tools::needs_approval(&def, args) {
-            let result = tools
+            let mut result = tools
                 .call(name, args)
                 .unwrap_or_else(|e| text_result(&library_tools::host_message(&e), true));
+            if scope.is_read_tool_allowed(ReadTool::LookAtPages) {
+                paper_tools::note_missing_text(name, &mut result);
+            }
             return Ok(Some(result));
         }
         if scope.library_access != LibraryAccess::AskBeforeChanges {
@@ -1279,6 +1313,9 @@ impl ChatBroker {
     ) -> Result<Value, BrokerError> {
         let parsed = parse_read_call(tool, args, scope, forbidden_secrets)?;
         let req = match parsed {
+            ParsedReadCall::LookAtPages { key, first, last } => {
+                return self.look_at_pages(session_id, scope, key, first, last, now_ms);
+            }
             ParsedReadCall::ReadAloud { key, at } => {
                 return self.read_aloud(session_id, scope, key, &at, now_ms);
             }
@@ -1311,7 +1348,8 @@ impl ChatBroker {
                         target: self.resolve_pdf_in_scope(scope, key)?,
                         page: page.ok_or(BrokerError::InvalidArgument("missing page"))?,
                     },
-                    ReadTool::ReadAloud
+                    ReadTool::LookAtPages
+                    | ReadTool::ReadAloud
                     | ReadTool::SearchLibrary
                     | ReadTool::ReadPaper
                     | ReadTool::FindInPaper
@@ -1374,6 +1412,30 @@ impl ChatBroker {
             }
         };
 
+        if let ScopedReadRequest::PdfRenderPage { target, page } = &req {
+            // One page is counted like the pages of `look_at_pages`.
+            let (port, scope_now, req_now) =
+                (Arc::clone(&self.read_port), scope.clone(), req.clone());
+            let secrets = forbidden_secrets.to_vec();
+            let picture: Pictures = Box::new(move || {
+                port.execute_read(&req_now)
+                    .map_err(|e| e.into_broker_error())
+                    .and_then(|out| project_read_output(&req_now, out, &scope_now, &secrets))
+                    .and_then(|projected| tool_result(projected, scope_now.library_id.get()))
+            });
+            let result = self.looking(session_id, scope).show(
+                target,
+                *page,
+                *page,
+                1,
+                0,
+                self.config.approval_wait,
+                picture,
+            )?;
+            self.verify_still_active(session_id, now_ms)?;
+            return Ok(result);
+        }
+
         let output = match &req {
             ScopedReadRequest::SearchLibrary { .. }
             | ScopedReadRequest::SearchPassages { .. }
@@ -1408,36 +1470,58 @@ impl ChatBroker {
                 .map_err(|e| e.into_broker_error())?,
         };
 
-        let projected = project_read_output(&req, output, scope, forbidden_secrets)?;
+        let mut projected = project_read_output(&req, output, scope, forbidden_secrets)?;
+        if !self.papers.pictures(session_id) {
+            projected.image = None;
+        }
 
         // Guard against revocation racing with a slow host read.
         self.verify_still_active(session_id, now_ms)?;
 
-        let text = serde_json::to_string_pretty(&projected.structured_content)
-            .map_err(|_| BrokerError::HostFailed("failed to encode projected result".to_owned()))?;
-        let mut content = vec![json!({ "type": "text", "text": text })];
-        if let Some((mime_type, data_base64)) = projected.image {
-            content.push(json!({
-                "type": "image",
-                "mimeType": mime_type,
-                "data": data_base64,
-            }));
-        }
-
-        Ok(json!({
-            "content": content,
-            "structuredContent": projected.structured_content,
-            "_meta": untrusted_meta(scope.library_id.get()),
-        }))
+        tool_result(projected, scope.library_id.get())
     }
 
-    fn looking(&self, session_id: &SessionId) -> Looking {
+    fn looking(&self, session_id: &SessionId, scope: &SessionScope) -> Looking {
         Looking {
             read_port: Arc::clone(&self.read_port),
             changes: Arc::clone(&self.changes),
             papers: Arc::clone(&self.papers),
             session: session_id.clone(),
+            library_id: scope.library_id,
         }
+    }
+
+    fn look_at_pages(
+        &self,
+        session_id: &SessionId,
+        scope: &SessionScope,
+        key: String,
+        first: u32,
+        last: Option<u32>,
+        now_ms: u64,
+    ) -> Result<Value, BrokerError> {
+        let target = self.resolve_pdf_in_scope(scope, key)?;
+        let looking = self.looking(session_id, scope);
+        let total = looking
+            .pages_of(&target)
+            .map_err(|e| e.into_broker_error())?;
+        if first > total {
+            return Ok(text_result(&format!("The PDF has {total} pages."), true));
+        }
+        let last = last.unwrap_or(first + PAGES_PER_CALL - 1).min(total);
+        let batch = PAGES_PER_CALL.min(last - first + 1);
+        let pictures = looking.page_pictures(&target, first, last, batch, total);
+        let result = looking.show(
+            &target,
+            first,
+            last,
+            batch,
+            total,
+            self.config.approval_wait,
+            pictures,
+        )?;
+        self.verify_still_active(session_id, now_ms)?;
+        Ok(result)
     }
 
     fn read_aloud(
@@ -1449,7 +1533,7 @@ impl ChatBroker {
         now_ms: u64,
     ) -> Result<Value, BrokerError> {
         let target = self.resolve_pdf_in_scope(scope, key)?;
-        let result = self.looking(session_id).read_aloud(
+        let result = self.looking(session_id, scope).read_aloud(
             &target,
             at,
             self.config.approval_wait,

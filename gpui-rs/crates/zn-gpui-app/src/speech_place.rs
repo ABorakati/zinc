@@ -4,8 +4,8 @@
 use zn_chat_broker::{PlaceRequest, SpeechPlace};
 use zn_ui_reader::{PaperMarkdown, PaperSectionEntry, PaperWordRef};
 
-const NO_TEXT: &str = "This PDF has no text Zinc can read aloud: it may be a scan. Tell the user \
-    that Zinc can recognise the text of scans in Settings.";
+const NO_TEXT: &str = "This PDF has no text Zinc can read aloud: it may be a scan. Look at its \
+    pages with look_at_pages, or tell the user that Settings can recognise the text of scans.";
 
 /// The place for `at`, or why there is none, for the assistant.
 pub(crate) fn find(pm: &PaperMarkdown, at: &PlaceRequest) -> Result<SpeechPlace, String> {

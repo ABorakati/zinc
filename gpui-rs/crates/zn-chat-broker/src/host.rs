@@ -625,6 +625,16 @@ pub trait HostReadPort: Send + Sync {
         Ok(HashMap::new())
     }
 
+    /// The number of pages of an already-authorized PDF.
+    fn paper_pages(&self, _target: &ResourceTarget) -> Result<u32, HostError> {
+        Err(HostError::Unavailable("The number of pages is not known.".to_owned()))
+    }
+
+    /// A page of an already-authorized PDF as a base64 PNG, about 1000 pixels wide.
+    fn page_picture(&self, _target: &ResourceTarget, _page: u32) -> Result<String, HostError> {
+        Err(HostError::Unavailable("Zinc cannot draw pages here.".to_owned()))
+    }
+
     /// Where Read Aloud starts and stops for `at` in an already-authorized PDF.
     fn speech_place(
         &self,

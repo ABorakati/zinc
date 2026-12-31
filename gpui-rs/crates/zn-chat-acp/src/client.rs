@@ -622,6 +622,10 @@ pub(crate) fn map_session_update(update: SessionUpdate) -> SessionEvent {
             status: tu.fields.status.map(|s| format!("{s:?}")),
         },
         SessionUpdate::Plan(_) => SessionEvent::PlanUpdated,
+        SessionUpdate::UsageUpdate(usage) => SessionEvent::Usage {
+            used: usage.used,
+            size: usage.size,
+        },
         SessionUpdate::CurrentModeUpdate(m) => SessionEvent::ModeUpdated {
             current_mode_id: m.current_mode_id.0.to_string(),
         },

@@ -612,6 +612,11 @@ pub enum SessionEvent {
         config_id: Option<String>,
         value: SessionConfigValue,
     },
+    /// How much of the assistant's context window is in use, when it says.
+    Usage {
+        used: u64,
+        size: u64,
+    },
     OtherUpdate,
     /// Emitted when the agent requests permission for a tool call.
     ///

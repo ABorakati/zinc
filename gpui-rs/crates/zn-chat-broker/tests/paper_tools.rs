@@ -1,4 +1,4 @@
-//! `read_aloud`: what it queues, and when it asks the user first.
+//! `look_at_pages` and `read_aloud`: what they show and queue, and when they ask the user first.
 //! In-memory mocks only.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,6 +12,8 @@ use zn_chat_broker::{
     ReadingVoice, ResolvedResource, ResourceLookup, ResourceTarget, ResourceVersion,
     ScopedReadRequest, SessionHandle, SessionScope, SpeechPlace,
 };
+
+const PAGES: u32 = 100;
 
 #[derive(Debug)]
 struct Host;
@@ -31,6 +33,14 @@ impl HostReadPort for Host {
 
     fn names(&self, _: Vec<String>) -> Result<std::collections::HashMap<String, String>, HostError> {
         Ok([("ATT00001".to_owned(), "A Long Report".to_owned())].into())
+    }
+
+    fn paper_pages(&self, _: &ResourceTarget) -> Result<u32, HostError> {
+        Ok(PAGES)
+    }
+
+    fn page_picture(&self, _: &ResourceTarget, page: u32) -> Result<String, HostError> {
+        Ok(format!("picture-{page}"))
     }
 
     fn speech_place(
@@ -93,7 +103,11 @@ impl Chat {
             allowed_notes: BTreeSet::new(),
             allowed_attachments: BTreeSet::from([AttachmentKey::new("ATT00001").unwrap()]),
             attachment_parents: BTreeMap::new(),
-            allowed_read_tools: BTreeSet::from([ReadTool::ReadAloud]),
+            allowed_read_tools: BTreeSet::from([
+                ReadTool::PdfRenderPage,
+                ReadTool::LookAtPages,
+                ReadTool::ReadAloud,
+            ]),
             allowed_proposal_kinds: BTreeSet::new(),
             allow_library_scoped_search: false,
             library_access: Default::default(),
@@ -164,6 +178,70 @@ impl Chat {
     fn waiting(&self) -> usize {
         self.broker.changes().waiting(&self.session.session_id).len()
     }
+}
+
+fn pictures(content: &[Value]) -> Vec<&str> {
+    content
+        .iter()
+        .filter(|c| c["type"] == "image")
+        .map(|c| c["data"].as_str().unwrap())
+        .collect()
+}
+
+fn pages(first: u32, last: u32) -> Value {
+    json!({ "key": "ATT00001", "first": first, "last": last })
+}
+
+#[test]
+fn a_few_pages_are_shown_at_once_five_at_a_time() {
+    let chat = Chat::new();
+    let content = chat.call("look_at_pages", pages(1, 12));
+    assert_eq!(pictures(&content).len(), 5);
+    assert!(content[0]["text"].as_str().unwrap().contains("first=6 and last=12"));
+    assert_eq!(chat.waiting(), 0);
+    let looked = chat.broker.papers().looked(&chat.session.session_id);
+    assert_eq!(looked[0].1.pages, vec![1, 2, 3, 4, 5]);
+    assert_eq!((looked[0].1.total, looked[0].1.title.as_str()), (PAGES, "A Long Report"));
+
+    chat.broker
+        .papers()
+        .set_pictures(&chat.session.session_id, false);
+    let refused = chat.call("look_at_pages", pages(6, 6));
+    assert!(pictures(&refused).is_empty());
+    assert!(refused[0]["text"].as_str().unwrap().contains("cannot be given pictures"));
+}
+
+#[test]
+fn more_than_fifteen_pages_ask_first_and_again_after_sixty() {
+    let chat = Chat::new();
+    let first = chat.text("look_at_pages", pages(1, 100));
+    assert!(first.contains("has not answered"), "{first}");
+    let (details, content) = chat.answer(true);
+    assert_eq!(details["Pages"], "1\u{2013}100 of 100");
+    assert!(details["Cost"].contains("180,000 tokens"), "{details:?}");
+    assert_eq!(pictures(&content).len(), 5);
+
+    // The allowed range goes on without a card, up to sixty pages.
+    for start in (6..=56).step_by(5) {
+        assert_eq!(pictures(&chat.call("look_at_pages", pages(start, 100))).len(), 5);
+    }
+    assert_eq!(chat.waiting(), 0);
+    chat.broker
+        .papers()
+        .set_room(&chat.session.session_id, Some(20_000));
+    let at_sixty = chat.text("look_at_pages", pages(61, 100));
+    assert!(at_sixty.contains("has not answered"), "{at_sixty}");
+    let (details, content) = chat.answer(false);
+    assert_eq!(details["Looked at so far"], "60 pages");
+    assert!(details["Too much?"].contains("20,000"), "{details:?}");
+    assert!(content[0]["text"].as_str().unwrap().contains("60 pages you saw"));
+    // Refused once: the assistant is not sent back to the user for it.
+    assert!(chat.text("look_at_pages", pages(66, 100)).contains("did not allow"));
+    assert_eq!(chat.waiting(), 0);
+
+    // The next question starts over, and the allowance does not carry over.
+    chat.ask_again(ReadingVoice::Free);
+    assert!(chat.text("look_at_pages", pages(1, 16)).contains("has not answered"));
 }
 
 #[test]

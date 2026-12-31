@@ -296,6 +296,17 @@ pub trait PdfBackend: Send + Sync {
         mode: Option<&str>,
     ) -> Result<PdfInspectProjection, HostError>;
 
+    /// A 1-based page as a base64 PNG, about 1000 pixels wide.
+    fn page_picture(
+        &self,
+        target: &ResourceTarget,
+        resolved_path: &str,
+        page: u32,
+    ) -> Result<String, HostError> {
+        self.render_page(target, resolved_path, page)
+            .map(|p| p.data_base64)
+    }
+
     /// Where Read Aloud starts and stops for `at`.
     fn speech_place(
         &self,
@@ -543,6 +554,18 @@ impl HostReadPort for ZincHostAdapter {
                 .filter_map(|r| AttachmentKey::new(r.get_str("key")?).ok())
                 .collect())
         })
+    }
+
+    fn paper_pages(&self, target: &ResourceTarget) -> Result<u32, HostError> {
+        let (pdf, path) = self.resolve_attachment_pdf_path(target, "look_at_pages")?;
+        Ok(pdf
+            .inspect_pdf(target, &path, None, Some("info"))?
+            .page_count)
+    }
+
+    fn page_picture(&self, target: &ResourceTarget, page: u32) -> Result<String, HostError> {
+        let (pdf, path) = self.resolve_attachment_pdf_path(target, "look_at_pages")?;
+        pdf.page_picture(target, &path, page)
     }
 
     fn speech_place(
