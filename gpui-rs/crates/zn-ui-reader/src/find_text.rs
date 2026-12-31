@@ -11,6 +11,7 @@
 use std::ops::Range;
 
 use crate::pdf_engine::{NormalizedRect, SearchMatch, TextWord};
+use crate::rtl;
 
 /// Most matches one search keeps: past this the counter shows "2000+".
 pub const MAX_FIND_MATCHES: usize = 2000;
@@ -22,12 +23,17 @@ const WORDS_AFTER: usize = 18;
 /// Longest context, in bytes; longer runs (broken text layers) are cut around the match.
 const MAX_CONTEXT_BYTES: usize = 360;
 
-/// Expand Latin presentation ligatures (`ﬀ–ﬆ`), drop soft hyphens (`\u{00AD}`) and combining
+/// Expand Latin presentation ligatures (`ﬀ–ﬆ`), drop Arabic and Hebrew vowel signs, the letter
+/// stretcher `ـ` and invisible joiners, write the Persian and Arabic forms of kaf and yeh alike,
+/// drop soft hyphens (`\u{00AD}`) and combining
 /// dot-above (`\u{0307}` after Turkish `İ`), and fold Turkish/Greek variants (`İ`/`ı` -> `i`,
 /// `ς`/`Σ` -> `σ`) into `out`.
 fn push_folded_char(c: char, out: &mut String) {
     match c {
-        '\u{00AD}' | '\u{0307}' => {}
+        '\u{00AD}' | '\u{0307}' | '\u{0640}' | '\u{200C}'..='\u{200F}' => {}
+        c if rtl::is_mark(c) => {}
+        'ك' => out.push('ک'),
+        'ي' | 'ى' => out.push('ی'),
         '\u{FB00}' => out.push_str("ff"),
         '\u{FB01}' => out.push_str("fi"),
         '\u{FB02}' => out.push_str("fl"),
@@ -451,7 +457,9 @@ impl PageFindText {
             };
             let f0 = (c0 / total).clamp(0.0, 1.0);
             let f1 = (c1 / total).clamp(f0, 1.0);
-            let x = (w.x + w.w * f0).clamp(0.0, 1.0);
+            // The first letter of a word from right to left stands at its right end.
+            let from_left = if rtl::has_rtl(word) { 1.0 - f1 } else { f0 };
+            let x = (w.x + w.w * from_left).clamp(0.0, 1.0);
             let width = (w.w * (f1 - f0)).max(0.004).min(1.0 - x);
             let y = w.y.clamp(0.0, 1.0);
             let h = w.h.max(0.008).min(1.0 - y);
@@ -572,7 +580,7 @@ fn ends_sentence(word: &str) -> bool {
         return false;
     };
     match last {
-        '?' | '!' => true,
+        '?' | '!' | '؟' | '۔' => true,
         '.' => {
             let stem = core.trim_end_matches('.');
             if stem.is_empty() || stem.contains('.') {

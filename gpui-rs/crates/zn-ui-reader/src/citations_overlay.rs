@@ -685,6 +685,8 @@ fn split_line_into_segments<'a>(line_words: &[&'a TextWord]) -> Vec<LineSegment<
 }
 
 fn build_segment<'a>(words: &[&'a TextWord]) -> LineSegment<'a> {
+    let mut words = words.to_vec();
+    crate::rtl::words_in_logical_order(&mut words, false, |w| *w);
     let mut text = String::new();
     let mut spans = Vec::with_capacity(words.len());
     for (idx, w) in words.iter().enumerate() {
@@ -702,7 +704,7 @@ fn build_segment<'a>(words: &[&'a TextWord]) -> LineSegment<'a> {
         });
     }
     LineSegment {
-        words: words.to_vec(),
+        words,
         text,
         spans,
     }

@@ -19,6 +19,7 @@ pub mod reading_slice;
 pub mod reading_view;
 pub mod references_engine;
 pub mod right_panel;
+mod rtl;
 mod scrollbar;
 pub mod session_and_ops;
 mod sidebar;

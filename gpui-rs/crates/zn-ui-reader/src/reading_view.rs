@@ -21,6 +21,7 @@ use crate::citations_overlay::{
 use crate::pdf_engine::{
     NormalizedRect, PageAppearance, PdfDocumentData, ReaderAnnotation, TextWord,
 };
+use crate::rtl;
 use crate::reading_selection::{
     ReadingBlockRegistry, ReadingSelection, ReadingTextBlock, merge_selection_highlight,
     register_block, snap_to_char_boundary,
@@ -2109,8 +2110,9 @@ fn segment_row_into_cells(words: &[(usize, &TextWord)], row_h: f32) -> Vec<Table
     // Normal inter-word space is ~0.25-0.45em; tabular column gaps exceed ~1.5x line height.
     let col_gap_threshold = (row_h * 1.55).max(0.024);
     let mut cells: Vec<TableCellSpan> = Vec::new();
+    let mut starts: Vec<usize> = Vec::new();
 
-    for &(_, w) in words {
+    for (i, &(_, w)) in words.iter().enumerate() {
         let tok = w.text.trim();
         if tok.is_empty() {
             continue;
@@ -2124,11 +2126,20 @@ fn segment_row_into_cells(words: &[(usize, &TextWord)], row_h: f32) -> Vec<Table
                 continue;
             }
         }
+        starts.push(i);
         cells.push(TableCellSpan {
             x_start: w.x,
             x_end: w.x + w.w,
             text: tok.to_owned(),
         });
+    }
+    for (k, cell) in cells.iter_mut().enumerate() {
+        if rtl::has_rtl(&cell.text) {
+            let end = starts.get(k + 1).copied().unwrap_or(words.len());
+            let mut own: Vec<&TextWord> = words[starts[k]..end].iter().map(|(_, w)| *w).collect();
+            rtl::words_in_logical_order(&mut own, false, |w| *w);
+            cell.text = own.iter().map(|w| w.text.trim()).collect::<Vec<_>>().join(" ");
+        }
     }
     cells
 }
@@ -2908,8 +2919,9 @@ fn words_subset_to_flow_lines(
     }
     let rows = group_word_refs_into_visual_rows(words);
     let mut lines = Vec::with_capacity(rows.len());
+    let rtl = rtl::mostly_rtl(words.iter().map(|(_, w)| w.text.as_str()));
 
-    for (idx, row) in rows.into_iter().enumerate() {
+    for (idx, mut row) in rows.into_iter().enumerate() {
         let x_start = row.words.first().map_or(0.0, |(_, w)| w.x);
         let x_end = row
             .words
@@ -2917,6 +2929,7 @@ fn words_subset_to_flow_lines(
             .map(|(_, w)| w.x + w.w)
             .fold(0.0f32, f32::max);
         let cells = segment_row_into_cells(&row.words, row.h);
+        rtl::words_in_logical_order(&mut row.words, rtl, |(_, w)| *w);
         let (text, word_indices, word_runs) = format_line_words_with_superscripts(
             page_index,
             &row.words,
@@ -3097,6 +3110,13 @@ fn analyze_page_layout(page_index: usize, words: &[TextWord]) -> AnalyzedPageLay
         has_two_col,
         multi_region,
     }
+}
+
+/// The lines Read Aloud gets for a page.
+#[cfg(test)]
+pub(crate) fn speech_lines_for_test(words: &[TextWord]) -> Vec<String> {
+    let layout = analyze_page_layout(0, words);
+    layout.speech_lines.into_iter().map(|l| l.text).collect()
 }
 
 fn normalize_furniture_key(text: &str) -> String {
@@ -5174,6 +5194,9 @@ pub(crate) fn build_reading_link_candidates(
                 .cmp(&words[b].line)
                 .then_with(|| words[a].x.total_cmp(&words[b].x))
         });
+        for line in ordered.chunk_by_mut(|&a, &b| words[a].line == words[b].line) {
+            rtl::words_in_logical_order(line, false, |&i| &words[i]);
+        }
 
         let mut page_out = Vec::new();
         for (link_index, hit) in page_links.iter().enumerate() {
@@ -12384,8 +12407,9 @@ mod tests {
                 "café-Methode",
                 "(Müller,",
                 "2024):",
-                "نتائج",
+                // As they stand on the page, from the left.
                 "مهمة.",
+                "نتائج",
             ],
             0.222,
             2,

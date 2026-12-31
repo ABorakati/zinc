@@ -29,6 +29,7 @@ ab_glyph_rasterizer = { version = "0.1.10", default-features = false, features =
 bytemuck = { version = "1", features = ["bytemuck_derive"] }
 fearless_simd = "1.0"
 rustc-hash = "2"
+unicode-normalization = "0.1.26"
 zn-gpui-workspace-hack = { version = "0.1", path = "../zn-gpui-workspace-hack" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

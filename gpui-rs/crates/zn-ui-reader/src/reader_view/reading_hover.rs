@@ -503,6 +503,9 @@ impl ReaderView {
             return None;
         }
         near.sort_by(|a, b| a.line.cmp(&b.line).then_with(|| a.x.total_cmp(&b.x)));
+        for line in near.chunk_by_mut(|a, b| a.line == b.line) {
+            crate::rtl::words_in_logical_order(line, false, |w| *w);
+        }
         let first_line = near[0].line;
         let snippet = near
             .into_iter()

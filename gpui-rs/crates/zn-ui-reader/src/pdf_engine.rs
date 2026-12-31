@@ -27,6 +27,7 @@ use smallvec::smallvec;
 use zn_pdf_annot::PdfAnnotation;
 
 use crate::annotation_model::{self, PageSpace};
+use crate::rtl;
 
 /// Largest rendered side in device pixels (`hayro`'s `RenderContext` uses `u16`).
 const MAX_SIDE: f32 = 8192.0;
@@ -3256,6 +3257,74 @@ fn unit(v: f32) -> f32 {
     if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) }
 }
 
+/// Where the lines of a page with right-to-left text start among its glyphs.
+struct RtlLines {
+    starts: Vec<usize>,
+    page_rtl: bool,
+}
+
+impl rtl::Letter for GlyphBox {
+    fn text(&self) -> &str {
+        &self.text
+    }
+
+    fn x(&self) -> (f32, f32) {
+        (self.x0, self.x1)
+    }
+}
+
+/// Put the glyphs of every line with right-to-left letters from left to right, whichever way they
+/// were painted. `None`, with nothing changed, for a page without such letters.
+fn put_rtl_lines_from_left(glyphs: &mut Vec<GlyphBox>) -> Option<RtlLines> {
+    let (mut rtl, mut ltr) = (0usize, 0usize);
+    for g in glyphs.iter_mut() {
+        rtl::plain_letters(&mut g.text);
+        if rtl::has_rtl(&g.text) {
+            rtl += 1;
+        } else if g.text.chars().any(char::is_alphabetic) {
+            ltr += 1;
+        }
+    }
+    if rtl == 0 {
+        return None;
+    }
+    let mut lines: Vec<Vec<GlyphBox>> = Vec::new();
+    let mut prev: Option<(f32, f32)> = None;
+    for g in glyphs.drain(..) {
+        if !g.space {
+            let (cy, h) = ((g.y0 + g.y1) / 2.0, (g.y1 - g.y0).max(0.5));
+            let new_line = prev.is_none_or(|(p_cy, p_h)| (cy - p_cy).abs() > h.max(p_h) * 0.6);
+            if new_line {
+                // Spaces painted before the first letter of a line belong to it.
+                let spaces = lines.last_mut().map_or_else(Vec::new, |line| {
+                    let letters = line.iter().rposition(|s| !s.space).map_or(0, |i| i + 1);
+                    let own = line[letters..].iter().position(|s| (g.y0..=g.y1).contains(&s.y0));
+                    own.map_or_else(Vec::new, |own| line.split_off(letters + own))
+                });
+                lines.push(spaces);
+            }
+            prev = Some((cy, h));
+        }
+        match lines.last_mut() {
+            Some(line) => line.push(g),
+            None => lines.push(vec![g]),
+        }
+    }
+    let mut starts = Vec::with_capacity(lines.len());
+    for mut line in lines {
+        if line.iter().any(|g| !g.vertical && rtl::has_rtl(&g.text)) {
+            rtl::letters_from_left(&mut line);
+        }
+        let first = line.iter().position(|g| !g.space).unwrap_or(0);
+        starts.push(glyphs.len() + first);
+        glyphs.append(&mut line);
+    }
+    Some(RtlLines {
+        starts,
+        page_rtl: rtl > ltr,
+    })
+}
+
 fn extract_page_words<'a>(
     page: &hayro::hayro_syntax::page::Page<'a>,
     cache: &InterpreterCache<'a>,
@@ -3277,6 +3346,8 @@ fn extract_page_words<'a>(
         run: 0,
     };
     interpret_page(page, &mut ctx, &mut col);
+
+    let rtl_lines = put_rtl_lines_from_left(&mut col.glyphs);
 
     const DEFAULT_THR: f32 = 0.12;
     let thr = font_thresholds(&col.glyphs);
@@ -3310,6 +3381,8 @@ fn extract_page_words<'a>(
         y1: f32,
         line: u32,
         vertical: bool,
+        /// Its letters in `col.glyphs`.
+        glyphs: Range<usize>,
     }
 
     let mut raw_words: Vec<RawWord> = Vec::new();
@@ -3317,7 +3390,7 @@ fn extract_page_words<'a>(
     let mut prev: Option<(f32, f32, f32, f32, bool)> = None;
     let mut line = 0u32;
 
-    for g in &col.glyphs {
+    for (i, g) in col.glyphs.iter().enumerate() {
         if g.space {
             if let Some(w) = cur.take() {
                 raw_words.push(w);
@@ -3330,7 +3403,10 @@ fn extract_page_words<'a>(
             let ph_ = (py1 - py0).max(0.5);
             let lh = h.max(ph_);
             let cy_diff = ((g.y0 + g.y1) / 2.0 - (py0 + py1) / 2.0).abs();
-            let new_line = cy_diff > lh * 0.6;
+            let new_line = match &rtl_lines {
+                Some(lines) => lines.starts.binary_search(&i).is_ok(),
+                None => cy_diff > lh * 0.6,
+            };
             let gap = g.x0 - px1;
             let base = thr.get(&g.font).copied().unwrap_or(DEFAULT_THR);
             let track = tracking
@@ -3363,6 +3439,7 @@ fn extract_page_words<'a>(
                 w.y0 = w.y0.min(g.y0);
                 w.x1 = w.x1.max(g.x1);
                 w.y1 = w.y1.max(g.y1);
+                w.glyphs.end = i + 1;
             }
             None => {
                 cur = Some(RawWord {
@@ -3373,6 +3450,7 @@ fn extract_page_words<'a>(
                     y1: g.y1,
                     line,
                     vertical: g.vertical,
+                    glyphs: i..i + 1,
                 })
             }
         }
@@ -3380,6 +3458,48 @@ fn extract_page_words<'a>(
     }
     if let Some(w) = cur.take() {
         raw_words.push(w);
+    }
+
+    if let Some(RtlLines { page_rtl, .. }) = rtl_lines {
+        let letters = |w: &RawWord| -> Vec<&str> {
+            col.glyphs[w.glyphs.clone()].iter().map(|g| g.text.as_str()).collect()
+        };
+        let lines = || raw_words.chunk_by(|a, b| a.line == b.line);
+        let is_rtl_line = |words: &[RawWord]| {
+            !words[0].vertical
+                && words.iter().any(|w| rtl::has_rtl(&w.text))
+                && (page_rtl || rtl::mostly_rtl(words.iter().map(|w| w.text.as_str())))
+        };
+        let vote: i32 = lines()
+            .filter(|words| is_rtl_line(words))
+            .flatten()
+            .map(|w| rtl::bracket_vote(&letters(w)))
+            .sum();
+        let texts: Vec<Option<String>> = lines()
+            .flat_map(|words| {
+                let rtl_line = is_rtl_line(words);
+                words.iter().map(move |w| (rtl_line, w))
+            })
+            .map(|(rtl_line, w)| {
+                (rtl_line || rtl::has_rtl(&w.text))
+                    .then(|| rtl::word_in_rtl_line(&letters(w), vote >= 0))
+            })
+            .collect();
+        for (w, text) in raw_words.iter_mut().zip(texts) {
+            if let Some(text) = text {
+                w.text = text;
+            }
+        }
+        for words in raw_words.chunk_by_mut(|a, b| a.line == b.line) {
+            if !words[0].vertical {
+                rtl::logical_order(words, page_rtl, |w| rtl::Piece {
+                    text: &w.text,
+                    x0: w.x0,
+                    x1: w.x1,
+                    h: w.y1 - w.y0,
+                });
+            }
+        }
     }
 
     raw_words

@@ -7,6 +7,7 @@
 use std::ops::Range;
 
 use crate::pdf_engine::{NormalizedRect, TextWord};
+use crate::rtl;
 
 /// Page heights are longer than page widths; this makes distances in page units comparable.
 const PAGE_ASPECT: f32 = 1.35;
@@ -154,10 +155,15 @@ impl<'a> PageText<'a> {
         }
         for line in &mut lines {
             let line_words = &mut words[line.words.clone()];
-            line.right_to_left = is_right_to_left(line_words);
-            if line.right_to_left {
-                // Many PDFs hold these words in the order they have on the page, from the left.
-                line_words.sort_by(|a, b| b.0.x1.total_cmp(&a.0.x1));
+            if line_words.iter().any(|(_, w)| rtl::has_rtl(&w.text)) {
+                line.right_to_left = rtl::mostly_rtl(line_words.iter().map(|(_, w)| w.text.as_str()));
+                line_words.sort_by(|a, b| a.0.x0.total_cmp(&b.0.x0));
+                rtl::logical_order(line_words, line.right_to_left, |(area, w)| rtl::Piece {
+                    text: &w.text,
+                    x0: area.x0,
+                    x1: area.x1,
+                    h: area.height(),
+                });
             }
         }
         let blocks = blocks(&lines);
@@ -233,23 +239,6 @@ fn continues_line((prev, a): (Area, &TextWord), (word, b): (Area, &TextWord)) ->
     let height = prev.height().max(word.height());
     let gap = (word.x0 - prev.x1) / height;
     a.line == b.line || (overlap > 0.0 && (-0.5..1.0).contains(&gap))
-}
-
-/// Whether most words of a line are Hebrew, Arabic or in a related script.
-fn is_right_to_left(words: &[(Area, &TextWord)]) -> bool {
-    let is_rtl = |c: char| {
-        matches!(c, '\u{0590}'..='\u{08FF}' | '\u{FB1D}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFC}')
-            && c.is_alphabetic()
-    };
-    let (mut rtl, mut ltr) = (0, 0);
-    for (_, w) in words {
-        if w.text.chars().any(is_rtl) {
-            rtl += 1;
-        } else if w.text.chars().any(char::is_alphabetic) {
-            ltr += 1;
-        }
-    }
-    rtl > ltr
 }
 
 fn blocks(lines: &[Line]) -> Vec<Block> {
