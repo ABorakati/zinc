@@ -99,15 +99,20 @@ impl ReadAloudPrefs {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn load_keys(&mut self) {
         let dir = zn_ui_theme::platform::app_config_dir();
+        self.load_keys_from(|kind| zn_tts::keys::load(kind, Some(&dir)));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn load_keys_from(&mut self, saved: impl Fn(ProviderKind) -> Option<String>) {
         for kind in ProviderKind::CONFIGURABLE {
-            if !kind.needs_key() {
+            if !kind.takes_key() {
                 continue;
             }
             if let Some(p) = self.providers.get_mut(kind)
                 && p.enabled
                 && p.api_key.is_empty()
             {
-                p.api_key = zn_tts::keys::load(kind, Some(&dir)).unwrap_or_default();
+                p.api_key = saved(kind).unwrap_or_default();
             }
         }
     }
@@ -180,7 +185,7 @@ impl AppState {
     pub fn load_read_aloud_key(&mut self, kind: ProviderKind) {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(p) = self.read_aloud.providers.get_mut(kind)
-            && kind.needs_key()
+            && kind.takes_key()
             && p.api_key.is_empty()
         {
             p.api_key = zn_tts::keys::load(kind, Some(&zn_ui_theme::platform::app_config_dir()))
@@ -718,6 +723,20 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_keys_come_back_also_for_the_users_own_server() {
+        let mut p = ReadAloudPrefs::default();
+        p.providers.openai.enabled = true;
+        p.providers.compatible.enabled = true;
+        p.providers.compatible.address = "http://speech.local/v1".into();
+        p.load_keys_from(|kind| Some(format!("{}-key", kind.id())));
+        assert_eq!(p.providers.openai.api_key, "openai-key");
+        assert_eq!(p.providers.compatible.api_key, "compatible-key");
+        // Switched off, or without a key field: nothing is read.
+        assert_eq!(p.providers.azure.api_key, "");
+        assert_eq!(p.providers.kokoro.api_key, "");
+    }
 
     #[test]
     fn prefs_survive_a_save_and_load_without_keys() {

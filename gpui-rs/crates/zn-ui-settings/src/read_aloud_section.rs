@@ -1012,7 +1012,7 @@ fn provider_row(
                 ),
         );
     }
-    if kind.needs_key() || kind == ProviderKind::Compatible {
+    if kind.takes_key() {
         let has_key = !saved.api_key.is_empty();
         let mut key_line = div()
             .flex()

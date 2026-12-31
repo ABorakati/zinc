@@ -110,6 +110,11 @@ impl ProviderKind {
         matches!(self, Self::OpenAi | Self::Azure | Self::Speechify)
     }
 
+    /// Can an API key be set for this provider? A server of the user's own may ask for one.
+    pub fn takes_key(self) -> bool {
+        self.needs_key() || self == Self::Compatible
+    }
+
     /// Does this provider take a server address?
     pub fn has_address(self) -> bool {
         matches!(self, Self::OpenAi | Self::Kokoro | Self::Compatible)
