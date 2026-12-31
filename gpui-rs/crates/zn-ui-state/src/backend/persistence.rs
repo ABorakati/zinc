@@ -251,6 +251,8 @@ impl AppState {
                 cite_engine: self.cite_engine,
                 cite_paper_article_urls: self.cite_paper_article_urls,
                 cite_style: self.cite_style.clone(),
+                style_list_sort: self.style_list_sort,
+                style_list_group: self.style_list_group,
                 card_density: self.card_density,
                 card_tile_mode: self.card_tile_mode,
                 card_fetch_site_icons: self.card_fetch_site_icons,

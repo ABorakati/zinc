@@ -5544,15 +5544,13 @@ pub(crate) fn available_style_options(
             .iter()
             .any(|existing| existing.id.eq_ignore_ascii_case(&cur))
     {
-        out.insert(
-            0,
-            StyleOption {
-                id: cur.clone(),
-                title: cur,
-                category: "author-date".to_owned(),
-            },
-        );
+        out.push(StyleOption {
+            id: cur.clone(),
+            title: cur,
+            category: "author-date".to_owned(),
+        });
     }
+    out.sort_by_cached_key(|s| s.title.to_lowercase());
     out
 }
 
@@ -6179,7 +6177,8 @@ mod tests {
         assert_eq!(parsed.extra_styles[0].id, "custom-med");
 
         let catalog = available_style_options(&parsed.extra_styles, &parsed.style);
-        assert_eq!(catalog[0].id, "custom-med");
+        assert!(catalog.iter().any(|s| s.id == "custom-med"));
+        assert!(catalog.is_sorted_by_key(|s| s.title.to_lowercase()));
         assert!(catalog.iter().any(|s| s.id == "apa"));
         assert!(catalog.iter().any(|s| s.id == "vancouver"));
 

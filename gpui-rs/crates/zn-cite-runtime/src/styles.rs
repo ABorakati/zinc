@@ -1625,19 +1625,11 @@ impl StyleRegistry {
     }
 }
 
+/// The order in which every list shows the styles: by title, capitals ignored.
 fn build_ordered_ids(styles: &BTreeMap<String, StyleRecord>) -> Vec<String> {
-    let mut ordered_ids = Vec::with_capacity(styles.len());
-    for spec in BUILTIN_CATALOG {
-        if styles.contains_key(spec.id) {
-            ordered_ids.push(spec.id.to_owned());
-        }
-    }
-    for id in styles.keys() {
-        if !ordered_ids.iter().any(|existing| existing == id) {
-            ordered_ids.push(id.clone());
-        }
-    }
-    ordered_ids
+    let mut ordered: Vec<&StyleRecord> = styles.values().collect();
+    ordered.sort_by_cached_key(|rec| rec.title.to_lowercase());
+    ordered.into_iter().map(|rec| rec.id.clone()).collect()
 }
 
 impl StyleRegistry {

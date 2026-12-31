@@ -1,5 +1,5 @@
 use gpui::{
-    Anchor, AnyElement, App, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
+    Anchor, AnyElement, App, ClickEvent, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
     Role, SharedString, StatefulInteractiveElement, Styled, Toggled, Window, anchored, deferred,
     div, px,
 };
@@ -237,6 +237,55 @@ fn split_shortcut_keys(raw: &str) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .collect()
+}
+
+/// A pill that shows the current choice and opens a menu to change it.
+#[allow(clippy::too_many_arguments)]
+pub fn menu_chip(
+    id: &'static str,
+    symbol: &'static str,
+    name: SharedString,
+    value: SharedString,
+    changed: bool,
+    theme: &ThemeTokens,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let hover_bg = with_alpha(theme.accent, 0.7);
+    let ring = focus_ring_shadows(theme);
+    let fg = if changed { theme.primary_deep } else { theme.foreground };
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .tab_index(0)
+        .role(Role::Button)
+        .aria_label(format!("{name}: {value}"))
+        .flex()
+        .flex_row_dir(theme.dir)
+        .flex_none()
+        .h(px(theme.fixed_height(24.)))
+        .items_center()
+        .gap(px(5.))
+        .rounded_full()
+        .border_1()
+        .px(px(9.))
+        .cursor_pointer()
+        .focus_visible(move |s| s.shadow(ring))
+        .when(changed, |d| d.bg(theme.primary_tint).border_color(theme.primary_line))
+        .when(!changed, |d| {
+            d.bg(theme.background)
+                .border_color(theme.border)
+                .hover(move |s| s.bg(hover_bg))
+        })
+        .on_click(on_click)
+        .child(icon(symbol, 12., theme.muted_foreground))
+        .child(
+            div()
+                .text_size(px(11.5 * theme.scale))
+                .text_color(fg)
+                .whitespace_nowrap()
+                .child(value),
+        )
+        .child(icon("chevron-down", 11., theme.muted_foreground))
 }
 
 /// Interactive category/filter pill chip (`All | Author-Date | Numeric | Note`).

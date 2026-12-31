@@ -557,6 +557,10 @@ pub struct AppState {
     /// Zotero's "Include URLs of paper articles in references" (off by default).
     pub cite_paper_article_urls: bool,
     pub cite_style: String,
+    pub style_list_sort: StyleSort,
+    pub style_list_group: StyleGroupBy,
+    /// Only citation styles of this field of study (`"medicine"`); not kept after a restart.
+    pub style_list_field: Option<&'static str>,
     pub citeproc_js_installing: bool,
     pub citeproc_js_error: Option<String>,
     /// Universal Floating Citation Picker ("SmartCite Anywhere") settings & state.
@@ -1852,6 +1856,9 @@ impl AppState {
             cite_engine: prefs.cite_engine,
             cite_paper_article_urls: prefs.cite_paper_article_urls,
             cite_style: prefs.cite_style,
+            style_list_sort: prefs.style_list_sort,
+            style_list_group: prefs.style_list_group,
+            style_list_field: None,
             citeproc_js_installing: false,
             citeproc_js_error: None,
             universal_picker_hotkey_enabled: prefs.universal_picker_hotkey_enabled,
@@ -7293,6 +7300,20 @@ impl AppState {
             }
             MenuAction::DeleteCollectionSection(name) => {
                 self.delete_collection_section(&name, cx);
+            }
+            MenuAction::SetStyleListSort(dir) => {
+                self.style_list_sort = dir;
+                self.save_prefs_now();
+                cx.notify();
+            }
+            MenuAction::SetStyleListField(field) => {
+                self.style_list_field = field;
+                cx.notify();
+            }
+            MenuAction::SetStyleListGroup(group) => {
+                self.style_list_group = group;
+                self.save_prefs_now();
+                cx.notify();
             }
             MenuAction::SetCollectionSort(sort) => self.set_collection_sort(sort, cx),
             MenuAction::SetCollectionGroup(group) => self.set_collection_group(group, cx),

@@ -268,6 +268,29 @@ pub struct CardViewConfig {
     pub actions: CardActions,
 }
 
+/// The order of the citation styles in Settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum StyleSort {
+    #[default]
+    NameAsc,
+    NameDesc,
+    /// By the date of the style's last change, newest first.
+    Updated,
+}
+
+/// How the citation styles in Settings are grouped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum StyleGroupBy {
+    #[default]
+    None,
+    /// The first field of study that the style names.
+    Field,
+    /// Author-date, numeric, note.
+    Type,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum GroupBy {
@@ -1029,6 +1052,9 @@ pub enum MenuAction {
     OpenNewCollectionSectionDialog(Option<String>),
     OpenRenameCollectionSectionDialog(String),
     DeleteCollectionSection(String),
+    SetStyleListSort(StyleSort),
+    SetStyleListGroup(StyleGroupBy),
+    SetStyleListField(Option<&'static str>),
     SetCollectionSort(CollectionSortKey),
     SetCollectionGroup(CollectionGroupKey),
     MoveCollectionToTopLevel(String),
@@ -1504,6 +1530,10 @@ pub struct PersistedPrefs {
     #[serde(default)]
     pub cite_paper_article_urls: bool,
     pub cite_style: String,
+    #[serde(default)]
+    pub style_list_sort: StyleSort,
+    #[serde(default)]
+    pub style_list_group: StyleGroupBy,
     pub card_density: CardDensity,
     #[serde(default)]
     pub card_tile_mode: CardTileMode,
@@ -1770,6 +1800,8 @@ impl Default for PersistedPrefs {
             cite_engine: CiteEngine::CiteprocRs,
             cite_paper_article_urls: false,
             cite_style: "apa".into(),
+            style_list_sort: StyleSort::NameAsc,
+            style_list_group: StyleGroupBy::None,
             card_density: CardDensity::Comfortable,
             card_tile_mode: CardTileMode::default(),
             card_fetch_site_icons: true,

@@ -23,8 +23,8 @@ use zn_cite_runtime::{
 use zn_http_fetch::proxies::{ProxyConfig, ProxyRule};
 use zn_ui_state::{
     ActiveDialog, ActiveTab, AppState, CardViewConfig, Chord,
-    CiteEngine, CommandDef, GraphicsMode, GroupBy, InstalledPluginInfo, ItemPaneHeaderMode, MenuAction, PreparePreviews,
-    PendingUpdateNotificationAction, QuickSearchMode, ServiceStatus,
+    CiteEngine, CommandDef, GraphicsMode, GroupBy, InstalledPluginInfo, ItemPaneHeaderMode, MenuAction, PopupMenuItem, PreparePreviews,
+    PendingUpdateNotificationAction, QuickSearchMode, ServiceStatus, StyleGroupBy, StyleSort,
     SyncState, ToastKind, UpdateNotificationPhase, ViewMode,
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -40,7 +40,7 @@ use zn_ui_theme::{
 use zn_i18n::{Arg, MsgId};
 
 use crate::controls::{
-    BadgeTone, filter_chip, group_heading, kbd_chord, segmented, setting_row, status_badge,
+    BadgeTone, filter_chip, group_heading, menu_chip, kbd_chord, segmented, setting_row, status_badge,
 };
 use crate::sections::{
     ALL_SECTIONS, SectionId, SettingMeta, localized_group_label, localized_section_description,
@@ -342,6 +342,9 @@ struct CslStyleItem {
     category: String,
     keywords: String,
     is_custom: bool,
+    fields: Vec<String>,
+    /// Date of the last change to the style, in a form that sorts as text.
+    updated: String,
 }
 
 impl CslStyleItem {
@@ -619,6 +622,14 @@ const BUILTIN_CSL_CATALOG: &[(&'static str, &'static str, &'static str, &'static
     ),
 ];
 
+/// The fields of study that CSL styles can name, apart from `generic-base` (any field).
+const CSL_FIELDS: &[&str] = &[
+    "anthropology", "astronomy", "biology", "botany", "chemistry", "communications", "engineering",
+    "geography", "geology", "history", "humanities", "law", "linguistics", "literature", "math",
+    "medicine", "philosophy", "physics", "political_science", "psychology", "science",
+    "social_science", "sociology", "theology", "zoology",
+];
+
 const CSL_CATEGORIES: &[(&'static str, MsgId)] = &[
     ("all", MsgId::ListCompactAll),
     ("author-date", MsgId::IntStyleAuthorDate),
@@ -757,6 +768,9 @@ pub(crate) struct SettingsSnapshot {
     cite_engine: CiteEngine,
     cite_paper_article_urls: bool,
     cite_style: String,
+    style_list_sort: StyleSort,
+    style_list_group: StyleGroupBy,
+    style_list_field: Option<&'static str>,
     citeproc_js_installing: bool,
     citeproc_js_error: Option<String>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -916,6 +930,9 @@ impl SettingsSnapshot {
             cite_engine: s.cite_engine,
             cite_paper_article_urls: s.cite_paper_article_urls,
             cite_style: s.cite_style.clone(),
+            style_list_sort: s.style_list_sort,
+            style_list_group: s.style_list_group,
+            style_list_field: s.style_list_field,
             citeproc_js_installing: s.citeproc_js_installing,
             citeproc_js_error: s.citeproc_js_error.clone(),
             universal_picker_hotkey_enabled: s.universal_picker_hotkey_enabled,
@@ -2048,12 +2065,15 @@ impl SettingsView {
     fn all_csl_styles(&self) -> Vec<CslStyleItem> {
         let mut out: Vec<CslStyleItem> = BUILTIN_CSL_CATALOG
             .iter()
-            .map(|&(id, title, cat, kw)| CslStyleItem {
+            .zip(BUILTIN_CSL_INFO.iter())
+            .map(|(&(id, title, cat, kw), (fields, updated))| CslStyleItem {
                 id: id.to_owned(),
                 title: title.to_owned(),
                 category: cat.to_owned(),
                 keywords: kw.to_owned(),
                 is_custom: false,
+                fields: fields.clone(),
+                updated: updated.clone(),
             })
             .collect();
 
@@ -2064,7 +2084,102 @@ impl SettingsView {
                 out.push(custom.clone());
             }
         }
+        out.sort_by_cached_key(|s| s.title.to_lowercase());
         out
+    }
+
+    fn style_field_chip(&self, current: Option<&'static str>, theme: &ThemeTokens) -> gpui::AnyElement {
+        let mut options = vec![(None, tr(MsgId::SettingsCiteAllFields))];
+        options.extend(CSL_FIELDS.iter().map(|f| (Some(*f), format_repo_field(f).into())));
+        self.style_list_chip(
+            "settings-csl-field",
+            "filter",
+            MsgId::SettingsCiteField,
+            current,
+            None,
+            &options,
+            MenuAction::SetStyleListField,
+            theme,
+        )
+    }
+
+    fn style_group_chip(&self, current: StyleGroupBy, theme: &ThemeTokens) -> gpui::AnyElement {
+        let options = [
+            (StyleGroupBy::None, tr(MsgId::GroupNone)),
+            (StyleGroupBy::Field, tr(MsgId::SettingsCiteField)),
+            (StyleGroupBy::Type, tr(MsgId::SettingsCiteGroupType)),
+        ];
+        self.style_list_chip(
+            "settings-csl-group",
+            "layout-panel-top",
+            MsgId::ToolbarGroupBy,
+            current,
+            StyleGroupBy::None,
+            &options,
+            MenuAction::SetStyleListGroup,
+            theme,
+        )
+    }
+
+    fn style_sort_chip(&self, current: StyleSort, theme: &ThemeTokens) -> gpui::AnyElement {
+        let options = [
+            (StyleSort::NameAsc, tr(MsgId::StateCollSortNameAsc)),
+            (StyleSort::NameDesc, tr(MsgId::StateCollSortNameDesc)),
+            (StyleSort::Updated, tr(MsgId::SettingsCiteSortUpdated)),
+        ];
+        self.style_list_chip(
+            "settings-csl-sort",
+            "arrow-down-up",
+            MsgId::ToolbarSortBy,
+            current,
+            StyleSort::NameAsc,
+            &options,
+            MenuAction::SetStyleListSort,
+            theme,
+        )
+    }
+
+    /// A chip above the installed styles that opens a menu of `options`.
+    #[allow(clippy::too_many_arguments)]
+    fn style_list_chip<T: Copy + PartialEq + 'static>(
+        &self,
+        id: &'static str,
+        symbol: &'static str,
+        name: MsgId,
+        current: T,
+        default: T,
+        options: &[(T, SharedString)],
+        action: fn(T) -> MenuAction,
+        theme: &ThemeTokens,
+    ) -> gpui::AnyElement {
+        // "None" and "All fields" would say little: a filter or grouping that is off shows its name.
+        let value = if current == default && name != MsgId::ToolbarSortBy {
+            tr(name)
+        } else {
+            options
+                .iter()
+                .find(|(v, _)| *v == current)
+                .map(|(_, label)| match name {
+                    MsgId::ToolbarGroupBy => format!("{}: {label}", tr(MsgId::ToolbarGroup)).into(),
+                    _ => label.clone(),
+                })
+                .unwrap_or_default()
+        };
+        let mut items = vec![PopupMenuItem::Heading(tr(name).to_string())];
+        items.extend(options.iter().map(|(v, label)| PopupMenuItem::Action {
+            label: label.to_string(),
+            icon: None,
+            shortcut: None,
+            checked: *v == current,
+            danger: false,
+            disabled: false,
+            action: action(*v),
+        }));
+        let state = self.state.clone();
+        menu_chip(id, symbol, tr(name), value, current != default, theme, move |ev, _window, cx| {
+            state.update(cx, |st, cx| st.open_popup_menu(ev.position(), 180., items.clone(), cx));
+        })
+        .into_any_element()
     }
 
     fn switch_csl_picker_tab(&mut self, tab: CslPickerTab, cx: &mut Context<Self>) {
@@ -4635,6 +4750,11 @@ impl SettingsView {
             .pr(px(10.))
             .gap(px(2.));
 
+        // With one field chosen there is nothing left to group by field.
+        let group_by = match (snap.style_list_group, snap.style_list_field) {
+            (StyleGroupBy::Field, Some(_)) => StyleGroupBy::None,
+            (group, _) => group,
+        };
         let (count_summary, chips_row) = match active_tab {
             CslPickerTab::Installed => {
                 let matches_query = |s: &CslStyleItem| -> bool {
@@ -4655,11 +4775,28 @@ impl SettingsView {
 
                 let query_matched: Vec<&CslStyleItem> =
                     all_styles.iter().filter(|s| matches_query(s)).collect();
-                let filtered: Vec<&CslStyleItem> = query_matched
+                let mut filtered: Vec<&CslStyleItem> = query_matched
                     .iter()
                     .copied()
                     .filter(|s| active_cat == "all" || s.category == active_cat)
+                    .filter(|s| snap.style_list_field.is_none_or(|f| s.fields.iter().any(|g| g == f)))
                     .collect();
+                match snap.style_list_sort {
+                    StyleSort::NameAsc => {}
+                    StyleSort::NameDesc => filtered.reverse(),
+                    StyleSort::Updated => filtered.sort_by(|a, b| b.updated.cmp(&a.updated)),
+                }
+                // The sort is stable: inside a group the styles keep their order.
+                match group_by {
+                    StyleGroupBy::None => {}
+                    StyleGroupBy::Field => filtered.sort_by(|a, b| cmp_main_field(&a.fields, &b.fields)),
+                    StyleGroupBy::Type => filtered.sort_by_key(|s| style_type_rank(&s.category)),
+                }
+                let group_title = |s: &CslStyleItem| match group_by {
+                    StyleGroupBy::None => None,
+                    StyleGroupBy::Field => Some(main_field_label(&s.fields)),
+                    StyleGroupBy::Type => Some(s.category_label()),
+                };
 
                 let mut chips = div()
                     .flex()
@@ -4694,6 +4831,16 @@ impl SettingsView {
                         },
                     ));
                 }
+
+                let list_options = div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .child(self.style_field_chip(snap.style_list_field, theme))
+                    .child(self.style_group_chip(snap.style_list_group, theme))
+                    .child(self.style_sort_chip(snap.style_list_sort, theme));
+                let chips = div().flex().flex_col().gap(px(6.)).child(chips).child(list_options);
 
                 let total = filtered.len();
                 let summary = if total == all_styles.len() {
@@ -4745,6 +4892,9 @@ impl SettingsView {
                 } else {
                     let shown = total.min(visible_limit);
                     for (idx, style) in filtered.iter().take(shown).enumerate() {
+                        let title = group_title(style);
+                        let heading =
+                            title.filter(|t| idx == 0 || group_title(filtered[idx - 1]).as_ref() != Some(t));
                         let is_active = active_norm == style.id;
                         let style_id = style.id.clone();
                         let st = self.state.clone();
@@ -4796,8 +4946,7 @@ impl SettingsView {
                             theme,
                         ));
 
-                        list = list.child(
-                            div()
+                        let row = div()
                                 .id(SharedString::from(format!("settings-csl-row-{idx}")))
                                 .flex()
                                 .flex_row()
@@ -4870,12 +5019,17 @@ impl SettingsView {
                                                         .font_family(theme.font_mono.clone())
                                                         .text_size(px(10.5 * theme.scale))
                                                         .text_color(theme.muted_foreground)
-                                                        .child(style.id.clone()),
+                                                        .child(match style.updated.get(..10) {
+                                                            Some(date) if snap.style_list_sort == StyleSort::Updated => {
+                                                                format!("{} · {date}", style.id)
+                                                            }
+                                                            _ => style.id.clone(),
+                                                        }),
                                                 ),
                                         ),
                                 )
-                                .child(badges),
-                        );
+                                .child(badges);
+                        list = list.child(with_group_heading(heading, row, theme));
                     }
 
                     if total > shown {
@@ -4946,6 +5100,16 @@ impl SettingsView {
                         },
                     ));
                 }
+
+                let list_options = div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .child(self.style_field_chip(snap.style_list_field, theme))
+                    .child(self.style_group_chip(snap.style_list_group, theme))
+                    .child(self.style_sort_chip(snap.style_list_sort, theme));
+                let chips = div().flex().flex_col().gap(px(6.)).child(chips).child(list_options);
 
                 let summary = match &self.repo_index_state {
                     RepoIndexState::Idle | RepoIndexState::Loading => {
@@ -5023,12 +5187,34 @@ impl SettingsView {
                         } else {
                             Some(active_cat)
                         };
-                        let matched = zn_cite_runtime::search_repo_styles(
+                        let mut matched = zn_cite_runtime::search_repo_styles(
                             entries,
                             &query,
                             cat_filter,
                             usize::MAX,
                         );
+                        if let Some(field) = snap.style_list_field {
+                            matched.retain(|e| e.fields.iter().any(|f| f == field));
+                        }
+                        match snap.style_list_sort {
+                            // A search has its best matches first.
+                            StyleSort::NameAsc if has_query => {}
+                            StyleSort::NameAsc => matched.sort_by_cached_key(|e| e.title.to_lowercase()),
+                            StyleSort::NameDesc => matched.sort_by_cached_key(|e| {
+                                std::cmp::Reverse(e.title.to_lowercase())
+                            }),
+                            StyleSort::Updated => matched.sort_by(|a, b| b.updated.cmp(&a.updated)),
+                        }
+                        match group_by {
+                            StyleGroupBy::None => {}
+                            StyleGroupBy::Field => matched.sort_by(|a, b| cmp_main_field(&a.fields, &b.fields)),
+                            StyleGroupBy::Type => matched.sort_by_key(|e| style_type_rank(&e.format)),
+                        }
+                        let group_title = |e: &zn_ui_state::RepoStyleEntry| match group_by {
+                            StyleGroupBy::None => None,
+                            StyleGroupBy::Field => Some(main_field_label(&e.fields)),
+                            StyleGroupBy::Type => Some(localized_repo_format_label(&e.format)),
+                        };
                         let total_matches = matched.len();
                         let total_repo = entries.len();
 
@@ -5052,6 +5238,8 @@ impl SettingsView {
                         } else {
                             let shown = total_matches.min(visible_limit);
                             for (idx, entry) in matched.iter().take(shown).enumerate() {
+                                let heading = group_title(entry)
+                                    .filter(|t| idx == 0 || group_title(&matched[idx - 1]).as_ref() != Some(t));
                                 let is_installed = entry.installed
                                     || installed_ids.contains(&entry.id.to_ascii_lowercase());
                                 let is_active = active_norm == entry.id;
@@ -5075,16 +5263,13 @@ impl SettingsView {
                                     "note" => BadgeTone::Warning,
                                     _ => BadgeTone::Muted,
                                 };
-                                let first_field = entry
-                                    .fields
-                                    .iter()
-                                    .find(|f| f.as_str() != "generic-base")
-                                    .map(|f| format_repo_field(f));
-
                                 let mut subtitle_parts = Vec::new();
-                                subtitle_parts.push(localized_repo_format_label(&entry.format).to_string());
-                                if let Some(field_label) = first_field {
-                                    subtitle_parts.push(field_label);
+                                if !entry.fields.is_empty() {
+                                    subtitle_parts.push(main_field_label(&entry.fields).to_string());
+                                }
+                                if snap.style_list_sort == StyleSort::Updated {
+                                    let date = entry.updated.as_deref().and_then(|d| d.get(..10));
+                                    subtitle_parts.extend(date.map(str::to_owned));
                                 }
                                 let subtitle = subtitle_parts.join(" · ");
 
@@ -5155,8 +5340,7 @@ impl SettingsView {
                                     .into_any_element()
                                 };
 
-                                list = list.child(
-                                    div()
+                                let row = div()
                                         .id(SharedString::from(format!(
                                             "settings-csl-repo-row-{idx}"
                                         )))
@@ -5234,8 +5418,8 @@ impl SettingsView {
                                                         ),
                                                 ),
                                         )
-                                        .child(right_action),
-                                );
+                                        .child(right_action);
+                                list = list.child(with_group_heading(heading, row, theme));
                             }
 
                             if total_matches > shown {
@@ -8676,7 +8860,10 @@ fn scan_user_csl_styles(dir: &Path) -> Vec<CslStyleItem> {
             let id = stem.to_ascii_lowercase();
             let title = extract_xml_tag_in_info(&xml, "title").unwrap_or_else(|| stem.to_owned());
             let category = extract_csl_category(&xml);
+            let (fields, updated) = csl_info(&xml);
             styles.push(CslStyleItem {
+                fields,
+                updated,
                 keywords: format!("{} custom user", id.replace('-', " ")),
                 id,
                 title,
@@ -8762,7 +8949,10 @@ fn install_local_csl_to_dir(path: &Path, target_dir: &Path) -> Result<CslStyleIt
             .to_string()
         })?;
 
+        let (fields, updated) = csl_info(&xml);
         Ok(CslStyleItem {
+            fields,
+            updated,
             keywords: format!("{} custom user", slug.replace('-', " ")),
             id: slug,
             title,
@@ -8795,7 +8985,6 @@ fn sanitize_csl_slug(raw: &str) -> String {
     out
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn extract_xml_tag_in_info(xml: &str, tag: &str) -> Option<String> {
     let info_start = xml.find("<info")?;
     let info_slice = &xml[info_start..];
@@ -8828,6 +9017,90 @@ fn extract_xml_tag_in_info(xml: &str, tag: &str) -> Option<String> {
     }
     None
 }
+
+/// The group a style is listed under when styles are grouped by field of study.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum MainField<'a> {
+    /// For any field, or for more than three (APA, Chicago).
+    General,
+    Named(&'a str),
+    Unknown,
+}
+
+fn main_field(fields: &[String]) -> MainField<'_> {
+    match fields {
+        [] => MainField::Unknown,
+        fields if fields.len() > 3 => MainField::General,
+        fields => fields
+            .iter()
+            .find(|f| *f != "generic-base")
+            .map_or(MainField::General, |f| MainField::Named(f)),
+    }
+}
+
+fn main_field_label(fields: &[String]) -> SharedString {
+    match main_field(fields) {
+        MainField::General => tr(MsgId::SettingsSecGeneral),
+        MainField::Named(field) => format_repo_field(field).into(),
+        MainField::Unknown => tr(MsgId::ListGroupOther),
+    }
+}
+
+fn cmp_main_field(a: &[String], b: &[String]) -> std::cmp::Ordering {
+    main_field(a).cmp(&main_field(b))
+}
+
+fn style_type_rank(category: &str) -> u8 {
+    match category {
+        "author-date" => 0,
+        "numeric" => 1,
+        "note" => 2,
+        "author" => 3,
+        _ => 4,
+    }
+}
+
+/// The heading of a group is part of its first row: the place of a row in the list stays its
+/// number, which the arrow keys scroll to.
+fn with_group_heading(
+    heading: Option<SharedString>,
+    row: gpui::Stateful<Div>,
+    theme: &ThemeTokens,
+) -> gpui::AnyElement {
+    match heading {
+        Some(title) => div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .child(group_heading(&title, theme).px(px(10.)).pb(px(4.)))
+            .child(row)
+            .into_any_element(),
+        None => row.into_any_element(),
+    }
+}
+
+/// The fields of study and the date of the last change that a style names in its `<info>`.
+fn csl_info(xml: &str) -> (Vec<String>, String) {
+    let info = xml.split_once("</info>").map_or("", |(info, _)| info);
+    let fields = info
+        .split("<category")
+        .skip(1)
+        .filter_map(|c| c.split_once('>')?.0.split_once("field=\"")?.1.split_once('"'))
+        .map(|(field, _)| field.to_owned())
+        .collect();
+    (fields, extract_xml_tag_in_info(xml, "updated").unwrap_or_default())
+}
+
+/// [`csl_info`] of every style in [`BUILTIN_CSL_CATALOG`], read once.
+static BUILTIN_CSL_INFO: std::sync::LazyLock<Vec<(Vec<String>, String)>> =
+    std::sync::LazyLock::new(|| {
+        BUILTIN_CSL_CATALOG
+            .iter()
+            .map(|(id, ..)| {
+                zn_cite_runtime::resolve_style_xml(id).map(|xml| csl_info(&xml)).unwrap_or_default()
+            })
+            .collect()
+    });
 
 #[cfg(not(target_arch = "wasm32"))]
 fn extract_csl_category(xml: &str) -> String {

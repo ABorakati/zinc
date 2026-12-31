@@ -2124,6 +2124,7 @@ mod tests {
             "expected at least 36 catalogue styles, found {}",
             all.len()
         );
+        assert!(all.is_sorted_by_key(|s| s.title.to_lowercase()));
 
         // Verify key academic styles exist
         for expected_id in [
