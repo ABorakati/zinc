@@ -155,6 +155,74 @@ fn ai_chat_is_gone_while_it_is_off(cx: &mut TestAppContext) {
     assert!(vcx.debug_bounds("zinc-chat-drop").is_none());
 }
 
+#[gpui::test]
+fn prompts_of_a_plugin_come_and_go_with_it(cx: &mut TestAppContext) {
+    const PLUGIN: &str = "prompts@zinc.test";
+    let fixture = TempLibraryFixture::empty("chat-prompts").expect("temp library");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    seed_item(&fixture, "CHATA001", "Alpha");
+    let (app, state, vcx) = open_app(cx, &fixture, true);
+    let package = fixture.dir.join("prompts-plugin");
+    fs::create_dir_all(&package).expect("plugin folder");
+    fs::write(
+        package.join("manifest.json"),
+        r#"{"manifest_version":1,"id":"prompts@zinc.test","name":"Prompts","version":"1.0.0",
+            "zinc":{"api_version":"0.1"},"main":{"wasm":"plugin.wasm","world":"plugin"},
+            "permissions":{"capabilities":[]}}"#,
+    )
+    .expect("manifest");
+    fs::write(package.join("plugin.wasm"), b"\0asm\x01\0\0\0").expect("wasm");
+    state.update(vcx, |st, cx| {
+        st.reload_all_sync();
+        st.selected_keys = vec!["CHATA001".to_owned()];
+        st.install_plugin_from_path(&package, cx).expect("install");
+        // The message about it lies over the chat.
+        st.toasts.clear();
+    });
+    app.update(vcx, |app, cx| app.set_chat_sidebar_open(true, cx));
+    draw(vcx);
+    let menus = ["sidebar-prompts", "sidebar-attach-menu"];
+    let menu = |vcx: &mut VisualTestContext| menus.iter().find_map(|id| vcx.debug_bounds(id));
+    assert!(menu(vcx).is_none());
+
+    // The plugin sets them while Zinc runs, after the window was drawn.
+    let offer = |vcx: &mut VisualTestContext| {
+        let host = state.read_with(vcx, |st, _| st.plugin_popup_runtime());
+        let plain = |text: &str| serde_json::json!({ "tag": "plain", "val": text });
+        let prompt = serde_json::json!({
+            "id": "sum", "title": plain("Summary"), "text": plain("Summarise {title}."),
+        });
+        host.lock()
+            .unwrap()
+            .call_host_import(PLUGIN, "chat", "set-prompts", &[serde_json::json!([prompt])])
+            .expect("set prompts");
+        state.update(vcx, |st, cx| st.poll_service_events(cx));
+        draw(vcx);
+    };
+    offer(vcx);
+    let button = menu(vcx).expect("the menu of prompts").center();
+    // The test window draws the first menu of the chat only from the second press on.
+    for _ in 0..2 {
+        if vcx.debug_bounds("option-menu").is_none() {
+            vcx.simulate_click(button, Modifiers::default());
+            vcx.update(|window, _| window.refresh());
+            vcx.run_until_parked();
+        }
+    }
+    let row = vcx.debug_bounds("choice-prompts@zinc.test-sum").expect("the prompt").center();
+    vcx.simulate_click(row, Modifiers::default());
+    draw(vcx);
+    let written = vcx.read(|cx| app.read(cx).chat_composer_text_for_test(cx));
+    assert_eq!(written.as_deref(), Some("Summarise \u{201c}Alpha\u{201d}."));
+
+    state.update(vcx, |st, cx| st.toggle_plugin_enabled(PLUGIN, cx));
+    draw(vcx);
+    assert!(menu(vcx).is_none(), "a disabled plugin offers nothing");
+    // A call that was under way while the plugin was disabled brings nothing back.
+    offer(vcx);
+    assert!(menu(vcx).is_none());
+}
+
 fn seed_item(fixture: &TempLibraryFixture, key: &str, title: &str) {
     fixture
         .open_db()

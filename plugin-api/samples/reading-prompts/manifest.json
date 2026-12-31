@@ -1,0 +1,13 @@
+{
+	"manifest_version": 1,
+	"id": "reading-prompts@zinc.example",
+	"name": "Reading Prompts",
+	"version": "0.1.0",
+	"description": "Ready-made questions about papers for AI Chat.",
+	"author": "Zinc samples",
+	"license": "MIT",
+	"zinc": { "api_version": "0.1", "min_version": "0.9.8" },
+	"main": { "wasm": "plugin.wasm", "world": "plugin-minimal", "language": "js" },
+	"activation_events": ["onStartup"],
+	"permissions": { "capabilities": [] }
+}

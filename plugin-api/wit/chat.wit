@@ -1,0 +1,35 @@
+package zinc:plugin@0.1.0;
+
+/// Ready-made prompts for AI Chat, Zinc's optional chat with an assistant (Zinc 0.9.8 and later).
+///
+/// Zinc shows the prompts in a menu at the chat's message box, under the plugin's name. Choosing one adds its text to what the
+/// user is writing. The user reads it and sends it, or not: a plugin cannot send, and it is not told that its prompt was chosen.
+/// Nothing here lets a plugin read the conversation, answer a question of Zinc's, or change the assistant's settings.
+///
+/// No permission is needed. The menu exists only while AI Chat is on and there are prompts; `set-prompts` succeeds either way.
+/// Prompts are dropped when the plugin stops or is disabled: set them in `lifecycle.startup`.
+interface chat {
+  use types.{localized-string, icon-ref, error};
+
+  /// One entry of the menu.
+  record prompt {
+    /// The plugin's own id for it, unique in the list, 1 to 64 characters.
+    id: string,
+    /// What the menu shows, up to 80 characters.
+    title: localized-string,
+    /// A `builtin` icon. Others, and icons that stand for safety such as a shield or a lock, are left out.
+    icon: option<icon-ref>,
+    /// What is added to the message, up to 2000 characters. These are replaced:
+    ///   {title}   the title of the paper that goes with the message, in quotation marks (the first one, if there are more)
+    ///   {titles}  the titles of all of them, one per line, at most 20
+    ///   {count}   how many there are
+    /// An entry that uses one of them can be chosen only when a paper is selected, open or attached.
+    text: localized-string,
+  }
+
+  /// Replace this plugin's prompts, all or none; an empty list removes them. At most 32 (`limit-exceeded`, also for a title or text
+  /// that is too long). `invalid-argument` for a blank title or text, a repeated id, or a text that starts with `/` or `!`, which
+  /// an assistant could take for a command. Zinc removes control characters, invisible characters and changes of text direction,
+  /// and shortens long runs of blank space, so that the user sees all of what is added.
+  set-prompts: func(prompts: list<prompt>) -> result<_, error>;
+}

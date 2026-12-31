@@ -4,6 +4,7 @@ use super::plugin_events::queue_job;
 use super::*;
 use crate::events::PumpSignal;
 use crate::host_reader::PluginReaderHost;
+use crate::plugin_text::clean_label;
 use crate::host_ui::{PluginUiHost, UI_JSON_MAX_BYTES, default_ui_text};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -17,23 +18,6 @@ pub struct ReaderPopupAction {
 }
 
 const MAX_POPUP_ACTIONS: usize = 8;
-
-/// Native chrome must not display control or direction overrides from guest labels.
-pub fn sanitize_popup_label(label: &str) -> String {
-    label
-        .chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(
-                    *c,
-                    '\u{061c}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
-                        | '\u{2028}'..='\u{202e}' | '\u{2060}' | '\u{2066}'..='\u{206f}' | '\u{feff}'
-                )
-        })
-        .collect::<String>()
-        .trim()
-        .to_owned()
-}
 
 fn collect_actions(
     node: &Value,
@@ -50,7 +34,7 @@ fn collect_actions(
         let binding = &node["on"]["press"];
         let handler = binding.as_str().or_else(|| binding["handler"].as_str());
         if let Some(handler) = handler.filter(|h| !h.is_empty()) {
-            let label = sanitize_popup_label(&default_ui_text(&node["label"]));
+            let label = clean_label(&default_ui_text(&node["label"]));
             if !label.is_empty() {
                 out.push(ReaderPopupAction {
                     handler: handler.to_owned(),

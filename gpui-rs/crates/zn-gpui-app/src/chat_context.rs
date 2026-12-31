@@ -6,9 +6,14 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use zn_chat_acp::PromptPart;
-use zn_chat_ui::{ChatContextSnapshot, ContextChipKind, ContextChipView, SelectionItemRef};
+use zn_chat_ui::{
+    ChatContextSnapshot, ContextChipKind, ContextChipView, PluginPrompt, PluginPrompts, PromptPapers,
+    SelectionItemRef,
+};
+use zn_wasm_runtime::{ChatPrompt, plugin_text::clean_label};
 
 const MAX_ATTACHED: usize = 10;
 /// A larger picture goes as a file.
@@ -21,6 +26,39 @@ const MAX_DETAIL_LINES: usize = 12;
 const MAX_DETAIL_CHARS: usize = 600;
 const MAX_HIGHLIGHT_CHARS: usize = 4_000;
 const MAX_LABEL_CHARS: usize = 40;
+
+/// Plugin id, plugin name and prompts.
+pub(crate) type OfferedPrompts = Vec<(String, String, Arc<[ChatPrompt]>)>;
+
+/// The prompts of plugins as AI Chat shows them. A plugin that calls itself like another one is
+/// told apart by its id.
+pub(crate) fn prompts_for_chat(offered: &OfferedPrompts) -> Vec<PluginPrompts> {
+    let names: Vec<String> =
+        offered.iter().map(|(_, name, _)| short(&clean_label(name), MAX_LABEL_CHARS)).collect();
+    offered
+        .iter()
+        .zip(&names)
+        .map(|((id, _, prompts), name)| PluginPrompts {
+            plugin_id: id.clone(),
+            plugin_name: if name.is_empty() {
+                clean_label(id)
+            } else if names.iter().filter(|n| n.eq_ignore_ascii_case(name)).count() > 1 {
+                format!("{name} ({})", clean_label(id))
+            } else {
+                name.clone()
+            },
+            prompts: prompts
+                .iter()
+                .map(|p| PluginPrompt {
+                    id: p.id.clone(),
+                    title: p.title.clone(),
+                    icon: p.icon.clone(),
+                    text: p.text.clone(),
+                })
+                .collect(),
+        })
+        .collect()
+}
 
 /// The papers a chat can open.
 pub(crate) enum Limit<'a> {
@@ -322,6 +360,43 @@ impl Chips {
             .into_iter()
             .map(|(id, thing)| chip_view(id.into_owned(), &thing))
             .collect()
+    }
+
+    /// The papers that go with the next message, for the placeholders of ready-made prompts.
+    pub(crate) fn papers(
+        &self,
+        context: &ChatContextSnapshot,
+        limit: &Limit<'_>,
+    ) -> PromptPapers {
+        const MAX_TITLES: usize = 20;
+        const MAX_TITLE_CHARS: usize = 300;
+        let things = self.things(context, limit);
+        let mut seen = HashSet::new();
+        let titles: Vec<&str> = things
+            .iter()
+            .flat_map(|(_, thing)| match thing {
+                Thing::Papers(papers) => {
+                    papers.iter().map(|p| (p.item_key.as_str(), p.title.as_str())).collect()
+                }
+                Thing::OpenPdf { key, title, .. } | Thing::Highlight { key, title, .. } => {
+                    vec![(*key, *title)]
+                }
+                Thing::Collection { .. } | Thing::Image(_) | Thing::File(_) => Vec::new(),
+            })
+            .filter(|(key, _)| seen.insert(*key))
+            .map(|(_, title)| title)
+            .collect();
+        PromptPapers {
+            count: titles.len(),
+            titles: titles
+                .into_iter()
+                .take(MAX_TITLES)
+                .map(|title| match clean_label(&short(title, MAX_TITLE_CHARS)) {
+                    title if title.is_empty() => "Untitled".to_owned(),
+                    title => title,
+                })
+                .collect(),
+        }
     }
 
     /// Titles of attached papers and collections that the chat cannot open. `own_collection` is
@@ -695,6 +770,38 @@ mod tests {
         assert_eq!(carried.labels.len(), 2);
         // What the user looks at stays.
         assert_eq!(labels(&chips, &context, &Limit::Everything).len(), 2);
+    }
+
+    #[test]
+    fn the_papers_for_prompts_are_those_of_the_chips_once_each_and_cleaned() {
+        let mut chips = Chips::default();
+        let context = reading("AAAA1111");
+        chips.set_reading(&context, None, None, Some((3, "text")));
+        let papers = chips.papers(&context, &Limit::Everything);
+        assert_eq!((papers.count, papers.titles), (1, vec!["Attention".to_owned()]));
+        let only = Limit::Papers(Cow::Owned(BTreeSet::from(["OTHER001".to_owned()])));
+        assert_eq!(chips.papers(&context, &only).count, 0);
+
+        let keys: Vec<String> = (0..25).map(|i| format!("KEY{i:05}")).collect();
+        let mut many = selected(&keys.iter().map(String::as_str).collect::<Vec<_>>());
+        many.selected_items[0].title = "Safe\u{202e}\u{e0041}\nnext line".to_owned();
+        many.selected_items[1].title = "\u{200b}".to_owned();
+        many.selected_items[2].title = "x".repeat(5_000);
+        let papers = Chips::default().papers(&many, &Limit::Everything);
+        assert_eq!((papers.count, papers.titles.len()), (25, 20));
+        assert_eq!(papers.titles[..2], ["Safe next line", "Untitled"]);
+        assert!(papers.titles[2].chars().count() <= 301);
+    }
+
+    #[test]
+    fn plugins_that_call_themselves_alike_are_told_apart() {
+        let offered: OfferedPrompts = [("a@x", "Same"), ("b@x", "sa\u{202e}me"), ("c@x", "\u{200b}")]
+            .into_iter()
+            .map(|(id, name)| (id.to_owned(), name.to_owned(), Arc::from([])))
+            .collect();
+        let names: Vec<_> =
+            prompts_for_chat(&offered).into_iter().map(|p| p.plugin_name).collect();
+        assert_eq!(names, ["Same (a@x)", "same (b@x)", "c@x"]);
     }
 
     #[test]

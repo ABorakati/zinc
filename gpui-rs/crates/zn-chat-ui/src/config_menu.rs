@@ -1,5 +1,5 @@
-//! The menus under the message box: the assistant, and the options it advertises (mode, model,
-//! thinking level and so on).
+//! The menus under the message box: the assistant, the options it advertises (mode, model,
+//! thinking level and so on), and the prompts of plugins.
 //!
 //! The assistant sends the options, so nothing here knows what one means. Its category only
 //! picks an icon, and a model's name only its maker's logo. A menu is Ely's popover over its list
@@ -23,6 +23,7 @@ use gpui::{
 use crate::contract::{
     AgentProviderKind, ChatSidebarEvent, DynamicConfigKindView, DynamicConfigOptionView,
 };
+use crate::prompts::PluginPrompt;
 use crate::security::sanitize_display_text;
 use crate::sidebar::ChatSidebarView;
 
@@ -319,7 +320,14 @@ pub(crate) fn dropdown(
 pub(crate) struct Pick {
     /// The option and value the row stands for, which also name the row for tests.
     key: (String, Option<String>),
-    event: ChatSidebarEvent,
+    act: Act,
+}
+
+#[derive(Clone)]
+pub(crate) enum Act {
+    Send(ChatSidebarEvent),
+    /// Adds the prompt with this plugin's id and prompt id to the message.
+    UsePrompt(String, String),
 }
 
 pub(crate) enum Row {
@@ -349,12 +357,35 @@ impl Row {
         Self::Choice {
             pick: Pick {
                 key: (group.to_owned(), Some(key.to_owned())),
-                event,
+                act: Act::Send(event),
             },
             label,
             description: None,
             icon: Some(icon),
             current,
+            disabled,
+        }
+    }
+
+    /// A ready-made prompt; `note` says what it adds, or why it cannot be used now.
+    pub(crate) fn prompt(
+        plugin: &str,
+        prompt: &PluginPrompt,
+        note: String,
+        disabled: bool,
+    ) -> Self {
+        Self::Choice {
+            pick: Pick {
+                key: (plugin.to_owned(), Some(prompt.id.clone())),
+                act: Act::UsePrompt(plugin.to_owned(), prompt.id.clone()),
+            },
+            label: prompt.title.clone(),
+            description: Some(note),
+            icon: prompt
+                .icon
+                .as_ref()
+                .map(|name| Icon::from_path(format!("icons/{name}.svg"))),
+            current: false,
             disabled,
         }
     }
@@ -383,10 +414,10 @@ fn rows(options: &[DynamicConfigOptionView], assistant: Option<AgentProviderKind
                     rows.push(Row::Choice {
                         pick: Pick {
                             key: (option.id.clone(), Some(choice.value.clone())),
-                            event: ChatSidebarEvent::SetConfigOption {
+                            act: Act::Send(ChatSidebarEvent::SetConfigOption {
                                 config_id: option.id.clone(),
                                 value: choice.value.clone(),
-                            },
+                            }),
                         },
                         icon: models.then(|| model_icon(assistant, &choice.value, &label)),
                         label,
@@ -400,10 +431,10 @@ fn rows(options: &[DynamicConfigOptionView], assistant: Option<AgentProviderKind
                 // One row per switch, whatever it is set to.
                 pick: Pick {
                     key: (option.id.clone(), None),
-                    event: ChatSidebarEvent::SetConfigOptionBool {
+                    act: Act::Send(ChatSidebarEvent::SetConfigOptionBool {
                         config_id: option.id.clone(),
                         value: !current_value,
-                    },
+                    }),
                 },
                 label: on_off(true).to_owned(),
                 description: option.description.as_deref().map(|d| text(d, 240)),
@@ -485,7 +516,12 @@ fn menu(
     let send: Rc<dyn Fn(&Pick, &mut Window, &mut App)> = Rc::new(move |pick, window, cx| {
         close(window, cx);
         let _ = view.update(cx, |view, cx| {
-            view.emit_sidebar_event(pick.event.clone());
+            match &pick.act {
+                Act::Send(event) => {
+                    view.emit_sidebar_event(event.clone());
+                }
+                Act::UsePrompt(plugin, prompt) => view.use_prompt(plugin, prompt, window, cx),
+            }
             cx.notify();
         });
     });
@@ -497,6 +533,11 @@ fn menu(
     let marked = rows
         .iter()
         .any(|row| matches!(row, Row::Choice { icon: Some(_), .. }));
+    // A menu of commands has nothing to tick.
+    let ticked = rows.iter().any(|row| match row {
+        Row::Choice { pick, current, .. } => *current || pick.key.1.is_none(),
+        Row::Heading(_) => false,
+    });
     let (mut choice_ix, mut pick_ix) = (0usize, 0usize);
     let mut children = Vec::with_capacity(rows.len());
     for row in rows {
@@ -534,7 +575,7 @@ fn menu(
                     .flex()
                     .flex_row()
                     .gap(px(6.))
-                    .child(tick)
+                    .when(ticked, |leading| leading.child(tick))
                     .when(marked, |leading| {
                         leading.child(
                             div()
@@ -553,6 +594,7 @@ fn menu(
                                 .text_size(heading_size)
                                 .text_color(colors.fg_muted)
                                 .line_clamp(3)
+                                .text_ellipsis()
                                 .child(description),
                         )
                     });

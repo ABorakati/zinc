@@ -38,7 +38,7 @@
 /// | `mcp`       | `plugin-mcp`       | `library` plus mcp (register tools for AI agents) and the mcp-handler callback; not with `extend` (use `full`) |
 /// | `extend`    | `plugin-extend`    | extend (menus, columns, panes, ...) and the extend-handlers callbacks |
 /// | `dialogs`   | `plugin-dialogs`   | ui imports (dialogs, toasts, windows, push) without ui-events |
-/// | `ui`        | `plugin-ui`        | ui imports and the ui-events callbacks |
+/// | `ui`        | `plugin-ui`        | ui imports, the ui-events callbacks, and chat (prompts for AI Chat) |
 /// | `reader`    | `plugin-reader`    | annotations, reader, note-editor, reader-events, note-events |
 /// | `full`      | `plugin`           | everything, including net, fs, clipboard, shell, secrets, mcp, web-extractor |
 ///
@@ -163,7 +163,7 @@ pub mod host {
     #[cfg(feature = "dialogs")]
     pub use crate::bindings::zinc::plugin::ui;
     #[cfg(any(feature = "ui", feature = "full", all(feature = "dialogs", feature = "reader")))]
-    pub use crate::bindings::zinc::plugin::research;
+    pub use crate::bindings::zinc::plugin::{chat, research};
     #[cfg(feature = "reader")]
     pub use crate::bindings::zinc::plugin::{annotations, note_editor, reader};
     #[cfg(any(feature = "mcp", feature = "full", all(feature = "dialogs", feature = "reader")))]

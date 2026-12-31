@@ -35,8 +35,9 @@ use zn_plugin_sup::{
 };
 
 use crate::host_bridge::{
-    dispatch_host_import, is_supported_host_capability, HostCallMeta, PluginHostContext,
+    dispatch_host_import, localizer, is_supported_host_capability, HostCallMeta, PluginHostContext,
 };
+use crate::host_chat::ChatPrompts;
 use crate::host_extend::SharedExtendRegistry;
 use crate::host_reader::{dispatch_reader_import, PluginReaderHost};
 use crate::host_research::{dispatch_research_import, ResearchHostState, ResearchWorkflowBridge};
@@ -71,7 +72,7 @@ use crate::web_extractor::{
 mod plugin_events;
 mod reader_popup;
 pub use reader_popup::{
-    ReaderPopupAction, ReaderPopupView, is_pdf_selection_popup_listener, sanitize_popup_label,
+    ReaderPopupAction, ReaderPopupView, is_pdf_selection_popup_listener,
 };
 
 pub use plugin_events::{
@@ -213,6 +214,7 @@ struct SharedImportState {
     host_context: Option<PluginHostContext>,
     ui_host: PluginUiHost,
     extend_registry: SharedExtendRegistry,
+    chat_prompts: ChatPrompts,
     reader_host: PluginReaderHost,
     research_host: ResearchHostState,
     runtime_contributions: Vec<PluginContribution>,
@@ -325,6 +327,20 @@ impl InProcessHostDispatcher {
             if let Some(value) = dispatch_research_import(&research_host, plugin_id, &fk, args)? {
                 return Ok(value);
             }
+        }
+        if sh == "chat" {
+            let (prompts, dir, locale) = {
+                let st = self.state.lock().map_err(|_| {
+                    ComponentImportError::Trap("host import state poisoned".to_owned())
+                })?;
+                (
+                    st.chat_prompts.clone(),
+                    st.plugin_dirs.get(plugin_id).cloned(),
+                    st.host_context.as_ref().map(PluginHostContext::current_locale),
+                )
+            };
+            let localize = localizer(dir.as_deref(), locale.as_deref().unwrap_or("en-US"));
+            return prompts.call(plugin_id, &fk, args, localize);
         }
         if sh == "ui" || sh == "extend" || sh == "reader" {
             let (ui_host, extend_registry, reader_host, capabilities) = {
@@ -1378,6 +1394,21 @@ impl PluginHostRuntime {
         self.shared_imports
             .lock()
             .map(|st| st.extend_registry.clone())
+            .unwrap_or_default()
+    }
+
+    /// Keeps the prompts of the plugins this host runs in `prompts`, which a window already reads.
+    pub fn set_chat_prompts(&self, prompts: ChatPrompts) {
+        if let Ok(mut st) = self.shared_imports.lock() {
+            st.chat_prompts = prompts;
+        }
+    }
+
+    /// The ready-made prompts plugins offer in AI Chat, for the UI to read.
+    pub fn chat_prompts(&self) -> ChatPrompts {
+        self.shared_imports
+            .lock()
+            .map(|st| st.chat_prompts.clone())
             .unwrap_or_default()
     }
 

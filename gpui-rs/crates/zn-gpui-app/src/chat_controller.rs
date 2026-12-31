@@ -4043,10 +4043,10 @@ impl ChatController {
             &self.pinned_keys,
             &self.context,
         );
-        let context_chips = if self.enabled {
-            self.chips.views(&self.context, &limit)
+        let (context_chips, prompt_papers) = if self.enabled {
+            (self.chips.views(&self.context, &limit), self.chips.papers(&self.context, &limit))
         } else {
-            Vec::new()
+            Default::default()
         };
         let own_collection = self
             .active_scope
@@ -4091,6 +4091,7 @@ impl ChatController {
                 .map(|(_, view)| view.clone())
                 .collect(),
             context_chips,
+            prompt_papers,
             catalog: self.catalog_view(),
             sign_in: self.sign_in.clone(),
             custom_agent_summary,

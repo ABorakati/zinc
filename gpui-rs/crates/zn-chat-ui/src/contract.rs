@@ -1597,6 +1597,15 @@ impl ProposalReviewItem {
     }
 }
 
+/// The papers that go with the next message, for the placeholders of ready-made prompts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptPapers {
+    /// The first of them.
+    pub titles: Vec<String>,
+    pub count: usize,
+}
+
 /// Complete authoritative state snapshot pushed from the chat controller into
 /// [`ChatSidebarView`](crate::ChatSidebarView).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1626,6 +1635,8 @@ pub struct ChatSidebarSnapshot {
     pub pending_questions: Vec<PendingQuestionView>,
     #[serde(default)]
     pub context_chips: Vec<ContextChipView>,
+    #[serde(default)]
+    pub prompt_papers: PromptPapers,
     /// `Some` while the "Add assistant" page is open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog: Option<CatalogView>,
@@ -1690,6 +1701,7 @@ impl Default for ChatSidebarSnapshot {
             pending_changes: Vec::new(),
             pending_questions: Vec::new(),
             context_chips: Vec::new(),
+            prompt_papers: PromptPapers::default(),
             catalog: None,
             sign_in: None,
             custom_agent_summary: None,

@@ -20,6 +20,8 @@ pub mod host_bridge;
 #[path = "host_bridge_wasm.rs"]
 pub mod host_bridge;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod host_chat;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod host_extend;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod host_reader;
@@ -43,6 +45,7 @@ pub mod plugin_grants;
 mod plugin_permissions;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod plugin_secrets;
+pub mod plugin_text;
 pub mod plugin_ui;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -82,6 +85,8 @@ pub use host_bridge::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use host_bridge::set_app_in_focus;
+#[cfg(not(target_arch = "wasm32"))]
+pub use host_chat::{ChatPrompt, ChatPrompts};
 #[cfg(not(target_arch = "wasm32"))]
 pub use host_extend::{ExtendRegistry, SharedExtendRegistry};
 #[cfg(not(target_arch = "wasm32"))]

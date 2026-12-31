@@ -55,6 +55,9 @@ world plugin {
   // ---- mcp area (mcp.wit) ------------------------------------------------------------------------------------
   import mcp;
 
+  // ---- AI Chat area (chat.wit) ---------------------------------------------------------------------------
+  import chat;
+
   // ---- what the plugin implements ------------------------------------------------------------------------
   export lifecycle;
   export events;
@@ -76,7 +79,7 @@ world plugin {
 /// it (lifecycle.wit: lifecycle, events, app, plugins, prefs, secrets, l10n, log, timers, net, net-events, fs, clipboard,
 /// shell, util, permissions; library.wit: library, attachments, fulltext, schema, cite, translate, sync-control, data-utils,
 /// notifier, notifier-handler; extend.wit: extend, extend-handlers; ui.wit: ui, ui-events; reader.wit: annotations, reader,
-/// note-editor, reader-events, note-events; mcp.wit: mcp, mcp-handler; extract.wit: web-extractor; types.wit: types, used by the others).
+/// note-editor, reader-events, note-events; mcp.wit: mcp, mcp-handler; chat.wit: chat; extract.wit: web-extractor; types.wit: types, used by the others).
 /// The one exception is format.wit: document-format, which only `plugin-format` exports (see that world).
 world plugin-minimal {
   import app;
@@ -86,6 +89,7 @@ world plugin-minimal {
   import timers;
   import extend;
   import ui;
+  import chat;
 
   export lifecycle;
   export events;
@@ -146,13 +150,14 @@ world plugin-extend {
 }
 
 /// `plugin-extend` plus plugin-drawn views (item pane sections, dialogs, windows, popovers): the `ui` imports and the
-/// `ui-events` callbacks, plus the deny-by-default `research` workflow bridge. The biggest family by far (`ui.node-kind`
+/// `ui-events` callbacks, plus the deny-by-default `research` workflow bridge and the prompts for AI Chat (`chat`). The biggest family by far (`ui.node-kind`
 /// has 40 cases, `ui.style` 50 fields).
 world plugin-ui {
   include plugin-extend;
 
   import ui;
   import research;
+  import chat;
 
   export ui-events;
 }

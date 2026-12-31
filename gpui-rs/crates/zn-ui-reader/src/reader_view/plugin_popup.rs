@@ -1,7 +1,8 @@
 //! Show plugin buttons inside the existing PDF text selection card; plugin code never runs
 //! on GPUI's render/input thread.
 use super::*;
-use zn_wasm_runtime::plugins::{ReaderPopupAction, ReaderPopupView, sanitize_popup_label};
+use zn_wasm_runtime::plugin_text::clean_label;
+use zn_wasm_runtime::plugins::{ReaderPopupAction, ReaderPopupView};
 
 pub(super) struct MountedPopup {
     view: ReaderPopupView,
@@ -114,9 +115,9 @@ impl ReaderView {
                 .plugins
                 .iter()
                 .find(|plugin| plugin.id == id)
-                .map(|plugin| sanitize_popup_label(&plugin.name))
+                .map(|plugin| clean_label(&plugin.name))
                 .unwrap_or_default();
-            let id = sanitize_popup_label(id);
+            let id = clean_label(id);
             let owner = if name.is_empty() || name == id {
                 format!("Plugin: {id}")
             } else {

@@ -599,6 +599,8 @@ pub struct ZincApp {
     #[cfg(not(target_arch = "wasm32"))]
     chat_sidebar_view: Option<Entity<zn_chat_ui::ChatSidebarView>>,
     #[cfg(not(target_arch = "wasm32"))]
+    chat_prompts_shown: crate::chat_context::OfferedPrompts,
+    #[cfg(not(target_arch = "wasm32"))]
     queued_chat_quotes: Vec<zn_ui_state::ChatQuote>,
     #[cfg(not(target_arch = "wasm32"))]
     chat_semantic_snap: std::sync::Arc<std::sync::Mutex<Option<(String, String)>>>,
@@ -1533,6 +1535,7 @@ impl ZincApp {
                         let elastic = state.read(cx).elastic_scrolling;
                         view.update(cx, |v, cx| v.set_elastic_scrolling(elastic, cx));
                     }
+                    this.sync_chat_prompts(cx);
                     if enabled {
                         let sem_snap = {
                             let st = state.read(cx);
@@ -1735,6 +1738,8 @@ impl ZincApp {
             chat_controller: None,
             #[cfg(not(target_arch = "wasm32"))]
             chat_sidebar_view: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            chat_prompts_shown: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             queued_chat_quotes: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -6825,8 +6830,25 @@ impl ZincApp {
         view.update(cx, |v, cx| v.set_elastic_scrolling(elastic, cx));
         self.chat_sidebar.mounted_view = Some(view.clone().into());
         self.chat_sidebar_view = Some(view);
+        self.chat_prompts_shown.clear();
+        self.sync_chat_prompts(cx);
         self.chat_snapshot_dirty = false;
         self.ensure_chat_pump(cx);
+    }
+
+    /// Gives AI Chat the prompts plugins offer now.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sync_chat_prompts(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.chat_sidebar_view.clone() else {
+            return;
+        };
+        let offered = self.state.read(cx).plugin_chat_prompts();
+        if offered == self.chat_prompts_shown {
+            return;
+        }
+        let shown = crate::chat_context::prompts_for_chat(&offered);
+        self.chat_prompts_shown = offered;
+        view.update(cx, |v, cx| v.set_plugin_prompts(shown, cx));
     }
 
     fn sync_chat_sidebar_snapshot(&mut self, window: &mut Window, cx: &mut Context<Self>) {

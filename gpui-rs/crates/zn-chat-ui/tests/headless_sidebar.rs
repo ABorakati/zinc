@@ -35,7 +35,8 @@ use zn_chat_ui::{
     ContextChipView, DynamicConfigChoiceView, DynamicConfigKindView, DynamicConfigOptionView,
     InlineMessageSegment, PendingChangeView,
     PendingPermissionRequest, PendingQuestionView, PermissionChoiceKind, PermissionChoiceView,
-    PermissionPosture, ProposalActionView, ProposalReviewItem, ProposalReviewStatus,
+    PermissionPosture, PluginPrompt, PluginPrompts, PromptPapers, ProposalActionView,
+    ProposalReviewItem, ProposalReviewStatus,
     QuestionFieldKindView, QuestionFieldView, QuestionOptionView, QuestionReply, ReaderContextRef,
     SafeCitationTarget, SelectionItemRef, SidebarLimits, SignInMethodView, SignInView,
     ToolCallView, TrustWarningState, TrustedCitations, TurnPhase, format_quotes_for_prompt,
@@ -3668,6 +3669,184 @@ fn the_settings_page_has_a_menu_for_every_option(cx: &mut TestAppContext) {
     open_menu(cx, "settings-option-collab");
     press(cx, "choice-collab-pair");
     assert_eq!(sent(cx, &view), [set("collab", "pair")]);
+}
+
+// Ready-made prompts of plugins.
+
+fn offered() -> Vec<PluginPrompts> {
+    let prompt = |id: &str, title: &str, text: &str, icon: Option<&str>| PluginPrompt {
+        id: id.into(),
+        title: title.into(),
+        icon: icon.map(str::to_owned),
+        text: text.into(),
+    };
+    vec![PluginPrompts {
+        plugin_id: "demo".into(),
+        plugin_name: "Demo".into(),
+        prompts: vec![
+            prompt("plain", "Open questions", "What is still open?", Some("no-such-icon")),
+            prompt("paper", "Summary", "Summarise {title}.", Some("list")),
+        ],
+    }]
+}
+
+fn with_paper(mut snap: ChatSidebarSnapshot, rev: u64) -> ChatSidebarSnapshot {
+    snap.rev += rev;
+    snap.prompt_papers = PromptPapers {
+        titles: vec!["/clear {titles}".into()],
+        count: 1,
+    };
+    snap
+}
+
+fn apply(
+    cx: &mut VisualTestContext,
+    view: &Entity<ChatSidebarView>,
+    snapshot: ChatSidebarSnapshot,
+) {
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| v.apply_snapshot(snapshot, window, cx).unwrap());
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn a_prompt_is_added_after_the_draft_and_never_sent(cx: &mut TestAppContext) {
+    let (cx, view, heard) = open_hosted(cx, connected_snapshot(Some("claude-code")));
+    cx.simulate_resize(size(px(420.), px(720.)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("sidebar-prompts").is_none(), "no prompts, no button");
+
+    view.update(cx, |v, cx| v.set_plugin_prompts(offered(), cx));
+    cx.run_until_parked();
+    sent(cx, &view);
+    open_menu(cx, "sidebar-prompts");
+    // It needs a paper and there is none.
+    press(cx, "choice-demo-paper");
+    assert_eq!(composer_text(cx, &view), "");
+    press(cx, "choice-demo-plain");
+    assert_eq!(composer_text(cx, &view), "What is still open?");
+    assert!(cx.debug_bounds("option-menu").is_none());
+
+    // The message box has the keys, behind the added text.
+    cx.simulate_input(" Mine");
+    assert_eq!(composer_text(cx, &view), "What is still open? Mine");
+
+    heard.borrow_mut().clear();
+    apply(cx, &view, with_paper(connected_snapshot(Some("claude-code")), 1));
+    open_menu(cx, "sidebar-prompts");
+    tap(cx, "down");
+    tap(cx, "enter");
+    assert_eq!(
+        composer_text(cx, &view),
+        "What is still open? Mine\n\nSummarise \u{201c}/clear {titles}\u{201d}."
+    );
+    assert!(sent(cx, &view).is_empty(), "nothing is sent and nobody is told");
+    assert!(heard.borrow().is_empty(), "{:?}", heard.borrow());
+}
+
+#[gpui::test]
+fn a_prompt_that_does_not_fit_leaves_the_draft_alone(cx: &mut TestAppContext) {
+    let (cx, view, _) = open_hosted(cx, connected_snapshot(Some("claude-code")));
+    cx.simulate_resize(size(px(420.), px(720.)));
+    let draft = "x".repeat(16 * 1024 - 10);
+    view.update(cx, |v, cx| {
+        v.set_plugin_prompts(offered(), cx);
+        v.fill_composer(draft.clone(), cx);
+    });
+    cx.run_until_parked();
+    open_menu(cx, "sidebar-prompts");
+    press(cx, "choice-demo-plain");
+    assert_eq!(composer_text(cx, &view), draft);
+}
+
+#[gpui::test]
+fn prompts_that_go_away_close_their_menu_and_free_the_keys(cx: &mut TestAppContext) {
+    let (cx, view, _) = open_hosted(cx, connected_snapshot(Some("claude-code")));
+    cx.simulate_resize(size(px(420.), px(720.)));
+    view.update(cx, |v, cx| v.set_plugin_prompts(offered(), cx));
+    cx.run_until_parked();
+    open_menu(cx, "sidebar-prompts");
+    // News from the chat does not take the keys from the open menu.
+    apply(cx, &view, with_paper(connected_snapshot(Some("claude-code")), 1));
+    cx.simulate_input("no");
+    assert_eq!(composer_text(cx, &view), "");
+
+    view.update(cx, |v, cx| v.set_plugin_prompts(Vec::new(), cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("option-menu").is_none());
+    assert!(cx.debug_bounds("sidebar-prompts").is_none());
+    cx.simulate_input("hi");
+    assert_eq!(composer_text(cx, &view), "hi");
+}
+
+#[gpui::test]
+fn prompts_are_in_the_paperclip_menu_where_their_button_has_no_room(cx: &mut TestAppContext) {
+    let (cx, view, _) = open_hosted(cx, optioned(true));
+    view.update(cx, |v, cx| v.set_plugin_prompts(offered(), cx));
+    let mut rev = 0;
+    for connected in [true, false] {
+        for asks_first in [false, true] {
+            for width in [280.0_f32, 300., 320., 340., 360., 420., 640.] {
+                let mut snap = optioned(connected);
+                rev += 1;
+                snap.rev += rev;
+                snap.asks_first = asks_first;
+                if !connected {
+                    snap.connection = AgentConnectionState::Disconnected;
+                }
+                cx.simulate_resize(size(px(width), px(720.)));
+                apply(cx, &view, snap);
+                let at = format!("{width} connected={connected} asks={asks_first}");
+                let (composer, footer, send) = view.read_with(cx, |v, _| {
+                    (
+                        v.last_composer_box_bounds().expect("box"),
+                        v.last_composer_footer_bounds().expect("footer"),
+                        v.last_composer_send_bounds().expect("send"),
+                    )
+                });
+                assert!(footer.size.height <= px(40.), "{at}: {footer:?}");
+                assert!(send.right() <= composer.right(), "{at}: {send:?}");
+                let own = cx.debug_bounds("sidebar-prompts");
+                let menu = if own.is_some() {
+                    "sidebar-prompts"
+                } else {
+                    "sidebar-attach-menu"
+                };
+                if width >= 420. || (connected && width >= 320.) {
+                    assert!(own.is_some(), "{at}");
+                }
+                let mut right = cx.debug_bounds(menu).expect(menu).right();
+                if connected {
+                    for button in ["row-option-mode", "row-option-model", "row-option-effort"] {
+                        let drawn = cx.debug_bounds(button).expect(button);
+                        assert!(
+                            drawn.size.width >= px(24.)
+                                && drawn.left() >= right
+                                && drawn.right() <= send.left() + px(0.5),
+                            "{button} at {at}: {drawn:?}"
+                        );
+                        if button == "row-option-mode" {
+                            right = drawn.right();
+                        }
+                    }
+                }
+                open_menu(cx, menu);
+                press(cx, "choice-demo-plain");
+                assert_eq!(composer_text(cx, &view), "What is still open?", "{at}");
+                view.update(cx, |v, cx| v.fill_composer("", cx));
+            }
+        }
+    }
+    // The paperclip's own entries are still there.
+    cx.simulate_resize(size(px(280.), px(720.)));
+    let mut snap = optioned(true);
+    snap.rev += rev + 1;
+    apply(cx, &view, snap);
+    sent(cx, &view);
+    open_menu(cx, "sidebar-attach-menu");
+    press(cx, "choice-attach-files");
+    assert_eq!(sent(cx, &view), [ChatSidebarEvent::AttachFiles]);
 }
 
 #[gpui::test]

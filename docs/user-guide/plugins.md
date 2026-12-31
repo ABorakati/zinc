@@ -54,6 +54,10 @@ Every host call from a WebAssembly component is checked by the embedded Wasmtime
 
 A plugin can bring tools for AI agents and ask for the `mcp.expose` permission. Zinc does not offer these tools yet: that needs a switch for each plugin, which Settings does not have so far. The permission alone gives agents and [AI Chat](ai-chat.md) nothing. See [Tools from plugins](mcp.md#tools-from-plugins).
 
+## Prompts for AI Chat
+
+A plugin can bring ready-made prompts for [AI Chat](ai-chat.md#ready-made-prompts). It needs no permission for this: a prompt is only text that you add to your message yourself.
+
 ## Plugins that open more file types
 
 Some plugins let Zinc's reader open file types it cannot open on its own — for example, the community [DjVu Reader](https://github.com/ashutoshjangle/zinc-djvu-reader) plugin. Once a document-format plugin is installed and switched on, matching attachments open in a reader tab just like a PDF: zoom, rotate, page colours, thumbnails, find, the outline, links, selecting and copying text, highlights, underlines, notes, Reading View and Read Aloud all work. Finding and selecting text needs the file to have a text layer (scanned books usually have one from OCR). Your highlights and notes are saved in your library, as for a PDF; the file itself is never changed, so changing pages or saving annotations into the file stays PDF-only. The item pane shows the file type declared by the plugin. Switch the plugin off and such files open in your computer's default app again.

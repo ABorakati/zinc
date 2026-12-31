@@ -12,12 +12,12 @@ Contents: worlds; permissions; manifest; locale files; default prefs; ids.
 | `plugin-library` | + library, attachments, fulltext, schema, cite, translate, sync-control, data-utils, notifier | + notifier-handler |
 | `plugin-extend` | + extend (menus, columns, panes, section registration, toolbar, shortcuts) | + extend-handlers |
 | `plugin-dialogs` | + ui (toasts, dialogs, windows, `push`) | (no ui-events) |
-| `plugin-ui` | + ui | + ui-events (mount, on-event, ...) |
+| `plugin-ui` | + ui, chat (prompts for AI Chat, *Zinc 0.9.8+*) | + ui-events (mount, on-event, ...) |
 | `plugin-reader` | + annotations, reader, note-editor | + reader-events, note-events |
 | `plugin-mcp` | `plugin-library` + mcp (`register-tool`, `unregister-tool`) | + mcp-handler (`on-mcp-call`) |
 | `plugin-extractor` | `plugin-core` | + web-extractor (`detect`, `extract`) |
 | `plugin-format` *(Zinc 0.5.1+)* | minimal (no library/UI/net imports) | document-format (`open`, `render-page`, `page-words`, `outline`, `page-links`) |
-| `plugin` | + net, fs, clipboard, shell, secrets, util, permissions, plugins, mcp | + net-events, mcp-handler, web-extractor |
+| `plugin` | + net, fs, clipboard, shell, secrets, util, permissions, plugins, mcp, chat | + net-events, mcp-handler, web-extractor |
 
 Consequences that bite:
 

@@ -94,6 +94,14 @@ The message box shows what goes along with your question. Click the **x** on an 
 - **Papers**: drag them from the list onto the chat, or right-click them and choose **Add to AI Chat**.
 - **Files and images**: use the paperclip, drop them on the chat, or paste an image.
 
+### Ready-made prompts
+
+[Plugins](plugins.md) can bring ready-made prompts, such as "Summary in five points". When you have such a plugin, a button with a puzzle piece appears under the message box; in a narrow chat, the prompts are in the paperclip's menu. The menu shows which plugin each prompt is from.
+
+Picking a prompt adds its text after what you have already written. Nothing is sent until you press **Send**, so you can read and change it first. Some prompts are about your papers and stay grey until you select, open or attach one.
+
+The plugin does not see your question or the answer, and it is not told which prompt you pick.
+
 ## Citations and links
 
 Answers include inline citation links to exact lines, figures, tables, pages and notes in your library.

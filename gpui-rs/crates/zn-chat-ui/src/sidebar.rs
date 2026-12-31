@@ -71,9 +71,11 @@ use crate::contract::{
     ChatSidebarEvent, ChatSidebarSnapshot, ChatSourceSpec, ChatStreamStatus, CitationPreview,
     ContextChipKind, ContextChipView, DynamicConfigKindView, DynamicConfigOptionView,
     PendingChangeView, PendingPermissionRequest, PendingQuestionView, PermissionChoiceKind,
-    PermissionPosture, ProposalActionView, ProposalReviewItem, ProposalReviewStatus, SidebarLimits,
+    PermissionPosture, ProposalActionView, PromptPapers, ProposalReviewItem,
+    ProposalReviewStatus, SidebarLimits,
     SignInView, ToolCallView, TrustWarningState, TrustedCitations, TurnPhase, contains_nul,
 };
+use crate::prompts::{PluginPrompt, PluginPrompts};
 use crate::question::QuestionCard;
 use crate::rich_markdown::{
     MdBlock, RichRenderCtx, extract_citation_uris, parse_safe_markdown_ast, plain_text,
@@ -86,6 +88,20 @@ use crate::security::{
     sanitize_untrusted_markdown, validate_trusted_source,
 };
 use crate::widgets::WidgetHost;
+
+/// The id of the menu of ready-made prompts.
+const PROMPT_MENU: &str = "sidebar-prompts";
+
+/// The least room for the mode's value under the message box.
+const MIN_MODE_WIDTH: f32 = 28.;
+
+/// About how wide one letter is there.
+const LETTER: f32 = 7.;
+
+/// About how wide `text` is under the message box.
+fn letters_width(text: &str) -> f32 {
+    text.chars().count() as f32 * LETTER + 4.
+}
 
 /// Callback sink for sequenced Wave 2 sidebar events routed to the chat controller.
 pub type SidebarEventSink = Arc<dyn Fn(ChatControllerEnvelope) + Send + Sync>;
@@ -493,6 +509,10 @@ pub struct ChatSidebarView {
     expanded_change_details: BTreeSet<(String, usize)>,
     change_details_scroll: ScrollHandle,
     context_chips: Vec<ContextChipView>,
+    prompt_papers: PromptPapers,
+    plugin_prompts: Vec<PluginPrompts>,
+    /// The prompts went away, maybe with their menu open.
+    prompts_gone: bool,
     chips_scroll: ScrollHandle,
     composer_scroll: ScrollHandle,
     paste_dir: Option<PathBuf>,
@@ -648,6 +668,9 @@ impl ChatSidebarView {
             expanded_change_details: BTreeSet::new(),
             change_details_scroll: ScrollHandle::new(),
             context_chips: Vec::new(),
+            prompt_papers: PromptPapers::default(),
+            plugin_prompts: Vec::new(),
+            prompts_gone: false,
             chips_scroll: ScrollHandle::new(),
             composer_scroll: ScrollHandle::new(),
             paste_dir: config.paste_dir,
@@ -802,6 +825,106 @@ impl ChatSidebarView {
             self.elastic_scrolling = on;
             cx.notify();
         }
+    }
+
+    /// The ready-made prompts plugins offer now. With none, their button does not exist.
+    pub fn set_plugin_prompts(&mut self, mut offered: Vec<PluginPrompts>, cx: &mut Context<Self>) {
+        // An icon Zinc does not have would leave a gap.
+        for prompt in offered.iter_mut().flat_map(|plugin| &mut plugin.prompts) {
+            prompt.icon = prompt.icon.take().filter(|name| {
+                let path = format!("icons/{name}.svg");
+                matches!(cx.asset_source().load(&path), Ok(Some(_)))
+            });
+        }
+        if self.plugin_prompts != offered {
+            self.prompts_gone |= offered.is_empty();
+            self.plugin_prompts = offered;
+            cx.notify();
+        }
+    }
+
+    /// Adds a prompt to what the user is writing. Sending stays with the user.
+    pub(crate) fn use_prompt(
+        &mut self,
+        plugin: &str,
+        prompt: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(prompt) = self
+            .plugin_prompts
+            .iter()
+            .find(|p| p.plugin_id == plugin)
+            .and_then(|p| p.prompts.iter().find(|p| p.id == prompt))
+        else {
+            return;
+        };
+        let mut text = self.composer.read(cx).text().to_string();
+        if self.prompt_problem(prompt, text.len()).is_some() {
+            return;
+        }
+        if !text.trim().is_empty() {
+            text.push_str("\n\n");
+        } else {
+            text.clear();
+        }
+        text.push_str(&prompt.filled(&self.prompt_papers));
+        self.fill_composer(text, cx);
+        // To where the cursor is.
+        self.composer_scroll.scroll_to_bottom();
+        cx.defer_in(window, |this, window, cx| this.focus_composer(window, cx));
+    }
+
+    /// Why a prompt cannot be added to a message of `written` bytes.
+    fn prompt_problem(&self, prompt: &PluginPrompt, written: usize) -> Option<&'static str> {
+        if prompt.needs_paper() && self.prompt_papers.count == 0 {
+            Some("Select, open or attach a paper first.")
+        } else if written + 2 + prompt.filled_len(&self.prompt_papers)
+            > self.chat_limits.max_composer_bytes
+        {
+            Some("Your message is too long to add this.")
+        } else {
+            None
+        }
+    }
+
+    fn prompt_rows(&self, cx: &gpui::App) -> Vec<Row> {
+        let written = self.composer.read(cx).text().len();
+        let mut rows = Vec::new();
+        for plugin in &self.plugin_prompts {
+            rows.push(Row::Heading(format!("Plugin: {}", plugin.plugin_name)));
+            rows.extend(plugin.prompts.iter().map(|prompt| {
+                let problem = self.prompt_problem(prompt, written);
+                let note = problem
+                    .map_or_else(|| prompt.preview(&self.prompt_papers), str::to_owned);
+                Row::prompt(&plugin.plugin_id, prompt, note, problem.is_some())
+            }));
+        }
+        rows
+    }
+
+    /// The paperclip's entries as rows, for a sidebar too narrow to give the prompts a button.
+    fn attach_rows(&self) -> Vec<Row> {
+        let selected = self.selected_item_count.max(self.context.selected_items.len());
+        let row = |key: &str, label: &str, icon, disabled, event| {
+            Row::action("attach", key, label.to_owned(), Icon::new(icon), false, disabled, event)
+        };
+        let mut rows = vec![
+            Row::Heading("Add to message".into()),
+            row("files", "Files or images…", IconName::File, false, ChatSidebarEvent::AttachFiles),
+            row(
+                "selected",
+                "Selected papers",
+                IconName::FileText,
+                selected == 0,
+                ChatSidebarEvent::AttachSelectedPapers,
+            ),
+        ];
+        if self.active_collection_name.is_some() {
+            let event = ChatSidebarEvent::AttachCollection;
+            rows.push(row("collection", "This collection", IconName::Folder, false, event));
+        }
+        rows
     }
 
     /// Test hook: the scroll position of the pending-change details.
@@ -1695,6 +1818,7 @@ impl ChatSidebarView {
         // A change can remove an option whose menu is open: the keys go back to the message box.
         if self.menu_focus.is_focused(window)
             && let Some(open) = self.open_menu.borrow().as_deref()
+            && open != PROMPT_MENU
             && !self.config_options.iter().any(|o| o.id == open)
         {
             self.focus_composer(window, cx);
@@ -1704,6 +1828,7 @@ impl ChatSidebarView {
         self.pending_changes = snapshot.pending_changes;
         let pending_questions = snapshot.pending_questions;
         self.context_chips = snapshot.context_chips;
+        self.prompt_papers = snapshot.prompt_papers;
         self.catalog = snapshot.catalog;
         self.sign_in = snapshot.sign_in;
         self.custom_agent_summary = snapshot.custom_agent_summary;
@@ -2175,18 +2300,37 @@ impl ChatSidebarView {
         shorten_label(self.assistant_name(), max_chars).into()
     }
 
+    /// What is left of the row under the message box beside so many icon buttons.
+    fn spare_width(&self, buttons: usize) -> f32 {
+        const PADDING: f32 = 34.;
+        /// With its gap.
+        const BUTTON: f32 = 28.;
+        let asks = if self.asks_first { 20. } else { 0. };
+        f32::from(self.sidebar_width) - PADDING - buttons as f32 * BUTTON - asks
+    }
+
+    /// Whether the prompts can have a button beside those of `menus`. Where they cannot, they are
+    /// in the paperclip's menu.
+    fn prompt_button_fits(&self, menus: &[Vec<DynamicConfigOptionView>], has_model: bool) -> bool {
+        /// "Model" with its arrow, while there is no list of models.
+        const NO_MODEL: f32 = 72.;
+        const ARROW: f32 = 18.;
+        let mut need = if has_model { 0. } else { NO_MODEL };
+        if menus.is_empty() {
+            need += letters_width(&self.compact_assistant_label()) + ARROW;
+        } else if menus.iter().any(|menu| menu[0].category.as_deref() == Some("mode")) {
+            need += MIN_MODE_WIDTH;
+        }
+        self.spare_width(5 + menus.len()) >= need
+    }
+
     /// What fits under the message box beside the icons: the room of each button's value, the
     /// assistant's name, and the words of "Asks first". Values go before icons, and the mode's
     /// value stays.
-    fn fit_row(&self, menus: &[Vec<DynamicConfigOptionView>]) -> RowFit {
-        // Widths of the sidebar's padding, an icon button with its gap, and one letter.
-        const PADDING: f32 = 34.;
-        const BUTTON: f32 = 28.;
-        const LETTER: f32 = 7.;
-        let text = |s: &str| s.chars().count() as f32 * LETTER + 4.;
-        let asks = if self.asks_first { 20. } else { 0. };
-        let buttons = (4 + menus.len()) as f32;
-        let mut spare = f32::from(self.sidebar_width) - PADDING - buttons * BUTTON - asks;
+    fn fit_row(&self, menus: &[Vec<DynamicConfigOptionView>], prompt_button: bool) -> RowFit {
+        let text = letters_width;
+        let buttons = 4 + menus.len() + usize::from(prompt_button);
+        let mut spare = self.spare_width(buttons);
         let mut labels = vec![None; menus.len()];
         let mut take = |category: &str, spare: &mut f32| {
             for (menu, label) in menus.iter().zip(&mut labels) {
@@ -2195,7 +2339,7 @@ impl ChatSidebarView {
                 }
                 let want = text(&current_label(&menu[0]));
                 if category == "mode" {
-                    *label = Some(px(want.min(spare.max(4. * LETTER))));
+                    *label = Some(px(want.min(spare.max(MIN_MODE_WIDTH))));
                 } else if want <= *spare {
                     *label = Some(px(want));
                 } else {
@@ -2228,6 +2372,28 @@ impl ChatSidebarView {
             open: self.open_menu.clone(),
             view: cx.entity().downgrade(),
         }
+    }
+
+    /// An icon button whose menu has prompts of plugins, so that the keys come back when those go.
+    fn icon_menu(
+        &self,
+        id: &'static str,
+        name: SharedString,
+        icon: Icon,
+        rows: Vec<Row>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let title = name.to_string();
+        let face = Face {
+            id: id.into(),
+            name,
+            icon,
+            label: None,
+            chevron: false,
+            warns: false,
+            disabled: false,
+        };
+        dropdown(face, title, Some(PROMPT_MENU.into()), rows, self.menu_host(cx), cx)
     }
 
     fn assistant_rows(&self) -> Vec<Row> {
@@ -6503,7 +6669,9 @@ impl ChatSidebarView {
         let has_model = menus
             .iter()
             .any(|menu| menu[0].category.as_deref() == Some("model"));
-        let fit = (!menus.is_empty()).then(|| self.fit_row(&menus));
+        let prompts = enabled && !self.plugin_prompts.is_empty();
+        let prompt_button = prompts && self.prompt_button_fits(&menus, has_model);
+        let fit = (!menus.is_empty()).then(|| self.fit_row(&menus, prompt_button));
         let assistant_label = match &fit {
             Some(fit) => fit.assistant.clone(),
             None => Some(self.compact_assistant_label()),
@@ -6518,7 +6686,13 @@ impl ChatSidebarView {
         };
         let agents_empty = self.agents.is_empty();
 
-        let attach_picker = if enabled {
+        let attach_picker = if prompts && !prompt_button {
+            let mut rows = self.attach_rows();
+            rows.extend(self.prompt_rows(cx));
+            let name = SharedString::from("Add to message");
+            self.icon_menu("sidebar-attach-menu", name, Icon::new(IconName::Paperclip), rows, cx)
+                .into_any_element()
+        } else if enabled {
             menu_under(
                 "sidebar-attach-menu".into(),
                 &attach_menu,
@@ -6542,6 +6716,12 @@ impl ChatSidebarView {
                 .disabled(true)
                 .into_any_element()
         };
+
+        let prompt_picker = prompt_button.then(|| {
+            let name = SharedString::from("Prompts from plugins");
+            let icon = Icon::from_path("icons/puzzle.svg");
+            self.icon_menu(PROMPT_MENU, name, icon, self.prompt_rows(cx), cx)
+        });
 
         let assistant_picker = dropdown(
             Face {
@@ -6679,6 +6859,7 @@ impl ChatSidebarView {
             .items_center()
             .gap(px(2.))
             .child(div().flex_none().child(attach_picker))
+            .children(prompt_picker.map(|picker| div().flex_none().child(picker)))
             .child(div().flex_none().child(perm_control))
             .when(self.asks_first, |row| {
                 const TIP: &str = "This assistant asks before it changes files or runs commands.";
@@ -7057,6 +7238,12 @@ impl ChatSidebarView {
 
 impl Render for ChatSidebarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.prompts_gone)
+            && self.menu_focus.is_focused(window)
+            && self.open_menu.borrow().as_deref() == Some(PROMPT_MENU)
+        {
+            self.focus_composer(window, cx);
+        }
         if self.pending_focus_composer {
             self.pending_focus_composer = false;
             self.focus_composer(window, cx);

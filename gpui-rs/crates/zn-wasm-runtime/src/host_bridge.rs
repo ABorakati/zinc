@@ -4221,6 +4221,19 @@ fn date_text(epoch_ms: u64, with_time: bool) -> String {
     iso.get(..end).unwrap_or(&iso).replace('T', " ")
 }
 
+/// Turns `localized-string` values into text with the plugin's own messages.
+pub(crate) fn localizer(plugin_dir: Option<&Path>, locale: &str) -> impl Fn(&Value) -> String {
+    let table = load_plugin_l10n_table(plugin_dir, locale);
+    move |text| {
+        let value = field(text, "val");
+        match field(text, "tag").as_str() {
+            Some("localized") => format_message(&table, value),
+            Some("plain") => value.as_str().unwrap_or_default().to_owned(),
+            _ => String::new(),
+        }
+    }
+}
+
 /// Formats one `l10n-ref`: the message, else its fallback, else its id.
 fn format_message(table: &BTreeMap<String, String>, message: &Value) -> String {
     let id = field(message, "id").as_str().unwrap_or("");

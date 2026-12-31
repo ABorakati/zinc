@@ -257,6 +257,26 @@ export const { lifecycle, events, mcpHandler } = plugin;   // mcpHandler must be
 
 From `plugin-api/samples/mcp-tools` (run in the plugin runtime by `plugin-api/samples/test.ts`) and `scaffold.ts --with mcp` (run with `smoke.ts --call mcp-handler.on-mcp-call '["count_tagged", "{\"tag\":\"x\"}"]'`). Arguments arrive already checked against `input`. `fill()` does not default variant fields: pass `scope: { tag: "all" }`. `mcpManifest([countTagged])` prints the manifest block. Hand-over note for the user: the tools stay hidden until they turn on "Offer <plugin>'s tools to AI agents" in Settings > Plugins, and agents reach them only on the running app's HTTP MCP endpoint.
 
+## Prompts for AI Chat (world `plugin-minimal`, `plugin-ui` or `plugin`; Zinc 0.9.8+; no permission)
+
+```js
+import { definePlugin, ext } from "<zinc>/plugin-api/sdk/js/src/index.ts";
+import chat from "zinc:plugin/chat@0.1.0";
+
+const plugin = definePlugin({
+	lifecycle: {
+		startup() {
+			chat.setPrompts([   // replaces this plugin's prompts, all or none; at most 32, title 80 and text 2000 characters
+				ext.chatPrompt("summary", "Summary in five points", "Summarise {title} in five points.", "list"),
+			]);
+		},
+	},
+});
+export const { lifecycle, events, uiEvents, extendHandlers } = plugin;
+```
+
+From `plugin-api/samples/reading-prompts` (run by `plugin-api/samples/test.ts`). Zinc adds the text to the user's message; it is never sent by itself and the plugin is not told. `{title}`, `{titles}` and `{count}` stand for the papers that go with the message. A text that starts with `/` or `!` is refused. Set `zinc.min_version` to `0.9.8`; an older Zinc answers `unavailable`. Details: `docs/developer-guide/wasm-plugins/chat.md`.
+
 ## Web metadata extractor (`plugin-extractor`)
 
 World `plugin-extractor` (`zinc:plugin/web-extractor@0.1.0`), `activation_events: ["onWebExtract"]`, **zero permissions required**, plus `web_extractor` (`label`, `url_patterns`, `priority`) in `manifest.json`. `URL` and `URLSearchParams` are available via `@zinc/plugin-sdk`'s prelude.

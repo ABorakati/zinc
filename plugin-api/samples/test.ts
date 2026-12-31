@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-// bun plugin-api/samples/test.ts [--only word-count|quick-tags|attachment-order|chinese-title|mcp-tools|highlight-export] [--keep]
+// bun plugin-api/samples/test.ts [--only word-count|quick-tags|attachment-order|chinese-title|mcp-tools|highlight-export|reading-prompts] [--keep]
 //
 // Builds the sample plugins with tools/plugin-kit/scripts/build-plugin.ts (the JS ones through sdk/js/scripts/build.ts, which
 // bundles the SDK and then calls it), loads each into Zinc's own plugin runtime (the Rust crate zn-wasm-runtime, the same Wasmtime
@@ -339,6 +339,24 @@ const samples: Sample[] = [
 				eq(missing?.tag, "not-found", "unknown item: not-found");
 				check(String(missing?.val).includes("no item ZZZZZZZZ"), "with the plugin's message", missing);
 				check(await stillRunning(p), "plugin is still running after errors");
+			} finally {
+				await p.shutdown();
+			}
+		},
+	},
+	{
+		name: "reading-prompts",
+		build: (out) => buildJsPlugin({ dir: join(here, "reading-prompts"), out, log: (l) => console.error("   ", l) }),
+		async run(out) {
+			const p = await open(out, {});
+			try {
+				const set = calledWith(p, "chat.set-prompts");
+				eq(set.length, 1, "startup sets the prompts once");
+				check(set[0]?.error === undefined, "the runtime accepts them", set[0]?.error);
+				eq((set[0]?.args[0] as any[]).map((prompt) => prompt.id), ["summary", "compare", "gaps"], "three prompts");
+				const refused = async (text: string) => host(p, "chat", "set-prompts", [[{ id: "x", title: { tag: "plain", val: "X" }, text: { tag: "plain", val: text } }]]).then(() => "ok", (e) => e.payload?.tag ?? String(e));
+				eq(await refused("/clear"), "invalid-argument", "a text that starts like a command is refused");
+				check(await stillRunning(p), "plugin is still running");
 			} finally {
 				await p.shutdown();
 			}

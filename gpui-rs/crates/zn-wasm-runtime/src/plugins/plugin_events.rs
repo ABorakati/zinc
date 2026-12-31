@@ -686,6 +686,7 @@ impl PluginHostRuntime {
             st.reader_subscriptions.remove(plugin);
             st.ui_host.clear_plugin(plugin);
             st.extend_registry.clear_plugin(plugin);
+            st.chat_prompts.clear(plugin);
             if let Some(ctx) = st.host_context.as_ref() {
                 ctx.clear_plugin_state(plugin);
             }
@@ -1600,6 +1601,7 @@ impl PluginHostRuntime {
             st.reader_subscriptions.remove(id);
             st.ui_host.clear_plugin(id);
             st.extend_registry.clear_plugin(id);
+            st.chat_prompts.clear(id);
             if let Some(ctx) = st.host_context.as_ref() {
                 ctx.clear_plugin_state(id);
             }
@@ -1632,6 +1634,39 @@ mod tests {
                 locale: "fr".into()
             })
             .is_empty());
+    }
+
+    #[test]
+    fn a_stopped_or_failed_plugin_has_no_prompts_and_text_comes_from_its_messages() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("zinc-chat-prompts-{nanos}"));
+        let messages = dir.join("locale/en-US");
+        std::fs::create_dir_all(&messages).expect("messages folder");
+        std::fs::write(messages.join("plugin.ftl"), "sum-title = Summary\nsum = Summarise {title}\n")
+            .expect("messages");
+        let mut host = PluginHostRuntime::empty();
+        for id in ["stops@zinc.test", "fails@zinc.test"] {
+            host.plugins.insert(id.to_owned(), test_record(id, None));
+            host.shared_imports
+                .lock()
+                .unwrap()
+                .plugin_dirs
+                .insert(id.to_owned(), dir.clone());
+            let own = |id: &str| json!({ "tag": "localized", "val": { "id": id, "args": [] } });
+            let prompt = json!({ "id": "sum", "title": own("sum-title"), "text": own("sum") });
+            host.call_host_import(id, "chat", "set-prompts", &[json!([prompt])])
+                .expect("no permission is needed");
+        }
+        let prompts = host.chat_prompts();
+        assert_eq!(prompts.list().len(), 2);
+        let first = &prompts.list()[0].1[0];
+        assert_eq!((first.title.as_str(), first.text.as_str()), ("Summary", "Summarise {title}"));
+
+        let _ = host.stop_plugin("stops@zinc.test");
+        assert_eq!(prompts.list().len(), 1);
+        host.record_plugin_failure("fails@zinc.test", "trap");
+        assert!(prompts.list().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

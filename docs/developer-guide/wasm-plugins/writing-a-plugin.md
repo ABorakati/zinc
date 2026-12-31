@@ -45,7 +45,7 @@ zinc_plugin::export_plugin!(Hello);
 | `library` | `plugin-library` | library, attachments, fulltext, schema, cite, translate, sync-control, data-utils, notifier | ~4 s |
 | `extend` | `plugin-extend` | menus, columns, panes, sections (registration only), extend-handlers | ~5 s |
 | `dialogs` | `plugin-dialogs` | `ui` imports (toasts, windows, push) without `ui-events`. **Toasts only:** a dialog's outcome arrives as a `close` event on `ui-events`, so any dialog with an outcome needs `ui` | ~5 s |
-| `ui` | `plugin-ui` | `ui` imports + `ui-events` callbacks (mounted views, sections, dialogs with outcomes) | ~6 s |
+| `ui` | `plugin-ui` | `ui` imports + `ui-events` callbacks (mounted views, sections, dialogs with outcomes), and `chat` | ~6 s |
 | `mcp` | `plugin-mcp` | `plugin-library` plus tools for AI agents (see "Exposing tools to AI agents (MCP)") | ~5 s |
 | `reader` | `plugin-reader` | annotations, reader, note-editor, reader-events, note-events | ~6 s |
 | `full` (or `reader` + `dialogs`/`ui`) | `plugin` | everything, including net, fs, clipboard, shell, secrets | ~8 s |
@@ -132,6 +132,10 @@ Read form values with `ui::field_text(&values, "name")` / `ui.fieldValue(values,
 ## Exposing tools to AI agents (MCP)
 
 A plugin can offer tools to AI agents through Zinc's MCP server: declare them in `manifest.json` (`mcp.tools`) or register them at run time, and answer calls in `mcp-handler.on-mcp-call` (JS `defineTool`, Rust `mcp::Tool`). It needs the `mcp.expose` permission and the user's per-plugin switch in Settings > Plugins, which is off by default. See [mcp.md](mcp.md) and the sample `plugin-api/samples/mcp-tools`.
+
+## Prompts for AI Chat
+
+A plugin can offer ready-made prompts in a menu at the message box of AI Chat (Zinc 0.9.8 and later). Choosing one adds its text to the user's message; the user sends it. It needs no permission: `chat.set-prompts` (JS `ext.chatPrompt`). See [chat.md](chat.md) and the sample `plugin-api/samples/reading-prompts`.
 
 ## Installing and managing
 

@@ -321,6 +321,9 @@ pub struct AppState {
     /// Shared popup UI host: cloning it never waits for the plugin runtime.
     #[cfg(not(target_arch = "wasm32"))]
     plugin_popup_ui_host: zn_wasm_runtime::host_ui::PluginUiHost,
+    /// The prompts plugins offer in AI Chat, and the revision the window has been told of.
+    #[cfg(not(target_arch = "wasm32"))]
+    chat_prompts: (zn_wasm_runtime::ChatPrompts, u64),
     /// Wakes the event pump, whichever `plugin_host` raises it.
     #[cfg(not(target_arch = "wasm32"))]
     plugin_pump_signal: Arc<zn_wasm_runtime::PumpSignal>,
@@ -1569,13 +1572,20 @@ impl AppState {
             prefs.graphics_mode != GraphicsMode::Cpu && prefs.onnx_gpu,
         );
         #[cfg(not(target_arch = "wasm32"))]
-        let (plugin_reader_host, plugin_reader_event_bus, plugin_popup_ui_host, plugin_pump_signal) = {
+        let (
+            plugin_reader_host,
+            plugin_reader_event_bus,
+            plugin_popup_ui_host,
+            plugin_pump_signal,
+            chat_prompts,
+        ) = {
             let host = plugin_host.lock().unwrap_or_else(|e| e.into_inner());
             (
                 host.plugin_reader_host(),
                 host.event_bus(),
                 host.plugin_ui_host(),
                 host.pump_signal(),
+                host.chat_prompts(),
             )
         };
         #[cfg(not(target_arch = "wasm32"))]
@@ -1584,6 +1594,8 @@ impl AppState {
         services.activity().tell_with(Arc::clone(&window_news));
         #[cfg(not(target_arch = "wasm32"))]
         plugin_popup_ui_host.tell_with(Some(Arc::clone(&window_news)));
+        #[cfg(not(target_arch = "wasm32"))]
+        chat_prompts.tell_with(Arc::clone(&window_news));
         let mut state = Self {
             db,
             db_path,
@@ -1607,6 +1619,8 @@ impl AppState {
             plugin_reader_event_bus,
             #[cfg(not(target_arch = "wasm32"))]
             plugin_popup_ui_host,
+            #[cfg(not(target_arch = "wasm32"))]
+            chat_prompts: (chat_prompts, 0),
             #[cfg(not(target_arch = "wasm32"))]
             plugin_pump_signal,
             #[cfg(not(target_arch = "wasm32"))]
@@ -2916,6 +2930,7 @@ impl AppState {
         let db_self_write_state = self.services.share_db_self_write_state();
         let reader_host = self.plugin_reader_host.clone();
         let pump_signal = Arc::clone(&self.plugin_pump_signal);
+        let chat_prompts = self.chat_prompts.0.clone();
         let window_news = Arc::clone(&self.window_news);
         let (tx, rx) = mpsc::channel();
         let spawned = std::thread::Builder::new()
@@ -2927,6 +2942,7 @@ impl AppState {
                 let mut ph = PluginHostRuntime::discover();
                 ph.set_plugin_reader_host(reader_host);
                 ph.set_pump_signal(pump_signal);
+                ph.set_chat_prompts(chat_prompts);
                 let plugin_popup_ui_host = ph.plugin_ui_host();
                 plugin_popup_ui_host.tell_with(Some(Arc::clone(&window_news)));
                 let mut plugin_context = build_plugin_host_context(
@@ -5242,6 +5258,20 @@ impl AppState {
             })
     }
 
+    /// The prompts the enabled plugins offer in AI Chat: plugin id, plugin name and prompts.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn plugin_chat_prompts(&self) -> Vec<(String, String, Arc<[zn_wasm_runtime::ChatPrompt]>)> {
+        self.chat_prompts
+            .0
+            .list()
+            .into_iter()
+            .filter_map(|(id, prompts)| {
+                let plugin = self.plugins.plugins.iter().find(|p| p.enabled && p.id == id)?;
+                Some((id, plugin.name.clone(), prompts))
+            })
+            .collect()
+    }
+
     pub fn sync_plugins_ui(&mut self) {
         // A plugin call may hold the host for seconds: never wait for it on the UI thread.
         let Ok(ph) = self.plugin_host.try_lock() else {
@@ -6303,7 +6333,12 @@ impl AppState {
             self.refresh_plugin_sections(cx);
         }
         #[cfg(not(target_arch = "wasm32"))]
-        self.poll_plugin_columns(cx);
+        {
+            let revision = self.chat_prompts.0.revision();
+            should_notify |= revision != self.chat_prompts.1;
+            self.chat_prompts.1 = revision;
+            self.poll_plugin_columns(cx);
+        }
 
         // 1b. Pick up what syncing with Zotero on this computer has done (before the file watcher
         // below, so the library writes of that background thread are not reported as outside changes).

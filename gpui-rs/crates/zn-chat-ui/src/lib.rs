@@ -17,6 +17,7 @@ mod config_menu;
 pub mod contract;
 pub mod diagram;
 pub mod math;
+mod prompts;
 mod question;
 pub mod rich_markdown;
 pub mod scrollbar;
@@ -36,12 +37,13 @@ pub use contract::{
     DynamicConfigChoiceView, DynamicConfigKindView, DynamicConfigOptionView,
     PendingQuestionView, PermissionChoiceKind, PermissionChoiceView, QuestionFieldKindView,
     QuestionFieldView, QuestionOptionView, QuestionReply, QuestionTextFormat,
-    CatalogEntryState, CatalogEntryView, CatalogView, ContextChipKind, ContextChipView, PendingChangeView, PendingPermissionRequest, SignInMethodView, SignInView, PermissionPosture, ProposalActionView, ProposalReviewItem,
+    CatalogEntryState, CatalogEntryView, CatalogView, ContextChipKind, ContextChipView, PendingChangeView, PendingPermissionRequest, SignInMethodView, SignInView, PermissionPosture, ProposalActionView, ProposalReviewItem, PromptPapers,
     ProposalReviewStatus, ReaderContextRef, SafeCitationTarget, SelectionItemRef, SidebarLimits,
     ToolCallView, TrustWarningState, TrustedCitations, TurnPhase,
     default_external_cli_trust_notice, format_quotes_for_prompt, is_valid_citation_locator,
     is_valid_item_key, is_valid_page_locator, is_valid_sha256_hex,
 };
+pub use prompts::{PluginPrompt, PluginPrompts};
 pub use security::{
     BlockedImageLog, InlineMessageSegment, is_primary_activation, parse_safe_citation_uri,
     parse_trusted_citation_uri, sanitize_display_text, sanitize_untrusted_markdown,
