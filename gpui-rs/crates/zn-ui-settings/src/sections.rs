@@ -2647,8 +2647,8 @@ pub fn matching_commands(
     registry: &zn_ui_state::ShortcutRegistry,
 ) -> Vec<&'static zn_ui_state::CommandDef> {
     let tokens = query_tokens(query);
-    zn_ui_state::COMMANDS
-        .iter()
+    registry
+        .commands()
         .filter(|cmd| {
             if tokens.is_empty() {
                 return true;
@@ -2699,6 +2699,16 @@ mod tests {
                 "expected query '{query}' to match watched folders settings under Files & Storage"
             );
         }
+    }
+
+    #[test]
+    fn commands_of_plugins_are_listed_and_found() {
+        let mut registry = zn_ui_state::ShortcutRegistry::new();
+        let copy = zn_ui_state::shortcuts::plugin_command("org@zinc.test", "copy", "Copy for Org", None);
+        registry.set_plugin_commands(vec![copy]);
+        assert_eq!(matching_commands("", &registry).last(), Some(&copy));
+        assert_eq!(matching_commands("copy for org", &registry), [copy]);
+        assert_eq!(matching_commands("plugins", &registry), [copy]);
     }
 
     #[test]

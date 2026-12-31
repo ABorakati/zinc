@@ -15,6 +15,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Mutex;
 
 use gpui::Keystroke;
 
@@ -43,6 +44,15 @@ pub const GROUP_LIBRARY: &str = "Library";
 pub const GROUP_NAVIGATION: &str = "Navigation";
 pub const GROUP_READER: &str = "Reader";
 pub const GROUP_WINDOW: &str = "Window / Layout";
+pub const GROUP_PLUGINS: &str = "Plugins";
+
+/// How the ids of plugin commands start: `plugin:<plugin id>:<shortcut id>`.
+const PLUGIN_PREFIX: &str = "plugin:";
+
+/// The plugin and its own id of a command, when the command is one of a plugin.
+pub fn plugin_command_parts(id: &str) -> Option<(&str, &str)> {
+    id.strip_prefix(PLUGIN_PREFIX)?.split_once(':')
+}
 
 /// Zotero's Ctrl+Shift+Alt+I. Only macOS gets it: AltGr+Shift+I types "Í" on the UK, Irish and
 /// US-International layouts.
@@ -286,9 +296,44 @@ pub const COMMANDS: &[CommandDef] = &[
     },
 ];
 
-/// Look a command up by id.
+/// Look one of Zinc's own commands up by id.
 pub fn command(id: &str) -> Option<&'static CommandDef> {
     COMMANDS.iter().find(|c| c.id == id)
+}
+
+/// The command a plugin registered under `id`. `default` is an `accelerator` of the plugin interface, such as
+/// `mod+shift+k`. The same command is kept only once, for as long as Zinc runs.
+pub fn plugin_command(plugin: &str, id: &str, label: &str, default: Option<&str>) -> &'static CommandDef {
+    static KNOWN: Mutex<Vec<&'static CommandDef>> = Mutex::new(Vec::new());
+    let command_id = format!("{PLUGIN_PREFIX}{plugin}:{id}");
+    let default = default.and_then(plugin_default);
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let same = |def: &&&'static CommandDef| {
+        def.id == command_id && def.label == label && def.defaults.first().copied() == default.as_deref()
+    };
+    if let Some(def) = known.iter().find(same) {
+        return def;
+    }
+    let keep = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
+    let def: &'static CommandDef = Box::leak(Box::new(CommandDef {
+        id: keep(command_id),
+        label: keep(label.to_owned()),
+        group: GROUP_PLUGINS,
+        keywords: keep(plugin.to_owned()),
+        defaults: Box::leak(default.map(keep).into_iter().collect()),
+    }));
+    known.push(def);
+    def
+}
+
+/// The keys a plugin asks for, when it may have them without a question. They need Shift or Alt with the main
+/// shortcut key, or a function key: the others belong to the text fields, the system and Zinc's fixed keys.
+fn plugin_default(accelerator: &str) -> Option<String> {
+    const FIXED: &[&str] = &["ctrl-shift-z", "ctrl-shift-t", "ctrl-alt-n", "ctrl-alt-h"];
+    let chord = Chord::parse(&accelerator.replace('+', "-"))?;
+    let free = chord.is_function_key() || (chord.primary && (chord.shift || chord.alt));
+    let stored = chord.to_storage();
+    (free && !FIXED.contains(&stored.as_str())).then_some(stored)
 }
 
 /// Localized display label for a shortcut command id.
@@ -344,6 +389,7 @@ pub fn localized_group_label(group: &str) -> gpui::SharedString {
         GROUP_NAVIGATION => zn_ui_theme::tr(MsgId::ShortcutGroupNavigation),
         GROUP_READER => zn_ui_theme::tr(MsgId::ShortcutGroupReader),
         GROUP_WINDOW => zn_ui_theme::tr(MsgId::ShortcutGroupWindow),
+        GROUP_PLUGINS => zn_ui_theme::tr(MsgId::SettingsSecPlugins),
         _ => gpui::SharedString::from(group.to_owned()),
     }
 }
@@ -569,6 +615,8 @@ impl std::error::Error for ShortcutError {}
 pub struct ShortcutRegistry {
     /// Command id to the saved chords. An empty list means "no shortcut".
     overrides: BTreeMap<String, Vec<String>>,
+    /// The commands of the plugins that run now.
+    plugins: Vec<&'static CommandDef>,
 }
 
 impl ShortcutRegistry {
@@ -577,23 +625,43 @@ impl ShortcutRegistry {
         Self::default()
     }
 
+    /// Every command that can have a shortcut now: Zinc's own first, then those of the plugins.
+    pub fn commands(&self) -> impl Iterator<Item = &'static CommandDef> + '_ {
+        COMMANDS.iter().chain(self.plugins.iter().copied())
+    }
+
+    /// Look a command up by id.
+    fn command(&self, id: &str) -> Option<&'static CommandDef> {
+        self.commands().find(|c| c.id == id)
+    }
+
+    /// Take the commands of the plugins that run now. Returns whether something changed.
+    pub fn set_plugin_commands(&mut self, commands: Vec<&'static CommandDef>) -> bool {
+        let changed = self.plugins != commands;
+        self.plugins = commands;
+        changed
+    }
+
     /// Build from saved overrides. Unknown commands and unreadable chords are dropped, so an
-    /// old or hand-edited preferences file never breaks start-up.
+    /// old or hand-edited preferences file never breaks start-up. Those of plugins stay: the plugins start later.
     pub fn from_overrides(saved: &BTreeMap<String, Vec<String>>) -> Self {
         let mut overrides = BTreeMap::new();
         for (id, chords) in saved {
-            let Some(def) = command(id) else { continue };
+            let def = command(id);
+            if def.is_none() && plugin_command_parts(id).is_none() {
+                continue;
+            }
             let parsed: Vec<String> = chords
                 .iter()
                 .filter_map(|c| Chord::parse(c))
                 .map(|c| c.to_storage())
                 .collect();
-            if parsed == normalised(def.defaults) {
+            if def.is_some_and(|def| parsed == normalised(def.defaults)) {
                 continue;
             }
             overrides.insert(id.clone(), parsed);
         }
-        Self { overrides }
+        Self { overrides, plugins: Vec::new() }
     }
 
     /// What to save with the preferences.
@@ -602,29 +670,40 @@ impl ShortcutRegistry {
     }
 
     /// The chords for a command (empty when it has none). A default the person has given to
-    /// another command is left to that command.
+    /// another command is left to that command, and the default of a plugin command to the command that has it
+    /// already.
     pub fn chords(&self, id: &str) -> Vec<Chord> {
         if let Some(saved) = self.overrides.get(id) {
             return saved.iter().filter_map(|c| Chord::parse(c)).collect();
         }
-        command(id)
-            .map(|def| {
-                def.defaults
-                    .iter()
-                    .filter_map(|c| Chord::parse(c))
-                    .filter(|chord| !self.is_taken_by_person(chord))
-                    .collect()
-            })
-            .unwrap_or_default()
+        let Some(def) = self.command(id) else {
+            return Vec::new();
+        };
+        def.defaults
+            .iter()
+            .filter_map(|c| Chord::parse(c))
+            .filter(|chord| !self.is_taken_by_person(chord))
+            .filter(|chord| def.group != GROUP_PLUGINS || self.is_free_for_plugin(id, chord))
+            .collect()
+    }
+
+    /// Whether neither a command of Zinc nor an earlier one of a plugin has these keys.
+    fn is_free_for_plugin(&self, id: &str, chord: &Chord) -> bool {
+        let stored = chord.to_storage();
+        let mut earlier = self.plugins.iter().take_while(|c| c.id != id);
+        !COMMANDS.iter().any(|c| self.chords(c.id).contains(chord))
+            && !earlier.any(|c| c.defaults.contains(&stored.as_str()))
     }
 
     fn is_taken_by_person(&self, chord: &Chord) -> bool {
         if self.overrides.is_empty() {
             return false;
         }
-        // Overrides are kept in the storage form.
+        // Overrides are kept in the storage form. Those of a plugin that does not run take nothing.
         let stored = chord.to_storage();
-        self.overrides.values().flatten().any(|c| *c == stored)
+        self.overrides
+            .iter()
+            .any(|(id, chords)| chords.contains(&stored) && self.command(id).is_some())
     }
 
     /// GPUI key binding text for a command on this computer.
@@ -639,7 +718,7 @@ impl ShortcutRegistry {
 
     /// The command (if any) that this key press triggers.
     pub fn command_for(&self, keystroke: &Keystroke) -> Option<&'static CommandDef> {
-        COMMANDS.iter().find(|c| self.matches(c.id, keystroke))
+        self.commands().find(|c| self.matches(c.id, keystroke))
     }
 
     /// Text for people: `Ctrl+B`, `F1 / Ctrl+/`, or `Not set`.
@@ -674,7 +753,7 @@ impl ShortcutRegistry {
         id: &str,
         chord: &Chord,
     ) -> Result<Option<&'static CommandDef>, ShortcutError> {
-        if command(id).is_none() {
+        if self.command(id).is_none() {
             return Err(ShortcutError::UnknownCommand);
         }
         if !(chord.primary || chord.alt || chord.is_function_key()) {
@@ -684,8 +763,8 @@ impl ShortcutRegistry {
         if let Some((_, what)) = RESERVED.iter().find(|(k, _)| *k == stored) {
             return Err(ShortcutError::Reserved(*what));
         }
-        Ok(COMMANDS
-            .iter()
+        Ok(self
+            .commands()
             .find(|c| c.id != id && self.chords(c.id).contains(chord)))
     }
 
@@ -711,7 +790,7 @@ impl ShortcutRegistry {
                 .collect();
             self.store(other, kept);
         }
-        let def = command(id).ok_or(ShortcutError::UnknownCommand)?;
+        let def = self.command(id).ok_or(ShortcutError::UnknownCommand)?;
         self.store(def, vec![chord.to_storage()]);
         Ok(clash)
     }
@@ -719,14 +798,19 @@ impl ShortcutRegistry {
     /// Put a command back to its default keys. Any other command that now holds one of those
     /// keys loses it; they are returned so the page can say so.
     pub fn reset(&mut self, id: &str) -> Vec<&'static CommandDef> {
-        let Some(def) = command(id) else {
+        let Some(def) = self.command(id) else {
             return Vec::new();
         };
         self.overrides.remove(id);
+        // The keys a plugin asks for are only a wish.
+        if def.group == GROUP_PLUGINS {
+            return Vec::new();
+        }
         // Every default, also those another command holds now: it is about to lose them.
         let defaults: Vec<Chord> = def.defaults.iter().filter_map(|c| Chord::parse(c)).collect();
         let mut displaced = Vec::new();
-        for other in COMMANDS.iter().filter(|c| c.id != id) {
+        let others: Vec<_> = self.commands().filter(|c| c.id != id).collect();
+        for other in others {
             let current = self.chords(other.id);
             if current.iter().any(|c| defaults.contains(c)) {
                 let kept = current
@@ -745,8 +829,10 @@ impl ShortcutRegistry {
         self.overrides.clear();
     }
 
+    /// Saves the keys, unless they are the default ones. The keys a plugin asks for are saved too when the person
+    /// chooses them: until then, the plugin gets them only if they are free.
     fn store(&mut self, def: &CommandDef, chords: Vec<String>) {
-        if chords == normalised(def.defaults) {
+        if def.group != GROUP_PLUGINS && chords == normalised(def.defaults) {
             self.overrides.remove(def.id);
         } else {
             self.overrides.insert(def.id.to_owned(), chords);
@@ -772,6 +858,43 @@ mod tests {
 
     fn chord(text: &str) -> Chord {
         Chord::parse(text).expect("chord")
+    }
+
+    #[test]
+    fn a_plugin_command_gets_only_free_keys_and_keeps_those_the_person_chose() {
+        let add = |id: &str, keys: &str| plugin_command("org@zinc.test", id, "Copy for Org", Some(keys));
+        let copy = add("copy", "mod+shift+y");
+        assert_eq!(copy.id, "plugin:org@zinc.test:copy");
+        assert!(std::ptr::eq(copy, add("copy", "mod+shift+y")), "kept once");
+        let same_keys = add("again", "mod+shift+y");
+        let of_zinc = add("bib", "mod+shift+c");
+        let plugins = vec![copy, same_keys, of_zinc, add("undo", "mod+z"), add("redo", "mod+shift+z"), add("letter", "alt+k"), add("f7", "f7")];
+
+        let mut reg = ShortcutRegistry::new();
+        assert!(reg.set_plugin_commands(plugins.clone()));
+        assert!(!reg.set_plugin_commands(plugins.clone()));
+        let shown: Vec<String> = plugins.iter().map(|c| reg.display_for(c.id, false)).collect();
+        assert_eq!(shown, ["Ctrl+Shift+Y", "Not set", "Not set", "Not set", "Not set", "Not set", "F7"]);
+        assert_eq!(reg.command_for(&ks("ctrl-shift-c")).map(|c| c.id), Some("library.copy_bibliography"));
+
+        // The person may give a plugin the keys of Zinc, and Reset gives none back.
+        assert_eq!(reg.assign(of_zinc.id, &chord("ctrl-shift-c"), false), Err(ShortcutError::InUse(command("library.copy_bibliography").unwrap())));
+        reg.assign(of_zinc.id, &chord("ctrl-shift-c"), true).unwrap();
+        assert_eq!(reg.command_for(&ks("ctrl-shift-c")).map(|c| c.id), Some(of_zinc.id));
+        reg.assign(same_keys.id, &chord("ctrl-shift-y"), true).unwrap();
+        assert_eq!([copy, same_keys].map(|c| reg.display_for(c.id, false)), ["Not set", "Ctrl+Shift+Y"]);
+        reg.assign("app.settings", &chord("ctrl-shift-y"), true).unwrap();
+        assert!(reg.reset(copy.id).is_empty());
+        assert_eq!(reg.display_for(copy.id, false), "Not set");
+        assert_eq!(reg.display_for("app.settings", false), "Ctrl+Shift+Y");
+
+        // After a start the plugin runs later than Zinc. Without it, its keys are free.
+        let mut later = ShortcutRegistry::from_overrides(reg.overrides());
+        assert_eq!(later.command_for(&ks("ctrl-shift-c")), None);
+        later.reset("library.copy_bibliography");
+        assert_eq!(later.command_for(&ks("ctrl-shift-c")).map(|c| c.id), Some("library.copy_bibliography"));
+        later.set_plugin_commands(plugins);
+        assert_eq!(later.display_for(of_zinc.id, false), "Ctrl+Shift+C");
     }
 
     #[test]

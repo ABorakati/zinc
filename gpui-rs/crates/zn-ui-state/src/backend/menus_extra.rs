@@ -1623,6 +1623,8 @@ impl AppState {
             "library.advanced_search" => {
                 self.run_menu_action(MenuAction::OpenSavedSearchBuilder, cx)
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            id if self.run_plugin_shortcut(id) => {}
             _ => return GlobalKey::Ignored,
         }
         GlobalKey::Handled

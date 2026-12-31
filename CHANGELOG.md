@@ -6,6 +6,10 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Added
+
+- **Keys for the commands of plugins (#150, @alberti42):** a plugin can now offer commands with a keyboard shortcut. They are listed in **Settings > Shortcuts** under **Plugins**, where you can change the keys. For plugin authors: `extend.register-shortcut`.
+
 ### Changed
 
 - **Large libraries react faster:** after a change, Zinc reads only the papers that changed instead of the whole list. Undoing, duplicating, attaching a file, adding a note or a tag, sorting and grouping no longer get slow with thousands of papers.

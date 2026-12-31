@@ -6682,6 +6682,7 @@ impl SettingsView {
             ("Reader", MsgId::SettingsSecReader),
             ("Notes", MsgId::A11yNotes),
             ("Window / Layout", MsgId::ShortcutGroupWindow),
+            ("Plugins", MsgId::SettingsSecPlugins),
         ];
 
         for &(group_name, group_msg) in groups {
