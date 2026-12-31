@@ -1446,6 +1446,7 @@
     "reader.nav.back": "后退",
     "reader.working": "处理中…",
     "reader.confirm": "确认",
+    "reader.reading_view.unread_pages": "此文档很长，第 {first} 至 {last} 页未在此处显示。请打开 PDF 视图阅读这些页面。",
     "reader.reading_view.no_text": "此文档中未找到可提取的文字。请切回 PDF 视图以查看扫描页面或矢量图形。",
     "reader.references": "参考文献",
     "reader.annotations_count": "阅读器批注（{count}）",

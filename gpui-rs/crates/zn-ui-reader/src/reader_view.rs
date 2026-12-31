@@ -905,9 +905,7 @@ fn evidence_marks(
         let mut marks = Vec::new();
         for run in evidence.words.chunk_by(|a, b| a.page_index == b.page_index) {
             let run_page = run[0].page_index as usize;
-            let Some(page_words) = doc.page_words.get(run_page) else {
-                continue;
-            };
+            let page_words = doc.words(run_page);
             let words: Vec<&TextWord> =
                 run.iter().filter_map(|w| page_words.get(w.word_index as usize)).collect();
             marks.extend(merge_words_to_rects(&words).into_iter().map(|r| (run_page, r)));
@@ -918,7 +916,7 @@ fn evidence_marks(
     }
     evidence
         .rect
-        .or_else(|| find_quote_rect_on_page(doc.page_words.get(page)?, &evidence.quote))
+        .or_else(|| find_quote_rect_on_page(doc.words(page), &evidence.quote))
         .map(|r| (page, r))
         .into_iter()
         .collect()
@@ -2926,12 +2924,7 @@ impl ReaderView {
                                 view.analysis_ready = true;
                                 view.read_pending_passage(cx);
                                 if let Some(pending_loc) = view.pending_evidence_locator.take() {
-                                    let pm = crate::paper_markdown::build_paper_markdown(&enriched_doc);
-                                    let jump = crate::paper_markdown::ReaderJump::from_pending(
-                                        &pending_loc,
-                                        Some(&pm),
-                                    );
-                                    view.apply_evidence_jump_loaded(jump, cx);
+                                    view.jump_to_locator(pending_loc, cx);
                                 } else if let Some(pending_ev) = view.pending_evidence_jump.take() {
                                     view.apply_evidence_jump_loaded(pending_ev, cx);
                                 }
@@ -3739,12 +3732,10 @@ impl ReaderView {
                 self.pending_evidence_locator = Some(pending);
                 return true;
             }
-            let jump = if pending.locator.is_some() {
-                let pm = crate::paper_markdown::build_paper_markdown(&doc);
-                crate::paper_markdown::ReaderJump::from_pending(&pending, Some(&pm))
-            } else {
-                crate::paper_markdown::ReaderJump::from_pending(&pending, None)
-            };
+            if pending.locator.is_some() {
+                return self.jump_to_locator(pending, cx);
+            }
+            let jump = crate::paper_markdown::ReaderJump::from_pending(&pending, None);
             return self.apply_evidence_jump_loaded(jump, cx);
         }
         let jump = self.state.update(cx, |st, cx| {
@@ -4776,11 +4767,7 @@ impl ReaderView {
         if target_page >= doc.page_count() {
             return;
         }
-        let words = doc
-            .page_words
-            .get(target_page)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
+        let words = doc.words(target_page);
         let region = link_preview_region(words, target_y);
         let upright = self.effective_page_rotation(target_page).is_multiple_of(360);
         self.link_card_scroll.set_offset(point(px(0.), px(0.)));
@@ -5750,9 +5737,7 @@ impl ReaderView {
         let words = self
             .doc
             .as_ref()
-            .and_then(|d| d.page_words.get(page_index))
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
+            .map_or(&[][..], |d| d.words(page_index));
 
         if let Some(sel) = self.selection.as_mut() {
             sel.focus = (ux, uy);
@@ -5849,9 +5834,7 @@ impl ReaderView {
         let doc = self.doc.clone();
         let words = doc
             .as_ref()
-            .and_then(|d| d.page_words.get(page_index))
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
+            .map_or(&[][..], |d| d.words(page_index));
 
         let (mut rects, mut text) = compute_word_selection(words, anchor, focus);
         let mut synthetic_text = words.is_empty();
@@ -10714,6 +10697,21 @@ impl ReaderView {
             .unwrap_or_else(|| self.attachment_key.clone())
     }
 
+    /// Go to a cited line, figure or table. The numbered text it refers to may still have to be
+    /// made, which takes seconds for a long book, so the jump then follows from the background.
+    fn jump_to_locator(
+        &mut self,
+        pending: zn_ui_state::PendingReaderJump,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(pm) = self.ensure_paper_markdown_background(cx) else {
+            self.pending_evidence_locator = Some(pending);
+            return true;
+        };
+        let jump = crate::paper_markdown::ReaderJump::from_pending(&pending, Some(&pm));
+        self.apply_evidence_jump_loaded(jump, cx)
+    }
+
     fn ensure_paper_markdown_background(
         &mut self,
         cx: &mut Context<Self>,
@@ -10734,7 +10732,7 @@ impl ReaderView {
                         Arc::new(crate::paper_markdown::build_paper_markdown(&doc))
                     })
                     .await;
-                let _ = this.update(cx, |view, _cx| {
+                let _ = this.update(cx, |view, cx| {
                     if view.paper_markdown_loading_ptr == Some(ptr) {
                         view.paper_markdown_loading_ptr = None;
                     }
@@ -10744,6 +10742,10 @@ impl ReaderView {
                         .is_some_and(|d| Arc::as_ptr(d) as usize == ptr)
                     {
                         view.paper_markdown_cache = Some((ptr, built));
+                        if let Some(pending) = view.pending_evidence_locator.take() {
+                            view.jump_to_locator(pending, cx);
+                            cx.notify();
+                        }
                     }
                 });
             })
@@ -10803,7 +10805,7 @@ impl ReaderView {
             let prov = self.reading_cache.borrow().pdf_provenance_for_selection(
                 &sel,
                 &blocks,
-                |p| doc.page_words.get(p).map(Vec::as_slice),
+                |p| Some(doc.words(p)),
             );
             match prov {
                 Some((pg, _rects, pairs)) => (pg, pairs, text),
@@ -11116,9 +11118,7 @@ fn words_overlapping_rects(
     page_index: usize,
     rects: &[NormalizedRect],
 ) -> Vec<(usize, usize)> {
-    let Some(words) = doc.page_words.get(page_index) else {
-        return Vec::new();
-    };
+    let words = doc.words(page_index);
     let mut out = Vec::new();
     for (w_idx, w) in words.iter().enumerate() {
         let cx = w.x + w.w * 0.5;
@@ -12149,64 +12149,15 @@ mod evidence_jump_tests {
     use gpui::{size, TestAppContext};
 
     fn synthetic_text_pdf(pages: usize) -> Vec<u8> {
-        let mut bodies: Vec<Vec<u8>> = Vec::new();
-        let kids: Vec<String> = (0..pages).map(|i| format!("{} 0 R", 4 + 2 * i)).collect();
-        bodies.push(b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
-        bodies.push(
-            format!(
-                "<< /Type /Pages /Kids [ {} ] /Count {pages} >>",
-                kids.join(" ")
-            )
-            .into_bytes(),
-        );
-        bodies.push(
-            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
-                .to_vec(),
-        );
-        for i in 0..pages {
-            let n = i + 1;
-            let content = format!(
-                "BT /F1 12 Tf 72 700 Td (Unique phrase on page {n} for citation jump testing.) Tj \
-                 0 -18 Td (Second sentence on page {n} confirms the quote.) Tj ET"
-            );
-            bodies.push(
+        let contents: Vec<String> = (1..=pages)
+            .map(|n| {
                 format!(
-                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
-                     /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>",
-                    5 + 2 * i
+                    "BT /F1 12 Tf 72 700 Td (Unique phrase on page {n} for citation jump testing.) Tj \
+                     0 -18 Td (Second sentence on page {n} confirms the quote.) Tj ET"
                 )
-                .into_bytes(),
-            );
-            bodies.push(
-                format!(
-                    "<< /Length {} >>\nstream\n{content}\nendstream",
-                    content.len()
-                )
-                .into_bytes(),
-            );
-        }
-        let mut out: Vec<u8> = b"%PDF-1.7\n".to_vec();
-        let mut offsets = Vec::new();
-        for (k, body) in bodies.iter().enumerate() {
-            offsets.push(out.len());
-            out.extend_from_slice(format!("{} 0 obj\n", k + 1).as_bytes());
-            out.extend_from_slice(body);
-            out.extend_from_slice(b"\nendobj\n");
-        }
-        let xref = out.len();
-        out.extend_from_slice(format!("xref\n0 {}\n", bodies.len() + 1).as_bytes());
-        out.extend_from_slice(b"0000000000 65535 f \n");
-        for offset in &offsets {
-            out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
-        }
-        out.extend_from_slice(
-            format!(
-                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
-                bodies.len() + 1
-            )
-            .as_bytes(),
-        );
-        out
+            })
+            .collect();
+        crate::test_pdf::pdf_with_pages(&contents, &[])
     }
 
     fn wait_for_ready(cx: &mut gpui::VisualTestContext, reader: &Entity<ReaderView>) {
@@ -12282,6 +12233,53 @@ mod evidence_jump_tests {
             assert!(!v.find_open_for_test(), "must not open Find box");
             assert_eq!(v.current_page_for_test(), 2);
             assert_eq!(v.jump_highlight_page_for_test(), Some(2));
+        });
+    }
+
+    #[gpui::test]
+    fn a_cited_line_past_the_pages_read_on_opening_is_found(cx: &mut TestAppContext) {
+        let path = "mem://ev-jump-long.pdf".to_owned();
+        let bytes = synthetic_text_pdf(crate::pdf_engine::OPEN_WORD_PAGES + 4);
+        register_memory_pdf(&path, bytes.clone());
+        let target = crate::pdf_engine::OPEN_WORD_PAGES + 2;
+        let doc = PdfDocumentData::from_bytes(bytes).expect("open");
+        assert!(doc.words(target).is_empty(), "opening leaves the later pages out");
+        let pm = build_paper_markdown(&doc);
+        let line = pm
+            .lines
+            .iter()
+            .find(|l| l.page_index == target)
+            .expect("the later pages are in the numbered text");
+        assert_eq!(doc.words(target)[line.words[0].word_index as usize].text, "Unique");
+        assert_eq!(pm.notice, None);
+
+        cx.executor().allow_parking();
+        let mut app_state =
+            AppState::open(Some(":memory:".to_owned()), false).expect("open in-memory db");
+        app_state.pending_reader_evidence_jump = Some(zn_ui_state::PendingReaderJump::for_page(
+            "ATT_EV_LONG",
+            0,
+            Some(format!("L{}", line.number)),
+        ));
+        cx.update(|cx| cx.set_global(app_state.build_theme_tokens()));
+        let state = cx.update(|cx| cx.new(|_| app_state));
+        let (reader, vcx) = cx.add_window_view(move |_, cx| {
+            ReaderView::new("ATT_EV_LONG".to_owned(), "Long".to_owned(), Some(path), state, cx)
+        });
+        vcx.simulate_resize(size(px(1200.0), px(800.0)));
+        wait_for_ready(vcx, &reader);
+        wait_for_analysis(vcx, &reader);
+        for _ in 0..80 {
+            vcx.run_until_parked();
+            if vcx.read(|cx| reader.read(cx).current_page_for_test()) == target {
+                break;
+            }
+            vcx.executor().advance_clock(std::time::Duration::from_millis(50));
+        }
+        vcx.read(|cx| {
+            let view = reader.read(cx);
+            assert_eq!(view.current_page_for_test(), target);
+            assert_eq!(view.jump_highlight_page_for_test(), Some(target));
         });
     }
 
@@ -12467,6 +12465,7 @@ mod evidence_jump_tests {
             page_texts: vec!["Repeated phrase appears here.".to_owned()],
             outline: Vec::new(),
             annotations: Vec::new(),
+            later_words: Default::default(),
         });
         let pm = build_paper_markdown(&doc);
         let repeated_lines: Vec<_> = pm

@@ -4557,11 +4557,7 @@ fn build_blocks_for_page_internal(
     repeated_bottom: &HashSet<String>,
     out: &mut Vec<ProvenancedBlock>,
 ) {
-    let words = doc
-        .page_words
-        .get(page_index)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
+    let words = doc.words(page_index);
 
     if words.is_empty() {
         let raw = doc
@@ -5012,15 +5008,12 @@ pub(crate) fn build_provenanced_blocks_cached(
     doc: &PdfDocumentData,
     layout_cache: &SharedPageLayoutCache,
 ) -> (Vec<ProvenancedBlock>, bool) {
+    doc.read_later_pages();
     let page_count = doc.page_count();
     let mut layouts: Vec<Option<Arc<AnalyzedPageLayout>>> = Vec::with_capacity(page_count);
     let mut has_two_col = false;
     for page_index in 0..page_count {
-        let words = doc
-            .page_words
-            .get(page_index)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
+        let words = doc.words(page_index);
         if words.is_empty() {
             layouts.push(None);
         } else {
@@ -5172,11 +5165,7 @@ pub(crate) fn build_reading_link_candidates(
 ) -> Vec<Vec<ReadingLinkCandidate>> {
     let mut out = Vec::with_capacity(links_by_page.len());
     for (page_index, page_links) in links_by_page.iter().enumerate() {
-        let words = doc
-            .page_words
-            .get(page_index)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
+        let words = doc.words(page_index);
         // Order words in reading order (line, then x) for reliable prefix/suffix context.
         let mut ordered: Vec<usize> = (0..words.len()).collect();
         ordered.sort_by(|&a, &b| {
@@ -8159,9 +8148,28 @@ fn build_reading_doc_model(
     page_links: &[Vec<PdfLinkHit>],
     layout_cache: &SharedPageLayoutCache,
 ) -> ReadingDocModel {
-    let (blocks, has_two_col) = doc
+    let (mut blocks, has_two_col) = doc
         .map(|d| build_provenanced_blocks_cached(d, layout_cache))
         .unwrap_or_else(|| (Vec::new(), false));
+    if let Some(unread) = doc.and_then(PdfDocumentData::unread_pages) {
+        let text = zn_ui_theme::tf(
+            zn_i18n::MsgId::ReaderReadingViewUnreadPages,
+            &[
+                ("first", zn_i18n::Arg::Int(unread.start as i64 + 1)),
+                ("last", zn_i18n::Arg::Int(unread.end as i64)),
+            ],
+        );
+        blocks.push(ProvenancedBlock {
+            block: ReflowBlock::Paragraph {
+                page_index: unread.start,
+                text: text.to_string(),
+                inline_citations: Vec::new(),
+            },
+            runs: Vec::new(),
+            y_top: 0.0,
+            y_bottom: 1.0,
+        });
+    }
     let link_candidates = doc
         .map(|d| build_reading_link_candidates(d, page_links))
         .unwrap_or_default();
@@ -8996,7 +9004,7 @@ impl ReadingViewCache {
             let mut matched_geo = false;
 
             if !ann.rects.is_empty()
-                && let Some(page_words) = doc.and_then(|d| d.page_words.get(ann.page_index))
+                && let Some(page_words) = doc.map(|d| d.words(ann.page_index))
             {
                 let mut per_slot: HashMap<usize, Vec<Range<usize>>> = HashMap::new();
                 for (w_idx, w) in page_words.iter().enumerate() {
@@ -10471,6 +10479,7 @@ mod tests {
             page_texts: vec![String::new(); n],
             outline: Vec::new(),
             annotations: Vec::new(),
+            later_words: Default::default(),
         }
     }
 
@@ -10516,6 +10525,17 @@ mod tests {
     const L: f32 = 0.10;
     const H: f32 = 0.13;
     const R: f32 = 0.85;
+
+    #[test]
+    fn reading_view_ends_with_the_pages_it_leaves_out() {
+        let mut doc = mk_doc(vec![Vec::new()]);
+        doc.page_dims = vec![(612.0, 792.0); crate::pdf_engine::TEXT_PAGE_LIMIT + 5];
+        let model = build_reading_doc_model("Long book", Some(&doc), &[], &[], &Default::default());
+        let Some(CachedReadingItem::Paragraph { text, .. }) = model.items.last() else {
+            panic!("no note at the end");
+        };
+        assert!(text.contains("2,001") && text.contains("2,005"), "{text}");
+    }
 
     #[test]
     fn reference_numbers_in_any_style_keep_their_second_lines() {
@@ -11498,6 +11518,7 @@ mod tests {
             page_texts: vec![String::new(), String::new()],
             outline: Vec::new(),
             annotations: Vec::new(),
+            later_words: Default::default(),
         };
         let links_by_page = vec![
             vec![

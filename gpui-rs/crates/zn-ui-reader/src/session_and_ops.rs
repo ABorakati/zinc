@@ -1110,6 +1110,7 @@ mod tests {
             page_texts: vec![String::new()],
             outline: Vec::new(),
             annotations: Vec::new(),
+            later_words: Default::default(),
         };
 
         let blocks = build_structured_blocks(&doc);

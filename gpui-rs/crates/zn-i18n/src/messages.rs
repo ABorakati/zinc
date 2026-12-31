@@ -3779,6 +3779,7 @@ define_messages! {
     ReaderWidthMedium => { key: "reader.reading_view.width_medium", en: "Medium" },
     ReaderWidthWide => { key: "reader.reading_view.width_wide", en: "Wide" },
     ReaderWidthFull => { key: "reader.reading_view.width_full", en: "Full" },
+    ReaderReadingViewUnreadPages => { key: "reader.reading_view.unread_pages", en: "This document is very long. Pages {first} to {last} are not shown here. Open the PDF view to read them.", args: ["first", "last"] },
     ReaderReadingViewHeader2Col => { key: "reader.reading_view.header_2col", en: "Reading view · {count} page · 2-column reflow", en_other: "Reading view · {count} pages · 2-column reflow", args: ["count"] },
     ReaderReadingViewHeader => { key: "reader.reading_view.header", en: "Reading view · {count} page", en_other: "Reading view · {count} pages", args: ["count"] },
     ReaderAnnotTypeStickyNote => { key: "reader.annot_type.sticky_note", en: "Sticky Note" },

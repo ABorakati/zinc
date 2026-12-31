@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::LazyLock;
@@ -478,8 +479,13 @@ pub fn unregister_memory_pdf(path: &str) -> Option<Vec<u8>> {
 
 /// Words are pulled out of this many pages when a PDF opens, so huge books open quickly.
 /// Later pages have none until something asks for them with
-/// [`PdfDocumentData::words_of_pages`].
+/// [`PdfDocumentData::words_of_pages`] or [`PdfDocumentData::read_later_pages`].
 pub const OPEN_WORD_PAGES: usize = 120;
+
+/// The text of whole documents (Reading View, the assistant) is read up to this page. A
+/// 2,000-page book takes about 4 s and 300 MB; [`PdfDocumentData::unread_pages`] says what is
+/// missing past it.
+pub const TEXT_PAGE_LIMIT: usize = 2000;
 
 /// Parsed, thread-safe PDF document metadata, text layers, outline, and annotations.
 pub struct PdfDocumentData {
@@ -490,6 +496,9 @@ pub struct PdfDocumentData {
     pub page_texts: Vec<String>,
     pub outline: Vec<OutlineEntry>,
     pub annotations: Vec<ReaderAnnotation>,
+    /// The words of the pages from [`OPEN_WORD_PAGES`] on, once
+    /// [`Self::read_later_pages`] has read them.
+    pub later_words: OnceLock<Vec<Vec<TextWord>>>,
 }
 
 impl Drop for PdfDocumentData {
@@ -500,6 +509,38 @@ impl Drop for PdfDocumentData {
 }
 
 impl PdfDocumentData {
+    /// The words of a page, as far as they have been read.
+    pub fn words(&self, page: usize) -> &[TextWord] {
+        match self.page_words.get(page) {
+            Some(words) if !words.is_empty() => words,
+            _ => page
+                .checked_sub(OPEN_WORD_PAGES)
+                .and_then(|later| self.later_words.get()?.get(later))
+                .map_or(&[], Vec::as_slice),
+        }
+    }
+
+    /// Read the pages that opening the document left out, up to [`TEXT_PAGE_LIMIT`]. Slow for
+    /// a long document: call it off the UI thread.
+    pub fn read_later_pages(&self) {
+        let end = self.page_count().min(TEXT_PAGE_LIMIT);
+        if end > OPEN_WORD_PAGES {
+            self.later_words.get_or_init(|| {
+                let pages: Vec<usize> = (OPEN_WORD_PAGES..end).collect();
+                let mut later = vec![Vec::new(); pages.len()];
+                for (page, words) in self.words_of_pages(&pages) {
+                    later[page - OPEN_WORD_PAGES] = words;
+                }
+                later
+            });
+        }
+    }
+
+    /// The pages (indexes) whose text [`Self::read_later_pages`] leaves out.
+    pub fn unread_pages(&self) -> Option<Range<usize>> {
+        (self.page_count() > TEXT_PAGE_LIMIT).then(|| TEXT_PAGE_LIMIT..self.page_count())
+    }
+
     /// The words of `pages` (page indexes), pulled out of the PDF now: for pages past
     /// [`OPEN_WORD_PAGES`], which have none in [`Self::page_words`]. Pages that cannot be read
     /// come back empty; indexes past the end are left out. Slow for many pages: call it off
@@ -523,13 +564,13 @@ impl PdfDocumentData {
         let all = parsed.pages();
         let mut out = Vec::with_capacity(pages.len());
         let mut cache = InterpreterCache::new();
-        for (idx, page) in all.iter().enumerate() {
-            if !pages.contains(&idx) {
+        for &idx in pages {
+            let Some(page) = all.get(idx) else {
                 continue;
-            }
-            let words = match self.page_words.get(idx).filter(|words| !words.is_empty()) {
-                Some(known) => known.clone(),
-                None => match catch_unwind(AssertUnwindSafe(|| extract_page_words(page, &cache))) {
+            };
+            let words = match self.words(idx) {
+                known if !known.is_empty() => known.to_vec(),
+                _ => match catch_unwind(AssertUnwindSafe(|| extract_page_words(page, &cache))) {
                     Ok(w) => w,
                     Err(_) => {
                         cache = InterpreterCache::new();
@@ -538,9 +579,6 @@ impl PdfDocumentData {
                 },
             };
             out.push((idx, words));
-            if out.len() == pages.len() {
-                break;
-            }
         }
         out
     }
@@ -584,6 +622,7 @@ impl PdfDocumentData {
             page_texts,
             outline: self.outline.clone(),
             annotations: self.annotations.clone(),
+            later_words: OnceLock::new(),
         }
     }
 
@@ -821,6 +860,7 @@ impl PdfDocumentData {
             page_texts,
             outline,
             annotations,
+            later_words: OnceLock::new(),
         })
     }
 
@@ -899,6 +939,7 @@ impl PdfDocumentData {
                 page_texts: vec![String::new(); page_count],
                 outline,
                 annotations: Vec::new(),
+                later_words: OnceLock::new(),
             });
         }
         Ok(Self::build_demo(title))
@@ -952,6 +993,7 @@ impl PdfDocumentData {
                     page_texts: self.page_texts.clone(),
                     outline: self.outline.clone(),
                     annotations: self.annotations.clone(),
+                    later_words: OnceLock::new(),
                 };
                 return (unchanged, None);
             }
@@ -1031,6 +1073,7 @@ impl PdfDocumentData {
             page_texts,
             outline,
             annotations,
+            later_words: OnceLock::new(),
         };
         (enriched, rows)
     }
@@ -1069,6 +1112,7 @@ impl PdfDocumentData {
             page_texts,
             outline,
             annotations: Vec::new(),
+            later_words: OnceLock::new(),
         }
     }
 
@@ -1111,6 +1155,7 @@ impl PdfDocumentData {
                 ],
                 outline: Vec::new(),
                 annotations: Vec::new(),
+                later_words: OnceLock::new(),
             }
         });
 

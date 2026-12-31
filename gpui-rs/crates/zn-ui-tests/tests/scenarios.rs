@@ -1110,6 +1110,7 @@ fn scenario_4_pdf_reader_search_academic_overlays_crops_and_reading_view() {
         page_words: vec![p0, p1],
         outline: Vec::new(),
         annotations: Vec::new(),
+        later_words: Default::default(),
     };
     let refs = extract_references_from_pdf(&synth_doc);
     assert!(
@@ -1183,6 +1184,7 @@ fn scenario_4_pdf_reader_search_academic_overlays_crops_and_reading_view() {
         page_words: vec![stitch_p0, stitch_p1],
         outline: Vec::new(),
         annotations: Vec::new(),
+        later_words: Default::default(),
     };
     let stitched = build_structured_blocks(&stitch_doc);
     assert!(

@@ -108,11 +108,7 @@ fn collect_document_lines(doc: &PdfDocumentData) -> Vec<PageLine> {
     let page_count = doc.page_words.len().max(doc.page_texts.len());
     let mut out = Vec::new();
     for page_index in 0..page_count {
-        let words = doc
-            .page_words
-            .get(page_index)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
+        let words = doc.words(page_index);
         if !words.is_empty() {
             out.extend(words_to_page_lines(page_index, words));
         } else if let Some(text) = doc.page_texts.get(page_index) {
@@ -2092,6 +2088,7 @@ mod tests {
             page_texts,
             outline: Vec::new(),
             annotations: Vec::new(),
+            later_words: Default::default(),
         }
     }
 
@@ -2246,6 +2243,7 @@ mod tests {
             page_texts: vec![String::new()],
             outline: Vec::new(),
             annotations: Vec::new(),
+            later_words: Default::default(),
         };
 
         let figs = extract_figures_from_pdf(&doc);

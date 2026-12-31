@@ -671,7 +671,8 @@ impl ReaderView {
     /// A page's words: from the PDF as opened, or pulled out later for reading.
     pub(super) fn read_aloud_words(&self, page: usize) -> Option<&[TextWord]> {
         let pdf = self.doc.as_ref()?;
-        if let Some(words) = pdf.page_words.get(page).filter(|w| !w.is_empty()) {
+        let words = pdf.words(page);
+        if !words.is_empty() {
             return Some(words);
         }
         self.read_aloud

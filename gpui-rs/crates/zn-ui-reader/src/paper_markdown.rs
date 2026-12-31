@@ -37,6 +37,17 @@ pub const DEFAULT_WINDOW_MAX_CHARS: usize = 16_000;
 pub const NO_TEXT_LAYER_NOTICE: &str =
     "This PDF has no text layer and needs text recognition before it can be read as numbered lines.";
 
+/// What the assistant is told when a document is too long to be read whole, so that it does not
+/// take the end of the lines for the end of the document.
+fn unread_pages_notice(unread: &std::ops::Range<usize>) -> String {
+    format!(
+        "This document is very long. Pages {} to {} were not read and are missing here. \
+         Tell the user, and open those pages with the PDF tools if you need them.",
+        unread.start + 1,
+        unread.end
+    )
+}
+
 /// Structural kind of one numbered line in [`PaperMarkdown`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PaperLineKind {
@@ -738,8 +749,9 @@ impl PaperMarkdown {
 
 /// Build a deterministic [`PaperMarkdown`] from the same provenanced blocks used by Reading View.
 pub fn build_paper_markdown(doc: &PdfDocumentData) -> PaperMarkdown {
+    doc.read_later_pages();
     let page_count = doc.page_count();
-    let has_any_word = doc.page_words.iter().any(|ws| !ws.is_empty());
+    let has_any_word = (0..page_count).any(|page| !doc.words(page).is_empty());
     let has_any_text = doc.page_texts.iter().any(|t| !t.trim().is_empty());
     if !has_any_word && !has_any_text {
         return PaperMarkdown {
@@ -1098,7 +1110,7 @@ pub fn build_paper_markdown(doc: &PdfDocumentData) -> PaperMarkdown {
         sections,
         figures,
         needs_ocr: false,
-        notice: None,
+        notice: doc.unread_pages().map(|unread| unread_pages_notice(&unread)),
         figure_by_key,
     }
 }
@@ -1589,6 +1601,7 @@ mod tests {
             page_texts,
             outline: Vec::new(),
             annotations: Vec::new(),
+            later_words: Default::default(),
         }
     }
 
@@ -1608,6 +1621,19 @@ mod tests {
             words.push(make_word(page, tok, x, y, w, h, line_no));
             x += w + 0.008;
         }
+    }
+
+    #[test]
+    fn pages_past_the_limit_are_named_and_not_dropped_silently() {
+        let mut words = Vec::new();
+        push_line(&mut words, 0, "One line of text on the first page.", 0.1, 0.2, 0.014, 0);
+        let mut doc = make_doc(vec![words]);
+        doc.page_dims = vec![(612.0, 792.0); crate::pdf_engine::TEXT_PAGE_LIMIT + 5];
+        let pm = build_paper_markdown(&doc);
+        let notice = pm.notice.as_deref().expect("the assistant is told");
+        assert!(notice.contains("Pages 2001 to 2005"), "{notice}");
+        doc.page_dims.truncate(crate::pdf_engine::TEXT_PAGE_LIMIT);
+        assert_eq!(build_paper_markdown(&doc).notice, None);
     }
 
     #[test]

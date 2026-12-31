@@ -3036,6 +3036,7 @@ mod tests {
             page_texts: vec![String::new(); count],
             outline: Vec::new(),
             annotations: Vec::new(),
+            later_words: Default::default(),
         }
     }
 

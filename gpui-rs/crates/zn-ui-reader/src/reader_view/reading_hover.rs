@@ -375,20 +375,11 @@ impl ReaderView {
         };
         // A paragraph that continues onto the next page may have its text there.
         let (page_index, rects) = provenance.unwrap_or_else(|| {
-            let pages = self
-                .doc
-                .as_deref()
-                .map(|d| d.page_words.as_slice())
-                .unwrap_or_default();
-            pages
-                .get(page_index)
-                .and_then(|words| pdf_rects_for_selection(words, &text))
-                .map(|rects| (page_index, rects))
-                .or_else(|| {
-                    pages
-                        .get(page_index + 1)
-                        .and_then(|words| pdf_rects_for_selection(words, &text))
-                        .map(|rects| (page_index + 1, rects))
+            [page_index, page_index + 1]
+                .into_iter()
+                .find_map(|page| {
+                    let words = self.doc.as_deref()?.words(page);
+                    pdf_rects_for_selection(words, &text).map(|rects| (page, rects))
                 })
                 .unwrap_or_else(|| (page_index, fallback_selection_rects()))
         });
@@ -502,7 +493,7 @@ impl ReaderView {
     /// land directly on the paragraph/theorem/equation rather than only the top of `page`.
     fn destination_snippet_at(&self, page: usize, y_frac: Option<f32>) -> Option<String> {
         let doc = self.doc.as_deref()?;
-        let words = doc.page_words.get(page)?;
+        let words = doc.words(page);
         let y = y_frac.filter(|v| v.is_finite())?;
         let mut near: Vec<&TextWord> = words
             .iter()

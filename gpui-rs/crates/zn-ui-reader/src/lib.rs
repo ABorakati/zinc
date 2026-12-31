@@ -22,6 +22,8 @@ pub mod right_panel;
 mod scrollbar;
 pub mod session_and_ops;
 mod sidebar;
+#[cfg(test)]
+mod test_pdf;
 pub mod tile_cache;
 mod word_selection;
 

@@ -212,7 +212,9 @@ pub fn load_cached_paper_markdown(path: &Path) -> Result<PaperCacheValue, String
     let pm = build_paper_markdown(&doc);
     let entry = Arc::new((doc, pm));
     if let Ok(mut guard) = cache.lock() {
-        if guard.len() >= 8 {
+        // A very long book takes some 300 MB, so pages count as well as papers.
+        let pages = guard.values().map(|c| c.0.page_count()).sum::<usize>();
+        if guard.len() >= 8 || pages + entry.0.page_count() > zn_ui_reader::pdf_engine::TEXT_PAGE_LIMIT {
             guard.clear();
         }
         guard.insert(key, entry.clone());

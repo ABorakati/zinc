@@ -1594,6 +1594,7 @@
     "reader.nav.back": "للخلف",
     "reader.working": "جارٍ العمل…",
     "reader.confirm": "تأكيد",
+    "reader.reading_view.unread_pages": "هذا المستند طويل جداً. الصفحات من {first} إلى {last} غير معروضة هنا. افتح عرض PDF لقراءتها.",
     "reader.reading_view.no_text": "لم يتم العثور على نص قابل للاستخراج في هذا المستند. عُد إلى عرض PDF لمعاينة الصفحات الممسوحة.",
     "reader.references": "المراجع",
     "reader.annotations_count": "حواشي القارئ ({count})",

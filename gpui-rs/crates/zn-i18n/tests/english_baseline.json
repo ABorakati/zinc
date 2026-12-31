@@ -2266,6 +2266,7 @@
     "reader.reading_view.open_in_pdf": "Open in PDF p.{page}",
     "reader.reading_view.pdf_page": "PDF p. {page}",
     "reader.reading_view.recognise_text": "Recognise text",
+    "reader.reading_view.unread_pages": "This document is very long. Pages {first} to {last} are not shown here. Open the PDF view to read them.",
     "reader.reading_view.width_full": "Full",
     "reader.reading_view.width_medium": "Medium",
     "reader.reading_view.width_narrow": "Narrow",
