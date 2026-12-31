@@ -2733,7 +2733,7 @@ impl ChatController {
         if asks {
             self.waiting.push(PendingChangeView {
                 id: "test".to_owned(),
-                title: "Add tags".to_owned(),
+                title: zn_ui_theme::tr(zn_i18n::MsgId::ChatProposalKindAddTags).to_string(),
                 details: Vec::new(),
                 destructive: false,
             });
