@@ -753,8 +753,7 @@ impl OverlayHostView {
                         #[cfg(not(target_arch = "wasm32"))]
                         match this.state.read(cx).plan_plugin_install(&path) {
                             Ok(plan) => {
-                                this.plugin_install = Some(PluginInstallPrompt::from_plan(plan));
-                                this.needs_dialog_focus = true;
+                                this.ask_plugin_permissions(PluginInstallPrompt::from_plan(plan), cx);
                             }
                             Err(err) => {
                                 this.state.update(cx, |st, cx| {
@@ -1309,7 +1308,7 @@ impl OverlayHostView {
         let m = &ks.modifiers;
         if !m.control && !m.platform && !m.alt && ks.key.eq_ignore_ascii_case("escape") {
             #[cfg(not(target_arch = "wasm32"))]
-            if self.plugin_install.take().is_some() {
+            if self.take_plugin_install(cx).is_some() {
                 cx.notify();
                 return true;
             }
@@ -1348,7 +1347,7 @@ impl OverlayHostView {
 
     fn confirm_active_dialog_default(&mut self, cx: &mut Context<Self>) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(prompt) = self.plugin_install.take() {
+        if let Some(prompt) = self.take_plugin_install(cx) {
             let source = prompt.plan.source.clone();
             let approved = prompt.approved();
             let review = prompt.review_only;
@@ -6227,9 +6226,7 @@ impl OverlayHostView {
                                 let plan = this.state.read(cx).plugin_approval_plan(&review_id);
                                 match plan {
                                     Ok(Some(plan)) => {
-                                        this.plugin_install =
-                                            Some(PluginInstallPrompt::review(plan));
-                                        this.needs_dialog_focus = true;
+                                        this.ask_plugin_permissions(PluginInstallPrompt::review(plan), cx);
                                     }
                                     Ok(None) => {}
                                     Err(err) => {

@@ -131,7 +131,7 @@ Dialogs open non-blockingly via `ui.open-dialog`, and report their outcome (`{ b
 - **Rust**: `ui::open_dialog_with(&spec, |outcome| { ... })` or `ui::ask(title, content, "OK", |values| { ... })` registers a continuation callback invoked automatically by `Glue<P>` when the dialog's `close` event arrives.
 Read form values with `ui::field_text(&values, "name")` / `ui.fieldValue(values, "name")`.
 
-While Zinc asks the user whether an assistant or a program may do something, dialogs, menus and toasts of plugins wait. They appear when the question is answered, and a call such as `ui.confirm` or `ui.popup-menu` waits with them.
+While Zinc asks the user whether an assistant, a program or a new plugin may do something, dialogs, menus and toasts of plugins wait. They appear when the question is answered, and a call such as `ui.confirm` or `ui.popup-menu` waits with them.
 
 ## Exposing tools to AI agents (MCP)
 

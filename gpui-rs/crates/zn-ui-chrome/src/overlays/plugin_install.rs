@@ -7,6 +7,7 @@
 //! that need it will not work.
 //!
 //! The same prompt approves the permissions an update added (`PluginInstallPlan::needs_approval`).
+//! While it is open, the dialogs, menus and toasts of other plugins wait.
 
 use std::collections::BTreeSet;
 
@@ -246,6 +247,28 @@ pub fn tier_icon(tier: RiskTier) -> &'static str {
 }
 
 impl OverlayHostView {
+    /// Shows the prompt. What plugins show waits until it is gone.
+    pub(crate) fn ask_plugin_permissions(
+        &mut self,
+        prompt: PluginInstallPrompt,
+        cx: &mut Context<Self>,
+    ) {
+        self.plugin_install = Some(prompt);
+        self.needs_dialog_focus = true;
+        self.state
+            .update(cx, |st, cx| st.set_plugin_permissions_shown(true, cx));
+    }
+
+    /// Takes the prompt off the screen.
+    pub(crate) fn take_plugin_install(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<PluginInstallPrompt> {
+        self.state
+            .update(cx, |st, cx| st.set_plugin_permissions_shown(false, cx));
+        self.plugin_install.take()
+    }
+
     /// Renders the install prompt over the app: the plugin's name, version and author, its
     /// permissions grouped by risk, a tick for each required one, the optional ones listed, and
     /// Cancel / the verb.
@@ -436,7 +459,7 @@ impl OverlayHostView {
                     )
                     .on_click(cx.listener(
                         |this, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                            this.plugin_install = None;
+                            this.take_plugin_install(cx);
                             cx.notify();
                         },
                     )),
@@ -452,10 +475,9 @@ impl OverlayHostView {
                     )
                     .on_click(cx.listener(
                         |this, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                            let Some(prompt) = this.plugin_install.clone() else {
+                            let Some(prompt) = this.take_plugin_install(cx) else {
                                 return;
                             };
-                            this.plugin_install = None;
                             let source = prompt.plan.source.clone();
                             let approved = prompt.approved();
                             let review = prompt.review_only;
@@ -498,7 +520,7 @@ impl OverlayHostView {
                         MouseButton::Left,
                         cx.listener(
                             |this, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>| {
-                                this.plugin_install = None;
+                                this.take_plugin_install(cx);
                                 cx.notify();
                             },
                         ),
@@ -580,6 +602,34 @@ mod tests {
                 },
             ],
             default_granted: vec!["library.read".into()],
+        }
+    }
+
+    #[gpui::test]
+    fn other_plugins_wait_while_the_prompt_is_open(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_global(ThemeTokens::default()));
+        let state = cx.new(|_| zn_ui_state::AppState::open(None, true).expect("demo library"));
+        let (overlay, vcx) = cx.add_window_view(|_, cx| OverlayHostView::new(state.clone(), cx));
+        let waits = |vcx: &mut gpui::VisualTestContext| {
+            state.read_with(vcx, |st, _| st.holds_plugin_ui())
+        };
+        for review in [false, true] {
+            assert!(!waits(vcx));
+            overlay.update(vcx, |view, cx| {
+                let plan = plan(InstallAction::Install, None, "1.0.0");
+                let prompt = if review {
+                    PluginInstallPrompt::review(plan)
+                } else {
+                    PluginInstallPrompt::from_plan(plan)
+                };
+                view.ask_plugin_permissions(prompt, cx);
+            });
+            assert!(waits(vcx));
+            let escape = gpui::Keystroke::parse("escape").expect("a key");
+            overlay.update_in(vcx, |view, window, cx| {
+                assert!(view.handle_dialog_key(&escape, window, cx));
+            });
+            assert!(!waits(vcx), "they appear when the prompt is gone");
         }
     }
 

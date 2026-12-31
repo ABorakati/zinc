@@ -702,6 +702,9 @@ pub struct AppState {
     /// AI Chat shows a question that only the person may answer.
     #[cfg(not(target_arch = "wasm32"))]
     chat_question_shown: bool,
+    /// Zinc asks what a plugin may do, before it is installed or after an update.
+    #[cfg(not(target_arch = "wasm32"))]
+    plugin_permissions_shown: bool,
     /// See [`Self::holds_plugin_ui`].
     #[cfg(not(target_arch = "wasm32"))]
     held_plugin_toasts: Option<Vec<plugin_host_ui::HeldToast>>,
@@ -1961,6 +1964,8 @@ impl AppState {
             #[cfg(not(target_arch = "wasm32"))]
             chat_question_shown: false,
             #[cfg(not(target_arch = "wasm32"))]
+            plugin_permissions_shown: false,
+            #[cfg(not(target_arch = "wasm32"))]
             held_plugin_toasts: None,
             notifications: Vec::new(),
             unread_notifications: 0,
@@ -2104,6 +2109,12 @@ impl AppState {
         self.reload_changed_library(cx);
         self.load_selected_detail_sync();
         cx.notify();
+    }
+
+    /// Whether Zinc still starts its local server and the plugins.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn services_starting(&self) -> bool {
+        self.services_rt.bg_services_rx.is_some()
     }
 
     /// Address of Zinc's local server and the key of AI Chat for its tools.

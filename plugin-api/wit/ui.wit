@@ -447,8 +447,8 @@ interface ui {
   /// The plugin API's one set of dialogs, prompts and alerts (`extend` has none): `open-dialog`, `alert`, `confirm` and `prompt`.
   /// Fails with `limit-exceeded` when the plugin already has its modal dialog open.
   ///
-  /// While Zinc asks the user whether an assistant or a program may do something, the dialogs, menus and toasts of plugins are
-  /// hidden. They appear when the question is answered, with what the user had entered.
+  /// While Zinc asks the user whether an assistant, a program or a new plugin may do something, the dialogs, menus and toasts
+  /// of plugins are hidden. They appear when the question is answered, with what the user had entered.
   ///
   /// Open a dialog without blocking the plugin. While open, its content is a mounted view (`ui-events.mount`, `on-event`).
   /// When it closes, its `close` event reports the outcome (`event-payload.button` or `none`, followed by `event-payload.form`

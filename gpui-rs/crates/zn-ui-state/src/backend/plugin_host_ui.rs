@@ -67,11 +67,22 @@ impl AppState {
         }
     }
 
+    /// Tells whether Zinc asks what a plugin may do.
+    pub fn set_plugin_permissions_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
+        if self.plugin_permissions_shown != shown {
+            self.plugin_permissions_shown = shown;
+            self.sync_held_plugin_toasts(cx);
+            cx.notify();
+        }
+    }
+
     /// Whether the dialogs, menus and toasts of plugins wait: Zinc asks the person something, and
     /// nothing a plugin draws may cover the question, look like it or take a click meant for it.
     /// What waits is kept, and appears when the question is gone.
     pub fn holds_plugin_ui(&self) -> bool {
-        self.chat_question_shown || matches!(self.open_dialog, Some(ActiveDialog::Question(_)))
+        self.chat_question_shown
+            || self.plugin_permissions_shown
+            || matches!(self.open_dialog, Some(ActiveDialog::Question(_)))
     }
 
     fn sync_held_plugin_toasts(&mut self, cx: &mut Context<Self>) {
