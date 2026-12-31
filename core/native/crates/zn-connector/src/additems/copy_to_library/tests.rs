@@ -72,7 +72,7 @@ impl Rig {
     }
 
     fn copy(&self, key: &str, target: &CopyTarget, options: CopyOptions) -> CopyReport {
-        copy_items_with_fs(&self.db, &NativeFs, &[key.to_owned()], target, options, &self.env).unwrap()
+        copy_items_with_fs(&self.db, &NativeFs, &[key.to_owned()], target, options, None, &self.env).unwrap()
     }
 
     fn children(&self, key: &str) -> Vec<Source> {
@@ -180,7 +180,7 @@ fn copying_again_finds_the_copy_and_its_original() {
 
     let items = rig.count();
     let again = rig.copy(&paper, &group, ALL);
-    assert_eq!((again.keys, again.existing), (vec![copy.clone()], 1));
+    assert_eq!((again.keys, again.existing), (vec![copy.clone()], vec![paper.clone()]));
     assert_eq!(rig.copy(&copy, &mine, ALL).keys, [paper.as_str()]);
     assert_eq!(rig.count(), items);
 
@@ -191,7 +191,7 @@ fn copying_again_finds_the_copy_and_its_original() {
     // A link to a group stays when another one is added, and a copy in the trash does not count.
     rig.patch(&copy, json!({ "deleted": 1 }));
     let fresh = rig.copy(&paper, &group, ALL);
-    assert!(fresh.existing == 0 && fresh.keys[0] != copy);
+    assert!(fresh.existing.is_empty() && fresh.keys[0] != copy);
     assert_eq!(same_as(&rig.get(&paper).data).len(), 2);
 }
 
@@ -205,7 +205,7 @@ fn files_links_and_notes_are_linked_to_their_originals_too() {
     let (group, other) = (rig.group(1, true, true), rig.group(2, true, true));
     let linked = |from: &str, to: &CopyTarget| {
         let mut copies: Vec<String> =
-            rig.children(from).iter().map(|child| linked_copy(&rig.db, child, to.library_id).unwrap().unwrap()).collect();
+            rig.children(from).iter().map(|child| linked_copies(&rig.db, child, to.library_id).unwrap().remove(0)).collect();
         copies.sort();
         copies
     };
@@ -303,7 +303,7 @@ fn a_failed_copy_leaves_nothing_behind_and_the_others_are_copied() {
     let folders = || std::fs::read_dir(rig.root.join("storage")).unwrap().count();
     let before = (rig.count(), folders());
     let keys = [bad.clone(), good, "NOPE2345".to_owned()];
-    let report = copy_items_with_fs(&rig.db, &NativeFs, &keys, &group, ALL, &rig.env).unwrap();
+    let report = copy_items_with_fs(&rig.db, &NativeFs, &keys, &group, ALL, None, &rig.env).unwrap();
     assert_eq!((report.keys.len(), report.problems.len()), (1, 2), "{report:?}");
     assert_eq!((rig.count(), folders()), (before.0 + 1, before.1));
     assert!(same_as(&rig.get(&bad).data).is_empty());
@@ -316,10 +316,253 @@ fn refused_targets_change_nothing() {
     let group = rig.group(1, true, true);
     let mine = create_collection(&rig.db, "Mine", None, None, CreateCollectionOptions::default()).unwrap().key;
     let items = rig.count();
-    let run = |target: &CopyTarget| copy_items_with_fs(&rig.db, &NativeFs, std::slice::from_ref(&paper), target, ALL, &rig.env);
+    let run = |target: &CopyTarget| copy_items_with_fs(&rig.db, &NativeFs, std::slice::from_ref(&paper), target, ALL, None, &rig.env);
     assert!(run(&rig.group(2, false, false)).unwrap_err().to_string().contains("read-only"));
     assert!(run(&CopyTarget { collection: Some(mine), ..group }).is_err());
     let same = run(&CopyTarget { library_id: USER_LIBRARY, collection: None }).unwrap();
     assert_eq!(same.problems, ["the item is in this library already"]);
     assert_eq!(rig.count(), items);
+}
+
+mod existing_copies {
+    use super::super::existing::{find_differences, Choice, Difference, Keep, PartKind, Update};
+    use super::*;
+
+    const MERGE: Update = Update::Merge(Vec::new());
+
+    /// A paper with a PDF, a note and AI notes, its copy in a group, and changes on both sides.
+    struct Pair {
+        rig: Rig,
+        paper: String,
+        pdf: String,
+        note: String,
+        copy: String,
+        group: CopyTarget,
+    }
+
+    impl Pair {
+        fn new() -> Self {
+            let rig = Rig::new();
+            let paper = rig.paper();
+            let pdf = rig.file(Some(&paper), "paper.pdf", "application/pdf", "imported_file");
+            let note = rig.item(json!({ "itemType": "note", "note": "<p>one</p>", "parentItem": paper }));
+            rig.file(Some(&paper), "AGENTS.md", "text/markdown", "imported_file");
+            let group = rig.group(1, true, true);
+            let copy = rig.copy(&paper, &group, ALL).keys.remove(0);
+            Self { rig, paper, pdf, note, copy, group }
+        }
+
+        fn write(&self, key: &str, text: &str) {
+            std::fs::write(path(&self.rig.get(key)), text).unwrap();
+        }
+
+        /// The copy's child that was copied from this one.
+        fn twin(&self, key: &str) -> String {
+            linked_copies(&self.rig.db, &self.rig.get(key), self.group.library_id).unwrap().remove(0)
+        }
+
+        fn update(&self, options: CopyOptions, update: &Update) -> CopyReport {
+            let keys = [self.paper.clone()];
+            copy_items_with_fs(&self.rig.db, &NativeFs, &keys, &self.group, options, Some(update), &self.rig.env).unwrap()
+        }
+
+        fn differences(&self, options: CopyOptions) -> Vec<Difference> {
+            let keys = [self.paper.clone()];
+            find_differences(&self.rig.db, &NativeFs, &keys, self.group.library_id, options, &self.rig.env).unwrap()
+        }
+
+        fn choose(&self, part: &str, keep: Keep) -> Choice {
+            Choice { item: self.paper.clone(), part: part.into(), keep }
+        }
+
+        /// What the copy has: texts of the notes, contents of the files, addresses of the links.
+        fn pieces(&self) -> Vec<String> {
+            let mut all: Vec<String> = self.rig.children(&self.copy).iter().map(content).collect();
+            all.sort();
+            all
+        }
+    }
+
+    fn content(item: &Source) -> String {
+        match (item.item_type.as_str(), item.link_mode.as_str()) {
+            ("note", _) => item.data["note"].as_str().unwrap().into(),
+            (_, "linked_url") => item.data["url"].as_str().unwrap().into(),
+            _ => std::fs::read_to_string(path(item)).unwrap(),
+        }
+    }
+
+    #[test]
+    fn a_fresh_copy_does_not_differ_and_stays_as_it_is() {
+        let pair = Pair::new();
+        let before = (pair.rig.count(), pair.rig.get(&pair.copy).date_modified, pair.pieces());
+        assert_eq!(pair.differences(ALL), []);
+        for update in [&MERGE, &Update::Overwrite] {
+            let report = pair.update(ALL, update);
+            assert_eq!((report.existing.len(), report.updated), (1, 0), "{report:?}");
+            assert_eq!((pair.rig.count(), pair.rig.get(&pair.copy).date_modified, pair.pieces()), before);
+        }
+    }
+
+    #[test]
+    fn merging_adds_what_is_missing() {
+        let pair = Pair::new();
+        let rig = &pair.rig;
+        rig.patch(&pair.copy, json!({ "tags": [{ "tag": "mine" }], "DOI": "" }));
+        rig.item(json!({ "itemType": "note", "note": "<p>two</p>", "parentItem": pair.paper }));
+        rig.item(json!({ "itemType": "note", "note": "<p>theirs</p>", "parentItem": pair.copy }));
+        rig.item(json!({ "itemType": "attachment", "linkMode": "linked_url", "title": "Page", "url": "https://example.org", "parentItem": pair.paper }));
+        let mark = |id: &str, text: &str| json!({ "id": id, "type": "highlight", "text": text });
+        upsert_annotations(&rig.db, &pair.pdf, &[mark("MARK2345", "both"), mark("MARK2346", "new")]).unwrap();
+        upsert_annotations(&rig.db, &pair.twin(&pair.pdf), &[mark("MARK2347", "both"), mark("MARK2348", "own")]).unwrap();
+
+        assert_eq!(pair.differences(ALL), [], "nothing to decide");
+        let report = pair.update(CopyOptions::default(), &MERGE);
+        assert_eq!((report.updated, report.notes_left_out), (1, 1), "the note that is there already does not count");
+        assert_eq!(pair.pieces(), ["<p>one</p>", "<p>theirs</p>", "AGENTS.md", "https://example.org", "paper.pdf"]);
+        assert_eq!(rig.get(&pair.copy).data["DOI"], "10.1000/1");
+        let tags = rig.get(&pair.copy).data["tags"].as_array().unwrap().iter().map(|tag| tag["tag"].clone()).collect::<Vec<_>>();
+        assert_eq!(tags, ["mine", "qubits", "auto"]);
+        let mut marks: Vec<_> = get_annotations(&rig.db, &pair.twin(&pair.pdf)).unwrap().iter().map(|a| a["text"].clone()).collect();
+        marks.sort_by_key(Value::to_string);
+        assert_eq!(marks, ["both", "new", "own"]);
+
+        assert_eq!(pair.update(ALL, &MERGE).updated, 1);
+        assert_eq!(pair.pieces().iter().filter(|piece| piece.as_str() == "<p>two</p>").count(), 1);
+        assert_eq!(pair.update(ALL, &MERGE).updated, 0, "the second time there is nothing to add");
+    }
+
+    #[test]
+    fn differences_are_listed_and_the_user_decides_each() {
+        let pair = Pair::new();
+        let rig = &pair.rig;
+        rig.patch(&pair.copy, json!({ "title": "My title", "abstractNote": "only here", "volume": "7" }));
+        rig.patch(&pair.paper, json!({ "volume": "8" }));
+        rig.patch(&pair.note, json!({ "note": "<p>changed</p>" }));
+        pair.write(&pair.pdf, "annotated");
+
+        let found = pair.differences(ALL);
+        let list: Vec<_> = found.iter().map(|d| (d.part.as_str(), d.kind, d.existing.value.clone(), d.new.value.clone())).collect();
+        assert_eq!(list.len(), 4, "{list:?}");
+        for expected in [
+            ("title", PartKind::Field, json!("My title"), json!("A paper")),
+            ("volume", PartKind::Field, json!("7"), json!("8")),
+            (pair.note.as_str(), PartKind::Note, json!("<p>one</p>"), json!("<p>changed</p>")),
+            (pair.pdf.as_str(), PartKind::File, json!("paper.pdf"), json!("paper.pdf")),
+        ] {
+            assert!(list.contains(&expected), "{expected:?} in {list:?}");
+        }
+        assert!(found.iter().all(|d| d.item == pair.paper));
+        assert!(!pair.differences(CopyOptions::default()).iter().any(|d| d.kind == PartKind::Note));
+
+        // Without a choice the copy stays as it is.
+        assert_eq!(pair.update(ALL, &MERGE).updated, 0);
+        assert_eq!((pair.pieces(), &rig.get(&pair.copy).data["title"]), (vec!["<p>one</p>".into(), "AGENTS.md".into(), "paper.pdf".into()], &json!("My title")));
+
+        let old_note = pair.twin(&pair.note);
+        rig.db.execute("UPDATE items SET date_added = '2020-01-01T00:00:00Z' WHERE key = ?", &[SqlValue::Text(old_note.clone())]).unwrap();
+        let choices = vec![pair.choose("title", Keep::New), pair.choose(&pair.note, Keep::New), pair.choose(&pair.pdf, Keep::Both)];
+        assert_eq!(pair.update(ALL, &Update::Merge(choices)).updated, 1);
+        assert_eq!(pair.pieces(), ["<p>changed</p>", "AGENTS.md", "annotated", "paper.pdf"]);
+        let copy = rig.get(&pair.copy).data;
+        assert_eq!((&copy["title"], &copy["volume"], &copy["abstractNote"]), (&json!("A paper"), &json!("7"), &json!("only here")));
+        let trashed = get_item_detail(&rig.db, &old_note).unwrap().unwrap().data;
+        assert_eq!((&trashed["deleted"], &trashed["note"]), (&json!(1), &json!("<p>one</p>")), "the old note is in the trash");
+        let new_note = rig.children(&pair.copy).into_iter().find(|child| child.item_type == "note").unwrap();
+        let added = &get_item_detail(&rig.db, &new_note.key).unwrap().unwrap().data["dateAdded"];
+        assert_eq!(added, "2020-01-01T00:00:00Z", "the new note takes the place of the old one");
+
+        // Both files are there, so only the volume is left. A later change is compared with the later file.
+        assert_eq!(pair.differences(ALL).iter().map(|d| d.part.as_str()).collect::<Vec<_>>(), ["volume"]);
+        pair.write(&pair.pdf, "annotated again");
+        let choice = vec![pair.choose(&pair.pdf, Keep::New)];
+        pair.update(ALL, &Update::Merge(choice));
+        assert_eq!(pair.pieces(), ["<p>changed</p>", "AGENTS.md", "annotated again", "paper.pdf"]);
+    }
+
+    #[test]
+    fn overwriting_makes_the_copy_like_the_original() {
+        let pair = Pair::new();
+        let rig = &pair.rig;
+        rig.patch(&pair.copy, json!({ "title": "My title", "abstractNote": "only here", "tags": [{ "tag": "mine" }] }));
+        rig.patch(&pair.twin(&pair.pdf), json!({ "title": "Renamed" }));
+        let own = rig.item(json!({ "itemType": "note", "note": "<p>theirs</p>", "parentItem": pair.copy }));
+        rig.patch(&pair.note, json!({ "note": "<p>changed</p>" }));
+
+        // Notes are not asked for, so all of them stay.
+        let report = pair.update(CopyOptions::default(), &Update::Overwrite);
+        assert_eq!((report.updated, report.notes_left_out), (1, 1));
+        assert_eq!(pair.pieces(), ["<p>one</p>", "<p>theirs</p>", "AGENTS.md", "paper.pdf"]);
+        let copy = rig.get(&pair.copy);
+        assert_eq!((&copy.data["title"], &copy.data["abstractNote"]), (&json!("A paper"), &json!("")));
+        assert_eq!(copy.data["tags"], rig.get(&pair.paper).data["tags"]);
+        assert_eq!(rig.get(&pair.twin(&pair.pdf)).data["title"], "My paper.pdf");
+
+        assert_eq!(pair.update(ALL, &Update::Overwrite).updated, 1);
+        assert_eq!(pair.pieces(), ["<p>changed</p>", "AGENTS.md", "paper.pdf"]);
+        assert_eq!(get_item_detail(&rig.db, &own).unwrap().unwrap().data["deleted"], 1);
+        assert_eq!((pair.update(ALL, &Update::Overwrite).updated, pair.differences(ALL)), (0, Vec::new()));
+
+        // Another item type has other fields.
+        rig.patch(&pair.paper, json!({ "itemType": "book", "publisher": "Press" }));
+        pair.update(ALL, &Update::Overwrite);
+        let copy = rig.get(&pair.copy);
+        assert_eq!((copy.item_type.as_str(), &copy.data["publisher"], &copy.data["title"]), ("book", &json!("Press"), &json!("A paper")));
+    }
+
+    #[test]
+    fn files_of_the_copy_stay_when_the_original_cannot_be_read() {
+        let pair = Pair::new();
+        std::fs::remove_file(path(&pair.rig.get(&pair.pdf))).unwrap();
+        assert_eq!(pair.differences(ALL), []);
+        let report = pair.update(ALL, &Update::Overwrite);
+        assert_eq!((report.files_missing, pair.pieces().len()), (1, 3), "{:?}", pair.pieces());
+    }
+
+    #[test]
+    fn a_failed_update_leaves_the_copy_as_it_was() {
+        let pair = Pair::new();
+        let rig = &pair.rig;
+        rig.patch(&pair.paper, json!({ "title": "New title" }));
+        rig.item(json!({ "itemType": "note", "note": "<p>two</p>", "parentItem": pair.paper }));
+        rig.db.execute(
+            "INSERT INTO annotations(key, attachment_key, data, date_modified) VALUES('MARK2345', ?, 'broken', '')",
+            &[SqlValue::Text(pair.pdf.clone())],
+        ).unwrap();
+        let before = (rig.count(), pair.pieces());
+        let report = pair.update(ALL, &Update::Overwrite);
+        assert_eq!((report.problems.len(), report.updated, report.files.len()), (1, 0, 0));
+        assert_eq!((rig.count(), pair.pieces()), before);
+        assert_eq!(rig.get(&pair.copy).data["title"], "A paper");
+    }
+
+    #[test]
+    fn a_note_without_a_paper_is_updated_in_its_collections() {
+        let rig = Rig::new();
+        let mut group = rig.group(1, true, true);
+        let shelf = create_collection(&rig.db, "Shelf", None, Some(group.library_id), CreateCollectionOptions::default()).unwrap().key;
+        group.collection = Some(shelf.clone());
+        let note = rig.item(json!({ "itemType": "note", "note": "<p>one</p>" }));
+        let copy = rig.copy(&note, &group, ALL).keys.remove(0);
+        rig.patch(&note, json!({ "note": "<p>two</p>" }));
+        let keys = [note.clone()];
+        let run = |update: &Update| {
+            let target = CopyTarget { collection: None, ..group.clone() };
+            copy_items_with_fs(&rig.db, &NativeFs, &keys, &target, ALL, Some(update), &rig.env).unwrap()
+        };
+        let on_shelf = || {
+            let rows = rig.db.query_rows("SELECT i.data FROM items i JOIN collection_items c ON c.item_key = i.key WHERE i.deleted = 0", &[]);
+            let mut notes: Vec<String> = rows.unwrap().iter()
+                .map(|row| serde_json::from_str::<Value>(row.get_str("data").unwrap()).unwrap()["note"].as_str().unwrap().to_owned()).collect();
+            notes.sort();
+            notes
+        };
+        let found = find_differences(&rig.db, &NativeFs, &keys, group.library_id, ALL, &rig.env).unwrap();
+        assert_eq!((found.len(), &found[0].part), (1, &note));
+        assert_eq!((run(&MERGE).updated, on_shelf()), (0, vec!["<p>one</p>".to_owned()]));
+        let both = Update::Merge(vec![Choice { item: note.clone(), part: note.clone(), keep: Keep::Both }]);
+        assert_eq!((run(&both).updated, on_shelf()), (1, vec!["<p>one</p>".to_owned(), "<p>two</p>".to_owned()]));
+        assert_eq!((run(&both).updated, run(&Update::Overwrite).updated), (0, 1));
+        assert_eq!(on_shelf(), ["<p>two</p>"]);
+        assert_eq!(get_item_detail(&rig.db, &copy).unwrap().unwrap().data["deleted"], 1);
+    }
 }

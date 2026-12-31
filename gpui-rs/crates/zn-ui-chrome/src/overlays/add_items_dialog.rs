@@ -8,10 +8,10 @@ use gpui::{
     SharedString, Styled,
 };
 use zn_ui_state::{
-    AddItemsDialog, AddItemsPrompt, ChoosePrompt, CopyToPrompt, CreateParentPrompt, DuplicateChoice,
-    DuplicatePrompt,
+    AddItemsDialog, AddItemsPrompt, AppState, ChoosePrompt, CopyDifference, CopyExistsPrompt, CopyOptions, CopyToPrompt,
+    CreateParentPrompt, DuplicateChoice, DuplicatePrompt, Keep, PartKind,
 };
-use zn_i18n::MsgId;
+use zn_i18n::{Arg, MsgId};
 use zn_ui_theme::bidi::auto_bidi;
 use zn_ui_theme::{button, icon, item_type_icon, tr, with_alpha, ButtonVariant, LogicalStyled as _, ThemeTokens};
 
@@ -52,6 +52,38 @@ fn waiting_text(waiting: usize) -> String {
     .to_string()
 }
 
+/// The boxes for notes and AI notes.
+fn copy_options(
+    options: CopyOptions,
+    theme: &ThemeTokens,
+    cx: &mut Context<OverlayHostView>,
+    update: fn(&mut AppState, fn(&mut CopyOptions), &mut Context<AppState>),
+) -> Div {
+    let option = |id: &'static str, label: MsgId, ticked: bool, toggle: fn(&mut CopyOptions)| {
+        div()
+            .id(id)
+            .debug_selector(move || id.into())
+            .flex()
+            .flex_row_dir(theme.dir)
+            .items_center()
+            .gap(px(8.))
+            .cursor_pointer()
+            .text_size(px(13. * theme.scale))
+            .text_color(theme.popover_foreground)
+            .on_click(cx.listener(move |this, _, _, cx| this.state.update(cx, |st, cx| update(st, toggle, cx))))
+            .child(check_box(ticked, theme))
+            .child(tr(label))
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(option("copy-to-notes", MsgId::CopyIncludeNotes, options.notes, |o| o.notes = !o.notes))
+        .child(option("copy-to-ai-notes", MsgId::CopyIncludeAiNotes, options.agent_files, |o| {
+            o.agent_files = !o.agent_files;
+        }))
+}
+
 impl OverlayHostView {
     pub(crate) fn render_add_items_dialog(
         &self,
@@ -65,6 +97,8 @@ impl OverlayHostView {
             AddItemsPrompt::Choose(p) => self.render_choose_prompt(p, waiting, theme, cx),
             AddItemsPrompt::CreateParent(p) => self.render_create_parent_prompt(p, theme, cx),
             AddItemsPrompt::CopyTo(p) => self.render_copy_to_prompt(p, theme, cx),
+            AddItemsPrompt::CopyExists(p) if p.differences.is_empty() => self.render_copy_exists_prompt(p, theme, cx),
+            AddItemsPrompt::CopyExists(p) => self.render_copy_differences(p, theme, cx),
         }
     }
 
@@ -546,31 +580,10 @@ impl OverlayHostView {
             );
         }
 
-        let option = |id: &'static str, label: MsgId, ticked: bool, toggle: fn(&mut CopyToPrompt)| {
-            div()
-                .id(id)
-                .debug_selector(move || id.into())
-                .flex()
-                .flex_row_dir(theme.dir)
-                .items_center()
-                .gap(px(8.))
-                .cursor_pointer()
-                .text_size(px(13. * theme.scale))
-                .text_color(theme.popover_foreground)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.state.update(cx, |st, cx| st.update_copy_dialog(toggle, cx));
-                }))
-                .child(check_box(ticked, theme))
-                .child(tr(label))
-        };
-        let notes = option("copy-to-notes", MsgId::CopyIncludeNotes, p.options.notes, |p| {
-            p.options.notes = !p.options.notes;
-        });
-        let ai_notes = option("copy-to-ai-notes", MsgId::CopyIncludeAiNotes, p.options.agent_files, |p| {
-            p.options.agent_files = !p.options.agent_files;
-        });
+let options = copy_options(p.options, theme, cx, |st, change, cx| st.update_copy_dialog(|p| change(&mut p.options), cx));
 
         let cancel = button("copy-to-cancel", tr(MsgId::CommonCancel), None, ButtonVariant::Outline, 30., theme)
+            .debug_selector(|| "copy-to-cancel".into())
             .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx)));
         let copy = button("copy-to-copy", tr(MsgId::CommonCopy), None, ButtonVariant::Primary, 30., theme)
             .debug_selector(|| "copy-to-copy".into())
@@ -586,8 +599,148 @@ impl OverlayHostView {
             .child(dialog_title(tr(MsgId::CopyToTitle).as_ref(), theme))
             .child(dialog_description(tr(MsgId::CopyToDesc), theme))
             .child(list)
-            .child(div().flex().flex_col().gap(px(8.)).child(notes).child(ai_notes))
+            .child(options)
             .child(div().mt(px(4.)).flex().items_center().justify_end().gap(px(8.)).child(cancel).child(copy))
             .into_any_element()
+    }
+
+    fn render_copy_exists_prompt(&self, p: &CopyExistsPrompt, theme: &ThemeTokens, cx: &mut Context<Self>) -> AnyElement {
+        let title = zn_ui_theme::tr_plural(
+            MsgId::CopyExistsTitle,
+            p.keys.len() as u64,
+            &[("count", Arg::Int(p.keys.len() as i64)), ("library", Arg::Text(&p.library))],
+        );
+        let options =
+            copy_options(p.options, theme, cx, |st, change, cx| st.update_copy_exists_dialog(|p| change(&mut p.options), cx));
+        let overwrite = button("copy-exists-overwrite", tr(MsgId::CopyOverwrite), None, ButtonVariant::Danger, 30., theme)
+            .debug_selector(|| "copy-exists-overwrite".into())
+            .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |st, cx| st.answer_copy_exists(true, cx))));
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .w_full()
+            .child(dialog_title(title.as_ref(), theme))
+            .child(dialog_description(tr(MsgId::CopyExistsDesc), theme))
+            .child(options)
+            .child(self.copy_exists_buttons(theme, cx, Some(overwrite.into_any_element())))
+            .into_any_element()
+    }
+
+    fn copy_exists_buttons(&self, theme: &ThemeTokens, cx: &mut Context<Self>, overwrite: Option<AnyElement>) -> Div {
+        let cancel = button("copy-exists-cancel", tr(MsgId::CommonCancel), None, ButtonVariant::Outline, 30., theme)
+            .debug_selector(|| "copy-exists-cancel".into())
+            .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx)));
+        let merge = button("copy-exists-merge", tr(MsgId::CopyMerge), None, ButtonVariant::Primary, 30., theme)
+            .debug_selector(|| "copy-exists-merge".into())
+            .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |st, cx| st.answer_copy_exists(false, cx))));
+        div().mt(px(4.)).flex().items_center().justify_end().gap(px(8.)).child(cancel).children(overwrite).child(merge)
+    }
+
+    fn render_copy_differences(&self, p: &CopyExistsPrompt, theme: &ThemeTokens, cx: &mut Context<Self>) -> AnyElement {
+        let mut list = div()
+            .id("copy-differences")
+            .debug_selector(|| "copy-differences".into())
+            .occlude()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .max_h(px(380.))
+            .overflow_y_scroll();
+        let mut paper = &None;
+        for (index, difference) in p.differences.iter().enumerate() {
+            if difference.paper != *paper {
+                paper = &difference.paper;
+                list = list.children(paper.as_ref().map(|title| {
+                    div()
+                        .flex_none()
+                        .text_size(px(13. * theme.scale))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.popover_foreground)
+                        .child(auto_bidi(title))
+                }));
+            }
+            list = list.child(self.render_copy_difference(index, difference, p, theme, cx));
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .w_full()
+            .child(dialog_title(tr(MsgId::CopyChooseTitle).as_ref(), theme))
+            .child(dialog_description(tr(MsgId::CopyChooseDesc), theme))
+            .child(list)
+            .child(self.copy_exists_buttons(theme, cx, None))
+            .into_any_element()
+    }
+
+    fn render_copy_difference(
+        &self,
+        index: usize,
+        difference: &CopyDifference,
+        p: &CopyExistsPrompt,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let (picture, label) = match difference.kind {
+            PartKind::Field => ("info", difference.label.clone().into()),
+            PartKind::File => ("paperclip", difference.label.clone().into()),
+            PartKind::Note => ("sticky-note", tr(MsgId::CopyDifferingNote)),
+        };
+        let choice = |name: &'static str, keep: Keep, heading: SharedString, text: Option<&str>| {
+            let chosen = difference.keep == keep;
+            let hover = with_alpha(theme.primary, 0.08);
+            let heading = div().text_size(px(11.5 * theme.scale)).text_color(theme.muted_foreground).child(heading);
+            let text = text.map(|text| {
+                div().max_h(px(60. * theme.scale)).line_height(px(20. * theme.scale)).overflow_hidden().text_size(px(12.5 * theme.scale)).child(auto_bidi(text))
+            });
+            div()
+                .id((name, index))
+                .debug_selector(move || format!("{name}-{index}"))
+                .flex()
+                .flex_row_dir(theme.dir)
+                .items_center()
+                .gap(px(8.))
+                .px(px(10.))
+                .py(px(6.))
+                .rounded(px(theme.radius_md))
+                .border_1()
+                .border_color(if chosen { theme.primary_line } else { theme.border })
+                .text_color(theme.popover_foreground)
+                .cursor_pointer()
+                .when(chosen, |row| row.bg(theme.primary_tint))
+                .when(!chosen, |row| row.hover(move |s| s.bg(hover)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.state.update(cx, |st, cx| st.update_copy_exists_dialog(|p| p.differences[index].keep = keep, cx));
+                }))
+                .child(div().flex_1().min_w_0().flex().flex_col().gap(px(2.)).child(heading).children(text))
+                .when(chosen, |row| row.child(icon("check", 14., theme.primary)))
+        };
+        let heading = |library: &str, date: &str| SharedString::from(format!("{library} · {date}"));
+        let existing =
+            choice("copy-keep-existing", Keep::Existing, heading(&p.library, &difference.existing.1), Some(&difference.existing.0));
+        let new = choice("copy-take-new", Keep::New, heading(&p.source, &difference.new.1), Some(&difference.new.0));
+        let both = (difference.kind != PartKind::Field)
+            .then(|| choice("copy-keep-both", Keep::Both, tr(MsgId::CopyKeepBoth), None));
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap(px(4.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row_dir(theme.dir)
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(12.5 * theme.scale))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.popover_foreground)
+                    .child(icon(picture, 13., theme.muted_foreground))
+                    .child(label),
+            )
+            .child(existing)
+            .child(new)
+            .children(both)
     }
 }

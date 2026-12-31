@@ -1,6 +1,7 @@
 //! Copying items into another library: the drop on a library in the sidebar and the "Copy to…" dialog.
 
 use gpui::Context;
+use zn_connector::additems::copy_to_library::existing::{Keep, PartKind, Update};
 use zn_connector::additems::copy_to_library::{CopyOptions, CopyTarget};
 use zn_db::db::collections::{Collection, list_collections_without_counts};
 use zn_db::db::libraries::USER_LIBRARY;
@@ -24,6 +25,34 @@ pub struct CopyPlace {
     pub target: CopyTarget,
     pub name: String,
     pub depth: usize,
+}
+
+/// Asked when copies exist already: merge or overwrite, and after "Merge" what to keep where the two differ.
+#[derive(Debug, Clone)]
+pub struct CopyExistsPrompt {
+    pub keys: Vec<String>,
+    pub target: CopyTarget,
+    pub options: CopyOptions,
+    /// The names of the library with the copies and of the one with the originals.
+    pub library: String,
+    pub source: String,
+    /// Filled in after "Merge".
+    pub differences: Vec<CopyDifference>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyDifference {
+    pub item: String,
+    pub part: String,
+    pub kind: PartKind,
+    /// The title of the paper, when several papers are merged.
+    pub paper: Option<String>,
+    /// The name of the field or file. A note has none.
+    pub label: String,
+    /// Text and date of the two sides.
+    pub existing: (String, String),
+    pub new: (String, String),
+    pub keep: Keep,
 }
 
 fn add_collections(places: &mut Vec<CopyPlace>, all: &[Collection], library_id: i64, parent: Option<&str>, depth: usize) {
@@ -100,8 +129,40 @@ impl AppState {
         cx.notify();
     }
 
+    pub fn update_copy_exists_dialog(&mut self, change: impl FnOnce(&mut CopyExistsPrompt), cx: &mut Context<Self>) {
+        if let Some(ActiveDialog::AddItems(AddItemsDialog { prompt: AddItemsPrompt::CopyExists(prompt), .. })) =
+            &mut self.open_dialog
+        {
+            change(prompt);
+            cx.notify();
+        }
+    }
+
+    /// "Overwrite" and "Merge" in the dialog. "Merge" asks what to keep where the two differ.
+    pub fn answer_copy_exists(&mut self, overwrite: bool, cx: &mut Context<Self>) {
+        let Some(ActiveDialog::AddItems(AddItemsDialog { prompt: AddItemsPrompt::CopyExists(prompt), .. })) =
+            &self.open_dialog
+        else {
+            return;
+        };
+        let prompt = prompt.clone();
+        self.open_dialog = None;
+        if overwrite {
+            self.update_copies(prompt, Update::Overwrite, cx);
+        } else {
+            self.look_for_differences(prompt, cx);
+        }
+        cx.notify();
+    }
+
     #[cfg(target_arch = "wasm32")]
     pub fn copy_items_to_library(&mut self, _: Vec<String>, _: CopyTarget, _: CopyOptions, _: &mut Context<Self>) {}
+
+    #[cfg(target_arch = "wasm32")]
+    fn look_for_differences(&mut self, _: CopyExistsPrompt, _: &mut Context<Self>) {}
+
+    #[cfg(target_arch = "wasm32")]
+    fn update_copies(&mut self, _: CopyExistsPrompt, _: Update, _: &mut Context<Self>) {}
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -111,27 +172,92 @@ mod job {
     use gpui::{AsyncApp, Context, WeakEntity};
     use zn_base::error::CoreResult;
     use zn_connector::additems::api::AddFileEnv;
+    use zn_connector::additems::copy_to_library::existing::{
+        Choice, Difference, Keep, PartKind, Side, Update, find_differences,
+    };
     use zn_connector::additems::copy_to_library::{CopyOptions, CopyReport, CopyTarget, copy_items_with_fs};
+    use zn_db::db::items::get_item_detail;
     use zn_db::db::rusqlite_backend::RusqliteBackend;
-    use zn_db::files::storage::NativeFs;
+    use zn_db::files::storage::{NativeFs, ms_to_iso_utc};
     use zn_i18n::{Arg, MsgId};
 
-    use super::AppState;
+    use super::{AddItemsDialog, AddItemsPrompt, AppState, CopyDifference, CopyExistsPrompt};
+    use crate::backend::duplicates_merge::{field_label, value_text};
     use crate::backend::{drop_files::IMPORT_LOCK, fulltext_index};
-    use crate::types::ToastKind;
+    use crate::types::{ActiveDialog, ToastKind};
 
-    fn copy(db_path: &str, keys: &[String], target: &CopyTarget, options: CopyOptions) -> CoreResult<CopyReport> {
+    /// Both texts from shortly before the first place where they differ.
+    fn from_the_difference(one: &str, other: &str) -> (String, String) {
+        let same = one.chars().zip(other.chars()).take_while(|(a, b)| a == b).count();
+        let cut = |text: &str| match same.checked_sub(40) {
+            Some(start) if start > 0 => format!("…{}", text.chars().skip(start).collect::<String>()),
+            _ => text.to_owned(),
+        };
+        (cut(one), cut(other))
+    }
+
+    /// The text of one side, and when it was changed last. A file shows its size too.
+    fn side(kind: PartKind, field: &str, side: &Side) -> (String, String) {
+        let short = |iso: &str| iso.replace('T', " ").chars().take(16).collect::<String>();
+        let text = match kind {
+            PartKind::Note => zn_notes::note_plain_text_and_title(side.value.as_str().unwrap_or_default()).0,
+            PartKind::Field | PartKind::File => value_text(field, Some(&side.value)),
+        };
+        let Some(file) = side.file.as_ref().and_then(|path| std::fs::metadata(path).ok()) else {
+            return (text, short(&side.date_modified));
+        };
+        let changed = file.modified().ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
+        let changed = changed.map_or_else(|| side.date_modified.clone(), |time| ms_to_iso_utc(time.as_millis() as i64));
+        (format!("{text} · {} KB", file.len().div_ceil(1024)), short(&changed))
+    }
+
+    fn row(found: &Difference, paper: Option<String>) -> CopyDifference {
+        let (existing, new) = (side(found.kind, &found.part, &found.existing), side(found.kind, &found.part, &found.new));
+        let texts = from_the_difference(&existing.0, &new.0);
+        CopyDifference {
+            item: found.item.clone(),
+            part: found.part.clone(),
+            kind: found.kind,
+            paper,
+            label: match found.kind {
+                PartKind::Field => field_label(&found.part),
+                PartKind::File => found.new.value.as_str().unwrap_or_default().to_owned(),
+                PartKind::Note => String::new(),
+            },
+            existing: (texts.0, existing.1),
+            new: (texts.1, new.1),
+            keep: Keep::Existing,
+        }
+    }
+
+    fn differences(db_path: &str, prompt: &CopyExistsPrompt) -> CoreResult<Vec<CopyDifference>> {
+        let db = RusqliteBackend::open_existing(db_path)?;
+        let env = AddFileEnv::native(Some(db_path));
+        let found = find_differences(&db, &NativeFs, &prompt.keys, prompt.target.library_id, prompt.options, &env)?;
+        let mut rows = Vec::with_capacity(found.len());
+        for difference in &found {
+            let paper = if prompt.keys.len() > 1 { get_item_detail(&db, &difference.item)? } else { None };
+            let title = paper.map(|paper| value_text("title", paper.data.get("title")));
+            rows.push(row(difference, title.filter(|title| !title.is_empty())));
+        }
+        Ok(rows)
+    }
+
+    fn copy(
+        db_path: &str,
+        keys: &[String],
+        target: &CopyTarget,
+        options: CopyOptions,
+        update: Option<&Update>,
+    ) -> CoreResult<CopyReport> {
         let _import = IMPORT_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let db = RusqliteBackend::open_existing(db_path)?;
-        copy_items_with_fs(&db, &NativeFs, keys, target, options, &AddFileEnv::native(Some(db_path)))
+        copy_items_with_fs(&db, &NativeFs, keys, target, options, update, &AddFileEnv::native(Some(db_path)))
     }
 
     /// What the message says besides the number of copies.
     fn details(report: &CopyReport, options: CopyOptions) -> Vec<String> {
-        let new = report.keys.len() - report.existing;
         let mut lines: Vec<String> = [
-            // With no new copy the title says it.
-            (MsgId::CopyAlreadyThere, if new > 0 { report.existing } else { 0 }),
             (MsgId::CopyNotesLeftOut, report.notes_left_out),
             (MsgId::CopyAiNotesLeftOut, report.agent_files_left_out),
             (MsgId::CopyFilesNotAllowed, report.files_not_allowed),
@@ -157,16 +283,84 @@ mod job {
             options: CopyOptions,
             cx: &mut Context<Self>,
         ) {
-            if keys.is_empty() || !self.can_copy_to(target.library_id) {
-                return;
+            if !keys.is_empty() && self.can_copy_to(target.library_id) {
+                self.run_copy(keys, target, options, None, cx);
             }
+        }
+
+        pub(super) fn update_copies(&mut self, prompt: CopyExistsPrompt, update: Update, cx: &mut Context<Self>) {
+            self.run_copy(prompt.keys, prompt.target, prompt.options, Some(update), cx);
+        }
+
+        /// Merges when the user has seen every difference, otherwise asks. A sync or another program may change
+        /// something while the question is open, so they are compared again after each answer.
+        pub(super) fn look_for_differences(&mut self, prompt: CopyExistsPrompt, cx: &mut Context<Self>) {
+            let library_path = self.db_path.clone();
+            let db_path = library_path.clone();
+            let asked = prompt.clone();
+            let job = cx.background_executor().spawn(async move { differences(&db_path, &asked) });
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let result = job.await;
+                this.update(cx, |state, cx| {
+                    if state.db_path != library_path {
+                        return;
+                    }
+                    match result {
+                        Ok(mut found) => {
+                            let seen = &prompt.differences;
+                            let mut all_seen = true;
+                            for row in &mut found {
+                                let same = |old: &&CopyDifference| CopyDifference { keep: Keep::Existing, ..(*old).clone() } == *row;
+                                match seen.iter().find(same) {
+                                    Some(old) => row.keep = old.keep,
+                                    None => all_seen = false,
+                                }
+                            }
+                            if all_seen {
+                                let choices = found.into_iter().map(|row| Choice { item: row.item, part: row.part, keep: row.keep });
+                                state.update_copies(prompt, Update::Merge(choices.collect()), cx);
+                                return;
+                            }
+                            if !seen.is_empty() {
+                                state.toast(zn_i18n::t(MsgId::CopyChangedMeanwhile).to_string(), None, ToastKind::Info, cx);
+                            }
+                            state.ask_about_copies(CopyExistsPrompt { differences: found, ..prompt }, cx);
+                        }
+                        Err(error) => {
+                            let title = zn_i18n::tf(MsgId::CopyFailed, &[("library", Arg::Text(&prompt.library))]);
+                            state.toast(title, Some(crate::backend::core_error_message(&error)), ToastKind::Error, cx);
+                        }
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
+
+        fn ask_about_copies(&mut self, prompt: CopyExistsPrompt, cx: &mut Context<Self>) {
+            let dialog = AddItemsDialog { prompt: AddItemsPrompt::CopyExists(prompt), rest: Vec::new() };
+            self.open_dialog = Some(ActiveDialog::AddItems(dialog));
+            cx.notify();
+        }
+
+        fn run_copy(
+            &mut self,
+            keys: Vec<String>,
+            target: CopyTarget,
+            options: CopyOptions,
+            update: Option<Update>,
+            cx: &mut Context<Self>,
+        ) {
             let library = self.library_name(target.library_id);
+            let source = self.library_name(self.library_id);
+            let place = target.clone();
+            let updating = update.is_some();
             let library_path = self.db_path.clone();
             let db_path = library_path.clone();
             let db_guard = self.services.begin_db_self_write();
             let job = cx.background_executor().spawn(async move {
                 let _db_guard = db_guard;
-                copy(&db_path, &keys, &target, options)
+                copy(&db_path, &keys, &target, options, update.as_ref())
             });
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                 let result = job.await;
@@ -183,22 +377,43 @@ mod job {
                             return None;
                         }
                     };
-                    let new = report.keys.len() - report.existing;
+                    let (count, done) = if updating {
+                        (report.updated, MsgId::CopyUpdated)
+                    } else {
+                        (report.keys.len() - report.existing.len(), MsgId::CopyDone)
+                    };
+                    // Not while another dialog is open: then the message says that the copies are there.
+                    let ask = !updating && !report.existing.is_empty() && state.open_dialog.is_none();
                     let (title, kind) = if !report.problems.is_empty() {
                         (zn_i18n::tf(MsgId::CopyFailed, &name), ToastKind::Error)
-                    } else if new > 0 {
-                        let args = [("count", Arg::Int(new as i64)), ("library", Arg::Text(&library))];
-                        (zn_i18n::tp(MsgId::CopyDone, new as i64, &args), ToastKind::Success)
-                    } else if report.existing > 0 {
+                    } else if count > 0 {
+                        let args = [("count", Arg::Int(count as i64)), ("library", Arg::Text(&library))];
+                        (zn_i18n::tp(done, count as i64, &args), ToastKind::Success)
+                    } else if updating {
+                        (zn_i18n::tf(MsgId::CopyNoChange, &name), ToastKind::Info)
+                    } else if !report.existing.is_empty() {
                         (zn_i18n::tf(MsgId::CopyAllThere, &name), ToastKind::Info)
                     } else {
                         (zn_i18n::t(MsgId::CopyNothing).to_string(), ToastKind::Info)
                     };
                     let details = details(&report, options);
-                    state.toast(title, (!details.is_empty()).then(|| details.join("\n")), kind, cx);
+                    if !ask || count > 0 || !report.problems.is_empty() {
+                        state.toast(title, (!details.is_empty()).then(|| details.join("\n")), kind, cx);
+                    }
                     if !report.keys.is_empty() {
                         state.services.acknowledge_db_self_write();
                         state.reload_after_write(cx);
+                    }
+                    if ask {
+                        let prompt = CopyExistsPrompt {
+                            keys: report.existing,
+                            target: place,
+                            options,
+                            library,
+                            source,
+                            differences: Vec::new(),
+                        };
+                        state.ask_about_copies(prompt, cx);
                     }
                     (!report.files.is_empty()).then(|| (report.files, state.services.begin_db_self_write()))
                 });

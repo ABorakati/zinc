@@ -20,6 +20,9 @@ use zn_db::files::storage::{copy_verified_with, path_basename, path_dirname, res
 use zn_ops::maintenance::erase_items_with_fs;
 use zn_search::search::fts::index_item;
 
+pub mod existing;
+use existing::Update;
+
 const SAME_AS: &str = "owl:sameAs";
 
 /// Where a copy goes: a library, or one of its collections.
@@ -40,8 +43,10 @@ pub struct CopyOptions {
 pub struct CopyReport {
     /// The items in the target library, new copies and those that were there already.
     pub keys: Vec<String>,
-    /// How many of `keys` were there already.
-    pub existing: usize,
+    /// The originals of the copies that were there already.
+    pub existing: Vec<String>,
+    /// How many of those copies were changed.
+    pub updated: usize,
     /// New attachments with a file, whose text can be indexed.
     pub files: Vec<String>,
     pub notes_left_out: usize,
@@ -100,7 +105,7 @@ fn sources(db: &dyn SqlBackend, condition: &str, key: &str) -> CoreResult<Vec<So
         &format!(
             "SELECT i.key, i.library_id, i.item_type, i.date_modified, i.data, a.link_mode, a.content_type, a.path
              FROM items i LEFT JOIN attachments a ON a.item_key = i.key
-             WHERE i.deleted = 0 AND {condition} ORDER BY i.date_added, i.key"
+             WHERE i.deleted = 0 AND {condition} ORDER BY i.date_added, i.rowid"
         ),
         &[SqlValue::Text(key.to_owned())],
     )?
@@ -123,14 +128,15 @@ fn same_as(data: &Map<String, Value>) -> Vec<&str> {
     }
 }
 
-/// The item in `library_id` that is linked to `source`, from either side. Items in the trash do not count.
-fn linked_copy(db: &dyn SqlBackend, source: &Source, library_id: i64) -> CoreResult<Option<String>> {
+/// The items in `library_id` that are linked to `source`, from either side. Items in the trash do not count.
+fn linked_copies(db: &dyn SqlBackend, source: &Source, library_id: i64) -> CoreResult<Vec<String>> {
+    let mut copies = Vec::new();
     for base in library_uri_bases(db, library_id)? {
         let prefix = format!("{base}/items/");
         for key in same_as(&source.data).into_iter().filter_map(|uri| uri.strip_prefix(&prefix)) {
             let found = sources(db, "i.key = ?", key)?;
             if found.iter().any(|item| item.library_id == library_id) {
-                return Ok(Some(key.to_owned()));
+                copies.push(key.to_owned());
             }
         }
     }
@@ -139,10 +145,10 @@ fn linked_copy(db: &dyn SqlBackend, source: &Source, library_id: i64) -> CoreRes
         .map(|base| format!("{base}/items/{}", source.key))
         .collect();
     let candidates = sources(db, "i.data LIKE '%/items/' || ? || '\"%'", &source.key)?;
-    Ok(candidates
-        .into_iter()
-        .find(|item| item.library_id == library_id && same_as(&item.data).iter().any(|uri| uris.iter().any(|u| u == uri)))
-        .map(|item| item.key))
+    let linked =
+        |item: &Source| item.library_id == library_id && same_as(&item.data).iter().any(|uri| uris.iter().any(|u| u == uri));
+    copies.extend(candidates.into_iter().filter(linked).map(|item| item.key));
+    Ok(copies)
 }
 
 /// Links the copy to the original. As in Zotero, the item in My Library holds the link, otherwise the copy.
@@ -175,15 +181,27 @@ struct Copier<'a> {
     report: CopyReport,
 }
 
-impl Copier<'_> {
-    fn copy_into(&mut self, key: &str, collection: Option<&str>) -> CoreResult<()> {
+impl<'a> Copier<'a> {
+    fn new(
+        db: &'a dyn SqlBackend,
+        fs: &'a dyn FsBackend,
+        library_id: i64,
+        options: CopyOptions,
+        env: &AddFileEnv,
+    ) -> CoreResult<Self> {
+        let files_allowed =
+            library_id == USER_LIBRARY || get_library(db, library_id)?.is_some_and(|library| library.files_editable);
+        Ok(Self { db, fs, library_id, files_allowed, options, env: env.clone(), report: CopyReport::default() })
+    }
+
+    fn copy_into(&mut self, key: &str, collection: Option<&str>, update: Option<&Update>) -> CoreResult<()> {
         let Some(source) = sources(self.db, "i.parent_key IS NULL AND i.key = ?", key)?.into_iter().next() else {
             return Err(CoreError::http(404, "item not found"));
         };
         if source.library_id == self.library_id {
             return Err(CoreError::http(400, "the item is in this library already"));
         }
-        if let Some(copy) = self.copy_top_level(&source)? {
+        if let Some(copy) = self.copy_top_level(&source, update)? {
             if let Some(collection) = collection {
                 add_items_to_collection(self.db, collection, std::slice::from_ref(&copy))?;
             }
@@ -192,10 +210,14 @@ impl Copier<'_> {
         Ok(())
     }
 
-    fn copy_top_level(&mut self, source: &Source) -> CoreResult<Option<String>> {
-        if let Some(key) = linked_copy(self.db, source, self.library_id)? {
-            self.report.existing += 1;
-            return Ok(Some(key));
+    fn copy_top_level(&mut self, source: &Source, update: Option<&Update>) -> CoreResult<Option<String>> {
+        let copies = linked_copies(self.db, source, self.library_id)?;
+        if let Some(key) = copies.first() {
+            self.report.existing.push(source.key.clone());
+            if let Some(update) = update {
+                self.update_existing(source, &copies, update)?;
+            }
+            return Ok(Some(key.clone()));
         }
         let Some(copy) = self.copy_one(source, None)? else {
             return Ok(None);
@@ -224,6 +246,10 @@ impl Copier<'_> {
 
     fn link(&self, source: &Source, copy: &str) -> CoreResult<()> {
         link_copy(self.db, source, copy, self.library_id)
+    }
+
+    fn wants(&self, source: &Source) -> bool {
+        (source.item_type != "note" || self.options.notes) && (!source.is_agent_file() || self.options.agent_files)
     }
 
     /// Copies one item without its children. `None` when it is left out, which the report counts.
@@ -309,13 +335,7 @@ impl Copier<'_> {
         }
         patch_item_at(self.db, copy, &patch, None)?;
 
-        let mut annotations = get_annotations(self.db, &source.key)?;
-        for annotation in annotations.iter_mut().filter_map(Value::as_object_mut) {
-            annotation.remove("version");
-            annotation.remove("key");
-            annotation.insert("id".into(), Value::String(new_annotation_key(self.db)?));
-        }
-        upsert_annotations(self.db, copy, &annotations)?;
+        self.copy_annotations(&mut get_annotations(self.db, &source.key)?, copy)?;
 
         let folder = path_dirname(path);
         if snapshot && path_basename(&folder) == source.key {
@@ -334,6 +354,15 @@ impl Copier<'_> {
         Ok(())
     }
 
+    fn copy_annotations(&self, annotations: &mut [Value], copy: &str) -> CoreResult<()> {
+        for annotation in annotations.iter_mut().filter_map(Value::as_object_mut) {
+            annotation.remove("version");
+            annotation.remove("key");
+            annotation.insert("id".into(), Value::String(new_annotation_key(self.db)?));
+        }
+        upsert_annotations(self.db, copy, annotations)
+    }
+
     fn erase(&self, key: &str) -> CoreResult<()> {
         let storage = self.env.own_storage_dir.as_deref();
         erase_items_with_fs(self.db, Some(self.fs), &[key.to_owned()], storage, None)?;
@@ -341,13 +370,15 @@ impl Copier<'_> {
     }
 }
 
-/// Copies top-level items into another library. The originals stay where they are.
+/// Copies top-level items into another library. The originals stay where they are. A copy that exists already changes
+/// only with an [`Update`].
 pub fn copy_items_with_fs(
     db: &dyn SqlBackend,
     fs: &dyn FsBackend,
     keys: &[String],
     target: &CopyTarget,
     options: CopyOptions,
+    update: Option<&Update>,
     env: &AddFileEnv,
 ) -> CoreResult<CopyReport> {
     assert_writable(db, target.library_id)?;
@@ -356,19 +387,9 @@ pub fn copy_items_with_fs(
     {
         return Err(CoreError::http(404, "collection not found"));
     }
-    let files_allowed = target.library_id == USER_LIBRARY
-        || get_library(db, target.library_id)?.is_some_and(|library| library.files_editable);
-    let mut copier = Copier {
-        db,
-        fs,
-        library_id: target.library_id,
-        files_allowed,
-        options,
-        env: env.clone(),
-        report: CopyReport::default(),
-    };
+    let mut copier = Copier::new(db, fs, target.library_id, options, env)?;
     for key in keys {
-        if let Err(error) = copier.copy_into(key, target.collection.as_deref()) {
+        if let Err(error) = copier.copy_into(key, target.collection.as_deref(), update) {
             copier.report.problems.push(match error {
                 CoreError::Http { message, .. } => message,
                 error => error.to_string(),

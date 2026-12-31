@@ -4670,11 +4670,21 @@
     "copy_to.all_there": "已在“{library}”中",
     "copy_to.nothing": "未复制任何内容",
     "copy_to.failed": "无法将全部内容复制到“{library}”",
-    "copy_to.already_there": "已存在：{count}",
     "copy_to.notes_left_out": "未复制的笔记：{count}",
     "copy_to.ai_notes_left_out": "未复制的 AI 笔记：{count}",
     "copy_to.files_not_allowed": "因群组不允许而未复制的文件：{count}",
     "copy_to.files_missing": "因不在此计算机上而未复制的文件：{count}",
-    "copy_to.notes_hint": "右键菜单中的“复制到…”可以包含它们。"
+    "copy_to.notes_hint": "右键菜单中的“复制到…”可以包含它们。",
+    "copy_to.exists_title": "{count} 个条目已在“{library}”中",
+    "copy_to.exists_desc": "“合并”会添加那里缺少的内容；两者不同时，由您选择保留哪一个。“覆盖”会使副本与原条目相同，其余的文件和笔记会移到回收站。",
+    "copy_to.merge": "合并",
+    "copy_to.overwrite": "覆盖",
+    "copy_to.choose_title": "选择要保留的内容",
+    "copy_to.choose_desc": "副本与原条目中的以下内容不同。",
+    "copy_to.note": "笔记",
+    "copy_to.keep_both": "两者都保留",
+    "copy_to.updated": "已更新“{library}”中的 {count} 个条目",
+    "copy_to.no_change": "“{library}”中没有任何更改",
+    "copy_to.changed_meanwhile": "期间有内容发生了变化。尚未合并任何内容：请重新检查列表。"
   }
 }

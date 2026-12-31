@@ -142,6 +142,7 @@ pub enum AddItemsPrompt {
     Choose(ChoosePrompt),
     CreateParent(CreateParentPrompt),
     CopyTo(super::copy_to_library::CopyToPrompt),
+    CopyExists(super::copy_to_library::CopyExistsPrompt),
 }
 
 impl AddItemsPrompt {
@@ -156,6 +157,7 @@ impl AddItemsPrompt {
             ),
             Self::CreateParent(p) => format!("parent:{}", p.item_key),
             Self::CopyTo(p) => format!("copy:{}", p.keys.join(",")),
+            Self::CopyExists(p) => format!("copy-exists:{}:{}", p.differences.len(), p.keys.join(",")),
         }
     }
 }

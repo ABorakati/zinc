@@ -2,18 +2,20 @@
 
 use gpui::{
     AppContext as _, Context, CursorStyle, Entity, InteractiveElement as _, IntoElement, Modifiers, MouseButton,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, TestAppContext, VisualTestContext,
+    ParentElement as _, Render, ScrollDelta, ScrollEvent, StatefulInteractiveElement as _, Styled as _, TestAppContext, VisualTestContext,
     Window, div, point, px, size,
 };
 use serde_json::{Value, json};
 use zn_base::traits::{SqlBackend, SqlValue};
 use zn_db::db::collections::{CreateCollectionOptions, create_collection};
-use zn_db::db::items::{CreateItemOptions, create_item, get_item_detail};
+use zn_db::db::items::{CreateItemOptions, create_item, get_item_detail, patch_item};
 use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 use zn_ui_chrome::{OverlayHostView, SidebarView};
 use zn_ui_itempane::item_copy_menu_items;
 use zn_ui_list::item_context_menu;
-use zn_ui_state::{AppState, DragItemsPayload, LibraryView, MenuAction, PopupMenuItem, ToastKind};
+use zn_ui_state::{
+    AddItemsPrompt, AppState, CopyOptions, CopyTarget, DragItemsPayload, Keep, LibraryView, MenuAction, PopupMenuItem, ToastKind,
+};
 
 const GROUP: i64 = 2;
 const NONE: Modifiers = Modifiers { control: false, alt: false, shift: false, platform: false, function: false };
@@ -99,6 +101,17 @@ fn redraw(cx: &mut VisualTestContext) {
 }
 
 fn click(cx: &mut VisualTestContext, name: &'static str) {
+    // The panel shows only a part of a long list: scroll until the row is on screen.
+    let in_list = name.starts_with("copy-keep") || name.starts_with("copy-take");
+    for down in [-60., 60.].into_iter().flat_map(|down| [down; 12]).take(if in_list { 24 } else { 0 }) {
+        let list = cx.debug_bounds("copy-differences").expect("the panel");
+        if cx.debug_bounds(name).is_some_and(|row| list.contains(&row.center())) {
+            break;
+        }
+        let delta = ScrollDelta::Pixels(point(px(0.), px(down)));
+        cx.simulate_event(ScrollEvent { position: list.center(), delta, ..Default::default() });
+        redraw(cx);
+    }
     let place = cx.debug_bounds(name).unwrap_or_else(|| panic!("no {name}")).center();
     cx.simulate_click(place, NONE);
     redraw(cx);
@@ -151,9 +164,22 @@ fn a_paper_dropped_on_a_library_is_copied(cx: &mut TestAppContext) {
     assert_eq!((title.as_str(), kind), ("Copied 1 item to “Lab group”", ToastKind::Success));
     assert_eq!(details, "Notes left out: 1\nAI notes left out: 1\n“Copy to…” in the right-click menu can include them.");
 
+    let toasts = cx.read(|cx| state.read(cx).toasts.len());
     drag_paper(cx, "group-lib-2");
+    assert_eq!(cx.read(|cx| state.read(cx).toasts.len()), toasts, "the dialog says it");
+    click(cx, "copy-exists-cancel");
+    assert!(cx.debug_bounds("copy-exists-merge").is_none());
     assert_eq!(items(&fixture, GROUP).len(), 2, "there is one copy only");
+
+    // The question does not take the place of a dialog that the user opened meanwhile.
+    let target = CopyTarget { library_id: GROUP, collection: None };
+    state.update(cx, |st, cx| {
+        st.copy_items_to_library(vec!["PAPER001".into()], target, CopyOptions::default(), cx);
+        st.open_copy_dialog(vec!["PAPER001".into()], cx);
+    });
+    redraw(cx);
     assert_eq!(last_toast(&state, cx).0, "Already in “Lab group”");
+    click(cx, "copy-to-cancel");
 
     // The open library and a group that one may only read take nothing.
     let toasts = cx.read(|cx| state.read(cx).toasts.len());
@@ -212,6 +238,120 @@ fn copy_to_asks_for_the_place_and_for_the_notes(cx: &mut TestAppContext) {
     let copied = items(&fixture, GROUP);
     assert_eq!((copied.len(), copied.iter().filter(|item| *item == "attachment AGENTS.md").count()), (6, 1), "{copied:?}");
     assert_eq!(last_toast(&state, cx).1, "Notes left out: 1");
+}
+
+/// The rows of the panel: name, text of the copy, text of the original.
+fn differences(state: &Entity<AppState>, cx: &VisualTestContext) -> Vec<(String, String, String)> {
+    cx.read(|cx| match &state.read(cx).add_items_dialog().expect("a question").prompt {
+        AddItemsPrompt::CopyExists(p) => {
+            p.differences.iter().map(|d| (d.label.clone(), d.existing.0.clone(), d.new.0.clone())).collect()
+        }
+        other => panic!("{other:?}"),
+    })
+}
+
+fn row(name: &str, existing: &str, new: &str) -> (String, String, String) {
+    (name.into(), existing.into(), new.into())
+}
+
+#[gpui::test]
+fn a_copy_that_exists_is_merged_or_overwritten(cx: &mut TestAppContext) {
+    let fixture = library("copy-exists");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let (state, cx) = open(&fixture, cx);
+    let patch = |key: &str, data: Value| {
+        patch_item(&fixture.open_db().unwrap(), key, data.as_object().unwrap()).unwrap();
+    };
+    drag_paper(cx, "group-lib-2");
+
+    // Only something new: "Merge" adds it without another question.
+    drag_paper(cx, "group-lib-2");
+    click(cx, "copy-to-notes");
+    click(cx, "copy-exists-merge");
+    assert!(cx.debug_bounds("copy-exists-merge").is_none());
+    assert_eq!(items(&fixture, GROUP).len(), 3);
+    let (title, details, kind) = last_toast(&state, cx);
+    assert_eq!((title.as_str(), details.as_str(), kind), ("Updated 1 item in “Lab group”", "AI notes left out: 1", ToastKind::Success));
+    drag_paper(cx, "group-lib-2");
+    click(cx, "copy-exists-merge");
+    assert_eq!(last_toast(&state, cx).0, "Nothing was changed in “Lab group”");
+
+    // The title, the note and the file differ. Long texts begin shortly before the difference.
+    let start = "The same beginning of both notes, which says nothing about what was changed later:";
+    patch("NOTE0001", json!({ "note": format!("<p>{start} new</p>") }));
+    let copied_note = "SELECT key FROM items WHERE library_id = 2 AND item_type = 'note'";
+    let copied_note = fixture.open_db().unwrap().query_rows(copied_note, &[]).unwrap()[0].get_str("key").unwrap().to_owned();
+    patch(&copied_note, json!({ "note": format!("<p>{start} old</p>") }));
+    patch("PAPER001", json!({ "title": "A better title" }));
+    let file = std::path::Path::new(fixture.db_path_str().unwrap()).with_file_name("storage").join("FILE0001/data.txt");
+    std::fs::write(&file, "x".repeat(3000)).unwrap();
+    std::fs::File::options().write(true).open(&file).unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)).unwrap();
+    drag_paper(cx, "group-lib-2");
+    click(cx, "copy-to-notes");
+    click(cx, "copy-exists-merge");
+    // No time passes in a test: the messages of the earlier steps would lie over the buttons.
+    state.update(cx, |st, _| st.toasts.clear());
+    let mut rows = differences(&state, cx);
+    rows.sort();
+    assert_eq!(rows, [
+        row("", "…s nothing about what was changed later: old", "…s nothing about what was changed later: new"),
+        row("Title", "A paper", "A better title"),
+        row("data.txt", "data.txt · 1 KB", "data.txt · 3 KB"),
+    ]);
+    let place = |name: &str| {
+        cx.read(|cx| match &state.read(cx).add_items_dialog().unwrap().prompt {
+            AddItemsPrompt::CopyExists(p) => {
+                let index = p.differences.iter().position(|d| d.label == name).unwrap();
+                (index, p.differences[index].new.1.clone())
+            }
+            other => panic!("{other:?}"),
+        })
+    };
+    let (title, (note, _), (file, changed)) = (place("Title").0, place(""), place("data.txt"));
+    assert_eq!(changed, "2023-11-14 22:13", "the date of the file, not of the item");
+    let named = |name: &str, index: usize| -> &'static str { Box::leak(format!("{name}-{index}").into_boxed_str()) };
+    assert!(cx.debug_bounds(named("copy-keep-both", title)).is_none(), "a field has one value");
+    click(cx, named("copy-take-new", title));
+    click(cx, named("copy-take-new", note));
+    click(cx, named("copy-keep-existing", note));
+    click(cx, named("copy-keep-both", file));
+    let keeps = cx.read(|cx| match &state.read(cx).add_items_dialog().unwrap().prompt {
+        AddItemsPrompt::CopyExists(p) => [title, note, file].map(|index| p.differences[index].keep),
+        other => panic!("{other:?}"),
+    });
+    assert_eq!(keeps, [Keep::New, Keep::Existing, Keep::Both]);
+
+    // A sync changes the title meanwhile: nothing is merged, and only the title must be chosen again.
+    let before = items(&fixture, GROUP);
+    patch("PAPER001", json!({ "title": "The best title" }));
+    click(cx, "copy-exists-merge");
+    assert_eq!(items(&fixture, GROUP), before);
+    assert!(last_toast(&state, cx).0.starts_with("Something changed in the meantime."));
+    state.update(cx, |st, _| st.toasts.clear());
+    let keeps = cx.read(|cx| match &state.read(cx).add_items_dialog().unwrap().prompt {
+        AddItemsPrompt::CopyExists(p) => [title, note, file].map(|index| p.differences[index].keep),
+        other => panic!("{other:?}"),
+    });
+    assert_eq!(keeps, [Keep::Existing, Keep::Existing, Keep::Both]);
+    click(cx, named("copy-take-new", title));
+    click(cx, "copy-exists-merge");
+    assert_eq!(last_toast(&state, cx).0, "Updated 1 item in “Lab group”", "{}", last_toast(&state, cx).1);
+    assert_eq!(items(&fixture, GROUP), [
+        "journalArticle The best title", "attachment data.txt", "attachment data.txt",
+        &format!("note {start} old"),
+    ]);
+
+    // "Overwrite" takes the note of the original, and the file that only the copy has goes to the trash.
+    drag_paper(cx, "group-lib-2");
+    click(cx, "copy-to-notes");
+    click(cx, "copy-to-ai-notes");
+    click(cx, "copy-exists-overwrite");
+    let left = fixture.open_db().unwrap().query_rows("SELECT title FROM items WHERE library_id = 2 AND deleted = 0", &[]).unwrap();
+    let mut left: Vec<_> = left.iter().map(|row| row.get_str("title").unwrap().to_owned()).collect();
+    left.sort();
+    assert_eq!(left, ["AGENTS.md".to_owned(), "The best title".into(), format!("{start} new"), "data.txt".into()]);
+    assert_eq!(last_toast(&state, cx).0, "Updated 1 item in “Lab group”");
 }
 
 #[gpui::test]
