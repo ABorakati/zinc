@@ -1,8 +1,8 @@
 //! Copies a top-level item with its files, links and annotations into another library.
 //!
 //! Follows Zotero's drag and drop between libraries (`collectionTree.jsx`, `_copyItem`): the copy gets keys of its
-//! own, `owl:sameAs` links it to the original, and copying the item again finds that copy. Notes and agent files
-//! come along only when [`CopyOptions`] asks for them.
+//! own, `owl:sameAs` links it and its files and notes to the originals, and copying the item again finds that copy.
+//! Notes and agent files come along only when [`CopyOptions`] asks for them.
 
 use serde_json::{Map, Value};
 
@@ -200,14 +200,30 @@ impl Copier<'_> {
         let Some(copy) = self.copy_one(source, None)? else {
             return Ok(None);
         };
-        let children = sources(self.db, "i.parent_key = ?", &source.key).and_then(|children| {
-            children.iter().try_for_each(|child| self.copy_one(child, Some(&copy)).map(|_| ()))
-        });
-        if let Err(error) = children.and_then(|()| link_copy(self.db, source, &copy, self.library_id)) {
+        let done = self
+            .copy_children(source, &copy)
+            .and_then(|children| children.iter().try_for_each(|(child, copy)| self.link(child, copy)))
+            .and_then(|()| self.link(source, &copy));
+        if let Err(error) = done {
             self.erase(&copy)?;
             return Err(error);
         }
         Ok(Some(copy))
+    }
+
+    /// The copied children, each with the key of its copy.
+    fn copy_children(&mut self, source: &Source, copy: &str) -> CoreResult<Vec<(Source, String)>> {
+        let mut copies = Vec::new();
+        for child in sources(self.db, "i.parent_key = ?", &source.key)? {
+            if let Some(key) = self.copy_one(&child, Some(copy))? {
+                copies.push((child, key));
+            }
+        }
+        Ok(copies)
+    }
+
+    fn link(&self, source: &Source, copy: &str) -> CoreResult<()> {
+        link_copy(self.db, source, copy, self.library_id)
     }
 
     /// Copies one item without its children. `None` when it is left out, which the report counts.

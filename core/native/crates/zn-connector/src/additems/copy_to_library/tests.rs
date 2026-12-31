@@ -196,6 +196,32 @@ fn copying_again_finds_the_copy_and_its_original() {
 }
 
 #[test]
+fn files_links_and_notes_are_linked_to_their_originals_too() {
+    let rig = Rig::new();
+    let paper = rig.paper();
+    rig.file(Some(&paper), "paper.pdf", "application/pdf", "imported_file");
+    rig.item(json!({ "itemType": "note", "note": "<p>private</p>", "parentItem": paper }));
+    rig.item(json!({ "itemType": "attachment", "linkMode": "linked_url", "title": "Page", "url": "https://example.org", "parentItem": paper }));
+    let (group, other) = (rig.group(1, true, true), rig.group(2, true, true));
+    let linked = |from: &str, to: &CopyTarget| {
+        let mut copies: Vec<String> =
+            rig.children(from).iter().map(|child| linked_copy(&rig.db, child, to.library_id).unwrap().unwrap()).collect();
+        copies.sort();
+        copies
+    };
+    let keys = |parent: &str| {
+        let mut keys: Vec<String> = rig.children(parent).into_iter().map(|child| child.key).collect();
+        keys.sort();
+        keys
+    };
+    let copy = rig.copy(&paper, &group, ALL).keys.remove(0);
+    assert_eq!((linked(&paper, &group), keys(&copy).len()), (keys(&copy), 3));
+    let third = rig.copy(&copy, &other, ALL).keys.remove(0);
+    assert_eq!(linked(&copy, &other), keys(&third));
+    assert_eq!(linked(&third, &group), keys(&copy));
+}
+
+#[test]
 fn a_group_without_files_gets_the_paper_only() {
     let rig = Rig::new();
     let paper = rig.paper();
