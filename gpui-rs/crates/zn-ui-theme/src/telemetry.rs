@@ -168,6 +168,11 @@ impl Log for ZincLogger {
         if (target == "salsa" || target.starts_with("salsa::")) && metadata.level() > Level::Warn {
             return false;
         }
+        // At `trace` it writes every request to the local server and to websites byte by byte, in
+        // hexadecimal, where `redact_sensitive` cannot find keys and passwords.
+        if target == "ureq_proto::util" {
+            return false;
+        }
         metadata.level() <= self.file_level || metadata.level() <= self.stderr_level
     }
 
@@ -509,6 +514,9 @@ pub fn redact_sensitive(input: &str) -> String {
         "Bearer ",
         "bearer ",
         "Zotero-API-Key: ",
+        "zotero-api-key: ",
+        "?key=",
+        "&key=",
         "api_key=",
         "apikey=",
         "access_token=",
@@ -724,6 +732,28 @@ mod tests {
             parse_log_level(Some("bogus"), LevelFilter::Warn),
             LevelFilter::Warn
         );
+    }
+
+    #[test]
+    fn a_key_in_the_address_of_a_request_is_not_logged() {
+        let key = "0123456789abcdef0123456789abcdef";
+        for line in [
+            format!("POST /api/users/0/items?key={key}&limit=1"),
+            format!("POST /api/users/0/items?limit=1&key={key} HTTP/1.1"),
+            format!("zotero-api-key: {key}"),
+        ] {
+            let safe = redact_sensitive(&line);
+            assert!(!safe.contains(key) && safe.contains("[REDACTED]"), "{safe}");
+        }
+        let logger = ZincLogger {
+            #[cfg(not(target_arch = "wasm32"))]
+            writer: None,
+            file_level: LevelFilter::Trace,
+            stderr_level: LevelFilter::Trace,
+        };
+        let metadata = |target| Metadata::builder().target(target).level(Level::Trace).build();
+        assert!(logger.enabled(&metadata("zn_services")));
+        assert!(!logger.enabled(&metadata("ureq_proto::util")), "the bytes of requests");
     }
 
     #[test]
