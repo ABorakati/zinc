@@ -222,6 +222,12 @@ impl AppState {
         self.follow_zinc_link(link, None, cx);
     }
 
+    /// Select an item of any library. A file or note of a paper is shown in the item pane.
+    pub(super) fn show_item(&mut self, key: &str, cx: &mut Context<Self>) {
+        let link = format!("zinc://select/{}/items/{key}", self.link_library("items", key));
+        self.open_zinc_link(&link, cx);
+    }
+
     /// `looked_up` is the item of the link's citation key, when it was looked up off the UI thread.
     fn follow_zinc_link(&mut self, link: &str, looked_up: Option<Option<String>>, cx: &mut Context<Self>) {
         self.services_rt.pending_reveal_activate = true;

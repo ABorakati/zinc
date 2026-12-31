@@ -244,7 +244,7 @@ fn copy_to_asks_for_the_place_and_for_the_notes(cx: &mut TestAppContext) {
 fn differences(state: &Entity<AppState>, cx: &VisualTestContext) -> Vec<(String, String, String)> {
     cx.read(|cx| match &state.read(cx).add_items_dialog().expect("a question").prompt {
         AddItemsPrompt::CopyExists(p) => {
-            p.differences.iter().map(|d| (d.label.clone(), d.existing.0.clone(), d.new.0.clone())).collect()
+            p.differences.iter().map(|d| (d.label.clone(), d.existing.text.clone(), d.new.text.clone())).collect()
         }
         other => panic!("{other:?}"),
     })
@@ -303,7 +303,7 @@ fn a_copy_that_exists_is_merged_or_overwritten(cx: &mut TestAppContext) {
         cx.read(|cx| match &state.read(cx).add_items_dialog().unwrap().prompt {
             AddItemsPrompt::CopyExists(p) => {
                 let index = p.differences.iter().position(|d| d.label == name).unwrap();
-                (index, p.differences[index].new.1.clone())
+                (index, p.differences[index].new.changed.clone())
             }
             other => panic!("{other:?}"),
         })
@@ -352,6 +352,70 @@ fn a_copy_that_exists_is_merged_or_overwritten(cx: &mut TestAppContext) {
     left.sort();
     assert_eq!(left, ["AGENTS.md".to_owned(), "The best title".into(), format!("{start} new"), "data.txt".into()]);
     assert_eq!(last_toast(&state, cx).0, "Updated 1 item in “Lab group”");
+}
+
+#[gpui::test]
+fn both_sides_of_a_difference_can_be_looked_at(cx: &mut TestAppContext) {
+    let fixture = library("copy-show");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let (state, cx) = open(&fixture, cx);
+    let patch = |key: &str, data: Value| {
+        patch_item(&fixture.open_db().unwrap(), key, data.as_object().unwrap()).unwrap();
+    };
+    let key_in_group = |item_type: &str| {
+        let sql = "SELECT key FROM items WHERE library_id = 2 AND item_type = ?";
+        let rows = fixture.open_db().unwrap().query_rows(sql, &[SqlValue::Text(item_type.into())]).unwrap();
+        rows[0].get_str("key").unwrap().to_owned()
+    };
+    drag_paper(cx, "group-lib-2");
+    drag_paper(cx, "group-lib-2");
+    click(cx, "copy-to-notes");
+    click(cx, "copy-exists-merge");
+    patch("PAPER001", json!({ "title": "A better title" }));
+    patch("NOTE0001", json!({ "note": "<p>changed</p>" }));
+    drag_paper(cx, "group-lib-2");
+    click(cx, "copy-to-notes");
+    click(cx, "copy-exists-merge");
+    state.update(cx, |st, _| st.toasts.clear());
+    let rows: Vec<String> = differences(&state, cx).into_iter().map(|row| row.0).collect();
+    assert_eq!(rows, ["Title", ""]);
+    click(cx, "copy-take-new-0");
+
+    // The note of the copy, in the group. The bar takes the place of the panel, and the user can work.
+    click(cx, "copy-keep-existing-show-1");
+    let shown = |cx: &VisualTestContext| {
+        cx.read(|cx| {
+            let st = state.read(cx);
+            assert!(st.open_dialog.is_none() && st.right_open);
+            (st.library_id, st.primary_selected.clone().unwrap(), st.editing_note_key.clone())
+        })
+    };
+    assert_eq!(shown(cx), (GROUP, key_in_group("journalArticle"), Some(key_in_group("note"))));
+    assert!(cx.debug_bounds("copy-exists-merge").is_none() && cx.debug_bounds("copy-waiting-continue").is_some());
+    patch("NOTE0001", json!({ "note": "<p>changed again</p>" }));
+
+    // Back in the panel the earlier choice is there, and the note is the present one.
+    click(cx, "copy-waiting-continue");
+    assert!(cx.debug_bounds("copy-waiting-continue").is_none());
+    assert_eq!(differences(&state, cx), [row("Title", "A paper", "A better title"), row("", "private", "changed again")]);
+    let keeps = cx.read(|cx| match &state.read(cx).add_items_dialog().unwrap().prompt {
+        AddItemsPrompt::CopyExists(p) => p.differences.iter().map(|d| d.keep).collect::<Vec<_>>(),
+        other => panic!("{other:?}"),
+    });
+    assert_eq!(keeps, [Keep::New, Keep::Existing]);
+
+    // The original's note and the paper itself, in My Library.
+    click(cx, "copy-take-new-show-1");
+    assert_eq!(shown(cx), (1, "PAPER001".into(), Some("NOTE0001".into())));
+    click(cx, "copy-waiting-continue");
+    click(cx, "copy-take-new-show-0");
+    assert_eq!(shown(cx), (1, "PAPER001".into(), None));
+
+    // "Continue" only shows the panel: nothing was merged so far. "Cancel" in the bar forgets it.
+    assert!(items(&fixture, GROUP).contains(&"journalArticle A paper".to_owned()));
+    click(cx, "copy-waiting-cancel");
+    assert!(cx.debug_bounds("copy-waiting-continue").is_none());
+    assert!(cx.read(|cx| state.read(cx).open_dialog.is_none() && state.read(cx).waiting_copy_panel().is_none()));
 }
 
 #[gpui::test]

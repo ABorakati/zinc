@@ -4937,6 +4937,12 @@
       "other": "Updated {count} items in “{library}”"
     },
     "copy_to.no_change": "Nothing was changed in “{library}”",
-    "copy_to.changed_meanwhile": "Something changed in the meantime. Nothing was merged yet: please check the list again."
+    "copy_to.changed_meanwhile": "Something changed in the meantime. Nothing was merged yet: please check the list again.",
+    "copy_to.show": "Show",
+    "copy_to.waiting": {
+      "one": "{count} difference to decide",
+      "other": "{count} differences to decide"
+    },
+    "copy_to.continue": "Continue"
   }
 }

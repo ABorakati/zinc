@@ -44,7 +44,7 @@ pub use backend::add_items_full::{
     AddItemChoice, AddItemsDialog, AddItemsPrompt, ChoosePrompt, CreateParentPrompt,
     DuplicateChoice, DuplicatePrompt, ExistingMatch, TranslatorAttachment,
 };
-pub use backend::copy_to_library::{CopyDifference, CopyExistsPrompt, CopyPlace, CopyToPrompt};
+pub use backend::copy_to_library::{CopyDifference, CopyExistsPrompt, CopyPlace, CopySide, CopyToPrompt};
 pub use zn_connector::additems::copy_to_library::existing::{Keep, PartKind};
 pub use zn_connector::additems::copy_to_library::{CopyOptions, CopyTarget};
 #[cfg(not(target_arch = "wasm32"))]

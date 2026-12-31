@@ -4685,6 +4685,9 @@
     "copy_to.keep_both": "两者都保留",
     "copy_to.updated": "已更新“{library}”中的 {count} 个条目",
     "copy_to.no_change": "“{library}”中没有任何更改",
-    "copy_to.changed_meanwhile": "期间有内容发生了变化。尚未合并任何内容：请重新检查列表。"
+    "copy_to.changed_meanwhile": "期间有内容发生了变化。尚未合并任何内容：请重新检查列表。",
+    "copy_to.show": "显示",
+    "copy_to.waiting": "{count} 处差异待决定",
+    "copy_to.continue": "继续"
   }
 }

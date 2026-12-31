@@ -8,7 +8,7 @@ use gpui::{
     SharedString, Styled,
 };
 use zn_ui_state::{
-    AddItemsDialog, AddItemsPrompt, AppState, ChoosePrompt, CopyDifference, CopyExistsPrompt, CopyOptions, CopyToPrompt,
+    AddItemsDialog, AddItemsPrompt, AppState, ChoosePrompt, CopyDifference, CopyExistsPrompt, CopyOptions, CopySide, CopyToPrompt,
     CreateParentPrompt, DuplicateChoice, DuplicatePrompt, Keep, PartKind,
 };
 use zn_i18n::{Arg, MsgId};
@@ -637,6 +637,40 @@ let options = copy_options(p.options, theme, cx, |st, change, cx| st.update_copy
         div().mt(px(4.)).flex().items_center().justify_end().gap(px(8.)).child(cancel).children(overwrite).child(merge)
     }
 
+    /// The bar at the bottom while the user looks at an entry of the panel.
+    pub(super) fn render_waiting_copy_panel(&self, count: usize, theme: &ThemeTokens, cx: &mut Context<Self>) -> AnyElement {
+        let text = zn_ui_theme::tr_plural(MsgId::CopyWaiting, count as u64, &[("count", Arg::Int(count as i64))]);
+        let close = button("copy-waiting-cancel", tr(MsgId::CommonCancel), None, ButtonVariant::Ghost, 28., theme)
+            .debug_selector(|| "copy-waiting-cancel".into())
+            .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |st, cx| st.leave_copy_panel(false, cx))));
+        let reopen = button("copy-waiting-continue", tr(MsgId::CopyContinue), None, ButtonVariant::Primary, 28., theme)
+            .debug_selector(|| "copy-waiting-continue".into())
+            .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |st, cx| st.leave_copy_panel(true, cx))));
+        let bar = div()
+            .id("copy-waiting")
+            .occlude()
+            .flex()
+            .flex_row_dir(theme.dir)
+            .items_center()
+            .gap(px(8.))
+            .ps(theme.dir, px(14.))
+            .pe(theme.dir, px(8.))
+            .py(px(8.))
+            .rounded(px(theme.radius_lg))
+            .border_1()
+            .border_color(theme.primary_line)
+            .bg(theme.popover)
+            .shadow_lg()
+            .text_size(px(13. * theme.scale))
+            .text_color(theme.popover_foreground)
+            .child(icon("git-merge", 14., theme.primary))
+            .child(text)
+            .child(close)
+            .child(reopen);
+        // Above the status bar.
+        div().absolute().bottom(px(theme.fixed_height(40.))).left_0().right_0().flex().justify_center().child(bar).into_any_element()
+    }
+
     fn render_copy_differences(&self, p: &CopyExistsPrompt, theme: &ThemeTokens, cx: &mut Context<Self>) -> AnyElement {
         let mut list = div()
             .id("copy-differences")
@@ -687,12 +721,22 @@ let options = copy_options(p.options, theme, cx, |st, change, cx| st.update_copy
             PartKind::File => ("paperclip", difference.label.clone().into()),
             PartKind::Note => ("sticky-note", tr(MsgId::CopyDifferingNote)),
         };
-        let choice = |name: &'static str, keep: Keep, heading: SharedString, text: Option<&str>| {
+        let choice = |name: &'static str, keep: Keep, heading: SharedString, side: Option<&CopySide>| {
             let chosen = difference.keep == keep;
             let hover = with_alpha(theme.primary, 0.08);
             let heading = div().text_size(px(11.5 * theme.scale)).text_color(theme.muted_foreground).child(heading);
-            let text = text.map(|text| {
-                div().max_h(px(60. * theme.scale)).line_height(px(20. * theme.scale)).overflow_hidden().text_size(px(12.5 * theme.scale)).child(auto_bidi(text))
+            let text = side.map(|side| {
+                div().max_h(px(60. * theme.scale)).line_height(px(20. * theme.scale)).overflow_hidden().text_size(px(12.5 * theme.scale)).child(auto_bidi(&side.text))
+            });
+            let show = side.map(|side| {
+                let key = side.key.clone();
+                button((SharedString::from(format!("{name}-show")), index), tr(MsgId::CopyShow), None, ButtonVariant::Ghost, 24., theme)
+                    .debug_selector(move || format!("{name}-show-{index}"))
+                    .flex_none()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.state.update(cx, |st, cx| st.show_copy_side(&key, cx));
+                    }))
             });
             div()
                 .id((name, index))
@@ -715,11 +759,12 @@ let options = copy_options(p.options, theme, cx, |st, change, cx| st.update_copy
                 }))
                 .child(div().flex_1().min_w_0().flex().flex_col().gap(px(2.)).child(heading).children(text))
                 .when(chosen, |row| row.child(icon("check", 14., theme.primary)))
+                .children(show)
         };
         let heading = |library: &str, date: &str| SharedString::from(format!("{library} · {date}"));
         let existing =
-            choice("copy-keep-existing", Keep::Existing, heading(&p.library, &difference.existing.1), Some(&difference.existing.0));
-        let new = choice("copy-take-new", Keep::New, heading(&p.source, &difference.new.1), Some(&difference.new.0));
+            choice("copy-keep-existing", Keep::Existing, heading(&p.library, &difference.existing.changed), Some(&difference.existing));
+        let new = choice("copy-take-new", Keep::New, heading(&p.source, &difference.new.changed), Some(&difference.new));
         let both = (difference.kind != PartKind::Field)
             .then(|| choice("copy-keep-both", Keep::Both, tr(MsgId::CopyKeepBoth), None));
         div()

@@ -452,6 +452,10 @@ mod existing_copies {
             assert!(list.contains(&expected), "{expected:?} in {list:?}");
         }
         assert!(found.iter().all(|d| d.item == pair.paper));
+        let keys: Vec<_> = found.iter().map(|d| (d.new.key.clone(), d.existing.key.clone())).collect();
+        for pair_of_keys in [(pair.paper.clone(), pair.copy.clone()), (pair.pdf.clone(), pair.twin(&pair.pdf))] {
+            assert!(keys.contains(&pair_of_keys), "{keys:?}");
+        }
         assert!(!pair.differences(CopyOptions::default()).iter().any(|d| d.kind == PartKind::Note));
 
         // Without a choice the copy stays as it is.

@@ -53,6 +53,8 @@ pub struct Difference {
 /// The value of a field, the text of a note, or the name of a file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Side {
+    /// The paper, note or file that this side belongs to.
+    pub key: String,
     pub value: Value,
     pub date_modified: String,
     /// The file on disk. Another program may have changed it later than the item.
@@ -62,6 +64,7 @@ pub struct Side {
 impl Side {
     fn new(source: &Source, field: &str, file: Option<String>) -> Self {
         Self {
+            key: source.key.clone(),
             file,
             value: source.data.get(field).cloned().unwrap_or_default(),
             date_modified: source.date_modified.clone(),

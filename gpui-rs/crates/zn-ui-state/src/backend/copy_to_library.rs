@@ -40,6 +40,14 @@ pub struct CopyExistsPrompt {
     pub differences: Vec<CopyDifference>,
 }
 
+/// The paper, note or file on one side, with what it says and when it was changed last.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopySide {
+    pub key: String,
+    pub text: String,
+    pub changed: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CopyDifference {
     pub item: String,
@@ -49,9 +57,9 @@ pub struct CopyDifference {
     pub paper: Option<String>,
     /// The name of the field or file. A note has none.
     pub label: String,
-    /// Text and date of the two sides.
-    pub existing: (String, String),
-    pub new: (String, String),
+    /// The two sides: the copy and the original.
+    pub existing: CopySide,
+    pub new: CopySide,
     pub keep: Keep,
 }
 
@@ -150,7 +158,35 @@ impl AppState {
         if overwrite {
             self.update_copies(prompt, Update::Overwrite, cx);
         } else {
-            self.look_for_differences(prompt, cx);
+            self.look_for_differences(prompt, false, cx);
+        }
+        cx.notify();
+    }
+
+    /// Show the paper, note or file of one side in its library. The panel waits meanwhile.
+    pub fn show_copy_side(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(ActiveDialog::AddItems(AddItemsDialog { prompt: AddItemsPrompt::CopyExists(prompt), .. })) =
+            &self.open_dialog
+        else {
+            return;
+        };
+        self.extra.waiting_copy_panel = Some((self.db_path.clone(), prompt.clone()));
+        self.open_dialog = None;
+        self.right_open = true;
+        self.show_item(key, cx);
+    }
+
+    /// The panel that waits while the user looks at an entry. It belongs to one library file.
+    pub fn waiting_copy_panel(&self) -> Option<&CopyExistsPrompt> {
+        self.extra.waiting_copy_panel.as_ref().filter(|(path, _)| *path == self.db_path).map(|(_, prompt)| prompt)
+    }
+
+    /// Open the waiting panel again, with what differs now, or forget it.
+    pub fn leave_copy_panel(&mut self, reopen: bool, cx: &mut Context<Self>) {
+        let waiting = self.waiting_copy_panel().cloned();
+        self.extra.waiting_copy_panel = None;
+        if let Some(prompt) = waiting.filter(|_| reopen) {
+            self.look_for_differences(prompt, true, cx);
         }
         cx.notify();
     }
@@ -159,7 +195,7 @@ impl AppState {
     pub fn copy_items_to_library(&mut self, _: Vec<String>, _: CopyTarget, _: CopyOptions, _: &mut Context<Self>) {}
 
     #[cfg(target_arch = "wasm32")]
-    fn look_for_differences(&mut self, _: CopyExistsPrompt, _: &mut Context<Self>) {}
+    fn look_for_differences(&mut self, _: CopyExistsPrompt, _: bool, _: &mut Context<Self>) {}
 
     #[cfg(target_arch = "wasm32")]
     fn update_copies(&mut self, _: CopyExistsPrompt, _: Update, _: &mut Context<Self>) {}
@@ -181,7 +217,7 @@ mod job {
     use zn_db::files::storage::{NativeFs, ms_to_iso_utc};
     use zn_i18n::{Arg, MsgId};
 
-    use super::{AddItemsDialog, AddItemsPrompt, AppState, CopyDifference, CopyExistsPrompt};
+    use super::{AddItemsDialog, AddItemsPrompt, AppState, CopyDifference, CopyExistsPrompt, CopySide};
     use crate::backend::duplicates_merge::{field_label, value_text};
     use crate::backend::{drop_files::IMPORT_LOCK, fulltext_index};
     use crate::types::{ActiveDialog, ToastKind};
@@ -224,8 +260,8 @@ mod job {
                 PartKind::File => found.new.value.as_str().unwrap_or_default().to_owned(),
                 PartKind::Note => String::new(),
             },
-            existing: (texts.0, existing.1),
-            new: (texts.1, new.1),
+            existing: CopySide { key: found.existing.key.clone(), text: texts.0, changed: existing.1 },
+            new: CopySide { key: found.new.key.clone(), text: texts.1, changed: new.1 },
             keep: Keep::Existing,
         }
     }
@@ -292,9 +328,9 @@ mod job {
             self.run_copy(prompt.keys, prompt.target, prompt.options, Some(update), cx);
         }
 
-        /// Merges when the user has seen every difference, otherwise asks. A sync or another program may change
+        /// Merges when the user has seen every difference, otherwise asks. With `only_ask` it never merges. A sync or another program may change
         /// something while the question is open, so they are compared again after each answer.
-        pub(super) fn look_for_differences(&mut self, prompt: CopyExistsPrompt, cx: &mut Context<Self>) {
+        pub(super) fn look_for_differences(&mut self, prompt: CopyExistsPrompt, only_ask: bool, cx: &mut Context<Self>) {
             let library_path = self.db_path.clone();
             let db_path = library_path.clone();
             let asked = prompt.clone();
@@ -316,12 +352,12 @@ mod job {
                                     None => all_seen = false,
                                 }
                             }
-                            if all_seen {
+                            if all_seen && !only_ask {
                                 let choices = found.into_iter().map(|row| Choice { item: row.item, part: row.part, keep: row.keep });
                                 state.update_copies(prompt, Update::Merge(choices.collect()), cx);
                                 return;
                             }
-                            if !seen.is_empty() {
+                            if !seen.is_empty() && !only_ask {
                                 state.toast(zn_i18n::t(MsgId::CopyChangedMeanwhile).to_string(), None, ToastKind::Info, cx);
                             }
                             state.ask_about_copies(CopyExistsPrompt { differences: found, ..prompt }, cx);
@@ -338,6 +374,7 @@ mod job {
         }
 
         fn ask_about_copies(&mut self, prompt: CopyExistsPrompt, cx: &mut Context<Self>) {
+            self.extra.waiting_copy_panel = None;
             let dialog = AddItemsDialog { prompt: AddItemsPrompt::CopyExists(prompt), rest: Vec::new() };
             self.open_dialog = Some(ActiveDialog::AddItems(dialog));
             cx.notify();

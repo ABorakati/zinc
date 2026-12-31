@@ -1203,6 +1203,7 @@ impl OverlayHostView {
         let plugin_dialogs = plugin_host_dialogs::layer(&self.state, window, cx);
         #[cfg(target_arch = "wasm32")]
         let plugin_dialogs: Option<gpui::Empty> = None;
+        let waiting_copy_panel = self.state.read(cx).waiting_copy_panel().map(|panel| panel.differences.len());
         if open_menu.is_none() {
             // The next menu starts at the top, even when it holds the same entries.
             self.menu_identity.set(0);
@@ -1216,6 +1217,7 @@ impl OverlayHostView {
             && !tray_open
             && !plugin_install_open
             && plugin_dialogs.is_none()
+            && waiting_copy_panel.is_none()
         {
             return div();
         }
@@ -1225,6 +1227,9 @@ impl OverlayHostView {
             .inset_0()
             .font_family(theme.font_sans.clone());
 
+        if let Some(count) = waiting_copy_panel {
+            root = root.child(self.render_waiting_copy_panel(count, &theme, cx));
+        }
         if let Some(menu) = open_menu {
             root = root.child(self.render_popup_menu(&menu, &theme, window, cx));
         }
@@ -8271,6 +8276,7 @@ fn redraw_every(
 struct OverlayObserveSnapshot {
     open_menu_hash: Option<u64>,
     dialog_tag: Option<String>,
+    waiting_copy_panel: Option<usize>,
     tabs_switcher_open: bool,
     group_att_hash: Option<u64>,
     visible_toasts_hash: u64,
@@ -8325,8 +8331,10 @@ impl OverlayObserveSnapshot {
         } else {
             None
         };
+        let waiting_copy_panel = st.waiting_copy_panel().map(|panel| panel.differences.len());
         let any_visible = open_menu_hash.is_some()
             || dialog_tag.is_some()
+            || waiting_copy_panel.is_some()
             || tabs_switcher_open
             || group_att_hash.is_some()
             || visible_toasts_hash != 0
@@ -8341,6 +8349,7 @@ impl OverlayObserveSnapshot {
         Self {
             open_menu_hash,
             dialog_tag,
+            waiting_copy_panel,
             tabs_switcher_open,
             group_att_hash,
             visible_toasts_hash,
