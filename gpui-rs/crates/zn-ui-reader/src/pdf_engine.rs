@@ -517,21 +517,30 @@ pub struct PdfDocumentData {
     pub rules: PageRules,
 }
 
-/// The level lines drawn on the pages of a document: left end, right end and height, in points
-/// from the top left corner.
+/// The lines drawn on a page, in points from the top left corner.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Rules {
+    /// Left end, right end and height on the page.
+    pub level: Vec<[f32; 3]>,
+    /// Top, bottom and distance from the left edge.
+    pub upright: Vec<[f32; 3]>,
+}
+
+/// The lines drawn on the pages of a document.
 #[derive(Debug, Default)]
-pub struct PageRules(Mutex<HashMap<usize, Vec<[f32; 3]>>>);
+pub struct PageRules(Mutex<HashMap<usize, Rules>>);
 
 impl PageRules {
-    fn set(&self, page: usize, rules: Vec<[f32; 3]>) {
-        if !rules.is_empty()
+    fn set(&self, page: usize, rules: Rules) {
+        // Upright lines alone make no table.
+        if !rules.level.is_empty()
             && let Ok(mut pages) = self.0.lock()
         {
             pages.insert(page, rules);
         }
     }
 
-    pub(crate) fn of_page(&self, page: usize) -> Vec<[f32; 3]> {
+    pub(crate) fn of_page(&self, page: usize) -> Rules {
         (self.0.lock().ok())
             .and_then(|pages| pages.get(&page).cloned())
             .unwrap_or_default()
@@ -3439,7 +3448,7 @@ fn put_rtl_lines_from_left(glyphs: &mut Vec<GlyphBox>) -> Option<RtlLines> {
 fn extract_page_words<'a>(
     page: &hayro::hayro_syntax::page::Page<'a>,
     cache: &InterpreterCache<'a>,
-) -> (Vec<TextWord>, Vec<[f32; 3]>) {
+) -> (Vec<TextWord>, Rules) {
     let (pw, ph) = page.render_dimensions();
     if pw <= 0.0 || ph <= 0.0 {
         return Default::default();

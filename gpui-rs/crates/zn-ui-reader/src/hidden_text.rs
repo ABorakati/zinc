@@ -7,6 +7,7 @@
 //! the word counts as visible. The invisible text over a scanned page is the text of the scan.
 
 use hayro::hayro_interpret::{BlendMode, DrawMode, Paint};
+use crate::pdf_engine::Rules;
 use crate::spacing::word_count;
 use hayro::kurbo::{self, Affine, BezPath, PathEl, Point, Rect};
 
@@ -57,7 +58,7 @@ pub(crate) struct Canvas {
     /// Shapes too small for that, which can be letters drawn as shapes.
     small: Vec<Rect>,
     pictures: Vec<Rect>,
-    /// Level lines, for tables: drawn as lines or as flat shapes.
+    /// Level and upright lines, for tables: drawn as lines or as flat shapes.
     rules: Vec<Rect>,
     clips: Vec<Clip>,
     /// For every open group whether it paints as if it were none, and whether it shows nothing.
@@ -165,9 +166,9 @@ impl Canvas {
         }
     }
 
-    /// Keep the level lines of a path.
+    /// Keep the level and upright lines of a path.
     fn rule(&mut self, path: &BezPath, transform: Affine, paint: &Paint<'_>, mode: &DrawMode) {
-        const MOST: usize = 4000;
+        const MOST: usize = 8000;
         /// As thick as a rule can be, and as short, in points.
         const THICK: f64 = 3.0;
         const SHORT: f64 = 8.0;
@@ -179,7 +180,8 @@ impl Canvas {
         let clip = self.clips.last().map(|clip| clip.rect.inflate(1.0, 1.0));
         let mut keep = |rect: Rect| {
             let rect = clip.map_or(rect, |clip| clip.intersect(rect));
-            if rect.width() >= SHORT && rect.height() <= THICK {
+            let level = rect.width() >= SHORT && rect.height() <= THICK;
+            if level || rect.height() >= SHORT && rect.width() <= THICK {
                 self.rules.push(rect);
             }
         };
@@ -187,7 +189,8 @@ impl Canvas {
             for segment in path.segments() {
                 if let kurbo::PathSeg::Line(line) = segment {
                     let line = transform * line;
-                    if (line.p0.y - line.p1.y).abs() < 0.5 {
+                    let (dx, dy) = (line.p0.x - line.p1.x, line.p0.y - line.p1.y);
+                    if dx.abs() < 0.5 || dy.abs() < 0.5 {
                         keep(Rect::from_points(line.p0, line.p1));
                     }
                 }
@@ -197,10 +200,18 @@ impl Canvas {
         }
     }
 
-    /// The level lines of the page, each as its left end, right end and height on the page.
-    pub(crate) fn rules(&self) -> Vec<[f32; 3]> {
-        let rule = |r: &Rect| [r.x0 as f32, r.x1 as f32, r.center().y as f32];
-        self.rules.iter().map(rule).collect()
+    /// The lines of the page.
+    pub(crate) fn rules(&self) -> Rules {
+        let mut rules = Rules::default();
+        for r in &self.rules {
+            let [x0, x1, y0, y1] = [r.x0, r.x1, r.y0, r.y1].map(|v| v as f32);
+            if x1 - x0 >= y1 - y0 {
+                rules.level.push([x0, x1, (y0 + y1) / 2.0]);
+            } else {
+                rules.upright.push([y0, y1, (x0 + x1) / 2.0]);
+            }
+        }
+        rules
     }
 
     /// Whether a word at `rect` with letters `height` points high cannot be seen on a page of

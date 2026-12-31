@@ -1,12 +1,12 @@
 //! Tables with a caption and level rules: which words stand in which cell.
 //!
-//! The rules and the caption say where a table is, the empty strips between the words where its
-//! columns are. Every cell keeps the words it is made of.
+//! The level rules and the caption say where a table is, upright rules and the empty strips between
+//! the words where its columns are. Every cell keeps the words it is made of.
 //!
 //! A wrong table destroys running text, a missed one leaves the page as it is. So wherever a word
 //! does not fit there is no table.
 
-use crate::pdf_engine::TextWord;
+use crate::pdf_engine::{Rules, TextWord};
 
 /// A line of a page that begins a caption, in parts of the page.
 pub(crate) struct Caption {
@@ -38,11 +38,12 @@ type Rule = [f32; 3];
 /// The tables of a page. `size` is that of the page in points.
 pub(crate) fn find(
     words: &[TextWord],
-    rules: &[Rule],
+    lines: &Rules,
     captions: &[Caption],
     size: (f32, f32),
 ) -> Vec<FoundTable> {
     let mut found = Vec::new();
+    let rules = &lines.level;
     if !(2..=MOST_RULES).contains(&rules.len())
         || captions.len() > MOST_CAPTIONS
         || captions.iter().all(|c| c.table.is_none())
@@ -66,6 +67,7 @@ pub(crate) fn find(
                 continue;
             }
             let mut frame = frame;
+            frame.upright = upright_in(&lines.upright, &frame);
             let mut read = read(words, &inside, &frame, size);
             // A header can have a rule in it from edge to edge.
             if matches!(read, Err(No::Uncertain)) && frame.rules.len() > 3 {
@@ -119,8 +121,30 @@ struct Frame {
     rules: Vec<f32>,
     /// The number of the rule under the header; the first one when there is none.
     head: usize,
-    /// The heights of shorter rules between them: under a heading over several columns.
-    short: Vec<f32>,
+    /// Shorter rules between them: under a heading over several columns, or beside a cell over
+    /// several rows.
+    short: Vec<Rule>,
+    /// The upright lines between its edges, by their place from the left.
+    upright: Vec<Upright>,
+}
+
+/// An upright line: its place, and the stretches of the page it is drawn on, from top to bottom.
+struct Upright {
+    x: f32,
+    drawn: Vec<(f32, f32)>,
+}
+
+impl Upright {
+    fn is_drawn_at(&self, y: f32) -> bool {
+        self.drawn.iter().any(|(top, bottom)| *top <= y && *bottom >= y)
+    }
+}
+
+/// The room between two columns, and the line in it if there is one.
+struct Channel {
+    left: f32,
+    right: f32,
+    line: Option<usize>,
 }
 
 impl Frame {
@@ -184,16 +208,44 @@ fn frames(rules: &[Rule], captions: &[Caption], at: usize, size: (f32, f32)) -> 
                 let (top, bottom) = (rules[0], rules[rules.len() - 1]);
                 let short = (ahead.iter())
                     .filter(|r| !alike(r) && r[2] > top + 1.0 && r[2] < bottom - 1.0)
-                    .map(|r| r[2])
+                    .map(|r| **r)
                     .collect();
                 let head = usize::from(rules.len() > 2);
-                out.push((away(first), below, Frame { x: (first[0], first[1]), rules, head, short }));
+                out.push((away(first), below, Frame { x: (first[0], first[1]), rules, head, short, upright: Vec::new() }));
             }
             heights.pop();
         }
     }
     out.sort_by(|a, b| a.0.total_cmp(&b.0));
     out.into_iter().map(|(_, below, frame)| (below, frame)).collect()
+}
+
+/// The upright lines inside a frame. Tables draw them cell by cell.
+fn upright_in(lines: &[[f32; 3]], frame: &Frame) -> Vec<Upright> {
+    const MOST: usize = 2000;
+    let (top, bottom) = (frame.rules[0], frame.rules[frame.rules.len() - 1]);
+    let mut inside: Vec<[f32; 3]> = (lines.iter())
+        .filter(|l| l[1] > top + 2.0 && l[0] < bottom - 2.0)
+        .filter(|l| l[2] > frame.x.0 + 4.0 && l[2] < frame.x.1 - 4.0)
+        .copied()
+        .collect();
+    if inside.len() > MOST {
+        return Vec::new();
+    }
+    inside.sort_by(|a, b| a[2].total_cmp(&b[2]));
+    (inside.chunk_by(|a, b| b[2] - a[2] < 2.0))
+        .map(|line| Upright {
+            x: line[0][2],
+            drawn: line.iter().map(|l| (l[0] - 0.5, l[1] + 0.5)).collect(),
+        })
+        // A line over one or two rows is something else.
+        .filter(|line| {
+            let drawn = (frame.rules.windows(2))
+                .filter(|part| line.is_drawn_at((part[0] + part[1]) / 2.0))
+                .map(|part| part[1] - part[0]);
+            drawn.sum::<f32>() > 0.4 * (bottom - top)
+        })
+        .collect()
 }
 
 /// The words between the rules of a frame.
@@ -229,14 +281,43 @@ fn read(
     let mut heights: Vec<f32> = inside.iter().map(|&i| words[i].h * size.1).collect();
     heights.sort_by(f32::total_cmp);
     let em = heights[heights.len() / 2];
-    let whole = pieces(words, inside, em, size, &[], 0.0);
-    let channels = channels(words, &whole, frame, em, size);
-    let pieces = pieces(words, inside, em, size, &channels, frame.body_top());
+    let whole = pieces(words, inside, em, size, &[], frame);
+    let lines = lines_between(words, inside, frame, size);
+    let strips = channels(words, &whole, frame, em, size);
+    // Lines between all columns say it all; lines between some leave the rest to the strips.
+    let mut both: Vec<Channel> = (strips.into_iter())
+        .filter(|strip| !lines.iter().any(|line| line.left < strip.right && line.right > strip.left))
+        .collect();
+    let mut last = No::Uncertain;
+    for with_strips in [false, true] {
+        let mut channels = lines_between(words, inside, frame, size);
+        if with_strips {
+            channels.append(&mut both);
+            channels.sort_by(|a, b| a.left.total_cmp(&b.left));
+        }
+        match read_columns(words, inside, frame, &channels, em, size) {
+            Ok(rows) => return Ok(rows),
+            Err(why) => last = why,
+        }
+    }
+    Err(last)
+}
+
+/// The cells of a frame, with the room between its columns known.
+fn read_columns(
+    words: &[TextWord],
+    inside: &[usize],
+    frame: &Frame,
+    channels: &[Channel],
+    em: f32,
+    size: (f32, f32),
+) -> Result<Vec<Vec<Vec<usize>>>, No> {
+    let pieces = pieces(words, inside, em, size, channels, frame);
     if has_running_text(&pieces, frame, em) {
         return Err(No::RunningText);
     }
-    let grid = Grid::new(&pieces, frame, &channels).ok_or(No::Uncertain)?;
-    let rows = grid.whole_rows(words, frame);
+    let grid = Grid::new(&pieces, frame, channels).ok_or(No::Uncertain)?;
+    let rows = grid.whole_rows(words, frame, channels);
     let filled = |row: &Vec<Vec<usize>>| row.iter().filter(|cell| !cell.is_empty()).count();
     let columns = rows[0].len();
     let certain = columns >= 2
@@ -271,8 +352,8 @@ fn pieces(
     inside: &[usize],
     em: f32,
     size: (f32, f32),
-    channels: &[(f32, f32)],
-    body_top: f32,
+    channels: &[Channel],
+    frame: &Frame,
 ) -> Vec<Piece> {
     let mut out: Vec<Piece> = Vec::new();
     for &i in inside {
@@ -282,7 +363,13 @@ fn pieces(
         if let Some(piece) = out.last_mut() {
             let gap = x.0 - piece.x.1;
             let line = piece.words.last().map(|&last| words[last].line);
-            let divided = y.1 > body_top && channels.iter().any(|c| c.0.max(piece.x.1) + 0.1 < c.1.min(x.0));
+            let divided = channels.iter().any(|c| {
+                let here = match c.line {
+                    Some(line) => frame.upright[line].is_drawn_at((y.0 + y.1) / 2.0),
+                    None => y.1 > frame.body_top(),
+                };
+                here && c.left.max(piece.x.1) + 0.1 < c.right.min(x.0)
+            });
             if line == Some(word.line) && gap < em * 0.33 && gap > -em * 0.5 && !divided {
                 piece.words.push(i);
                 piece.x = (piece.x.0.min(x.0), piece.x.1.max(x.1));
@@ -307,13 +394,13 @@ struct Grid<'a> {
 impl<'a> Grid<'a> {
     /// The lines as rows, with the columns between the channels. Nothing when a word does not
     /// fit.
-    fn new(pieces: &'a [Piece], frame: &Frame, channels: &[(f32, f32)]) -> Option<Self> {
+    fn new(pieces: &'a [Piece], frame: &Frame, channels: &[Channel]) -> Option<Self> {
         if channels.is_empty() {
             return None;
         }
         let body_top = frame.body_top();
-        let starts = std::iter::once(f32::MIN).chain(channels.iter().map(|c| c.1));
-        let ends = channels.iter().map(|c| c.0).chain([f32::MAX]);
+        let starts = std::iter::once(f32::MIN).chain(channels.iter().map(|c| c.right));
+        let ends = channels.iter().map(|c| c.left).chain([f32::MAX]);
         let columns: Vec<(f32, f32)> = starts.zip(ends).collect();
         let mut rows = Vec::new();
         for line in lines_of(pieces) {
@@ -321,14 +408,23 @@ impl<'a> Grid<'a> {
             let alone = line.len() == 1;
             for p in line {
                 let (left, right) = pieces[p].x;
+                let middle = pieces[p].middle();
                 let mut over = (0..columns.len())
                     .filter(|&c| columns[c].0 < right - 0.1 && columns[c].1 > left + 0.1);
-                let column = match (over.next(), over.next()) {
+                let (first, last) = (over.next(), over.last());
+                // No line stands between the columns there: one cell over several.
+                let is_one_cell = |first: usize, last: usize| {
+                    channels[first..last].iter().all(|c| {
+                        c.line.is_some_and(|line| !frame.upright[line].is_drawn_at(middle))
+                    })
+                };
+                let column = match (first, last) {
                     (Some(column), None) => column,
                     // In the room between two columns, as headings can be: the nearer one.
-                    (None, _) => channels.iter().filter(|c| c.0 + c.1 < left + right).count(),
+                    (None, _) => channels.iter().filter(|c| c.left + c.right < left + right).count(),
                     // A heading over several columns, or over the rows of a group.
-                    (Some(first), _) if alone || pieces[p].middle() < body_top => first,
+                    (Some(first), _) if alone || middle < body_top => first,
+                    (Some(first), Some(last)) if is_one_cell(first, last) => first,
                     _ => return None,
                 };
                 row[column].push(p);
@@ -357,7 +453,7 @@ impl<'a> Grid<'a> {
     }
 
     /// The words of the cells, with the lines of one row put together.
-    fn whole_rows(self, words: &[TextWord], frame: &Frame) -> Vec<Vec<Vec<usize>>> {
+    fn whole_rows(self, words: &[TextWord], frame: &Frame, channels: &[Channel]) -> Vec<Vec<Vec<usize>>> {
         let pieces = self.pieces;
         let middle = |row: &Vec<Vec<usize>>| {
             let of_row = row.iter().flatten().map(|&p| pieces[p].middle());
@@ -368,7 +464,7 @@ impl<'a> Grid<'a> {
         let head = frame.head;
         let last = frame.rules.len() - 1;
         // With a rule after every row the rules say what a row is.
-        let ruled = last >= head + 3 && {
+        let ruled = (last >= head + 3 || !frame.upright.is_empty()) && {
             let part = &part;
             let lines_in = |n: usize| self.rows.iter().filter(move |row| part(row) == n);
             let filled = |row: &&Vec<Vec<usize>>| row.iter().filter(|c| !c.is_empty()).count();
@@ -402,12 +498,40 @@ impl<'a> Grid<'a> {
                 starts.iter().filter(|start| **start > left && **start < right).count() > 1
             })
         };
+        // A name beside several rows, in a cell that the rules between the rows leave out,
+        // stands in the first of them.
+        let mut lines = self.rows;
+        let mut at = 0;
+        while at < lines.len() {
+            let in_part = part(&lines[at]);
+            let mut filled = lines[at].iter().enumerate().filter(|(_, cell)| !cell.is_empty());
+            let beside = match (filled.next(), filled.next()) {
+                (Some((column, _)), None) if in_part > head && !channels.is_empty() => {
+                    let edge = channels.get(column).map_or(frame.x.1, |c| c.left);
+                    let start = column.checked_sub(1).map_or(frame.x.0, |c| channels[c].right);
+                    let (top, bottom) = (frame.rules[in_part - 1], frame.rules[in_part]);
+                    let mut within = frame.short.iter().filter(|r| r[2] > top && r[2] < bottom);
+                    within.clone().next().is_some()
+                        && within.all(|r| r[0] > edge - 4.0 || r[1] < start + 4.0)
+                }
+                _ => false,
+            }
+            .then(|| lines.iter().position(|line| part(line) == in_part))
+            .flatten();
+            match beside {
+                Some(first) if first != at => {
+                    let row = lines.remove(at);
+                    lines[first].iter_mut().zip(row).for_each(|(cell, more)| cell.extend(more));
+                }
+                _ => at += 1,
+            }
+        }
         let mut out: Vec<Vec<Vec<usize>>> = Vec::new();
         let mut before: Option<(usize, f32, bool)> = None;
-        for row in self.rows {
+        for row in lines {
             let (part, at) = (part(&row), middle(&row));
             let goes_on = before.zip(out.last()).is_some_and(|((part_before, above, over_several), last)| {
-                let divided = frame.short.iter().any(|y| *y > above && *y < at);
+                let divided = frame.short.iter().any(|rule| rule[2] > above && rule[2] < at);
                 part == part_before
                     && !divided
                     && if (1..=head).contains(&part) {
@@ -454,21 +578,34 @@ fn is_whole_number(words: &[TextWord], piece: &Piece) -> bool {
     open == 0 && digits > letters
 }
 
-/// Whether lines of text as wide as the table are in it, but for one: that is a heading.
+/// Whether there is running text between the rules: lines as wide as the table, but for one, which
+/// is a heading, or a last part without any columns, such as notes and the text after them.
 fn has_running_text(pieces: &[Piece], frame: &Frame, em: f32) -> bool {
     let width = frame.x.1 - frame.x.0;
-    let is_text = |line: &Vec<usize>| {
+    let has_only_word_spaces = |line: &Vec<usize>| {
         let mut end = pieces[line[0]].x.1;
-        let word_spaces = line.iter().all(|&p| {
+        line.iter().all(|&p| {
             let gap = pieces[p].x.0 - end;
             end = end.max(pieces[p].x.1);
             gap < em * 0.8
-        });
-        let left = pieces[line[0]].x.0;
-        word_spaces && left < frame.x.0 + 0.1 * width && end - left > 0.5 * width
+        })
+    };
+    // Lines between the columns make cells of anything.
+    let is_free = |line: &&Vec<usize>| {
+        let middle = pieces[line[0]].middle();
+        !frame.upright.iter().any(|line| line.is_drawn_at(middle))
+    };
+    let is_wide = |line: &&Vec<usize>| {
+        let (left, right) = (pieces[line[0]].x.0, pieces[line[line.len() - 1]].x.1);
+        left < frame.x.0 + 0.1 * width && right - left > 0.5 * width
     };
     let lines = lines_of(pieces);
-    lines.last().is_some_and(is_text) || lines.iter().filter(|line| is_text(line)).count() > 1
+    let is_text = |line: &&Vec<usize>| is_free(line) && is_wide(line) && has_only_word_spaces(line);
+    let last_rule = frame.rules[frame.rules.len() - 2];
+    let mut last_part = lines.iter().filter(|line| pieces[line[0]].middle() > last_rule);
+    lines.last().is_some_and(|line| is_text(&line))
+        || lines.iter().filter(is_text).count() > 1
+        || frame.rules.len() > 2 && last_part.all(|line| is_free(&line) && has_only_word_spaces(line))
 }
 
 /// The pieces of every line, from the top.
@@ -493,6 +630,32 @@ fn lines_of(pieces: &[Piece]) -> Vec<Vec<usize>> {
     lines
 }
 
+/// The upright lines as channels, as wide as the words beside them leave.
+fn lines_between(words: &[TextWord], inside: &[usize], frame: &Frame, size: (f32, f32)) -> Vec<Channel> {
+    let mut out = Vec::new();
+    for (number, line) in frame.upright.iter().enumerate() {
+        let (mut left, mut right) = (frame.x.0, frame.x.1);
+        let mut crossed = false;
+        for word in inside.iter().map(|&i| &words[i]) {
+            let (x0, x1) = (word.x * size.0, (word.x + word.w) * size.0);
+            if !line.is_drawn_at((word.y + word.h / 2.0) * size.1) {
+                continue;
+            }
+            crossed |= x0 < line.x - 1.5 && x1 > line.x + 1.5;
+            if x0 + x1 < 2.0 * line.x {
+                left = left.max(x1.min(line.x));
+            } else {
+                right = right.min(x0.max(line.x));
+            }
+        }
+        if !crossed {
+            let (left, right) = (left.min(line.x - 0.2), right.max(line.x + 0.2));
+            out.push(Channel { left, right, line: Some(number) });
+        }
+    }
+    out
+}
+
 /// The room between the columns: no word of the rows reaches into it, and in most rows it is
 /// wider than a word space.
 fn channels(
@@ -501,7 +664,7 @@ fn channels(
     frame: &Frame,
     em: f32,
     size: (f32, f32),
-) -> Vec<(f32, f32)> {
+) -> Vec<Channel> {
     let body_top = frame.body_top();
     let lines: Vec<Vec<(f32, f32)>> = (lines_of(pieces).iter())
         .filter(|line| line.len() > 1 && pieces[line[0]].middle() > body_top)
@@ -529,7 +692,7 @@ fn channels(
                 }
             }
             if wide * 3 > both * 2 {
-                out.push((end, left));
+                out.push(Channel { left: end, right: left, line: None });
             }
         }
         end = if end == f32::MAX { right } else { end.max(right) };
@@ -678,6 +841,93 @@ mod tests {
         assert_eq!(hints.len(), 1, "{hints:?}");
         assert!(hints[0].contains("Table 1") || hints[0].contains("page 1"), "{hints:?}");
         assert!(paper.lines.iter().all(|l| !l.text.contains("Zinc:")), "the paper's text is its own");
+    }
+
+    fn upright(x: f32, top: f32, bottom: f32) -> String {
+        format!("0.5 w {x} {top} m {x} {bottom} l S\n")
+    }
+
+    #[test]
+    fn upright_lines_divide_cells_that_nearly_touch() {
+        // The lines stand closer to the words than a word space.
+        let row = |y: f32, cells: [&str; 3]| {
+            [text(80.0, y, cells[0]), text(112.0, y, cells[1]), text(165.5, y, cells[2])].concat()
+        };
+        let lines = |top: f32, bottom: f32| [upright(110.0, top, bottom), upright(163.7, top, bottom)].concat();
+        let content = [
+            text(72.0, 670.0, "Table 1 Levels of the wells"),
+            rule(660.0),
+            row(648.0, ["Name", "Depth(cm)", "Level of the first day"]),
+            rule(643.0),
+            row(631.0, ["North", "123456789", "3.41"]),
+            rule(626.0),
+            row(614.0, ["South", "987654321", "2.17"]),
+            rule(609.0),
+            lines(660.0, 609.0),
+        ]
+        .concat();
+        let (doc, paper) = read(&content);
+        assert_eq!(
+            table_rows(&paper),
+            [
+                "| Name | Depth(cm) | Level of the first day |",
+                "| North | 123456789 | 3.41 |",
+                "| South | 987654321 | 2.17 |",
+            ]
+        );
+        assert_each_word_once(&doc, &paper);
+    }
+
+    #[test]
+    fn a_name_beside_several_rows_stands_in_the_first() {
+        let part_rule = |y: f32| format!("0.5 w 170 {y} m 372 {y} l S\n");
+        let content = [
+            text(72.0, 670.0, "Table 1 Levels of the wells"),
+            rule(660.0),
+            rows(648.0, &[["Well", "Day", "Level"]]),
+            rule(643.0),
+            rows(631.0, &[["", "first", "3.41"]]),
+            part_rule(626.0),
+            text(80.0, 622.0, "North"),
+            rows(610.0, &[["", "last", "2.17"]]),
+            rule(605.0),
+            rows(593.0, &[["South", "first", "1.26"]]),
+            rule(588.0),
+            upright(170.0, 660.0, 588.0),
+            upright(270.0, 660.0, 588.0),
+        ]
+        .concat();
+        let (doc, paper) = read(&content);
+        assert_eq!(
+            table_rows(&paper),
+            [
+                "| Well | Day | Level |",
+                "| North | first | 3.41 |",
+                "|  | last | 2.17 |",
+                "| South | first | 1.26 |",
+            ]
+        );
+        assert_each_word_once(&doc, &paper);
+    }
+
+    #[test]
+    fn text_under_a_table_up_to_another_rule_stays_text() {
+        // Set further in than the table, with stretched spaces, as in a margin layout.
+        let stretched = |y: f32, line: &str| format!("BT /F1 10 Tf 2.5 Tw 160 {y} Td ({line}) Tj ET\n");
+        let content = [
+            text(72.0, 670.0, "Table 1 Levels of the wells"),
+            three_line_table(660.0),
+            stretched(580.0, "The levels fell in every one of the years"),
+            stretched(566.0, "after the harbour had been closed for the"),
+            stretched(552.0, "ships that came in from the northern coast"),
+            rule(530.0),
+        ]
+        .concat();
+        let (doc, paper) = read(&content);
+        assert_eq!(table_rows(&paper).len(), 4);
+        let line = paper.lines.iter().find(|l| l.text.contains("The levels fell")).expect("text");
+        assert_eq!(line.kind, PaperLineKind::Text);
+        assert_each_word_once(&doc, &paper);
     }
 
     #[test]

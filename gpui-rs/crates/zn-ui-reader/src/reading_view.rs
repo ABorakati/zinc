@@ -5476,7 +5476,7 @@ fn build_blocks_for_page_internal(
             if line_looks_tabular_candidate(line, body_h, page_index) {
                 if let Some((next_idx, headers, rows)) =
                     try_consume_table_rows(flow_lines, i, body_h, page_index, 3, running).filter(
-                        |(next_idx, ..)| is_between_rules(&flow_lines[i..*next_idx], &rules, page_size),
+                        |(next_idx, ..)| is_between_rules(&flow_lines[i..*next_idx], &rules.level, page_size),
                     )
                 {
                     if !cur_text.trim().is_empty() {
