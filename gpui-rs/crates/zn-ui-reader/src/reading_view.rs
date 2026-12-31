@@ -4114,11 +4114,136 @@ fn parse_citation_number(s: &str) -> Option<usize> {
     }
 }
 
+/// How a line goes on in the next one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineEnd {
+    Space,
+    /// Without a space, after a hyphen that belongs to the word ("open-domain").
+    Joined,
+    /// Without a space and without the hyphen, which only divides the word ("trans-lation").
+    Divided,
+}
+
+const HYPHENS: [char; 4] = ['-', '\u{2010}', '\u{2043}', '\u{00AD}'];
+
+/// The words of a document and how often each stands in it, to tell a hyphen that belongs to a
+/// word from one that only divides it at the end of a line.
+#[derive(Default)]
+struct DocumentWords(rustc_hash::FxHashMap<Box<str>, WordCount>);
+
+#[derive(Default, Clone, Copy)]
+struct WordCount {
+    all: u32,
+    /// Without a capital at the start.
+    small: u32,
+    /// As the first part of a word with a hyphen ("non-linear").
+    prefix: u32,
+}
+
+impl DocumentWords {
+    fn collect(pages: &[Option<Arc<AnalyzedPageLayout>>]) -> Self {
+        let mut words = Self::default();
+        let mut lower = String::new();
+        let mut divided = false;
+        for line in pages.iter().flatten().flat_map(|layout| &layout.flow_lines) {
+            // Half a word at the end or the start of a line is no word.
+            let mut tokens = line.text.split_whitespace().skip(usize::from(divided)).peekable();
+            divided = false;
+            while let Some(token) = tokens.next() {
+                if tokens.peek().is_none() && token.ends_with(HYPHENS) {
+                    divided = true;
+                    break;
+                }
+                let token = token.trim_matches(|c: char| !c.is_alphanumeric());
+                words.count(token, &mut lower);
+                if let Some((first, rest)) = token.split_once(HYPHENS) {
+                    words.count(first, &mut lower).prefix += 1;
+                    rest.split(HYPHENS).for_each(|part| {
+                        words.count(part, &mut lower);
+                    });
+                }
+            }
+        }
+        words
+    }
+
+    fn count(&mut self, word: &str, lower: &mut String) -> &mut WordCount {
+        lower.clear();
+        lower.extend(word.chars().flat_map(char::to_lowercase));
+        if !self.0.contains_key(lower.as_str()) {
+            self.0.insert(lower.as_str().into(), WordCount::default());
+        }
+        let count = self.0.get_mut(lower.as_str()).expect("just added");
+        count.all += 1;
+        count.small += u32::from(word.starts_with(char::is_lowercase));
+        count
+    }
+
+    fn times(&self, word: &str) -> WordCount {
+        self.0.get(word.to_lowercase().as_str()).copied().unwrap_or_default()
+    }
+
+    fn line_end(&self, line: &str, next: &str) -> LineEnd {
+        let Some(hyphen) = line.chars().next_back().filter(|c| HYPHENS.contains(c)) else {
+            return LineEnd::Space;
+        };
+        if hyphen == '\u{00AD}' {
+            return LineEnd::Divided;
+        }
+        let before = line[..line.len() - hyphen.len_utf8()].split_whitespace().next_back();
+        let before = before.unwrap_or_default().trim_start_matches(|c: char| !c.is_alphanumeric());
+        let after = next.split_whitespace().next().unwrap_or_default();
+        let after = after.trim_end_matches(|c: char| !c.is_alphanumeric());
+        // A dash or a minus sign, not a hyphen: "a -", "--".
+        if line.ends_with("--")
+            || line[..line.len() - hyphen.len_utf8()].ends_with(char::is_whitespace)
+            || !before.ends_with(char::is_alphanumeric)
+            || !after.starts_with(char::is_alphanumeric)
+        {
+            return LineEnd::Space;
+        }
+        // "pre- and postoperative"
+        if matches!(after, "and" | "or" | "to" | "und" | "oder" | "bis" | "et" | "ou" | "y" | "o") {
+            return LineEnd::Space;
+        }
+        let half = before.rsplit(HYPHENS).next().unwrap_or(before);
+        let other_half = after.split(HYPHENS).next().unwrap_or(after);
+        if half.contains(char::is_numeric)
+            || other_half.starts_with(char::is_numeric)
+            || half.chars().nth(1).is_none()
+        {
+            return LineEnd::Joined;
+        }
+        let capitals = |word: &str| !word.contains(char::is_lowercase);
+        if capitals(half) != capitals(other_half) {
+            return LineEnd::Joined;
+        }
+        let hyphenated = self.times(&format!("{before}-{after}")).all;
+        let whole = self.times(&format!("{before}{after}")).all;
+        let keep = if hyphenated + whole > 0 {
+            hyphenated >= whole
+        } else {
+            // Halves that are words themselves are a compound ("light-harvesting"). A noun with
+            // a capital would keep it after a hyphen, as in German.
+            let (first, second) = (self.times(half), self.times(other_half));
+            other_half.chars().count() >= 3
+                && second.small > 0
+                && (first.prefix > 0 || (first.all > 0 && half.chars().count() >= 4))
+        };
+        if keep || !after.starts_with(char::is_lowercase) && !capitals(half) {
+            LineEnd::Joined
+        } else {
+            LineEnd::Divided
+        }
+    }
+}
+
 fn join_hyphenated_line_with_runs(
     target: &mut String,
     target_runs: &mut Vec<WordByteRun>,
     next_line: &str,
     next_runs: &[WordByteRun],
+    words: &DocumentWords,
 ) {
     let lead_trim = next_line.len() - next_line.trim_start().len();
     let next_trimmed = next_line.trim();
@@ -4128,12 +4253,10 @@ fn join_hyphenated_line_with_runs(
     let next_trimmed_end = lead_trim + next_trimmed.len();
 
     if !target.is_empty() {
-        if target.ends_with('-') && !target.ends_with("--") {
-            let next_starts_lower = next_trimmed
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_lowercase());
-            if next_starts_lower {
+        match words.line_end(target, next_trimmed) {
+            LineEnd::Space => target.push(' '),
+            LineEnd::Joined => {}
+            LineEnd::Divided => {
                 target.pop();
                 let new_len = target.len() as u32;
                 while let Some(last) = target_runs.last_mut() {
@@ -4144,11 +4267,7 @@ fn join_hyphenated_line_with_runs(
                         break;
                     }
                 }
-            } else {
-                target.push(' ');
             }
-        } else {
-            target.push(' ');
         }
     }
 
@@ -4631,7 +4750,7 @@ fn reference_marker(text: &str) -> Option<(MarkerStyle, usize)> {
 /// One row of a reference list can reach us in two pieces that the page layout read apart: a
 /// number set in a column of its own (before or after the text), or a gap in a justified line that
 /// puts the right-hand piece first. Join each such pair. `None` when the page has none.
-fn join_split_rows(lines: &[FlowLine]) -> Option<Vec<FlowLine>> {
+fn join_split_rows(lines: &[FlowLine], words: &DocumentWords) -> Option<Vec<FlowLine>> {
     let is_lone_number = |l: &FlowLine| {
         let t = l.text.as_str();
         // A year that wraps onto a line of its own (`2003.`) is text.
@@ -4673,7 +4792,7 @@ fn join_split_rows(lines: &[FlowLine]) -> Option<Vec<FlowLine>> {
         (used[left], used[right], taken[left]) = (true, true, true);
         let mut text = lines[left].text.clone();
         let mut runs = lines[left].word_runs.clone();
-        join_hyphenated_line_with_runs(&mut text, &mut runs, &lines[right].text, &lines[right].word_runs);
+        join_hyphenated_line_with_runs(&mut text, &mut runs, &lines[right].text, &lines[right].word_runs, words);
         out[right].text = text;
         out[right].word_runs = runs;
         out[right].x_start = lines[left].x_start;
@@ -4914,7 +5033,11 @@ fn split_reference_list(
 }
 
 /// Emit the collected reference list as entries and empty `refs.lines`.
-fn flush_reference_list(refs: &mut ReferenceState, out: &mut Vec<ProvenancedBlock>) {
+fn flush_reference_list(
+    refs: &mut ReferenceState,
+    words: &DocumentWords,
+    out: &mut Vec<ProvenancedBlock>,
+) {
     if refs.lines.is_empty() {
         return;
     }
@@ -4930,7 +5053,7 @@ fn flush_reference_list(refs: &mut ReferenceState, out: &mut Vec<ProvenancedBloc
         let (mut y_top, mut y_bottom) = (first.y, first.y + first.h);
         for &i in &part.lines {
             let line = &lines[i];
-            join_hyphenated_line_with_runs(&mut text, &mut runs, &line.text, &line.runs);
+            join_hyphenated_line_with_runs(&mut text, &mut runs, &line.text, &line.runs, words);
             if line.page_index == page_index {
                 y_top = y_top.min(line.y);
                 y_bottom = y_bottom.max(line.y + line.h);
@@ -4975,6 +5098,7 @@ fn build_blocks_for_page_internal(
     refs: &mut ReferenceState,
     running: &RunningLines,
     document_text: DocumentText,
+    words_known: &DocumentWords,
     out: &mut Vec<ProvenancedBlock>,
 ) {
     let words = doc.words(page_index);
@@ -4991,7 +5115,7 @@ fn build_blocks_for_page_internal(
                 continue;
             }
             if refs.in_references {
-                flush_reference_list(refs, out);
+                flush_reference_list(refs, words_known, out);
                 for line in trimmed.lines() {
                     let l = line.trim();
                     if !l.is_empty() && !looks_like_page_number_label(l) {
@@ -5048,7 +5172,7 @@ fn build_blocks_for_page_internal(
     let has_references = refs.in_references
         || layout.flow_lines.iter().any(|l| is_references_heading(&l.text));
     let joined = has_references
-        .then(|| join_split_rows(&layout.flow_lines))
+        .then(|| join_split_rows(&layout.flow_lines, words_known))
         .flatten();
     let flow_lines = joined.as_deref().unwrap_or(&layout.flow_lines);
     if flow_lines.is_empty() {
@@ -5369,7 +5493,7 @@ fn build_blocks_for_page_internal(
                 i += 1;
                 continue;
             }
-            flush_reference_list(refs, out);
+            flush_reference_list(refs, words_known, out);
             refs.in_references = false;
         }
 
@@ -5381,7 +5505,7 @@ fn build_blocks_for_page_internal(
             cur_y_top = cur_y_top.min(line.y);
             cur_y_bottom = cur_y_bottom.max(line.y + line.h);
         }
-        join_hyphenated_line_with_runs(&mut cur_text, &mut cur_runs, &line.text, &line.word_runs);
+        join_hyphenated_line_with_runs(&mut cur_text, &mut cur_runs, &line.text, &line.word_runs, words_known);
         prev_bottom = line.y + line.h;
         prev_x_start = line.x_start;
         prev_x_end = line.x_end;
@@ -5441,7 +5565,10 @@ fn same_column_width(a: &Flow, b: &Flow) -> bool {
 
 /// Join the parts of paragraphs that a page, a column or a figure divides, over the captions,
 /// tables, notes and margin texts that stand between them. The runs keep every word's place.
-fn stitch_divided_paragraphs(blocks: Vec<ProvenancedBlock>) -> Vec<ProvenancedBlock> {
+fn stitch_divided_paragraphs(
+    blocks: Vec<ProvenancedBlock>,
+    words: &DocumentWords,
+) -> Vec<ProvenancedBlock> {
     /// A paragraph may go on this many pages later: whole pages of figures can stand between.
     const MAX_PAGES: usize = 2;
     let mut out: Vec<ProvenancedBlock> = Vec::with_capacity(blocks.len());
@@ -5493,7 +5620,7 @@ fn stitch_divided_paragraphs(blocks: Vec<ProvenancedBlock>) -> Vec<ProvenancedBl
                 ..
             } = &mut target.block
             {
-                join_hyphenated_line_with_runs(prev, &mut target.runs, &text, &block.runs);
+                join_hyphenated_line_with_runs(prev, &mut target.runs, &text, &block.runs, words);
                 *inline_citations = extract_inline_citations(prev);
             }
             target.flow = Some(flow);
@@ -5571,6 +5698,7 @@ pub(crate) fn build_provenanced_blocks_cached(
 
     let running = collect_running_lines(&layouts);
     let document_text = document_text(&layouts);
+    let words = DocumentWords::collect(&layouts);
     let mut out = Vec::new();
     let mut refs = ReferenceState::default();
 
@@ -5583,11 +5711,12 @@ pub(crate) fn build_provenanced_blocks_cached(
             &mut refs,
             &running,
             document_text,
+            &words,
             &mut out,
         );
     }
-    flush_reference_list(&mut refs, &mut out);
-    (stitch_divided_paragraphs(out), has_two_col)
+    flush_reference_list(&mut refs, &words, &mut out);
+    (stitch_divided_paragraphs(out, &words), has_two_col)
 }
 
 /// Extract structured scholarly reflow blocks across every page of `doc`,
@@ -5612,6 +5741,7 @@ pub fn build_structured_blocks_for_page(
     }
     let mut out = Vec::new();
     let mut refs = ReferenceState::default();
+    let words = DocumentWords::default();
     build_blocks_for_page_internal(
         doc,
         page_index,
@@ -5619,9 +5749,10 @@ pub fn build_structured_blocks_for_page(
         &mut refs,
         &RunningLines::default(),
         DocumentText::default(),
+        &words,
         &mut out,
     );
-    flush_reference_list(&mut refs, &mut out);
+    flush_reference_list(&mut refs, &words, &mut out);
     out.into_iter().map(|pb| pb.block).collect()
 }
 
@@ -11608,6 +11739,40 @@ mod tests {
             headings(&blocks),
             ["Water levels of village wells in years without rain", "Choice of the wells"]
         );
+    }
+
+    #[test]
+    fn a_hyphen_at_the_end_of_a_line_stays_when_it_belongs_to_the_word() {
+        let mut page = Vec::new();
+        column(&mut page, WIDE, 0.10, 0.014, PLAIN, &[
+            "Open-domain answers and the harvesting of light were shown, and non-linear terms too. The trans-",
+            "lation of open-",
+            "domain text is hard, and so is light-",
+            "harvesting with IL-",
+            "10 or RNA-",
+            "based tests, pre-",
+            "and postoperative care.|",
+        ]);
+        let blocks = build_structured_blocks(&mk_doc(vec![page]));
+        let text = paragraphs(&blocks).join(" ");
+        assert!(
+            text.ends_with(
+                "The translation of open-domain text is hard, and so is light-harvesting with IL-10 or \
+                 RNA-based tests, pre- and postoperative care."
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_german_noun_keeps_no_hyphen_from_the_end_of_a_line() {
+        let mut page = Vec::new();
+        column(&mut page, WIDE, 0.10, 0.014, PLAIN, &[
+            "Jeder Arzt sah die Studien und fragte nach dem Bogen, den die Studien-",
+            "arzt genannte Person hatte.|",
+        ]);
+        let blocks = build_structured_blocks(&mk_doc(vec![page]));
+        assert!(paragraphs(&blocks)[0].contains("die Studienarzt genannte"), "{blocks:?}");
     }
 
     #[test]
