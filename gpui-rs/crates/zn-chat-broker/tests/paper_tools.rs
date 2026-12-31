@@ -2,7 +2,8 @@
 //! In-memory mocks only.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -15,8 +16,32 @@ use zn_chat_broker::{
 
 const PAGES: u32 = 100;
 
-#[derive(Debug)]
-struct Host;
+/// Keeps calls inside the host, so that several are on their way at once.
+#[derive(Debug, Default)]
+struct Hold {
+    /// Whether calls are kept, and how many are.
+    state: Mutex<(bool, usize)>,
+    changed: Condvar,
+}
+
+impl Hold {
+    fn pass(&self) {
+        let mut state = self.state.lock().unwrap();
+        if !state.0 {
+            return;
+        }
+        state.1 += 1;
+        self.changed.notify_all();
+        while state.0 {
+            state = self.changed.wait(state).unwrap();
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Host {
+    hold: Arc<Hold>,
+}
 
 impl HostReadPort for Host {
     fn resolve_resource(&self, _: &ResourceLookup) -> Result<ResolvedResource, HostError> {
@@ -40,6 +65,11 @@ impl HostReadPort for Host {
     }
 
     fn page_picture(&self, _: &ResourceTarget, page: u32) -> Result<String, HostError> {
+        self.hold.pass();
+        // The last pages cannot be drawn.
+        if page > 95 {
+            return Err(HostError::NotFound);
+        }
         Ok(format!("picture-{page}"))
     }
 
@@ -48,6 +78,10 @@ impl HostReadPort for Host {
         _: &ResourceTarget,
         at: &PlaceRequest,
     ) -> Result<SpeechPlace, HostError> {
+        self.hold.pass();
+        if at.section.as_deref() == Some("Missing") {
+            return Err(HostError::NotFound);
+        }
         Ok(SpeechPlace {
             from: match (&at.section, at.from_line) {
                 (Some(section), _) => section.clone(),
@@ -85,6 +119,7 @@ impl LibraryTools for Host {
 }
 
 struct Chat {
+    hold: Arc<Hold>,
     broker: ChatBroker,
     session: SessionHandle,
 }
@@ -95,7 +130,8 @@ impl Chat {
             approval_wait: Duration::from_millis(20),
             ..Default::default()
         };
-        let host = Arc::new(Host);
+        let host = Arc::new(Host::default());
+        let hold = Arc::clone(&host.hold);
         let (broker, authority) = ChatBroker::new(host.clone(), host, config).unwrap();
         let scope = SessionScope {
             library_id: LibraryId::new(1).unwrap(),
@@ -121,7 +157,11 @@ impl Chat {
         broker
             .papers()
             .begin_question(&session.session_id, ReadingVoice::Free);
-        Self { broker, session }
+        Self {
+            hold,
+            broker,
+            session,
+        }
     }
 
     fn ask_again(&self, voice: ReadingVoice) {
@@ -160,7 +200,7 @@ impl Chat {
         };
         assert!(card.alone, "Allow all must not answer it");
         let details = card.details.iter().cloned().collect();
-        let tools: Arc<dyn LibraryTools> = Arc::new(Host);
+        let tools: Arc<dyn LibraryTools> = Arc::new(Host::default());
         queue.answer(&card.id, allow, &tools);
         let until = Instant::now() + Duration::from_secs(10);
         loop {
@@ -173,6 +213,36 @@ impl Chat {
             }
             assert!(Instant::now() < until, "no result");
         }
+    }
+
+    /// Makes the calls at the same moment, and says how many got as far as the host before any
+    /// of them was done there.
+    fn at_once(&self, name: &str, calls: Vec<Value>) -> usize {
+        let count = calls.len();
+        let done = AtomicUsize::new(0);
+        *self.hold.state.lock().unwrap() = (true, 0);
+        std::thread::scope(|scope| {
+            for args in calls {
+                scope.spawn(|| {
+                    self.call(name, args);
+                    done.fetch_add(1, Ordering::SeqCst);
+                });
+            }
+            let until = Instant::now() + Duration::from_secs(10);
+            let inside = loop {
+                let inside = self.hold.state.lock().unwrap().1;
+                if inside + done.load(Ordering::SeqCst) == count {
+                    break inside;
+                }
+                if Instant::now() > until {
+                    break usize::MAX;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            self.hold.state.lock().unwrap().0 = false;
+            self.hold.changed.notify_all();
+            inside
+        })
     }
 
     fn waiting(&self) -> usize {
@@ -336,4 +406,61 @@ fn a_model_chosen_for_pictures_looks_and_the_chat_gets_its_words() {
     let content = chat.call("look_at_pages", pages(1, 2));
     assert_eq!(content.last().unwrap()["text"], "It cannot see.");
     assert!(chat.broker.papers().looked(session).is_empty(), "nothing was seen");
+}
+
+fn five_from(first: u32) -> Value {
+    json!({ "key": "ATT00001", "first": first, "last": first + 4 })
+}
+
+#[test]
+fn calls_made_at_once_count_each_others_pages() {
+    let chat = Chat::new();
+    // Thirty pages in six calls: fifteen go out, the rest asks.
+    let calls = (0..6).map(|i| five_from(1 + 5 * i)).collect();
+    assert_eq!(chat.at_once("look_at_pages", calls), 3);
+    assert_eq!(chat.waiting(), 3);
+
+    // The same once a whole paper is allowed: at sixty it asks again.
+    let chat = Chat::new();
+    chat.text("look_at_pages", json!({ "key": "ATT00001", "first": 1, "last": 90 }));
+    chat.answer(true);
+    let calls = (1..15).map(|i| json!({ "key": "ATT00001", "first": 1 + 5 * i, "last": 90 })).collect();
+    assert_eq!(chat.at_once("look_at_pages", calls), 11);
+    assert_eq!(chat.waiting(), 3);
+}
+
+#[test]
+fn pages_that_could_not_be_drawn_are_not_counted() {
+    let chat = Chat::new();
+    for _ in 0..3 {
+        chat.text("look_at_pages", five_from(96));
+    }
+    let content = chat.call("look_at_pages", json!({ "key": "ATT00001", "first": 1, "last": 15 }));
+    assert_eq!(pictures(&content).len(), 5);
+    assert_eq!(chat.waiting(), 0);
+}
+
+#[test]
+fn one_more_page_is_asked_about_as_one_page() {
+    let chat = Chat::new();
+    for first in [1, 6, 11] {
+        chat.text("look_at_pages", json!({ "key": "ATT00001", "first": first, "last": 15 }));
+    }
+    chat.text("look_at_pages", json!({ "key": "ATT00001", "first": 16, "last": 16 }));
+    let waiting = chat.broker.changes().waiting(&chat.session.session_id);
+    assert_eq!(waiting[0].title, "Look at 1 page as pictures?");
+}
+
+#[test]
+fn two_calls_at_once_start_one_reading() {
+    let chat = Chat::new();
+    let call = json!({ "key": "ATT00001" });
+    assert_eq!(chat.at_once("read_aloud", vec![call.clone(), call.clone()]), 1);
+    assert_eq!(chat.broker.papers().take_readings(&chat.session.session_id).len(), 1);
+
+    // A part that is not there leaves the message its one reading.
+    chat.ask_again(ReadingVoice::Free);
+    chat.text("read_aloud", json!({ "key": "ATT00001", "section": "Missing" }));
+    chat.text("read_aloud", call);
+    assert_eq!(chat.broker.papers().take_readings(&chat.session.session_id).len(), 1);
 }

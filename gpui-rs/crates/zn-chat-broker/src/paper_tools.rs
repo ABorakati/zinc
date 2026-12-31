@@ -53,6 +53,8 @@ pub struct Looked {
     pub total: u32,
     /// Every page shown, one shown twice counted twice.
     pub pages: Vec<u32>,
+    /// Pages whose pictures are being made. They count as shown until that fails.
+    coming: u32,
     /// Ranges the user allowed, each up to a number of pages shown.
     allowed: Vec<(u32, u32, u32)>,
     refused: Vec<(u32, u32)>,
@@ -60,6 +62,8 @@ pub struct Looked {
 
 #[derive(Debug, Default)]
 struct Question {
+    /// Which question of the conversation this is, so that late work does not count for another.
+    number: u64,
     read_aloud: bool,
     looked: BTreeMap<String, Looked>,
 }
@@ -129,7 +133,10 @@ impl PaperSessions {
     /// The user sent a message: what may be done for one question starts afresh.
     pub fn begin_question(&self, session: &SessionId, voice: ReadingVoice) {
         self.with(session, |s| {
-            s.question = Question::default();
+            s.question = Question {
+                number: s.question.number + 1,
+                ..Question::default()
+            };
             s.answering = true;
             s.voice = voice;
             s.readings.clear();
@@ -200,8 +207,15 @@ enum Gate {
     Refused,
 }
 
+impl Looked {
+    /// Pages shown, and on their way.
+    fn shown(&self) -> u32 {
+        self.pages.len() as u32 + self.coming
+    }
+}
+
 fn gate(looked: &Looked, first: u32, last: u32, batch: u32) -> Gate {
-    let shown = looked.pages.len() as u32;
+    let shown = looked.shown();
     let after = shown + batch;
     let within = |a: u32, b: u32| first >= a && first + batch - 1 <= b;
     if looked
@@ -277,6 +291,13 @@ fn paper_keys(target: &ResourceTarget) -> (String, String) {
     (attachment, item)
 }
 
+fn pages_text(n: u32) -> String {
+    match n {
+        1 => "1 page".to_owned(),
+        n => format!("{n} pages"),
+    }
+}
+
 fn thousands(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::new();
@@ -320,7 +341,8 @@ impl Looking {
             None => pictures,
         };
         let (attachment, item) = paper_keys(target);
-        let (decision, shown) = self.papers.with(&self.session, |s| {
+        // Decided and set aside under one lock: several calls can arrive at the same moment.
+        let (decision, shown, number) = self.papers.with(&self.session, |s| {
             let looked = s
                 .question
                 .looked
@@ -329,30 +351,38 @@ impl Looking {
                     title: String::new(),
                     total,
                     pages: Vec::new(),
+                    coming: 0,
                     allowed: Vec::new(),
                     refused: Vec::new(),
                 });
             looked.total = looked.total.max(total);
-            (gate(looked, first, last, batch), looked.pages.len() as u32)
+            let (decision, shown) = (gate(looked, first, last, batch), looked.shown());
+            if decision == Gate::Show {
+                looked.coming += batch;
+            }
+            (decision, shown, s.question.number)
         });
-        let count = Count {
+        let held = Held {
             papers: Arc::clone(&self.papers),
             session: self.session.clone(),
+            question: number,
             attachment: attachment.clone(),
-            pages: (first..first + batch).collect(),
+            pages: match decision {
+                Gate::Show => (first..first + batch).collect(),
+                _ => BTreeSet::new(),
+            },
         };
         match decision {
             Gate::Show => {
                 let title = self.title(&item);
                 if by.is_none() {
-                    return count.after(title, pictures);
+                    return held.after(title, pictures);
                 }
                 // Another model takes longer than one call may.
                 let id = self.changes.start(
                     &self.session,
                     Box::new(move || {
-                        count
-                            .after(title, pictures)
+                        held.after(title, pictures)
                             .unwrap_or_else(|e| text_result(&e.to_string(), true))
                     }),
                 )?;
@@ -369,14 +399,16 @@ impl Looking {
                 let again = shown + batch > ASK_AGAIN_AT_PAGES;
                 let tokens = u64::from(range) * TOKENS_PER_PAGE;
                 let mut details = vec![("Paper".to_owned(), title.clone())];
-                let pages = if total > 0 {
-                    format!("{first}\u{2013}{last} of {total}")
-                } else {
-                    format!("{first}\u{2013}{last}")
+                let mut pages = match first == last {
+                    true => first.to_string(),
+                    false => format!("{first}\u{2013}{last}"),
                 };
+                if total > 0 {
+                    pages.push_str(&format!(" of {total}"));
+                }
                 details.push(("Pages".to_owned(), pages));
                 if shown > 0 {
-                    details.push(("Looked at so far".to_owned(), format!("{shown} pages")));
+                    details.push(("Looked at so far".to_owned(), pages_text(shown)));
                 }
                 let whose = match &by {
                     Some(name) => {
@@ -410,32 +442,32 @@ impl Looking {
                         format!("Zinc asks again after {ASK_AGAIN_AT_PAGES} pages."),
                     ));
                 }
-                let question = if again {
-                    format!("Look at {range} more pages as pictures?")
-                } else {
-                    format!("Look at {range} pages as pictures?")
+                let more = match (again, range) {
+                    (false, _) => pages_text(range),
+                    (true, 1) => "1 more page".to_owned(),
+                    (true, _) => format!("{range} more pages"),
                 };
-                let papers = Arc::clone(&self.papers);
-                let session = self.session.clone();
-                let key = attachment.clone();
+                let question = format!("Look at {more} as pictures?");
                 let asked_title = title.clone();
                 let id = self.changes.ask(
                     &self.session,
                     question,
                     details,
                     Box::new(move |allow| {
-                        papers.with(&session, |s| {
-                            if let Some(looked) = s.question.looked.get_mut(&key) {
+                        let mut held = held;
+                        held.papers.with(&held.session, |s| {
+                            if let Some(looked) = s.question.looked.get_mut(&held.attachment) {
                                 if allow {
                                     looked.allowed.push((first, last, ceiling));
+                                    looked.coming += batch;
                                 } else {
                                     looked.refused.push((first, last));
                                 }
                             }
                         });
                         if allow {
-                            count
-                                .after(asked_title, pictures)
+                            held.pages = (first..first + batch).collect();
+                            held.after(asked_title, pictures)
                                 .unwrap_or_else(|e| text_result(&e.to_string(), true))
                         } else {
                             refusal(shown)
@@ -457,27 +489,34 @@ impl Looking {
     ) -> Result<Value, BrokerError> {
         let (voice, ready) = self.papers.with(&self.session, |s| {
             let ready = if !s.answering {
-                Err("Zinc reads aloud only while you answer a message of the user.")
+                Err("Zinc reads aloud only while you answer a message of the user.".to_owned())
             } else if s.question.read_aloud {
-                Err("Zinc already started reading for this message. Do not start it again.")
+                Err("Zinc already started reading for this message. Do not start it again."
+                    .to_owned())
+            } else if let ReadingVoice::Missing(why) = &s.voice {
+                Err(why.clone())
             } else {
-                Ok(s.allowed_voice.clone())
+                // Taken under the same lock: two calls can arrive at the same moment.
+                s.question.read_aloud = true;
+                Ok((s.allowed_voice.clone(), s.question.number))
             };
             (s.voice.clone(), ready)
         });
-        let allowed = match ready {
-            Ok(allowed) => allowed,
-            Err(why) => return Ok(text_result(why, true)),
+        let (allowed, number) = match ready {
+            Ok(ready) => ready,
+            Err(why) => return Ok(text_result(&why, true)),
         };
-        if let ReadingVoice::Missing(why) = &voice {
-            return Ok(text_result(why, true));
-        }
         let place = match self.read_port.speech_place(target, at) {
             Ok(place) => place,
-            Err(e) => return Ok(text_result(&host_message(&e), true)),
+            Err(e) => {
+                self.papers.with(&self.session, |s| {
+                    if s.question.number == number {
+                        s.question.read_aloud = false;
+                    }
+                });
+                return Ok(text_result(&host_message(&e), true));
+            }
         };
-        self.papers
-            .with(&self.session, |s| s.question.read_aloud = true);
         let (attachment_key, item_key) = paper_keys(target);
         let title = self.title(&item_key);
         let said = format!(
@@ -575,9 +614,11 @@ impl Looking {
                     })),
                 }
             }
+            // Pages of which none could be drawn were not shown.
+            let failed = !content.iter().any(|c| c["type"] == "image");
             Ok(json!({
                 "content": content,
-                "isError": false,
+                "isError": failed,
                 "_meta": untrusted_meta(library.get()),
             }))
         })
@@ -588,30 +629,53 @@ impl Looking {
     }
 }
 
-/// Counts pages as shown when their pictures are made.
-struct Count {
+/// Pages set aside for pictures that are being made: counted as shown once they are, and given
+/// back if that never happens.
+struct Held {
     papers: Arc<PaperSessions>,
     session: SessionId,
+    question: u64,
     attachment: String,
+    /// Empty while nothing is set aside.
     pages: BTreeSet<u32>,
 }
 
-impl Count {
-    fn after(self, title: String, pictures: Pictures) -> Result<Value, BrokerError> {
+impl Held {
+    fn after(mut self, title: String, pictures: Pictures) -> Result<Value, BrokerError> {
         let result = pictures()?;
         if !result["isError"].as_bool().unwrap_or(false) {
-            let mut state = self.papers.lock();
-            state.version += 1;
-            if let Some(looked) = state
-                .sessions
-                .get_mut(&self.session)
-                .and_then(|s| s.question.looked.get_mut(&self.attachment))
-            {
-                looked.title = title;
-                looked.pages.extend(self.pages);
-            }
+            self.release(Some(title));
         }
         Ok(result)
+    }
+
+    /// Ends the reservation; `shown` is the title of the paper when the pages were shown.
+    fn release(&mut self, shown: Option<String>) {
+        let pages = std::mem::take(&mut self.pages);
+        if pages.is_empty() {
+            return;
+        }
+        let mut state = self.papers.lock();
+        let Some(looked) = state
+            .sessions
+            .get_mut(&self.session)
+            .filter(|s| s.question.number == self.question)
+            .and_then(|s| s.question.looked.get_mut(&self.attachment))
+        else {
+            return;
+        };
+        looked.coming = looked.coming.saturating_sub(pages.len() as u32);
+        if let Some(title) = shown {
+            looked.title = title;
+            looked.pages.extend(pages);
+            state.version += 1;
+        }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.release(None);
     }
 }
 
@@ -649,7 +713,10 @@ fn described(mut result: Value, name: &str, describe: &Describer) -> Value {
 fn refusal(shown: u32) -> Value {
     let have = match shown {
         0 => "Answer from the text, or say what you could not see.".to_owned(),
-        n => format!("Answer from the {n} pages you saw and the text, and say what you left out."),
+        n => format!(
+            "Answer from the {} you saw and the text, and say what you left out.",
+            pages_text(n)
+        ),
     };
     text_result(
         &format!("The user did not allow more pages as pictures. {have}"),
@@ -702,6 +769,7 @@ mod tests {
             title: String::new(),
             total: 200,
             pages: (1..=shown).collect(),
+            coming: 0,
             allowed: Vec::new(),
             refused: Vec::new(),
         }
