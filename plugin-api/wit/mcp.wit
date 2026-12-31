@@ -1,9 +1,9 @@
 package zinc:plugin@0.1.0;
 
-/// Tools a plugin offers to AI agents through Zinc's MCP server (`http://127.0.0.1:<port>/mcp`, the HTTP endpoint of the running app).
+/// Tools a plugin offers to AI agents: to AI apps connected to Zinc's MCP server, and to the assistant in Zinc's own AI Chat.
 ///
 /// A plugin declares tools in two ways, and may use both:
-///   - statically, in the manifest under `mcp.tools` (name, description, input schema, annotations). Settings > Plugins can show them
+///   - statically, in the manifest under `mcp.tools` (name, description, input schema, annotations). Settings > AI can show them
 ///     before the plugin runs and before the user turns the switch on, and they are served from the moment the plugin is running,
 ///     without waiting for `startup` to register them;
 ///   - at run time, with `register-tool` below, for tools that depend on state (one tool per configured source, say).
@@ -11,13 +11,17 @@ package zinc:plugin@0.1.0;
 ///
 /// Consent has two parts. The manifest must declare the permission `mcp.expose` (`register-tool` and the other calls here return
 /// `error::permission-denied("mcp.expose")` without it, and a manifest `mcp.tools` without it is invalid under the manifest schema), and the user must
-/// turn on the switch for this plugin in Settings > Plugins (off by default). With the switch off the calls here succeed, so a plugin
-/// cannot tell, but no agent sees any tool. A plugin that is not running (stopped, disabled, failed, not yet activated) offers nothing.
+/// turn on a switch for this plugin in Settings > AI (off by default): one for AI Chat, one for other AI apps. With the switches off
+/// the calls here succeed, so a plugin cannot tell, but no agent sees any tool. A plugin that is not running (stopped, disabled, failed, not yet activated) offers nothing.
 ///
 /// An agent sees the tool as `<plugin-short-name>__<name>` with the description prefixed by the plugin's name. Zinc validates the
 /// agent's arguments against `input-schema` and then calls `mcp-handler.on-mcp-call` with the tool's own `name`. The call is queued
 /// behind the plugin's other calls, has the normal per-call time limit, and runs with the plugin's own permissions: a tool that reads
 /// the library needs `library.read`, as anywhere else. A returned `error` becomes an MCP tool error (`isError`), not a protocol error.
+///
+/// In AI Chat, Zinc asks the user before every call and shows all arguments, whatever the annotations say. A call with more than 8 KB of
+/// arguments is refused. The result reaches the assistant as text marked as data, at most 32000 characters. The call does not run if the
+/// plugin stopped, was updated or registered the tool anew while the question was open.
 ///
 /// Registrations are dropped when the plugin stops, is disabled, or the plugin host restarts (the plugin registers again in
 /// `lifecycle.startup`, as with `extend`).
@@ -25,7 +29,7 @@ interface mcp {
   use types.{json, error};
 
   /// Hints for the agent. They map one to one to the MCP tool annotations. Zinc does not enforce them: a tool that says
-  /// `read-only` is still held to the plugin's permissions, but the agent's client may skip its confirmation prompt for it.
+  /// `read-only` is still held to the plugin's permissions, but the agent's client may skip its confirmation prompt for it. Zinc's own AI Chat never does.
   record tool-annotations {
     /// The tool changes nothing (no library change, no file written, no setting changed).
     read-only: bool,

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 use crate::plugin_grants::{save_grants_file, GrantMap, GrantRecord};
 use crate::plugin_secrets;
-use crate::PluginHostRuntime;
+use crate::{PluginHostRuntime, ToolAudience};
 
 fn temp_root(tag: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
@@ -231,6 +231,18 @@ fn uninstall_deletes_the_package_data_prefs_and_secrets() {
         .get_plugin("permissions@zinc.test")
         .expect("plugin")
         .plugin_dir;
+    let audiences = [ToolAudience::Chat, ToolAudience::OtherApps];
+    for to in audiences {
+        assert!(!runtime.offers_tools("permissions@zinc.test", to), "off at first");
+        runtime
+            .set_offers_tools("permissions@zinc.test", to, true)
+            .expect("switch");
+    }
+    // An update keeps the switches.
+    runtime
+        .install_plugin_with_approval(&source, Some(&["library.read".to_string()]))
+        .expect("install again");
+    assert!(audiences.iter().all(|to| runtime.offers_tools("permissions@zinc.test", *to)));
 
     // The plugin keeps data, preferences and secrets in the app's own folders.
     let data = plugins.join("data").join("permissions@zinc.test");
@@ -269,6 +281,17 @@ fn uninstall_deletes_the_package_data_prefs_and_secrets() {
         !saved.contains("permissions@zinc.test"),
         "grants.json no longer lists it"
     );
+    for file in ["chat-tools.json", "mcp-exposure.json"] {
+        let saved = std::fs::read_to_string(plugins.join(file)).expect(file);
+        assert!(!saved.contains("permissions@zinc.test"), "{file} no longer lists it");
+    }
+    // Installed again, it starts with both switches off, also when a file still names it.
+    std::fs::write(plugins.join("chat-tools.json"), r#"{"permissions@zinc.test":true}"#).unwrap();
+    let mut runtime = host(&plugins, &cache, &state);
+    runtime
+        .install_plugin_with_approval(&source, Some(&["library.read".to_string()]))
+        .expect("install");
+    assert!(audiences.iter().all(|to| !runtime.offers_tools("permissions@zinc.test", *to)));
 
     let _ = std::fs::remove_dir_all(&root);
 }

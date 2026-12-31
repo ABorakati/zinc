@@ -179,6 +179,16 @@ Zinc's tools change nothing until you allow it. To stop the assistant from askin
 
 In a chat limited to some papers, changes are suggested as edits that you **Approve** or **Reject**. If a paper changed in the meantime, Zinc offers **Review again** instead of overwriting your edit.
 
+### Tools from plugins
+
+[Plugins](plugins.md#tools-for-ai-agents) can bring tools for assistants. The chat gets the tools of a plugin only when you turn on **Settings > AI > Tools from plugins > Offer in AI Chat** for it, and only in a chat about your whole library in which **Allow suggested edits** is on. Start a new chat after you turn it on.
+
+Before **every** use Zinc shows **Run a plugin tool?** with the name and id of the plugin, the tool, and everything that is sent to it. **Run once** runs it this one time. **Allow all** never includes a plugin's tool, and what the plugin says about its own tool, such as that it only reads, does not skip the question.
+
+Zinc cannot check what a plugin does with what it gets. The plugin has the permissions you gave it when you installed it. Its answer goes to your assistant as text, at most 32,000 characters.
+
+If you turn the switch off, or the plugin is updated or restarted while the question waits, the tool does not run.
+
 ### What approval does not cover
 
 The question above is asked for Zinc's own tools in the chat. The assistant is also a program on your computer, with your user permissions. If it can run commands or use other tools, it can reach your library in other ways. Zinc asks you in two of them:

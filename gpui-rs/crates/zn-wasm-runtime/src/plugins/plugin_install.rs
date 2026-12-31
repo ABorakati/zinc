@@ -394,8 +394,8 @@ impl PluginHostRuntime {
         if self.prefs_dir.is_none() {
             self.prefs_dir = Some(plugins_dir.join("prefs"));
         }
-        if self.mcp_exposure_file.is_none() {
-            self.mcp_exposure_file = Some(plugins_dir.join("mcp-exposure.json"));
+        if self.tool_offers_dir.is_none() {
+            self.tool_offers_dir = Some(plugins_dir.clone());
         }
         if let Ok(mut st) = self.shared_imports.lock() {
             if st.data_root.is_none() {
@@ -437,7 +437,6 @@ impl PluginHostRuntime {
             let prev_manifest = self.plugins.get(&id).map(|r| r.manifest.clone());
             let prev_grant_record = self.grant_records.get(&id).cloned();
             let prev_intent = self.plugins.get(&id).map(|r| r.requested_enabled);
-            let prev_mcp_exposed = self.plugins.get(&id).is_some_and(|r| r.mcp_exposed);
             let prev_version = self.plugins.get(&id).map(|r| r.summary.version.clone());
 
             let replace_reason = install_reason(prev_version.as_deref(), &manifest.version);
@@ -445,6 +444,8 @@ impl PluginHostRuntime {
                 // The old version stops with `shutdown` (and `uninstall` when it is replaced).
                 self.set_next_stop_reason(&id, replace_reason);
                 let _ = self.stop_plugin(&id);
+            } else {
+                self.forget_tool_offers(&id);
             }
 
             // Clear stale AOT cache on install/upgrade so new .wasm binaries recompile cleanly.
@@ -500,8 +501,6 @@ impl PluginHostRuntime {
             saved_enabled.insert(id.clone(), intent);
             let mut saved_grants = GrantMap::new();
             saved_grants.insert(id.clone(), decision.record.clone());
-            let mut saved_mcp_exposure = HashMap::new();
-            saved_mcp_exposure.insert(id.clone(), prev_mcp_exposed);
 
             let installed_manifest = dest_dir.join("manifest.json");
             let record = load_plugin_record(
@@ -512,7 +511,6 @@ impl PluginHostRuntime {
                 false,
                 &saved_enabled,
                 &saved_grants,
-                &saved_mcp_exposure,
             )
             .map(|mut loaded| {
                 loaded.summary.enabled = enabled;
@@ -545,7 +543,6 @@ impl PluginHostRuntime {
 
             self.persist_enabled_state();
             self.persist_grants();
-            self.persist_mcp_exposure();
 
             if should_start {
                 // `install` runs before `startup`, with `addon-install` / `addon-upgrade` /
@@ -642,6 +639,8 @@ impl PluginHostRuntime {
             st.runtime_contributions.retain(|c| c.plugin_id != id);
         }
 
+        self.forget_tool_offers(id);
+
         // Delete package files ONLY if the plugin directory lives strictly inside `self.plugins_dir`.
         if let Some(root_dir) = &self.plugins_dir {
             if root_dir.exists() && plugin_dir.exists() {
@@ -694,7 +693,6 @@ impl PluginHostRuntime {
 
         self.persist_enabled_state();
         self.persist_grants();
-        self.persist_mcp_exposure();
 
         Ok(plugin_name)
     }

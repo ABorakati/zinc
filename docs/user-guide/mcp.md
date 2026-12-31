@@ -111,7 +111,9 @@ Item keys are 8-character strings. Results are paged with `limit` and `offset`. 
 
 ### Tools from plugins
 
-A plugin can bring tools for AI agents, but Zinc does not offer them yet. It needs your consent for each plugin first, and Settings has no switch for that so far. Until then, agents and [AI Chat](ai-chat.md) get only the tools listed above, whatever plugins you install.
+A plugin can bring tools for AI agents. They are off until you turn on **Settings > AI > Tools from plugins > Offer to other AI apps** for that plugin. Then the AI apps you connected can use them with the permissions you gave the plugin, and **Zinc does not ask you before a use**. A tool is called `plugin__tool`, for example `mcp-tools__count_tagged`. Turning the switch off counts at once; to see newly offered tools, an app may need a restart.
+
+[AI Chat](ai-chat.md#tools-from-plugins) has its own switch for each plugin, and asks you before every use.
 
 ### Worked examples
 

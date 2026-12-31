@@ -2,7 +2,8 @@
 //!
 //! The chat asks Zinc's local server the way an outside assistant does, so it has the same library
 //! tools, and slow ones stay off the library's writer lane. The server may also offer tools of
-//! plugins; [`KnownTools`] keeps those out. The broker calls these from its own threads, never
+//! plugins to other AI apps; [`KnownTools`] keeps those out. The chat has its own switch and way
+//! for them ([`HostTools`]). The broker calls these from its own threads, never
 //! from the UI thread.
 
 use std::collections::HashMap;
@@ -13,6 +14,8 @@ use serde_json::{Value, json};
 use zn_chat_broker::{HostError, LibraryTools, WAIT_TOOL};
 use zn_engine_ctl::{DEFAULT_API_PORT, DEFAULT_CONNECTOR_PORT, configured_api_port};
 use zn_mcp::mcp::tools::{BUILTIN_TOOL_NAMES, builtin_tool_defs};
+
+use crate::chat_plugin_tools::HostTools;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const LIST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -203,6 +206,8 @@ pub(crate) struct KnownTools {
     tools: Arc<dyn LibraryTools>,
     /// Name and title.
     titles: Mutex<HashMap<String, String>>,
+    /// Plugin tools the user offers to the chat. They never come from the server.
+    pub(crate) plugins: Arc<HostTools>,
 }
 
 impl KnownTools {
@@ -210,6 +215,7 @@ impl KnownTools {
         Self {
             tools,
             titles: Mutex::new(HashMap::new()),
+            plugins: Arc::default(),
         }
     }
 
@@ -220,12 +226,15 @@ impl KnownTools {
     /// Whether `name` is a tool the chat was offered.
     pub(crate) fn contains(&self, name: &str) -> bool {
         let titles = self.titles();
-        titles.contains_key(name) || (name == WAIT_TOOL && !titles.is_empty())
+        titles.contains_key(name)
+            || (name == WAIT_TOOL && !titles.is_empty())
+            || self.plugins.label(name).is_some()
     }
 
     /// The tool's title, if it has one.
     pub(crate) fn title(&self, name: &str) -> Option<String> {
-        self.titles().get(name).filter(|t| !t.is_empty()).cloned()
+        let title = self.titles().get(name).filter(|t| !t.is_empty()).cloned();
+        title.or_else(|| self.plugins.label(name))
     }
 }
 

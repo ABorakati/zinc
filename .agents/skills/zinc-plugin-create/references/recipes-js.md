@@ -225,7 +225,7 @@ import { definePlugin, defineTool, registerTools, fail, fill, ext } from "<zinc>
 import library from "zinc:plugin/library@0.1.0";
 import mcp from "zinc:plugin/mcp@0.1.0";        // only for tools registered at run time
 
-// Declared in manifest.json too ("mcp": { "tools": [...] }, snake_case keys, schemas as objects): Settings > Plugins counts it before the plugin runs.
+// Declared in manifest.json too ("mcp": { "tools": [...] }, snake_case keys, schemas as objects): Settings > AI lists it before the plugin runs.
 const countTagged = defineTool(
 	{
 		name: "count_tagged",                       // agents see "<plugin>__count_tagged"

@@ -141,6 +141,7 @@ pub use zn_ui_theme::tokens::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use zn_wasm_runtime::PluginInstallPlan;
+pub use zn_wasm_runtime::ToolAudience;
 
 pub use zn_db::db::{
     collections::Collection,

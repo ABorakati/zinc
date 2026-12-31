@@ -549,6 +549,15 @@ pub struct WitMcpToolDef {
     pub annotations: PluginMcpToolAnnotations,
 }
 
+/// Whom the user offers the tools of a plugin to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolAudience {
+    /// Zinc's own chat, which asks the user before every use.
+    Chat,
+    /// AI apps the user connected to Zinc. Nobody asks.
+    OtherApps,
+}
+
 impl WitMcpToolDef {
     /// Returns the agent-visible prefixed tool name `<plugin-short-name>__<name>` matching `mcp.wit`.
     pub fn prefixed_name(&self) -> String {

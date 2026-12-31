@@ -121,12 +121,12 @@ pub use plugin_ui::{
     PluginReaderHookEvent, PluginUiAction, PluginUiNode, PluginUiTree, WitContentUpdate,
     WitMcpToolDef, WitPatchOp, WitPatchSet, WitRenderResult, WitUiEvent, WitUiTree, WitViewContext,
     WitViewMeta, MAX_MCP_SCHEMA_BYTES, MAX_MCP_TOOLS_PER_PLUGIN, MAX_UI_TREE_DEPTH,
-    MAX_UI_TREE_NODES, WIT_READER_EVENT_KINDS, WIT_UI_EVENT_KINDS, WIT_UI_NODE_KINDS,
+    MAX_UI_TREE_NODES, ToolAudience, WIT_READER_EVENT_KINDS, WIT_UI_EVENT_KINDS, WIT_UI_NODE_KINDS,
     WIT_UI_SURFACES,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use plugins::{
-    install_reason, EventOutcome, ImportInterceptor, ImportTraceEntry, PluginEventReport,
+    install_reason, EventOutcome, ImportInterceptor, ImportTraceEntry, OfferedTool, PluginEventReport,
     PluginInstallPlan, APP_SHUTDOWN_DEADLINE_MS, EVENT_CALL_DEADLINE_MS,
     LIFECYCLE_CALL_DEADLINE_MS, UI_CALL_DEADLINE_MS,
 };

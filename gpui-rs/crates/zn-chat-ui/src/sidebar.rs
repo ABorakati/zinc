@@ -4067,7 +4067,6 @@ impl ChatSidebarView {
         let theme = cx.theme();
         let colors = theme.colors.clone();
         let max_text = self.sidebar_limits.max_display_text_bytes;
-        let max_val = self.sidebar_limits.max_proposal_body_bytes.min(4096);
         let width_f32: f32 = self.sidebar_width.into();
         let chars_per_line = if width_f32 < 310. {
             30
@@ -4094,7 +4093,14 @@ impl ChatSidebarView {
         let change_id = change.id.clone();
         let title = sanitize_display_text(&change.title, max_text, false);
         let destructive = change.destructive;
+        let plugin = change.plugin;
         let already_answered = self.pending_change_answers.get(&change.id).copied();
+        // All that a plugin gets is shown: the broker keeps it short enough.
+        let max_val = if plugin {
+            usize::MAX
+        } else {
+            self.sidebar_limits.max_proposal_body_bytes.min(4096)
+        };
 
         let mut details_col = div()
             .id(SharedString::from(format!(
@@ -4103,7 +4109,7 @@ impl ChatSidebarView {
             )))
             .w_full()
             .min_w_0()
-            .max_h(px(160.))
+            .max_h(px(if plugin { 260. } else { 160. }))
             .track_scroll(&self.change_details_scroll)
             .overflow_y_scroll()
             .pr(px(10.))
@@ -4234,7 +4240,11 @@ impl ChatSidebarView {
                 .child(div().debug_selector(|| "change-allow".into()).child(
                     Button::new(
                         SharedString::from(format!("change-allow-{}", change.id)),
-                        zn_ui_theme::tr(zn_i18n::MsgId::CommonAllow),
+                        zn_ui_theme::tr(if plugin {
+                            zn_i18n::MsgId::ChatPluginRunOnce
+                        } else {
+                            zn_i18n::MsgId::CommonAllow
+                        }),
                     )
                     .variant(if destructive {
                         ButtonVariant::Danger
@@ -4332,6 +4342,15 @@ impl ChatSidebarView {
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(colors.danger)
                                 .child(zn_ui_theme::tr(zn_i18n::MsgId::ChatDestructiveActionWarning)),
+                        )
+                    })
+                    .when(plugin, |el| {
+                        el.child(
+                            div()
+                                .flex_none()
+                                .text_size(theme.text_size(TextSize::Xs))
+                                .text_color(colors.fg_muted)
+                                .child(zn_ui_theme::tr(zn_i18n::MsgId::ChatPluginWarning)),
                         )
                     })
                     .when(!change.details.is_empty(), |el| {

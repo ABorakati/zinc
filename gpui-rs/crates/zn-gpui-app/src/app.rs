@@ -1577,6 +1577,7 @@ impl ZincApp {
                         if let Some(ctrl) = this.chat_controller.as_ref() {
                             let st = state.read(cx);
                             ctrl.set_attachments_base_dir(st.attachments_base_dir.as_deref());
+                            ctrl.set_plugin_host(st.plugin_host());
                             ctrl.set_local_server(st.local_server_access(), st.services_starting());
                         }
                         let items = state.update(cx, |st, _| st.take_pending_chat_items());
@@ -6928,6 +6929,7 @@ impl ZincApp {
         );
         let st = self.state.read(cx);
         ctrl.set_helper_model(st.ai_chat.helper_model.clone());
+        ctrl.set_plugin_host(st.plugin_host());
         ctrl.set_local_server(st.local_server_access(), st.services_starting());
         let bridge = ctrl.research_bridge();
         self.state.update(cx, |st, _| {

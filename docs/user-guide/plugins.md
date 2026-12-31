@@ -27,7 +27,7 @@ Installing a newer version of an already-installed plugin updates it in place wh
 Both **Settings > Plugins** and the **Plugin Manager** modal list every installed plugin with its name, version badge, verification/install status, description, and declared permissions. Each plugin card provides:
 
 - **Enable / disable toggle**: turning a plugin off stops and unloads it immediately (freeing its memory and removing any UI contributions) and keeps it off across restarts. Turning it back on reloads it without restarting Zinc.
-- **Two-step Uninstall**: click **Uninstall**, then click **Confirm Uninstall** (or **Cancel** to keep it). Confirming stops the plugin and cleanly removes its installed files, preferences, permission grants, cached artifacts, and plugin data directory. Your library database and attachments are never touched.
+- **Two-step Uninstall**: click **Uninstall**, then click **Confirm Uninstall** (or **Cancel** to keep it). Confirming stops the plugin and cleanly removes its installed files, preferences, permission grants, tool switches, cached artifacts, and plugin data directory. Your library database and attachments are never touched.
 
 A plugin that defines its own settings pane appears in Settings with its controls.
 
@@ -45,14 +45,19 @@ A plugin can only perform actions its granted permissions allow. Registering men
 | `library.files.read` | Medium | Read attachment files. |
 | `library.files.write` | High | Rename attachment files, and change a title that is only the name of the file (files Zinc leaves alone, such as those in Zotero's own folder, keep their names). |
 | `reader.ui` | Low | Add buttons and menu entries to the PDF reader. |
-| `mcp.expose` | Medium | Offer tools to AI agents (not in use yet, see below). |
+| `mcp.expose` | Medium | Offer tools to AI agents, once you turn on a switch for it (see below). |
 | web addresses | Shown by name | Connect to the listed hosts, and only those. |
 
 Every host call from a WebAssembly component is checked by the embedded Wasmtime runtime (`zn-wasm-runtime`). If a plugin crashes or traps, it is isolated inside its Wasmtime store and cannot corrupt the library or bring down Zinc.
 
 ## Tools for AI agents
 
-A plugin can bring tools for AI agents and ask for the `mcp.expose` permission. Zinc does not offer these tools yet: that needs a switch for each plugin, which Settings does not have so far. The permission alone gives agents and [AI Chat](ai-chat.md) nothing. See [Tools from plugins](mcp.md#tools-from-plugins).
+A plugin can bring tools for AI agents and ask for the `mcp.expose` permission. The permission alone gives nobody anything. You choose who may use the tools in **Settings > AI > Tools from plugins**, with two switches for each plugin. Both are off at first:
+
+- **Offer in AI Chat**: the assistant in [AI Chat](ai-chat.md#tools-from-plugins) can ask to use them. Zinc asks you before every use.
+- **Offer to other AI apps**: AI apps you [connected to Zinc](mcp.md#tools-from-plugins) can use them. Zinc does not ask you.
+
+Uninstalling a plugin removes its switches. If you install it again, they are off.
 
 ## Prompts for AI Chat
 

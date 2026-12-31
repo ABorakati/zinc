@@ -396,6 +396,7 @@ fn pending_change_details_still_scroll_by_themselves(cx: &mut TestAppContext) {
             .collect(),
         destructive: false,
         alone: false,
+        plugin: false,
     }];
     cx.update(ely_core::init_for_tests);
     let (handle, view) = open_sidebar(
@@ -2055,6 +2056,7 @@ fn turn_timer_ticks_keeps_start_and_stops_when_turn_ends(cx: &mut TestAppContext
             details: vec![("Tags".into(), "ai".into())],
             destructive: false,
             alone: false,
+            plugin: false,
         }];
         view.update(cx, |v, cx| v.apply_snapshot(s_wait, window, cx).unwrap());
         let _ = window.draw(cx);
@@ -2104,7 +2106,8 @@ fn changing(rev: u64, ids: &[&str]) -> ChatSidebarSnapshot {
             title: format!("Change {id}"),
             details: vec![("Tags".into(), "alpha".into())],
             destructive: id.starts_with("destroy"),
-            alone: false,
+            alone: id.starts_with("plugin"),
+            plugin: id.starts_with("plugin"),
         })
         .collect();
     snapshot
@@ -2150,6 +2153,17 @@ fn pending_changes_approval_events_and_destructive_guard(cx: &mut TestAppContext
     assert!(cx.debug_bounds("change-allow-all").is_none());
     assert_eq!(view.update(cx, |v, cx| v.answer_all_changes_allow(cx)), 0);
     assert!(answered(cx, &view).is_empty());
+
+    // A plugin's tool is answered alone, wherever it is in the list.
+    for (rev, ids) in [(4, ["p1", "plugin"]), (5, ["plugin", "p1"])] {
+        apply(cx, &view, changing(rev, &ids));
+        arm(cx);
+        assert!(cx.debug_bounds("change-allow-all").is_none());
+        assert_eq!(view.update(cx, |v, cx| v.answer_all_changes_allow(cx)), 0);
+        assert!(answered(cx, &view).is_empty());
+        press(cx, "change-allow");
+        assert_eq!(answered(cx, &view), [(ids[0].into(), true)]);
+    }
 }
 
 #[gpui::test]

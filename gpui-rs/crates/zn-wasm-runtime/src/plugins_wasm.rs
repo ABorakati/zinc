@@ -15,7 +15,7 @@ use zn_plugin_sup::{
 
 use crate::host_bridge::PluginHostContext;
 use crate::plugin_ui::{
-    PluginMcpToolDef, PluginReaderHookEvent, PluginUiAction, PluginUiTree, WitMcpToolDef, WitUiTree,
+    PluginMcpToolDef, PluginReaderHookEvent, PluginUiAction, PluginUiTree, ToolAudience, WitMcpToolDef, WitUiTree,
 };
 use crate::sandbox::{ComponentImportError, WasmArtifactKind, WasmSandboxEngine};
 use crate::web_extractor::{
@@ -347,12 +347,16 @@ impl PluginHostRuntime {
         Vec::new()
     }
 
-    pub fn is_mcp_exposed(&self, _id: &str) -> bool {
+    pub fn offers_tools(&self, _id: &str, _to: ToolAudience) -> bool {
         false
     }
 
-    pub fn set_mcp_exposed(&mut self, id: &str, _exposed: bool) -> Result<bool> {
+    pub fn set_offers_tools(&mut self, id: &str, _to: ToolAudience, _on: bool) -> Result<()> {
         bail!("unknown plugin id: {id}")
+    }
+
+    pub fn tool_names(&self, _id: &str) -> Vec<String> {
+        Vec::new()
     }
 
     pub fn register_mcp_tool(
@@ -369,33 +373,6 @@ impl PluginHostRuntime {
 
     pub fn list_mcp_tools(&self) -> Vec<PluginMcpToolDef> {
         Vec::new()
-    }
-
-    pub fn list_wit_mcp_tools(&self, _require_exposure_switch: bool) -> Vec<WitMcpToolDef> {
-        Vec::new()
-    }
-
-    pub fn list_exposed_mcp_tools(&self) -> Vec<(String, WitMcpToolDef)> {
-        Vec::new()
-    }
-
-    pub fn invoke_exposed_mcp_tool(
-        &mut self,
-        prefixed_name: &str,
-        _args: Value,
-    ) -> Result<Value, String> {
-        Err(format!(
-            "not-found: exposed MCP tool '{prefixed_name}' not found"
-        ))
-    }
-
-    pub fn invoke_mcp_tool(
-        &mut self,
-        plugin_id: &str,
-        _tool_name: &str,
-        _args: Value,
-    ) -> Result<Value, String> {
-        Err(format!("not-found: unknown plugin id '{plugin_id}'"))
     }
 
     pub fn register_web_extractor_handler(

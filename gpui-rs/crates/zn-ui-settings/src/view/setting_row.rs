@@ -241,6 +241,15 @@ impl SettingsView {
                 crate::read_aloud_section::render_row(&self.read_aloud, meta, last, theme, cx)
             }
             id if id.starts_with("about.") => self.about.render_row(meta, last, theme, state, cx),
+            "ai.plugin_tools" => crate::plugin_tools_section::render_row(
+                &snap.plugins,
+                snap.ai_chat_enabled,
+                snap.other_ai_apps,
+                &state,
+                meta,
+                last,
+                theme,
+            ),
             "ai.search_by_meaning" => self.render_search_by_meaning(meta, snap, theme),
             id if id.starts_with("appearance.") => {
                 self.render_appearance_setting_row(meta, last, snap, theme, state, cx)

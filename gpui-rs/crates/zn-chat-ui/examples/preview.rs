@@ -682,6 +682,7 @@ fn sample_snapshot(state: &str) -> (ChatSidebarSnapshot, bool, bool) {
                         ],
                         destructive: false,
                         alone: false,
+                        plugin: false,
                     },
                     PendingChangeView {
                         id: "chg-2".into(),
@@ -696,6 +697,7 @@ fn sample_snapshot(state: &str) -> (ChatSidebarSnapshot, bool, bool) {
                         ],
                         destructive: false,
                         alone: false,
+                        plugin: false,
                     },
                 ],
                 ..base
@@ -741,6 +743,7 @@ fn sample_snapshot(state: &str) -> (ChatSidebarSnapshot, bool, bool) {
                         ],
                         destructive: true,
                         alone: false,
+                        plugin: false,
                     },
                     PendingChangeView {
                         id: "chg-d2".into(),
@@ -748,6 +751,7 @@ fn sample_snapshot(state: &str) -> (ChatSidebarSnapshot, bool, bool) {
                         details: vec![("Tags".into(), "final".into())],
                         destructive: false,
                         alone: false,
+                        plugin: false,
                     },
                 ],
                 ..base

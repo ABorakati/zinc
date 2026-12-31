@@ -10,19 +10,22 @@ for a plugin that does only this is `plugin-mcp` (`plugin-library` plus mcp); th
   64 characters in all, unique among plugins and never the name of a library tool (a clash gets `_2`).
 - Description `[<plugin name>] <your description>`.
 - The input schema you wrote, annotations `readOnlyHint`, `destructiveHint`, `idempotentHint` (and `openWorldHint: false`), and your output schema if any.
-- Only on the HTTP endpoint of the running app (`http://127.0.0.1:<port>/mcp`), never over stdio.
+- Over MCP, for AI apps the user connected, and in Zinc's own AI Chat. Each has its own switch (below).
+
+In AI Chat, Zinc writes the annotations itself and asks the user before every call, whatever yours say. The question shows every argument, so a call with more than 8 KB of arguments is refused. Keep arguments short and readable: item keys and tags, not whole documents. The answer reaches the assistant as text marked as data, at most 32,000 characters. `ui.confirm`, `ui.prompt` and `ui.popup-menu` answer "dismissed" while a tool runs.
 
 ## Consent (both are required)
 
 1. The manifest permission `mcp.expose` (medium risk). The mcp calls return `permission-denied("mcp.expose")` without it, and the app's bridge never lists a plugin whose grant lacks it
    (the user can revoke it).
-2. The user's switch for the plugin in Settings > Plugins ("Offer <plugin>'s tools to AI agents"), **off by default**, stored as `shell.wasmPluginMcp` in ui-state.json.
+2. The user's switches for the plugin in Settings > AI > Tools from plugins, both **off by default** and removed with the plugin: "Offer in AI Chat" (`chat-tools.json` in the plugins folder) and
+   "Offer to other AI apps" (`mcp-exposure.json`). One does not imply the other.
 
 A plugin that is not `running` (stopped, disabled, failed, not yet activated) offers nothing. With the switch off the plugin's calls still succeed.
 
 ## Declaring tools
 
-Statically, in manifest.json (`mcp.tools`; Settings > Plugins counts them before the plugin runs; they are served as soon as the plugin runs):
+Statically, in manifest.json (`mcp.tools`; Settings > AI lists them before the plugin runs; they are served as soon as the plugin runs):
 
 ```json
 "permissions": { "capabilities": ["library.read", "mcp.expose"] },
@@ -53,8 +56,8 @@ Rust (`plugin-api/sdk/rust`): cargo feature `mcp` (world `plugin-mcp`; with exte
 
 ## In the app
 
-`gpui-ui/src/wasmplugins/mcp/`: `handler.ts` (the `where: "zinc"` handler of `zinc:plugin/mcp`, added in `collectZincHandlers`), `tools.ts` (checks, manifest reader, run-time registry),
-`provider.ts` (`createToolProvider`, `installMcpBridge(sup)`: sets core's provider, clears registrations on stop/restart), `exposure.ts` (the switch). Core's side: `core/src/mcp/plugin-tools.ts`, `core/MCP.md`.
+`gpui-rs/crates/zn-wasm-runtime/src/plugins/plugin_tools.rs` holds the switches, lists what is offered (`offered_tools`) and runs a tool without the host's lock (`call_tool_off_lock`), after checking once more that it is offered and unchanged.
+`zn-chat-broker/src/plugin_tools.rs` asks the user in AI Chat and marks the answer. The MCP server gets the tools through `PluginMcpBridge` (`zn-ui-state/src/backend.rs`).
 
 ## Limits and notes
 

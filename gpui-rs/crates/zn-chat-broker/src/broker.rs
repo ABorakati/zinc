@@ -27,6 +27,7 @@ use crate::library_tools::{
     self, ChangeQueue, DEFAULT_APPROVAL_WAIT, LibraryTools, WAIT_TOOL, text_result,
 };
 use crate::paper_tools::{self, Looking, PAGES_PER_CALL, PaperSessions, Pictures};
+use crate::plugin_tools::{self, Asked, PluginTools};
 use crate::policy::{
     ParsedProposalCall, ParsedReadCall, ReadTool, ToolId, list_tools_for_scope,
     parse_proposal_call, parse_read_call, parse_tool_name,
@@ -61,6 +62,8 @@ pub struct BrokerConfig {
     pub forbidden_secrets: Vec<String>,
     /// Zinc's own tools, for sessions about the whole library.
     pub library_tools: Option<Arc<dyn LibraryTools>>,
+    /// Tools of plugins, for sessions about the whole library that may make changes.
+    pub plugin_tools: Option<Arc<dyn PluginTools>>,
     /// How long one tool call waits for the user's answer.
     pub approval_wait: Duration,
 }
@@ -73,6 +76,7 @@ impl Default for BrokerConfig {
             max_request_bytes: 512 * 1024,
             forbidden_secrets: Vec::new(),
             library_tools: None,
+            plugin_tools: None,
             approval_wait: DEFAULT_APPROVAL_WAIT,
         }
     }
@@ -1085,6 +1089,12 @@ impl ChatBroker {
                     self.verify_still_active(&session_id, now_ms)?;
                     return Ok(result);
                 }
+                if let Some(result) =
+                    self.call_plugin_tool(&session_id, &scope, name, &args, &forbidden_secrets)?
+                {
+                    self.verify_still_active(&session_id, now_ms)?;
+                    return Ok(result);
+                }
                 let tool_id = parse_tool_name(name)?;
                 match tool_id {
                     ToolId::Read(tool) => {
@@ -1162,9 +1172,49 @@ impl ChatBroker {
                 .cloned(),
         );
         if asks || asks_itself {
+            if let Some(plugins) = self.config.plugin_tools.as_ref().filter(|_| asks) {
+                tools.extend(plugin_tools::definitions(plugins.as_ref()));
+            }
             tools.push(library_tools::wait_tool_def());
         }
         tools
+    }
+
+    /// Asks the user and runs a tool of a plugin, or `None` when `name` is not one of them.
+    fn call_plugin_tool(
+        &self,
+        session_id: &SessionId,
+        scope: &SessionScope,
+        name: &str,
+        args: &Value,
+        forbidden_secrets: &[String],
+    ) -> Result<Option<Value>, BrokerError> {
+        let Some(plugins) = self
+            .config
+            .plugin_tools
+            .as_ref()
+            .filter(|_| scope.library_access == LibraryAccess::AskBeforeChanges)
+        else {
+            return Ok(None);
+        };
+        let library = scope.library_id.get();
+        let asked = plugin_tools::ask(
+            plugins.as_ref(),
+            &self.changes,
+            session_id,
+            library,
+            name,
+            args,
+            forbidden_secrets,
+        )?;
+        match asked {
+            None => Ok(None),
+            Some(Asked::Refused(answer)) => Ok(Some(answer)),
+            Some(Asked::Waits(id)) => self
+                .changes
+                .result(session_id, &id, self.config.approval_wait)
+                .map(Some),
+        }
     }
 
     fn fetch_library_defs(&self) -> Option<Arc<Vec<Value>>> {

@@ -13,7 +13,7 @@
 	"permission_reasons": {
 		"library.read": "Count items by tag for the tools you offer to AI agents.",
 		"library.write": "Add a tag to an item when an AI agent asks.",
-		"mcp.expose": "Offer two tools to AI agents connected to Zinc's MCP server. Off until you switch it on in Settings > Plugins."
+		"mcp.expose": "Offer two tools to AI agents. Off until you switch it on in Settings > AI."
 	},
 	"mcp": {
 		"tools": [

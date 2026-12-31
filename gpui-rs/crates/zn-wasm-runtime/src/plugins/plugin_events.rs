@@ -1337,7 +1337,16 @@ impl PluginHostRuntime {
         host: &Arc<Mutex<Self>>,
         call: &crate::host_extend::PluginCall,
     ) -> Result<Value, String> {
-        let (component, engine) = {
+        Self::call_off_lock_if(host, call, |_| Ok(()))
+    }
+
+    /// The same, if `allowed` still says so once it is the turn of this call.
+    pub(super) fn call_off_lock_if(
+        host: &Arc<Mutex<Self>>,
+        call: &crate::host_extend::PluginCall,
+        allowed: impl Fn(&SharedImportState) -> Result<(), String>,
+    ) -> Result<Value, String> {
+        let (component, engine, shared) = {
             let runtime = host.lock().map_err(|_| "the plugin host is gone".to_owned())?;
             if call.func == "on-column-values" {
                 runtime
@@ -1354,7 +1363,7 @@ impl PluginHostRuntime {
                 .get()
                 .and_then(|s| s.as_ref().ok())
                 .map(|s| s.engine().clone());
-            (component, engine)
+            (component, engine, Arc::clone(&runtime.shared_imports))
         };
         let result = {
             let give_up = std::time::Instant::now() + std::time::Duration::from_millis(CALL_WAIT_MS);
@@ -1371,6 +1380,7 @@ impl PluginHostRuntime {
             if Arc::strong_count(&component) == 1 {
                 return Err("the plugin is not running".to_owned());
             }
+            allowed(&*shared.lock().map_err(|_| "the plugin host is gone".to_owned())?)?;
             if !guard.handle.has_export(call.interface, call.func) {
                 return Err(format!("the plugin has no {}.{}", call.interface, call.func));
             }
@@ -1391,6 +1401,12 @@ impl PluginHostRuntime {
             | WireResult::Err(WireError::Reentrant { message, .. }) => message,
             WireResult::Err(WireError::Timeout { ms, phase }) => {
                 format!("It did not finish within {ms} ms ({phase}).")
+            }
+            WireResult::Err(WireError::Wit { payload }) => {
+                return Err(match &payload["val"] {
+                    Value::String(message) => message.clone(),
+                    _ => payload.to_string(),
+                });
             }
             WireResult::Err(err) => return Err(format!("{err:?}")),
         };
@@ -2040,7 +2056,6 @@ mod tests {
             default_prefs: BTreeMap::new(),
             user_prefs: BTreeMap::new(),
             grants: Grants::default(),
-            mcp_exposed: false,
             ui_trees: BTreeMap::new(),
             wit_ui_trees: BTreeMap::new(),
             ui_instances: BTreeMap::new(),

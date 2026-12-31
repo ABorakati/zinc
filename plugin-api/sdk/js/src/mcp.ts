@@ -8,7 +8,7 @@
 //   export const { lifecycle, mcpHandler } = definePlugin({ tools: [countTagged] });
 //
 // `definePlugin({ tools })` implements `mcp-handler.on-mcp-call` (looks the tool up by name, parses the arguments, runs the handler, writes the
-// result as JSON). Tools are offered to agents either statically (copy `mcpManifest(tools)` into manifest.json: Settings > Plugins can then
+// result as JSON). Tools are offered to agents either statically (copy `mcpManifest(tools)` into manifest.json: Settings > AI can then
 // show them before the plugin runs) or at run time (`registerTools(mcp, tools)` in `startup`, with `import mcp from "zinc:plugin/mcp@0.1.0"`;
 // the interface is passed in so a plugin that does not use it does not import it). Both need `mcp.expose` in the manifest.
 import { fail } from "./plugin";

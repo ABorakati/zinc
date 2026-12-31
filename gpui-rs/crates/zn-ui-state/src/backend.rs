@@ -61,6 +61,7 @@ use zn_search::{
         types::MatchMode,
     },
 };
+#[cfg(not(target_arch = "wasm32"))]
 use zn_services::connector_server::{FnPluginMcpBridge, PluginMcpBridge, PluginMcpToolSpec};
 use zn_services::{
     ConflictResolution, OAuthCallbackHandle, OAuthCallbackPayload, ServiceEvent, ServicesManager,
@@ -73,8 +74,11 @@ use zn_ui_theme::tokens::{
     FontChoice, ItemHeaderStyle, JournalColorStyle, SectionHeaderStyle, ThemeAppearance, ThemeMode,
     ThemeTokens, TitleFontChoice, default_custom_journal,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use zn_wasm_runtime::OfferedTool;
 use zn_wasm_runtime::{
-    ContributionKind, PluginHostContext, PluginHostRuntime, PluginUiTree, TranslatorCatalog,
+    ContributionKind, PluginHostContext, PluginHostRuntime, PluginUiTree, ToolAudience,
+    TranslatorCatalog,
 };
 
 use crate::collection_style::{
@@ -1026,6 +1030,7 @@ fn readable_child_attachment(children: &[ChildSummary]) -> Option<&ChildSummary>
         .map(|(_, c)| c)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn make_plugin_mcp_bridge(host: Arc<Mutex<PluginHostRuntime>>) -> Arc<dyn PluginMcpBridge> {
     let list_host = Arc::clone(&host);
     let call_host = host;
@@ -1034,18 +1039,14 @@ fn make_plugin_mcp_bridge(host: Arc<Mutex<PluginHostRuntime>>) -> Arc<dyn Plugin
             let Ok(ph) = list_host.lock() else {
                 return Vec::new();
             };
-            ph.list_exposed_mcp_tools()
+            ph.offered_tools(ToolAudience::OtherApps)
                 .into_iter()
-                .map(|(exposed_name, def)| {
-                    let plugin_name = ph
-                        .get_plugin(&def.plugin_id)
-                        .map(|s| s.name)
-                        .unwrap_or_else(|| def.plugin_id.clone());
+                .map(|OfferedTool { name, plugin_name, def, .. }| {
                     PluginMcpToolSpec {
                         plugin_id: def.plugin_id,
                         plugin_name,
                         tool_name: def.name,
-                        exposed_name: Some(exposed_name),
+                        exposed_name: Some(name),
                         description: def.description,
                         input_schema: def.input_schema,
                         output_schema: def.output_schema,
@@ -1057,10 +1058,14 @@ fn make_plugin_mcp_bridge(host: Arc<Mutex<PluginHostRuntime>>) -> Arc<dyn Plugin
                 .collect()
         },
         move |plugin_id, tool_name, args| {
-            let mut ph = call_host
+            let tool = call_host
                 .lock()
-                .map_err(|_| "plugin host mutex poisoned".to_owned())?;
-            ph.invoke_mcp_tool(plugin_id, tool_name, args)
+                .map_err(|_| "plugin host mutex poisoned".to_owned())?
+                .offered_tools(ToolAudience::OtherApps)
+                .into_iter()
+                .find(|tool| tool.def.plugin_id == plugin_id && tool.def.name == tool_name)
+                .ok_or_else(|| format!("No plugin offers the tool '{tool_name}' now."))?;
+            PluginHostRuntime::call_tool_off_lock(&call_host, ToolAudience::OtherApps, &tool, &args)
         },
     ))
 }
@@ -1540,6 +1545,7 @@ impl AppState {
                 // File types that plugins open in the reader (DjVu, ...), kept current from now on.
                 ph.publish_document_formats();
                 let ph_arc = Arc::new(Mutex::new(ph));
+                #[cfg(not(target_arch = "wasm32"))]
                 svcs.set_plugin_mcp_bridge(Some(make_plugin_mcp_bridge(Arc::clone(&ph_arc))));
                 #[cfg(not(target_arch = "wasm32"))]
                 svcs.set_page_resolver(Some(Arc::new(
@@ -2109,6 +2115,12 @@ impl AppState {
         self.reload_changed_library(cx);
         self.load_selected_detail_sync();
         cx.notify();
+    }
+
+    /// The plugins, for work on another thread. It is another one once Zinc has started them.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn plugin_host(&self) -> &Arc<Mutex<PluginHostRuntime>> {
+        &self.plugin_host
     }
 
     /// Whether Zinc still starts its local server and the plugins.
@@ -5397,6 +5409,9 @@ impl AppState {
             .list_plugins()
             .into_iter()
             .map(|p| InstalledPluginInfo {
+                tools: ph.tool_names(&p.id),
+                tools_in_chat: ph.offers_tools(&p.id, ToolAudience::Chat),
+                tools_for_apps: ph.offers_tools(&p.id, ToolAudience::OtherApps),
                 id: p.id,
                 name: p.name,
                 version: p.version,
@@ -5517,6 +5532,17 @@ impl AppState {
         self.run_plugin_ui_action_async(plugin_id, action_id, payload, cx);
         #[cfg(target_arch = "wasm32")]
         let _ = (plugin_id, action_id, payload, cx);
+    }
+
+    /// The browser edition runs no plugins.
+    #[cfg(target_arch = "wasm32")]
+    pub fn set_plugin_tools_offered(
+        &mut self,
+        _plugin_id: &str,
+        _to: ToolAudience,
+        _on: bool,
+        _cx: &mut Context<Self>,
+    ) {
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -11812,8 +11838,7 @@ mod tests {
                 enabled: true,
                 description: String::new(),
                 permissions: Vec::new(),
-                aot_cached: false,
-                pending_approval: Vec::new(),
+                ..InstalledPluginInfo::default()
             });
             let json = r#"{
                 "schemaVersion": 1,

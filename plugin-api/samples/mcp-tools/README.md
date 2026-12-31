@@ -1,6 +1,6 @@
 # mcp-tools (JavaScript / QuickJS)
 
-Gives AI agents two tools through Zinc's MCP server (the HTTP endpoint of the running app).
+Gives AI agents two tools, through Zinc's MCP server and in AI Chat.
 
 | Tool (as an agent sees it) | Kind | Declared | What it does |
 |---|---|---|---|
@@ -12,6 +12,6 @@ Gives AI agents two tools through Zinc's MCP server (the HTTP endpoint of the ru
 | `mcp.register-tool` | `lifecycle.startup`, through `registerTools(mcp, [...])` of the SDK |
 | `mcp-handler.on-mcp-call` | `definePlugin({ tools })` writes it: it looks the tool up by name and runs the handler |
 
-Permissions: `library.read`, `library.write`, `mcp.expose`. Nothing is offered until the user turns on the plugin's switch in Settings > Plugins
-(off by default). World: `plugin-mcp`. Build: `bun plugin-api/sdk/js/scripts/build.ts plugin-api/samples/mcp-tools`.
+Permissions: `library.read`, `library.write`, `mcp.expose`. Nothing is offered until the user turns on one of the plugin's switches in
+Settings > AI > Tools from plugins (off by default). World: `plugin-mcp`. Build: `bun plugin-api/sdk/js/scripts/build.ts plugin-api/samples/mcp-tools`.
 Guide: [`mcp.md`](../../../docs/developer-guide/wasm-plugins/mcp.md).

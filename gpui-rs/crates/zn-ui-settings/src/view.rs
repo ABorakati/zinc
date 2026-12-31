@@ -3320,6 +3320,7 @@ impl SettingsView {
                     _ if searching => None,
                     SectionId::General => Some(tr(MsgId::SettingsMovedSemanticToAi)),
                     SectionId::Integrations => Some(tr(MsgId::SettingsMovedAiChatToAi)),
+                    SectionId::Plugins => Some(tr(MsgId::SettingsMovedPluginTools)),
                     _ => None,
                 };
                 if let Some(text) = moved {
@@ -3361,7 +3362,7 @@ impl SettingsView {
         wrapper
     }
 
-    /// One line on a page that settings have left, with a link to the AI page.
+    /// One line about settings that are on the AI page, with a link to it.
     fn render_ai_page_link(
         &self,
         text: SharedString,

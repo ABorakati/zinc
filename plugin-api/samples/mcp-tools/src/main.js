@@ -1,7 +1,7 @@
 // MCP Tools: gives AI agents two tools through Zinc's MCP server. QuickJS guest; the SDK is bundled in by plugin-api/sdk/js/scripts/build.ts.
-//   mcp-tools__count_tagged  read-only. Declared in manifest.json (static), so Settings > Plugins shows it before the plugin runs.
+//   mcp-tools__count_tagged  read-only. Declared in manifest.json (static), so Settings > AI shows it before the plugin runs.
 //   mcp-tools__add_tag       adds a tag to one item. Registered at run time in `startup` (`mcp.register-tool`). Not destructive.
-// Agents only see them when the user turns on "Offer MCP Tools's tools to AI agents" in Settings > Plugins (the manifest asks for `mcp.expose`).
+// Agents only see them when the user offers them in Settings > AI > Tools from plugins (the manifest asks for `mcp.expose`).
 import { definePlugin, defineTool, fail, fill, ext, registerTools } from "../../../sdk/js/src/index.ts";
 import library from "zinc:plugin/library@0.1.0";
 import mcp from "zinc:plugin/mcp@0.1.0";

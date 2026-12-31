@@ -33,7 +33,7 @@ use zn_engine_ctl::integrations::{
 use zn_engine_ctl::{DEFAULT_CONNECTOR_PORT, DEFAULT_WORD_PROCESSOR_PORT};
 use zn_engine_ctl::zotero_compat::{ZoteroPortState, load_zotero_compat_settings};
 use zn_ui_settings::SettingsView;
-use zn_ui_state::{ActiveTab, AppState, WebExtractorsStatus};
+use zn_ui_state::{ActiveTab, AppState, ToolAudience, WebExtractorsStatus};
 use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 use zn_ui_theme::ThemeMode;
 use zn_updater::updater::{UpdateManifest, display_version, is_newer, validate_manifest_shape};
@@ -761,7 +761,7 @@ fn updates_and_about_sections_switch_render_and_search_cleanly(cx: &mut TestAppC
 #[gpui::test]
 fn the_pages_that_ai_settings_left_link_to_the_ai_page(cx: &mut TestAppContext) {
     let mut rig = open_settings_rig(cx, "ai-page-links", "general", |_| {});
-    for page in ["general", "integrations"] {
+    for page in ["general", "integrations", "plugins"] {
         rig.switch_section(page);
         for moved in ["settings-search-by-meaning", "settings-ai-chat-enabled"] {
             assert!(rig.cx.debug_bounds(moved).is_none(), "{moved} on {page}");
@@ -795,6 +795,55 @@ fn the_pages_that_ai_settings_left_link_to_the_ai_page(cx: &mut TestAppContext) 
             }
         });
         assert_eq!(now, on, "{switch}");
+    }
+}
+
+#[gpui::test]
+fn each_plugin_has_a_switch_for_the_chat_and_one_for_other_apps(cx: &mut TestAppContext) {
+    const ID: &str = "counter@zinc.test";
+    let mut rig = open_settings_rig(cx, "ai-plugin-tools", "ai", |_| {});
+    let package = rig.fixture.dir.join("counter");
+    fs::create_dir_all(&package).expect("folder");
+    let manifest = json!({
+        "manifest_version": 1, "id": ID, "name": "Counter", "version": "0.1.0",
+        "zinc": { "api_version": "0.1" },
+        "main": { "wasm": "plugin.wasm", "world": "plugin-mcp" },
+        "permissions": { "capabilities": ["mcp.expose"] },
+        "mcp": { "tools": [{ "name": "count", "description": "Counts." }] }
+    });
+    fs::write(package.join("manifest.json"), manifest.to_string()).expect("manifest");
+    fs::write(package.join("plugin.wasm"), b"\0asm\x01\0\0\0").expect("module");
+    rig.state.update(rig.cx, |st, cx| {
+        st.approve_plugin_install(&package, &["mcp.expose".into()], cx)
+            .expect("install");
+    });
+    let chat: &'static str = "settings-plugin-tools-chat-counter@zinc.test";
+    let apps: &'static str = "settings-plugin-tools-apps-counter@zinc.test";
+    rig.cx.simulate_resize(size(px(480.), px(2400.)));
+    for _ in 0..200 {
+        rig.cx.run_until_parked();
+        if rig.cx.debug_bounds(chat).is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let offered = |rig: &mut SettingsRig| {
+        rig.cx.read(|cx| {
+            let state = rig.state.read(cx);
+            let shown = state.plugins.plugins.iter().find(|p| p.id == ID).expect("plugin");
+            let host = state.plugin_host().lock().expect("host");
+            let saved = [ToolAudience::Chat, ToolAudience::OtherApps].map(|to| host.offers_tools(ID, to));
+            assert_eq!([shown.tools_in_chat, shown.tools_for_apps], saved);
+            saved
+        })
+    };
+    assert_eq!(offered(&mut rig), [false, false], "off at first");
+    for (switch, now) in [(chat, [true, false]), (apps, [true, true]), (chat, [false, true])] {
+        let bounds = rig.cx.debug_bounds(switch).expect(switch);
+        assert!(bounds.right() <= px(480.0), "{switch} is cut off: {bounds:?}");
+        rig.cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        rig.cx.run_until_parked();
+        assert_eq!(offered(&mut rig), now, "{switch}");
     }
 }
 

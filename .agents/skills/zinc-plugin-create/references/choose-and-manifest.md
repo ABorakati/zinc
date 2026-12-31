@@ -48,7 +48,7 @@ No permission needed: registering menus, columns, sections, panes, shortcuts, to
 | annotations | `annotations.read`, `annotations.write` |
 | note editor | `note-editor.read` / `.write` / `.control` / `.ui` |
 | other plugins, app prefs | `plugins.read`, `prefs.app-read` |
-| tools for AI agents (MCP) | `mcp.expose` (medium); the tools' own needs (`library.read`, `library.write`, ...) come on top. Agents see nothing until the user also turns on the plugin's switch in Settings > Plugins |
+| tools for AI agents (MCP) | `mcp.expose` (medium); the tools' own needs (`library.read`, `library.write`, ...) come on top. Agents see nothing until the user also turns on the plugin's switch in Settings > AI > Tools from plugins |
 | web hosts | `permissions.net.hosts`, not an id |
 
 Not wired yet, so the call answers `unavailable` (or an empty value when the function cannot fail): the clipboard, reader state and control, `net.send-streamed` / `download`, cookie jars and retries, saved-search scopes and changes, locators and prefixes in `cite.format`, and `util` / `data-utils` helpers. Do not build a feature on these.

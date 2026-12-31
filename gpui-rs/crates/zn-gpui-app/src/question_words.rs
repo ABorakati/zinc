@@ -1,5 +1,5 @@
 //! The words of a question Zinc asks before the assistant does something: a change of the
-//! library, many pages as pictures, an online voice. In the user's language; names and values
+//! library, many pages as pictures, an online voice, a plugin's tool. In the user's language; names and values
 //! stay as they are.
 
 use zn_chat_broker::{Phrase, SpeechFrom};
@@ -206,6 +206,12 @@ pub fn say(phrase: &Phrase) -> String {
             SpeechFrom::Paragraph(name) => with(MsgId::AskPlaceParagraph, "name", name),
         },
         Phrase::ProviderCharges => fixed(MsgId::AskProviderCharges),
+        Phrase::RunPluginTool => fixed(MsgId::ChatPluginQuestion),
+        Phrase::Plugin => fixed(MsgId::ChatPluginName),
+        Phrase::PluginTool => fixed(MsgId::ChatPluginTool),
+        Phrase::SentArgument(name) => with(MsgId::ChatPluginSentArg, "name", name),
+        Phrase::Sent => fixed(MsgId::ChatPluginSent),
+        Phrase::SentNothing => fixed(MsgId::ChatPluginSentNothing),
     }
 }
 

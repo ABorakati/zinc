@@ -47,6 +47,8 @@ pub struct WaitingChange {
     pub destructive: bool,
     /// Its own answer is wanted: "Allow all" leaves it out.
     pub alone: bool,
+    /// It runs a tool of a plugin, once.
+    pub plugin: bool,
 }
 
 /// What an answered question does.
@@ -58,6 +60,7 @@ enum Action {
     Zinc {
         run: Option<Box<dyn FnOnce(bool) -> Value + Send>>,
         refused: Value,
+        plugin: bool,
     },
 }
 
@@ -130,8 +133,25 @@ impl ChangeQueue {
         let action = Action::Zinc {
             run: Some(run),
             refused,
+            plugin: false,
         };
         self.push(session, title, details, false, action)
+    }
+
+    /// Like [`Self::ask`], for one use of a plugin's tool.
+    pub(crate) fn ask_for_plugin(
+        &self,
+        session: &SessionId,
+        details: Vec<(Phrase, Phrase)>,
+        run: Box<dyn FnOnce(bool) -> Value + Send>,
+        refused: Value,
+    ) -> Result<String, BrokerError> {
+        let action = Action::Zinc {
+            run: Some(run),
+            refused,
+            plugin: true,
+        };
+        self.push(session, Phrase::RunPluginTool, details, false, action)
     }
 
     fn push(
@@ -166,6 +186,7 @@ impl ChangeQueue {
                     details,
                     destructive,
                     alone: matches!(action, Action::Zinc { .. }),
+                    plugin: matches!(action, Action::Zinc { plugin: true, .. }),
                 },
                 action,
                 state: State::Waiting,
@@ -257,6 +278,7 @@ impl ChangeQueue {
             Action::Zinc {
                 run: None,
                 refused: Value::Null,
+                plugin: false,
             },
         )?;
         let number = id_number(&id).expect("just made");
@@ -315,7 +337,7 @@ impl ChangeQueue {
                     self.answered.notify_all();
                     return;
                 }
-                Action::Zinc { run, refused } => {
+                Action::Zinc { run, refused, .. } => {
                     let Some(run) = run.take() else { return };
                     if !allow {
                         // Only notes the answer, so it runs here.

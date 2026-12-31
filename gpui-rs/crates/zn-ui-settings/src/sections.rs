@@ -1467,6 +1467,17 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         ],
     },
     SettingMeta {
+        id: "ai.plugin_tools",
+        section: SectionId::Ai,
+        group: Some("Tools from plugins"),
+        label: "Tools from plugins",
+        description: Some("Some plugins bring tools for assistants. Choose who may use them. A chat or app that is already open may need a new start to see a change."),
+        keywords: &[
+            "plugin", "plugins", "tools", "mcp", "ai chat", "assistant", "agent", "claude", "offer",
+            "allow",
+        ],
+    },
+    SettingMeta {
         id: "ai.search_by_meaning",
         section: SectionId::Ai,
         group: Some("Search by meaning (semantic search)"),
@@ -2126,6 +2137,7 @@ pub fn localized_group_label(group: &'static str) -> gpui::SharedString {
         "AI Chat" => tr(MsgId::SettingsGrpAiChat),
         "Other AI apps" => tr(MsgId::SettingsGrpOtherAiApps),
         "Command line" => tr(MsgId::SettingsGrpCommandLine),
+        "Tools from plugins" => tr(MsgId::SetRowAiPluginToolsLbl),
         "Search by meaning (semantic search)" => tr(MsgId::SetRowGeneralGraphicsEmbeddingsGpuLbl),
         "Adding items" => tr(MsgId::SettingsGrpAddingItems),
         "Attachments" => tr(MsgId::ColAttachments),
@@ -2324,6 +2336,7 @@ pub fn localized_setting_label(meta: &SettingMeta) -> gpui::SharedString {
         "integrations.mcp" => tr(MsgId::SetRowIntegrationsMcpLbl),
         "integrations.terminal_command" => tr(MsgId::SetRowIntegrationsTerminalCommandLbl),
         "integrations.ai_skill" => tr(MsgId::SetRowIntegrationsAiSkillLbl),
+        "ai.plugin_tools" => tr(MsgId::SetRowAiPluginToolsLbl),
         "ai.search_by_meaning" => tr(MsgId::SetRowGeneralGraphicsEmbeddingsGpuLbl),
         "shortcuts.reference" => tr(MsgId::SetRowShortcutsReferenceLbl),
         "updates.version" => tr(MsgId::SetRowUpdatesVersionLbl),
@@ -2508,6 +2521,7 @@ pub fn localized_setting_description(meta: &SettingMeta) -> Option<gpui::SharedS
         "integrations.mcp" => Some(tr(MsgId::SetRowIntegrationsMcpDesc)),
         "integrations.terminal_command" => Some(tr(MsgId::SetRowIntegrationsTerminalCommandDesc)),
         "integrations.ai_skill" => Some(tr(MsgId::SetRowIntegrationsAiSkillDesc)),
+        "ai.plugin_tools" => Some(tr(MsgId::SetRowAiPluginToolsDesc)),
         "ai.search_by_meaning" => Some(tr(MsgId::SetRowAiSearchByMeaningDesc)),
         "shortcuts.reference" => Some(tr(MsgId::SetRowShortcutsReferenceDesc)),
         "updates.version" => Some(tr(MsgId::SetRowUpdatesVersionDesc)),
@@ -2737,6 +2751,7 @@ mod tests {
                 "integrations.ai_chat",
                 "integrations.mcp",
                 "integrations.ai_skill",
+                "ai.plugin_tools",
                 "ai.search_by_meaning",
             ]
         );
@@ -2749,6 +2764,7 @@ mod tests {
             ("mcp", "integrations.mcp"),
             ("claude", "integrations.mcp"),
             ("skill", "integrations.ai_skill"),
+            ("plugin", "ai.plugin_tools"),
         ] {
             let found = ids(SectionId::Ai, query);
             assert!(found.contains(&id), "{query}: {found:?}");

@@ -135,7 +135,7 @@ While Zinc asks the user whether an assistant, a program or a new plugin may do 
 
 ## Exposing tools to AI agents (MCP)
 
-A plugin can offer tools to AI agents through Zinc's MCP server: declare them in `manifest.json` (`mcp.tools`) or register them at run time, and answer calls in `mcp-handler.on-mcp-call` (JS `defineTool`, Rust `mcp::Tool`). It needs the `mcp.expose` permission and the user's per-plugin switch in Settings > Plugins, which is off by default. See [mcp.md](mcp.md) and the sample `plugin-api/samples/mcp-tools`.
+A plugin can offer tools to AI agents, through Zinc's MCP server and in AI Chat: declare them in `manifest.json` (`mcp.tools`) or register them at run time, and answer calls in `mcp-handler.on-mcp-call` (JS `defineTool`, Rust `mcp::Tool`). It needs the `mcp.expose` permission and a switch of the user for each plugin in Settings > AI > Tools from plugins: one for AI Chat, which asks before every use, and one for other AI apps. Both are off by default. See [mcp.md](mcp.md) and the sample `plugin-api/samples/mcp-tools`.
 
 ## Prompts for AI Chat
 

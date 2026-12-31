@@ -9,6 +9,7 @@ mod fulltext_sources_section;
 mod item_menu_section;
 mod locate_section;
 mod mcp_section;
+mod plugin_tools_section;
 mod read_aloud_section;
 mod sections;
 mod sync_section;

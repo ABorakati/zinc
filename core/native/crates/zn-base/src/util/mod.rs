@@ -8,6 +8,7 @@ pub mod sha256;
 pub mod taskpane_cors;
 pub mod venue;
 pub mod version;
+pub mod visible_text;
 
 /// ECMAScript `\s` whitespace predicate.
 #[inline]

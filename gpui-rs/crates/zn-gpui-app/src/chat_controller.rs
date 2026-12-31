@@ -1374,6 +1374,7 @@ fn change_view(change: WaitingChange) -> PendingChangeView {
         details: question_words::say_lines(&change.details),
         destructive: change.destructive,
         alone: change.alone,
+        plugin: change.plugin,
     }
 }
 
@@ -2000,6 +2001,7 @@ fn spawn_broker_thread(
                             library_tools: Some(
                                 Arc::clone(&library_tools) as Arc<dyn LibraryTools>
                             ),
+                            plugin_tools: Some(Arc::clone(&library_tools.plugins) as _),
                             ..BrokerConfig::default()
                         },
                         LoopbackTransportConfig::default(),
@@ -2751,6 +2753,11 @@ impl ChatController {
         }
     }
 
+    /// The plugins whose tools the user may offer to the chat.
+    pub fn set_plugin_host(&self, host: &Arc<Mutex<zn_wasm_runtime::PluginHostRuntime>>) {
+        self.library_tools.plugins.set_host(host);
+    }
+
     /// Zinc's local server and its access token, for Zinc's own tools. A chat that connects while
     /// Zinc is `starting` it waits for it, so that the assistant gets all tools.
     pub fn set_local_server(&self, server: Option<(String, String)>, starting: bool) {
@@ -3037,6 +3044,7 @@ impl ChatController {
                 details: Vec::new(),
                 destructive: false,
                 alone: false,
+                plugin: false,
             });
         }
         self.rev += 1;

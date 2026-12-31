@@ -1130,6 +1130,9 @@ pub struct PendingChangeView {
     /// Its own answer is wanted: "Allow all" leaves it out.
     #[serde(default)]
     pub alone: bool,
+    /// It runs a tool of a plugin, once.
+    #[serde(default)]
+    pub plugin: bool,
 }
 
 /// The "Add assistant" page: assistants of the public ACP Registry.

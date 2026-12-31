@@ -29,6 +29,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Sharp previews at every size (#112, @alberti42):** the pages in the item pane, at the top and under **Files**, are now drawn for the exact size they have on your screen. While you resize the item pane they are stretched, and they no longer flicker.
 - **The same width everywhere in the item pane (#112, @alberti42):** the sections are now as wide as the preview at the top, and a PDF under **Files** no longer has a second grey frame. Its pages grow with the item pane.
 - **Less memory:** Zinc keeps the previews it prepared in much less memory, and reserves less for drawing PDFs. On Linux it also returns memory that it no longer needs. Previews appear as quickly as before.
+- **Tools from plugins:** plugins can bring tools for assistants. In **Settings > AI > Tools from plugins** you choose for each plugin whether AI Chat and other AI apps may use them; both are off at first. AI Chat asks you before every single use and shows the plugin and everything that is sent to it.
 - **Safer questions in AI Chat:** **Allow** works only after the question has been in its place for a moment without typing, so a click or key meant for something else is not an answer. Dialogs, menus and messages of plugins wait while Zinc asks whether an assistant, a program or a new plugin may do something.
 
 ### Fixed

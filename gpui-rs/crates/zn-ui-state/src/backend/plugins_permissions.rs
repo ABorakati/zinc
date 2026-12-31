@@ -7,7 +7,8 @@
 //! - `approve_plugin_install` installs it with exactly the ids the user ticked;
 //! - `approve_plugin_permissions` approves the permissions an update added, and turns the plugin back
 //!   on;
-//! - `set_plugin_permission` grants or revokes one permission of an installed plugin.
+//! - `set_plugin_permission` grants or revokes one permission of an installed plugin;
+//! - `set_plugin_tools_offered` is the user's switch for whom its tools are offered to.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -229,5 +230,48 @@ impl AppState {
         })
         .detach();
         Ok(())
+    }
+
+    /// Offers the tools of a plugin in AI Chat or to other AI apps, or stops that.
+    pub fn set_plugin_tools_offered(
+        &mut self,
+        plugin_id: &str,
+        to: ToolAudience,
+        on: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(plugin) = self.plugins.plugins.iter_mut().find(|p| p.id == plugin_id) {
+            match to {
+                ToolAudience::Chat => plugin.tools_in_chat = on,
+                ToolAudience::OtherApps => plugin.tools_for_apps = on,
+            }
+        }
+        cx.notify();
+        let host = Arc::clone(&self.plugin_host);
+        let id = plugin_id.to_owned();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let saved = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut ph = host.lock().map_err(|_| {
+                        "Plugin manager is currently busy. Please try again.".to_owned()
+                    })?;
+                    ph.set_offers_tools(&id, to, on).map_err(|err| format!("{err:#}"))
+                })
+                .await;
+            let _ = this.update(cx, |st, cx| {
+                st.sync_plugins_ui();
+                if let Err(err) = saved {
+                    st.toast(
+                        zn_i18n::t(zn_i18n::MsgId::StPluginToolsSaveFailed).to_string(),
+                        Some(err),
+                        ToastKind::Error,
+                        cx,
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }

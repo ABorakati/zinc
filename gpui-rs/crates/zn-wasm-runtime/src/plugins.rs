@@ -44,7 +44,7 @@ use crate::host_research::{dispatch_research_import, ResearchHostState, Research
 use crate::host_ui::{dispatch_ui_import, ConfirmRequest, PluginUiHost};
 use crate::plugin_ui::{
     build_manifest_fallback_tree, default_mcp_input_schema, normalize_reader_event_kind,
-    prefixed_mcp_tool_name, validate_mcp_tool_def, PluginMcpToolAnnotations, PluginMcpToolDef,
+    validate_mcp_tool_def, PluginMcpToolAnnotations, PluginMcpToolDef,
     PluginReaderHookEvent, PluginUiAction, PluginUiNode, PluginUiTree, WitContentUpdate,
     WitMcpToolDef, WitPatchSet, WitRenderResult, WitUiTree, MAX_MCP_TOOLS_PER_PLUGIN,
 };
@@ -82,6 +82,10 @@ pub use plugin_events::{
 
 mod plugin_install;
 pub use plugin_install::PluginInstallPlan;
+
+mod plugin_tools;
+use plugin_tools::ToolOffers;
+pub use plugin_tools::OfferedTool;
 
 /// Maximum user-set preference keys per plugin (`lifecycle.wit`).
 pub const MAX_PREF_KEYS: usize = 1_000;
@@ -221,6 +225,7 @@ struct SharedImportState {
     runtime_mcp_tools: HashMap<String, BTreeMap<String, WitMcpToolDef>>,
     removed_static_mcp_tools: HashMap<String, HashSet<String>>,
     static_mcp_tools: HashMap<String, Vec<WitMcpToolDef>>,
+    tool_offers: ToolOffers,
     reader_subscriptions: HashMap<String, Vec<String>>,
     /// Event subscriptions, timers, failures and queued events of the running plugins.
     event_bus: Arc<Mutex<PluginEventBus>>,
@@ -1073,7 +1078,6 @@ struct LoadedPluginRecord {
     default_prefs: BTreeMap<String, Value>,
     user_prefs: BTreeMap<String, Value>,
     grants: Grants,
-    mcp_exposed: bool,
     ui_trees: BTreeMap<String, PluginUiTree>,
     wit_ui_trees: BTreeMap<String, WitUiTree>,
     ui_instances: BTreeMap<String, u64>,
@@ -1099,7 +1103,8 @@ pub struct PluginHostRuntime {
     /// `grants.json` contents: what the user allowed and what they were shown, per plugin.
     grant_records: crate::plugin_grants::GrantMap,
     prefs_dir: Option<PathBuf>,
-    mcp_exposure_file: Option<PathBuf>,
+    /// The folder of the files that keep who gets the tools of a plugin (`plugin_tools`).
+    tool_offers_dir: Option<PathBuf>,
     plugins: BTreeMap<String, LoadedPluginRecord>,
     runtime_contributions: Vec<PluginContribution>,
     shared_imports: Arc<Mutex<SharedImportState>>,
@@ -1141,7 +1146,7 @@ impl PluginHostRuntime {
             state_file: user_dir.as_ref().map(|d| d.join("state.json")),
             grants_file: user_dir.as_ref().map(|d| d.join("grants.json")),
             prefs_dir: user_dir.as_ref().map(|d| d.join("prefs")),
-            mcp_exposure_file: user_dir.as_ref().map(|d| d.join("mcp-exposure.json")),
+            tool_offers_dir: user_dir,
             plugins: BTreeMap::new(),
             runtime_contributions: Vec::new(),
             shared_imports: Arc::new(Mutex::new(SharedImportState::default())),
@@ -1210,7 +1215,6 @@ impl PluginHostRuntime {
             .map(Path::to_path_buf);
         let grants_file = base_dir.as_ref().map(|d| d.join("grants.json"));
         let prefs_dir = base_dir.as_ref().map(|d| d.join("prefs"));
-        let mcp_exposure_file = base_dir.as_ref().map(|d| d.join("mcp-exposure.json"));
 
         let saved_enabled = state_file
             .as_deref()
@@ -1219,10 +1223,6 @@ impl PluginHostRuntime {
         let saved_grants: crate::plugin_grants::GrantMap = grants_file
             .as_deref()
             .and_then(crate::plugin_grants::load_grants_file)
-            .unwrap_or_default();
-        let saved_mcp_exposure = mcp_exposure_file
-            .as_deref()
-            .and_then(load_bool_map)
             .unwrap_or_default();
 
         let mut plugins = BTreeMap::new();
@@ -1259,7 +1259,6 @@ impl PluginHostRuntime {
                         *is_sample,
                         &saved_enabled,
                         &saved_grants,
-                        &saved_mcp_exposure,
                     ) {
                         Ok(record) => {
                             let id = record.summary.id.clone();
@@ -1285,6 +1284,7 @@ impl PluginHostRuntime {
             temp_root: base_dir.as_ref().map(|d| d.join("temp")),
             prefs_dir: prefs_dir.clone(),
             secrets_dir: base_dir.as_ref().map(|d| d.join("secrets")),
+            tool_offers: base_dir.as_deref().map(ToolOffers::load).unwrap_or_default(),
             ..SharedImportState::default()
         };
         for (id, rec) in &plugins {
@@ -1320,7 +1320,7 @@ impl PluginHostRuntime {
             grants_file,
             grant_records: saved_grants,
             prefs_dir,
-            mcp_exposure_file,
+            tool_offers_dir: base_dir,
             plugins,
             runtime_contributions: Vec::new(),
             shared_imports: Arc::new(Mutex::new(shared)),
@@ -2479,24 +2479,8 @@ impl PluginHostRuntime {
     }
 
     // =========================================================================
-    // MCP Tool Registry, Two-Part Consent & Dispatch (`mcp.wit`)
+    // MCP Tool Registry (`mcp.wit`)
     // =========================================================================
-
-    /// Returns whether the user turned on the per-plugin MCP exposure switch (`mcp.wit`).
-    pub fn is_mcp_exposed(&self, id: &str) -> bool {
-        self.plugins.get(id).is_some_and(|r| r.mcp_exposed)
-    }
-
-    /// Toggles the user's per-plugin MCP exposure switch (persisted in `mcp-exposure.json`).
-    pub fn set_mcp_exposed(&mut self, id: &str, exposed: bool) -> Result<bool> {
-        let rec = self
-            .plugins
-            .get_mut(id)
-            .with_context(|| format!("unknown plugin id: {id}"))?;
-        rec.mcp_exposed = exposed;
-        self.persist_mcp_exposure();
-        Ok(exposed)
-    }
 
     /// Registers a runtime MCP tool for `plugin_id`, enforcing `mcp.expose` grant, schema
     /// validation, and the 64-tool per-plugin limit (`mcp.wit`).
@@ -2574,172 +2558,18 @@ impl PluginHostRuntime {
     /// Enumerates all [`PluginMcpToolDef`] tools from enabled plugins that hold `mcp.expose`
     /// (merging manifest static tools and runtime registrations).
     pub fn list_mcp_tools(&self) -> Vec<PluginMcpToolDef> {
-        self.list_wit_mcp_tools(false)
-            .into_iter()
+        let Ok(st) = self.shared_imports.lock() else {
+            return Vec::new();
+        };
+        self.plugins
+            .values()
+            .filter(|rec| rec.summary.enabled)
+            .filter(|rec| {
+                InProcessHostDispatcher::check_cap(&st, &rec.summary.id, "mcp.expose").is_ok()
+            })
+            .flat_map(|rec| effective_wit_mcp_tools(&st, &rec.summary.id))
             .map(|t| t.to_summary())
             .collect()
-    }
-
-    /// Enumerates full [`WitMcpToolDef`] records. When `require_exposure_switch` is `true`,
-    /// enforces the full `mcp.wit` two-part consent (enabled + `mcp.expose` grant + user
-    /// exposure toggle ON).
-    pub fn list_wit_mcp_tools(&self, require_exposure_switch: bool) -> Vec<WitMcpToolDef> {
-        let st = self.shared_imports.lock().ok();
-        let mut out = Vec::new();
-        for rec in self.plugins.values() {
-            if !rec.summary.enabled {
-                continue;
-            }
-            if require_exposure_switch && !rec.mcp_exposed {
-                continue;
-            }
-            let flat = flatten_grants(&rec.grants);
-            if !evaluate_permission_check(&flat, "mcp.expose") {
-                continue;
-            }
-            if let Some(ref shared) = st {
-                out.extend(effective_wit_mcp_tools(shared, &rec.summary.id));
-            } else {
-                out.extend(rec.static_mcp_tools.iter().cloned());
-            }
-        }
-        out
-    }
-
-    /// Lists agent-visible MCP tools with `<short-plugin-name>__<tool-name>` prefixed names,
-    /// enforcing strict two-part consent (`mcp.expose` granted AND `set_mcp_exposed(id, true)`).
-    pub fn list_exposed_mcp_tools(&self) -> Vec<(String, WitMcpToolDef)> {
-        self.list_wit_mcp_tools(true)
-            .into_iter()
-            .map(|t| (prefixed_mcp_tool_name(&t.plugin_id, &t.name), t))
-            .collect()
-    }
-
-    /// Invokes an exposed plugin MCP tool by its prefixed `<short>__<name>` identifier.
-    pub fn invoke_exposed_mcp_tool(
-        &mut self,
-        prefixed_name: &str,
-        args: Value,
-    ) -> Result<Value, String> {
-        let found = self
-            .list_exposed_mcp_tools()
-            .into_iter()
-            .find(|(exposed, _)| exposed == prefixed_name)
-            .map(|(_, def)| (def.plugin_id, def.name))
-            .ok_or_else(|| format!("not-found: exposed MCP tool '{prefixed_name}' not found"))?;
-        self.invoke_mcp_tool(&found.0, &found.1, args)
-    }
-
-    /// Dispatches an MCP tool call (`mcp-handler.on-mcp-call`) to `plugin_id`, enforcing:
-    /// 1. Plugin is enabled,
-    /// 2. `mcp.expose` capability is granted AND user exposure switch is ON,
-    /// 3. Tool is registered and `args` is a JSON object matching required schema keys.
-    pub fn invoke_mcp_tool(
-        &mut self,
-        plugin_id: &str,
-        tool_name: &str,
-        args: Value,
-    ) -> Result<Value, String> {
-        let rec = self
-            .plugins
-            .get(plugin_id)
-            .ok_or_else(|| format!("not-found: unknown plugin id '{plugin_id}'"))?;
-        if !rec.summary.enabled {
-            return Err(format!("unavailable: plugin '{plugin_id}' is disabled"));
-        }
-        self.require_permission(plugin_id, "mcp.expose")?;
-        if !rec.mcp_exposed {
-            return Err(format!(
-                "permission-denied(mcp.expose): MCP exposure switch is off for '{plugin_id}'"
-            ));
-        }
-
-        let tool_def = {
-            let st = self
-                .shared_imports
-                .lock()
-                .map_err(|_| "shared import state poisoned".to_owned())?;
-            effective_wit_mcp_tools(&st, plugin_id)
-                .into_iter()
-                .find(|t| t.name == tool_name)
-                .ok_or_else(|| format!("not-found: tool '{tool_name}' is not registered"))?
-        };
-
-        let args_obj = args
-            .as_object()
-            .ok_or_else(|| "invalid-argument: MCP tool args must be a JSON object".to_owned())?;
-        if let Some(required) = tool_def
-            .input_schema
-            .get("required")
-            .and_then(Value::as_array)
-        {
-            for req_key in required.iter().filter_map(Value::as_str) {
-                if !args_obj.contains_key(req_key) {
-                    return Err(format!(
-                        "invalid-argument: missing required argument '{req_key}' for tool '{tool_name}'"
-                    ));
-                }
-            }
-        }
-
-        // 1. Live `zinc:plugin@0.1.0` component `mcp-handler.on-mcp-call(tool, args_json)`.
-        let args_json = serde_json::to_string(&args).unwrap_or_else(|_| "{}".to_owned());
-        let engine = self
-            .is_sandbox_initialized()
-            .then(|| self.sandbox_try().map(|s| s.engine().clone()).ok())
-            .flatten();
-        if let Some(component) = self.plugins.get(plugin_id).and_then(|r| r.component.as_ref()) {
-            let Some(mut handle) = idle(component) else {
-                return Err(format!(
-                    "unavailable: plugin '{plugin_id}' is waiting for the user"
-                ));
-            };
-            if handle.has_export("mcp-handler", "on-mcp-call") {
-                let call_args = [
-                    Value::String(tool_name.to_owned()),
-                    Value::String(args_json),
-                ];
-                let res = match engine {
-                    Some(engine) => handle.call_export_within(
-                        "mcp-handler",
-                        "on-mcp-call",
-                        &call_args,
-                        &engine,
-                        EVENT_CALL_DEADLINE_MS,
-                    ),
-                    None => handle.call_export("mcp-handler", "on-mcp-call", &call_args),
-                };
-                match res {
-                    WireResult::Ok(Value::String(s)) => {
-                        return Ok(serde_json::from_str(&s).unwrap_or(Value::String(s)));
-                    }
-                    WireResult::Ok(v) => return Ok(v),
-                    WireResult::Err(err) => return Err(format!("{err:?}")),
-                }
-            }
-        }
-
-        // 2. Core-module JSON export (`on_mcp_call`).
-        let wasm_candidate = self
-            .plugins
-            .get(plugin_id)
-            .and_then(|r| r.summary.wasm_path.clone());
-        if let Some(wasm_path) = wasm_candidate {
-            let payload = json!({ "tool": tool_name, "args": args }).to_string();
-            let cwasm_path = cwasm_path_for(&self.cache_dir, plugin_id);
-            if let Some(reply) = self.try_exec_wasm_json_export(
-                &wasm_path,
-                &cwasm_path,
-                &["on_mcp_call", "handle_mcp_call"],
-                &payload,
-            ) {
-                return Ok(serde_json::from_str(&reply).unwrap_or(Value::String(reply)));
-            }
-        }
-
-        Err(format!(
-            "unavailable: plugin '{plugin_id}' has no compiled WASM binary loaded for tool '{tool_name}'"
-        ))
     }
 
     // =========================================================================
@@ -3313,19 +3143,6 @@ impl PluginHostRuntime {
         };
         let _ = crate::plugin_grants::save_grants_file(grants_path, &self.grant_records);
     }
-
-    fn persist_mcp_exposure(&self) {
-        let Some(path) = self.mcp_exposure_file.as_deref() else {
-            return;
-        };
-        let map: BTreeMap<&str, bool> = self
-            .plugins
-            .iter()
-            .filter(|(_, v)| v.mcp_exposed)
-            .map(|(k, _)| (k.as_str(), true))
-            .collect();
-        let _ = write_json_atomic(path, &map);
-    }
 }
 
 impl LoadedPluginRecord {
@@ -3416,7 +3233,6 @@ fn load_plugin_record(
     is_sample: bool,
     saved_enabled: &HashMap<String, bool>,
     saved_grants: &crate::plugin_grants::GrantMap,
-    saved_mcp_exposure: &HashMap<String, bool>,
 ) -> Result<LoadedPluginRecord> {
     let raw = zn_i18n::read_file_bounded(manifest_path, zn_i18n::MAX_MANIFEST_JSON_BYTES)
         .with_context(|| format!("failed to read {}", manifest_path.display()))?;
@@ -3503,10 +3319,6 @@ fn load_plugin_record(
         .map(|record| record.grants_for(&declared))
         .unwrap_or_default();
     let enabled = requested_enabled && pending_approval.is_empty();
-    let mcp_exposed = saved_mcp_exposure
-        .get(&manifest.id)
-        .copied()
-        .unwrap_or(false);
 
     let static_contributions = extract_manifest_contributions(&manifest.id, &full_json);
     let static_mcp_tools = extract_manifest_mcp_tools(&manifest.id, &full_json);
@@ -3557,7 +3369,6 @@ fn load_plugin_record(
         default_prefs,
         user_prefs,
         grants,
-        mcp_exposed,
         ui_trees: BTreeMap::new(),
         wit_ui_trees: BTreeMap::new(),
         ui_instances: BTreeMap::new(),
@@ -5250,6 +5061,7 @@ fn inflate_raw_deflate(input: &[u8], max_output: usize) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugin_ui::ToolAudience;
     use crate::sandbox::{base64_decode, base64_encode, component_val_to_json};
     use wasmtime::component::Val;
 
@@ -5956,7 +5768,7 @@ mod tests {
     }
 
     #[test]
-    fn mcp_two_part_consent_runtime_registration_and_dispatch() {
+    fn tools_need_the_permission_and_the_switch_of_their_audience() {
         let tmp = temp_test_dir("mcp-dispatch");
         let plugin_dir = tmp.join("mcp-demo");
         fs::create_dir_all(&plugin_dir).unwrap();
@@ -6005,13 +5817,12 @@ mod tests {
         host.approve_pending_plugin_permissions("mcp-demo@zinc.test", &pending)
             .expect("approve");
 
-        // Exposure switch is OFF by default per mcp.wit
-        assert!(!host.is_mcp_exposed("mcp-demo@zinc.test"));
-        assert!(host.list_exposed_mcp_tools().is_empty());
-        assert!(host
-            .invoke_mcp_tool("mcp-demo@zinc.test", "count_tagged", json!({ "tag": "ml" }))
-            .unwrap_err()
-            .contains("permission-denied(mcp.expose)"));
+        // Both switches are off at first.
+        let offered = |host: &PluginHostRuntime, to| -> Vec<String> {
+            host.offered_tools(to).into_iter().map(|tool| tool.name).collect()
+        };
+        assert!(offered(&host, ToolAudience::OtherApps).is_empty());
+        assert!(offered(&host, ToolAudience::Chat).is_empty());
 
         // Register runtime tool dynamically
         host.register_mcp_tool(
@@ -6035,26 +5846,34 @@ mod tests {
         )
         .expect("runtime MCP tool registration should succeed");
 
-        // Enable exposure switch -> both static and runtime tools appear with `<short>__<name>` prefix
-        host.set_mcp_exposed("mcp-demo@zinc.test", true).unwrap();
-        let exposed = host.list_exposed_mcp_tools();
-        assert_eq!(exposed.len(), 2);
-        assert!(exposed.iter().any(|(n, _)| n == "mcp-demo__count_tagged"));
-        assert!(exposed.iter().any(|(n, _)| n == "mcp-demo__add_tag"));
+        // One switch gives nothing to the others.
+        const ID: &str = "mcp-demo@zinc.test";
+        host.set_offers_tools(ID, ToolAudience::OtherApps, true).unwrap();
+        assert_eq!(
+            offered(&host, ToolAudience::OtherApps),
+            ["mcp-demo__add_tag", "mcp-demo__count_tagged"]
+        );
+        assert!(offered(&host, ToolAudience::Chat).is_empty());
+        assert!(!host.offers_tools(ID, ToolAudience::Chat));
+        host.set_offers_tools(ID, ToolAudience::Chat, true).unwrap();
+        host.set_offers_tools(ID, ToolAudience::OtherApps, false).unwrap();
+        assert!(offered(&host, ToolAudience::OtherApps).is_empty());
+        assert_eq!(offered(&host, ToolAudience::Chat).len(), 2);
 
-        // Missing required argument rejected before invoking WASM
-        assert!(host
-            .invoke_mcp_tool("mcp-demo@zinc.test", "count_tagged", json!({}))
-            .unwrap_err()
-            .contains("invalid-argument"));
+        // A new start knows them.
+        let again = PluginHostRuntime::discover_with_options(
+            &[(tmp.clone(), false)],
+            tmp.join("cache"),
+            Some(tmp.join("state.json")),
+        )
+        .expect("discover");
+        assert!(again.offers_tools(ID, ToolAudience::Chat));
+        assert!(!again.offers_tools(ID, ToolAudience::OtherApps));
 
-        // Unregister static tool & revoke mcp.expose
-        host.unregister_mcp_tool("mcp-demo@zinc.test", "count_tagged")
-            .unwrap();
-        assert_eq!(host.list_exposed_mcp_tools().len(), 1);
-        host.revoke_permission("mcp-demo@zinc.test", "mcp.expose")
-            .unwrap();
-        assert!(host.list_exposed_mcp_tools().is_empty());
+        host.unregister_mcp_tool(ID, "count_tagged").unwrap();
+        assert_eq!(offered(&host, ToolAudience::Chat), ["mcp-demo__add_tag"]);
+        host.revoke_permission(ID, "mcp.expose").unwrap();
+        assert!(offered(&host, ToolAudience::Chat).is_empty());
 
         let _ = fs::remove_dir_all(&tmp);
     }

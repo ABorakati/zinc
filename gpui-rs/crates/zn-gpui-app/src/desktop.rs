@@ -273,7 +273,7 @@ fn register_library_menu_actions(cx: &mut App, app_state: &gpui::Entity<AppState
 
 /// Bridges installed & MCP-exposed WASM plugins into `zinc-gpui --mcp-stdio`, matching HTTP `/mcp`.
 struct StdioPluginToolProvider {
-    host: std::sync::Mutex<zn_wasm_runtime::PluginHostRuntime>,
+    host: std::sync::Arc<std::sync::Mutex<zn_wasm_runtime::PluginHostRuntime>>,
 }
 
 impl StdioPluginToolProvider {
@@ -288,8 +288,15 @@ impl StdioPluginToolProvider {
         ));
         let _ = ph.start_enabled_plugins();
         Self {
-            host: std::sync::Mutex::new(ph),
+            host: std::sync::Arc::new(std::sync::Mutex::new(ph)),
         }
+    }
+
+    /// The tools the user offers to other AI apps now: the app may have changed the switches.
+    fn offered(&self) -> Vec<zn_wasm_runtime::OfferedTool> {
+        let mut ph = self.host.lock().unwrap_or_else(|e| e.into_inner());
+        ph.reload_tool_offers();
+        ph.offered_tools(zn_wasm_runtime::ToolAudience::OtherApps)
     }
 }
 
@@ -297,24 +304,15 @@ impl zn_mcp::mcp::plugin_tools::PluginToolProvider for StdioPluginToolProvider {
     fn list(
         &self,
     ) -> zn_base::error::CoreResult<Vec<zn_mcp::mcp::plugin_tools::PluginToolSource>> {
-        let ph = self.host.lock().unwrap_or_else(|e| e.into_inner());
         let mut by_plugin: std::collections::BTreeMap<
             String,
             zn_mcp::mcp::plugin_tools::PluginToolSource,
         > = std::collections::BTreeMap::new();
-        for (_exposed_name, def) in ph.list_exposed_mcp_tools() {
-            let plugin_name = ph
-                .get_plugin(&def.plugin_id)
-                .map(|s| s.name)
-                .unwrap_or_else(|| def.plugin_id.clone());
+        for zn_wasm_runtime::OfferedTool { plugin_name, def, .. } in self.offered() {
             let entry = by_plugin.entry(def.plugin_id.clone()).or_insert_with(|| {
                 zn_mcp::mcp::plugin_tools::PluginToolSource {
                     id: def.plugin_id.clone(),
-                    name: if plugin_name.trim().is_empty() {
-                        def.plugin_id.clone()
-                    } else {
-                        plugin_name
-                    },
+                    name: plugin_name,
                     tools: Vec::new(),
                 }
             });
@@ -339,10 +337,20 @@ impl zn_mcp::mcp::plugin_tools::PluginToolProvider for StdioPluginToolProvider {
         tool: &str,
         args: &serde_json::Map<String, serde_json::Value>,
     ) -> zn_base::error::CoreResult<String> {
-        let mut ph = self.host.lock().unwrap_or_else(|e| e.into_inner());
-        let res = ph
-            .invoke_mcp_tool(plugin, tool, serde_json::Value::Object(args.clone()))
-            .map_err(zn_base::error::CoreError::InvalidInput)?;
+        let offered = self
+            .offered()
+            .into_iter()
+            .find(|offered| offered.def.plugin_id == plugin && offered.def.name == tool)
+            .ok_or_else(|| {
+                zn_base::error::CoreError::InvalidInput(format!("no plugin offers '{tool}' now"))
+            })?;
+        let res = zn_wasm_runtime::PluginHostRuntime::call_tool_off_lock(
+            &self.host,
+            zn_wasm_runtime::ToolAudience::OtherApps,
+            &offered,
+            &serde_json::Value::Object(args.clone()),
+        )
+        .map_err(zn_base::error::CoreError::InvalidInput)?;
         match res {
             serde_json::Value::String(s) => Ok(s),
             other => Ok(other.to_string()),

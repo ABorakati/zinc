@@ -21,7 +21,7 @@
 //! }
 //! ```
 //!
-//! Tools can also be declared statically: copy [`manifest`] of the same list into manifest.json (`mcp`), so Settings > Plugins shows them
+//! Tools can also be declared statically: copy [`manifest`] of the same list into manifest.json (`mcp`), so Settings > AI shows them
 //! before the plugin runs. Both need the permission `mcp.expose`; agents see nothing until the user turns the plugin's switch on.
 
 use crate::err::{self, Error};

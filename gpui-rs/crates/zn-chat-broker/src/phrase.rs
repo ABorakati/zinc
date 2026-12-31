@@ -45,4 +45,12 @@ pub enum Phrase {
     AsksAgain(u32),
     Place(SpeechFrom),
     ProviderCharges,
+    /// Whether a plugin's tool may run once.
+    RunPluginTool,
+    Plugin,
+    PluginTool,
+    /// What is sent to a plugin: one argument under its own name, or all of it.
+    SentArgument(String),
+    Sent,
+    SentNothing,
 }
