@@ -40,12 +40,14 @@ use crate::chat_context::{Carried, Chips, Limit, outside_limit_line, prompt_part
 use crate::chat_questions;
 use crate::chat_tools::{KnownTools, ServerTools};
 use zn_base::traits::SqlValue;
+use zn_ui_state::types::ChosenOptions;
 use zn_chat_acp::{
-    AcpCommandSpec, ClientConfig, ConfigOptionKindSummary, ConfigOptionSummary, McpEnforcement,
+    AcpCommandSpec, ClientConfig, ConfigChoiceSummary, ConfigOptionKindSummary,
+    ConfigOptionSummary, McpEnforcement,
     McpServerSpec, PermissionDecision, PermissionOptionKindSummary, PermissionOptionSummary,
     PermissionPolicy, PromptPart, QuestionAnswer, QuestionRefusal, RedactedSecret,
     SessionConfigValue, SessionEvent, SessionEventReceiver, SessionLaunchConfig,
-    SessionWorkerHandle, spawn_session_worker,
+    SessionModesSummary, SessionWorkerHandle, spawn_session_worker,
 };
 use zn_chat_broker::{
     ActiveChatSession, AttachmentKey, BROKER_SERVER_NAME, BrokerConfig, BrokerError, ChangeQueue,
@@ -68,7 +70,7 @@ use zn_chat_ui::{
     ChatContextSnapshot, ChatControllerEnvelope, ChatMessageSpec, ChatQuoteItem, ChatRole,
     ChatScopeMode, ChatSidebarEvent, ChatSidebarSnapshot, ChatSourceSpec, ChatStreamStatus,
     CitationKind, CitationPreview, DynamicConfigChoiceView, DynamicConfigKindView,
-    DynamicConfigOptionView, ModelOption, PendingChangeView, PendingPermissionRequest,
+    DynamicConfigOptionView, PendingChangeView, PendingPermissionRequest,
     PendingQuestionView, PermissionChoiceKind, PermissionChoiceView, PermissionPosture,
     ProposalActionView, ProposalReviewItem, ProposalReviewStatus, QuestionReply,
     SafeCitationTarget, SelectionItemRef, SidebarLimits, SignInView, ToolCallView,
@@ -611,6 +613,7 @@ pub enum HostAction {
         custom_agent: Option<CustomAgentSetting>,
         acknowledged_agents: Vec<String>,
         search_folders: Vec<String>,
+        chosen_options: ChosenOptions,
     },
 }
 
@@ -622,6 +625,8 @@ pub struct ChatControllerConfig {
     pub acknowledged_agents: Vec<String>,
     /// The user's own folders to look for programs in, before all others.
     pub search_folders: Vec<String>,
+    /// What the user chose in the assistants' menus.
+    pub chosen_options: ChosenOptions,
     pub workspace_dir: PathBuf,
     /// Where Zinc keeps the assistants' add-ons.
     pub addons_dir: PathBuf,
@@ -1311,7 +1316,6 @@ fn statuses_to_descriptors(
                 auth_status,
                 version: None,
                 programs,
-                models: Vec::new(),
                 missing_adapter_steps: missing_steps,
                 upstream_url,
             },
@@ -1330,23 +1334,47 @@ fn change_view(change: WaitingChange) -> PendingChangeView {
     }
 }
 
+/// The id of the menu Zinc draws for an assistant that reports only session modes.
+const MODE_OPTION_ID: &str = "session/mode";
+
+/// The assistant's options as they are shown, in its order and within [`SidebarLimits`]. Ids
+/// and values go back to it, so they are never cut: an oversized one is left out.
 fn map_config_options(opts: &[ConfigOptionSummary]) -> Vec<DynamicConfigOptionView> {
+    const MAX_ID_BYTES: usize = 1024;
+    let limits = SidebarLimits::default();
+    let mut seen = BTreeSet::new();
     opts.iter()
+        .filter(|opt| opt.id.len() <= MAX_ID_BYTES && seen.insert(opt.id.as_str()))
         .filter_map(|opt| {
             let kind = match &opt.kind {
                 ConfigOptionKindSummary::Select {
                     current_value,
                     options,
-                } => DynamicConfigKindView::Select {
-                    current_value: current_value.clone(),
-                    choices: options
+                } => {
+                    let choice = |c: &ConfigChoiceSummary| DynamicConfigChoiceView {
+                        value: c.value.clone(),
+                        label: bounded(&c.name, 200),
+                        description: c.description.as_deref().map(|d| bounded(d, 500)),
+                        group: c.group.as_deref().map(|g| bounded(g, 200)),
+                    };
+                    let mut choices: Vec<_> = options
                         .iter()
-                        .map(|c| DynamicConfigChoiceView {
-                            value: c.value.clone(),
-                            label: c.name.clone(),
-                        })
-                        .collect(),
-                },
+                        .filter(|c| c.value.len() <= MAX_ID_BYTES)
+                        .take(limits.max_config_choices)
+                        .map(choice)
+                        .collect();
+                    // The one in use stays, wherever it stands in a list that was cut.
+                    if !choices.iter().any(|c| c.value == *current_value)
+                        && let Some(current) = options.iter().find(|c| c.value == *current_value)
+                    {
+                        choices.truncate(limits.max_config_choices - 1);
+                        choices.push(choice(current));
+                    }
+                    DynamicConfigKindView::Select {
+                        current_value: current_value.clone(),
+                        choices,
+                    }
+                }
                 ConfigOptionKindSummary::Boolean { current_value } => {
                     DynamicConfigKindView::Boolean {
                         current_value: *current_value,
@@ -1356,12 +1384,64 @@ fn map_config_options(opts: &[ConfigOptionSummary]) -> Vec<DynamicConfigOptionVi
             };
             Some(DynamicConfigOptionView {
                 id: opt.id.clone(),
-                name: opt.name.clone(),
+                name: bounded(&opt.name, 200),
+                description: opt.description.as_deref().map(|d| bounded(d, 500)),
                 category: opt.category.clone(),
                 kind,
             })
         })
+        .take(limits.max_config_options)
         .collect()
+}
+
+/// The one menu of an assistant that has modes and no config options.
+fn mode_option(modes: &SessionModesSummary) -> DynamicConfigOptionView {
+    let choices = modes
+        .available_modes
+        .iter()
+        .take(SidebarLimits::default().max_config_choices)
+        .map(|mode| DynamicConfigChoiceView {
+            value: mode.id.clone(),
+            label: bounded(&mode.name, 200),
+            description: mode.description.as_deref().map(|d| bounded(d, 500)),
+            group: None,
+        })
+        .collect();
+    DynamicConfigOptionView {
+        id: MODE_OPTION_ID.to_owned(),
+        name: "Mode".to_owned(),
+        description: None,
+        category: Some("mode".to_owned()),
+        kind: DynamicConfigKindView::Select {
+            current_value: modes.current_mode_id.clone(),
+            choices,
+        },
+    }
+}
+
+fn bounded(text: &str, max_bytes: usize) -> String {
+    sanitize_display_text(text, max_bytes, false)
+}
+
+/// `saved` as the value to set on `option`, if the assistant offers it and it is not set.
+fn restorable(
+    option: &DynamicConfigOptionView,
+    saved: &serde_json::Value,
+) -> Option<SessionConfigValue> {
+    match &option.kind {
+        DynamicConfigKindView::Select {
+            current_value,
+            choices,
+        } => {
+            let value = saved.as_str()?;
+            (value != current_value && choices.iter().any(|c| c.value == value))
+                .then(|| SessionConfigValue::ValueId(value.to_owned()))
+        }
+        DynamicConfigKindView::Boolean { current_value } => {
+            let value = saved.as_bool()?;
+            (value != *current_value).then_some(SessionConfigValue::Boolean(value))
+        }
+    }
 }
 
 fn map_proposal_snapshot(snap: &ProposalSnapshot) -> ProposalReviewItem {
@@ -2259,10 +2339,13 @@ pub struct ChatController {
     agents: Vec<AgentDescriptor>,
     commands: BTreeMap<String, AgentCommand>,
     selected_agent_id: Option<String>,
-    selected_model_id: Option<String>,
-    model_config_id: Option<String>,
-    current_mode: Option<String>,
+    /// The modes of an assistant that reports no config options.
+    session_modes: Option<SessionModesSummary>,
     config_options: Vec<DynamicConfigOptionView>,
+    chosen_options: ChosenOptions,
+    /// While a new session gets the user's choices back: the options already asked for. The
+    /// chat counts as connected, and shows the menus, after that.
+    restoring: Option<BTreeSet<String>>,
     permission_posture: PermissionPosture,
     scope_mode: ChatScopeMode,
     trust_warning: TrustWarningState,
@@ -2380,10 +2463,10 @@ impl ChatController {
             agents: Vec::new(),
             commands: BTreeMap::new(),
             selected_agent_id: sanitized_selected,
-            selected_model_id: None,
-            model_config_id: None,
-            current_mode: None,
+            session_modes: None,
             config_options: Vec::new(),
+            chosen_options: config.chosen_options,
+            restoring: None,
             permission_posture: PermissionPosture::ReadAndProposals,
             scope_mode: ChatScopeMode::WholeLibrary,
             trust_warning: TrustWarningState {
@@ -2591,6 +2674,7 @@ impl ChatController {
             custom_agent: self.custom_agent.clone(),
             acknowledged_agents: self.acknowledged_agents.iter().cloned().collect(),
             search_folders: self.search_folders.clone(),
+            chosen_options: self.chosen_options.clone(),
         });
     }
 
@@ -2753,7 +2837,6 @@ impl ChatController {
                 // Ready to connect, but never in place of a running conversation.
                 if matches!(self.connection, AgentConnectionState::Disconnected) {
                     self.selected_agent_id = Some(agent_id);
-                    self.selected_model_id = None;
                     self.persist_prefs();
                 }
                 self.refresh_agents();
@@ -2865,9 +2948,9 @@ impl ChatController {
         self.connect_started_at = None;
         self.needs_paragraph_break = false;
         self.pending_permissions.clear();
-        self.current_mode = None;
+        self.session_modes = None;
         self.config_options.clear();
-        self.model_config_id = None;
+        self.restoring = None;
         self.preamble_sent_for_session = None;
         self.connection = AgentConnectionState::Disconnected;
         if let Some(scope) = self.active_scope.take() {
@@ -2966,6 +3049,13 @@ impl ChatController {
                 args,
                 env,
             } => {
+                if self
+                    .custom_agent
+                    .as_ref()
+                    .is_some_and(|old| old.executable != executable || old.args != args)
+                {
+                    self.forget_custom_choices();
+                }
                 self.custom_agent = Some(CustomAgentSetting {
                     name,
                     executable,
@@ -2980,6 +3070,7 @@ impl ChatController {
             }
             ChatSidebarEvent::ClearCustomAgent => {
                 self.custom_agent = None;
+                self.forget_custom_choices();
                 self.disconnect_agent_only("custom assistant removed");
                 if self.enabled {
                     self.refresh_agents();
@@ -3009,34 +3100,17 @@ impl ChatController {
                 if self.selected_agent_id.as_deref() != Some(agent_id.as_str()) {
                     self.disconnect_agent_only("assistant switched");
                     self.selected_agent_id = Some(agent_id);
-                    self.selected_model_id = None;
                     self.sync_trust_for_selected_agent();
                     self.persist_prefs();
                     self.dirty = true;
                     self.try_resume();
                 }
             }
-            ChatSidebarEvent::SelectModel { agent_id, model_id } => {
-                if self.selected_agent_id.as_deref() == Some(agent_id.as_str()) {
-                    self.selected_model_id = Some(model_id.clone());
-                    if let (Some(worker), Some(cfg_id)) =
-                        (self.worker.as_ref(), self.model_config_id.as_deref())
-                    {
-                        let _ =
-                            worker.set_config_option(cfg_id, SessionConfigValue::ValueId(model_id));
-                    }
-                    self.dirty = true;
-                }
-            }
             ChatSidebarEvent::SetConfigOption { config_id, value } => {
-                if let Some(worker) = self.worker.as_ref() {
-                    let _ = worker.set_config_option(config_id, SessionConfigValue::ValueId(value));
-                }
+                self.choose(config_id, SessionConfigValue::ValueId(value));
             }
             ChatSidebarEvent::SetConfigOptionBool { config_id, value } => {
-                if let Some(worker) = self.worker.as_ref() {
-                    let _ = worker.set_config_option(config_id, SessionConfigValue::Boolean(value));
-                }
+                self.choose(config_id, SessionConfigValue::Boolean(value));
             }
             ChatSidebarEvent::RespondPermission {
                 request_id,
@@ -3906,10 +3980,6 @@ impl ChatController {
             .iter()
             .take(limits.max_agents)
             .cloned()
-            .map(|mut a| {
-                a.models.truncate(limits.max_models_per_agent);
-                a
-            })
             .collect();
         let mut capped_context = self.context.clone();
         let selected_item_count = self
@@ -3968,9 +4038,10 @@ impl ChatController {
             ai_chat_enabled: self.enabled,
             agents: capped_agents,
             selected_agent_id: self.selected_agent_id.clone(),
-            selected_model_id: self.selected_model_id.clone(),
-            current_mode: self.current_mode.clone(),
-            config_options: self.config_options.clone(),
+            config_options: match self.restoring {
+                Some(_) => Vec::new(),
+                None => self.config_options.clone(),
+            },
             asks_first,
             pending_permissions,
             pending_changes: self.waiting.clone(),
@@ -4244,23 +4315,10 @@ impl ChatController {
             SessionEvent::SessionReady {
                 modes,
                 config_options,
-                model_options,
                 ..
             } => {
-                self.connect_started_at = None;
-                self.apply_model_and_config_options(&config_options, &model_options);
-                // Show current mode read-only; never select a mode on the user's behalf.
-                self.current_mode = modes.map(|m| m.current_mode_id);
-                let agent_name = self
-                    .selected_agent_id
-                    .as_deref()
-                    .and_then(|id| self.agents.iter().find(|a| a.id == id))
-                    .map(|a| a.display_name.clone())
-                    .unwrap_or_else(|| "Assistant".to_owned());
-                self.connection = AgentConnectionState::Connected {
-                    agent_name,
-                    protocol_version: Some("1".to_owned()),
-                };
+                self.session_modes = modes;
+                self.apply_config_options(&config_options);
                 if self.sign_in.take().is_some()
                     && let Some(id) = self.selected_agent_id.as_deref()
                     && let Some(desc) = self.agents.iter_mut().find(|a| a.id == id)
@@ -4275,25 +4333,30 @@ impl ChatController {
                 {
                     self.explain_missing_model();
                 }
-                self.sync_bridge_flags();
-                // The one to connect the next time.
-                self.persist_prefs();
-                self.send_pending();
+                self.restoring = Some(BTreeSet::new());
+                self.restore_next();
                 self.dirty = true;
             }
             SessionEvent::AuthRequired { message, methods } => {
                 self.sign_in_required(message, methods);
             }
-            SessionEvent::ConfigOptionsUpdated {
-                config_options,
-                model_options,
-            } => {
-                self.apply_model_and_config_options(&config_options, &model_options);
+            SessionEvent::ConfigOptionsUpdated { config_options, .. } => {
+                self.apply_config_options(&config_options);
                 self.dirty = true;
             }
             SessionEvent::ModeUpdated { current_mode_id } => {
-                self.current_mode = Some(current_mode_id);
-                self.dirty = true;
+                if let Some(modes) = self.session_modes.as_mut() {
+                    modes.current_mode_id = current_mode_id;
+                    self.config_options = vec![mode_option(modes)];
+                    self.dirty = true;
+                }
+            }
+            SessionEvent::SettingChanged { config_id, value } => {
+                if self.restoring.is_some() {
+                    self.restore_next();
+                } else {
+                    self.remember(config_id.unwrap_or_else(|| MODE_OPTION_ID.to_owned()), value);
+                }
             }
             SessionEvent::MessageChunk(chunk) => {
                 if let Some(bt) = self.active_bridge_turn.as_mut() {
@@ -4626,6 +4689,19 @@ impl ChatController {
             }
             SessionEvent::ControlError {
                 operation, message, ..
+            } if matches!(operation.as_str(), "set_config_option" | "set_mode") => {
+                // Nothing was changed here, so the menus still show what is in use.
+                log::warn!("assistant refused a change: {message}");
+                self.status_banner = Some(format!(
+                    "{} did not accept the change: {}",
+                    self.selected_name(),
+                    error_sentence(&message)
+                ));
+                self.restore_next();
+                self.dirty = true;
+            }
+            SessionEvent::ControlError {
+                operation, message, ..
             } => {
                 let message = self.agent_error(&message);
                 match self.sign_in.as_mut() {
@@ -4641,6 +4717,7 @@ impl ChatController {
             }
             SessionEvent::Closed(report) => {
                 self.refuse_changes();
+                self.restoring = None;
                 self.sign_in = None;
                 self.pending = None;
                 self.worker = None;
@@ -4687,29 +4764,112 @@ impl ChatController {
         }
     }
 
-    fn apply_model_and_config_options(
-        &mut self,
-        config_options: &[ConfigOptionSummary],
-        model_options: &[zn_chat_acp::ModelOptionSummary],
-    ) {
-        self.config_options = map_config_options(config_options);
-        if let Some(m) = model_options.first() {
-            self.model_config_id = Some(m.config_id.clone());
-            self.selected_model_id = Some(m.current_model_id.clone());
-            if let Some(id) = self.selected_agent_id.clone()
-                && let Some(desc) = self.agents.iter_mut().find(|a| a.id == id)
+    /// Takes the complete new list: config options, or else the older session modes.
+    fn apply_config_options(&mut self, config_options: &[ConfigOptionSummary]) {
+        if !config_options.is_empty() {
+            self.session_modes = None;
+        }
+        self.config_options = match &self.session_modes {
+            Some(modes) => vec![mode_option(modes)],
+            None => map_config_options(config_options),
+        };
+    }
+
+    /// Asks the assistant for another value. The menus change when it answers.
+    fn send_setting(&self, config_id: String, value: SessionConfigValue) -> bool {
+        let Some(worker) = self.worker.as_ref() else {
+            return false;
+        };
+        let sent = match value {
+            SessionConfigValue::ValueId(mode)
+                if self.session_modes.is_some() && config_id == MODE_OPTION_ID =>
             {
-                desc.models = m
-                    .choices
-                    .iter()
-                    .map(|c| ModelOption {
-                        id: c.value.clone(),
-                        label: c.name.clone(),
-                        note: c.description.clone(),
-                    })
-                    .collect();
+                worker.set_mode(mode)
+            }
+            value => worker.set_config_option(config_id, value),
+        };
+        sent.is_ok()
+    }
+
+    /// The user picked a value in a menu.
+    fn choose(&mut self, config_id: String, value: SessionConfigValue) {
+        if self.restoring.is_none() && self.send_setting(config_id, value) {
+            self.status_banner = None;
+            self.dirty = true;
+        }
+    }
+
+    /// Keeps what the user chose, once the assistant accepted it, for later chats.
+    fn remember(&mut self, config_id: String, value: SessionConfigValue) {
+        let Some(agent) = self.selected_agent_id.clone() else {
+            return;
+        };
+        let value = match value {
+            SessionConfigValue::ValueId(id) => serde_json::Value::String(id),
+            SessionConfigValue::Boolean(on) => serde_json::Value::Bool(on),
+        };
+        let chosen = self.chosen_options.entry(agent).or_default();
+        if chosen.get(&config_id) != Some(&value) {
+            chosen.insert(config_id, value);
+            self.persist_prefs();
+        }
+    }
+
+    fn forget_custom_choices(&mut self) {
+        self.chosen_options
+            .retain(|agent, _| !agent.starts_with("custom-"));
+    }
+
+    /// Gives a new session the user's choices back, one at a time: each answer is a new list.
+    /// The model goes first, since other options can depend on it.
+    fn restore_next(&mut self) {
+        let Some(tried) = &self.restoring else {
+            return;
+        };
+        let saved = self
+            .selected_agent_id
+            .as_ref()
+            .and_then(|agent| self.chosen_options.get(agent));
+        let is_model = |o: &&DynamicConfigOptionView| o.category.as_deref() == Some("model");
+        let next = saved.and_then(|saved| {
+            self.config_options
+                .iter()
+                .filter(is_model)
+                .chain(self.config_options.iter().filter(|o| !is_model(o)))
+                .filter(|o| !tried.contains(&o.id))
+                .find_map(|o| Some((o.id.clone(), restorable(o, saved.get(&o.id)?)?)))
+        });
+        if let Some((id, value)) = next {
+            if let Some(tried) = &mut self.restoring {
+                tried.insert(id.clone());
+            }
+            if self.send_setting(id, value) {
+                return;
             }
         }
+        self.restoring = None;
+        self.finish_connect();
+    }
+
+    fn selected_name(&self) -> &str {
+        self.selected_agent_id
+            .as_deref()
+            .and_then(|id| self.agents.iter().find(|a| a.id == id))
+            .map_or("The assistant", |a| a.display_name.as_str())
+    }
+
+    /// The session is ready for questions.
+    fn finish_connect(&mut self) {
+        self.connect_started_at = None;
+        self.connection = AgentConnectionState::Connected {
+            agent_name: self.selected_name().to_owned(),
+            protocol_version: Some("1".to_owned()),
+        };
+        self.sync_bridge_flags();
+        // The one to connect the next time.
+        self.persist_prefs();
+        self.send_pending();
+        self.dirty = true;
     }
 
     /// OpenCode and Oh My Pi start a chat without a model when they are not set up, so say
@@ -4730,12 +4890,11 @@ impl ChatController {
     /// A failure as one readable sentence. The full text goes to the log.
     fn agent_error(&self, raw: &str) -> String {
         log::warn!("assistant error: {raw}");
-        let name = self
-            .selected_agent_id
-            .as_deref()
-            .and_then(|id| self.agents.iter().find(|a| a.id == id))
-            .map_or("The assistant", |a| a.display_name.as_str());
-        format!("{name} reported a problem: {}", error_sentence(raw))
+        format!(
+            "{} reported a problem: {}",
+            self.selected_name(),
+            error_sentence(raw)
+        )
     }
 
     fn finish_active_turn_error(&mut self, message: String) {
@@ -4959,6 +5118,7 @@ mod tests {
             custom_agent: None,
             acknowledged_agents: Vec::new(),
             search_folders: Vec::new(),
+            chosen_options: Default::default(),
             workspace_dir: ws.to_path_buf(),
             addons_dir: ws.join("addons"),
             addon_http: None,
@@ -5349,6 +5509,157 @@ mod tests {
         wait_for(ctrl, Duration::from_secs(5), |c| {
             matches!(c.connection, AgentConnectionState::Connected { .. })
         });
+    }
+
+    /// A conversation with the fixture when it offers options (`ZN_TEST_CONFIG`), with what the
+    /// user chose earlier.
+    fn options_ctrl(
+        ws: &Path,
+        config: &str,
+        model: &str,
+        chosen: serde_json::Value,
+    ) -> ChatController {
+        let mut ctrl = make_ctrl(true, seed_db(), ws);
+        let env = &mut ctrl.commands.get_mut("fixture").expect("fixture").env;
+        env.insert("ZN_TEST_CONFIG".to_owned(), config.to_owned());
+        env.insert("ZN_TEST_MODEL".to_owned(), model.to_owned());
+        ctrl.chosen_options = serde_json::from_value(serde_json::json!({ "fixture": chosen }))
+            .expect("saved choices");
+        ctrl
+    }
+
+    /// The value of each option the chat shows, as `id=value`.
+    fn shown_values(ctrl: &mut ChatController) -> Vec<String> {
+        let options = ctrl.snapshot().config_options;
+        options
+            .iter()
+            .map(|option| match &option.kind {
+                DynamicConfigKindView::Select { current_value, .. } => {
+                    format!("{}={current_value}", option.id)
+                }
+                DynamicConfigKindView::Boolean { current_value } => {
+                    format!("{}={current_value}", option.id)
+                }
+            })
+            .collect()
+    }
+
+    fn choose(ctrl: &mut ChatController, config_id: &str, value: &str) {
+        ctrl.handle_event(make_env(ChatSidebarEvent::SetConfigOption {
+            config_id: config_id.to_owned(),
+            value: value.to_owned(),
+        }));
+    }
+
+    #[test]
+    fn saved_choices_come_back_model_first_and_before_the_first_question() {
+        let ws = temp_workspace("saved-choices");
+        // The assistant's own model has no thinking level, so `effort` exists only after the
+        // saved model is set.
+        let saved = serde_json::json!({ "effort": "high", "mode": "yolo", "model": "model-a" });
+        let mut ctrl = options_ctrl(&ws, "rich", "model-b", saved);
+        ctrl.handle_event(make_env(ChatSidebarEvent::AcknowledgeTrustWarning {
+            agent_id: "fixture".to_owned(),
+        }));
+        submit(&mut ctrl, "go");
+        wait_for(&mut ctrl, Duration::from_secs(5), idle);
+        assert!(
+            transcript(&ctrl).contains("model:model-a|mode:yolo"),
+            "{}",
+            transcript(&ctrl)
+        );
+        assert_eq!(
+            shown_values(&mut ctrl),
+            ["mode=yolo", "model=model-a", "effort=high"]
+        );
+        ctrl.shutdown();
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn a_saved_value_the_assistant_no_longer_offers_is_left_alone() {
+        let ws = temp_workspace("stale-choices");
+        let saved = serde_json::json!({ "mode": "gone", "model": true, "removed": "x" });
+        let mut ctrl = options_ctrl(&ws, "rich", "model-a", saved);
+        connect_and_ack(&mut ctrl);
+        assert_eq!(
+            shown_values(&mut ctrl),
+            ["mode=default", "model=model-a", "effort=low"]
+        );
+        assert_eq!(ctrl.status_banner, None);
+        ctrl.shutdown();
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn a_refused_change_keeps_the_real_value_and_an_accepted_one_is_remembered() {
+        let ws = temp_workspace("refused-change");
+        let mut ctrl = options_ctrl(&ws, "rich", "model-a", serde_json::json!({}));
+        connect_and_ack(&mut ctrl);
+
+        choose(&mut ctrl, "mode", "locked");
+        wait_for(&mut ctrl, Duration::from_secs(5), |c| {
+            c.status_banner.is_some()
+        });
+        assert_eq!(
+            ctrl.status_banner.as_deref(),
+            Some("Fixture Agent did not accept the change: That mode is switched off")
+        );
+        assert_eq!(shown_values(&mut ctrl)[0], "mode=default");
+        assert!(ctrl.chosen_options["fixture"].is_empty());
+
+        // Another model has no thinking level: the new list replaces the old one whole.
+        ctrl.drain_host_actions();
+        choose(&mut ctrl, "model", "model-b");
+        wait_for(&mut ctrl, Duration::from_secs(5), |c| {
+            !c.chosen_options["fixture"].is_empty()
+        });
+        assert_eq!(shown_values(&mut ctrl), ["mode=default", "model=model-b"]);
+        assert_eq!(ctrl.status_banner, None);
+        let saved = ctrl.drain_host_actions().into_iter().find_map(|a| match a {
+            HostAction::PersistPrefs { chosen_options, .. } => Some(chosen_options),
+            _ => None,
+        });
+        assert_eq!(
+            serde_json::to_value(saved.expect("saved")).expect("json"),
+            serde_json::json!({ "fixture": { "model": "model-b" } })
+        );
+        ctrl.shutdown();
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn an_assistant_with_modes_only_gets_one_mode_menu_that_comes_back() {
+        let ws = temp_workspace("modes-only");
+        let mut ctrl = options_ctrl(&ws, "modes", "model-a", serde_json::json!({}));
+        connect_and_ack(&mut ctrl);
+        assert_eq!(shown_values(&mut ctrl), ["session/mode=default"]);
+
+        choose(&mut ctrl, MODE_OPTION_ID, "plan");
+        wait_for(&mut ctrl, Duration::from_secs(5), |c| {
+            !c.chosen_options["fixture"].is_empty()
+        });
+        assert_eq!(shown_values(&mut ctrl), ["session/mode=plan"]);
+
+        // The next chat starts in the default mode and is put into the chosen one.
+        ctrl.handle_event(make_env(ChatSidebarEvent::NewChat));
+        connect_and_ack(&mut ctrl);
+        assert_eq!(shown_values(&mut ctrl), ["session/mode=plan"]);
+        ctrl.shutdown();
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn settings_from_before_the_menus_still_load() {
+        let old = r#"{"enabled":true,"selected_agent_id":"codex-acp","custom_args":[],
+            "custom_env":{},"authorized_plugins":[],"acknowledged_agents":["codex-acp"],
+            "search_folders":[]}"#;
+        let prefs: zn_ui_state::types::AiChatPrefs = serde_json::from_str(old).expect("old");
+        assert_eq!(prefs.selected_agent_id.as_deref(), Some("codex-acp"));
+        assert!(prefs.chosen_options.is_empty());
+        // Nothing chosen adds nothing to the file.
+        let written = serde_json::to_string(&prefs).expect("write");
+        assert!(!written.contains("chosen_options"));
     }
 
     #[test]
@@ -5991,6 +6302,7 @@ mod tests {
             custom_agent: None,
             acknowledged_agents: Vec::new(),
             search_folders: Vec::new(),
+            chosen_options: Default::default(),
             workspace_dir: ws.clone(),
             addons_dir: ws.join("addons"),
             addon_http: None,
@@ -6325,6 +6637,7 @@ mod tests {
             custom_agent: None,
             acknowledged_agents: Vec::new(),
             search_folders: Vec::new(),
+            chosen_options: Default::default(),
             workspace_dir: ws.clone(),
             addons_dir: ws.join("addons"),
             addon_http: None,
@@ -6374,6 +6687,7 @@ mod tests {
             custom_agent: None,
             acknowledged_agents: Vec::new(),
             search_folders: Vec::new(),
+            chosen_options: Default::default(),
             workspace_dir: ws.to_path_buf(),
             addons_dir: ws.join("addons"),
             addon_http: Some(npm.clone()),
@@ -6610,6 +6924,7 @@ mod tests {
             custom_agent: None,
             acknowledged_agents: vec!["fixture".to_owned()],
             search_folders: Vec::new(),
+            chosen_options: Default::default(),
             workspace_dir: ws.clone(),
             addons_dir: ws.join("addons"),
             addon_http: None,
@@ -6675,13 +6990,24 @@ mod tests {
                 year: None,
             })
             .collect();
-        ctrl.agents[0].models = (0..100)
-            .map(|i| ModelOption {
-                id: format!("m-{i}"),
-                label: format!("Model {i}"),
-                note: None,
-            })
-            .collect();
+        // Ids with a slash, as providers name their models, and far more than a menu takes.
+        ctrl.apply_config_options(&[ConfigOptionSummary {
+            id: "model".to_owned(),
+            name: "Model".to_owned(),
+            description: None,
+            category: Some("model".to_owned()),
+            kind: ConfigOptionKindSummary::Select {
+                current_value: "p/m-699".to_owned(),
+                options: (0..700)
+                    .map(|i| ConfigChoiceSummary {
+                        value: format!("p/m-{i}"),
+                        name: format!("Model {i}"),
+                        description: None,
+                        group: None,
+                    })
+                    .collect(),
+            },
+        }]);
         let snap = ctrl.snapshot();
         let limits = SidebarLimits::default();
         assert!(
@@ -6692,7 +7018,11 @@ mod tests {
         assert_eq!(snap.sources_total_count, 12_000);
         assert_eq!(snap.context.selected_items.len(), limits.max_selected_items);
         assert_eq!(snap.sources.len(), limits.max_sources);
-        assert_eq!(snap.agents[0].models.len(), limits.max_models_per_agent);
+        let DynamicConfigKindView::Select { choices, .. } = &snap.config_options[0].kind else {
+            panic!("a select: {:?}", snap.config_options);
+        };
+        assert_eq!(choices.len(), limits.max_config_choices);
+        assert_eq!(choices.last().expect("choices").value, "p/m-699");
         ctrl.shutdown();
         let _ = std::fs::remove_dir_all(&ws);
     }
@@ -6708,6 +7038,7 @@ mod tests {
             custom_agent: None,
             acknowledged_agents: vec!["fixture".to_owned()],
             search_folders: Vec::new(),
+            chosen_options: Default::default(),
             workspace_dir: ws.clone(),
             addons_dir: ws.join("addons"),
             addon_http: None,

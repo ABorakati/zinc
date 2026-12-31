@@ -66,6 +66,18 @@ On their own, these two can write files without asking, and OpenCode also runs c
 - The checksum catches a damaged or altered download. It does not tell you whether a new version published by the add-on's makers can be trusted.
 - To remove the add-on of Claude Code or Codex, close Zinc and delete its folder inside `ai-chat-addons`.
 
+## Mode, model and other settings
+
+The assistant decides which settings it offers, such as its **mode** (how much it asks before it acts), its **model** and how long it **thinks**. Zinc shows them as small buttons under the message box, each with an icon and the current value. The assistant's button shows its logo, and the model's button shows the logo of the model's maker when Zinc knows it. Click a button to see the choices, with what each one does, and pick one. In a narrow sidebar some buttons show only their icon; hold the pointer over it to read the value. Speed and other settings of the model are in the model's menu.
+
+**Chat settings** has a menu or a switch for every setting of the assistant, also those without a button.
+
+You can change a setting while the assistant answers. If it does not accept the change, Zinc says so and keeps showing the value in use.
+
+Zinc remembers what you picked for each assistant and sets it again in your next chat, if the assistant still offers it. So a mode in which the assistant asks nothing stays on until you pick another one. The mode is always shown under the message box, in a warning colour for the modes Zinc knows to switch off all questions. A mode without the colour is not necessarily safe: read its description.
+
+The mode is the assistant's own. Whatever it is set to, Zinc still asks before the assistant changes your library through Zinc.
+
 ## What it can read
 
 The assistant can search your **whole library**: papers, full text, figures, tables, highlights, details, collections, tags and notes.
@@ -139,6 +151,7 @@ A request to use a tool shows every choice the assistant offers.
 
 - While the chat has the focus, keys act on the chat and not on the list or the PDF.
 - **Escape** closes an open page or menu.
+- **Tab** moves to the buttons under the message box, **Enter** opens a menu, the arrow keys move in it and **Enter** picks.
 - In a question, **Tab** and the arrow keys move, **Space** chooses, **Enter** sends and **Escape** dismisses.
 - Select text in an answer and press **Ctrl+C** (**Cmd+C** on a Mac), or use the copy button under a message.
 

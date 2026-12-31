@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
-    AuthCapabilities, ClientCapabilities, ElicitationCapabilities, ElicitationFormCapabilities,
+    AuthCapabilities, BooleanConfigOptionCapabilities, ClientCapabilities,
+    ClientSessionCapabilities, SessionConfigOptionsCapabilities, ElicitationCapabilities, ElicitationFormCapabilities,
     FileSystemCapabilities, HttpHeader, InitializeResponse, McpServer, McpServerHttp, McpServerSse,
     McpServerStdio, PermissionOption, PermissionOptionKind,
     SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
@@ -66,6 +67,13 @@ impl ClientConfig {
         caps.fs = fs;
         caps.terminal = self.capabilities.allow_terminal;
         caps.auth = AuthCapabilities::new().terminal(allow_auth_terminal);
+        // Zinc draws switches, so an assistant may send on/off options.
+        caps.session = Some(
+            ClientSessionCapabilities::new().config_options(
+                SessionConfigOptionsCapabilities::new()
+                    .boolean(BooleanConfigOptionCapabilities::new()),
+            ),
+        );
         // Form mode only: no URL mode, so no assistant may ask to open a page.
         if self.questions {
             caps.elicitation =
@@ -593,6 +601,13 @@ pub enum SessionEvent {
     ConfigOptionsUpdated {
         config_options: Vec<ConfigOptionSummary>,
         model_options: Vec<ModelOptionSummary>,
+    },
+    /// The assistant accepted a change the host asked for: a config option, or with no
+    /// `config_id` the session mode. The new state came just before. A refused change is a
+    /// [`SessionEvent::ControlError`].
+    SettingChanged {
+        config_id: Option<String>,
+        value: SessionConfigValue,
     },
     OtherUpdate,
     /// Emitted when the agent requests permission for a tool call.

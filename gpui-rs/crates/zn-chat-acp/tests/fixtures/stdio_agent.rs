@@ -38,8 +38,12 @@ fn main() {
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
     let mut cancelled_seen = false;
-    let mut current_model = "model-a".to_string();
+    // `rich`: a mode, a model and a thinking level that only `model-a` has. `modes`: session
+    // modes and no config options.
+    let config = env::var("ZN_TEST_CONFIG").unwrap_or_default();
+    let mut current_model = env::var("ZN_TEST_MODEL").unwrap_or_else(|_| "model-a".to_string());
     let mut current_mode = "default".to_string();
+    let mut current_effort = "low".to_string();
     let extra_env = env::var("ZN_TEST_ECHO_ENV").unwrap_or_default();
     let auth_mode = env::var("ZN_TEST_AUTH_MODE").unwrap_or_default();
     let image_cap = env::var("ZN_TEST_IMAGE_CAP").is_ok_and(|v| v == "1");
@@ -160,6 +164,27 @@ fn main() {
                         .pointer("/params/mcpServers")
                         .and_then(Value::as_array)
                         .map_or(0, Vec::len);
+                    if !config.is_empty() {
+                        let mut result = json!({
+                            "sessionId": "sess-stdio-1",
+                            "modes": {
+                                "currentModeId": current_mode,
+                                "availableModes": [
+                                    { "id": "default", "name": "Default", "description": "Asks" },
+                                    { "id": "plan", "name": "Plan" }
+                                ]
+                            }
+                        });
+                        if config == "rich" {
+                            result["configOptions"] =
+                                rich_options(&current_mode, &current_model, &current_effort);
+                        }
+                        write_json(
+                            &mut out,
+                            &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                        );
+                        continue;
+                    }
                     write_json(
                         &mut out,
                         &json!({
@@ -195,6 +220,60 @@ fn main() {
             }
             "session/set_config_option" => {
                 if let Some(id) = id {
+                    if config == "rich" {
+                        let option = msg.pointer("/params/configId").and_then(Value::as_str);
+                        let value = msg
+                            .pointer("/params/value")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        match option {
+                            Some("mode") if value == "locked" => {
+                                write_json(
+                                    &mut out,
+                                    &json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": {
+                                            "code": -32603,
+                                            "message": "Internal error",
+                                            "data": { "details": "That mode is switched off" }
+                                        }
+                                    }),
+                                );
+                                continue;
+                            }
+                            Some("mode") => current_mode = value,
+                            Some("model") => current_model = value,
+                            Some("effort") if current_model == "model-a" => current_effort = value,
+                            _ => {
+                                write_json(
+                                    &mut out,
+                                    &json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": { "code": -32602, "message": "no such option" }
+                                    }),
+                                );
+                                continue;
+                            }
+                        }
+                        write_json(
+                            &mut out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "configOptions": rich_options(
+                                        &current_mode,
+                                        &current_model,
+                                        &current_effort
+                                    )
+                                }
+                            }),
+                        );
+                        continue;
+                    }
                     if let Some(val) = msg.pointer("/params/value").and_then(Value::as_str) {
                         current_model = val.to_string();
                     }
@@ -624,6 +703,27 @@ fn main() {
             }
         }
     }
+}
+
+fn rich_options(mode: &str, model: &str, effort: &str) -> Value {
+    let option = |id: &str, category: &str, current: &str, values: &[&str]| {
+        let options: Vec<Value> = values
+            .iter()
+            .map(|v| json!({ "value": v, "name": v, "description": format!("Uses {v}") }))
+            .collect();
+        json!({
+            "type": "select", "id": id, "name": id, "category": category,
+            "currentValue": current, "options": options
+        })
+    };
+    let mut all = vec![
+        option("mode", "mode", mode, &["default", "yolo", "locked"]),
+        option("model", "model", model, &["model-a", "model-b"]),
+    ];
+    if model == "model-a" {
+        all.push(option("effort", "thought_level", effort, &["low", "high"]));
+    }
+    Value::Array(all)
 }
 
 fn write_json(out: &mut io::BufWriter<io::StdoutLock<'_>>, value: &Value) {

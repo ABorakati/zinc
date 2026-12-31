@@ -12,7 +12,8 @@ use zn_chat_ui::{
     AgentConnectionState, AgentDescriptor, AgentProviderKind, CatalogEntryState, CatalogEntryView,
     CatalogView, ChatContextSnapshot, ChatMessageSpec, ChatQuoteItem, ChatRole, ChatScopeMode,
     ChatSidebarConfig, ChatSidebarSnapshot, ChatSidebarView, ChatSourceSpec, ChatStreamStatus,
-    CitationKind, CitationPreview, ContextChipKind, ContextChipView, ModelOption,
+    CitationKind, CitationPreview, ContextChipKind, ContextChipView, DynamicConfigChoiceView, DynamicConfigKindView,
+    DynamicConfigOptionView,
     PendingChangeView, PendingPermissionRequest, PendingQuestionView, PermissionChoiceKind,
     PermissionChoiceView, PermissionPosture, ProposalActionView, ProposalReviewItem,
     ProposalReviewStatus, QuestionFieldKindView, QuestionFieldView, QuestionOptionView,
@@ -76,6 +77,56 @@ fn apply_zinc_palette(dark: bool, cx: &mut App) {
     Theme::set_mode_now(mode, cx);
 }
 
+fn sample_options() -> Vec<DynamicConfigOptionView> {
+    let option = |id: &str, name: &str, category: &str, values: &[(&str, &str, &str)]| {
+        DynamicConfigOptionView {
+            id: id.into(),
+            name: name.into(),
+            description: None,
+            category: Some(category.into()),
+            kind: DynamicConfigKindView::Select {
+                current_value: values[0].0.into(),
+                choices: values
+                    .iter()
+                    .map(|(value, label, description)| DynamicConfigChoiceView {
+                        value: (*value).into(),
+                        label: (*label).into(),
+                        description: Some((*description).into()),
+                        group: None,
+                    })
+                    .collect(),
+            },
+        }
+    };
+    vec![
+        option(
+            "mode",
+            "Mode",
+            "mode",
+            &[
+                ("default", "Always Ask", "Asks before it changes anything"),
+                ("plan", "Plan", "Reads and plans, changes nothing"),
+                ("bypassPermissions", "Bypass permissions", "Never asks"),
+            ],
+        ),
+        option(
+            "model",
+            "Model",
+            "model",
+            &[
+                ("sonnet-5-6", "Sonnet 5.6", "For everyday tasks"),
+                ("opus-5-6", "Opus 5.6", "For complex tasks"),
+            ],
+        ),
+        option(
+            "effort",
+            "Effort",
+            "thought_level",
+            &[("high", "High", "Thinks longer"), ("low", "Low", "Answers sooner")],
+        ),
+    ]
+}
+
 fn sample_agents() -> Vec<AgentDescriptor> {
     vec![
         AgentDescriptor {
@@ -88,18 +139,6 @@ fn sample_agents() -> Vec<AgentDescriptor> {
                 method: "Existing sign-in".into(),
             },
             version: None,
-            models: vec![
-                ModelOption {
-                    id: "sonnet-5-6".into(),
-                    label: "Sonnet 5.6".into(),
-                    note: None,
-                },
-                ModelOption {
-                    id: "opus-5-6".into(),
-                    label: "Opus 5.6".into(),
-                    note: None,
-                },
-            ],
             programs: Vec::new(),
             missing_adapter_steps: None,
             upstream_url: None,
@@ -112,11 +151,6 @@ fn sample_agents() -> Vec<AgentDescriptor> {
             acp_supported: true,
             auth_status: AgentAuthStatus::Unknown,
             version: None,
-            models: vec![ModelOption {
-                id: "gemini-neon".into(),
-                label: "Gemini Neon Experimental High".into(),
-                note: None,
-            }],
             programs: Vec::new(),
             missing_adapter_steps: None,
             upstream_url: None,
@@ -131,7 +165,6 @@ fn sample_agents() -> Vec<AgentDescriptor> {
                 reason: "Needs an add-on".into(),
             },
             version: None,
-            models: vec![],
             programs: Vec::new(),
             missing_adapter_steps: Some(
                 "Install the Codex ACP add-on with npm, then click Refresh assistants.".into(),
@@ -280,7 +313,7 @@ fn sample_snapshot(state: &str) -> (ChatSidebarSnapshot, bool, bool) {
         ai_chat_enabled: true,
         agents: sample_agents(),
         selected_agent_id: Some("claude-acp".into()),
-        selected_model_id: None,
+        config_options: sample_options(),
         permission_posture: PermissionPosture::ReadAndProposals,
         scope_mode: ChatScopeMode::WholeLibrary,
         scope_item_count: 1,
@@ -388,7 +421,6 @@ fn sample_snapshot(state: &str) -> (ChatSidebarSnapshot, bool, bool) {
                             reason: "Needs an add-on".into(),
                         },
                         version: None,
-                        models: vec![],
                         programs: Vec::new(),
                         missing_adapter_steps: Some(
                             "Install @agentclientprotocol/claude-agent-acp with npm.".into(),
@@ -407,7 +439,6 @@ fn sample_snapshot(state: &str) -> (ChatSidebarSnapshot, bool, bool) {
                             reason: "Needs an add-on".into(),
                         },
                         version: None,
-                        models: vec![],
                         programs: Vec::new(),
                         missing_adapter_steps: Some(
                             "Install @agentclientprotocol/codex-acp with npm.".into(),
@@ -517,7 +548,6 @@ fn sample_snapshot(state: &str) -> (ChatSidebarSnapshot, bool, bool) {
                     reason: "Not installed".into(),
                 },
                 version: None,
-                models: vec![],
                 programs: Vec::new(),
                 missing_adapter_steps: None,
                 upstream_url: None,
@@ -534,7 +564,6 @@ fn sample_snapshot(state: &str) -> (ChatSidebarSnapshot, bool, bool) {
         }
         "thinking" => (
             ChatSidebarSnapshot {
-                selected_model_id: Some("sonnet-5-6".into()),
                 scope_mode: ChatScopeMode::WholeLibrary,
                 scope_item_count: 142,
                 selected_item_count: 0,
@@ -562,7 +591,6 @@ fn sample_snapshot(state: &str) -> (ChatSidebarSnapshot, bool, bool) {
         ),
         "tool" => (
             ChatSidebarSnapshot {
-                selected_model_id: Some("sonnet-5-6".into()),
                 scope_mode: ChatScopeMode::WholeLibrary,
                 scope_item_count: 142,
                 selected_item_count: 0,
@@ -610,7 +638,6 @@ fn sample_snapshot(state: &str) -> (ChatSidebarSnapshot, bool, bool) {
         ),
         "approval" => (
             ChatSidebarSnapshot {
-                selected_model_id: Some("sonnet-5-6".into()),
                 scope_mode: ChatScopeMode::WholeLibrary,
                 scope_item_count: 142,
                 selected_item_count: 0,
@@ -676,7 +703,6 @@ fn sample_snapshot(state: &str) -> (ChatSidebarSnapshot, bool, bool) {
         ),
         "approval-danger" => (
             ChatSidebarSnapshot {
-                selected_model_id: Some("sonnet-5-6".into()),
                 scope_mode: ChatScopeMode::WholeLibrary,
                 scope_item_count: 142,
                 selected_item_count: 0,
@@ -790,7 +816,6 @@ fn sample_snapshot(state: &str) -> (ChatSidebarSnapshot, bool, bool) {
         ),
         "chips" => (
             ChatSidebarSnapshot {
-                selected_model_id: Some("sonnet-5-6".into()),
                 scope_mode: ChatScopeMode::WholeLibrary,
                 trusted_citations: TrustedCitations::whole_library(),
                 active_collection_name: Some("Digital Pathology".into()),
@@ -843,7 +868,6 @@ fn sample_snapshot(state: &str) -> (ChatSidebarSnapshot, bool, bool) {
         ),
         "plus-menu" => (
             ChatSidebarSnapshot {
-                selected_model_id: Some("sonnet-5-6".into()),
                 scope_mode: ChatScopeMode::WholeLibrary,
                 trusted_citations: TrustedCitations::whole_library(),
                 active_collection_name: Some("Digital Pathology".into()),
@@ -860,7 +884,6 @@ fn sample_snapshot(state: &str) -> (ChatSidebarSnapshot, bool, bool) {
         ),
         "limited" => (
             ChatSidebarSnapshot {
-                selected_model_id: Some("sonnet-5-6".into()),
                 scope_mode: ChatScopeMode::SelectedItems,
                 scope_item_count: 2,
                 selected_item_count: 2,
@@ -932,7 +955,6 @@ fn sample_snapshot(state: &str) -> (ChatSidebarSnapshot, bool, bool) {
             }
             (
                 ChatSidebarSnapshot {
-                    selected_model_id: Some("sonnet-5-6".into()),
                     scope_mode: ChatScopeMode::WholeLibrary,
                     trusted_citations: TrustedCitations::whole_library(),
                     connection: AgentConnectionState::Connected {
@@ -996,7 +1018,6 @@ fn sample_snapshot(state: &str) -> (ChatSidebarSnapshot, bool, bool) {
         ),
         "streaming" => (
             ChatSidebarSnapshot {
-                selected_model_id: Some("sonnet-5-6".into()),
                 connection: AgentConnectionState::Connected {
                     agent_name: "Claude Code".into(),
                     protocol_version: Some("1".into()),
@@ -1034,7 +1055,6 @@ fn sample_snapshot(state: &str) -> (ChatSidebarSnapshot, bool, bool) {
         "permission" => (
             ChatSidebarSnapshot {
                 selected_agent_id: Some("antigravity-acp".into()),
-                selected_model_id: Some("gemini-neon".into()),
                 trust_warning: TrustWarningState {
                     required: true,
                     acknowledged: true,
@@ -1149,7 +1169,6 @@ fn sample_snapshot(state: &str) -> (ChatSidebarSnapshot, bool, bool) {
             };
             (
                 ChatSidebarSnapshot {
-                    selected_model_id: Some("sonnet-5-6".into()),
                     connection: AgentConnectionState::Connected {
                         agent_name: "Claude Code".into(),
                         protocol_version: Some("1".into()),
@@ -1172,7 +1191,6 @@ fn sample_snapshot(state: &str) -> (ChatSidebarSnapshot, bool, bool) {
         }
         "edits" => (
             ChatSidebarSnapshot {
-                selected_model_id: Some("sonnet-5-6".into()),
                 connection: AgentConnectionState::Connected {
                     agent_name: "Claude Code".into(),
                     protocol_version: Some("1".into()),
@@ -1228,7 +1246,6 @@ fn sample_snapshot(state: &str) -> (ChatSidebarSnapshot, bool, bool) {
         ),
         "quotes" => (
             ChatSidebarSnapshot {
-                selected_model_id: Some("sonnet-5-6".into()),
                 connection: AgentConnectionState::Connected {
                     agent_name: "Claude Code".into(),
                     protocol_version: Some("1".into()),
@@ -1298,7 +1315,6 @@ fn sample_snapshot(state: &str) -> (ChatSidebarSnapshot, bool, bool) {
         ),
         "settings" => (
             ChatSidebarSnapshot {
-                selected_model_id: Some("sonnet-5-6".into()),
                 connection: AgentConnectionState::Connected {
                     agent_name: "Claude Code".into(),
                     protocol_version: Some("1".into()),
@@ -1310,7 +1326,6 @@ fn sample_snapshot(state: &str) -> (ChatSidebarSnapshot, bool, bool) {
         ),
         "rich" => (
             ChatSidebarSnapshot {
-                selected_model_id: Some("sonnet-5-6".into()),
                 connection: AgentConnectionState::Connected {
                     agent_name: "Claude Code".into(),
                     protocol_version: Some("1".into()),
@@ -1368,7 +1383,6 @@ fn sample_snapshot(state: &str) -> (ChatSidebarSnapshot, bool, bool) {
         ),
         "rich-streaming" => (
             ChatSidebarSnapshot {
-                selected_model_id: Some("sonnet-5-6".into()),
                 connection: AgentConnectionState::Connected {
                     agent_name: "Claude Code".into(),
                     protocol_version: Some("1".into()),
@@ -1421,7 +1435,6 @@ fn sample_snapshot(state: &str) -> (ChatSidebarSnapshot, bool, bool) {
         ),
         "citations" => (
             ChatSidebarSnapshot {
-                selected_model_id: Some("sonnet-5-6".into()),
                 connection: AgentConnectionState::Connected {
                     agent_name: "Claude Code".into(),
                     protocol_version: Some("1".into()),
@@ -1512,7 +1525,6 @@ fn sample_snapshot(state: &str) -> (ChatSidebarSnapshot, bool, bool) {
         ),
         _ => (
             ChatSidebarSnapshot {
-                selected_model_id: Some("sonnet-5-6".into()),
                 connection: AgentConnectionState::Connected {
                     agent_name: "Claude Code".into(),
                     protocol_version: Some("1".into()),

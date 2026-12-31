@@ -13,6 +13,7 @@
 //!   and approving/rejecting/committing proposals emit typed events and never
 //!   fabricate accepted transcript messages, agents, sign-in state, or library edits.
 
+mod config_menu;
 pub mod contract;
 pub mod diagram;
 pub mod math;
@@ -31,7 +32,7 @@ pub use contract::{
     ChatControllerEnvelope, ChatEventPayload, ChatLimits, ChatMessageSpec, ChatPolicyError,
     ChatQuoteItem, ChatRole, ChatScopeMode, ChatSidebarEvent, ChatSidebarSnapshot, ChatSourceSpec,
     ChatStreamStatus, ChatUiEvent, ChatViewSpec, CitationKind, CitationPreview,
-    DynamicConfigChoiceView, DynamicConfigKindView, DynamicConfigOptionView, ModelOption,
+    DynamicConfigChoiceView, DynamicConfigKindView, DynamicConfigOptionView,
     PendingQuestionView, PermissionChoiceKind, PermissionChoiceView, QuestionFieldKindView,
     QuestionFieldView, QuestionOptionView, QuestionReply, QuestionTextFormat,
     CatalogEntryState, CatalogEntryView, CatalogView, ContextChipKind, ContextChipView, PendingChangeView, PendingPermissionRequest, SignInMethodView, SignInView, PermissionPosture, ProposalActionView, ProposalReviewItem,

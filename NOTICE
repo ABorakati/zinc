@@ -48,6 +48,12 @@ subject to its own license terms:
   License: ISC
   Source: https://lucide.dev
 
+- LobeHub Icons and the Oh My Pi mark (logos of assistants and models in AI Chat;
+  see gpui-rs/assets/icons/LICENSE-brand-icons.txt). The logos are trademarks of
+  their owners.
+  License: MIT
+  Sources: https://github.com/lobehub/lobe-icons , https://github.com/can1357/oh-my-pi
+
 - Ely GPUI Components (ely-core, ely-chat, ely-agent, ely-documents)
   License: MIT
   Source: https://github.com/ELY-Open-Source/Ely-GPUI-Components

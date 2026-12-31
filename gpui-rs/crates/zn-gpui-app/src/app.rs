@@ -6504,6 +6504,7 @@ impl ZincApp {
             custom_agent,
             acknowledged_agents,
             search_folders,
+            chosen_options,
             attachments_base_dir,
         ) = {
             let st = self.state.read(cx);
@@ -6528,6 +6529,7 @@ impl ZincApp {
                 custom,
                 st.ai_chat.acknowledged_agents.clone(),
                 st.ai_chat.search_folders.clone(),
+                st.ai_chat.chosen_options.clone(),
                 st.attachments_base_dir.clone(),
             )
         };
@@ -6603,6 +6605,7 @@ impl ZincApp {
                 custom_agent,
                 acknowledged_agents,
                 search_folders,
+                chosen_options,
                 workspace_dir,
                 addons_dir,
                 addon_http: None,
@@ -6737,12 +6740,14 @@ impl ZincApp {
                     custom_agent,
                     acknowledged_agents,
                     search_folders,
+                    chosen_options,
                 } => {
                     self.state.update(cx, |st, cx| {
                         st.ai_chat.enabled = enabled;
                         st.ai_chat.selected_agent_id = selected_agent_id;
                         st.ai_chat.acknowledged_agents = acknowledged_agents;
                         st.ai_chat.search_folders = search_folders;
+                        st.ai_chat.chosen_options = chosen_options;
                         match custom_agent {
                             Some(c) => {
                                 st.ai_chat.custom_name = Some(c.name);

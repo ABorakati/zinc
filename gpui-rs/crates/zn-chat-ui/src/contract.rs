@@ -39,7 +39,8 @@ impl Default for ChatLimits {
 #[serde(rename_all = "camelCase")]
 pub struct SidebarLimits {
     pub max_agents: usize,
-    pub max_models_per_agent: usize,
+    pub max_config_options: usize,
+    pub max_config_choices: usize,
     pub max_selected_items: usize,
     pub max_sources: usize,
     pub max_proposals: usize,
@@ -54,7 +55,9 @@ impl Default for SidebarLimits {
     fn default() -> Self {
         Self {
             max_agents: 16,
-            max_models_per_agent: 64,
+            max_config_options: 32,
+            // Some assistants list every model of every provider.
+            max_config_choices: 500,
             max_selected_items: 100,
             max_sources: 64,
             max_proposals: 64,
@@ -783,16 +786,6 @@ pub enum AgentAuthStatus {
     },
 }
 
-/// One controller-advertised model option for an ACP agent.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ModelOption {
-    pub id: String,
-    pub label: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub note: Option<String>,
-}
-
 /// Descriptor for an installed external CLI agent reported by the controller.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -809,8 +802,6 @@ pub struct AgentDescriptor {
     /// Paths of the programs Zinc found for it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub programs: Vec<String>,
-    #[serde(default)]
-    pub models: Vec<ModelOption>,
     /// Plain-language instructions shown when the assistant is installed without its adapter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missing_adapter_steps: Option<String>,
@@ -977,6 +968,11 @@ pub fn default_external_cli_trust_notice() -> &'static str {
 pub struct DynamicConfigChoiceView {
     pub value: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// The name of the group the assistant put it in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 /// Kind of a generic session option advertised by the connected assistant.
@@ -992,13 +988,14 @@ pub enum DynamicConfigKindView {
     },
 }
 
-/// Generic session configuration option (e.g. reasoning effort, speed, mode).
-/// Options with category `"model"` are shown in the Model selector instead.
+/// Generic session configuration option (e.g. model, reasoning effort, speed, mode).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DynamicConfigOptionView {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
     pub kind: DynamicConfigKindView,
@@ -1614,10 +1611,6 @@ pub struct ChatSidebarSnapshot {
     pub agents: Vec<AgentDescriptor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_agent_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub selected_model_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub current_mode: Option<String>,
     #[serde(default)]
     pub config_options: Vec<DynamicConfigOptionView>,
     /// The selected assistant is started so that it asks before it writes files or runs commands.
@@ -1690,8 +1683,6 @@ impl Default for ChatSidebarSnapshot {
             ai_chat_enabled: false,
             agents: Vec::new(),
             selected_agent_id: None,
-            selected_model_id: None,
-            current_mode: None,
             config_options: Vec::new(),
             asks_first: false,
             pending_permissions: Vec::new(),
@@ -1740,25 +1731,26 @@ impl ChatSidebarSnapshot {
                     field: "agent.displayName",
                 });
             }
-            if agent.models.len() > sidebar_limits.max_models_per_agent {
-                return Err(ChatPolicyError::InvalidIdentifier {
-                    field: "agent.models",
-                });
-            }
-            for model in &agent.models {
-                validate_identifier(&model.id, "model.id", chat_limits.max_id_bytes)?;
-                if contains_nul(&model.label) {
-                    return Err(ChatPolicyError::ContainsNulByte {
-                        field: "model.label",
-                    });
-                }
-            }
         }
         if let Some(id) = self.selected_agent_id.as_deref() {
             validate_identifier(id, "selectedAgentId", chat_limits.max_id_bytes)?;
         }
-        if let Some(id) = self.selected_model_id.as_deref() {
-            validate_identifier(id, "selectedModelId", chat_limits.max_id_bytes)?;
+        if self.config_options.len() > sidebar_limits.max_config_options {
+            return Err(ChatPolicyError::InvalidIdentifier {
+                field: "configOptions",
+            });
+        }
+        // Ids and values are the assistant's own, such as `provider/model`: only their size is
+        // checked, because one odd value must not hold back the whole conversation.
+        for option in &self.config_options {
+            let DynamicConfigKindView::Select { choices, .. } = &option.kind else {
+                continue;
+            };
+            if choices.len() > sidebar_limits.max_config_choices {
+                return Err(ChatPolicyError::InvalidIdentifier {
+                    field: "configOptions.choices",
+                });
+            }
         }
         if contains_nul(&self.trust_warning.notice) {
             return Err(ChatPolicyError::ContainsNulByte {
@@ -1904,10 +1896,6 @@ pub enum ChatSidebarEvent {
     },
     SelectAgent {
         agent_id: String,
-    },
-    SelectModel {
-        agent_id: String,
-        model_id: String,
     },
     SetConfigOption {
         config_id: String,

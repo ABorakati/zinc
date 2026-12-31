@@ -199,9 +199,9 @@ impl ChatController {
             Ok(()) => {
                 self.set_catalog_state(&id, CatalogState::Available);
                 self.acknowledged_agents.remove(&id);
+                self.chosen_options.remove(&id);
                 if self.selected_agent_id.as_deref() == Some(id.as_str()) {
                     self.selected_agent_id = None;
-                    self.selected_model_id = None;
                     self.sync_trust_for_selected_agent();
                 }
                 self.persist_prefs();

@@ -75,6 +75,12 @@ const BUNDLED_COMPONENTS: &[BundledComponent] = &[
         license: "SIL OFL 1.1",
         url: "https://github.com/jpswalsh/academicons",
     },
+    BundledComponent {
+        name: "LobeHub Icons and the Oh My Pi mark",
+        purpose: "Logos of the assistants and models in AI Chat.",
+        license: "MIT",
+        url: "https://github.com/lobehub/lobe-icons",
+    },
 ];
 
 /// One third-party Rust library entry embedded from `assets/third-party/rust-crates.json`.

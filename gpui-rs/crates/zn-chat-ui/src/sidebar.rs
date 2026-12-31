@@ -14,10 +14,10 @@
 //! - Pending library edits appear as a compact chip above the composer ("1 edit to review")
 //!   that opens the review overlay (Approve / Reject / Apply edit).
 //! - Composer: one rounded box with Ely's `TextInput` on top; inside below it,
-//!   "+" (scope/papers) and edit permission toggle on the left, compact assistant/model
-//!   menu (`DropdownMenu`) and round up-arrow `SendButton` (turns into Stop while busy)
-//!   on the right. At narrow widths (280px), the model label shortens first, then the
-//!   permission text hides; nothing wraps to a second row or overflows.
+//!   "+" (scope/papers) and edit permission toggle on the left, the assistant's and its
+//!   options' menus and round up-arrow `SendButton` (turns into Stop while busy) on the
+//!   right. At narrow widths (280px), values hide before icons; nothing wraps to a second
+//!   row or overflows.
 //! - Under the box, small and muted: the scope chip ("1 paper", "Collection: 329 papers")
 //!   opening the scope menu (4 scope choices, "Send titles" switch, Clear, trusted papers).
 //! - Privacy notice shown once per assistant (remembered in prefs) and re-openable from
@@ -61,6 +61,9 @@ use zn_ui_theme::{ElasticScroll, ScrollEdges, elastic_viewport};
 /// Key context of the pane. The host keeps its single-key and editing shortcuts out of it.
 pub const PANE_KEY_CONTEXT: &str = "ZnChat";
 
+use crate::config_menu::{
+    Face, Host, OpenMenu, OptionMenu, Row, assistant_icon, current_label, dropdown, row_menus,
+};
 use crate::contract::{
     ActiveTurnState, AddonSetupPhase, AddonSetupView, AgentAuthStatus, AgentConnectionState,
     AgentDescriptor, CatalogEntryState, CatalogEntryView, CatalogView, ChatControllerEnvelope,
@@ -97,6 +100,15 @@ pub struct ChatSidebarConfig {
     /// Folder where pasted clipboard images are saved before emitting `AttachPaths`.
     /// When `None`, image paste is ignored.
     pub paste_dir: Option<PathBuf>,
+}
+
+/// What fits in the row under the message box.
+struct RowFit {
+    /// The room for each option button's value; `None` draws the icon alone.
+    labels: Vec<Option<Pixels>>,
+    /// The assistant's name; `None` draws an icon alone.
+    assistant: Option<SharedString>,
+    asks_in_words: bool,
 }
 
 /// One transcript row owned by [`ChatSidebarView`].
@@ -468,9 +480,10 @@ pub struct ChatSidebarView {
     ai_chat_enabled: bool,
     agents: Vec<AgentDescriptor>,
     selected_agent_id: Option<String>,
-    selected_model_id: Option<String>,
-    current_mode: Option<String>,
     config_options: Vec<DynamicConfigOptionView>,
+    /// The keys of the open option menu, if any.
+    menu_focus: FocusHandle,
+    open_menu: OpenMenu,
     asks_first: bool,
     pending_permissions: Vec<PendingPermissionRequest>,
     pending_changes: Vec<PendingChangeView>,
@@ -624,9 +637,9 @@ impl ChatSidebarView {
             ai_chat_enabled: false,
             agents: Vec::new(),
             selected_agent_id: None,
-            selected_model_id: None,
-            current_mode: None,
             config_options: Vec::new(),
+            menu_focus: cx.focus_handle(),
+            open_menu: OpenMenu::default(),
             asks_first: false,
             pending_permissions: Vec::new(),
             pending_changes: Vec::new(),
@@ -1678,9 +1691,14 @@ impl ChatSidebarView {
         self.ai_chat_enabled = snapshot.ai_chat_enabled;
         self.agents = snapshot.agents;
         self.selected_agent_id = snapshot.selected_agent_id;
-        self.selected_model_id = snapshot.selected_model_id;
-        self.current_mode = snapshot.current_mode;
         self.config_options = snapshot.config_options;
+        // A change can remove an option whose menu is open: the keys go back to the message box.
+        if self.menu_focus.is_focused(window)
+            && let Some(open) = self.open_menu.borrow().as_deref()
+            && !self.config_options.iter().any(|o| o.id == open)
+        {
+            self.focus_composer(window, cx);
+        }
         self.asks_first = snapshot.asks_first;
         self.pending_permissions = snapshot.pending_permissions;
         self.pending_changes = snapshot.pending_changes;
@@ -2008,7 +2026,7 @@ impl ChatSidebarView {
         let env = self.emit_event(ChatSidebarEvent::SubmitPrompt {
             text: trimmed,
             agent_id: self.selected_agent_id.clone(),
-            model_id: self.selected_model_id.clone(),
+            model_id: self.current_model(),
             include_context: self.context.include_in_prompt,
             quotes,
         });
@@ -2127,123 +2145,147 @@ impl ChatSidebarView {
         self.agents.iter().find(|a| a.id == id)
     }
 
-    fn assistant_model_char_budgets(&self) -> (usize, usize) {
-        let width_f32: f32 = self.sidebar_width.into();
-        if width_f32 < 310. {
-            (6, 6)
-        } else if width_f32 < 390. {
-            (11, 11)
-        } else if width_f32 < 480. {
-            (14, 16)
-        } else {
-            (18, 28)
-        }
+    fn current_model(&self) -> Option<String> {
+        self.config_options
+            .iter()
+            .find(|o| o.category.as_deref() == Some("model"))
+            .and_then(|o| match &o.kind {
+                DynamicConfigKindView::Select { current_value, .. } => Some(current_value.clone()),
+                DynamicConfigKindView::Boolean { .. } => None,
+            })
+    }
+
+    fn assistant_name(&self) -> &str {
+        self.selected_agent()
+            .map(|a| a.display_name.as_str())
+            .unwrap_or("Assistant")
     }
 
     fn compact_assistant_label(&self) -> SharedString {
-        let (max_agent, _) = self.assistant_model_char_budgets();
-        let name = self
-            .selected_agent()
-            .map(|a| a.display_name.as_str())
-            .unwrap_or("Assistant");
-        shorten_label(name, max_agent).into()
+        let width_f32: f32 = self.sidebar_width.into();
+        let max_chars = if width_f32 < 310. {
+            6
+        } else if width_f32 < 390. {
+            11
+        } else if width_f32 < 480. {
+            14
+        } else {
+            18
+        };
+        shorten_label(self.assistant_name(), max_chars).into()
     }
 
-    fn compact_model_label(&self) -> SharedString {
-        let (_, max_model) = self.assistant_model_char_budgets();
-        let is_connected = matches!(self.connection, AgentConnectionState::Connected { .. });
-        let model_name = self.selected_agent().and_then(|a| {
-            self.selected_model_id
-                .as_deref()
-                .and_then(|mid| a.models.iter().find(|m| m.id == mid))
-                .map(|m| m.label.as_str())
-                .or_else(|| {
-                    is_connected
-                        .then(|| a.models.first().map(|m| m.label.as_str()))
-                        .flatten()
-                })
-        });
-        match model_name {
-            Some(m) => shorten_label(m, max_model).into(),
-            None => shorten_label("Model", max_model).into(),
+    /// What fits under the message box beside the icons: the room of each button's value, the
+    /// assistant's name, and the words of "Asks first". Values go before icons, and the mode's
+    /// value stays.
+    fn fit_row(&self, menus: &[Vec<DynamicConfigOptionView>]) -> RowFit {
+        // Widths of the sidebar's padding, an icon button with its gap, and one letter.
+        const PADDING: f32 = 34.;
+        const BUTTON: f32 = 28.;
+        const LETTER: f32 = 7.;
+        let text = |s: &str| s.chars().count() as f32 * LETTER + 4.;
+        let asks = if self.asks_first { 20. } else { 0. };
+        let buttons = (4 + menus.len()) as f32;
+        let mut spare = f32::from(self.sidebar_width) - PADDING - buttons * BUTTON - asks;
+        let mut labels = vec![None; menus.len()];
+        let mut take = |category: &str, spare: &mut f32| {
+            for (menu, label) in menus.iter().zip(&mut labels) {
+                if menu[0].category.as_deref() != Some(category) {
+                    continue;
+                }
+                let want = text(&current_label(&menu[0]));
+                if category == "mode" {
+                    *label = Some(px(want.min(spare.max(4. * LETTER))));
+                } else if want <= *spare {
+                    *label = Some(px(want));
+                } else {
+                    continue;
+                }
+                *spare -= want.min(spare.max(0.));
+            }
+        };
+        take("mode", &mut spare);
+        take("thought_level", &mut spare);
+        take("model", &mut spare);
+        // The assistant's name has a chevron, and is cut rather than hidden while enough shows.
+        let name = self.assistant_name();
+        let room = ((spare - 22.) / LETTER).max(0.) as usize;
+        let assistant = (room >= name.chars().count().min(8))
+            .then(|| SharedString::from(shorten_label(name, room.min(18))));
+        if let Some(assistant) = &assistant {
+            spare -= text(assistant) + 18.;
+        }
+        RowFit {
+            labels,
+            assistant,
+            asks_in_words: spare >= 66.,
         }
     }
 
-    fn build_assistant_menu(&self, cx: &mut Context<Self>) -> Menu {
-        let mut menu = Menu::new();
+    fn menu_host(&self, cx: &Context<Self>) -> Host {
+        Host {
+            focus: self.menu_focus.clone(),
+            open: self.open_menu.clone(),
+            view: cx.entity().downgrade(),
+        }
+    }
+
+    fn assistant_rows(&self) -> Vec<Row> {
+        let mut rows = Vec::with_capacity(self.agents.len() + 2);
         if !self.agents.is_empty() {
-            let mut items = Vec::new();
-            for agent in &self.agents {
-                let selected = self.selected_agent_id.as_deref() == Some(agent.id.as_str());
-                let suffix = if !agent.installed {
-                    " (not installed)"
-                } else if !agent.acp_supported {
-                    " (needs add-on)"
-                } else {
-                    ""
-                };
-                let label = format!(
+            rows.push(Row::Heading("Assistant".into()));
+        }
+        for agent in &self.agents {
+            let suffix = if !agent.installed {
+                " (not installed)"
+            } else if !agent.acp_supported {
+                " (needs add-on)"
+            } else {
+                ""
+            };
+            rows.push(Row::action(
+                "assistant",
+                &agent.id,
+                format!(
                     "{}{suffix}",
                     sanitize_display_text(&agent.display_name, 48, false)
-                );
-                let agent_id = agent.id.clone();
-                let weak = cx.entity().downgrade();
-                items.push(
-                    MenuItem::radio(label, selected)
-                        .disabled(!agent.is_selectable())
-                        .on_click(move |_, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                this.emit_event(ChatSidebarEvent::SelectAgent {
-                                    agent_id: agent_id.clone(),
-                                });
-                                cx.notify();
-                            });
-                        }),
-                );
-            }
-            menu = menu.group("Assistant", items);
+                ),
+                assistant_icon(Some(agent.kind)),
+                self.selected_agent_id.as_deref() == Some(agent.id.as_str()),
+                !agent.is_selectable(),
+                ChatSidebarEvent::SelectAgent {
+                    agent_id: agent.id.clone(),
+                },
+            ));
         }
-        let weak_add = cx.entity().downgrade();
-        menu.group(
-            "",
-            vec![MenuItem::new("Add assistant…").on_click(move |_, cx| {
-                let _ = weak_add.update(cx, |this, cx| {
-                    this.emit_event(ChatSidebarEvent::OpenCatalog);
-                    cx.notify();
-                });
-            })],
-        )
+        rows.push(Row::Heading(String::new()));
+        rows.push(Row::action(
+            "add",
+            "assistant",
+            "Add assistant…".into(),
+            Icon::new(IconName::Plus),
+            false,
+            false,
+            ChatSidebarEvent::OpenCatalog,
+        ));
+        rows
     }
 
-    fn build_model_menu(&self, cx: &mut Context<Self>) -> Menu {
-        let menu = Menu::new();
-        let Some(agent) = self.selected_agent() else {
-            return menu;
-        };
-        if agent.models.is_empty() {
-            return menu;
+    fn option_menu(
+        &self,
+        id: String,
+        options: Vec<DynamicConfigOptionView>,
+        label_room: Option<Pixels>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        OptionMenu {
+            id: id.into(),
+            options,
+            assistant: self.selected_agent().map(|a| a.kind),
+            label_room,
+            host: self.menu_host(cx),
         }
-        let mut items = Vec::new();
-        for model in &agent.models {
-            let selected = self.selected_model_id.as_deref() == Some(model.id.as_str());
-            let agent_id = agent.id.clone();
-            let model_id = model.id.clone();
-            let weak = cx.entity().downgrade();
-            items.push(
-                MenuItem::radio(sanitize_display_text(&model.label, 64, false), selected).on_click(
-                    move |_, cx| {
-                        let _ = weak.update(cx, |this, cx| {
-                            this.emit_event(ChatSidebarEvent::SelectModel {
-                                agent_id: agent_id.clone(),
-                                model_id: model_id.clone(),
-                            });
-                            cx.notify();
-                        });
-                    },
-                ),
-            );
-        }
-        menu.group("Model", items)
+        .render(cx)
     }
 
     /// Not installed last. A row keeps its place when its setup finishes, so that nobody clicks
@@ -3012,11 +3054,24 @@ impl ChatSidebarView {
                                 .gap(px(2.))
                                 .child(
                                     div()
-                                        .truncate()
-                                        .text_size(text_sm)
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(colors.fg)
-                                        .child(name),
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            assistant_icon(Some(agent.kind))
+                                                .size(IconSize::Sm)
+                                                .color(colors.fg),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(text_sm)
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(colors.fg)
+                                                .child(name),
+                                        ),
                                 )
                                 .child(
                                     div().flex().flex_row().child(
@@ -4923,20 +4978,10 @@ impl ChatSidebarView {
             ))
         });
 
-        let current_mode_text = self
-            .current_mode
-            .as_deref()
-            .map(|m| sanitize_display_text(m, 64, false));
         let custom_summary = self
             .custom_agent_summary
             .as_deref()
             .map(|s| sanitize_display_text(s, 180, false));
-        let extra_config_opts: Vec<DynamicConfigOptionView> = self
-            .config_options
-            .iter()
-            .filter(|o| o.category.as_deref() != Some("model"))
-            .cloned()
-            .collect();
 
         let is_connecting = matches!(self.connection, AgentConnectionState::Connecting);
         let acked = !self.is_trust_gate_blocking();
@@ -5179,34 +5224,25 @@ impl ChatSidebarView {
                     ),
             );
 
-        if let Some(mode) = current_mode_text {
-            body = body.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .text_size(theme.text_size(TextSize::Xs))
-                            .text_color(colors.fg_muted)
-                            .child("Mode"),
-                    )
-                    .child(
-                        div()
-                            .text_size(theme.text_size(TextSize::Xs))
-                            .text_color(colors.fg)
-                            .child(mode),
-                    ),
-            );
-        }
-
-        if !extra_config_opts.is_empty() {
+        if !self.config_options.is_empty() {
             let mut opts_box = div().flex().flex_col().gap(px(8.));
-            for opt in extra_config_opts {
+            let label_room = Some((self.sidebar_width - px(180.)).clamp(px(60.), px(200.)));
+            for opt in self.config_options.clone() {
                 let opt_name = sanitize_display_text(&opt.name, 64, false);
                 let opt_id = opt.id.clone();
+                let description = opt
+                    .description
+                    .as_deref()
+                    .map(|d| sanitize_display_text(d, 240, false));
+                let title = div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(theme.text_size(TextSize::Xs))
+                    .text_color(colors.fg_muted)
+                    .child(opt_name.clone())
+                    .when_some(description, |title, description| {
+                        title.child(div().text_color(colors.fg_subtle).child(description))
+                    });
                 match opt.kind {
                     DynamicConfigKindView::Boolean { current_value } => {
                         let weak_opt = cx.entity().downgrade();
@@ -5217,17 +5253,13 @@ impl ChatSidebarView {
                                 .items_center()
                                 .justify_between()
                                 .gap(px(8.))
-                                .child(
-                                    div()
-                                        .text_size(theme.text_size(TextSize::Xs))
-                                        .text_color(colors.fg_muted)
-                                        .child(opt_name),
-                                )
+                                .child(title)
                                 .child(
                                     Switch::new(
                                         SharedString::from(format!("cfg-bool-{opt_id}")),
                                         current_value,
                                     )
+                                    .name(opt_name)
                                     .on_change(
                                         move |next, _, cx| {
                                             let _ = weak_opt.update(cx, |this, cx| {
@@ -5244,15 +5276,8 @@ impl ChatSidebarView {
                                 ),
                         );
                     }
-                    DynamicConfigKindView::Select {
-                        current_value,
-                        choices,
-                    } => {
-                        let current_label = choices
-                            .iter()
-                            .find(|c| c.value == current_value)
-                            .map(|c| sanitize_display_text(&c.label, 48, false))
-                            .unwrap_or_else(|| sanitize_display_text(&current_value, 48, false));
+                    DynamicConfigKindView::Select { .. } => {
+                        let id = format!("settings-option-{opt_id}");
                         opts_box = opts_box.child(
                             div()
                                 .flex()
@@ -5260,18 +5285,8 @@ impl ChatSidebarView {
                                 .items_center()
                                 .justify_between()
                                 .gap(px(8.))
-                                .child(
-                                    div()
-                                        .text_size(theme.text_size(TextSize::Xs))
-                                        .text_color(colors.fg_muted)
-                                        .child(opt_name),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(theme.text_size(TextSize::Xs))
-                                        .text_color(colors.fg)
-                                        .child(current_label),
-                                ),
+                                .child(title)
+                                .child(self.option_menu(id, vec![opt], label_room, cx)),
                         );
                     }
                 }
@@ -6477,15 +6492,30 @@ impl ChatSidebarView {
     }
 
     fn render_composer(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let assistant_menu = self.build_assistant_menu(cx);
-        let model_menu = self.build_model_menu(cx);
         let attach_menu = self.build_attach_menu(cx);
         let enabled = self.controller_attached && self.ai_chat_enabled;
         let is_connected = matches!(self.connection, AgentConnectionState::Connected { .. });
-        let has_models = self.selected_agent().is_some_and(|a| !a.models.is_empty());
-        let model_enabled = enabled && is_connected && has_models;
-        let assistant_label = self.compact_assistant_label();
-        let model_label = self.compact_model_label();
+        let menus = if enabled && is_connected {
+            row_menus(&self.config_options)
+        } else {
+            Vec::new()
+        };
+        let has_model = menus
+            .iter()
+            .any(|menu| menu[0].category.as_deref() == Some("model"));
+        let fit = (!menus.is_empty()).then(|| self.fit_row(&menus));
+        let assistant_label = match &fit {
+            Some(fit) => fit.assistant.clone(),
+            None => Some(self.compact_assistant_label()),
+        };
+        let assistant_tip = SharedString::from(format!(
+            "Assistant: {}",
+            sanitize_display_text(self.assistant_name(), 48, false)
+        ));
+        let asks_in_words = match &fit {
+            Some(fit) => fit.asks_in_words,
+            None => self.sidebar_width >= px(400.),
+        };
         let agents_empty = self.agents.is_empty();
 
         let attach_picker = if enabled {
@@ -6513,57 +6543,51 @@ impl ChatSidebarView {
                 .into_any_element()
         };
 
-        let assistant_picker = menu_under(
-            "sidebar-assistant-menu".into(),
-            &assistant_menu,
-            |click| {
-                Button::new("sidebar-assistant-btn", assistant_label.clone())
-                    .variant(ButtonVariant::Ghost)
-                    .size(ControlSize::Sm)
-                    .trailing_icon(IconName::ChevronDown)
-                    .disabled(!enabled || agents_empty)
-                    .on_click(move |event, window, cx| click(event, window, cx))
-                    .into_any_element()
+        let assistant_picker = dropdown(
+            Face {
+                id: "sidebar-assistant-btn".into(),
+                name: assistant_tip,
+                icon: assistant_icon(self.selected_agent().map(|a| a.kind)),
+                chevron: assistant_label.is_some(),
+                label: assistant_label.map(|label| (label, None)),
+                warns: false,
+                disabled: !enabled || agents_empty,
             },
-            window,
+            "Assistant".into(),
+            None,
+            self.assistant_rows(),
+            self.menu_host(cx),
             cx,
         );
 
-        let model_picker = if model_enabled {
-            menu_under(
-                "sidebar-model-menu".into(),
-                &model_menu,
-                |click| {
-                    Button::new("sidebar-model-btn", model_label.clone())
-                        .variant(ButtonVariant::Ghost)
-                        .size(ControlSize::Sm)
-                        .trailing_icon(IconName::ChevronDown)
-                        .on_click(move |event, window, cx| click(event, window, cx))
-                        .into_any_element()
-                },
-                window,
-                cx,
-            )
-            .into_any_element()
-        } else {
+        let mut pickers = Vec::with_capacity(menus.len() + 1);
+        if !has_model {
             let tip = if !is_connected {
                 "Connect to see models"
             } else {
                 "No models reported"
             };
-            div()
-                .id("sidebar-model-disabled-wrap")
-                .flex_none()
-                .tooltip(Tooltip::text(tip))
-                .child(
-                    Button::new("sidebar-model-btn", model_label.clone())
-                        .variant(ButtonVariant::Ghost)
-                        .size(ControlSize::Sm)
-                        .trailing_icon(IconName::ChevronDown)
-                        .disabled(true),
-                )
-                .into_any_element()
-        };
+            pickers.push(
+                div()
+                    .id("sidebar-model-disabled-wrap")
+                    .flex_none()
+                    .tooltip(Tooltip::text(tip))
+                    .child(
+                        Button::new("sidebar-model-btn", "Model")
+                            .variant(ButtonVariant::Ghost)
+                            .size(ControlSize::Sm)
+                            .trailing_icon(IconName::ChevronDown)
+                            .disabled(true),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if let Some(fit) = fit {
+            for (menu, room) in menus.into_iter().zip(fit.labels) {
+                let id = format!("row-option-{}", menu[0].id);
+                pickers.push(self.option_menu(id, menu, room, cx).into_any_element());
+            }
+        }
 
         let (colors, radius_md, radius_xl, text_xs, text_sm) = {
             let theme = cx.theme();
@@ -6677,7 +6701,7 @@ impl ChatSidebarView {
                                 .size(IconSize::Xs)
                                 .color(colors.fg_muted),
                         )
-                        .when(self.sidebar_width >= px(400.), |el| el.child("Asks first")),
+                        .when(asks_in_words, |el| el.child("Asks first")),
                 )
             })
             .child(
@@ -6692,7 +6716,7 @@ impl ChatSidebarView {
                     .items_center()
                     .gap(px(2.))
                     .child(assistant_picker)
-                    .child(model_picker),
+                    .children(pickers),
             )
             .child({
                 let weak_send_m = cx.entity().downgrade();

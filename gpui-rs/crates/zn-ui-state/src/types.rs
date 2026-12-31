@@ -1320,6 +1320,10 @@ pub struct ChatQuote {
     pub text: String,
 }
 
+/// Option values the user chose, by assistant id and option id: a string, or `true`/`false`.
+pub type ChosenOptions =
+    std::collections::BTreeMap<String, std::collections::BTreeMap<String, serde_json::Value>>;
+
 /// Persisted preferences for the optional AI Research Chat sidebar.
 ///
 /// Off by default: when `enabled` is `false`, Zinc performs no assistant
@@ -1342,6 +1346,10 @@ pub struct AiChatPrefs {
     pub acknowledged_agents: Vec<String>,
     /// Folders to look for assistants and their programs in, before all others.
     pub search_folders: Vec<String>,
+    /// What the user chose in the menus of each assistant, such as its mode or model: assistant
+    /// id, then option id, then the value.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub chosen_options: ChosenOptions,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sidebar_width: Option<f32>,
 }

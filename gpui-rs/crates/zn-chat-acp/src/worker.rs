@@ -321,8 +321,15 @@ where
 }
 
 enum InternalEvent {
-    ConfigOptionResult(AcpResult<Vec<ConfigOptionSummary>>),
-    ModeResult(AcpResult<String>),
+    ConfigOptionResult {
+        config_id: String,
+        value: SessionConfigValue,
+        result: AcpResult<Vec<ConfigOptionSummary>>,
+    },
+    ModeResult {
+        mode_id: String,
+        result: AcpResult<()>,
+    },
     AuthResult { attempt_id: u64, result: AcpResult<()> },
     AuthTimeout { attempt_id: u64 },
     CloseAck,
@@ -595,10 +602,12 @@ where
                     let mut read_fut = std::pin::pin!(session.inner.read_update().fuse());
                     let mut cmd_fut = std::pin::pin!(cmd_rx.next().fuse());
                     let mut int_fut = std::pin::pin!(internal_rx.next().fuse());
-                    futures::select! {
-                        msg = read_fut => LoopEvent::Session(msg),
-                        cmd = cmd_fut => LoopEvent::Command(cmd),
+                    // The answer to a change before what arrived after it: the other way
+                    // round, the older list would replace the newer one.
+                    futures::select_biased! {
                         internal = int_fut => LoopEvent::Internal(internal),
+                        cmd = cmd_fut => LoopEvent::Command(cmd),
+                        msg = read_fut => LoopEvent::Session(msg),
                         id = withdrawals.select_next_some() => LoopEvent::Withdrawn(id),
                     }
                 };
@@ -866,7 +875,7 @@ where
                         SessionCommand::SetConfigOption { config_id, value } => {
                             let req = SetSessionConfigOptionRequest::new(
                                 session.session_id().clone(),
-                                config_id,
+                                config_id.clone(),
                                 value.to_acp(),
                             );
                             let tx = internal_tx.clone();
@@ -880,8 +889,11 @@ where
                                             ConfigOptionSummary::from_acp_slice(&r.config_options)
                                         })
                                         .map_err(AcpError::from);
-                                    let _ = tx
-                                        .unbounded_send(InternalEvent::ConfigOptionResult(mapped));
+                                    let _ = tx.unbounded_send(InternalEvent::ConfigOptionResult {
+                                        config_id,
+                                        value,
+                                        result: mapped,
+                                    });
                                     Ok(())
                                 })
                             {
@@ -903,8 +915,11 @@ where
                                 .connection()
                                 .send_request(req)
                                 .on_receiving_result(async move |res| {
-                                    let mapped = res.map(|_| mode_id).map_err(AcpError::from);
-                                    let _ = tx.unbounded_send(InternalEvent::ModeResult(mapped));
+                                    let result = res.map(|_| ()).map_err(AcpError::from);
+                                    let _ = tx.unbounded_send(InternalEvent::ModeResult {
+                                        mode_id,
+                                        result,
+                                    });
                                     Ok(())
                                 })
                             {
@@ -1031,8 +1046,12 @@ where
                             });
                         }
                     }
-                    LoopEvent::Internal(Some(InternalEvent::ConfigOptionResult(res))) => {
-                        match res {
+                    LoopEvent::Internal(Some(InternalEvent::ConfigOptionResult {
+                        config_id,
+                        value,
+                        result,
+                    })) => {
+                        match result {
                             Ok(config_options) => {
                                 let model_options = extract_model_options(&config_options);
                                 let ev = SessionEvent::ConfigOptionsUpdated {
@@ -1041,6 +1060,10 @@ where
                                 };
                                 session.apply_event_state(&ev);
                                 let _ = event_tx.unbounded_send(ev);
+                                let _ = event_tx.unbounded_send(SessionEvent::SettingChanged {
+                                    config_id: Some(config_id),
+                                    value,
+                                });
                             }
                             Err(err) => {
                                 let (code, message) = error_code_and_message(&err);
@@ -1052,11 +1075,18 @@ where
                             }
                         }
                     }
-                    LoopEvent::Internal(Some(InternalEvent::ModeResult(res))) => match res {
-                        Ok(current_mode_id) => {
-                            let ev = SessionEvent::ModeUpdated { current_mode_id };
+                    LoopEvent::Internal(Some(InternalEvent::ModeResult { mode_id, result })) => match result
+                    {
+                        Ok(()) => {
+                            let ev = SessionEvent::ModeUpdated {
+                                current_mode_id: mode_id.clone(),
+                            };
                             session.apply_event_state(&ev);
                             let _ = event_tx.unbounded_send(ev);
+                            let _ = event_tx.unbounded_send(SessionEvent::SettingChanged {
+                                config_id: None,
+                                value: SessionConfigValue::ValueId(mode_id),
+                            });
                         }
                         Err(err) => {
                             let (code, message) = error_code_and_message(&err);

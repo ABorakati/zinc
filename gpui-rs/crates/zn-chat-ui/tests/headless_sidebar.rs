@@ -32,7 +32,8 @@ use zn_chat_ui::{
     CatalogView, ChatContextSnapshot, ChatMessageSpec, ChatPolicyError, ChatQuoteItem, ChatRole,
     ChatScopeMode, ChatSidebarConfig, ChatSidebarEvent, ChatSidebarSnapshot, ChatSidebarView,
     ChatSourceSpec, ChatStreamStatus, CitationKind, CitationPreview, ContextChipKind,
-    ContextChipView, InlineMessageSegment, ModelOption, PendingChangeView,
+    ContextChipView, DynamicConfigChoiceView, DynamicConfigKindView, DynamicConfigOptionView,
+    InlineMessageSegment, PendingChangeView,
     PendingPermissionRequest, PendingQuestionView, PermissionChoiceKind, PermissionChoiceView,
     PermissionPosture, ProposalActionView, ProposalReviewItem, ProposalReviewStatus,
     QuestionFieldKindView, QuestionFieldView, QuestionOptionView, QuestionReply, ReaderContextRef,
@@ -51,6 +52,28 @@ use zn_chat_ui::{
 const DIGEST_A: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const DIGEST_B: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
 
+/// An option whose first value is the current one, named after its id.
+fn select(id: &str, category: &str, values: &[(&str, &str)]) -> DynamicConfigOptionView {
+    DynamicConfigOptionView {
+        id: id.into(),
+        name: format!("{}{}", id[..1].to_uppercase(), &id[1..]),
+        description: None,
+        category: (!category.is_empty()).then(|| category.to_owned()),
+        kind: DynamicConfigKindView::Select {
+            current_value: values[0].0.into(),
+            choices: values
+                .iter()
+                .map(|(value, label)| DynamicConfigChoiceView {
+                    value: (*value).into(),
+                    label: (*label).into(),
+                    description: None,
+                    group: None,
+                })
+                .collect(),
+        },
+    }
+}
+
 fn sample_agents() -> Vec<AgentDescriptor> {
     vec![
         AgentDescriptor {
@@ -63,18 +86,6 @@ fn sample_agents() -> Vec<AgentDescriptor> {
                 method: "acp".into(),
             },
             version: Some("1.0".into()),
-            models: vec![
-                ModelOption {
-                    id: "default-sonnet".into(),
-                    label: "Sonnet".into(),
-                    note: None,
-                },
-                ModelOption {
-                    id: "default-opus".into(),
-                    label: "Opus".into(),
-                    note: None,
-                },
-            ],
             programs: Vec::new(),
             missing_adapter_steps: None,
             upstream_url: None,
@@ -89,7 +100,6 @@ fn sample_agents() -> Vec<AgentDescriptor> {
                 hint: "Run official CLI login".into(),
             },
             version: None,
-            models: vec![],
             programs: Vec::new(),
             missing_adapter_steps: None,
             upstream_url: None,
@@ -104,7 +114,11 @@ fn connected_snapshot(ack_agent: Option<&str>) -> ChatSidebarSnapshot {
         ai_chat_enabled: true,
         agents: sample_agents(),
         selected_agent_id: Some("claude-code".into()),
-        selected_model_id: Some("default-sonnet".into()),
+        config_options: vec![select(
+            "model",
+            "model",
+            &[("default-sonnet", "Sonnet"), ("default-opus", "Opus")],
+        )],
         permission_posture: PermissionPosture::ReadAndProposals,
         scope_mode: ChatScopeMode::SelectedItems,
         scope_item_count: 1,
@@ -1077,17 +1091,16 @@ fn layout_bounds_75_percent_transcript_settings_overlay_stable_and_280px_no_over
                     method: "acp".into(),
                 },
                 version: None,
-                models: vec![ModelOption {
-                    id: "gemini-neon-xhigh".into(),
-                    label: "Gemini Neon Experimental Ultra High Reasoning".into(),
-                    note: None,
-                }],
                 programs: Vec::new(),
                 missing_adapter_steps: None,
                 upstream_url: None,
             }];
             snap.selected_agent_id = Some("antigravity".into());
-            snap.selected_model_id = Some("gemini-neon-xhigh".into());
+            snap.config_options = vec![select(
+                "model",
+                "model",
+                &[("gemini-neon-xhigh", "Gemini Neon Experimental Ultra High Reasoning")],
+            )];
             snap.connection = AgentConnectionState::Connected {
                 agent_name: "Antigravity".into(),
                 protocol_version: Some("1".into()),
@@ -1476,7 +1489,6 @@ fn choose_assistant_and_citations_render_cleanly(cx: &mut TestAppContext) {
             reason: "Needs add-on".into(),
         },
         version: None,
-        models: vec![],
         programs: Vec::new(),
         missing_adapter_steps: Some("Install the add-on first.".into()),
         upstream_url: Some("https://example.invalid/addon".into()),
@@ -1491,7 +1503,6 @@ fn choose_assistant_and_citations_render_cleanly(cx: &mut TestAppContext) {
             reason: "Not installed".into(),
         },
         version: None,
-        models: vec![],
         programs: Vec::new(),
         missing_adapter_steps: None,
         upstream_url: None,
@@ -1836,7 +1847,6 @@ fn addon_setup_validation_gating_and_narrow_layout(cx: &mut TestAppContext) {
             acp_supported: false,
             auth_status: AgentAuthStatus::Unknown,
             version: None,
-            models: vec![],
             programs: Vec::new(),
             missing_adapter_steps: Some("Manual steps".into()),
             upstream_url: Some("https://example.invalid/claude".into()),
@@ -1849,7 +1859,6 @@ fn addon_setup_validation_gating_and_narrow_layout(cx: &mut TestAppContext) {
             acp_supported: false,
             auth_status: AgentAuthStatus::Unknown,
             version: None,
-            models: vec![],
             programs: Vec::new(),
             missing_adapter_steps: Some("Manual steps".into()),
             upstream_url: Some("https://example.invalid/codex".into()),
@@ -3481,4 +3490,233 @@ fn settings_show_the_found_program_and_take_a_folder(cx: &mut TestAppContext) {
     snap.search_folders = vec![folder];
     show(cx, &snap);
     assert_eq!(field(cx), "");
+}
+
+// Option menus.
+
+/// What Claude Code and Codex send, in shape: a mode, an option of a category Zinc does not
+/// know, a grouped model list, a speed switch and a thinking level.
+fn optioned(thinking: bool) -> ChatSidebarSnapshot {
+    let mut mode = select(
+        "mode",
+        "mode",
+        &[("default", "Always Ask"), ("bypassPermissions", "Bypass permissions")],
+    );
+    let mut model = select("model", "model", &[("a/one", "One"), ("b/two", "Two")]);
+    let DynamicConfigKindView::Select { choices, .. } = &mut model.kind else {
+        unreachable!()
+    };
+    choices[0].group = Some("Alpha".into());
+    choices[1].group = Some("Beta".into());
+    choices[1].description = Some("For complex tasks".into());
+    mode.description = Some("How it asks".into());
+    let fast = DynamicConfigOptionView {
+        id: "fast".into(),
+        name: "Fast mode".into(),
+        description: None,
+        category: Some("speed".into()),
+        kind: DynamicConfigKindView::Boolean {
+            current_value: false,
+        },
+    };
+    let mut options = vec![
+        mode,
+        select("collab", "_collaboration", &[("solo", "Solo"), ("pair", "Pair")]),
+        model,
+        fast,
+    ];
+    if thinking {
+        options.push(select(
+            "effort",
+            "thought_level",
+            &[("high", "High"), ("low", "Low")],
+        ));
+    }
+    let mut snap = connected_snapshot(Some("claude-code"));
+    snap.scope_mode = ChatScopeMode::WholeLibrary;
+    snap.config_options = options;
+    snap
+}
+
+fn sent(cx: &mut VisualTestContext, view: &Entity<ChatSidebarView>) -> Vec<ChatSidebarEvent> {
+    view.update(cx, |v, _| v.drain_events())
+        .into_iter()
+        .map(|e| e.event)
+        .collect()
+}
+
+fn set(config_id: &str, value: &str) -> ChatSidebarEvent {
+    ChatSidebarEvent::SetConfigOption {
+        config_id: config_id.into(),
+        value: value.into(),
+    }
+}
+
+/// Presses a button and lets its menu find its place: it is placed once it has been measured.
+fn open_menu(cx: &mut VisualTestContext, button: &'static str) {
+    press(cx, button);
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn the_row_has_a_menu_for_mode_model_and_thinking_and_sends_the_choice(cx: &mut TestAppContext) {
+    let (cx, view, _) = open_hosted(cx, optioned(true));
+    for button in ["row-option-mode", "row-option-model", "row-option-effort"] {
+        assert!(cx.debug_bounds(button).is_some(), "{button}");
+    }
+    // An unknown category is on the settings page; speed goes with the model.
+    assert!(cx.debug_bounds("row-option-collab").is_none());
+    assert!(cx.debug_bounds("row-option-fast").is_none());
+
+    open_menu(cx, "row-option-model");
+    press(cx, "choice-model-b/two");
+    assert_eq!(sent(cx, &view), [set("model", "b/two")]);
+    assert!(cx.debug_bounds("option-menu").is_none());
+
+    open_menu(cx, "row-option-model");
+    press(cx, "choice-fast-switch");
+    assert_eq!(
+        sent(cx, &view),
+        [ChatSidebarEvent::SetConfigOptionBool {
+            config_id: "fast".into(),
+            value: true,
+        }]
+    );
+}
+
+#[gpui::test]
+fn an_option_menu_works_from_the_keyboard(cx: &mut TestAppContext) {
+    let (cx, view, heard) = open_hosted(cx, optioned(true));
+    cx.update(|window, cx| view.update(cx, |v, cx| v.focus_composer(window, cx)));
+    cx.run_until_parked();
+    // Tab to the mode's button and press it.
+    let mut opened = false;
+    for _ in 0..12 {
+        keys(cx, "tab");
+        tap(cx, "enter");
+        if cx.debug_bounds("choice-mode-default").is_some() {
+            opened = true;
+            break;
+        }
+        if cx.debug_bounds("option-menu").is_some() {
+            tap(cx, "escape");
+        }
+    }
+    assert!(opened, "the mode button was never reached");
+    sent(cx, &view);
+    heard.borrow_mut().clear();
+
+    tap(cx, "down");
+    tap(cx, "down");
+    tap(cx, "up");
+    tap(cx, "enter");
+    assert_eq!(sent(cx, &view), [set("mode", "default")]);
+    assert!(cx.debug_bounds("option-menu").is_none());
+
+    // The key that picked does not open the menu again, and the button has the focus back.
+    tap(cx, "enter");
+    tap(cx, "down");
+    tap(cx, "enter");
+    assert_eq!(sent(cx, &view), [set("mode", "bypassPermissions")]);
+
+    tap(cx, "enter");
+    assert!(cx.debug_bounds("option-menu").is_some());
+    keys(cx, "x");
+    tap(cx, "escape");
+    assert!(cx.debug_bounds("option-menu").is_none());
+    assert!(sent(cx, &view).is_empty());
+    assert_eq!(composer_text(cx, &view), "");
+    assert!(heard.borrow().is_empty(), "{:?}", heard.borrow());
+}
+
+#[gpui::test]
+fn a_change_that_removes_an_option_closes_its_menu_and_frees_the_keys(cx: &mut TestAppContext) {
+    let (cx, view, _) = open_hosted(cx, optioned(true));
+    open_menu(cx, "row-option-effort");
+    assert!(cx.debug_bounds("choice-effort-low").is_some());
+
+    let mut next = optioned(false);
+    next.rev += 1;
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| v.apply_snapshot(next, window, cx).unwrap());
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("option-menu").is_none());
+    assert!(cx.debug_bounds("row-option-effort").is_none());
+    cx.simulate_input("hi");
+    assert_eq!(composer_text(cx, &view), "hi");
+}
+
+#[gpui::test]
+fn the_settings_page_has_a_menu_for_every_option(cx: &mut TestAppContext) {
+    let (cx, view, _) = open_hosted(cx, optioned(true));
+    view.update(cx, |v, cx| v.set_settings_open(true, cx));
+    cx.run_until_parked();
+    for menu in [
+        "settings-option-mode",
+        "settings-option-collab",
+        "settings-option-model",
+        "settings-option-effort",
+    ] {
+        assert!(cx.debug_bounds(menu).is_some(), "{menu}");
+    }
+    // The last ones are below the fold of this small window.
+    cx.simulate_resize(size(px(320.), px(1200.)));
+    cx.run_until_parked();
+    sent(cx, &view);
+    open_menu(cx, "settings-option-collab");
+    press(cx, "choice-collab-pair");
+    assert_eq!(sent(cx, &view), [set("collab", "pair")]);
+}
+
+#[gpui::test]
+fn the_option_buttons_stay_inside_a_narrow_message_box(cx: &mut TestAppContext) {
+    let (cx, view, _) = open_hosted(cx, optioned(true));
+    for width in [280.0_f32, 360., 640.] {
+        for busy in [false, true] {
+            let mut snap = optioned(true);
+            snap.asks_first = true;
+            let DynamicConfigKindView::Select {
+                current_value,
+                choices,
+            } = &mut snap.config_options[0].kind
+            else {
+                unreachable!()
+            };
+            *current_value = "bypassPermissions".into();
+            choices[1].label = "Bypass permissions for everything, without asking".into();
+            if busy {
+                snap.active_turn = Some(ActiveTurnState {
+                    turn_id: "t".into(),
+                    streaming_message_id: None,
+                    phase: TurnPhase::Streaming,
+                    cancellable: true,
+                });
+            }
+            cx.simulate_resize(size(px(width), px(720.)));
+            cx.update(|window, cx| {
+                view.update(cx, |v, cx| v.apply_snapshot(snap, window, cx).unwrap());
+            });
+            cx.run_until_parked();
+            let (composer, footer, send) = view.read_with(cx, |v, _| {
+                (
+                    v.last_composer_box_bounds().expect("box"),
+                    v.last_composer_footer_bounds().expect("footer"),
+                    v.last_composer_send_bounds().expect("send"),
+                )
+            });
+            assert!(footer.size.height <= px(40.), "{width} {busy}: {footer:?}");
+            assert!(send.right() <= composer.right(), "{width} {busy}: {send:?}");
+            for button in ["row-option-mode", "row-option-model", "row-option-effort"] {
+                let drawn = cx.debug_bounds(button).expect(button);
+                assert!(
+                    drawn.size.width >= px(24.)
+                        && drawn.left() >= composer.left()
+                        && drawn.right() <= send.left() + px(0.5),
+                    "{button} at {width} (busy={busy}): {drawn:?}, send {send:?}"
+                );
+            }
+        }
+    }
 }
