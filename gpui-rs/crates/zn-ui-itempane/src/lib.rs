@@ -1068,9 +1068,12 @@ impl ItemPaneView {
     }
 
     /// Write an inline edit (`item key, field, text it started with`) that is being closed, if
-    /// its text was changed.
+    /// its text was changed. Text of spaces and line breaks counts as empty.
     fn save_edit(&mut self, (item_key, field, initial): (String, String, String), cx: &mut Context<Self>) {
-        let typed = self.edit_snapshot(&field, cx);
+        let mut typed = self.edit_snapshot(&field, cx);
+        if typed.trim().is_empty() {
+            typed.clear();
+        }
         if should_autosave_snapshot(&field, &typed, &initial) {
             self.apply_field_or_creator_patch(&item_key, &field, typed, cx);
         }
@@ -1079,6 +1082,12 @@ impl ItemPaneView {
     /// Write everything typed but not yet confirmed: an open field edit, the note's text box and
     /// the note editor. Called when the window closes, when Zinc quits and before this view moves.
     pub fn flush_pending_edits(&mut self, cx: &mut Context<Self>) {
+        self.close_field_edit(cx);
+        self.flush_note_session(true, cx);
+    }
+
+    /// Save and close the open field edit, if there is one.
+    pub(crate) fn close_field_edit(&mut self, cx: &mut Context<Self>) {
         if let Some(edit) = self.active_edit.take() {
             self.save_edit(edit, cx);
             self.state.update(cx, |s, cx| {
@@ -1086,7 +1095,6 @@ impl ItemPaneView {
                 cx.notify();
             });
         }
-        self.flush_note_session(true, cx);
     }
 
     pub(crate) fn commit_field_edit(&mut self, cx: &mut Context<Self>) {
@@ -1245,11 +1253,8 @@ impl ItemPaneView {
             .is_some_and(|(_, f, _)| f == field);
         if !already_editing {
             // Save a different row that is still open before switching to this one.
-            if let Some((prev_key, prev_field, prev_initial)) = self.active_edit.take() {
-                let typed = self.edit_snapshot(&prev_field, cx);
-                if should_autosave_snapshot(&prev_field, &typed, &prev_initial) {
-                    self.apply_field_or_creator_patch(&prev_key, &prev_field, typed, cx);
-                }
+            if let Some(previous) = self.active_edit.take() {
+                self.save_edit(previous, cx);
             }
             let creators = self.load_creators_array(&item_key, cx);
             let row = match field
