@@ -363,6 +363,8 @@ pub struct AppState {
     pub collections_fraction: f32,
     pub library_section_open: bool,
     pub collections_section_open: bool,
+    pub searches_section_open: bool,
+    pub groups_section_open: bool,
     pub tags_section_open: bool,
     pub show_auto_tags: bool,
     /// Rubber-band stretch past the ends of scrolling lists (Settings > Appearance).
@@ -1629,6 +1631,8 @@ impl AppState {
             collections_fraction: 0.62,
             library_section_open: prefs.library_section_open,
             collections_section_open: prefs.collections_section_open,
+            searches_section_open: prefs.searches_section_open,
+            groups_section_open: prefs.groups_section_open,
             tags_section_open: !fast_boot && prefs.tags_section_open,
             show_auto_tags: prefs.show_auto_tags,
             elastic_scrolling: prefs.elastic_scrolling,
@@ -4074,6 +4078,7 @@ impl AppState {
 
         self.services.acknowledge_db_self_write();
         self.apply_saved_search_update_sync(&saved_key, final_name, match_all, active);
+        self.searches_section_open = true;
         self.set_view(LibraryView::SavedSearch(saved_key), cx);
     }
 

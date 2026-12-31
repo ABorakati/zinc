@@ -253,7 +253,7 @@ impl AppState {
         };
         let Some(item) = &wanted.item else {
             if let Some((library_id, view)) = place {
-                self.unfold_sidebar_to(&view);
+                self.unfold_sidebar_to(library_id, &view);
                 self.switch_library(library_id, view, cx);
             }
             return;
@@ -289,12 +289,13 @@ impl AppState {
         let view = place.filter(|(library_id, _)| *library_id == target.library_id).map(|(_, view)| view);
         if target.library_id != self.library_id {
             let view = view.clone().unwrap_or(LibraryView::MyLibrary);
+            self.unfold_sidebar_to(target.library_id, &view);
             self.switch_library(target.library_id, view, cx);
         }
         if let Some(view) = view {
             // The list is loaded at once: the item is looked up in it, and in the whole library
             // only when it is no longer there.
-            self.unfold_sidebar_to(&view);
+            self.unfold_sidebar_to(target.library_id, &view);
             if let LibraryView::Collection(key) = &view {
                 self.record_recent_collection(key);
             }
@@ -383,8 +384,10 @@ impl AppState {
         }
     }
 
-    /// Unfold the collections above this one, so that the sidebar shows it.
-    fn unfold_sidebar_to(&mut self, view: &LibraryView) {
+    /// Open the section of this view, and the collections above it, so that the sidebar shows it.
+    fn unfold_sidebar_to(&mut self, library_id: i64, view: &LibraryView) {
+        self.groups_section_open |= library_id != USER_LIBRARY;
+        self.searches_section_open |= matches!(view, LibraryView::SavedSearch(_));
         let LibraryView::Collection(key) = view else { return };
         self.collections_section_open = true;
         let above = self.db().query_rows(

@@ -275,8 +275,12 @@ fn a_saved_search_of_a_group_opens_in_the_group(cx: &mut TestAppContext) {
     });
     let link = r.cx.read_from_clipboard().and_then(|c| c.text()).expect("a copied link");
     assert_eq!(link, format!("zinc://select/groups/77/searches/{search}"));
-    r.state.update(r.cx, |s, cx| s.switch_library(1, LibraryView::MyLibrary, cx));
+    r.state.update(r.cx, |s, cx| {
+        s.switch_library(1, LibraryView::MyLibrary, cx);
+        s.searches_section_open = false;
+    });
     open(&mut r, &link);
+    assert!(read(&r, |s| s.searches_section_open), "the sidebar shows the search");
     assert_eq!(read(&r, |s| (s.library_id, s.view.clone())), (group, LibraryView::SavedSearch(search.clone())));
     open(&mut r, &format!("zinc://select/library/searches/{search}"));
     assert_eq!(read(&r, |s| (s.library_id, s.view.clone())), (1, LibraryView::SavedSearch(search)));
@@ -326,6 +330,7 @@ fn a_paper_is_selected_also_when_the_collection_of_its_link_is_gone(cx: &mut Tes
 fn a_link_into_a_group_library_switches_to_it_and_back(cx: &mut TestAppContext) {
     let mut r = rig(cx, ViewMode::Cards);
     let group = add_group(&r);
+    r.state.update(r.cx, |s, _| s.groups_section_open = false);
     let link = read(&r, |s| s.zinc_link("GROUPED1"));
     assert_eq!(link, "zinc://select/groups/77/items/GROUPED1");
     for (link, library, key) in [
@@ -335,6 +340,7 @@ fn a_link_into_a_group_library_switches_to_it_and_back(cx: &mut TestAppContext) 
         open(&mut r, link);
         wait_for(&mut r, |s| s.selected_keys == [key]);
         assert_eq!(read(&r, |s| (s.library_id, s.selected_keys.clone())), (library, vec![key.into()]));
+        assert!(read(&r, |s| s.groups_section_open), "the sidebar shows the group");
     }
 }
 

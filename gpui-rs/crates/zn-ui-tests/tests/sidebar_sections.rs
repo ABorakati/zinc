@@ -1,5 +1,5 @@
 //! The sections of the left sidebar: dragging a heading, the arrow keys, the buttons in Settings,
-//! and the saved order.
+//! the saved order, and folded sections.
 
 use gpui::{
     AppContext as _, Entity, IntoElement as _, Modifiers, MouseButton, TestAppContext,
@@ -46,6 +46,28 @@ fn state(fixture: &TempLibraryFixture, cx: &mut TestAppContext) -> Entity<AppSta
 fn redraw(cx: &mut VisualTestContext) {
     cx.update(|window, _| window.refresh());
     cx.run_until_parked();
+}
+
+#[gpui::test]
+fn a_folded_section_stays_folded_after_a_restart(cx: &mut TestAppContext) {
+    let fixture = library("sidebar-folded");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let state = state(&fixture, cx);
+    let (_, cx) = cx.add_window_view(move |_, cx| SidebarView::new(state, cx));
+    cx.simulate_resize(size(px(260.), px(900.)));
+    for (heading, _) in HEADINGS {
+        redraw(cx);
+        let place = cx.debug_bounds(heading).unwrap().center();
+        cx.simulate_click(place, Modifiers::default());
+    }
+    let app = open(&fixture);
+    let still_open = [
+        app.library_section_open,
+        app.searches_section_open,
+        app.collections_section_open,
+        app.groups_section_open,
+    ];
+    assert_eq!(still_open, [false; 4]);
 }
 
 /// The headings in the window, top to bottom.
@@ -150,7 +172,12 @@ fn the_buttons_in_settings_move_a_section_and_reset_restores_the_order(cx: &mut 
     assert_eq!(shown, [SavedSearches, Collections, Library]);
     assert!(cx.debug_bounds("settings-sidebar-up-group-libraries").is_none());
 
+    state.update(cx, |s, _| {
+        s.searches_section_open = false;
+        s.groups_section_open = false;
+    });
     assert_eq!(click(cx, "settings-sidebars-reset"), SidebarSection::DEFAULT_ORDER);
+    assert!(cx.read(|cx| state.read(cx).searches_section_open && state.read(cx).groups_section_open));
     let item_pane = cx.read(|cx| state.read(cx).item_section_order.clone());
     assert_eq!(item_pane, ItemSection::DEFAULT_ORDER);
 }

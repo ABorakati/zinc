@@ -1208,6 +1208,8 @@ impl SettingsView {
                         s.reset_item_section_order(cx);
                         s.library_section_open = true;
                         s.collections_section_open = true;
+                        s.searches_section_open = true;
+                        s.groups_section_open = true;
                         s.set_tags_section_open(true, cx);
                         s.show_auto_tags = true;
                         s.collapsed_itempane_sections.clear();

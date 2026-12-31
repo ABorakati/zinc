@@ -397,6 +397,7 @@ impl AppState {
         self.active_advanced_search_tree = None;
         self.active_advanced_search_level = SearchResultLevel::TopLevelItems;
         self.apply_saved_search_update_sync_full(&saved_key, final_name, match_all, active, options);
+        self.searches_section_open = true;
         self.set_view(LibraryView::SavedSearch(saved_key), cx);
     }
 
