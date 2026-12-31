@@ -6,7 +6,7 @@
 //! `+N` chip counts, and how much of the Citekey row the key keeps beside Copy and Pin.
 //! The GPUI tests also check the rendered card and action bounds after a resize.
 
-use gpui::{AppContext as _, IntoElement, Modifiers, TestAppContext, point, px, size};
+use gpui::{AppContext as _, IntoElement, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, TestAppContext, point, px, size};
 use serde_json::json;
 use zn_db::db::items::{CreateItemOptions, create_item};
 use zn_ui_itempane::{citekey_row_widths, meta_value_width};
@@ -553,5 +553,87 @@ fn card_buttons_appear_on_the_card_under_the_pointer_and_nothing_moves(cx: &mut 
             // The box has 4 pixels around the buttons, for their shadow.
             assert!(!buttons.dilate(px(-4.)).intersects(&text), "{width}, {authors}: {buttons:?} covers {text:?}");
         }
+    }
+}
+
+/// One click on the preview selects the paper, as one on the rest of the card does.
+#[gpui::test]
+fn a_double_click_on_the_preview_of_a_card_opens_the_pdf(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("card-preview-click").expect("fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let mut app = AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false).expect("open");
+    let add = |item: serde_json::Value| {
+        create_item(app.db(), item.as_object().unwrap(), Some(1), CreateItemOptions::default()).expect("create item").data["key"].clone()
+    };
+    let paper = add(json!({ "itemType": "journalArticle", "title": "A paper" }));
+    let pdf = json!({
+        "itemType": "attachment",
+        "linkMode": "imported_file",
+        "title": "scan.pdf",
+        "filename": "scan.pdf",
+        "contentType": "application/pdf"
+    });
+    let mut of_paper = pdf.clone();
+    of_paper["parentItem"] = json!(paper);
+    add(of_paper);
+    // A PDF without a paper is a card of its own.
+    add(pdf);
+    app.view_mode = ViewMode::Cards;
+    app.group_by = GroupBy::None;
+    app.reload_all_sync();
+    assert_eq!(app.items.len(), 2);
+    cx.update(|cx| cx.set_global(app.build_theme_tokens()));
+    let state = cx.new(|_| app);
+    let st = state.clone();
+    let (_, cx) = cx.add_window_view(move |_, cx| ItemsPaneView::new(st, cx));
+    cx.simulate_resize(size(px(920.), px(900.)));
+    cx.run_until_parked();
+    // There are no files on the disk, so each attempt to open one ends with a message.
+    let opened = |cx: &mut gpui::VisualTestContext| {
+        state.update(cx, |st, _| {
+            let messages = std::mem::take(&mut st.toasts);
+            messages.iter().filter(|toast| toast.title == "File not found").count()
+        })
+    };
+
+    for (index, preview) in ["card-tile-pdf-0", "card-tile-pdf-1"].into_iter().enumerate() {
+        let position = cx.debug_bounds(preview).expect(preview).center();
+        let (button, modifiers) = (MouseButton::Left, Modifiers::default());
+        for (click_count, expected) in [(1, 0), (2, 1)] {
+            cx.simulate_event(MouseDownEvent { position, modifiers, button, click_count, first_mouse: false });
+            cx.simulate_event(MouseUpEvent { position, modifiers, button, click_count });
+            cx.run_until_parked();
+            assert_eq!(opened(cx), expected, "{preview}: click {click_count}");
+            assert!(cx.read(|cx| state.read(cx).is_selected(&state.read(cx).items[index].key)));
+        }
+    }
+}
+
+#[gpui::test]
+fn a_double_click_on_the_website_icon_of_a_card_opens_the_page(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("card-site-click").expect("fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let mut app = AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false).expect("open");
+    let item = json!({ "itemType": "journalArticle", "title": "A paper", "url": "https://example.org/study" });
+    create_item(app.db(), item.as_object().unwrap(), Some(1), CreateItemOptions::default()).expect("create item");
+    app.view_mode = ViewMode::Cards;
+    app.group_by = GroupBy::None;
+    app.card_fetch_site_icons = false;
+    app.reload_all_sync();
+    cx.update(|cx| cx.set_global(app.build_theme_tokens()));
+    let state = cx.new(|_| app);
+    let st = state.clone();
+    let (_, cx) = cx.add_window_view(move |_, cx| ItemsPaneView::new(st, cx));
+    cx.simulate_resize(size(px(920.), px(900.)));
+    cx.run_until_parked();
+
+    let position = cx.debug_bounds("card-tile-site-0").expect("the icon").center();
+    let (button, modifiers) = (MouseButton::Left, Modifiers::default());
+    for (click_count, opened) in [(1, None), (2, Some("https://example.org/study"))] {
+        cx.simulate_event(MouseDownEvent { position, modifiers, button, click_count, first_mouse: false });
+        cx.simulate_event(MouseUpEvent { position, modifiers, button, click_count });
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url().as_deref(), opened, "click {click_count}");
+        assert!(cx.read(|cx| state.read(cx).is_selected(&state.read(cx).items[0].key)));
     }
 }
