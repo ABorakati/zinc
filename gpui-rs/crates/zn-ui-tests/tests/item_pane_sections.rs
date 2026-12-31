@@ -93,7 +93,7 @@ impl Rig<'_> {
 fn sections_start_in_the_default_order(cx: &mut TestAppContext) {
     let r = rig(cx);
     assert_eq!(r.drawn(), ItemSection::DEFAULT_ORDER.to_vec());
-    assert_eq!(r.drawn(), vec![Info, Abstract, Notes, Attachments, Collections, Tags, Related]);
+    assert_eq!(r.drawn(), vec![Info, Abstract, Attachments, Notes, Collections, Tags, Related]);
 }
 
 #[gpui::test]
@@ -109,15 +109,15 @@ fn dropping_a_section_reorders_the_pane_and_the_order_survives_a_restart(cx: &mu
 
     // Tags dropped above Details.
     r.drop_on(Tags, Some(Info));
-    assert_eq!(r.drawn(), vec![Tags, Info, Abstract, Notes, Attachments, Collections, Related]);
+    assert_eq!(r.drawn(), vec![Tags, Info, Abstract, Attachments, Notes, Collections, Related]);
 
     // Details dropped on the end zone goes last.
     r.drop_on(Info, None);
-    assert_eq!(r.drawn(), vec![Tags, Abstract, Notes, Attachments, Collections, Related, Info]);
+    assert_eq!(r.drawn(), vec![Tags, Abstract, Attachments, Notes, Collections, Related, Info]);
 
     // Dropping a section on itself changes nothing.
     r.drop_on(Notes, Some(Notes));
-    assert_eq!(r.drawn(), vec![Tags, Abstract, Notes, Attachments, Collections, Related, Info]);
+    assert_eq!(r.drawn(), vec![Tags, Abstract, Attachments, Notes, Collections, Related, Info]);
 
     // The order is saved: the next start reads it back.
     assert_eq!(r.order_after_restart(), r.drawn());
@@ -128,21 +128,21 @@ fn dropping_a_section_reorders_the_pane_and_the_order_survives_a_restart(cx: &mu
         cx.notify();
     });
     r.settle();
-    assert_eq!(r.drawn(), vec![Tags, Abstract, Notes, Attachments, Collections, Related, Info]);
+    assert_eq!(r.drawn(), vec![Tags, Abstract, Attachments, Notes, Collections, Related, Info]);
 }
 
 #[gpui::test]
 fn move_up_and_move_down_choices_reorder_without_dragging(cx: &mut TestAppContext) {
     let mut r = rig(cx);
     r.menu_move(Abstract, SectionMove::Up);
-    assert_eq!(r.drawn(), vec![Abstract, Info, Notes, Attachments, Collections, Tags, Related]);
+    assert_eq!(r.drawn(), vec![Abstract, Info, Attachments, Notes, Collections, Tags, Related]);
     // The first section cannot move up, the last cannot move down.
     r.menu_move(Abstract, SectionMove::Up);
     assert_eq!(r.drawn()[0], Abstract);
     r.menu_move(Related, SectionMove::Down);
     assert_eq!(*r.drawn().last().unwrap(), Related);
     r.menu_move(Related, SectionMove::Up);
-    assert_eq!(r.drawn(), vec![Abstract, Info, Notes, Attachments, Collections, Related, Tags]);
+    assert_eq!(r.drawn(), vec![Abstract, Info, Attachments, Notes, Collections, Related, Tags]);
     assert_eq!(r.order_after_restart(), r.drawn());
 }
 

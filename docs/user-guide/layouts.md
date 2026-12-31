@@ -2,7 +2,7 @@
 
 You can arrange the library's panes the way you work: put item details below the list instead of beside it, give Tags or Notes a pane of their own, stack panes as tabs, or hide what you do not use. Zinc keeps your arrangement and opens with it next time.
 
-The left sidebar (library, collections, tags) is a fixed column. You can show, hide and resize it, but not move it. Everything else in the library window can move: the item list, **Item details**, and each item pane section (Details, Abstract, Notes, Files, Collections, Tags, Related, and sections that plugins add).
+The left sidebar (library, collections, tags) is a fixed column. You can show, hide and resize it, but not move it. Everything else in the library window can move: the item list, **Item details**, and each item pane section (Details, Abstract, Files, Notes, Collections, Tags, Related, and sections that plugins add).
 
 ## Pick a default layout
 
@@ -70,7 +70,7 @@ The right-hand item pane splits into a top preview header and a bottom metadata 
 - **Resize with the hover-glow splitter:** drag the horizontal divider between the header and section tabs from a minimal title strip up to a full-width scrollable PDF or image preview stage. Double-click the splitter to reset it to its default height.
 - **Automatic expand and compact:** clicking or editing metadata in the bottom pane automatically compacts the top preview so you have more room for fields; clicking the title area above the preview expands it again. The top preview keeps this size for the next items you select. The expand button on the preview opens it tall enough for the whole first page, as far as the window allows. When a paper leaves too little or too much room for the page, **Fit height to page** moves the splitter to where the page fits. **Show two pages side by side** shows pages 1 and 2 next to each other, in about half the height, and the arrows then turn two pages; Zinc keeps this choice after a restart. Zinc keeps the height you choose with these buttons or by dragging the splitter, also after a restart. The buttons on the preview and its page arrows appear when the mouse is over it, or after a tap on a touch screen. Double-click the preview, small or large, to open the file in the reader.
 - **Default top pane view:** choose **Expanded** (preview full width below the title) or **Compact** (preview docked beside the title) under **Settings > Layout > Item pane > Default top pane view**.
-- **Responsive section tabs:** the 7 section tabs (**Details**, **Abstract**, **Notes**, **Files**, **Collections**, **Tags**, **Related**) show text labels beside their icons when the item pane is wide, and collapse cleanly to icons and counts when it narrows below 480 px.
+- **Responsive section tabs:** the 7 section tabs (**Details**, **Abstract**, **Files**, **Notes**, **Collections**, **Tags**, **Related**) show text labels beside their icons when the item pane is wide, and collapse cleanly to icons and counts when it narrows below 480 px.
 
 ## Item pane sections as panes
 
@@ -81,7 +81,7 @@ An item pane section can leave the item pane and become a pane of its own. You d
 
 A section in its own pane moves, stacks and hides like any other pane, and still shows the selected item. To put it back, drag it into a gap between the sections in the item pane (it returns at that place), or choose **Return to item pane** from its **⋯** menu.
 
-You cannot reorder sections inside the item pane by dragging. Use the up and down buttons in Settings > Appearance > **Sidebars** > **Item pane** for that (see [Settings reference](settings.md#sidebars)). A section in its own pane is listed there with **Return to item pane** instead of the buttons.
+To reorder the sections inside the item pane, drag the grip on the heading of a section to another place, or use the up and down buttons next to it.
 
 ## Show a hidden pane again
 

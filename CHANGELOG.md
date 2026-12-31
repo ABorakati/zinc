@@ -13,6 +13,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ### Changed
 
 - **Customise the view you are in (#130, suggested by @alberti42):** the button in the sort bar is now only an icon and leaves more room for the sort levels. The Classic view has it too, with its own options: the columns and the selection checkboxes. The entry in the tools menu follows the view as well.
+- **Attachments before notes (#128, @alberti42):** the item pane now shows the attachments of a paper before its notes, as Zotero does. If you changed the order of the sections, yours stays. To change it, choose **Edit layout** in the Tools menu, and drag the grip on the heading of a section.
 
 ## [0.10.0] - 2026-12-31
 
