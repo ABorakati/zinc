@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::error::BrokerError;
+use crate::host::PlaceRequest;
 use crate::proposal::ProposalAction;
 use crate::sanitize::contains_forbidden_input_value;
 use crate::scope::{AttachmentKey, ItemKey, LibraryId, ResourceVersion, SessionScope};
@@ -54,6 +55,8 @@ pub enum ReadTool {
     FindInPaper,
     GetFigure,
     SearchPassages,
+    /// Read a paper aloud to the user ([`crate::paper_tools`]).
+    ReadAloud,
 }
 
 impl ReadTool {
@@ -70,6 +73,7 @@ impl ReadTool {
             Self::FindInPaper => "find_in_paper",
             Self::GetFigure => "get_figure",
             Self::SearchPassages => "search_passages",
+            Self::ReadAloud => "read_aloud",
         }
     }
 
@@ -208,6 +212,27 @@ impl ReadTool {
                         }
                     },
                     "required": ["query"]
+                }),
+            ),
+            Self::ReadAloud => (
+                "Read a paper aloud",
+                "Read an in-scope paper aloud to the user with Zinc's Read Aloud, which opens the PDF and highlights what it reads. Call it only when the user asks in their message to have something read to them. Give one start: section (for example \"Abstract\" or \"Methods\"; reading stops at its end), page, or from_line with to_line (line numbers of read_paper). Without a start it reads from the beginning. For the abstract always give section \"Abstract\": Zinc finds it also when the outline lists no such heading. Do not repeat the text in your answer.",
+                json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "key": key_prop,
+                        "section": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 256,
+                            "description": "A heading from the outline. Use \"Abstract\" for the abstract, also when the outline has no such heading."
+                        },
+                        "page": { "type": "integer", "minimum": 1, "maximum": MAX_PDF_PAGE },
+                        "from_line": { "type": "integer", "minimum": 1, "maximum": MAX_PAPER_LINE_NUM },
+                        "to_line": { "type": "integer", "minimum": 1, "maximum": MAX_PAPER_LINE_NUM }
+                    },
+                    "required": ["key"]
                 }),
             ),
             Self::GetFigure => (
@@ -409,6 +434,7 @@ pub fn parse_tool_name(name: &str) -> Result<ToolId, BrokerError> {
         "pdf_render_page" => Ok(ToolId::Read(ReadTool::PdfRenderPage)),
         "search_library" => Ok(ToolId::Read(ReadTool::SearchLibrary)),
         "read_paper" => Ok(ToolId::Read(ReadTool::ReadPaper)),
+        "read_aloud" => Ok(ToolId::Read(ReadTool::ReadAloud)),
         "find_in_paper" => Ok(ToolId::Read(ReadTool::FindInPaper)),
         "get_figure" => Ok(ToolId::Read(ReadTool::GetFigure)),
         "search_passages" => Ok(ToolId::Read(ReadTool::SearchPassages)),
@@ -553,6 +579,10 @@ pub(crate) enum ParsedReadCall {
         key: String,
         label: String,
     },
+    ReadAloud {
+        key: String,
+        at: PlaceRequest,
+    },
     SearchPassages {
         library_id: LibraryId,
         query: String,
@@ -569,7 +599,63 @@ pub(crate) fn parse_read_call(
 ) -> Result<ParsedReadCall, BrokerError> {
     contains_forbidden_input_value(args, forbidden_secrets)?;
     let obj = require_object(args)?;
+    // Models also send these as text, and the line fields as `read_paper` spells them in its results.
+    let page_number = |name: &str, max: u32| -> Result<Option<u32>, BrokerError> {
+        let spelled = match name {
+            "from_line" => "fromLine",
+            "to_line" => "toLine",
+            _ => name,
+        };
+        let Some(value) = obj.get(name).or_else(|| obj.get(spelled)) else {
+            return Ok(None);
+        };
+        let number = value
+            .as_u64()
+            .or_else(|| value.as_str()?.trim().parse().ok())
+            .ok_or(BrokerError::InvalidArgument("expected a page or line number"))?;
+        match number {
+            0 => Err(BrokerError::InvalidArgument("page and line numbers start at 1")),
+            n if n > u64::from(max) => {
+                Err(BrokerError::LimitExceeded("numeric argument out of bounds"))
+            }
+            n => Ok(Some(n as u32)),
+        }
+    };
     match tool {
+        ReadTool::ReadAloud => {
+            ensure_only_keys(
+                obj,
+                &["key", "section", "page", "from_line", "to_line", "fromLine", "toLine"],
+            )?;
+            let key = require_key(obj)?;
+            let section = match obj.get("section") {
+                None => None,
+                Some(v) => Some(
+                    v.as_str()
+                        .filter(|s| !s.trim().is_empty() && s.len() <= 256)
+                        .ok_or(BrokerError::InvalidArgument("section must be a short name"))?
+                        .to_owned(),
+                ),
+            };
+            let at = PlaceRequest {
+                section,
+                page: page_number("page", MAX_PDF_PAGE)?,
+                from_line: page_number("from_line", MAX_PAPER_LINE_NUM)?,
+                to_line: page_number("to_line", MAX_PAPER_LINE_NUM)?,
+            };
+            let starts = [at.section.is_some(), at.page.is_some(), at.from_line.is_some()];
+            if starts.iter().filter(|given| **given).count() > 1 {
+                return Err(BrokerError::InvalidArgument(
+                    "give only one of section, page and from_line",
+                ));
+            }
+            if at.to_line.is_some() && (at.from_line.is_none() || at.to_line < at.from_line) {
+                return Err(BrokerError::InvalidArgument(
+                    "to_line goes with from_line, after it",
+                ));
+            }
+            Ok(ParsedReadCall::ReadAloud { key, at })
+        }
         ReadTool::GetItem | ReadTool::GetAnnotations => {
             ensure_only_keys(obj, &["key"])?;
             let key = require_key(obj)?;

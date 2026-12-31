@@ -52,6 +52,7 @@ use zn_chat_acp::{
 use zn_chat_broker::{
     ActiveChatSession, AttachmentKey, BROKER_SERVER_NAME, BrokerConfig, BrokerError, ChangeQueue,
     HostError, ItemKey, LibraryAccess, LibraryExecutor, LibraryId, LibraryTools, LinkedBaseDir,
+    PaperReading, PaperSessions, PlaceRequest, ReadingVoice, SpeechPlace,
     LoopbackTransportConfig, MappedPassageLines, PaperFigureProjection,
     PaperFigureSummaryProjection, PaperFindHitProjection, PaperFindProjection, PaperLineProjection,
     PaperReadProjection, PaperSectionProjection, PdfBackend, PdfInspectProjection, PdfOutlineEntry,
@@ -340,6 +341,16 @@ impl PdfBackend for ZincPdfBackend {
         })
     }
 
+    fn speech_place(
+        &self,
+        resolved_path: &str,
+        at: &PlaceRequest,
+    ) -> Result<SpeechPlace, HostError> {
+        let cached =
+            load_cached_paper_markdown(Path::new(resolved_path)).map_err(HostError::Unavailable)?;
+        crate::speech_place::find(&cached.1, at).map_err(HostError::Unavailable)
+    }
+
     fn read_paper(
         &self,
         target: &ResourceTarget,
@@ -606,6 +617,8 @@ pub struct CustomAgentSetting {
 /// Host callbacks invoked outside controller locks.
 pub enum HostAction {
     OpenCitation(SafeCitationTarget),
+    /// Open a paper and read it aloud, as the assistant was asked to.
+    ReadPaper(PaperReading),
     CloseSidebar,
     LibraryCommitted,
     /// Show the computer's file dialog and hand the choice to [`ChatController::attach_paths`].
@@ -818,6 +831,7 @@ enum BrokerOutcome {
         collection: Option<String>,
         all_tools: bool,
         changes: Arc<ChangeQueue>,
+        papers: Arc<PaperSessions>,
     },
     SessionOpenFailed {
         attempt_id: u64,
@@ -1337,6 +1351,7 @@ fn change_view(change: WaitingChange) -> PendingChangeView {
         title: change.title,
         details: change.details,
         destructive: change.destructive,
+        alone: change.alone,
     }
 }
 
@@ -2023,6 +2038,7 @@ fn spawn_broker_thread(
                                 ReadTool::GetFigure,
                                 ReadTool::SearchLibrary,
                                 ReadTool::SearchPassages,
+                                ReadTool::ReadAloud,
                             ]),
                             allowed_proposal_kinds,
                             allow_library_scoped_search: true,
@@ -2043,11 +2059,13 @@ fn spawn_broker_thread(
                                 .ok_or(BrokerError::Transport("broker not started".to_owned()))
                                 .and_then(|svc| {
                                     let active = svc.open_session(scope, ttl_ms, now)?;
-                                    Ok((active, Arc::clone(svc.changes())))
+                                    let shared =
+                                        (Arc::clone(svc.changes()), Arc::clone(svc.papers()));
+                                    Ok((active, shared))
                                 })
                         };
                         match res {
-                            Ok((active, changes)) => {
+                            Ok((active, (changes, papers))) => {
                                 let known = KNOWN_AGENTS.iter().find(|a| a.registry_id == agent_id);
                                 let session_meta = without_own_zinc_servers(
                                     known.map(|a| a.id),
@@ -2069,6 +2087,7 @@ fn spawn_broker_thread(
                                     collection,
                                     all_tools,
                                     changes,
+                                    papers,
                                 });
                             }
                             Err(e) => {
@@ -2383,6 +2402,10 @@ pub struct ChatController {
     library_tools: Arc<KnownTools>,
     /// The changes assistants ask for, once a session has been opened.
     changes: Option<Arc<ChangeQueue>>,
+    /// What the session may still do with papers, once a session has been opened.
+    papers: Option<Arc<PaperSessions>>,
+    /// What reading aloud costs now, as the app last said.
+    reading_voice: ReadingVoice,
     /// The changes of this session that wait for the user.
     waiting: Vec<PendingChangeView>,
     applied_changes: u64,
@@ -2515,6 +2538,10 @@ impl ChatController {
             server_tools,
             library_tools,
             changes: None,
+            papers: None,
+            reading_voice: ReadingVoice::Missing(
+                "Zinc has no voice to read with.".to_owned(),
+            ),
             waiting: Vec::new(),
             applied_changes: 0,
             agent_takes_images: false,
@@ -2701,8 +2728,8 @@ impl ChatController {
             self.dirty = true;
         }
         let waiting = match &self.active_scope {
-            Some(scope) if scope.whole => changes.waiting(&scope.session_id),
-            _ => Vec::new(),
+            Some(scope) => changes.waiting(&scope.session_id),
+            None => Vec::new(),
         };
         if waiting
             .iter()
@@ -2712,6 +2739,26 @@ impl ChatController {
             self.waiting = waiting.into_iter().map(change_view).collect();
             self.dirty = true;
         }
+    }
+
+    /// Takes over what the assistant asked Zinc to do with papers.
+    fn poll_papers(&mut self) {
+        let (Some(papers), Some(scope)) = (&self.papers, &self.active_scope) else {
+            return;
+        };
+        let session = &scope.session_id;
+        let readings = papers.take_readings(session);
+        if self.active_turn.is_none() {
+            papers.end_question(session);
+        }
+        for reading in readings {
+            self.pending_actions.push(HostAction::ReadPaper(reading));
+        }
+    }
+
+    /// What reading aloud would cost now.
+    pub fn set_reading_voice(&mut self, voice: ReadingVoice) {
+        self.reading_voice = voice;
     }
 
     fn answer_change(&mut self, id: &str, allow: bool) {
@@ -2736,6 +2783,7 @@ impl ChatController {
                 title: zn_ui_theme::tr(zn_i18n::MsgId::ChatProposalKindAddTags).to_string(),
                 details: Vec::new(),
                 destructive: false,
+                alone: false,
             });
         }
         self.rev += 1;
@@ -2744,6 +2792,9 @@ impl ChatController {
     fn refuse_changes(&mut self) {
         if let (Some(changes), Some(scope)) = (&self.changes, &self.active_scope) {
             changes.refuse_waiting(&scope.session_id);
+        }
+        if let (Some(papers), Some(scope)) = (&self.papers, &self.active_scope) {
+            papers.end_question(&scope.session_id);
         }
         self.waiting.clear();
     }
@@ -3061,6 +3112,7 @@ impl ChatController {
         }
         self.proposals.clear();
         self.changes = None;
+        self.papers = None;
         self.applied_changes = 0;
     }
 
@@ -3671,6 +3723,9 @@ impl ChatController {
             self.agent_takes_images,
             encode_base64,
         );
+        if let (Some(papers), Some(scope)) = (&self.papers, &self.active_scope) {
+            papers.begin_question(&scope.session_id, self.reading_voice.clone());
+        }
         let sent = worker.prompt_parts(parts);
         if !unreadable.is_empty() {
             let joined = unreadable.join(", ");
@@ -4050,6 +4105,7 @@ impl ChatController {
 
         self.drain_bridge_requests();
         self.poll_changes();
+        self.poll_papers();
 
         let changed = self.dirty;
         self.dirty = false;
@@ -4252,6 +4308,7 @@ impl ChatController {
                 collection,
                 all_tools,
                 changes,
+                papers,
             } => {
                 // Drop stale outcomes (user disconnected, switched agents, or changed scope).
                 if attempt_id != self.connect_gen {
@@ -4288,6 +4345,13 @@ impl ChatController {
                         RedactedSecret::new(format!("Bearer {}", active.token.expose_secret())),
                     )],
                 };
+                #[cfg(test)]
+                {
+                    tests::keep_tools_endpoint(
+                        &active.endpoint_url,
+                        active.token.expose_secret(),
+                    );
+                }
                 // The `zinc` command asks the user first when it finds this, and the server the user
                 // may have added to the assistant (`--mcp-stdio`) does not start.
                 command.env.insert(
@@ -4346,6 +4410,7 @@ impl ChatController {
                             all_tools,
                         });
                         self.changes = Some(changes);
+                        self.papers = Some(papers);
                         if whole && !all_tools {
                             let can = zn_i18n::t(if self.permission_posture.allows_proposals() {
                                 zn_i18n::MsgId::AppChatCanReadAndSuggest
@@ -5770,6 +5835,78 @@ mod tests {
         wait_for(ctrl, Duration::from_secs(5), |c| {
             matches!(c.connection, AgentConnectionState::Connected { .. })
         });
+    }
+
+    /// Calls a tool of the conversation's own server, as the assistant does.
+    fn call_tool(name: &str, args: serde_json::Value) -> Vec<serde_json::Value> {
+        use std::io::{Read as _, Write as _};
+        let (url, token) = TOOLS_ENDPOINT.with_borrow(Clone::clone).expect("a session");
+        let (host, path) = url
+            .strip_prefix("http://")
+            .and_then(|rest| rest.split_once('/'))
+            .expect("a local address");
+        let body = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": name, "arguments": args },
+        })
+        .to_string();
+        let mut stream = std::net::TcpStream::connect(host).expect("the tools' port");
+        write!(
+            stream,
+            "POST /{path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\n\
+             Content-Type: application/json\r\nAccept: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .expect("the request");
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).expect("the answer");
+        let (_, json) = reply.split_once("\r\n\r\n").expect("a body");
+        let reply: serde_json::Value = serde_json::from_str(json).expect("JSON");
+        reply["result"]["content"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{reply}"))
+            .clone()
+    }
+
+    #[test]
+    fn what_the_assistant_asks_zinc_to_do_with_a_paper_reaches_the_app() {
+        let pdf = zn_test_fixtures::find_repo_demo_pdf().expect("the demo PDF");
+        let ws = temp_workspace("paper-tools");
+        let mut ctrl = make_ctrl(true, seed_db_with_pdf(Some(&pdf)), &ws);
+        connect_and_ack(&mut ctrl);
+        ctrl.set_reading_voice(ReadingVoice::Free);
+        // A question the assistant does not finish: it waits for a permission.
+        let asks = serde_json::json!([{
+            "jsonrpc": "2.0", "id": 900, "method": "session/request_permission",
+            "params": {
+                "sessionId": "sess-stdio-1",
+                "toolCall": { "toolCallId": "t1", "title": "Wait", "kind": "execute" },
+                "options": [{ "optionId": "no", "name": "No", "kind": "reject_once" }],
+            },
+        }]);
+        submit(&mut ctrl, &format!("ask-json:{asks}"));
+        wait_for(&mut ctrl, Duration::from_secs(5), |c| {
+            !c.pending_permissions.is_empty()
+        });
+
+        let said = call_tool("read_aloud", serde_json::json!({ "key": "ABCD1234" }));
+        assert!(
+            said[0]["text"].as_str().is_some_and(|t| t.contains("Alpha Paper")),
+            "{said:?}"
+        );
+        ctrl.poll();
+        let reading = ctrl
+            .drain_host_actions()
+            .into_iter()
+            .find_map(|action| match action {
+                HostAction::ReadPaper(reading) => Some(reading),
+                _ => None,
+            })
+            .expect("the app is asked to read");
+        assert_eq!(reading.attachment_key, "PDFA1234");
+        assert_eq!(reading.item_key, "ABCD1234");
+        assert_eq!(reading.place.start.0, 0);
     }
 
     /// A conversation with the fixture when it offers options (`ZN_TEST_CONFIG`), with what the

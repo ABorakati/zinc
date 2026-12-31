@@ -44,6 +44,20 @@ pub struct WaitingChange {
     pub details: Vec<(String, String)>,
     /// It removes or replaces something.
     pub destructive: bool,
+    /// Its own answer is wanted: "Allow all" leaves it out.
+    pub alone: bool,
+}
+
+/// What an answered question does.
+enum Action {
+    /// A change to the library by one of Zinc's tools.
+    Tool { tool: String, args: Value },
+    /// Something else of Zinc's: run with the user's answer. `refused` is what the assistant is
+    /// told when nobody answered.
+    Zinc {
+        run: Option<Box<dyn FnOnce(bool) -> Value + Send>>,
+        refused: Value,
+    },
 }
 
 enum State {
@@ -55,8 +69,7 @@ enum State {
 struct Entry {
     session: SessionId,
     view: WaitingChange,
-    tool: String,
-    args: Value,
+    action: Action,
     state: State,
 }
 
@@ -96,6 +109,38 @@ impl ChangeQueue {
         details: Vec<(String, String)>,
         destructive: bool,
     ) -> Result<String, BrokerError> {
+        let action = Action::Tool {
+            tool: tool.to_owned(),
+            args,
+        };
+        self.push(session, title, details, destructive, action)
+    }
+
+    /// A question of Zinc's own. `run` gets the user's answer; an allowing one runs on a thread
+    /// of its own, once.
+    pub(crate) fn ask(
+        &self,
+        session: &SessionId,
+        title: String,
+        details: Vec<(String, String)>,
+        run: Box<dyn FnOnce(bool) -> Value + Send>,
+        refused: Value,
+    ) -> Result<String, BrokerError> {
+        let action = Action::Zinc {
+            run: Some(run),
+            refused,
+        };
+        self.push(session, title, details, false, action)
+    }
+
+    fn push(
+        &self,
+        session: &SessionId,
+        title: String,
+        details: Vec<(String, String)>,
+        destructive: bool,
+        action: Action,
+    ) -> Result<String, BrokerError> {
         let mut changes = self.lock();
         let waiting = changes
             .entries
@@ -119,9 +164,9 @@ impl ChangeQueue {
                     title,
                     details,
                     destructive,
+                    alone: matches!(action, Action::Zinc { .. }),
                 },
-                tool: tool.to_owned(),
-                args,
+                action,
                 state: State::Waiting,
             },
         );
@@ -193,7 +238,7 @@ impl ChangeQueue {
     /// The user's answer. An allowed change runs on its own thread, once.
     pub fn answer(self: &Arc<Self>, id: &str, allow: bool, tools: &Arc<dyn LibraryTools>) {
         let Some(number) = id_number(id) else { return };
-        let (tool, args) = {
+        let job: Box<dyn FnOnce() -> (Value, bool) + Send> = {
             let mut changes = self.lock();
             let Some(entry) = changes
                 .entries
@@ -202,21 +247,42 @@ impl ChangeQueue {
             else {
                 return;
             };
-            if !allow {
-                entry.state = State::Done(refused());
-                drop(changes);
-                self.answered.notify_all();
-                return;
+            match &mut entry.action {
+                Action::Tool { tool, args } if allow => {
+                    let (tool, args, tools) = (tool.clone(), args.clone(), Arc::clone(tools));
+                    entry.state = State::Running;
+                    Box::new(move || {
+                        let result = tools
+                            .call(&tool, &args)
+                            .unwrap_or_else(|e| text_result(&host_message(&e), true));
+                        (result, true)
+                    })
+                }
+                Action::Tool { .. } => {
+                    entry.state = State::Done(refused());
+                    drop(changes);
+                    self.answered.notify_all();
+                    return;
+                }
+                Action::Zinc { run, refused } => {
+                    let Some(run) = run.take() else { return };
+                    if !allow {
+                        // Only notes the answer, so it runs here.
+                        let refused = std::mem::take(refused);
+                        drop(changes);
+                        run(false);
+                        self.finish(number, refused, false);
+                        return;
+                    }
+                    entry.state = State::Running;
+                    Box::new(move || (run(true), false))
+                }
             }
-            entry.state = State::Running;
-            (entry.tool.clone(), entry.args.clone())
         };
-        let (queue, tools) = (Arc::clone(self), Arc::clone(tools));
+        let queue = Arc::clone(self);
         let run = move || {
-            let result = tools
-                .call(&tool, &args)
-                .unwrap_or_else(|e| text_result(&host_message(&e), true));
-            queue.finish(number, result);
+            let (result, changed) = job();
+            queue.finish(number, result, changed);
         };
         if thread::Builder::new()
             .name("zn-chat-change".to_owned())
@@ -225,14 +291,16 @@ impl ChangeQueue {
         {
             self.finish(
                 number,
-                text_result("Zinc could not start this change.", true),
+                text_result("Zinc could not start this.", true),
+                false,
             );
         }
     }
 
-    fn finish(&self, number: u64, result: Value) {
+    /// `changed` says that the library may have changed.
+    fn finish(&self, number: u64, result: Value, changed: bool) {
         let mut changes = self.lock();
-        changes.applied += 1;
+        changes.applied += u64::from(changed);
         if let Some(entry) = changes.entries.get_mut(&number) {
             entry.state = State::Done(result);
         }
@@ -245,7 +313,10 @@ impl ChangeQueue {
         let mut changes = self.lock();
         for entry in changes.entries.values_mut() {
             if entry.session == *session && matches!(entry.state, State::Waiting) {
-                entry.state = State::Done(refused());
+                entry.state = State::Done(match &entry.action {
+                    Action::Tool { .. } => refused(),
+                    Action::Zinc { refused, .. } => refused.clone(),
+                });
             }
         }
         drop(changes);

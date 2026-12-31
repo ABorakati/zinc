@@ -1127,6 +1127,9 @@ pub struct PendingChangeView {
     /// It removes or replaces something.
     #[serde(default)]
     pub destructive: bool,
+    /// Its own answer is wanted: "Allow all" leaves it out.
+    #[serde(default)]
+    pub alone: bool,
 }
 
 /// The "Add assistant" page: assistants of the public ACP Registry.

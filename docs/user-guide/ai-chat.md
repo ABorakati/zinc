@@ -133,6 +133,12 @@ The answer is read with your Read Aloud voice. Under **Chat settings > Voice for
 
 Only one thing speaks at a time: starting a paper stops the answer, and the other way round. **New chat**, closing the chat and turning AI Chat off stop it too.
 
+## Having a paper read to you
+
+Ask in the chat, for example "read me the abstract" or "read the methods section aloud". The assistant has Zinc open the PDF and start [Read Aloud](read-aloud.md) there, with your Read Aloud voice and its highlighting. A named section stops at its end. The reading bar of the reader pauses and stops it, as do the chat's **Stop** and **New chat**.
+
+The assistant can start reading only while it answers your message, once for each message. If your voice is an online one that may cost money (OpenAI, Azure, Speechify, or a server that is not on your computer or network, or that has a key), Zinc asks you first, once in each conversation.
+
 ## Ask AI in the reader
 
 When AI Chat is turned on, **Ask AI** appears on selected text, annotations, figures and tables in both the PDF view and the Reading view of the [PDF reader](reader.md).

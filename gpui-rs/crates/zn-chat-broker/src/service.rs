@@ -200,6 +200,11 @@ impl ZincChatBrokerService {
         self.broker.changes()
     }
 
+    /// What each conversation may still do with papers.
+    pub fn papers(&self) -> &Arc<crate::PaperSessions> {
+        self.broker.papers()
+    }
+
     /// List staged proposals for host approval UI.
     pub fn list_proposals(
         &self,

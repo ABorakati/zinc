@@ -24,6 +24,7 @@ pub mod error;
 pub mod evidence;
 pub mod host;
 pub mod library_tools;
+pub mod paper_tools;
 pub mod policy;
 pub mod proposal;
 pub mod sanitize;
@@ -56,7 +57,9 @@ pub use host::{
     ReadPaperRequest, ResourceLookup, ResolvedResource, ScopedReadRequest, SearchHitKind,
     SearchHitProjection, SearchProjection,
 };
+pub use host::{PlaceRequest, SpeechPlace};
 pub use library_tools::{ChangeQueue, LibraryTools, WAIT_TOOL, WaitingChange, change_to_allow};
+pub use paper_tools::{PaperReading, PaperSessions, ReadingVoice};
 pub use policy::{
     MAX_FIGURE_LABEL_LEN, MAX_PAPER_CHARS, MAX_PAPER_FIND_LIMIT, MAX_PAPER_LINE_NUM,
     MAX_PAPER_LINES, ProposalKind, ReadTool, ToolId, list_tools_for_scope, parse_tool_name,

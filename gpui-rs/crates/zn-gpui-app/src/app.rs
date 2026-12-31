@@ -1547,6 +1547,7 @@ impl ZincApp {
                     // Off means gone: also the sidebar, and what it was reading aloud.
                     if !enabled {
                         this.stop_answer_reading(cx);
+                        this.stop_assistant_reading(cx);
                     }
                     if !enabled && this.chat_sidebar.open {
                         this.chat_sidebar.open = false;
@@ -6581,13 +6582,76 @@ impl ZincApp {
                 });
                 self.show_answer_voice(cx);
             }
-            Event::NewChat => {
+            // These also end a paper the assistant started reading.
+            Event::NewChat | Event::CancelTurn { .. } => {
                 self.stop_answer_reading(cx);
+                self.stop_assistant_reading(cx);
                 return false;
             }
             _ => return false,
         }
         true
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn tell_chat_the_reading_voice(&mut self, cx: &mut Context<Self>) {
+        // Loads the keys of online voices, and lists the voices, when not done yet.
+        self.state
+            .update(cx, |st, cx| st.refresh_read_aloud_voices(false, cx));
+        let st = self.state.read(cx);
+        let voice = match (st.read_aloud_voice(), st.paid_read_aloud_voice()) {
+            (None, _) => zn_chat_broker::ReadingVoice::Missing(
+                "Zinc has no voice yet. The user can set one up in Settings > Read Aloud."
+                    .to_owned(),
+            ),
+            (Some(_), Some(name)) => zn_chat_broker::ReadingVoice::Paid(name),
+            (Some(_), None) => zn_chat_broker::ReadingVoice::Free,
+        };
+        if let Some(ctrl) = self.chat_controller.as_mut() {
+            ctrl.set_reading_voice(voice);
+        }
+    }
+
+    /// Opens a paper's PDF in Zinc and reads the passage the assistant was asked for.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn read_paper_aloud(
+        &mut self,
+        reading: &zn_chat_broker::PaperReading,
+        cx: &mut Context<Self>,
+    ) {
+        self.stop_answer_reading(cx);
+        let (attachment, item) = (&reading.attachment_key, &reading.item_key);
+        let title = self
+            .state
+            .read(cx)
+            .items
+            .iter()
+            .find(|i| i.key == *item)
+            .map_or_else(|| item.clone(), |i| i.title.clone());
+        // In Zinc's own reader, also when PDFs open in another program.
+        self.state.update(cx, |st, cx| {
+            st.open_attachment_tab(attachment, &title, item, cx);
+        });
+        let state = self.state.clone();
+        self.sync_reader_views(&state, cx);
+        let tab = {
+            let st = self.state.read(cx);
+            st.reader_tabs
+                .iter()
+                .find(|t| t.id == *attachment)
+                .map(|t| t.id.clone())
+        };
+        if let Some(reader) = tab.and_then(|id| self.reader_views.get(&id).cloned()) {
+            let (start, end) = (reading.place.start, reading.place.end);
+            reader.update(cx, |r, cx| r.read_passage(start, end, cx));
+        }
+    }
+
+    fn stop_assistant_reading(&mut self, cx: &mut Context<Self>) {
+        let readers: Vec<_> = self.reader_views.values().cloned().collect();
+        for reader in readers {
+            reader.update(cx, |r, cx| r.stop_assistant_reading(cx));
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -6929,6 +6993,13 @@ impl ZincApp {
             .map(|v| v.read(cx).drain_events())
             .unwrap_or_default();
         events.retain(|ev| !self.take_reading_event(&ev.event, cx));
+        // Said with each question what reading aloud would cost.
+        if events
+            .iter()
+            .any(|ev| matches!(ev.event, zn_chat_ui::ChatSidebarEvent::SubmitPrompt { .. }))
+        {
+            self.tell_chat_the_reading_voice(cx);
+        }
         if self.chat_sidebar.open {
             self.sync_chat_reading(cx);
         }
@@ -6955,6 +7026,9 @@ impl ZincApp {
                     self.set_chat_sidebar_open(false, cx);
                 }
                 crate::chat_controller::HostAction::PickFiles => self.pick_chat_files(cx),
+                crate::chat_controller::HostAction::ReadPaper(reading) => {
+                    self.read_paper_aloud(&reading, cx);
+                }
                 crate::chat_controller::HostAction::LibraryCommitted => {
                     self.state
                         .update(cx, |st, cx| st.reload_after_chat_commit(cx));

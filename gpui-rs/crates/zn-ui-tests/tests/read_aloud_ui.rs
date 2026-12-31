@@ -185,6 +185,37 @@ fn read_aloud_bar_reads_sentences_reports_a_dead_server_and_keeps_the_place(
 }
 
 #[gpui::test]
+fn a_passage_asked_for_in_ai_chat_starts_there_and_is_ended_with_the_chat(cx: &mut TestAppContext) {
+    let mut rig = open_reader_rig(cx);
+    // Somewhere down the first page, to its last word.
+    let words = rig.cx.read(|cx| rig.reader.read(cx).page_words_for_test(0).len());
+    let start = words / 2;
+    let read = |rig: &mut Rig<'_>| {
+        rig.reader.update(rig.cx, |v, cx| {
+            v.read_passage((0, start as u32), Some((0, words as u32 - 1)), cx)
+        });
+        rig.settle();
+    };
+    read(&mut rig);
+    let at = rig.wait_for("the voice to fail", |p| p.error.is_some());
+    assert!(
+        at.start.is_some_and(|(page, word)| page == 0 && word.abs_diff(start) < 60),
+        "from the sentence with word {start}: {at:?}"
+    );
+    rig.reader.update(rig.cx, |v, cx| v.stop_assistant_reading(cx));
+    rig.settle();
+    assert!(rig.probe().is_none(), "the bar is closed");
+
+    // Once the user has moved it, it is theirs.
+    read(&mut rig);
+    rig.wait_for("the voice to fail", |p| p.error.is_some());
+    rig.click("reader-read-aloud-next");
+    rig.reader.update(rig.cx, |v, cx| v.stop_assistant_reading(cx));
+    rig.settle();
+    assert!(rig.probe().is_some(), "the user's own reading goes on");
+}
+
+#[gpui::test]
 fn clicking_a_line_with_the_bar_open_reads_from_that_line(cx: &mut TestAppContext) {
     let mut rig = open_reader_rig(cx);
     rig.click("reader-read-aloud");

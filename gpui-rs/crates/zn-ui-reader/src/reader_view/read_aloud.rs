@@ -122,6 +122,11 @@ pub(super) struct ReadAloud {
     word: Option<Range<usize>>,
     /// Paused partway through a sentence, so Play resumes rather than restarts it.
     paused_mid_sentence: bool,
+    /// Stop after the sentence with this word: the end of the passage an assistant was asked to
+    /// read.
+    stop_after: Option<WordRef>,
+    /// An assistant started this reading, and the user has not moved it since.
+    by_assistant: bool,
     reached_end: bool,
     error: Option<String>,
     voice_menu: Option<VoiceMenu>,
@@ -139,6 +144,12 @@ pub(super) struct ReadAloud {
 impl ReadAloud {
     fn document(&self) -> Option<&Arc<SpeechDocument>> {
         self.doc.as_ref().filter(|_| self.target.is_none())
+    }
+
+    /// The user moved the reading: it is theirs now, and no longer ends with the passage.
+    fn taken_over(&mut self) {
+        self.stop_after = None;
+        self.by_assistant = false;
     }
 
     /// The word reading of the current sentence starts from.
@@ -215,6 +226,16 @@ impl Chunk {
             starts,
             text,
         })
+    }
+
+    /// Leaves out the sentences from `sentence` on, keeping at least the first one.
+    fn end_before(&mut self, sentence: usize) {
+        let kept = sentence.saturating_sub(self.first).max(1);
+        if kept < self.starts.len() {
+            self.text.truncate(self.starts[kept] - 1);
+            self.starts.truncate(kept);
+            self.end = self.first + kept;
+        }
     }
 
     /// The sentence a byte of `text` belongs to, and the same place in that sentence's spoken
@@ -709,6 +730,8 @@ impl ReaderView {
             started: false,
             word: None,
             paused_mid_sentence: false,
+            stop_after: None,
+            by_assistant: false,
             reached_end: false,
             error: None,
             voice_menu: None,
@@ -719,6 +742,57 @@ impl ReaderView {
         });
         let target = target.or_else(|| self.default_read_aloud_start());
         self.restart_read_aloud_at(target, cx);
+    }
+
+    /// Reads the passage an assistant was asked to read: from `start` to the sentence with
+    /// `end`, or on. Words are `(page, word)`. It waits for the PDF to load.
+    pub fn read_passage(
+        &mut self,
+        start: (u32, u32),
+        end: Option<(u32, u32)>,
+        cx: &mut Context<Self>,
+    ) {
+        let word = |(page, word): (u32, u32)| WordRef {
+            page: page as usize,
+            word: word as usize,
+        };
+        self.pending_passage = Some((word(start), end.map(word)));
+        self.read_pending_passage(cx);
+    }
+
+    pub(super) fn read_pending_passage(&mut self, cx: &mut Context<Self>) {
+        let Some(doc) = self.doc.as_ref() else {
+            return;
+        };
+        // The words of a PDF just opened are still being pulled out.
+        if !self.analysis_ready && doc.page_words.iter().all(Vec::is_empty) {
+            return;
+        }
+        let Some((start, end)) = self.pending_passage.take() else {
+            return;
+        };
+        let target = Target::Word {
+            word: start,
+            cut: false,
+        };
+        if self.read_aloud.is_some() {
+            self.jump_read_aloud_to(target, cx);
+        } else {
+            self.open_read_aloud(Some(target), cx);
+        }
+        if let Some(ra) = self.read_aloud.as_mut() {
+            ra.stop_after = end;
+            ra.by_assistant = true;
+        }
+        cx.notify();
+    }
+
+    /// Ends a reading an assistant started, unless the user has since taken it over.
+    pub fn stop_assistant_reading(&mut self, cx: &mut Context<Self>) {
+        self.pending_passage = None;
+        if self.read_aloud.as_ref().is_some_and(|ra| ra.by_assistant) {
+            self.close_read_aloud(cx);
+        }
     }
 
     /// How long the poll waits: briefly while reading, longer while paused.
@@ -1038,6 +1112,7 @@ impl ReaderView {
         let Some(ra) = self.read_aloud.as_mut() else {
             return;
         };
+        ra.taken_over();
         let Some(doc) = ra.document().cloned() else {
             return;
         };
@@ -1073,6 +1148,7 @@ impl ReaderView {
         let Some(ra) = self.read_aloud.as_mut() else {
             return;
         };
+        ra.taken_over();
         let Some(doc) = ra.document().cloned() else {
             return;
         };
@@ -1125,6 +1201,7 @@ impl ReaderView {
         };
         ra.playing = true;
         ra.last_followed_reading_child = None;
+        ra.taken_over();
         // On a page already made (or about to be): no need to start again.
         let made = ra.doc.as_ref().is_some_and(|d| d.has_page(page));
         if made && !matches!(target, Target::Point { .. }) {
@@ -1237,9 +1314,29 @@ impl ReaderView {
             (false, true) => ONLINE_FIRST_PIECE,
             (false, false) => ONLINE_PIECE,
         };
-        let Some(chunk) = Chunk::make(&doc, ra.sentence, ra.cut.map_or(0, |c| c.0), limit) else {
+        // The passage's last sentence, once its page is made.
+        let last = ra.stop_after.and_then(|end| {
+            doc.sentence_containing(end)
+                .or_else(|| doc.sentence_from(end).map(|i| i.saturating_sub(1)))
+        });
+        if last.is_some_and(|last| ra.sentence > last) {
+            // Play goes on from here.
+            ra.playing = false;
+            ra.stop_after = None;
+            ra.utterance = None;
+            ra.chunk = None;
+            ra.word = None;
+            ra::player(cx).release(me);
+            cx.notify();
+            return;
+        }
+        let Some(mut chunk) = Chunk::make(&doc, ra.sentence, ra.cut.map_or(0, |c| c.0), limit)
+        else {
             return;
         };
+        if let Some(last) = last {
+            chunk.end_before(last + 1);
+        }
         ra.voice = Some(voice.clone());
         ra.speed = prefs.speed;
         ra.word = None;
@@ -1260,7 +1357,8 @@ impl ReaderView {
                 ra.utterance = Some(utterance);
                 // Fetch the next piece ahead (system voices ignore this), once the sentences
                 // it is made of are all known.
-                if let Some(next) = Chunk::make(&doc, chunk.end, 0, ONLINE_PIECE)
+                if last.is_none_or(|last| chunk.end <= last)
+                    && let Some(next) = Chunk::make(&doc, chunk.end, 0, ONLINE_PIECE)
                     && (next.end < doc.sentences.len() || ra.all_ready)
                 {
                     player
@@ -2329,6 +2427,16 @@ mod tests {
         let short = Chunk::make(&doc, 1, 0, 20).unwrap_or_else(|| panic!("a piece"));
         assert_eq!((short.text.as_str(), short.end), ("We heat water.", 2));
         assert!(Chunk::make(&doc, 5, 0, 1500).is_none());
+
+        // A passage ends with its last sentence, also in the middle of a paragraph.
+        let mut to_the_end = Chunk::make(&doc, 1, 0, 1500).unwrap_or_else(|| panic!("a piece"));
+        let whole = to_the_end.clone();
+        to_the_end.end_before(2);
+        assert_eq!((to_the_end.text.as_str(), to_the_end.end), ("We heat water.", 2));
+        assert_eq!(to_the_end.starts, [0]);
+        let mut after = whole.clone();
+        after.end_before(whole.end);
+        assert_eq!(after, whole);
     }
 
     #[test]

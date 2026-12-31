@@ -1571,6 +1571,8 @@ pub struct ReaderView {
     pending_evidence_jump: Option<crate::paper_markdown::ReaderJump>,
     /// Locator-based pending jump waiting for Phase 2 word extraction before resolution.
     pending_evidence_locator: Option<zn_ui_state::PendingReaderJump>,
+    /// A passage an assistant asked to read aloud, until the PDF has loaded.
+    pending_passage: Option<(zn_speech::WordRef, Option<zn_speech::WordRef>)>,
     /// Cached Reading-View-backed `PaperMarkdown` keyed by `Arc::as_ptr(&doc) as usize`.
     paper_markdown_cache: Option<(usize, Arc<crate::paper_markdown::PaperMarkdown>)>,
     /// Doc pointer currently building `PaperMarkdown` on a background thread.
@@ -2445,6 +2447,7 @@ impl ReaderView {
             evidence_reading_highlight_gen: 0,
             pending_evidence_jump: None,
             pending_evidence_locator: None,
+            pending_passage: None,
             paper_markdown_cache: None,
             paper_markdown_loading_ptr: None,
             page_order: Vec::new(),
@@ -2921,6 +2924,7 @@ impl ReaderView {
                                     }
                                 }
                                 view.analysis_ready = true;
+                                view.read_pending_passage(cx);
                                 if let Some(pending_loc) = view.pending_evidence_locator.take() {
                                     let pm = crate::paper_markdown::build_paper_markdown(&enriched_doc);
                                     let jump = crate::paper_markdown::ReaderJump::from_pending(
@@ -3709,6 +3713,7 @@ impl ReaderView {
         if self.doc.is_none() {
             return false;
         }
+        self.read_pending_passage(cx);
         let evidence_jump = self.state.update(cx, |st, _cx| {
             let matches = st
                 .pending_reader_evidence_jump

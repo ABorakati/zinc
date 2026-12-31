@@ -49,7 +49,8 @@ use crate::host::{
     HostReadOutput, HostReadPort, ItemProjection, LibraryKeys, MappedPassageLines, NoteSummaryProjection,
     PaperFigureProjection, PaperFindHitProjection, PaperFindProjection, PaperReadProjection,
     PassageHitProjection, PassagesSearchProjection, PdfInspectProjection, PdfPageImageProjection,
-    ReadPaperRequest, ResolvedResource, ResourceLookup, ScopedReadRequest, SearchHitKind,
+    PlaceRequest, ReadPaperRequest, ResolvedResource, ResourceLookup, ScopedReadRequest,
+    SearchHitKind, SpeechPlace,
     SearchHitProjection, SearchProjection,
 };
 use crate::proposal::ProposalAction;
@@ -295,6 +296,15 @@ pub trait PdfBackend: Send + Sync {
         mode: Option<&str>,
     ) -> Result<PdfInspectProjection, HostError>;
 
+    /// Where Read Aloud starts and stops for `at`.
+    fn speech_place(
+        &self,
+        _resolved_path: &str,
+        _at: &PlaceRequest,
+    ) -> Result<SpeechPlace, HostError> {
+        Err(HostError::Unavailable("Zinc cannot read aloud here.".to_owned()))
+    }
+
     /// Render a single 1-based page image (`image/png`, `image/jpeg`, or `image/webp`).
     fn render_page(
         &self,
@@ -533,6 +543,15 @@ impl HostReadPort for ZincHostAdapter {
                 .filter_map(|r| AttachmentKey::new(r.get_str("key")?).ok())
                 .collect())
         })
+    }
+
+    fn speech_place(
+        &self,
+        target: &ResourceTarget,
+        at: &PlaceRequest,
+    ) -> Result<SpeechPlace, HostError> {
+        let (pdf, path) = self.resolve_attachment_pdf_path(target, "read_aloud")?;
+        pdf.speech_place(&path, at)
     }
 
     fn names(&self, keys: Vec<String>) -> Result<HashMap<String, String>, HostError> {

@@ -136,6 +136,26 @@ impl AppState {
         cx.notify();
     }
 
+    /// The name of the voice Read Aloud uses when it is an online one that may cost money:
+    /// OpenAI, Azure, Speechify, and a server that is not on this computer or the local
+    /// network or that has a key.
+    pub fn paid_read_aloud_voice(&self) -> Option<String> {
+        let id = self.read_aloud_voice()?;
+        let (kind, _) = split_voice_id(&id)?;
+        let free = match kind {
+            ProviderKind::System => true,
+            ProviderKind::Kokoro | ProviderKind::Compatible => {
+                self.read_aloud.providers.get(kind).is_some_and(|p| {
+                    on_local_network(&p.address_or_default(kind))
+                        && p.api_key.is_empty()
+                        && !has_saved_key(kind)
+                })
+            }
+            _ => false,
+        };
+        (!free).then(|| self.read_aloud_voice_label() + " \u{2013} " + kind.label())
+    }
+
     /// Save a provider's API key in the keychain (an empty key removes it) and use it now.
     pub fn set_read_aloud_key(
         &mut self,
@@ -463,6 +483,73 @@ impl ReadAloudPlayer {
         if self.owner == Some(owner) {
             self.speaker.stop();
             self.owner = None;
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn has_saved_key(kind: ProviderKind) -> bool {
+    zn_tts::keys::load(kind, Some(&zn_ui_theme::platform::app_config_dir()))
+        .is_some_and(|k| !k.is_empty())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn has_saved_key(_: ProviderKind) -> bool {
+    false
+}
+
+/// Whether a server address is on this computer or the local network.
+fn on_local_network(address: &str) -> bool {
+    let after = address.split_once("://").map_or(address, |(_, rest)| rest);
+    let authority = after.split(['/', '?', '#']).next().unwrap_or_default();
+    // A name before "@" is a user's, not the host.
+    let authority = authority.rsplit('@').next().unwrap_or_default();
+    let host = match authority.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or_default(),
+        None => authority.split(':').next().unwrap_or_default(),
+    };
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+            std::net::IpAddr::V6(ip) => {
+                // Loopback, unique local (fc00::/7) and link-local (fe80::/10).
+                ip.is_loopback()
+                    || ip.segments()[0] & 0xfe00 == 0xfc00
+                    || ip.segments()[0] & 0xffc0 == 0xfe80
+            }
+        };
+    }
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    !host.is_empty() && (!host.contains('.') || host.ends_with(".local") || host == "localhost")
+}
+
+#[cfg(test)]
+mod local_network_tests {
+    use super::on_local_network;
+
+    #[test]
+    fn only_addresses_of_this_computer_or_network_are_local() {
+        for local in [
+            "http://localhost:8880/v1",
+            "http://127.0.0.1:1234/v1",
+            "192.168.1.20:8000/v1",
+            "http://10.0.0.2/v1",
+            "http://[::1]:80/v1",
+            "http://[fd00::5]:80/v1",
+            "http://nas:8880/v1",
+            "http://speech.local/v1",
+        ] {
+            assert!(on_local_network(local), "{local}");
+        }
+        for online in [
+            "https://api.openai.com/v1",
+            "http://8.8.8.8/v1",
+            "https://localhost.example.com/v1",
+            "http://localhost@example.com/v1",
+            "http://[2001:db8::1]/v1",
+            "",
+        ] {
+            assert!(!on_local_network(online), "{online}");
         }
     }
 }

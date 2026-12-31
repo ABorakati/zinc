@@ -395,6 +395,7 @@ fn pending_change_details_still_scroll_by_themselves(cx: &mut TestAppContext) {
             .map(|i| (format!("Tag {i}"), "alpha".into()))
             .collect(),
         destructive: false,
+        alone: false,
     }];
     cx.update(ely_core::init_for_tests);
     let (handle, view) = open_sidebar(
@@ -2053,6 +2054,7 @@ fn turn_timer_ticks_keeps_start_and_stops_when_turn_ends(cx: &mut TestAppContext
             title: "Add tags".into(),
             details: vec![("Tags".into(), "ai".into())],
             destructive: false,
+            alone: false,
         }];
         view.update(cx, |v, cx| v.apply_snapshot(s_wait, window, cx).unwrap());
         let _ = window.draw(cx);
@@ -2102,6 +2104,7 @@ fn changing(rev: u64, ids: &[&str]) -> ChatSidebarSnapshot {
             title: format!("Change {id}"),
             details: vec![("Tags".into(), "alpha".into())],
             destructive: id.starts_with("destroy"),
+            alone: false,
         })
         .collect();
     snapshot

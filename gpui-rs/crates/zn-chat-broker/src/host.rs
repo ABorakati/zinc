@@ -126,6 +126,25 @@ pub struct ReadPaperRequest {
     pub page: Option<u32>,
 }
 
+/// Where `read_aloud` is to start: at most one of the three is given.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlaceRequest {
+    pub section: Option<String>,
+    pub page: Option<u32>,
+    pub from_line: Option<u32>,
+    pub to_line: Option<u32>,
+}
+
+/// A place in a PDF for Read Aloud: words as `(page, word)`, both from 0.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpeechPlace {
+    /// In words for the user, such as "page 3" or "the section Methods".
+    pub from: String,
+    pub start: (u32, u32),
+    /// The last word to read, `None` to read on.
+    pub end: Option<(u32, u32)>,
+}
+
 /// Positive creator projection for `get_item`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -604,6 +623,15 @@ pub trait HostReadPort: Send + Sync {
     /// Titles of papers and notes and names of collections, for the approval question.
     fn names(&self, _keys: Vec<String>) -> Result<HashMap<String, String>, HostError> {
         Ok(HashMap::new())
+    }
+
+    /// Where Read Aloud starts and stops for `at` in an already-authorized PDF.
+    fn speech_place(
+        &self,
+        _target: &ResourceTarget,
+        _at: &PlaceRequest,
+    ) -> Result<SpeechPlace, HostError> {
+        Err(HostError::Unavailable("Zinc cannot read aloud here.".to_owned()))
     }
 
     /// Execute a validated scoped read request and return a positive typed projection.

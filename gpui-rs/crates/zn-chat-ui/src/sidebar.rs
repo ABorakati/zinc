@@ -1352,7 +1352,7 @@ impl ChatSidebarView {
     /// Allows every unanswered pending change when none in the batch is destructive.
     /// Returns the number of `AnswerChange` events emitted.
     pub fn answer_all_changes_allow(&mut self, cx: &mut Context<Self>) -> usize {
-        if self.pending_changes.iter().any(|c| c.destructive) || !self.arming.armed() {
+        if self.pending_changes.iter().any(|c| c.destructive || c.alone) || !self.arming.armed() {
             return 0;
         }
         let ids: Vec<String> = self
@@ -4065,6 +4065,7 @@ impl ChatSidebarView {
 
         let total = self.pending_changes.len();
         let has_destructive = self.pending_changes.iter().any(|c| c.destructive);
+        let has_alone = self.pending_changes.iter().any(|c| c.alone);
         let unanswered_count = self
             .pending_changes
             .iter()
@@ -4203,7 +4204,7 @@ impl ChatSidebarView {
                         });
                     }),
                 ))
-                .when(!has_destructive && unanswered_count > 1, |el| {
+                .when(!has_destructive && !has_alone && unanswered_count > 1, |el| {
                     el.child(div().debug_selector(|| "change-allow-all".into()).child(
                         Button::new("change-allow-all", zn_ui_theme::tr(zn_i18n::MsgId::ChatAllowAll))
                             .variant(ButtonVariant::Secondary)

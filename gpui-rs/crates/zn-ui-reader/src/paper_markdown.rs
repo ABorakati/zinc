@@ -1441,7 +1441,17 @@ fn extract_abstract_lines<'a>(lines: &'a [PaperLine], max_lines: usize) -> Vec<&
     let Some(abs_idx) = lines.iter().position(|l| {
         l.kind == PaperLineKind::Heading && l.text.trim().eq_ignore_ascii_case("abstract")
     }) else {
-        return Vec::new();
+        // No heading: the paragraph that starts with the word, as "Abstract. We show ..." does.
+        let labelled = lines.iter().find(|l| {
+            let text = l.text.trim_start().to_lowercase();
+            text.strip_prefix("abstract")
+                .is_some_and(|rest| rest.starts_with(['.', ':', '\u{2014}', '\u{2013}', '-']))
+        });
+        return lines
+            .iter()
+            .filter(|l| labelled.is_some_and(|first| l.block_index == first.block_index))
+            .take(max_lines)
+            .collect();
     };
     let mut out = Vec::new();
     for line in &lines[abs_idx + 1..] {
@@ -1680,6 +1690,22 @@ mod tests {
             pm.locate_passage("Transformer weights were copied from another project entirely", 0),
             None
         );
+    }
+
+    #[test]
+    fn an_abstract_without_a_heading_is_found_by_its_first_word() {
+        let mut p0 = Vec::new();
+        push_line(&mut p0, 0, "Abstract. Water flows downhill.", 0.08, 0.20, 0.014, 0);
+        push_line(&mut p0, 0, "It does so quickly.", 0.08, 0.217, 0.014, 1);
+        push_line(&mut p0, 0, "Another paragraph follows later.", 0.08, 0.40, 0.014, 2);
+        let pm = build_paper_markdown(&make_doc(vec![p0]));
+        let found: Vec<&str> = pm
+            .overview(25)
+            .abstract_lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect();
+        assert_eq!(found, ["Abstract.", "Water flows downhill.", "It does so quickly."]);
     }
 
     #[test]

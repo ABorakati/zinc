@@ -20,12 +20,13 @@ use zeroize::Zeroizing;
 
 use crate::error::BrokerError;
 use crate::host::{
-    CommitOutcome, CommitRequest, HostCommitPort, HostReadPort, ResolvedResource, ResourceLookup,
-    ScopedReadRequest,
+    CommitOutcome, CommitRequest, HostCommitPort, HostReadPort, PlaceRequest, ResolvedResource,
+    ResourceLookup, ScopedReadRequest,
 };
 use crate::library_tools::{
     self, ChangeQueue, DEFAULT_APPROVAL_WAIT, LibraryTools, WAIT_TOOL, text_result,
 };
+use crate::paper_tools::{Looking, PaperSessions};
 use crate::policy::{
     ParsedProposalCall, ParsedReadCall, ReadTool, ToolId, list_tools_for_scope,
     parse_proposal_call, parse_read_call, parse_tool_name,
@@ -140,6 +141,7 @@ pub struct ChatBroker {
     commit_port: Arc<dyn HostCommitPort>,
     state: Mutex<BrokerState>,
     changes: Arc<ChangeQueue>,
+    papers: Arc<PaperSessions>,
     /// The definitions Zinc's tools had when the assistant last listed them.
     library_defs: Mutex<Arc<Vec<Value>>>,
 }
@@ -167,6 +169,7 @@ impl ChatBroker {
                 proposals: HashMap::new(),
             }),
             changes: Arc::default(),
+            papers: Arc::default(),
             library_defs: Mutex::default(),
         };
         Ok((broker, authority))
@@ -175,6 +178,11 @@ impl ChatBroker {
     /// The changes that wait for the user's answer.
     pub fn changes(&self) -> &Arc<ChangeQueue> {
         &self.changes
+    }
+
+    /// What each conversation may still do with papers.
+    pub fn papers(&self) -> &Arc<PaperSessions> {
+        &self.papers
     }
 
     fn verify_authority(&self, auth: &HostAuthority) -> Result<(), BrokerError> {
@@ -365,6 +373,7 @@ impl ChatBroker {
 
         let mut proposals_revoked = 0usize;
         self.changes.refuse_waiting(session_id);
+        self.papers.forget(session_id);
         for prop in state.proposals.values_mut() {
             if prop.session_id() == session_id && prop.status().is_revocable() {
                 prop.set_status(ProposalStatus::Revoked {
@@ -411,6 +420,7 @@ impl ChatBroker {
                 SessionState::Revoked { .. } | SessionState::Closed => {}
             }
             self.changes.refuse_waiting(&rec.id);
+            self.papers.forget(&rec.id);
         }
         let mut proposals_revoked = 0usize;
         for prop in state.proposals.values_mut() {
@@ -447,6 +457,7 @@ impl ChatBroker {
             _ => {
                 rec.state = SessionState::Closed;
                 self.changes.refuse_waiting(session_id);
+                self.papers.forget(session_id);
                 Ok(())
             }
         }
@@ -1037,6 +1048,16 @@ impl ChatBroker {
                     .ok_or(BrokerError::InvalidArgument("missing tool name"))?;
                 let args = obj.get("arguments").cloned().unwrap_or_else(|| json!({}));
 
+                if name == WAIT_TOOL {
+                    let id = args
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .ok_or(BrokerError::InvalidArgument("missing id"))?;
+                    let wait = self.config.approval_wait;
+                    let result = self.changes.result(&session_id, id, wait)?;
+                    self.verify_still_active(&session_id, now_ms)?;
+                    return Ok(result);
+                }
                 if scope.is_whole_library()
                     && let Some(result) = self.call_library_tool(&session_id, &scope, name, &args)?
                 {
@@ -1082,11 +1103,17 @@ impl ChatBroker {
     /// for reading a paper line by line. When Zinc's MCP server does not answer, the chat still
     /// has its own smaller set.
     fn list_tools(&self, scope: &SessionScope) -> Vec<Value> {
-        let own = list_tools_for_scope(scope);
-        if !scope.is_whole_library() {
-            return own;
-        }
-        let Some(defs) = self.fetch_library_defs() else {
+        let mut own = list_tools_for_scope(scope);
+        // These can ask the user, and then the assistant has to ask for the answer.
+        let asks_itself = scope.is_read_tool_allowed(ReadTool::ReadAloud);
+        let defs = scope
+            .is_whole_library()
+            .then(|| self.fetch_library_defs())
+            .flatten();
+        let Some(defs) = defs else {
+            if asks_itself {
+                own.push(library_tools::wait_tool_def());
+            }
             return own;
         };
         let asks = scope.library_access == LibraryAccess::AskBeforeChanges;
@@ -1103,7 +1130,7 @@ impl ChatBroker {
                 .filter(|def| asks || library_tools::can_read(def))
                 .cloned(),
         );
-        if asks {
+        if asks || asks_itself {
             tools.push(library_tools::wait_tool_def());
         }
         tools
@@ -1124,13 +1151,6 @@ impl ChatBroker {
         args: &Value,
     ) -> Result<Option<Value>, BrokerError> {
         let wait = self.config.approval_wait;
-        if name == WAIT_TOOL {
-            let id = args
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or(BrokerError::InvalidArgument("missing id"))?;
-            return self.changes.result(session_id, id, wait).map(Some);
-        }
         let Some(tools) = self.config.library_tools.as_ref() else {
             return Ok(None);
         };
@@ -1259,6 +1279,9 @@ impl ChatBroker {
     ) -> Result<Value, BrokerError> {
         let parsed = parse_read_call(tool, args, scope, forbidden_secrets)?;
         let req = match parsed {
+            ParsedReadCall::ReadAloud { key, at } => {
+                return self.read_aloud(session_id, scope, key, &at, now_ms);
+            }
             ParsedReadCall::ByKey {
                 tool,
                 key,
@@ -1288,7 +1311,8 @@ impl ChatBroker {
                         target: self.resolve_pdf_in_scope(scope, key)?,
                         page: page.ok_or(BrokerError::InvalidArgument("missing page"))?,
                     },
-                    ReadTool::SearchLibrary
+                    ReadTool::ReadAloud
+                    | ReadTool::SearchLibrary
                     | ReadTool::ReadPaper
                     | ReadTool::FindInPaper
                     | ReadTool::GetFigure
@@ -1405,6 +1429,33 @@ impl ChatBroker {
             "structuredContent": projected.structured_content,
             "_meta": untrusted_meta(scope.library_id.get()),
         }))
+    }
+
+    fn looking(&self, session_id: &SessionId) -> Looking {
+        Looking {
+            read_port: Arc::clone(&self.read_port),
+            changes: Arc::clone(&self.changes),
+            papers: Arc::clone(&self.papers),
+            session: session_id.clone(),
+        }
+    }
+
+    fn read_aloud(
+        &self,
+        session_id: &SessionId,
+        scope: &SessionScope,
+        key: String,
+        at: &PlaceRequest,
+        now_ms: u64,
+    ) -> Result<Value, BrokerError> {
+        let target = self.resolve_pdf_in_scope(scope, key)?;
+        let result = self.looking(session_id).read_aloud(
+            &target,
+            at,
+            self.config.approval_wait,
+        )?;
+        self.verify_still_active(session_id, now_ms)?;
+        Ok(result)
     }
 
     fn exec_stage_proposal(
