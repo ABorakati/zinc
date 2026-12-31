@@ -9,13 +9,15 @@ use crate::addon::installed_addon;
 use crate::path_probe::{find_first_executable, is_script_shim};
 
 /// Known upstream ACP-capable or adapter-backed agents, in discovery priority
-/// order (Claude Code, Codex, then Antigravity).
+/// order (Claude Code, Codex, Antigravity, OpenCode, then Oh My Pi).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AgentId {
     ClaudeCode,
     Codex,
     Antigravity,
+    OpenCode,
+    OhMyPi,
 }
 
 /// Static upstream metadata for a known agent and its ACP launch requirements.
@@ -32,6 +34,14 @@ pub struct AgentDescriptor {
     pub cli_executables: &'static [&'static str],
     /// Arguments passed when launching a natively ACP-speaking CLI.
     pub native_acp_args: &'static [&'static str],
+    /// Environment variables set when Zinc starts a natively ACP-speaking CLI.
+    pub native_env: &'static [(&'static str, &'static str)],
+    /// The assistant is also in the public list, which can install it for someone who does not
+    /// have it. That copy is shown as this assistant.
+    pub in_catalog: bool,
+    /// Older identifiers of the public list. A copy added under one of them stands for this
+    /// assistant.
+    pub legacy_ids: &'static [&'static str],
     /// Documented upstream environment variable for pointing an official ACP
     /// adapter at an existing local CLI binary. `discover()` always sets it when
     /// the CLI is installed, so the adapter runs the user's own installation and
@@ -58,6 +68,9 @@ pub const KNOWN_AGENTS: &[AgentDescriptor] = &[
         adapter_executables: &["claude-agent-acp", "claude-code-acp"],
         cli_executables: &["claude"],
         native_acp_args: &[],
+        native_env: &[],
+        in_catalog: false,
+        legacy_ids: &[],
         cli_path_env_var: Some("CLAUDE_CODE_EXECUTABLE"),
         official_adapter_package: Some("@agentclientprotocol/claude-agent-acp"),
         adapter_is_bundled: false,
@@ -72,6 +85,9 @@ pub const KNOWN_AGENTS: &[AgentDescriptor] = &[
         adapter_executables: &["codex-acp"],
         cli_executables: &["codex"],
         native_acp_args: &[],
+        native_env: &[],
+        in_catalog: false,
+        legacy_ids: &[],
         cli_path_env_var: Some("CODEX_PATH"),
         official_adapter_package: Some("@agentclientprotocol/codex-acp"),
         adapter_is_bundled: true,
@@ -86,6 +102,9 @@ pub const KNOWN_AGENTS: &[AgentDescriptor] = &[
         adapter_executables: &[],
         cli_executables: &["agy"],
         native_acp_args: &["acp"],
+        native_env: &[],
+        in_catalog: false,
+        legacy_ids: &[],
         cli_path_env_var: None,
         official_adapter_package: None,
         adapter_is_bundled: false,
@@ -93,7 +112,56 @@ pub const KNOWN_AGENTS: &[AgentDescriptor] = &[
         login_workflow: "Run `agy acp --login` interactively for Google OAuth (ACP terminal auth).",
         tos_note: "Run unmodified `agy acp` directly for interactive single-user development; do not extract OAuth tokens, spoof headers, proxy inference, or wrap consumer OAuth in a custom agent loop.",
     },
+    AgentDescriptor {
+        id: AgentId::OpenCode,
+        registry_id: "opencode",
+        display_name: "OpenCode",
+        adapter_executables: &[],
+        cli_executables: &["opencode"],
+        native_acp_args: &["acp"],
+        // Without a rule of its own OpenCode runs commands and writes files without asking.
+        // OpenCode 1 and 2 both read this form.
+        native_env: &[(
+            "OPENCODE_CONFIG_CONTENT",
+            r#"{"permission":{"bash":"ask","edit":"ask"}}"#,
+        )],
+        in_catalog: true,
+        legacy_ids: &["opencode-v2"],
+        cli_path_env_var: None,
+        official_adapter_package: None,
+        adapter_is_bundled: false,
+        browse_url: Some("https://opencode.ai/docs/"),
+        login_workflow: "Run `opencode auth login` in a terminal, then start a new chat.",
+        tos_note: "Use an unmodified OpenCode with your own provider accounts.",
+    },
+    AgentDescriptor {
+        id: AgentId::OhMyPi,
+        registry_id: "omp",
+        display_name: "Oh My Pi",
+        adapter_executables: &[],
+        cli_executables: &["omp"],
+        // Its own default writes files without asking.
+        native_acp_args: &["acp", "--approval-mode=always-ask"],
+        native_env: &[],
+        in_catalog: false,
+        legacy_ids: &[],
+        cli_path_env_var: None,
+        official_adapter_package: None,
+        adapter_is_bundled: false,
+        browse_url: Some("https://omp.sh/docs/"),
+        login_workflow: "Run `omp` in a terminal, type /login to sign in and /model to pick a model, then start a new chat.",
+        tos_note: "Use an unmodified Oh My Pi with your own provider accounts.",
+    },
 ];
+
+impl AgentDescriptor {
+    pub(crate) fn env(&self) -> BTreeMap<String, String> {
+        self.native_env
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+}
 
 /// Look up static metadata for a known [`AgentId`].
 pub fn descriptor_for(id: AgentId) -> &'static AgentDescriptor {
@@ -142,6 +210,9 @@ pub struct AgentStatus {
     pub availability: AgentAvailability,
     pub login_workflow: Option<String>,
     pub tos_note: Option<String>,
+    /// Zinc added it from the public list, so Zinc can remove it.
+    #[serde(default)]
+    pub added: bool,
 }
 
 impl AgentStatus {
@@ -322,7 +393,7 @@ pub(crate) fn probe_known_agent(
                             .iter()
                             .map(|s| (*s).to_owned())
                             .collect(),
-                        env: BTreeMap::new(),
+                        env: descriptor.env(),
                     },
                     underlying_cli: None,
                     is_script_shim: is_shim,
@@ -353,5 +424,6 @@ pub(crate) fn probe_known_agent(
         availability,
         login_workflow: Some(descriptor.login_workflow.to_owned()),
         tos_note: Some(descriptor.tos_note.to_owned()),
+        added: false,
     }
 }

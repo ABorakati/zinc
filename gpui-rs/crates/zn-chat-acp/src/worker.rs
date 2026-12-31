@@ -25,7 +25,7 @@ use futures::io::{AsyncRead, AsyncWrite};
 use futures::stream::{FuturesUnordered, StreamExt as _};
 
 use crate::client::{AcpClient, map_session_update, resolve_permission_decision, tool_identity};
-use crate::error::{AcpError, AcpResult};
+use crate::error::{AcpError, AcpResult, error_message};
 use crate::policy::{AuthKind, PermissionPolicy, build_auth_guidance, filter_auth_methods};
 use crate::question::{QuestionAnswer, parse_question};
 use crate::runner::{AcpCommandSpec, AcpProcess};
@@ -672,7 +672,7 @@ where
                                 let request_id = next_permission_id;
                                 next_permission_id = next_permission_id.saturating_add(1);
                                 let tool_call_id = req.tool_call.tool_call_id.0.to_string();
-                                let (tool_name, tool_kind) = tool_identity(&req.tool_call.fields);
+                                let (tool_name, tool_kind) = tool_identity(&req.tool_call);
                                 let title = req.tool_call.fields.title.clone();
                                 let options = req
                                     .options
@@ -770,7 +770,7 @@ where
                                 }
                                 let _ = event_tx.unbounded_send(SessionEvent::PromptError {
                                     code,
-                                    message: err.message,
+                                    message: error_message(err),
                                 });
                             }
                         }

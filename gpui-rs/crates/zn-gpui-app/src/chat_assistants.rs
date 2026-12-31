@@ -154,7 +154,9 @@ impl ChatController {
     }
 
     pub(super) fn remove_agent(&mut self, id: String) {
-        let built_in = KNOWN_AGENTS.iter().any(|a| a.registry_id == id);
+        let built_in = KNOWN_AGENTS
+            .iter()
+            .any(|a| a.registry_id == id && !a.in_catalog);
         if !self.enabled || built_in || self.removal.is_some() || !catalog::is_valid_id(&id) {
             return;
         }

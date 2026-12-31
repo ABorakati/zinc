@@ -19,7 +19,7 @@ An **AI Chat** button then appears in the bottom status bar. While AI Chat is of
 
 AI Chat works with an assistant that runs on your computer, using your own account with it:
 
-- **Claude Code**, **Codex** and **Antigravity** are listed when Zinc finds them on your computer.
+- **Claude Code**, **Codex**, **Antigravity**, **OpenCode** and **Oh My Pi** are listed when Zinc finds them on your computer. OpenCode can also be installed from the list below.
 - **Other assistants**: click **Add assistant…** to search a public list of assistants that work with Zinc, then click **Install**, or **Add** for one that is already on your computer. Zinc gets the list from the internet only when you open it.
 - **Not in the list?** Click **Add it by its command** at the end of the list.
 
@@ -51,6 +51,15 @@ Nothing downloads until you click **Download and install**. Each file is checked
 If the assistant is not signed in, Zinc shows its sign-in choices in place of the message box. Pick one and finish in the browser or window that opens. A question you already asked is sent when you are signed in.
 
 You sign in with the assistant's provider, not with Zinc. Zinc never reads or stores your password, API key or login token.
+
+**OpenCode** and **Oh My Pi** use the accounts you set up in them:
+
+- **OpenCode:** run `opencode auth login` in a terminal, then start a new chat. Without an account it offers its free models.
+- **Oh My Pi:** run `omp` in a terminal, type `/login` to sign in and `/model` to pick a model, then start a new chat. Zinc says so when it has no model.
+
+### OpenCode and Oh My Pi ask first
+
+On their own, these two can write files without asking, and OpenCode also runs commands. Zinc starts them so that they ask before they change files or run commands, and shows **Asks first** in the message box. What you allow them with **Always allow** is remembered by them. In Oh My Pi, a tool that you set to `allow` yourself still runs without asking. A command you added yourself under **Add it by its command** is started exactly as you wrote it.
 
 ### Limits of add-ons
 

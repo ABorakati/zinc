@@ -8,14 +8,14 @@ use agent_client_protocol::v1::schema::{
     ImageContent, Implementation, InitializeRequest, NewSessionRequest, RequestPermissionOutcome,
     RequestPermissionRequest, RequestPermissionResponse, ResourceLink, SelectedPermissionOutcome,
     SessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
-    SetSessionModeRequest, StopReason, ToolCallUpdateFields,
+    SetSessionModeRequest, StopReason, ToolCallUpdate,
 };
 use agent_client_protocol::v1::{ActiveSession, ConnectionTo, SessionMessage, SessionSetup};
 use agent_client_protocol::{Agent, ByteStreams, Client};
 use futures::io::{AsyncRead, AsyncWrite};
 use serde_json::Map;
 
-use crate::error::{AcpError, AcpResult};
+use crate::error::{AcpError, AcpResult, error_message};
 use crate::policy::{
     AuthGuidance, McpCompatibility, assess_mcp_compatibility, build_auth_guidance,
 };
@@ -364,7 +364,7 @@ impl AcpSessionHandle {
                         let (outcome, effective_decision) =
                             resolve_permission_decision(&options, &raw_decision);
                         let tool_call_id = req.tool_call.tool_call_id.0.to_string();
-                        let (tool_name, tool_kind) = tool_identity(&req.tool_call.fields);
+                        let (tool_name, tool_kind) = tool_identity(&req.tool_call);
                         let title = req.tool_call.fields.title.clone();
                         responder.respond(RequestPermissionResponse::new(outcome))?;
                         event = Some(SessionEvent::PermissionRequested {
@@ -393,7 +393,7 @@ impl AcpSessionHandle {
                 }),
                 Err(err) => Ok(SessionEvent::PromptError {
                     code: i32::from(err.code),
-                    message: err.message,
+                    message: error_message(err),
                 }),
             },
             _ => Ok(SessionEvent::OtherUpdate),
@@ -505,7 +505,17 @@ where
 /// the server and the tool in its input. That input is what the agent acts on, so it says
 /// which tool will run, and the wrapper's own kind says nothing. The result is the common
 /// `mcp__server__tool` form.
-pub(crate) fn tool_identity(fields: &ToolCallUpdateFields) -> (Option<String>, Option<String>) {
+///
+/// Oh My Pi runs MCP tools as commands and asks about them without a name: the call's id then
+/// starts with `omp-side:`, which no model can choose, and its title is `server/tool`.
+pub(crate) fn tool_identity(call: &ToolCallUpdate) -> (Option<String>, Option<String>) {
+    let fields = &call.fields;
+    if fields.name.is_none()
+        && call.tool_call_id.0.starts_with("omp-side:")
+        && let Some((server, tool)) = fields.title.as_deref().and_then(|t| t.split_once('/'))
+    {
+        return (Some(format!("mcp__{server}__{tool}")), None);
+    }
     if fields.name.as_deref() == Some("call_mcp_tool")
         && let Some(input) = &fields.raw_input
         && let Some(server) = input.get("ServerName").and_then(|v| v.as_str())
@@ -642,7 +652,28 @@ mod tests {
             "options": []
         }))
         .expect("permission request");
-        tool_identity(&request.tool_call.fields)
+        tool_identity(&request.tool_call)
+    }
+
+    #[test]
+    fn a_side_call_of_oh_my_pi_is_named_after_its_title() {
+        let named = |id: &str, title: &str| {
+            let request: RequestPermissionRequest = serde_json::from_value(serde_json::json!({
+                "sessionId": "s",
+                "toolCall": { "toolCallId": id, "kind": "other", "title": title },
+                "options": []
+            }))
+            .expect("permission request");
+            tool_identity(&request.tool_call).0
+        };
+        let tool = "zinc-chat-broker/search_passages";
+        assert_eq!(
+            named("omp-side:1", tool),
+            Some("mcp__zinc-chat-broker__search_passages".to_owned())
+        );
+        // A call of the model's own may carry any title.
+        assert_eq!(named("toolu_1", tool), None);
+        assert_eq!(named("omp-side:1", "web_search"), None);
     }
 
     #[test]

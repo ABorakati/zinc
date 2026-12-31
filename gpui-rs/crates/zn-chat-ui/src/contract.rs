@@ -747,6 +747,8 @@ pub enum AgentProviderKind {
     ClaudeCode,
     Codex,
     Antigravity,
+    OpenCode,
+    OhMyPi,
     Custom,
 }
 
@@ -756,6 +758,8 @@ impl AgentProviderKind {
             Self::ClaudeCode => "Claude Code",
             Self::Codex => "Codex",
             Self::Antigravity => "Antigravity",
+            Self::OpenCode => "OpenCode",
+            Self::OhMyPi => "Oh My Pi",
             Self::Custom => "External ACP",
         }
     }
@@ -1616,6 +1620,9 @@ pub struct ChatSidebarSnapshot {
     pub current_mode: Option<String>,
     #[serde(default)]
     pub config_options: Vec<DynamicConfigOptionView>,
+    /// The selected assistant is started so that it asks before it writes files or runs commands.
+    #[serde(default)]
+    pub asks_first: bool,
     #[serde(default)]
     pub pending_permissions: Vec<PendingPermissionRequest>,
     #[serde(default)]
@@ -1686,6 +1693,7 @@ impl Default for ChatSidebarSnapshot {
             selected_model_id: None,
             current_mode: None,
             config_options: Vec::new(),
+            asks_first: false,
             pending_permissions: Vec::new(),
             pending_changes: Vec::new(),
             pending_questions: Vec::new(),

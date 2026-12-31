@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use zn_chat_discovery::{
-    AgentAvailability, AgentCommand, CustomAgentConfig, discover, discover_report,
+    AgentAvailability, AgentCommand, CustomAgentConfig, asks_first, discover, discover_report,
     discover_report_with_custom, discover_report_with_env, discover_with_env, find_executable,
     validate_custom_agent,
 };
@@ -73,13 +73,32 @@ fn empty_path_discovers_nothing_and_fails_closed() {
     let report = discover_report_with_env(Some(&empty), None);
     assert!(report.commands().is_empty());
     assert!(report.missing_adapters().is_empty());
-    assert_eq!(report.statuses.len(), 3);
+    assert_eq!(report.statuses.len(), 5);
     assert!(
         report
             .statuses
             .iter()
             .all(|s| matches!(s.availability, AgentAvailability::NotInstalled { .. }))
     );
+}
+
+#[test]
+fn opencode_and_oh_my_pi_start_in_the_mode_that_asks_first() {
+    let dir = TempDir::new("native-ask");
+    let opencode = dir.write_exec("opencode");
+    let omp = dir.write_exec("omp");
+    let path = join_paths(&[dir.path()]);
+    let commands = discover_with_env(Some(&path), None);
+    assert_eq!(commands.len(), 2);
+    assert_eq!(commands[0].executable, opencode);
+    assert_eq!(commands[0].args, ["acp"]);
+    let rules: serde_json::Value =
+        serde_json::from_str(&commands[0].env["OPENCODE_CONFIG_CONTENT"]).expect("JSON");
+    assert_eq!(rules["permission"]["bash"], "ask");
+    assert_eq!(rules["permission"]["edit"], "ask");
+    assert_eq!(commands[1].executable, omp);
+    assert_eq!(commands[1].args, ["acp", "--approval-mode=always-ask"]);
+    assert!(commands.iter().all(asks_first));
 }
 
 #[test]

@@ -13,6 +13,7 @@ const HOME_FOLDERS: &[&str] = &[
     ".local/bin",
     "bin",
     ".claude/local",
+    ".opencode/bin",
     ".bun/bin",
     ".volta/bin",
     ".npm-global/bin",
@@ -37,7 +38,10 @@ pub fn search_path(extra: &[PathBuf], path: Option<&OsStr>) -> Option<OsString> 
     let usual = if cfg!(unix) {
         usual_folders(std::env::home_dir().as_deref(), Path::new("/etc"))
     } else {
-        Vec::new()
+        windows_folders(
+            std::env::home_dir().as_deref(),
+            std::env::var_os("LOCALAPPDATA").as_deref(),
+        )
     };
     joined(extra, path, usual)
 }
@@ -90,6 +94,17 @@ fn usual_folders(home: Option<&Path>, etc: &Path) -> Vec<PathBuf> {
     }
     folders.retain(|folder| folder.is_dir());
     folders
+}
+
+/// Windows programs get the user's `PATH`, which most installers extend. OpenCode's script does
+/// not, and Oh My Pi's does only for programs started later.
+fn windows_folders(home: Option<&Path>, local_app_data: Option<&OsStr>) -> Vec<PathBuf> {
+    local_app_data
+        .map(|dir| Path::new(dir).join("omp"))
+        .into_iter()
+        .chain(home.map(|home| home.join(".opencode").join("bin")))
+        .filter(|folder| folder.is_dir())
+        .collect()
 }
 
 /// Programs of the newest Node.js that nvm installed. nvm itself lives only in the shell.
@@ -174,6 +189,22 @@ mod tests {
         }
         assert!(found.iter().all(|f| f.is_dir() && f.is_absolute()));
         assert!(!found.iter().any(|f| f.to_string_lossy().contains("v9.11")));
+    }
+
+    #[test]
+    fn finds_where_opencode_and_oh_my_pi_install_themselves() {
+        let root = Folder::new("installers");
+        let home = root.with("home");
+        let opencode = root.with("home/.opencode/bin");
+        let local = root.with("local");
+        let omp = root.with("local/omp");
+        let etc = root.with("etc");
+        assert!(usual_folders(Some(&home), &etc).contains(&opencode));
+        assert_eq!(
+            windows_folders(Some(&home), Some(local.as_os_str())),
+            [omp, opencode]
+        );
+        assert!(windows_folders(None, None).is_empty());
     }
 
     #[test]

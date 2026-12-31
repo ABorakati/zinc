@@ -47,6 +47,21 @@ pub enum AcpError {
     Io(#[from] std::io::Error),
 }
 
+/// What an assistant says went wrong. Some put it in `data.details` and give "Internal error"
+/// as the message.
+pub(crate) fn error_message(err: agent_client_protocol::Error) -> String {
+    let details = err
+        .data
+        .as_ref()
+        .and_then(|data| data.get("details"))
+        .and_then(|details| details.as_str())
+        .filter(|details| !details.trim().is_empty());
+    match details {
+        Some(details) if err.message == "Internal error" => details.to_owned(),
+        _ => err.message,
+    }
+}
+
 impl From<agent_client_protocol::Error> for AcpError {
     fn from(err: agent_client_protocol::Error) -> Self {
         let code = i32::from(err.code);
@@ -58,7 +73,7 @@ impl From<agent_client_protocol::Error> for AcpError {
         }
         Self::Protocol {
             code,
-            message: err.message,
+            message: error_message(err),
         }
     }
 }

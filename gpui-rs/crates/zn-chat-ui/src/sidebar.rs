@@ -471,6 +471,7 @@ pub struct ChatSidebarView {
     selected_model_id: Option<String>,
     current_mode: Option<String>,
     config_options: Vec<DynamicConfigOptionView>,
+    asks_first: bool,
     pending_permissions: Vec<PendingPermissionRequest>,
     pending_changes: Vec<PendingChangeView>,
     /// The card of the oldest waiting question, which keeps what the user filled in.
@@ -626,6 +627,7 @@ impl ChatSidebarView {
             selected_model_id: None,
             current_mode: None,
             config_options: Vec::new(),
+            asks_first: false,
             pending_permissions: Vec::new(),
             pending_changes: Vec::new(),
             question: None,
@@ -1679,6 +1681,7 @@ impl ChatSidebarView {
         self.selected_model_id = snapshot.selected_model_id;
         self.current_mode = snapshot.current_mode;
         self.config_options = snapshot.config_options;
+        self.asks_first = snapshot.asks_first;
         self.pending_permissions = snapshot.pending_permissions;
         self.pending_changes = snapshot.pending_changes;
         let pending_questions = snapshot.pending_questions;
@@ -6653,6 +6656,30 @@ impl ChatSidebarView {
             .gap(px(2.))
             .child(div().flex_none().child(attach_picker))
             .child(div().flex_none().child(perm_control))
+            .when(self.asks_first, |row| {
+                const TIP: &str = "This assistant asks before it changes files or runs commands.";
+                row.child(
+                    div()
+                        .id("sidebar-asks-first")
+                        .debug_selector(|| "sidebar-asks-first".into())
+                        .role(gpui::Role::Label)
+                        .aria_label(TIP)
+                        .tooltip(Tooltip::text(TIP))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(3.))
+                        .px(px(3.))
+                        .text_size(text_xs)
+                        .text_color(colors.fg_muted)
+                        .child(
+                            Icon::new(IconName::Hand)
+                                .size(IconSize::Xs)
+                                .color(colors.fg_muted),
+                        )
+                        .when(self.sidebar_width >= px(400.), |el| el.child("Asks first")),
+                )
+            })
             .child(
                 div()
                     .flex_1()

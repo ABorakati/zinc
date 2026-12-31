@@ -59,8 +59,9 @@ use zn_chat_broker::{
     exec_on,
 };
 use zn_chat_discovery::{
-    AddonHttp, AddonRequest, AgentAvailability, AgentCommand, AgentStatus, CustomAgentConfig,
-    KNOWN_AGENTS, NpmHttp, add_path, discover_report_with_local_root, search_path,
+    AddonHttp, AddonRequest, AgentAvailability, AgentCommand, AgentId, AgentStatus,
+    CustomAgentConfig, KNOWN_AGENTS, NpmHttp, add_path, discover_report_with_local_root,
+    search_path,
 };
 use zn_chat_ui::{
     ActiveTurnState, AgentAuthStatus, AgentConnectionState, AgentDescriptor, AgentProviderKind,
@@ -1223,14 +1224,19 @@ fn statuses_to_descriptors(
     statuses: &[AgentStatus],
 ) -> Vec<(String, AgentDescriptor, Option<AgentCommand>)> {
     let mut out = Vec::with_capacity(statuses.len());
-    // A command of the user's own keeps its id when assistants are added before it.
-    let mut own = KNOWN_AGENTS.len();
+    // A command of the user's own keeps its id when assistants are added before it. The count
+    // starts at 3, the number of built-in assistants such a command was first numbered after.
+    let mut own = 3;
     for st in statuses {
         let id = st.registry_id.clone().unwrap_or_else(|| {
             own += 1;
             format!("custom-{}", own - 1)
         });
         let kind = match st.registry_id.as_deref() {
+            // What Zinc added can be removed.
+            _ if st.added => AgentProviderKind::Custom,
+            Some("opencode") => AgentProviderKind::OpenCode,
+            Some("omp") => AgentProviderKind::OhMyPi,
             Some("claude-acp") => AgentProviderKind::ClaudeCode,
             Some("codex-acp") => AgentProviderKind::Codex,
             Some("antigravity-acp") => AgentProviderKind::Antigravity,
@@ -3951,6 +3957,11 @@ impl ChatController {
                 };
             }
         }
+        let asks_first = self
+            .selected_agent_id
+            .as_deref()
+            .and_then(|id| self.commands.get(id))
+            .is_some_and(zn_chat_discovery::asks_first);
         ChatSidebarSnapshot {
             rev: self.rev,
             controller_attached: true,
@@ -3960,6 +3971,7 @@ impl ChatController {
             selected_model_id: self.selected_model_id.clone(),
             current_mode: self.current_mode.clone(),
             config_options: self.config_options.clone(),
+            asks_first,
             pending_permissions,
             pending_changes: self.waiting.clone(),
             pending_questions: self
@@ -4257,6 +4269,12 @@ impl ChatController {
                         method: "Signed in".to_owned(),
                     };
                 }
+                if !config_options
+                    .iter()
+                    .any(|o| o.category.as_deref() == Some("model"))
+                {
+                    self.explain_missing_model();
+                }
                 self.sync_bridge_flags();
                 // The one to connect the next time.
                 self.persist_prefs();
@@ -4414,6 +4432,15 @@ impl ChatController {
                         );
                     }
                 } else {
+                    // Some assistants name the call only when they report it.
+                    let title = title.or_else(|| {
+                        self.messages
+                            .iter()
+                            .rev()
+                            .flat_map(|m| &m.tool_calls)
+                            .find(|t| t.id == tool_call_id)
+                            .map(|t| t.name.clone())
+                    });
                     self.pending_permissions.push(PendingPermissionInternal {
                         request_id,
                         tool_call_id,
@@ -4685,6 +4712,21 @@ impl ChatController {
         }
     }
 
+    /// OpenCode and Oh My Pi start a chat without a model when they are not set up, so say
+    /// what to do before the first question fails.
+    fn explain_missing_model(&mut self) {
+        let Some(known) = KNOWN_AGENTS.iter().find(|d| {
+            matches!(d.id, AgentId::OpenCode | AgentId::OhMyPi)
+                && self.selected_agent_id.as_deref() == Some(d.registry_id)
+        }) else {
+            return;
+        };
+        self.status_banner = Some(format!(
+            "{} has no model set up. {}",
+            known.display_name, known.login_workflow
+        ));
+    }
+
     /// A failure as one readable sentence. The full text goes to the log.
     fn agent_error(&self, raw: &str) -> String {
         log::warn!("assistant error: {raw}");
@@ -4897,6 +4939,7 @@ mod tests {
             },
             login_workflow: None,
             tos_note: None,
+            added: false,
         }]
     }
 
@@ -5421,6 +5464,20 @@ mod tests {
         // A tool that was not offered yet is still named in words.
         assert_eq!(label("zinc-chat-broker: list_items"), "List items");
         assert_eq!(label("Web search"), "Web search");
+    }
+
+    #[test]
+    fn a_custom_command_keeps_its_id_beside_newer_built_ins() {
+        let own = zn_chat_discovery::CustomAgentConfig {
+            name: "Mine".to_owned(),
+            executable: std::env::current_exe().expect("test program"),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+        };
+        let report = zn_chat_discovery::discover_report_with_custom(None, None, &[own]);
+        let all = statuses_to_descriptors(&report.statuses);
+        // Its id held the accepted privacy notice and the last choice of assistant.
+        assert_eq!(all.last().expect("the command").0, "custom-3");
     }
 
     #[test]

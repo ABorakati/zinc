@@ -178,7 +178,8 @@ pub fn fetch(http: &dyn AddonHttp, cancel: &AtomicBool) -> Result<Vec<CatalogEnt
 }
 
 /// Parses registry JSON bytes tolerantly: broken entries are skipped rather than failing the list.
-/// Leaves out `gemini`, entries whose name mentions legacy, and the built-in assistants.
+/// Leaves out `gemini`, entries whose name mentions legacy, and the built-in assistants that
+/// the list cannot install.
 pub fn parse_registry(json: &[u8]) -> Result<Vec<CatalogEntry>, AddonError> {
     if json.len() as u64 > MAX_REGISTRY_BYTES {
         return failed("The assistant list is larger than Zinc allows.");
@@ -204,7 +205,7 @@ pub fn parse_registry(json: &[u8]) -> Result<Vec<CatalogEntry>, AddonError> {
         if name.to_ascii_lowercase().contains("legacy") {
             continue;
         }
-        if KNOWN_AGENTS.iter().any(|d| d.registry_id == id) {
+        if is_built_in_only(&id) {
             continue;
         }
         if !seen.insert(id.clone()) {
@@ -234,10 +235,19 @@ pub fn parse_registry(json: &[u8]) -> Result<Vec<CatalogEntry>, AddonError> {
     Ok(entries)
 }
 
+/// A built-in assistant that the public list cannot install, so it takes no entry and no folder
+/// of that name.
+fn is_built_in_only(id: &str) -> bool {
+    KNOWN_AGENTS
+        .iter()
+        .any(|d| d.registry_id == id && !d.in_catalog)
+}
+
 /// Updates each entry's `state` against `root` (`Added`) and `path`/`pathext` (`Found` for
-/// binaries). npm `bin` names are checked only when [`prepare_entry`] is called.
+/// binaries). npm `bin` names are checked only when [`prepare_entry`] is called. A built-in
+/// assistant that is on the computer already is listed, so its entry is dropped.
 pub fn refresh_states(
-    entries: &mut [CatalogEntry],
+    entries: &mut Vec<CatalogEntry>,
     root: &Path,
     path: Option<&OsStr>,
     pathext: Option<&OsStr>,
@@ -247,6 +257,14 @@ pub fn refresh_states(
         .filter(|status| status.is_ready())
         .filter_map(|status| status.registry_id)
         .collect();
+
+    entries.retain(|entry| {
+        added.contains(&entry.id)
+            || !KNOWN_AGENTS.iter().any(|d| {
+                d.registry_id == entry.id
+                    && find_first_executable(d.cli_executables, path, pathext).is_some()
+            })
+    });
 
     for entry in entries {
         if added.contains(&entry.id) {
@@ -513,10 +531,7 @@ pub fn prepare_entry(
 /// Removes `<root>/<id>` after checking that `id` is a safe single folder name and is not a
 /// built-in adapter, the private runtime, or a link.
 pub fn remove(root: &Path, id: &str) -> Result<(), AddonError> {
-    if !is_valid_id(id)
-        || id == RUNTIME_DIR
-        || KNOWN_AGENTS.iter().any(|d| d.registry_id == id)
-    {
+    if !is_valid_id(id) || id == RUNTIME_DIR || is_built_in_only(id) {
         return failed("That assistant cannot be removed.");
     }
     let target = root.join(id);
@@ -558,7 +573,7 @@ pub(crate) fn discover_catalog_assistants(root: &Path) -> Vec<AgentStatus> {
         let Some(id) = agent_dir.file_name().and_then(OsStr::to_str) else {
             continue;
         };
-        if !is_valid_id(id) || KNOWN_AGENTS.iter().any(|d| d.registry_id == id) {
+        if !is_valid_id(id) || is_built_in_only(id) {
             continue;
         }
         let mut versions = subfolders(&agent_dir);
@@ -649,6 +664,7 @@ pub(crate) fn discover_catalog_assistants(root: &Path) -> Vec<AgentStatus> {
             availability,
             login_workflow: None,
             tos_note: None,
+            added: true,
         });
     }
     statuses
@@ -1311,6 +1327,120 @@ mod tests {
         assert_eq!(report3.statuses.len(), KNOWN_AGENTS.len() + 2);
         assert!(report3.statuses.iter().any(|s| s.registry_id.as_deref() == Some("myzip")));
         assert!(report3.statuses.iter().any(|s| s.registry_id.as_deref() == Some("myraw")));
+    }
+
+    /// What the public list leaves in the add-on folder.
+    fn add_copy(home: &TempHome, id: &str) -> PathBuf {
+        let dir = home.addons_dir().join(id).join("2.0.0");
+        let program = home.write_exec(&dir, &exe("opencode"), b"copy");
+        fs::write(
+            dir.join("addon.json"),
+            serde_json::to_vec(&json!({
+                "version": "2.0.0", "entry": exe("opencode"), "catalog": true,
+                "name": "OpenCode", "args": ["acp"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        program
+    }
+
+    /// The statuses that are some OpenCode, as `(id, ready program)`.
+    fn opencodes(
+        home: &TempHome,
+        path: Option<&OsStr>,
+        custom: &[crate::CustomAgentConfig],
+    ) -> Vec<(Option<String>, Option<AgentCommand>)> {
+        discover_report_with_local_root(path, None, Some(&home.addons_dir()), custom)
+            .statuses
+            .into_iter()
+            .filter(|s| s.name == "OpenCode")
+            .map(|s| (s.registry_id.clone(), s.command().cloned()))
+            .collect()
+    }
+
+    #[test]
+    fn an_opencode_added_before_it_was_built_in_is_listed_once() {
+        let home = TempHome::new("added-before");
+        let copy = add_copy(&home, "opencode");
+        let found = opencodes(&home, None, &[]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0.as_deref(), Some("opencode"));
+        let command = found[0].1.as_ref().unwrap();
+        assert_eq!(command.executable, copy);
+        assert_eq!(command.args, ["acp"]);
+        // The copy asks before it acts, like the one on PATH.
+        assert!(crate::asks_first(command));
+
+        // PATH comes first, under the same id.
+        let own = home.write_exec(&home.bin_dir(), &exe("opencode"), b"own");
+        let path = home.bin_dir().into_os_string();
+        let found = opencodes(&home, Some(&path), &[]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].1.as_ref().unwrap().executable, own);
+
+        // The user's copy can still be removed, and the built-in one stays.
+        remove(&home.addons_dir(), "opencode").unwrap();
+        let found = opencodes(&home, Some(&path), &[]);
+        assert_eq!(found[0].1.as_ref().unwrap().executable, own);
+    }
+
+    #[test]
+    fn a_copy_under_the_old_id_or_an_own_command_stands_for_opencode() {
+        let home = TempHome::new("legacy");
+        let own = home.write_exec(&home.bin_dir(), &exe("opencode"), b"own");
+        let path = home.bin_dir().into_os_string();
+        let copy = add_copy(&home, "opencode-v2");
+        let found = opencodes(&home, Some(&path), &[]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0.as_deref(), Some("opencode-v2"));
+        let command = found[0].1.as_ref().unwrap();
+        assert_eq!(command.executable, copy);
+        assert!(crate::asks_first(command));
+
+        remove(&home.addons_dir(), "opencode-v2").unwrap();
+        let custom = [crate::CustomAgentConfig {
+            name: "OpenCode".to_owned(),
+            executable: own.clone(),
+            args: vec!["acp".to_owned()],
+            env: BTreeMap::new(),
+        }];
+        let found = opencodes(&home, Some(&path), &custom);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, None);
+        // The user's own command is started as the user wrote it.
+        assert!(found[0].1.as_ref().unwrap().env.is_empty());
+    }
+
+    #[test]
+    fn the_list_offers_opencode_to_those_who_do_not_have_it() {
+        let home = TempHome::new("offer");
+        let registry = serde_json::to_vec(&json!({ "agents": [
+            { "id": "opencode", "name": "OpenCode", "version": "2.0.0",
+              "distribution": { "binary": { target_key(): {
+                  "archive": "https://example.com/o.zip", "sha256": "ab".repeat(32),
+                  "cmd": "./opencode", "args": ["acp"] } } } },
+            { "id": "claude-acp", "name": "Claude", "version": "1.0.0",
+              "distribution": { "npx": { "package": "claude@1.0.0" } } }
+        ] }))
+        .unwrap();
+        let states = |path: Option<&OsStr>| {
+            let mut entries = parse_registry(&registry).unwrap();
+            refresh_states(&mut entries, &home.addons_dir(), path, None);
+            entries
+                .into_iter()
+                .map(|e| (e.id, e.state))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(states(None), [("opencode".to_owned(), CatalogState::Available)]);
+
+        home.write_exec(&home.bin_dir(), &exe("opencode"), b"own");
+        let path = home.bin_dir().into_os_string();
+        // It is listed with the assistants already.
+        assert!(states(Some(&path)).is_empty());
+
+        add_copy(&home, "opencode");
+        assert_eq!(states(Some(&path)), [("opencode".to_owned(), CatalogState::Added)]);
     }
 
     #[test]

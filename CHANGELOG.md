@@ -12,6 +12,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Hide groups you do not need (#126, @alberti42):** right-click a group in the sidebar and choose **Hide Group**. Right-click **Group Libraries** and choose **Show Hidden Groups** to see them again. Hidden groups still sync.
 - **A switch for other AI apps:** **Settings > AI > Let other AI apps use your library** lets AI apps you connected, such as Claude Code, use your library, or stops them all at once. If you already use Zinc, it is on and your apps stay connected. New users start with it off.
 - **Plugin actions beside selected PDF text (#99, @letrangerj):** plugins with Reader access can add buttons to the floating text selection popup, for tools such as translation or dictionaries.
+- **OpenCode and Oh My Pi in AI Chat:** they are now listed like Claude Code and Codex when Zinc finds them on your computer. Zinc starts them so that they ask before they change files or run commands. If you added OpenCode before, from the list or by its command, it stays as it was.
 
 ### Changed
 

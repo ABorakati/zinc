@@ -335,7 +335,7 @@ pub fn prepare(
     let minimum = match request.agent {
         AgentId::ClaudeCode => addon.minimum_claude_code_version.as_deref(),
         AgentId::Codex => addon.minimum_codex_version.as_deref(),
-        AgentId::Antigravity => None,
+        AgentId::Antigravity | AgentId::OpenCode | AgentId::OhMyPi => None,
     };
     if let Some(needed) = minimum.and_then(parse_version)
         && let Some(installed) = version_of(&cli, path)
