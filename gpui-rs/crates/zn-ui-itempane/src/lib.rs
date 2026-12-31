@@ -3335,19 +3335,15 @@ fn append_block(src: &str, block: &str) -> String {
     }
 }
 
-pub(crate) fn should_autosave_edit(typed: &str, initial: &str) -> bool {
-    !typed.trim().is_empty() && typed != initial
-}
-
-/// Like [`should_autosave_edit`], for the text returned by `edit_snapshot`. A creator row's
-/// snapshot covers both name boxes and the mode, so a change to any of them counts, and an edit
-/// that was never opened (empty starting snapshot) is never saved.
+/// Whether an edit that is closed without Enter is saved. `typed` and `initial` come from `edit_snapshot`. A creator
+/// row's snapshot covers both name boxes and the mode, so a change to any of them counts, and an edit that was never
+/// opened (empty starting snapshot) is never saved. An emptied field is saved too, but a title keeps its text.
 pub(crate) fn should_autosave_snapshot(field: &str, typed: &str, initial: &str) -> bool {
     if field.starts_with("creator:") {
-        !initial.is_empty() && typed != initial
-    } else {
-        should_autosave_edit(typed, initial)
+        return !initial.is_empty() && typed != initial;
     }
+    let is_title = matches!(field, "header:title" | "title" | "caseName" | "nameOfAct" | "subject");
+    typed != initial && !(is_title && typed.trim().is_empty())
 }
 
 /// The space above an attachment held at the top.
@@ -3829,15 +3825,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn autosave_guard_skips_empty_or_unchanged_and_saves_edits() {
-        assert!(!should_autosave_edit("", "Old Title"));
-        assert!(!should_autosave_edit("   ", "Old Title"));
-        assert!(!should_autosave_edit("Old Title", "Old Title"));
-        assert!(should_autosave_edit("New Title", "Old Title"));
-        assert!(should_autosave_edit("Spring 2020", ""));
-        assert!(should_autosave_edit("c. 1890", "1890"));
-        assert!(should_autosave_edit("Feb 2026", "2026"));
-        assert!(should_autosave_edit("2024-05", ""));
+    fn autosave_guard_skips_unchanged_fields_and_empty_titles_and_saves_edits() {
+        for title in ["header:title", "title", "caseName", "nameOfAct", "subject"] {
+            assert!(!should_autosave_snapshot(title, "", "Old Title"), "{title}");
+            assert!(!should_autosave_snapshot(title, "   ", "Old Title"), "{title}");
+            assert!(!should_autosave_snapshot(title, "Old Title", "Old Title"), "{title}");
+            assert!(should_autosave_snapshot(title, "New Title", "Old Title"), "{title}");
+        }
+        assert!(should_autosave_snapshot("date", "Spring 2020", ""));
+        assert!(should_autosave_snapshot("date", "c. 1890", "1890"));
+        assert!(should_autosave_snapshot("date", "", "2026"));
+        assert!(!should_autosave_snapshot("date", "", ""));
     }
 
     #[test]

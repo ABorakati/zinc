@@ -10,6 +10,10 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 - **Less memory:** Zinc keeps the previews it prepared in much less memory, and reserves less for drawing PDFs. On Linux it also returns memory that it no longer needs. Previews appear as quickly as before.
 
+### Fixed
+
+- **An emptied field stays empty (#127, @alberti42):** if you deleted the text of a field in the item pane, such as the date, and then clicked elsewhere, the old text came back. Now Zinc saves the empty field, as it already did with `Enter`. A title keeps its text.
+
 ## [0.9.7] - 2026-12-30
 
 ### Added
