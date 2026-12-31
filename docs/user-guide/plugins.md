@@ -62,6 +62,10 @@ A plugin can bring ready-made prompts for [AI Chat](ai-chat.md#ready-made-prompt
 
 Some plugins let Zinc's reader open file types it cannot open on its own — for example, the community [DjVu Reader](https://github.com/ashutoshjangle/zinc-djvu-reader) plugin. Once a document-format plugin is installed and switched on, matching attachments open in a reader tab just like a PDF: zoom, rotate, page colours, thumbnails, find, the outline, links, selecting and copying text, highlights, underlines, notes, Reading View and Read Aloud all work. Finding and selecting text needs the file to have a text layer (scanned books usually have one from OCR). Your highlights and notes are saved in your library, as for a PDF; the file itself is never changed, so changing pages or saving annotations into the file stays PDF-only. The item pane shows the file type declared by the plugin. Switch the plugin off and such files open in your computer's default app again.
 
+## Language packs
+
+From the next version, you can also install UI translations as data-only `.znplugin` language packs through **Settings > Plugins** or **Plugin Manager**. A language pack contains only a manifest and a JSON catalogue—no WebAssembly code and no permissions—so Zinc rejects any language pack that includes a `.wasm` file or asks for permissions. Once installed, the language appears immediately under **Settings > Appearance > Language**. See [Languages](languages.md) and [Translating Zinc](../developer-guide/translating-zinc.md).
+
 ## Web extractors and optional Zotero translators
 
 Under **Settings > Plugins > Web Extractors & Site Translators**, you can manage both sandboxed WASM site extractors and optional user-synced Zotero translators:

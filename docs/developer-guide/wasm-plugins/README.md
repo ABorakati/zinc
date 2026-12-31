@@ -6,6 +6,8 @@ Read [RULES.md](RULES.md) first for the ground rules, and the runtime spike (`wa
 
 To write a plugin, start with [Writing a Zinc plugin](writing-a-plugin.md). If you use an AI coding agent, give it the [agent skills for plugin authors](agent-skills.md): `zinc-plugin-create` makes a new plugin, `zinc-plugin-port` ports a Zotero plugin. How users turn plugins on and manage them: [Plugins](../../user-guide/plugins.md) in the user guide.
 
+From the next version, the same `.znplugin` package format also supports **data-only UI language packs** (a `language_pack` block in `manifest.json` instead of `main`, with no `.wasm` code and no permissions). See [Translating Zinc](../translating-zinc.md).
+
 ## Area reports and totals
 
 Totals are tallied by script from the status column of each report's parity tables (reconciled 2026-11-18).

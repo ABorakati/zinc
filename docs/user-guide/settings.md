@@ -27,6 +27,7 @@ Applied live, with an inline preview showing the item-pane header, a group heade
 
 | Setting | What it does | Default / options |
 | --- | --- | --- |
+| Language | From the next version. Language for menus, buttons, dialogs and settings (library data and PDFs are never translated). Starts in English until you pick another language; choose **System language** to follow your operating system or browser's language list. Simplified Chinese and Arabic ship as machine translations not yet checked by native speakers. See [Languages](languages.md). | **English**; System language, 简体中文, العربية, and any installed language packs |
 | Theme | Light, dark, or follow the system. | Light, Dark, **System** |
 | Surface palette | Background and surface palette across panels, lists, cards, and modals. **Rosé Pine** switches automatically between Rosé Pine Dawn (light) and Rosé Pine Main (dark). | **Quiet Paper**, Cool Slate, Warm Sepia, Rosé Pine, True Black |
 | Colour scheme | The accent used for buttons, selection and focus rings, in light and dark. Button text colour is chosen automatically for at least 4.5:1 contrast. Choose Custom to type a `#rrggbb` colour. Zinc adjusts an accent colour that would be hard to read. | **Quiet Paper**, Blue, Teal, Violet, Rose, Amber, Graphite, Custom |

@@ -33,7 +33,8 @@ How to install and use Zinc. Zinc runs on Windows, Linux and macOS; where a feat
 - [AI Chat](ai-chat.md): optional sidebar that searches your library, answers with linked citations and makes changes you approve (desktop app only)
 - [MCP for AI agents](mcp.md)
 - [Command line (`zinc`)](command-line.md): search, add and change papers from a terminal or a script
-- [Plugins](plugins.md): turning plugins on, permissions (experimental)
+- [Plugins](plugins.md): turning plugins on, permissions, and language packs (experimental)
+- [Languages](languages.md): change the interface language, use System language, or install a language pack (from the next version)
 - [Settings reference](settings.md)
 - [Logs and Report a problem](logs-and-reports.md)
 - [Updates](updates.md): actionable update notifications, automatic updates, and seamless Windows updates while Word is open

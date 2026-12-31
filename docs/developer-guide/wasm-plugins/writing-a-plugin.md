@@ -6,6 +6,8 @@ the world exports 48 callback functions, and a plugin writes only the ones it ne
 
 With an AI coding agent, install the [agent skills for plugin authors](agent-skills.md) instead of walking through this page by hand: `zinc-plugin-create` scaffolds, builds, tests and packages a new plugin, and `zinc-plugin-port` assesses and ports a Zotero plugin.
 
+If you only want to translate Zinc's user interface, you do not need WebAssembly code: from the next version, a `.znplugin` package can be a data-only **language pack** using `language_pack` instead of `main`, with no `.wasm` file and no permissions. See [Translating Zinc](../translating-zinc.md).
+
 ## Start
 
 **Rust** (`plugin-api/sdk/rust`, crate `zinc-plugin`). Copy `plugin-api/samples/word-count`, rename it, and edit `manifest.json` and `src/lib.rs`.
