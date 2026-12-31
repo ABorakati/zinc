@@ -2,7 +2,7 @@ use gpui::SharedString;
 use zn_i18n::{Arg, MsgId};
 use zn_ui_state::{
     AppState, ExtraAction, GroupBy, ItemMenuEntry, ItemSummary, LibraryView, MenuAction,
-    PluginColumnDef, PopupMenuItem, QuickSearchMode, SortLevel,
+    PluginColumnDef, PopupMenuItem, QuickSearchMode, SortLevel, ViewMode,
 };
 use zn_ui_theme::{tp, tr};
 
@@ -269,15 +269,26 @@ pub fn tools_menu(st: &AppState) -> Vec<PopupMenuItem> {
             false,
             MenuAction::IndexMissingFiles,
         ),
-        action_item(
-            tr(MsgId::MenuCustomizeCards),
-            Some("sliders-horizontal"),
-            None,
-            false,
-            false,
-            false,
-            MenuAction::OpenCustomizeCards,
-        ),
+        match st.view_mode {
+            ViewMode::Cards => action_item(
+                tr(MsgId::MenuCustomizeCards),
+                Some("sliders-horizontal"),
+                None,
+                false,
+                false,
+                false,
+                MenuAction::OpenCustomizeCards,
+            ),
+            ViewMode::Table => action_item(
+                format!("{} ›", tr(MsgId::MenuCustomiseClassic)),
+                Some("sliders-horizontal"),
+                None,
+                false,
+                false,
+                false,
+                MenuAction::Extra(ExtraAction::Enter(customise_table_menu(st))),
+            ),
+        },
     ];
 
     let plugin_tools: Vec<_> = st
@@ -1173,6 +1184,24 @@ fn item_menu_entry_items(
     out
 }
 
+/// What can be changed about the Classic view: the checkboxes and the columns.
+pub fn customise_table_menu(st: &AppState) -> Vec<PopupMenuItem> {
+    let mut out = vec![
+        action_item(
+            tr(MsgId::CardOptShowCheckboxes),
+            None,
+            None,
+            st.show_list_checkboxes,
+            false,
+            false,
+            MenuAction::ToggleListCheckboxes,
+        ),
+        PopupMenuItem::Separator,
+    ];
+    out.extend(column_picker_menu(&st.visible_columns, &st.plugins.columns, None));
+    out
+}
+
 pub fn column_picker_menu(
     visible_columns: &[String],
     plugin_columns: &[PluginColumnDef],
@@ -1293,7 +1322,7 @@ mod tests {
         let st = AppState::open(None, true).expect("demo state");
         let items = tools_menu(&st);
         let found = items.iter().find_map(|item| match item {
-            PopupMenuItem::Action { label, action, .. } if label.contains("Customize Cards") => {
+            PopupMenuItem::Action { label, action, .. } if label.contains("Customise List View") => {
                 Some(action.clone())
             }
             _ => None,

@@ -904,6 +904,7 @@ pub enum MenuAction {
         index: usize,
     },
     ToggleColumn(String),
+    ToggleListCheckboxes,
     RestoreColumnOrder,
     AutofitColumn(String),
     AutofitAllColumns,

@@ -1109,7 +1109,7 @@ impl OverlayHostView {
                     st.set_view_mode(ViewMode::Table, cx);
                 });
                 return;
-            } else if l == tr(MsgId::MenuCustomizeCards).as_ref() || l == "Customize Cards…" {
+            } else if l == tr(MsgId::MenuCustomizeCards).as_ref() || l == "Customise List View…" {
                 self.state.update(cx, |st, cx| {
                     st.open_menu = None;
                     st.open_dialog = Some(ActiveDialog::CustomizeCards);

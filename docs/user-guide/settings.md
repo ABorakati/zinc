@@ -63,7 +63,7 @@ How the library's panes and Folio Split item cards are arranged. See [Layouts](l
 | Setting | What it does | Default / options |
 | --- | --- | --- |
 | Default layout | How the library is arranged. Choosing one arranges the library that way now (it can be undone); Reset layout returns to it. | **Standard** (sidebar, item list and item details side by side), Stacked (item details below the list), Triage (a wide list with Tags and Collections beside it) |
-| Customize layout (button: **Customize...**) | Starts edit layout mode: every pane gets a header, so you can drag panes and item pane sections to another place, stack them as tabs or hide them. Press **Done** or Escape to finish. | |
+| Customise layout (button: **Customise...**) | Starts edit layout mode: every pane gets a header, so you can drag panes and item pane sections to another place, stack them as tabs or hide them. Press **Done** or Escape to finish. | |
 | Default top pane view | Under **Item pane**. Show the preview full width below the title by default, or docked beside the title in compact view. | **Expanded**, Compact |
 | Prepare nearby previews | Under **Item pane**. Draw the previews of the 32 papers above and the 32 below the selected one in advance, so that they appear at once. Uses a little more battery. | **Off when on battery**, Always |
 | Card density | Vertical spacing and padding of Folio Split cards in the item list. | **Comfortable**, Compact |
@@ -75,7 +75,7 @@ How the library's panes and Folio Split item cards are arranged. See [Layouts](l
 | Show selection checkboxes | Display checkboxes on the item list for quick multi-selection. The one at the top selects all items, or deselects them when any is selected. | On |
 | Reset layout (button: **Reset**) | Puts every pane, card badge and panel width back where the default layout has it. | |
 
-For finer per-card controls — including venue/publication, abstract snippet, DOI, citation key, unread dots, and individual action button toggles (**Open / Find PDF**, **Open webpage**, **Cite**, **Quick Copy**) — click **Customise** in the item list toolbar (or choose **Tools > Customize Cards…**).
+For finer per-card controls — including venue/publication, abstract snippet, DOI, citation key, unread dots, and individual action button toggles (**Open / Find PDF**, **Open webpage**, **Cite**, **Quick Copy**) — click the **Customise List View** icon in the item list (or choose **Tools > Customise List View…**).
 
 ## General
 

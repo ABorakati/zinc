@@ -6,7 +6,7 @@ use gpui::{
 use zn_i18n::MsgId;
 use zn_ui_state::backend::saved_search_full;
 use zn_ui_state::{
-    ActiveDialog, AppState, GroupBy, LibraryView, MenuAction, QuickSearchMode, ViewMode,
+    AppState, GroupBy, LibraryView, MenuAction, QuickSearchMode, ViewMode,
 };
 use zn_ui_theme::{
     LogicalStyled, ThemeTokens, WhenExt, auto_bidi, focus_ring_shadows, icon,
@@ -17,7 +17,7 @@ use zn_ui_theme::{
 use crate::ItemsPaneView;
 use crate::cards::tag_tooltip;
 use crate::menus::{
-    add_menu, add_sort_level_menu, group_by_menu, localized_column_label, localized_group_label,
+    add_menu, add_sort_level_menu, customise_table_menu, group_by_menu, localized_column_label, localized_group_label,
     localized_qmode_label, quick_search_mode_menu, sort_level_menu, toolbar_overflow_menu,
     tools_menu,
 };
@@ -42,9 +42,9 @@ pub enum ToolbarMode {
 /// Responsive layout tier for the Group / Sort bar below the toolbar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortBarMode {
-    /// Wide (`>= 700px` effective): full `"Group"` / `"Sort"` / `"Add level"` / `"Customise"` labels.
+    /// Wide (`>= 700px` effective): full `"Group"` / `"Sort"` / `"Add level"` labels.
     Full,
-    /// Medium (`500..700px`): icon-only Group/Sort indicators and Customise button, compact `"Level"`.
+    /// Medium (`500..700px`): icon-only Group/Sort indicators, compact `"Level"`.
     Compact,
     /// Narrow / mobile (`< 500px`): icon-only Group/Sort indicators, `"+"` add-level pill, and
     /// icon-only Customise button with wrapping.
@@ -1022,41 +1022,39 @@ pub fn render_sort_bar(
         left_controls = left_controls.child(pressable(add_lv_btn, theme, hover_accent, false));
     }
 
-    let mut right_controls = div().flex().flex_none().items_center();
-
-    // Customise ghost button (Cards view)
-    if is_cards {
-        let state_cust = state.clone();
-        let mut cust_btn = div()
-            .id("sortbar-customise-btn")
-            .debug_selector(|| "sortbar-customise-btn".into())
-            .flex()
-            .flex_none()
-            .h(px(24.))
-            .when(!full, |d| d.w(px(26.)).justify_center())
-            .when(full, |d| d.gap(px(6.)).px(px(8.)))
-            .items_center()
-            .rounded(px(theme.radius_md))
-            .cursor_pointer()
-            .when(!full, |d| d.tooltip(tag_tooltip(tr(MsgId::ListCustomiseCards))))
-            .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                state_cust.update(cx, |st, cx| {
-                    st.open_dialog = Some(ActiveDialog::CustomizeCards);
-                    cx.notify();
-                });
-            })
-            .child(icon("settings-2", 14., theme.muted_foreground));
-        if full {
-            cust_btn = cust_btn.child(
-                div()
-                    .text_size(px(12. * theme.scale))
-                    .text_color(theme.muted_foreground)
-                    .whitespace_nowrap()
-                    .child(tr(MsgId::ListCustomise)),
-            );
-        }
-        right_controls = right_controls.child(pressable(cust_btn, theme, hover_wash, false));
-    }
+    let state_cust = state.clone();
+    let cust_btn = div()
+        .id("sortbar-customise-btn")
+        .debug_selector(|| "sortbar-customise-btn".into())
+        .flex()
+        .flex_none()
+        .h(px(24.))
+        .w(px(26.))
+        .items_center()
+        .justify_center()
+        .rounded(px(theme.radius_md))
+        .cursor_pointer()
+        .tooltip(tag_tooltip(tr(if is_cards {
+            MsgId::ListCustomiseCards
+        } else {
+            MsgId::MenuCustomiseClassic
+        })))
+        .on_click(move |ev: &ClickEvent, _w: &mut Window, cx: &mut App| {
+            state_cust.update(cx, |st, cx| {
+                if is_cards {
+                    st.run_menu_action(MenuAction::OpenCustomizeCards, cx);
+                } else {
+                    let items = customise_table_menu(st);
+                    st.open_popup_menu(ev.position(), 220., items, cx);
+                }
+            });
+        })
+        .child(icon("settings-2", 14., theme.muted_foreground));
+    let right_controls = div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .child(pressable(cust_btn, theme, hover_wash, false));
 
     div()
         .id("items-sort-bar")
@@ -1076,7 +1074,7 @@ pub fn render_sort_bar(
         .py(px(6.))
         .overflow_hidden()
         .child(left_controls)
-        .when(is_cards, |d| d.child(right_controls))
+        .child(right_controls)
 }
 
 /// Quiet Paper banner shown above the item list when viewing Duplicate Items.

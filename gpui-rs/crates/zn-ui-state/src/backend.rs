@@ -7301,6 +7301,11 @@ impl AppState {
             MenuAction::DeleteCollectionSection(name) => {
                 self.delete_collection_section(&name, cx);
             }
+            MenuAction::ToggleListCheckboxes => {
+                self.show_list_checkboxes = !self.show_list_checkboxes;
+                self.save_prefs_now();
+                cx.notify();
+            }
             MenuAction::SetStyleListSort(dir) => {
                 self.style_list_sort = dir;
                 self.save_prefs_now();

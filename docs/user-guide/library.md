@@ -32,7 +32,7 @@ In the **List** (Cards) view, every card uses the **Folio Split** layout:
 - **Always-visible controls & tabular years**: enabled buttons and marks stay visible at rest (no hover-only surprises), and publication years use aligned tabular figures so columns of dates line up cleanly down the list.
 - **Card thumbnails & frameless website icons**: on the right of each card, Zinc shows a lazy-loaded **PDF page-1 thumbnail** when the item has a PDF (double-click it, or the card, to open the PDF), or a **frameless website/publisher favicon** when the item has a web URL (double-click it to open the webpage). Thumbnails and favicons are pre-warmed in the background when items are added — including browser tab favicons forwarded automatically when you save a page with the Zinc Web extension.
 
-**Customising cards.** In the List view, click **Customise** at the right of the sort bar (or choose **Tools > Customize Cards…**). The **Customise Cards** dialog (and matching options in **Settings > Layout**) lets you choose:
+**Customising cards.** In the List view, click the **Customise List View** icon at the right of the sort bar (or choose **Tools > Customise List View…**). The dialog (and matching options in **Settings > Layout**) lets you choose:
 
 - **Card density**: **Comfortable** or **Compact**.
 - **Right-side preview** (tile mode): **PDF & Site** (`PDF + Website`), **PDF only**, or **Off**.
@@ -42,7 +42,7 @@ In the **List** (Cards) view, every card uses the **Folio Split** layout:
 
 **Reset Defaults** restores the defaults.
 
-**Customising columns.** In the Classic view the column picker follows Zotero's list: Title, Creator, Item Type, Date, Year, Publisher, Publication, Journal Abbr, Language, Accessed, Library Catalog, Call Number, Rights, Date Added, Date Modified, Archive, Loc. in Archive, Place, Volume, Edition, Number, Pages, Issue, Series, Section, Short Title, Extra, Citation Key, Attachments, Notes and DOI, plus any other field the item schema defines. The default columns are Title, Creator, Year, Publication, Date Added and Attachments.
+**Customising columns.** In the Classic view, click the **Customise Classic View** icon at the right of the sort bar (or choose **Tools > Customise Classic View**, or right-click a column header). There you can also show or hide the selection checkboxes. The column picker follows Zotero's list: Title, Creator, Item Type, Date, Year, Publisher, Publication, Journal Abbr, Language, Accessed, Library Catalog, Call Number, Rights, Date Added, Date Modified, Archive, Loc. in Archive, Place, Volume, Edition, Number, Pages, Issue, Series, Section, Short Title, Extra, Citation Key, Attachments, Notes and DOI, plus any other field the item schema defines. The default columns are Title, Creator, Year, Publication, Date Added and Attachments.
 
 Plugins can add columns of their own, for example with a rating or a number of citations. The column menu lists them under **Plugin Columns**. They are hidden until you choose them, and you can move and resize them like the other columns. A click on the header sorts the list if the plugin allows it. When the list is grouped by first author or by whether an item has a PDF, these columns do not sort inside the groups.
 
@@ -55,7 +55,7 @@ The bar under the toolbar controls both:
 
 The status bar at the bottom of the window shows the item count and how many items are selected.
 
-When the list is narrow, the **Group**, **Sort**, **Add level** and **Customise** labels give way to their icons. A sort level chip with a long field name ends in "…" instead of running past the edge of the bar.
+When the list is narrow, the **Group**, **Sort** and **Add level** labels give way to their icons. A sort level chip with a long field name ends in "…" instead of running past the edge of the bar.
 
 ### Attachments and notes under an item
 

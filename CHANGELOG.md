@@ -10,6 +10,10 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 - **Sort, group and filter citation styles (#131, asked for by @alberti42):** the list under **Settings > Cite** is now in alphabetical order. You can also sort it from Z to A or by the latest update, group it by field of study or citation type, and show only one field of study, for the installed styles and for the ones online. The styles in the document settings of the Word and LibreOffice add-ins are in alphabetical order too.
 
+### Changed
+
+- **Customise the view you are in (#130, suggested by @alberti42):** the button in the sort bar is now only an icon and leaves more room for the sort levels. The Classic view has it too, with its own options: the columns and the selection checkboxes. The entry in the tools menu follows the view as well.
+
 ## [0.10.0] - 2026-12-31
 
 ### Added

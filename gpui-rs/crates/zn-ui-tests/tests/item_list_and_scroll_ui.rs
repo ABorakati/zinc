@@ -1,6 +1,6 @@
 //! Headless GPUI tests covering:
 //! 1. Nested dropdown scroll isolation (`ip-item-type-list` scrolls without bleeding to `ItemPane`).
-//! 2. Wrench (Tools) menu "Customize Cards…" opening `ActiveDialog::CustomizeCards`.
+//! 2. Wrench (Tools) menu "Customise List View…" opening `ActiveDialog::CustomizeCards`.
 //! 3. List selection checkboxes & Select All in both Cards and Classic Table views.
 
 use std::time::Duration;
@@ -138,13 +138,13 @@ fn wrench_menu_customize_cards_opens_customize_cards_dialog(cx: &mut TestAppCont
             .into_iter()
             .find_map(|item| match item {
                 PopupMenuItem::Action { label, action, .. }
-                    if label.contains("Customize Cards") =>
+                    if label.contains("Customise List View") =>
                 {
                     Some(action)
                 }
                 _ => None,
             })
-            .expect("Customize Cards entry in wrench tools_menu")
+            .expect("Customise List View entry in wrench tools_menu")
     });
     assert!(
         matches!(action, MenuAction::OpenCustomizeCards),

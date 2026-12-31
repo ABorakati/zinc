@@ -21,7 +21,7 @@ The default layout is also what **Reset** goes back to.
 Start edit layout mode in one of these ways:
 
 - Tools menu (the wrench button) > **Edit layout**.
-- Settings > Appearance > Layout > **Customize layout** > **Customize...**.
+- Settings > Appearance > Layout > **Customise layout** > **Customise...**.
 - **Ctrl+Shift+M** (**Cmd+Shift+M** on Mac). To change it, go to Settings > Shortcuts, where the command is **Rearrange the panes**.
 
 Zinc switches to the Library tab and shows a bar above it: *Editing layout: drag a pane by its header, or use its ⋯ menu to move, stack or hide it.* Every pane gets a header with a grip, its title, and a **⋯** button.
@@ -113,7 +113,7 @@ In the Cards (**List**) view, Zinc uses the **Folio Split** layout so cards stay
 
 - **Variable per-item heights**: cards collapse empty rows automatically whenever optional fields such as abstracts, DOIs or tags are absent.
 - **4-tier responsive reflow**: based on the item list pane's width (before UI scale), cards switch smoothly between **Narrow** (<540 px, footer action bar), **Medium** (540–719 px, right rail with icon-only actions), **Wide** (720–879 px, right rail with labelled primary action) and **Spacious** (≥880 px, right rail with every action labelled). Controls stay visible at rest, publication years align in tabular figures, and the right action rail sizes itself to the enabled buttons.
-- **Thumbnails, site icons and density**: under **Settings > Layout** (or the **Customise** button in the item list toolbar), pick **Comfortable** or **Compact** density, choose **Right-side preview** (**PDF & Site**, **PDF only**, or **Off**), toggle **Fetch website favicons** (`card_fetch_site_icons`), and toggle individual fields, selection checkboxes and action buttons (**Open / Find PDF**, **Open webpage**, **Cite**, **Quick Copy**). See [Library basics](library.md#folio-split-cards-and-thumbnails) and [Settings > Layout](settings.md#layout).
+- **Thumbnails, site icons and density**: under **Settings > Layout** (or the **Customise List View** icon in the item list), pick **Comfortable** or **Compact** density, choose **Right-side preview** (**PDF & Site**, **PDF only**, or **Off**), toggle **Fetch website favicons** (`card_fetch_site_icons`), and toggle individual fields, selection checkboxes and action buttons (**Open / Find PDF**, **Open webpage**, **Cite**, **Quick Copy**). See [Library basics](library.md#folio-split-cards-and-thumbnails) and [Settings > Layout](settings.md#layout).
 
 ## Where the layout is kept
 

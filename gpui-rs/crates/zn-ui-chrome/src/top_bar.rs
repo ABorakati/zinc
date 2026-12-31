@@ -638,7 +638,7 @@ impl TopBarView {
                         None,
                         false,
                         false,
-                        false,
+                        st.view_mode != ViewMode::Cards,
                         MenuAction::OpenCustomizeCards,
                     ),
                     PopupMenuItem::Separator,

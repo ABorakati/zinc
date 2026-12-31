@@ -873,7 +873,7 @@ impl FuzzRig<'_> {
                         },
                         PopupMenuItem::Separator,
                         PopupMenuItem::Action {
-                            label: "Customize Cards".into(),
+                            label: "Customise List View".into(),
                             icon: None,
                             shortcut: None,
                             checked: false,
