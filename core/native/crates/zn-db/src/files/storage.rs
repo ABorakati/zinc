@@ -19,6 +19,8 @@ use crate::files::zotmoov::{
 use zn_base::traits::{FsBackend, SqlBackend, SqlValue};
 use zn_base::util::platform_dirs::{DirInput, join_path, zotero_profiles_dir};
 
+/// The folder for the agent files of a paper, when the user set none.
+pub const DEFAULT_AGENT_FOLDER: &str = "AGENTS {%a} {%y} {%t}";
 pub const RELATIVE_PREFIX: &str = "attachments:";
 pub const USER_LIBRARY: i64 = 1;
 pub const ZOTMOOV_EXTENSIONS: &[&str] = &["pdf", "epub", "docx", "djvu"];
@@ -608,6 +610,9 @@ pub struct StorageConfig {
     /// File name pattern for renames (`{%a - }{%y}{ - %t}`); empty means creator, year, title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_pattern: Option<String>,
+    /// Folder pattern for the agent files of a paper; empty means `DEFAULT_AGENT_FOLDER`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_folder: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rename_title: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1775,6 +1780,8 @@ pub struct StorageView {
     pub rename: bool,
     /// File name pattern for renames; empty means creator, year, title.
     pub file_pattern: String,
+    /// Folder pattern for the agent files of a paper.
+    pub agent_folder: String,
     pub rename_title: bool,
     pub add_tag: bool,
     pub tag: String,
@@ -1806,6 +1813,8 @@ pub struct StoragePatch {
     pub rename: Option<bool>,
     #[serde(default)]
     pub file_pattern: Option<String>,
+    #[serde(default)]
+    pub agent_folder: Option<String>,
     #[serde(default)]
     pub rename_title: Option<bool>,
     #[serde(default)]
@@ -1873,6 +1882,10 @@ pub fn storage_view_with(
         allowed_ext: s.allowed_ext.unwrap_or_default(),
         rename: s.rename.unwrap_or(false),
         file_pattern: s.file_pattern.unwrap_or_default(),
+        agent_folder: s
+            .agent_folder
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| DEFAULT_AGENT_FOLDER.to_owned()),
         rename_title: s.rename_title.unwrap_or(true),
         add_tag: s.add_tag.unwrap_or(false),
         tag: s
@@ -1978,6 +1991,12 @@ pub fn apply_storage_patch(
             return Err(CoreError::InvalidInput(bad));
         }
         next.file_pattern = Some(p.trim().to_owned());
+    }
+    if let Some(p) = &patch.agent_folder {
+        if let Some(bad) = validate_pattern(p) {
+            return Err(CoreError::InvalidInput(bad));
+        }
+        next.agent_folder = Some(p.trim().to_owned());
     }
     if let Some(v) = patch.rename_title {
         next.rename_title = Some(v);
@@ -2162,29 +2181,6 @@ pub struct PlannedName {
     pub renamed: bool,
 }
 
-/// The name that the files of a paper get, without an extension. `None` when the paper has nothing to make it from.
-fn paper_file_name(db: &dyn SqlBackend, s: &StorageView, paper: &str) -> CoreResult<Option<String>> {
-    if !s.file_pattern.is_empty() {
-        let name = crate::files::zotmoov::pattern_file_name(
-            db,
-            &s.file_pattern,
-            Some(paper),
-            &s.undefined_str,
-            s.strip_diacritics,
-        )?;
-        if name.is_some() {
-            return Ok(name);
-        }
-    }
-    let rows = db.query_rows(
-        "SELECT creators_summary, year, title FROM items WHERE key = ?",
-        &[SqlValue::Text(paper.to_owned())],
-    )?;
-    Ok(rows
-        .first()
-        .and_then(|p| base_name_for(p.get_str("creators_summary"), p.get_i64("year"), p.get_str("title"))))
-}
-
 pub fn planned_name(
     db: &dyn SqlBackend,
     s: &StorageView,
@@ -2195,10 +2191,37 @@ pub fn planned_name(
     let mut renamed = false;
     if s.rename
         && let Some(pk) = parent_key.filter(|k| !k.is_empty())
-        && let Some(base) = paper_file_name(db, s, pk)?
     {
-        out = format!("{base}{}", path_extname(name));
-        renamed = true;
+        let pattern_base = if s.file_pattern.is_empty() {
+            None
+        } else {
+            crate::files::zotmoov::pattern_file_name(
+                db,
+                &s.file_pattern,
+                Some(pk),
+                &s.undefined_str,
+                s.strip_diacritics,
+            )?
+        };
+        if let Some(base) = pattern_base {
+            out = format!("{base}{}", path_extname(name));
+            renamed = true;
+        } else {
+            let rows = db.query_rows(
+                "SELECT creators_summary, year, title FROM items WHERE key = ?",
+                &[SqlValue::Text(pk.to_owned())],
+            )?;
+            if let Some(p) = rows.first()
+                && let Some(base) = base_name_for(
+                    p.get_str("creators_summary"),
+                    p.get_i64("year"),
+                    p.get_str("title"),
+                )
+            {
+                out = format!("{base}{}", path_extname(name));
+                renamed = true;
+            }
+        }
     }
     if s.strip_diacritics {
         out = strip_accents(&out);
@@ -3113,14 +3136,17 @@ pub fn plan_relocate(
         } else {
             let dest_str = dest.as_deref().unwrap();
             let meta = meta_of_item(db, parent_key, opts.collection_key.as_deref())?;
-            let segs = expand_pattern(
-                &subfolder,
-                &meta,
-                &PatternOptions {
-                    undefined_str: Some(s.undefined_str.clone()),
-                    strip_diacritics: s.strip_diacritics,
-                },
-            );
+            let pattern_options = PatternOptions {
+                undefined_str: Some(s.undefined_str.clone()),
+                strip_diacritics: s.strip_diacritics,
+            };
+            let mut segs = expand_pattern(&subfolder, &meta, &pattern_options);
+            // An agent file must keep its name, which is the same for every paper: a folder tells them apart.
+            let agent_file_of = parent_key.filter(|_| is_agent_file(&name));
+            if let Some(paper) = agent_file_of {
+                let folder = expand_pattern(&s.agent_folder, &meta, &pattern_options);
+                segs.extend(if folder.is_empty() { vec![paper.to_owned()] } else { folder });
+            }
             let mut pb = PathBuf::from(dest_str);
             for seg in &segs {
                 pb.push(seg);
@@ -3132,14 +3158,8 @@ pub fn plan_relocate(
                 push_skip("the subfolder pattern leaves the storage folder", None);
                 continue;
             }
-            if let Some(paper) = parent_key.filter(|_| is_agent_file(&name)) {
-                // It must keep its name, which is the same for every paper: a folder tells them apart.
-                let mut folder = paper_file_name(db, &s, paper)?.unwrap_or_else(|| paper.to_owned());
-                if s.strip_diacritics {
-                    folder = strip_accents(&folder);
-                }
-                let first = join_path(&dir, &[&fit_name(&dir, &folder)]);
-                dir.clone_from(&first);
+            if agent_file_of.is_some() {
+                let first = dir.clone();
                 for i in 2..1000 {
                     if same_on_disk(&path_dirname(from), &dir)
                         || unique_name_for_plan(&dir, &name, &taken, from, exists, file_size) == name

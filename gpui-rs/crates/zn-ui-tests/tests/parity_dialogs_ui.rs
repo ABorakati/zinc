@@ -288,7 +288,7 @@ fn edit_title_changes_the_title_and_not_the_file(cx: &mut TestAppContext) {
 }
 
 /// The folder for the agent files of the paper.
-const PAPER_FOLDER: &str = "Lovelace - 2026 - Cross-Platform Reference Parity";
+const PAPER_FOLDER: &str = "AGENTS Lovelace 2026 Cross-Platform Reference Parity";
 
 fn add_agent_file(fixture: &TempLibraryFixture) -> PathBuf {
     let path = fixture.dir.join("storage/AGENTS01/AGENTS.md");

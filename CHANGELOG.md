@@ -6,6 +6,10 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Added
+
+- **AI notes when you copy or move files to a folder (#144, @alberti42):** **Copy Files to Folder…** and **Move Files to Folder…** left out the AI notes of a paper without saying so. Now Zinc asks whether to include them. They go into a folder of their own for each paper, and you can change its name with **Folder for AI notes** in **Settings > Files and folders**.
+
 ### Changed
 
 - **Large libraries react faster:** after a change, Zinc reads only the papers that changed instead of the whole list. Undoing, duplicating, attaching a file, adding a note or a tag, sorting and grouping no longer get slow with thousands of papers.

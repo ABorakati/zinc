@@ -1358,7 +1358,7 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         group: Some("File Names"),
         label: "Subfolder and file name patterns",
         description: Some("Folders and file names made from an item's author, year, title, and collection."),
-        keywords: &["rename", "pattern", "subfolder", "folder", "file name", "author", "year", "title", "zotmoov"],
+        keywords: &["rename", "pattern", "subfolder", "folder", "file name", "author", "year", "title", "zotmoov", "ai notes", "agents"],
     },
     #[cfg(not(target_arch = "wasm32"))]
     SettingMeta {

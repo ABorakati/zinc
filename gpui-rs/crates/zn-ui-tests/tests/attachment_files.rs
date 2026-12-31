@@ -324,6 +324,7 @@ fn files_settings_persist_across_reopen_and_attach_newest_takes_the_newest_file(
                     dir: Some(Some(linked_text.clone())),
                     subfolder: Some("{%c}".to_owned()),
                     file_pattern: Some("{%y} {%a}".to_owned()),
+                    agent_folder: Some("AI/{%b}".to_owned()),
                     auto: Some(true),
                     rename: Some(true),
                     attach_dir: Some(Some(downloads_text.clone())),
@@ -339,6 +340,7 @@ fn files_settings_persist_across_reopen_and_attach_newest_takes_the_newest_file(
             let app = AppState::open(Some(db_path.clone()), false).expect("reopen library");
             let view = app.attachment_storage();
             assert_eq!(view.file_pattern, "{%y} {%a}");
+            assert_eq!(view.agent_folder, "AI/{%b}");
             assert_eq!(view.subfolder, "{%c}");
             assert_eq!(view.dir.as_deref(), Some(saved_linked.as_str()));
             assert!(view.auto && view.rename);

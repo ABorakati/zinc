@@ -461,6 +461,7 @@ fn storage_set(ctx: &RouteCtx<'_>, req: &ApiRequest) -> Res<Value> {
             .map(|a| a.iter().map(js_string).collect()),
         rename: bool_of("rename"),
         file_pattern: text("filePattern"),
+        agent_folder: text("agentFolder"),
         rename_title: bool_of("renameTitle"),
         add_tag: bool_of("addTag"),
         tag: text("tag"),
