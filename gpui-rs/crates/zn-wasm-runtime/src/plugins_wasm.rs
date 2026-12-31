@@ -15,7 +15,7 @@ use zn_plugin_sup::{
 
 use crate::host_bridge::PluginHostContext;
 use crate::plugin_ui::{
-    PluginMcpToolDef, PluginReaderHookEvent, PluginUiAction, PluginUiTree, ToolAudience, WitMcpToolDef, WitUiTree,
+    PluginMcpToolDef, PluginReaderHookEvent, PluginUiAction, PluginToolInfo, PluginUiTree, ToolAudience, WitMcpToolDef, WitUiTree,
 };
 use crate::sandbox::{ComponentImportError, WasmArtifactKind, WasmSandboxEngine};
 use crate::web_extractor::{
@@ -351,11 +351,7 @@ impl PluginHostRuntime {
         false
     }
 
-    pub fn set_offers_tools(&mut self, id: &str, _to: ToolAudience, _on: bool) -> Result<()> {
-        bail!("unknown plugin id: {id}")
-    }
-
-    pub fn tool_names(&self, _id: &str) -> Vec<String> {
+    pub fn tools_to_offer(&self, _id: &str) -> Vec<PluginToolInfo> {
         Vec::new()
     }
 

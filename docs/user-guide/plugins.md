@@ -55,7 +55,7 @@ Every host call from a WebAssembly component is checked by the embedded Wasmtime
 A plugin can bring tools for AI agents and ask for the `mcp.expose` permission. The permission alone gives nobody anything. You choose who may use the tools in **Settings > AI > Tools from plugins**, with two switches for each plugin. Both are off at first:
 
 - **Offer in AI Chat**: the assistant in [AI Chat](ai-chat.md#tools-from-plugins) can ask to use them. Zinc asks you before every use.
-- **Offer to other AI apps**: AI apps you [connected to Zinc](mcp.md#tools-from-plugins) can use them. Zinc does not ask you.
+- **Offer to other AI apps**: AI apps you [connected to Zinc](mcp.md#tools-from-plugins) can use the tools the plugin has when you turn this on. Zinc does not ask you before a use. If an update adds a tool or changes one, other apps do not get it until you choose **Offer these too**.
 
 Uninstalling a plugin removes its switches. If you install it again, they are off.
 

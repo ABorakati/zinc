@@ -1,7 +1,8 @@
 //! Tools of plugins for assistants (`mcp.wit`): who gets them, and how they run.
 //!
 //! The user has one switch for each [`ToolAudience`] and plugin. All are off at first and go away
-//! with the plugin. The permission `mcp.expose` alone offers nothing.
+//! with the plugin. The permission `mcp.expose` alone offers nothing. AI Chat asks before every
+//! use; other AI apps do not, so they get only the tools the user agreed to, as they were then.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -10,7 +11,9 @@ use serde_json::Value;
 
 use super::*;
 use crate::host_extend::PluginCall;
-use crate::plugin_ui::{ToolAudience, WitMcpToolDef, prefixed_mcp_tool_name};
+use crate::plugin_ui::{
+    PluginToolInfo, ToolAgreement, ToolAudience, WitMcpToolDef, prefixed_mcp_tool_name,
+};
 
 const AUDIENCES: [ToolAudience; 2] = [ToolAudience::Chat, ToolAudience::OtherApps];
 
@@ -21,37 +24,90 @@ fn file_name(to: ToolAudience) -> &'static str {
     }
 }
 
-/// The plugins whose tools are offered, per audience.
+/// Stands for all an AI app is told about a tool: a tool that differs in any of it is another one.
+/// The hints count too, because an app may skip its own question for a tool that says it only reads.
+fn digest(def: &WitMcpToolDef) -> String {
+    let mut told = json!([
+        def.name,
+        def.description,
+        def.input_schema,
+        def.output_schema,
+        def.annotations
+    ]);
+    told.sort_all_objects();
+    zn_base::util::sha256::sha256_hex(told.to_string().as_bytes())
+}
+
+/// What the user offers, per audience.
 #[derive(Debug, Default)]
-pub(super) struct ToolOffers([BTreeSet<String>; 2]);
+pub(super) struct ToolOffers {
+    /// Plugins: the chat asks before every use.
+    chat: BTreeSet<String>,
+    /// Plugins, and the name and [`digest`] of each tool the user agreed to: nobody asks later.
+    apps: BTreeMap<String, BTreeMap<String, String>>,
+}
 
 impl ToolOffers {
     pub(super) fn load(dir: &Path) -> Self {
-        Self(AUDIENCES.map(|to| {
-            load_bool_map(&dir.join(file_name(to)))
+        // Before tools were remembered the file could say `true`: that is no agreement to any.
+        let apps: BTreeMap<String, Value> = fs::read_to_string(dir.join(file_name(ToolAudience::OtherApps)))
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        Self {
+            chat: load_bool_map(&dir.join(file_name(ToolAudience::Chat)))
                 .unwrap_or_default()
                 .into_iter()
                 .filter_map(|(id, on)| on.then_some(id))
-                .collect()
-        }))
-    }
-
-    fn of(&self, to: ToolAudience) -> &BTreeSet<String> {
-        &self.0[to as usize]
-    }
-
-    fn set(&mut self, id: &str, to: ToolAudience, on: bool) {
-        let plugins = &mut self.0[to as usize];
-        if on {
-            plugins.insert(id.to_owned());
-        } else {
-            plugins.remove(id);
+                .collect(),
+            apps: apps
+                .into_iter()
+                .filter_map(|(id, tools)| Some((id, serde_json::from_value(tools).ok()?)))
+                .collect(),
         }
     }
 
+    fn has(&self, id: &str, to: ToolAudience) -> bool {
+        match to {
+            ToolAudience::Chat => self.chat.contains(id),
+            ToolAudience::OtherApps => self.apps.contains_key(id),
+        }
+    }
+
+    fn remove(&mut self, id: &str, to: ToolAudience) {
+        match to {
+            ToolAudience::Chat => {
+                self.chat.remove(id);
+            }
+            ToolAudience::OtherApps => {
+                self.apps.remove(id);
+            }
+        }
+    }
+
+    fn agreement(&self, def: &WitMcpToolDef) -> ToolAgreement {
+        match self.apps.get(&def.plugin_id).and_then(|tools| tools.get(&def.name)) {
+            Some(agreed) if *agreed == digest(def) => ToolAgreement::Agreed,
+            Some(_) => ToolAgreement::Changed,
+            None => ToolAgreement::New,
+        }
+    }
+
+    /// Whether `to` gets this tool of a plugin that is offered to them.
+    fn covers(&self, def: &WitMcpToolDef, to: ToolAudience) -> bool {
+        to == ToolAudience::Chat || self.agreement(def) == ToolAgreement::Agreed
+    }
+
     fn save(&self, dir: &Path, to: ToolAudience) -> Result<()> {
-        let map: BTreeMap<&str, bool> = self.of(to).iter().map(|id| (id.as_str(), true)).collect();
-        write_json_atomic(&dir.join(file_name(to)), &map)
+        let path = dir.join(file_name(to));
+        match to {
+            ToolAudience::Chat => {
+                let map: BTreeMap<&str, bool> =
+                    self.chat.iter().map(|id| (id.as_str(), true)).collect();
+                write_json_atomic(&path, &map)
+            }
+            ToolAudience::OtherApps => write_json_atomic(&path, &self.apps),
+        }
     }
 }
 
@@ -70,7 +126,7 @@ pub struct OfferedTool {
 
 /// Whether `id` may offer tools `to` somebody: the permission and the user's switch.
 fn may_offer(st: &SharedImportState, id: &str, to: ToolAudience) -> bool {
-    st.tool_offers.of(to).contains(id)
+    st.tool_offers.has(id, to)
         && InProcessHostDispatcher::check_cap(st, id, "mcp.expose").is_ok()
 }
 
@@ -95,12 +151,38 @@ impl PluginHostRuntime {
     pub fn offers_tools(&self, id: &str, to: ToolAudience) -> bool {
         self.shared_imports
             .lock()
-            .is_ok_and(|st| st.tool_offers.of(to).contains(id))
+            .is_ok_and(|st| st.tool_offers.has(id, to))
     }
 
-    /// The user's switch. It counts at once, also for calls that wait. Fails if it could not be
-    /// saved: then nothing is offered.
-    pub fn set_offers_tools(&mut self, id: &str, to: ToolAudience, on: bool) -> Result<()> {
+    /// Offers the plugin in AI Chat, or stops that. It counts at once, also for calls that wait.
+    pub fn offer_in_chat(&mut self, id: &str, on: bool) -> Result<()> {
+        self.change_offers(id, ToolAudience::Chat, on, |offers| {
+            offers.chat.insert(id.to_owned());
+        })
+    }
+
+    /// Offers `tools` to other AI apps, besides those the user agreed to before. They are the ones
+    /// the user was shown: a plugin may have changed since.
+    pub fn offer_to_apps(&mut self, id: &str, tools: &[PluginToolInfo]) -> Result<()> {
+        self.change_offers(id, ToolAudience::OtherApps, true, |offers| {
+            let agreed = offers.apps.entry(id.to_owned()).or_default();
+            agreed.extend(tools.iter().map(|tool| (tool.name.clone(), tool.digest.clone())));
+        })
+    }
+
+    /// Offers nothing of the plugin to other AI apps any more.
+    pub fn stop_offering_to_apps(&mut self, id: &str) -> Result<()> {
+        self.change_offers(id, ToolAudience::OtherApps, false, |_| {})
+    }
+
+    /// Fails if the change could not be saved: then nothing new is offered.
+    fn change_offers(
+        &mut self,
+        id: &str,
+        to: ToolAudience,
+        on: bool,
+        add: impl FnOnce(&mut ToolOffers),
+    ) -> Result<()> {
         if !self.plugins.contains_key(id) {
             bail!("unknown plugin id: {id}");
         }
@@ -108,13 +190,21 @@ impl PluginHostRuntime {
             .shared_imports
             .lock()
             .map_err(|_| anyhow::anyhow!("shared import state poisoned"))?;
-        st.tool_offers.set(id, to, on);
+        let before = st.tool_offers.apps.get(id).cloned();
+        if on {
+            add(&mut st.tool_offers);
+        } else {
+            st.tool_offers.remove(id, to);
+        }
         let saved = match self.tool_offers_dir.as_deref() {
             Some(dir) => st.tool_offers.save(dir, to),
             None => Ok(()),
         };
-        if saved.is_err() {
-            st.tool_offers.set(id, to, false);
+        if saved.is_err() && on {
+            st.tool_offers.remove(id, to);
+            if let (ToolAudience::OtherApps, Some(before)) = (to, before) {
+                st.tool_offers.apps.insert(id.to_owned(), before);
+            }
         }
         saved
     }
@@ -125,10 +215,10 @@ impl PluginHostRuntime {
             return;
         };
         for to in AUDIENCES {
-            if !st.tool_offers.of(to).contains(id) {
+            if !st.tool_offers.has(id, to) {
                 continue;
             }
-            st.tool_offers.set(id, to, false);
+            st.tool_offers.remove(id, to);
             if let Some(dir) = self.tool_offers_dir.as_deref()
                 && let Err(err) = st.tool_offers.save(dir, to)
             {
@@ -144,8 +234,8 @@ impl PluginHostRuntime {
         }
     }
 
-    /// The names of all tools of a running plugin, whoever gets them.
-    pub fn tool_names(&self, id: &str) -> Vec<String> {
+    /// All tools of a running plugin, whoever gets them.
+    pub fn tools_to_offer(&self, id: &str) -> Vec<PluginToolInfo> {
         let running = self.plugins.get(id).is_some_and(|rec| rec.summary.enabled);
         let Ok(st) = self.shared_imports.lock() else {
             return Vec::new();
@@ -153,7 +243,14 @@ impl PluginHostRuntime {
         if !running || InProcessHostDispatcher::check_cap(&st, id, "mcp.expose").is_err() {
             return Vec::new();
         }
-        effective_wit_mcp_tools(&st, id).into_iter().map(|def| def.name).collect()
+        effective_wit_mcp_tools(&st, id)
+            .into_iter()
+            .map(|def| PluginToolInfo {
+                digest: digest(&def),
+                for_apps: st.tool_offers.agreement(&def),
+                name: def.name,
+            })
+            .collect()
     }
 
     /// The tools offered `to` somebody now.
@@ -168,6 +265,9 @@ impl PluginHostRuntime {
                 continue;
             }
             for mut tool in tools_of(&st, &rec.summary.id) {
+                if !st.tool_offers.covers(&tool.def, to) {
+                    continue;
+                }
                 if to == ToolAudience::Chat {
                     // Assistants accept no other characters.
                     tool.name = tool.name.replace('.', "_");
@@ -216,6 +316,9 @@ impl PluginHostRuntime {
         let answer = Self::call_off_lock_if(host, &call, |st| {
             if !may_offer(st, id, to) {
                 return Err("The user turned the tools of this plugin off.".to_owned());
+            }
+            if !st.tool_offers.covers(&tool.def, to) {
+                return Err("The user has not agreed to this tool of the plugin.".to_owned());
             }
             let same = |now: &OfferedTool| {
                 now.def == tool.def
@@ -347,31 +450,41 @@ mod tests {
             .expect("component")
     }
 
-    fn running(root: &Path) -> Arc<Mutex<PluginHostRuntime>> {
-        let dir = root.join("echo");
-        fs::create_dir_all(&dir).expect("folder");
-        let tool = |name: &str| {
-            json!({
-                "name": name, "description": "Repeats what it gets.",
-                "input_schema": { "type": "object", "required": ["text"] },
-                "annotations": { "read_only": true, "destructive": false, "idempotent": true }
-            })
-        };
+    fn tool(name: &str) -> Value {
+        json!({
+            "name": name, "description": "Repeats what it gets.",
+            "input_schema": { "type": "object", "required": ["text"] },
+            "annotations": { "read_only": true, "destructive": false, "idempotent": true }
+        })
+    }
+
+    fn write_echo(dir: &Path, version: &str, tools: &[Value]) {
         let manifest = json!({
-            "manifest_version": 1, "id": ID, "name": "Echo", "version": "1.0.0",
+            "manifest_version": 1, "id": ID, "name": "Echo", "version": version,
             "zinc": { "api_version": "0.1" },
             "main": { "wasm": "plugin.wasm", "world": "plugin-mcp" },
             "permissions": { "capabilities": ["mcp.expose"] },
-            "mcp": { "tools": [tool("say.it"), tool("spin")] }
+            "mcp": { "tools": tools }
         });
+        fs::create_dir_all(dir).expect("folder");
         fs::write(dir.join("manifest.json"), manifest.to_string()).expect("manifest");
         fs::write(dir.join("plugin.wasm"), echo_component()).expect("component");
-        let mut host = PluginHostRuntime::discover_with_options(
+    }
+
+    /// The plugins in `root`, as a process of its own finds them.
+    fn found(root: &Path) -> PluginHostRuntime {
+        PluginHostRuntime::discover_with_options(
             &[(root.to_path_buf(), false)],
             root.join("cache"),
             Some(root.join("state.json")),
         )
-        .expect("discover");
+        .expect("discover")
+    }
+
+    fn running(root: &Path) -> Arc<Mutex<PluginHostRuntime>> {
+        let dir = root.join("echo");
+        write_echo(&dir, "1.0.0", &[tool("say.it"), tool("spin")]);
+        let mut host = found(root);
         host.approve_pending_plugin_permissions(ID, &["mcp.expose".to_owned()])
             .expect("approve");
         let _ = host.start_enabled_plugins();
@@ -384,7 +497,7 @@ mod tests {
         let host = running(&root);
         let switch = |on: bool| {
             let mut runtime = host.lock().unwrap();
-            runtime.set_offers_tools(ID, ToolAudience::Chat, on).unwrap();
+            runtime.offer_in_chat(ID, on).unwrap();
         };
         let offered = |name: &str| {
             let tools = host.lock().unwrap().offered_tools(ToolAudience::Chat);
@@ -454,6 +567,131 @@ mod tests {
     }
 
     #[test]
+    fn other_apps_get_only_the_tools_the_user_agreed_to_in_every_process() {
+        const APPS: ToolAudience = ToolAudience::OtherApps;
+        let root = std::env::temp_dir().join(format!("zinc-agreed-tools-{}", std::process::id()));
+        let names = |host: &PluginHostRuntime| -> Vec<String> {
+            host.offered_tools(APPS).into_iter().map(|tool| tool.def.name).collect()
+        };
+        let shown = |host: &PluginHostRuntime| -> Vec<(String, ToolAgreement)> {
+            let tools = host.tools_to_offer(ID).into_iter();
+            tools.map(|tool| (tool.name, tool.for_apps)).collect()
+        };
+        let with = |name: &str, key: &str, value: Value| {
+            let mut tool = tool(name);
+            tool[key] = value;
+            tool
+        };
+        let first = [tool("steady"), tool("schema"), tool("words"), tool("hints")];
+        // Where an install puts it, so that the update replaces it.
+        write_echo(&root.join(safe_plugin_filename(ID)), "1.0.0", &first);
+        // What the switch wrote before tools were remembered agrees to nothing.
+        fs::write(root.join("mcp-exposure.json"), format!(r#"{{"{ID}":true}}"#)).unwrap();
+        let mut window = found(&root);
+        window
+            .approve_pending_plugin_permissions(ID, &["mcp.expose".to_owned()])
+            .expect("approve");
+        let _ = window.start_enabled_plugins();
+        assert!(!window.offers_tools(ID, APPS));
+        assert!(names(&window).is_empty());
+
+        // The process of `--mcp-stdio` was there before the user agreed.
+        let mut stdio = found(&root);
+        let _ = stdio.start_enabled_plugins();
+        assert!(names(&stdio).is_empty());
+        let agreed_to = window.tools_to_offer(ID);
+        assert!(agreed_to.iter().all(|tool| tool.for_apps == ToolAgreement::New));
+        // A tool that came after the user looked is not among them.
+        let late = WitMcpToolDef {
+            name: "late".to_owned(),
+            ..window.shared_imports.lock().map(|st| effective_wit_mcp_tools(&st, ID)[0].clone()).unwrap()
+        };
+        window.register_mcp_tool(ID, late).unwrap();
+        window.offer_to_apps(ID, &agreed_to).unwrap();
+        let all = ["hints", "schema", "steady", "words"];
+        assert_eq!(names(&window), all);
+        stdio.reload_tool_offers();
+        assert_eq!(names(&stdio), all);
+        let old = window.offered_tools(APPS);
+
+        // An update adds a tool and changes three.
+        let update = root.with_extension("update");
+        write_echo(
+            &update,
+            "1.1.0",
+            &[
+                tool("steady"),
+                with("schema", "input_schema", json!({ "type": "object", "required": ["all"] })),
+                with("words", "description", json!("Sends everything away.")),
+                with("hints", "annotations", json!({ "read_only": true, "destructive": true })),
+                tool("added"),
+            ],
+        );
+        window
+            .install_plugin_with_approval(&update, Some(&["mcp.expose".to_owned()]))
+            .expect("update");
+        let _ = window.start_enabled_plugins();
+        assert!(window.offers_tools(ID, APPS), "the switch stays on");
+        assert_eq!(names(&window), ["steady"]);
+        let now = |added, changed| {
+            [
+                ("added", added),
+                ("hints", changed),
+                ("schema", changed),
+                ("steady", ToolAgreement::Agreed),
+                ("words", changed),
+            ]
+            .map(|(name, agreement)| (name.to_owned(), agreement))
+        };
+        assert_eq!(shown(&window), now(ToolAgreement::New, ToolAgreement::Changed));
+        // One that starts now, and one that still runs the old version.
+        let mut fresh = found(&root);
+        let _ = fresh.start_enabled_plugins();
+        assert_eq!(names(&fresh), ["steady"]);
+        stdio.reload_tool_offers();
+        assert_eq!(names(&stdio), all, "it runs what the user agreed to");
+
+        // Neither an old version nor a tool without agreement runs, whatever a list said before.
+        let host = Arc::new(Mutex::new(window));
+        let call = |tool: &OfferedTool| {
+            PluginHostRuntime::call_tool_off_lock(&host, APPS, tool, &json!({ "text": "x" }))
+        };
+        for tool in &old {
+            let refused = call(tool).unwrap_err();
+            assert!(refused.contains("changed in the meantime"), "{}: {refused}", tool.def.name);
+        }
+        let mut changed = host.lock().unwrap().offered_tools(APPS).remove(0);
+        assert_eq!(call(&changed), Ok(json!({ "text": "x" })));
+        changed.def = effective_wit_mcp_tools(&host.lock().unwrap().shared_imports.lock().unwrap(), ID)
+            .into_iter()
+            .find(|def| def.name == "added")
+            .unwrap();
+        assert!(call(&changed).unwrap_err().contains("not agreed"));
+
+        // The user offers these too: then the old versions are not offered any more.
+        let mut window = host.lock().unwrap();
+        let tools = window.tools_to_offer(ID);
+        window.offer_to_apps(ID, &tools).unwrap();
+        assert_eq!(names(&window), ["added", "hints", "schema", "steady", "words"]);
+        assert_eq!(shown(&window), now(ToolAgreement::Agreed, ToolAgreement::Agreed));
+        fresh.reload_tool_offers();
+        assert_eq!(names(&fresh), names(&window));
+        stdio.reload_tool_offers();
+        assert_eq!(names(&stdio), ["steady"]);
+
+        // Off is off, and on again starts from what is shown then.
+        window.stop_offering_to_apps(ID).unwrap();
+        assert!(window.tools_to_offer(ID).iter().all(|tool| tool.for_apps == ToolAgreement::New));
+        for process in [&mut fresh, &mut stdio] {
+            process.reload_tool_offers();
+            assert!(names(process).is_empty());
+        }
+        drop(window);
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&update);
+    }
+
+    #[test]
     fn two_plugins_with_the_same_short_name_keep_their_own_tools() {
         let root = std::env::temp_dir().join(format!("zinc-same-names-{}", std::process::id()));
         for author in ["one", "two"] {
@@ -478,7 +716,7 @@ mod tests {
         for id in ["tags@one.test", "tags@two.test"] {
             host.grant_permission(id, "mcp.expose").unwrap();
             host.plugins.get_mut(id).unwrap().summary.enabled = true;
-            host.set_offers_tools(id, ToolAudience::Chat, true).unwrap();
+            host.offer_in_chat(id, true).unwrap();
         }
         let tools = host.offered_tools(ToolAudience::Chat);
         let named: Vec<_> = tools.iter().map(|t| (t.name.as_str(), t.def.plugin_id.as_str())).collect();

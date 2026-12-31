@@ -558,6 +558,25 @@ pub enum ToolAudience {
     OtherApps,
 }
 
+/// Whether the user agreed that other AI apps get a tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolAgreement {
+    Agreed,
+    /// Not to this one: it came with an update, or the plugin was never offered.
+    New,
+    /// To another tool of this name, before the plugin changed it.
+    Changed,
+}
+
+/// A tool of a running plugin, as Settings shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginToolInfo {
+    pub name: String,
+    /// Stands for all an AI app is told about the tool.
+    pub digest: String,
+    pub for_apps: ToolAgreement,
+}
+
 impl WitMcpToolDef {
     /// Returns the agent-visible prefixed tool name `<plugin-short-name>__<name>` matching `mcp.wit`.
     pub fn prefixed_name(&self) -> String {

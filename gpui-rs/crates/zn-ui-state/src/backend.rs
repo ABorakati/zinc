@@ -5409,7 +5409,7 @@ impl AppState {
             .list_plugins()
             .into_iter()
             .map(|p| InstalledPluginInfo {
-                tools: ph.tool_names(&p.id),
+                tools: ph.tools_to_offer(&p.id),
                 tools_in_chat: ph.offers_tools(&p.id, ToolAudience::Chat),
                 tools_for_apps: ph.offers_tools(&p.id, ToolAudience::OtherApps),
                 id: p.id,

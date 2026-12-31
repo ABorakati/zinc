@@ -232,7 +232,8 @@ impl AppState {
         Ok(())
     }
 
-    /// Offers the tools of a plugin in AI Chat or to other AI apps, or stops that.
+    /// Offers the tools of a plugin in AI Chat or to other AI apps, or stops that. Other AI apps
+    /// get the tools that are shown now; call it again to add those that came later.
     pub fn set_plugin_tools_offered(
         &mut self,
         plugin_id: &str,
@@ -240,12 +241,14 @@ impl AppState {
         on: bool,
         cx: &mut Context<Self>,
     ) {
-        if let Some(plugin) = self.plugins.plugins.iter_mut().find(|p| p.id == plugin_id) {
-            match to {
-                ToolAudience::Chat => plugin.tools_in_chat = on,
-                ToolAudience::OtherApps => plugin.tools_for_apps = on,
-            }
+        let Some(plugin) = self.plugins.plugins.iter_mut().find(|p| p.id == plugin_id) else {
+            return;
+        };
+        match to {
+            ToolAudience::Chat => plugin.tools_in_chat = on,
+            ToolAudience::OtherApps => plugin.tools_for_apps = on,
         }
+        let shown = plugin.tools.clone();
         cx.notify();
         let host = Arc::clone(&self.plugin_host);
         let id = plugin_id.to_owned();
@@ -256,7 +259,12 @@ impl AppState {
                     let mut ph = host.lock().map_err(|_| {
                         "Plugin manager is currently busy. Please try again.".to_owned()
                     })?;
-                    ph.set_offers_tools(&id, to, on).map_err(|err| format!("{err:#}"))
+                    match (to, on) {
+                        (ToolAudience::Chat, on) => ph.offer_in_chat(&id, on),
+                        (ToolAudience::OtherApps, true) => ph.offer_to_apps(&id, &shown),
+                        (ToolAudience::OtherApps, false) => ph.stop_offering_to_apps(&id),
+                    }
+                    .map_err(|err| format!("{err:#}"))
                 })
                 .await;
             let _ = this.update(cx, |st, cx| {

@@ -525,11 +525,11 @@ pub struct InstalledPluginInfo {
     pub permissions: Vec<String>,
     pub aot_cached: bool,
     pub pending_approval: Vec<String>,
-    /// Names of the tools for assistants it could offer now.
-    pub tools: Vec<String>,
+    /// The tools for assistants it could offer now.
+    pub tools: Vec<zn_wasm_runtime::PluginToolInfo>,
     /// The user offers them in AI Chat.
     pub tools_in_chat: bool,
-    /// The user offers them to other AI apps.
+    /// The user offers it to other AI apps: they get the tools the user agreed to.
     pub tools_for_apps: bool,
 }
 

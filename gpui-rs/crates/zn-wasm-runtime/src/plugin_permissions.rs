@@ -234,10 +234,9 @@ fn uninstall_deletes_the_package_data_prefs_and_secrets() {
     let audiences = [ToolAudience::Chat, ToolAudience::OtherApps];
     for to in audiences {
         assert!(!runtime.offers_tools("permissions@zinc.test", to), "off at first");
-        runtime
-            .set_offers_tools("permissions@zinc.test", to, true)
-            .expect("switch");
     }
+    runtime.offer_in_chat("permissions@zinc.test", true).expect("switch");
+    runtime.offer_to_apps("permissions@zinc.test", &[]).expect("switch");
     // An update keeps the switches.
     runtime
         .install_plugin_with_approval(&source, Some(&["library.read".to_string()]))
@@ -287,6 +286,7 @@ fn uninstall_deletes_the_package_data_prefs_and_secrets() {
     }
     // Installed again, it starts with both switches off, also when a file still names it.
     std::fs::write(plugins.join("chat-tools.json"), r#"{"permissions@zinc.test":true}"#).unwrap();
+    std::fs::write(plugins.join("mcp-exposure.json"), r#"{"permissions@zinc.test":{}}"#).unwrap();
     let mut runtime = host(&plugins, &cache, &state);
     runtime
         .install_plugin_with_approval(&source, Some(&["library.read".to_string()]))

@@ -20,6 +20,8 @@ In AI Chat, Zinc writes the annotations itself and asks the user before every ca
    (the user can revoke it).
 2. The user's switches for the plugin in Settings > AI > Tools from plugins, both **off by default** and removed with the plugin: "Offer in AI Chat" (`chat-tools.json` in the plugins folder) and
    "Offer to other AI apps" (`mcp-exposure.json`). One does not imply the other.
+   Other AI apps get only the tools the user agreed to: the file keeps a SHA-256 of each tool's name, description, schemas and annotations. After an update that changes any of these, the tool waits until the user
+   offers it again in Settings, so do not put a version or a date in them, and do not build the description of a run-time tool from data.
 
 A plugin that is not `running` (stopped, disabled, failed, not yet activated) offers nothing. With the switch off the plugin's calls still succeed.
 

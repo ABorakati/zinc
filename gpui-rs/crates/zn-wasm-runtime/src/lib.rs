@@ -121,7 +121,7 @@ pub use plugin_ui::{
     PluginReaderHookEvent, PluginUiAction, PluginUiNode, PluginUiTree, WitContentUpdate,
     WitMcpToolDef, WitPatchOp, WitPatchSet, WitRenderResult, WitUiEvent, WitUiTree, WitViewContext,
     WitViewMeta, MAX_MCP_SCHEMA_BYTES, MAX_MCP_TOOLS_PER_PLUGIN, MAX_UI_TREE_DEPTH,
-    MAX_UI_TREE_NODES, ToolAudience, WIT_READER_EVENT_KINDS, WIT_UI_EVENT_KINDS, WIT_UI_NODE_KINDS,
+    MAX_UI_TREE_NODES, PluginToolInfo, ToolAgreement, ToolAudience, WIT_READER_EVENT_KINDS, WIT_UI_EVENT_KINDS, WIT_UI_NODE_KINDS,
     WIT_UI_SURFACES,
 };
 #[cfg(not(target_arch = "wasm32"))]

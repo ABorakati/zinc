@@ -5848,15 +5848,16 @@ mod tests {
 
         // One switch gives nothing to the others.
         const ID: &str = "mcp-demo@zinc.test";
-        host.set_offers_tools(ID, ToolAudience::OtherApps, true).unwrap();
+        let shown = host.tools_to_offer(ID);
+        host.offer_to_apps(ID, &shown).unwrap();
         assert_eq!(
             offered(&host, ToolAudience::OtherApps),
             ["mcp-demo__add_tag", "mcp-demo__count_tagged"]
         );
         assert!(offered(&host, ToolAudience::Chat).is_empty());
         assert!(!host.offers_tools(ID, ToolAudience::Chat));
-        host.set_offers_tools(ID, ToolAudience::Chat, true).unwrap();
-        host.set_offers_tools(ID, ToolAudience::OtherApps, false).unwrap();
+        host.offer_in_chat(ID, true).unwrap();
+        host.stop_offering_to_apps(ID).unwrap();
         assert!(offered(&host, ToolAudience::OtherApps).is_empty());
         assert_eq!(offered(&host, ToolAudience::Chat).len(), 2);
 

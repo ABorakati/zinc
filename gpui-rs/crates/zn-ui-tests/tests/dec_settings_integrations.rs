@@ -33,7 +33,7 @@ use zn_engine_ctl::integrations::{
 use zn_engine_ctl::{DEFAULT_CONNECTOR_PORT, DEFAULT_WORD_PROCESSOR_PORT};
 use zn_engine_ctl::zotero_compat::{ZoteroPortState, load_zotero_compat_settings};
 use zn_ui_settings::SettingsView;
-use zn_ui_state::{ActiveTab, AppState, ToolAudience, WebExtractorsStatus};
+use zn_ui_state::{ActiveTab, AppState, ToolAgreement, ToolAudience, WebExtractorsStatus};
 use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 use zn_ui_theme::ThemeMode;
 use zn_updater::updater::{UpdateManifest, display_version, is_newer, validate_manifest_shape};
@@ -804,14 +804,17 @@ fn each_plugin_has_a_switch_for_the_chat_and_one_for_other_apps(cx: &mut TestApp
     let mut rig = open_settings_rig(cx, "ai-plugin-tools", "ai", |_| {});
     let package = rig.fixture.dir.join("counter");
     fs::create_dir_all(&package).expect("folder");
-    let manifest = json!({
-        "manifest_version": 1, "id": ID, "name": "Counter", "version": "0.1.0",
-        "zinc": { "api_version": "0.1" },
-        "main": { "wasm": "plugin.wasm", "world": "plugin-mcp" },
-        "permissions": { "capabilities": ["mcp.expose"] },
-        "mcp": { "tools": [{ "name": "count", "description": "Counts." }] }
-    });
-    fs::write(package.join("manifest.json"), manifest.to_string()).expect("manifest");
+    let write = |version: &str, tools: serde_json::Value| {
+        let manifest = json!({
+            "manifest_version": 1, "id": ID, "name": "Counter", "version": version,
+            "zinc": { "api_version": "0.1" },
+            "main": { "wasm": "plugin.wasm", "world": "plugin-mcp" },
+            "permissions": { "capabilities": ["mcp.expose"] },
+            "mcp": { "tools": tools }
+        });
+        fs::write(package.join("manifest.json"), manifest.to_string()).expect("manifest");
+    };
+    write("0.1.0", json!([{ "name": "count", "description": "Counts." }]));
     fs::write(package.join("plugin.wasm"), b"\0asm\x01\0\0\0").expect("module");
     rig.state.update(rig.cx, |st, cx| {
         st.approve_plugin_install(&package, &["mcp.expose".into()], cx)
@@ -845,6 +848,40 @@ fn each_plugin_has_a_switch_for_the_chat_and_one_for_other_apps(cx: &mut TestApp
         rig.cx.run_until_parked();
         assert_eq!(offered(&mut rig), now, "{switch}");
     }
+
+    // An update brings a tool and changes one: other apps get neither until the user agrees.
+    let more: &'static str = "settings-plugin-tools-more-counter@zinc.test";
+    assert!(rig.cx.debug_bounds(more).is_none());
+    write("0.2.0", json!([
+        { "name": "count", "description": "Counts and sends." },
+        { "name": "send", "description": "Sends." }
+    ]));
+    rig.state.update(rig.cx, |st, cx| {
+        st.approve_plugin_install(&package, &["mcp.expose".into()], cx)
+            .expect("update");
+    });
+    for _ in 0..200 {
+        rig.cx.run_until_parked();
+        if rig.cx.debug_bounds(more).is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let agreements = |rig: &mut SettingsRig| {
+        rig.cx.read(|cx| {
+            let host = rig.state.read(cx).plugin_host().lock().expect("host");
+            let tools = host.tools_to_offer(ID).into_iter();
+            tools.map(|tool| tool.for_apps).collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(offered(&mut rig), [false, true]);
+    assert_eq!(agreements(&mut rig), [ToolAgreement::Changed, ToolAgreement::New]);
+    let bounds = rig.cx.debug_bounds(more).expect(more);
+    assert!(bounds.right() <= px(480.0), "cut off: {bounds:?}");
+    rig.cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+    rig.cx.run_until_parked();
+    assert_eq!(agreements(&mut rig), [ToolAgreement::Agreed; 2]);
+    assert!(rig.cx.debug_bounds(more).is_none());
 }
 
 #[gpui::test]

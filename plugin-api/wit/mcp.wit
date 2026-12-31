@@ -11,7 +11,8 @@ package zinc:plugin@0.1.0;
 ///
 /// Consent has two parts. The manifest must declare the permission `mcp.expose` (`register-tool` and the other calls here return
 /// `error::permission-denied("mcp.expose")` without it, and a manifest `mcp.tools` without it is invalid under the manifest schema), and the user must
-/// turn on a switch for this plugin in Settings > AI (off by default): one for AI Chat, one for other AI apps. With the switches off
+/// turn on a switch for this plugin in Settings > AI (off by default): one for AI Chat, one for other AI apps. Other AI apps get
+/// only the tools the user agreed to: one whose name, description, schemas or annotations changed since waits until the user offers it again. With the switches off
 /// the calls here succeed, so a plugin cannot tell, but no agent sees any tool. A plugin that is not running (stopped, disabled, failed, not yet activated) offers nothing.
 ///
 /// An agent sees the tool as `<plugin-short-name>__<name>` with the description prefixed by the plugin's name. Zinc validates the
