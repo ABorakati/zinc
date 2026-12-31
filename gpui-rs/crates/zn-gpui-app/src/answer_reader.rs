@@ -21,7 +21,24 @@ struct Reading {
     voice: String,
     utterance: u64,
     paused: bool,
+    /// A model is rewriting the answer before it is read.
+    preparing: bool,
     failed: Option<String>,
+}
+
+impl Reading {
+    fn of(message: String, pieces: Vec<String>) -> Self {
+        Self {
+            message,
+            pieces,
+            at: 0,
+            voice: String::new(),
+            utterance: 0,
+            paused: false,
+            preparing: false,
+            failed: None,
+        }
+    }
 }
 
 pub(crate) struct AnswerReader {
@@ -81,10 +98,54 @@ impl AnswerReader {
         let reading = self.reading.as_ref()?;
         let speech = match &reading.failed {
             Some(why) => AnswerSpeech::Failed(why.clone()),
+            None if reading.preparing => AnswerSpeech::Preparing,
             None if reading.paused => AnswerSpeech::Paused,
             None => AnswerSpeech::Playing,
         };
         Some((&reading.message, speech))
+    }
+
+    /// Shows that `message` is being rewritten before it is read.
+    pub(crate) fn prepare(&mut self, message: String, cx: &mut Context<Self>) {
+        self.stop(cx);
+        self.reading = Some(Reading {
+            preparing: true,
+            ..Reading::of(message, Vec::new())
+        });
+        cx.notify();
+    }
+
+    /// The rewritten text of `message` arrived, or why there is none. Nothing happens when the
+    /// user has moved on, to another answer or to something else that speaks.
+    pub(crate) fn prepared(
+        &mut self,
+        message: &str,
+        pieces: Result<Vec<String>, String>,
+        choice: AnswerVoice,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(reading) = self
+            .reading
+            .as_mut()
+            .filter(|r| r.preparing && r.message == message)
+        else {
+            return;
+        };
+        match pieces {
+            Ok(pieces) => {
+                if ra::player(cx).owner.is_some() {
+                    self.stop(cx);
+                    return;
+                }
+                let message = message.to_owned();
+                self.start(message, pieces, choice, cx);
+            }
+            Err(why) => {
+                reading.preparing = false;
+                reading.failed = Some(why);
+                cx.notify();
+            }
+        }
     }
 
     /// Reads `pieces`, the text of the answer `message`.
@@ -100,15 +161,7 @@ impl AnswerReader {
         self.state
             .update(cx, |st, cx| st.refresh_read_aloud_voices(false, cx));
         let voice = voice_for(self.state.read(cx), choice);
-        let mut reading = Reading {
-            message,
-            pieces,
-            at: 0,
-            voice: String::new(),
-            utterance: 0,
-            paused: false,
-            failed: None,
-        };
+        let mut reading = Reading::of(message, pieces);
         match voice {
             Ok(voice) => reading.voice = voice,
             Err(why) => reading.failed = Some(t(why).to_string()),

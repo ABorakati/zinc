@@ -8,6 +8,8 @@ mod chat_addon;
 #[cfg(not(target_arch = "wasm32"))]
 mod chat_context;
 #[cfg(not(target_arch = "wasm32"))]
+mod chat_helper;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod chat_controller;
 #[cfg(not(target_arch = "wasm32"))]
 mod chat_questions;

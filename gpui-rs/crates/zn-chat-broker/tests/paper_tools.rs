@@ -303,3 +303,37 @@ fn an_online_voice_is_asked_about_once_in_a_conversation() {
             .is_empty()
     );
 }
+
+#[test]
+fn a_model_chosen_for_pictures_looks_and_the_chat_gets_its_words() {
+    let chat = Chat::new();
+    let session = &chat.session.session_id;
+    // The chat's own assistant takes no pictures; the chosen one looks instead.
+    chat.broker.papers().set_pictures(session, false);
+    chat.broker.papers().set_looker(
+        session,
+        Some((
+            "Other (small)".to_owned(),
+            Arc::new(|pictures: Vec<String>| Ok(format!("{} tables", pictures.len()))),
+        )),
+    );
+    let content = chat.call("look_at_pages", pages(1, 3));
+    assert!(pictures(&content).is_empty(), "{content:?}");
+    let said = content.last().and_then(|c| c["text"].as_str()).unwrap();
+    assert!(said.contains("What Other (small) saw") && said.contains("3 tables"), "{said}");
+    assert_eq!(chat.broker.papers().looked(session)[0].1.pages, vec![1, 2, 3]);
+
+    let asked = chat.text("look_at_pages", pages(1, 40));
+    assert!(asked.contains("has not answered"), "{asked}");
+    let (details, _) = chat.answer(false);
+    assert_eq!(details["Looked at by"], "Other (small)");
+
+    chat.ask_again(ReadingVoice::Free);
+    chat.broker.papers().set_looker(
+        session,
+        Some(("Blind".to_owned(), Arc::new(|_| Err("It cannot see.".to_owned())))),
+    );
+    let content = chat.call("look_at_pages", pages(1, 2));
+    assert_eq!(content.last().unwrap()["text"], "It cannot see.");
+    assert!(chat.broker.papers().looked(session).is_empty(), "nothing was seen");
+}

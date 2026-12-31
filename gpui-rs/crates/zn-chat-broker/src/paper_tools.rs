@@ -64,7 +64,10 @@ struct Question {
     looked: BTreeMap<String, Looked>,
 }
 
-#[derive(Debug)]
+/// Turns page pictures (base64 PNG) into a description, with a model the user chose for it.
+/// Blocks for as long as that takes.
+pub type Describer = Arc<dyn Fn(Vec<String>) -> Result<String, String> + Send + Sync>;
+
 struct Session {
     question: Question,
     /// The assistant is answering a message of the user.
@@ -73,6 +76,8 @@ struct Session {
     /// The online voice the user allowed in this conversation.
     allowed_voice: Option<String>,
     pictures: bool,
+    /// Who looks at page pictures instead of the assistant, by name.
+    looker: Option<(String, Describer)>,
     /// Tokens the assistant still has room for, when it says.
     room: Option<u64>,
     readings: Vec<PaperReading>,
@@ -86,13 +91,14 @@ impl Default for Session {
             voice: ReadingVoice::Missing("Zinc has no voice to read with.".to_owned()),
             allowed_voice: None,
             pictures: true,
+            looker: None,
             room: None,
             readings: Vec::new(),
         }
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct State {
     sessions: HashMap<SessionId, Session>,
     /// Bumped when what was looked at changes.
@@ -100,9 +106,15 @@ struct State {
 }
 
 /// Shared by the broker and the sidebar's controller.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct PaperSessions {
     state: Mutex<State>,
+}
+
+impl std::fmt::Debug for PaperSessions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PaperSessions").finish_non_exhaustive()
+    }
 }
 
 impl PaperSessions {
@@ -139,6 +151,12 @@ impl PaperSessions {
 
     pub(crate) fn pictures(&self, session: &SessionId) -> bool {
         self.with(session, |s| s.pictures)
+    }
+
+    /// Has `describer`, called `name`, look at page pictures for this conversation, so that
+    /// the assistant gets its words instead of them.
+    pub fn set_looker(&self, session: &SessionId, looker: Option<(String, Describer)>) {
+        self.with(session, |s| s.looker = looker);
     }
 
     /// How many tokens the assistant has room for, when it says.
@@ -292,9 +310,15 @@ impl Looking {
         wait: std::time::Duration,
         pictures: Pictures,
     ) -> Result<Value, BrokerError> {
-        if !self.papers.pictures(&self.session) {
+        let looker = self.papers.with(&self.session, |s| s.looker.clone());
+        if looker.is_none() && !self.papers.pictures(&self.session) {
             return Ok(text_result(NO_PICTURES, true));
         }
+        let by = looker.as_ref().map(|(name, _)| name.clone());
+        let pictures: Pictures = match looker {
+            Some((name, describe)) => Box::new(move || Ok(described(pictures()?, &name, &describe))),
+            None => pictures,
+        };
         let (attachment, item) = paper_keys(target);
         let (decision, shown) = self.papers.with(&self.session, |s| {
             let looked = s
@@ -320,7 +344,19 @@ impl Looking {
         match decision {
             Gate::Show => {
                 let title = self.title(&item);
-                count.after(title, pictures)
+                if by.is_none() {
+                    return count.after(title, pictures);
+                }
+                // Another model takes longer than one call may.
+                let id = self.changes.start(
+                    &self.session,
+                    Box::new(move || {
+                        count
+                            .after(title, pictures)
+                            .unwrap_or_else(|e| text_result(&e.to_string(), true))
+                    }),
+                )?;
+                self.changes.result(&self.session, &id, wait)
             }
             Gate::Refused => Ok(refusal(shown)),
             Gate::Ask { ceiling } => {
@@ -342,15 +378,22 @@ impl Looking {
                 if shown > 0 {
                     details.push(("Looked at so far".to_owned(), format!("{shown} pages")));
                 }
+                let whose = match &by {
+                    Some(name) => {
+                        details.push(("Looked at by".to_owned(), name.clone()));
+                        "that assistant's"
+                    }
+                    None => "your assistant's",
+                };
                 details.push((
                     "Cost".to_owned(),
                     format!(
-                        "About {} tokens of your assistant's allowance: pictures cost much more \
-                         than text.",
+                        "About {} tokens of {whose} allowance: pictures cost much more than text.",
                         thousands(tokens)
                     ),
                 ));
-                if let Some(room) = self.papers.with(&self.session, |s| s.room)
+                if by.is_none()
+                    && let Some(room) = self.papers.with(&self.session, |s| s.room)
                     && tokens > room
                 {
                     details.push((
@@ -572,6 +615,37 @@ impl Count {
     }
 }
 
+/// `result` with `name`'s description of its pictures in their place.
+fn described(mut result: Value, name: &str, describe: &Describer) -> Value {
+    let Some(content) = result["content"].as_array_mut() else {
+        return result;
+    };
+    let pictures: Vec<String> = content
+        .iter()
+        .filter(|c| c["type"] == "image")
+        .filter_map(|c| c["data"].as_str().map(str::to_owned))
+        .collect();
+    if pictures.is_empty() {
+        return result;
+    }
+    content.retain(|c| c["type"] != "image");
+    match describe(pictures) {
+        Ok(seen) => content.push(json!({
+            "type": "text",
+            "text": format!("What {name} saw on these pages:\n{seen}"),
+        })),
+        Err(why) => {
+            content.push(json!({ "type": "text", "text": why }));
+            result["isError"] = Value::Bool(true);
+        }
+    }
+    // A client that gets no picture may show this in place of the text, which now says more.
+    if let Some(result) = result.as_object_mut() {
+        result.remove("structuredContent");
+    }
+    result
+}
+
 fn refusal(shown: u32) -> Value {
     let have = match shown {
         0 => "Answer from the text, or say what you could not see.".to_owned(),
@@ -606,6 +680,21 @@ mod tests {
         };
         assert!(hinted("pdf_inspect", pages(" \n")));
         assert!(!hinted("pdf_inspect", pages("two")));
+    }
+
+    #[test]
+    fn a_description_is_not_hidden_behind_the_page_details() {
+        let page = json!({
+            "content": [{ "type": "text", "text": "{}" }, { "type": "image", "data": "AAAA" }],
+            "structuredContent": { "page": 1 },
+        });
+        let describe: Describer = Arc::new(|_| Ok("A red triangle.".to_owned()));
+        let result = described(page, "Helper", &describe);
+        assert!(result.get("structuredContent").is_none());
+        assert_eq!(
+            result["content"][1]["text"],
+            "What Helper saw on these pages:\nA red triangle."
+        );
     }
 
     fn looked(shown: u32) -> Looked {

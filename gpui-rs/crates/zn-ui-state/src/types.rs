@@ -1430,6 +1430,20 @@ pub struct AiChatPrefs {
     /// The voice for reading answers aloud: empty for Read Aloud's, else `system` or `server`.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub answer_voice: String,
+    /// The model that looks at page pictures and rewrites answers for listening, when not the
+    /// chat's own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub helper_model: Option<HelperModel>,
+}
+
+/// A model of an assistant: the assistant's id, and the id and value of its model option, both
+/// empty for its default.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HelperModel {
+    pub agent: String,
+    pub option: String,
+    pub value: String,
 }
 
 /// What `prefs.json` holds. A field the file lacks takes its [`Default`] value, so a file from

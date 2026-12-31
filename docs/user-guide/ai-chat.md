@@ -133,6 +133,16 @@ The answer is read with your Read Aloud voice. Under **Chat settings > Voice for
 
 Only one thing speaks at a time: starting a paper stops the answer, and the other way round. **New chat**, closing the chat and turning AI Chat off stop it too.
 
+### Read with explanations
+
+Answers with a table, a formula or code also offer **Read with explanations**: a model first puts them into plain sentences, then Zinc reads the result. This sends the answer to the model and uses your allowance.
+
+## A model for pictures and explanations
+
+By default the chat's own model looks at page pictures and explains answers. Under **Chat settings > Model for pictures and explanations** you can choose another assistant and model for both, for example a cheaper one, or one that can see pictures when the chat's cannot. Only assistants whose privacy notice you accepted are offered; Zinc starts the chosen one briefly to list its models.
+
+It works in a session of its own, so the pictures do not fill the chat: the chat gets a written description of the pages. That session has none of Zinc's tools, starts in an empty folder in the most careful mode, and Zinc refuses its permission requests; the assistant's own settings may still let it use tools of its own. If it cannot take pictures, or fails, the chat says so.
+
 ## Having a paper read to you
 
 Ask in the chat, for example "read me the abstract" or "read the methods section aloud". The assistant has Zinc open the PDF and start [Read Aloud](read-aloud.md) there, with your Read Aloud voice and its highlighting. A named section stops at its end. The reading bar of the reader pauses and stops it, as do the chat's **Stop** and **New chat**.

@@ -6512,6 +6512,10 @@ impl ZincApp {
 
     fn stop_answer_reading(&mut self, cx: &mut Context<Self>) {
         #[cfg(not(target_arch = "wasm32"))]
+        if let Some(ctrl) = self.chat_controller.as_mut() {
+            ctrl.stop_explaining();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(reader) = &self.answer_reader {
             reader.update(cx, |r, cx| r.stop(cx));
         }
@@ -6564,6 +6568,20 @@ impl ZincApp {
                     let id = message_id.clone();
                     self.answer_reader(cx)
                         .update(cx, |r, cx| r.start(id, pieces, choice, cx));
+                }
+            }
+            Event::ExplainAnswer { message_id } => {
+                let answer = self
+                    .chat_sidebar_view
+                    .as_ref()
+                    .and_then(|v| v.read(cx).answer_markdown(message_id).map(str::to_owned));
+                if let Some(answer) = answer {
+                    self.stop_answer_reading(cx);
+                    let id = message_id.clone();
+                    self.answer_reader(cx).update(cx, |r, cx| r.prepare(id, cx));
+                    if let Some(ctrl) = self.chat_controller.as_mut() {
+                        ctrl.explain_answer(message_id.clone(), &answer);
+                    }
                 }
             }
             Event::PauseAnswer => {
@@ -6886,7 +6904,7 @@ impl ZincApp {
             std::sync::Arc::new(AppQueryEmbedder {
                 snap: std::sync::Arc::clone(&self.chat_semantic_snap),
             });
-        let ctrl = crate::chat_controller::ChatController::new(
+        let mut ctrl = crate::chat_controller::ChatController::new(
             crate::chat_controller::ChatControllerConfig {
                 enabled,
                 selected_agent_id,
@@ -6908,6 +6926,7 @@ impl ZincApp {
                 library_tools: None,
             },
         );
+        ctrl.set_helper_model(self.state.read(cx).ai_chat.helper_model.clone());
         ctrl.set_local_server(self.state.read(cx).local_server_access());
         let bridge = ctrl.research_bridge();
         self.state.update(cx, |st, _| {
@@ -7026,6 +7045,14 @@ impl ZincApp {
                     self.set_chat_sidebar_open(false, cx);
                 }
                 crate::chat_controller::HostAction::PickFiles => self.pick_chat_files(cx),
+                crate::chat_controller::HostAction::ReadExplanation { message_id, result } => {
+                    let options = self.state.read(cx).read_aloud.speech_options();
+                    let pieces =
+                        result.map(|text| zn_chat_ui::speech::spoken_markdown(&text, &options));
+                    let choice = self.answer_voice(cx);
+                    self.answer_reader(cx)
+                        .update(cx, |r, cx| r.prepared(&message_id, pieces, choice, cx));
+                }
                 crate::chat_controller::HostAction::ReadPaper(reading) => {
                     self.read_paper_aloud(&reading, cx);
                 }
@@ -7040,6 +7067,7 @@ impl ZincApp {
                     acknowledged_agents,
                     search_folders,
                     chosen_options,
+                    helper_model,
                 } => {
                     self.state.update(cx, |st, cx| {
                         st.ai_chat.enabled = enabled;
@@ -7047,6 +7075,7 @@ impl ZincApp {
                         st.ai_chat.acknowledged_agents = acknowledged_agents;
                         st.ai_chat.search_folders = search_folders;
                         st.ai_chat.chosen_options = chosen_options;
+                        st.ai_chat.helper_model = helper_model;
                         match custom_agent {
                             Some(c) => {
                                 st.ai_chat.custom_name = Some(c.name);

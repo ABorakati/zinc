@@ -4690,13 +4690,26 @@
     "chat.voice.my_server": "My server",
     "chat.voice.heading": "Voice for reading answers aloud",
     "chat.voice.server_hint": "Set up an OpenAI-compatible server in Settings › Read Aloud.",
+    "chat.helper.heading": "Model for pictures and explanations",
+    "chat.answer.preparing": "Preparing…",
     "chat.answer.pause": "Pause",
     "chat.answer.resume": "Resume",
+    "chat.answer.explain": "Read with explanations",
     "app.chat.answer.no_voice": "No voice yet. Set one up in Settings › Read Aloud.",
     "app.chat.answer.no_system_voice": "This computer has no system voice.",
     "app.chat.answer.server_no_voice": "Your server has no voice yet. Add one in Settings › Read Aloud.",
     "app.chat.answer.nothing": "There is nothing to read in this answer.",
     "app.chat.looked_at": {"one": "Looked at page {pages}: {title}", "other": "Looked at pages {pages}: {title}"},
-    "app.chat.looked_at_of": {"one": "Looked at page {pages} of {total}: {title}", "other": "Looked at pages {pages} of {total}: {title}"}
+    "app.chat.looked_at_of": {"one": "Looked at page {pages} of {total}: {title}", "other": "Looked at pages {pages} of {total}: {title}"},
+    "app.chat.helper.assistant": "Assistant for pictures and explanations",
+    "app.chat.helper.own": "The chat's own",
+    "app.chat.helper.default_model": "Its default model",
+    "app.chat.helper.listing": "Asking the assistant for its models…",
+    "app.chat.helper.not_ready": "The assistant chosen for pictures and explanations is not ready. Choose another in the chat settings.",
+    "app.chat.helper.folder": "Could not prepare a folder: {error}",
+    "app.chat.helper.not_signed_in": "The assistant is not signed in.",
+    "app.chat.helper.no_pictures": "The assistant cannot be given pictures.",
+    "app.chat.helper.timed_out": "The assistant did not answer in time.",
+    "app.chat.helper.failed": "The assistant could not do it: {error}"
   }
 }

@@ -4444,13 +4444,26 @@
     "chat.voice.my_server": "我的服务器",
     "chat.voice.heading": "朗读回答所用的语音",
     "chat.voice.server_hint": "请在“设置 › 朗读”中设置兼容 OpenAI 的服务器。",
+    "chat.helper.heading": "用于图片和讲解的模型",
+    "chat.answer.preparing": "正在准备…",
     "chat.answer.pause": "暂停",
     "chat.answer.resume": "继续",
+    "chat.answer.explain": "朗读并讲解",
     "app.chat.answer.no_voice": "尚无语音。请在“设置 › 朗读”中设置。",
     "app.chat.answer.no_system_voice": "此计算机没有系统语音。",
     "app.chat.answer.server_no_voice": "您的服务器尚无语音。请在“设置 › 朗读”中添加。",
     "app.chat.answer.nothing": "此回答中没有可朗读的内容。",
     "app.chat.looked_at": "已查看第 {pages} 页：{title}",
-    "app.chat.looked_at_of": "已查看第 {pages} 页（共 {total} 页）：{title}"
+    "app.chat.looked_at_of": "已查看第 {pages} 页（共 {total} 页）：{title}",
+    "app.chat.helper.assistant": "用于图片和讲解的助手",
+    "app.chat.helper.own": "与聊天相同",
+    "app.chat.helper.default_model": "其默认模型",
+    "app.chat.helper.listing": "正在向助手获取模型列表…",
+    "app.chat.helper.not_ready": "所选的图片和讲解助手尚未就绪。请在聊天设置中另选一个。",
+    "app.chat.helper.folder": "无法准备文件夹：{error}",
+    "app.chat.helper.not_signed_in": "该助手尚未登录。",
+    "app.chat.helper.no_pictures": "该助手无法接收图片。",
+    "app.chat.helper.timed_out": "该助手未及时回答。",
+    "app.chat.helper.failed": "该助手无法完成：{error}"
   }
 }

@@ -69,6 +69,14 @@ fn an_answer_is_read_aloud_with_pause_and_stop_and_only_one_voice(cx: &mut TestA
     assert_eq!(speech(vcx), None);
     assert_eq!(speaker(vcx), None);
 
+    // Only an answer with a table, a formula or code offers explanations.
+    assert!(vcx.debug_bounds("answer-explain-answer-1").is_none());
+    app.update(vcx, |app, cx| {
+        app.push_chat_answer_for_test("answer-2", "| a | b |\n|---|---|\n| 1 | 2 |", cx)
+    });
+    draw(vcx);
+    assert!(vcx.debug_bounds("answer-explain-answer-2").is_some());
+
     // Something else that speaks takes over.
     click(vcx, "answer-read-answer-1");
     let other = state.entity_id();

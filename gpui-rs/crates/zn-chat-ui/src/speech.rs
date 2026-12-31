@@ -9,7 +9,9 @@ use std::str::Chars;
 
 use zn_speech::{MathReading, SpeechOptions, speak_formula, speak_text, symbols};
 
-use crate::rich_markdown::{MdBlock, MdInline};
+use crate::contract::TrustedCitations;
+use crate::rich_markdown::{MdBlock, MdInline, parse_safe_markdown_ast};
+use crate::security::BlockedImageLog;
 
 /// The most text given to a voice at once, so that online voices start soon.
 pub const MAX_PIECE_BYTES: usize = 600;
@@ -18,6 +20,38 @@ const MAX_TABLE_ROWS: usize = 8;
 const MAX_TABLE_COLUMNS: usize = 5;
 /// Deeper nesting than this in a formula is not spelled.
 const MAX_MATH_DEPTH: usize = 12;
+
+/// Whether an answer holds a table, a formula or code, which a model can explain better than
+/// Zinc's own rules.
+pub fn has_hard_parts(blocks: &[MdBlock]) -> bool {
+    fn formula(inlines: &[MdInline]) -> bool {
+        inlines.iter().any(|i| match i {
+            MdInline::InlineMath(_) => true,
+            MdInline::Strong(inner)
+            | MdInline::Emphasis(inner)
+            | MdInline::Strikethrough(inner) => formula(inner),
+            _ => false,
+        })
+    }
+    blocks.iter().any(|block| match block {
+        MdBlock::CodeBlock { .. } | MdBlock::DisplayMath(_) | MdBlock::Table { .. } => true,
+        MdBlock::Paragraph(inlines) | MdBlock::Heading { inlines, .. } => formula(inlines),
+        MdBlock::BlockQuote(inner) => has_hard_parts(inner),
+        MdBlock::List { items, .. } => items.iter().any(|i| has_hard_parts(&i.blocks)),
+        MdBlock::Rule => false,
+    })
+}
+
+/// Markdown written for listening, such as a model's rewriting of an answer, as the pieces to
+/// speak.
+pub fn spoken_markdown(markdown: &str, options: &SpeechOptions) -> Vec<String> {
+    let blocks = parse_safe_markdown_ast(
+        markdown,
+        &TrustedCitations::empty(),
+        &BlockedImageLog::new(0),
+    );
+    spoken_answer(&blocks, options)
+}
 
 /// The pieces to speak, in order.
 pub fn spoken_answer(blocks: &[MdBlock], options: &SpeechOptions) -> Vec<String> {
@@ -453,9 +487,6 @@ fn command_word(name: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rich_markdown::parse_safe_markdown_ast;
-    use crate::contract::TrustedCitations;
-    use crate::security::BlockedImageLog;
 
     fn spoken(markdown: &str, options: &SpeechOptions) -> String {
         let blocks = parse_safe_markdown_ast(

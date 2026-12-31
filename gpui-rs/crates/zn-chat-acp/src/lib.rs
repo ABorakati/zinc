@@ -16,6 +16,7 @@
 
 pub mod client;
 pub mod error;
+pub mod helper;
 pub mod policy;
 pub mod question;
 pub mod runner;
@@ -26,6 +27,7 @@ pub use client::{
     AcpCancelHandle, AcpClient, AcpSessionHandle, PermissionHandler, connect_with_byte_streams,
 };
 pub use error::{AcpError, AcpResult};
+pub use helper::{Helper, HelperError};
 pub use policy::{
     AuthGuidance, AuthKind, ClientCapabilityGrants, McpCompatibility, McpUnsupportedEntry,
     PermissionPolicy, RedactedSecret, assess_mcp_compatibility, build_auth_guidance,

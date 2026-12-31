@@ -52,7 +52,7 @@ use zn_chat_acp::{
 use zn_chat_broker::{
     ActiveChatSession, AttachmentKey, BROKER_SERVER_NAME, BrokerConfig, BrokerError, ChangeQueue,
     HostError, ItemKey, LibraryAccess, LibraryExecutor, LibraryId, LibraryTools, LinkedBaseDir,
-    Looked, PaperReading, PaperSessions, PlaceRequest, ReadingVoice, SpeechPlace,
+    Describer, Looked, PaperReading, PaperSessions, PlaceRequest, ReadingVoice, SpeechPlace,
     LoopbackTransportConfig, MappedPassageLines, PaperFigureProjection,
     PaperFigureSummaryProjection, PaperFindHitProjection, PaperFindProjection, PaperLineProjection,
     PaperReadProjection, PaperSectionProjection, PdfBackend, PdfInspectProjection, PdfOutlineEntry,
@@ -67,6 +67,8 @@ use zn_chat_discovery::{
     without_own_zinc_servers,
     search_path,
 };
+use crate::chat_helper::{self, Helpers};
+use zn_ui_state::HelperModel;
 use zn_chat_ui::{
     ActiveTurnState, AgentAuthStatus, AgentConnectionState, AgentDescriptor, AgentProviderKind,
     ChatContextSnapshot, ChatControllerEnvelope, ChatMessageSpec, ChatQuoteItem, ChatRole,
@@ -628,6 +630,11 @@ pub struct CustomAgentSetting {
 /// Host callbacks invoked outside controller locks.
 pub enum HostAction {
     OpenCitation(SafeCitationTarget),
+    /// An answer rewritten for listening, or why there is none.
+    ReadExplanation {
+        message_id: String,
+        result: Result<String, String>,
+    },
     /// Open a paper and read it aloud, as the assistant was asked to.
     ReadPaper(PaperReading),
     CloseSidebar,
@@ -641,6 +648,7 @@ pub enum HostAction {
         acknowledged_agents: Vec<String>,
         search_folders: Vec<String>,
         chosen_options: ChosenOptions,
+        helper_model: Option<HelperModel>,
     },
 }
 
@@ -2462,6 +2470,8 @@ pub struct ChatController {
     changes: Option<Arc<ChangeQueue>>,
     /// What the session may still do with papers, once a session has been opened.
     papers: Option<Arc<PaperSessions>>,
+    /// The model for pictures and explanations.
+    helpers: Helpers,
     /// What reading aloud costs now, as the app last said.
     reading_voice: ReadingVoice,
     /// Counts the questions sent, to tell their notes apart.
@@ -2601,6 +2611,7 @@ impl ChatController {
             library_tools,
             changes: None,
             papers: None,
+            helpers: Helpers::default(),
             reading_voice: ReadingVoice::Missing(
                 "Zinc has no voice to read with.".to_owned(),
             ),
@@ -2847,6 +2858,142 @@ impl ChatController {
         self.dirty = true;
     }
 
+    /// The model for pictures and explanations, as saved.
+    pub fn set_helper_model(&mut self, model: Option<HelperModel>) {
+        self.helpers.chosen = model;
+        self.dirty = true;
+    }
+
+    /// Assistants that can do a job for the chat: installed, and their privacy notice read.
+    fn helper_assistants(&self) -> Vec<(String, String)> {
+        self.agents
+            .iter()
+            .filter(|a| {
+                a.installed
+                    && self.commands.contains_key(&a.id)
+                    && self.acknowledged_agents.contains(&a.id)
+            })
+            .map(|a| (a.id.clone(), a.display_name.clone()))
+            .collect()
+    }
+
+    /// How to start `agent` for a job of its own, with `settings`.
+    fn helper_for(
+        &self,
+        agent: &str,
+        settings: Vec<(String, String)>,
+    ) -> Result<chat_helper::Start, String> {
+        let command = self
+            .helper_assistants()
+            .iter()
+            .any(|(id, _)| id == agent)
+            .then(|| self.commands.get(agent))
+            .flatten()
+            .ok_or_else(|| zn_i18n::t(zn_i18n::MsgId::AppChatHelperNotReady).to_string())?;
+        // An empty folder of its own.
+        let dir = self.workspace_dir.with_file_name("ai-chat-helper");
+        std::fs::create_dir_all(&dir).map_err(|e| {
+            let e = e.to_string();
+            zn_i18n::tf(zn_i18n::MsgId::AppChatHelperFolder, &[("error", zn_i18n::Arg::Text(&e))])
+        })?;
+        let mut command = command.clone();
+        add_path(&mut command.env, self.path_env().0.as_deref());
+        // The same mark as the chat's own assistant.
+        command.env.insert(
+            zn_engine_ctl::assistant_command::ASSISTANT_ENV.to_owned(),
+            self.server_tools.port().unwrap_or_default(),
+        );
+        Ok(chat_helper::Start {
+            agent: KNOWN_AGENTS.iter().find(|a| a.registry_id == agent).map(|a| a.id),
+            command,
+            zinc: self.server_tools.addresses(),
+            dir,
+            settings,
+        })
+    }
+
+    /// The chosen assistant's job runner and its settings.
+    fn chosen_helper(&self, model: &HelperModel) -> Result<chat_helper::Start, String> {
+        self.helper_for(
+            &model.agent,
+            chat_helper::settings_of(&model.option, &model.value),
+        )
+    }
+
+    fn list_helper_models(&mut self) {
+        if let Some(agent) = self.helpers.chosen.as_ref().map(|m| m.agent.clone())
+            && let Ok(helper) = self.helper_for(&agent, Vec::new())
+        {
+            self.helpers.list_models(&agent, helper);
+        }
+    }
+
+    /// Who looks at page pictures, when it is not the chat's own model.
+    fn looker(&self) -> Option<(String, Describer)> {
+        let model = self.helpers.chosen.as_ref()?;
+        let assistant = self
+            .agents
+            .iter()
+            .find(|a| a.id == model.agent)
+            .map_or(model.agent.as_str(), |a| a.display_name.as_str());
+        let name = match model.value.as_str() {
+            "" => assistant.to_owned(),
+            value => format!("{assistant} ({value})"),
+        };
+        let describer = match self.chosen_helper(model) {
+            Ok(helper) => self.helpers.describer(helper),
+            Err(why) => Arc::new(move |_| Err(why.clone())),
+        };
+        Some((name, describer))
+    }
+
+    /// Rewrites the answer `message_id` for listening with the chosen model, else with the
+    /// chat's own, in a session of its own.
+    pub fn explain_answer(&mut self, message_id: String, answer: &str) {
+        let helper = match &self.helpers.chosen {
+            Some(model) => self.chosen_helper(model),
+            None => {
+                let model = self
+                    .config_options
+                    .iter()
+                    .find(|o| o.category.as_deref() == Some("model"))
+                    .and_then(|o| match &o.kind {
+                        DynamicConfigKindView::Select { current_value, .. } => {
+                            Some(chat_helper::settings_of(&o.id, current_value))
+                        }
+                        DynamicConfigKindView::Boolean { .. } => None,
+                    })
+                    .unwrap_or_default();
+                match &self.selected_agent_id {
+                    Some(agent) => self.helper_for(agent, model),
+                    None => Err(zn_i18n::t(zn_i18n::MsgId::AppChatPickAssistantFirst).to_string()),
+                }
+            }
+        };
+        match helper {
+            Ok(helper) => self.helpers.explain(message_id, answer, helper),
+            Err(why) => self.pending_actions.push(HostAction::ReadExplanation {
+                message_id,
+                result: Err(why),
+            }),
+        }
+    }
+
+    pub fn stop_explaining(&mut self) {
+        self.helpers.stop_explaining();
+    }
+
+    fn poll_helpers(&mut self) {
+        let (changed, explanations) = self.helpers.poll();
+        self.dirty |= changed;
+        for done in explanations {
+            self.pending_actions.push(HostAction::ReadExplanation {
+                message_id: done.message_id,
+                result: done.result,
+            });
+        }
+    }
+
     /// What reading aloud would cost now.
     pub fn set_reading_voice(&mut self, voice: ReadingVoice) {
         self.reading_voice = voice;
@@ -2887,6 +3034,7 @@ impl ChatController {
         if let (Some(papers), Some(scope)) = (&self.papers, &self.active_scope) {
             papers.end_question(&scope.session_id);
         }
+        self.helpers.stop_jobs();
         self.waiting.clear();
     }
 
@@ -2898,6 +3046,7 @@ impl ChatController {
             acknowledged_agents: self.acknowledged_agents.iter().cloned().collect(),
             search_folders: self.search_folders.clone(),
             chosen_options: self.chosen_options.clone(),
+            helper_model: self.helpers.chosen.clone(),
         });
     }
 
@@ -3261,7 +3410,11 @@ impl ChatController {
     /// Handles one event emitted by `ChatSidebarView`. Never blocks the UI thread.
     pub fn handle_event(&mut self, env: ChatControllerEnvelope) {
         match env.event {
-            ChatSidebarEvent::ToggleSettings { .. } => {}
+            ChatSidebarEvent::ToggleSettings { open } => {
+                if open {
+                    self.list_helper_models();
+                }
+            }
             ChatSidebarEvent::NewChat => {
                 self.disconnect_agent_only("new conversation started");
                 self.messages.clear();
@@ -3337,6 +3490,15 @@ impl ChatController {
                     self.dirty = true;
                     self.try_resume();
                 }
+            }
+            ChatSidebarEvent::SetConfigOption { config_id, value }
+                if config_id == chat_helper::ASSISTANT_MENU
+                    || config_id == chat_helper::MODEL_MENU =>
+            {
+                self.helpers.choose(&config_id, &value);
+                self.list_helper_models();
+                self.persist_prefs();
+                self.dirty = true;
             }
             ChatSidebarEvent::SetConfigOption { config_id, value } => {
                 self.choose(config_id, SessionConfigValue::ValueId(value));
@@ -3552,6 +3714,7 @@ impl ChatController {
             | ChatSidebarEvent::PauseAnswer
             | ChatSidebarEvent::ResumeAnswer
             | ChatSidebarEvent::StopAnswer
+            | ChatSidebarEvent::ExplainAnswer { .. }
             | ChatSidebarEvent::SetAnswerVoice { .. } => {}
         }
     }
@@ -3818,6 +3981,7 @@ impl ChatController {
             self.question_seq += 1;
             papers.begin_question(&scope.session_id, self.reading_voice.clone());
             papers.set_pictures(&scope.session_id, self.agent_takes_images);
+            papers.set_looker(&scope.session_id, self.looker());
         }
         let sent = worker.prompt_parts(parts);
         if !unreadable.is_empty() {
@@ -4199,6 +4363,7 @@ impl ChatController {
         self.drain_bridge_requests();
         self.poll_changes();
         self.poll_papers();
+        self.poll_helpers();
 
         let changed = self.dirty;
         self.dirty = false;
@@ -4305,6 +4470,10 @@ impl ChatController {
             asks_first,
             pending_permissions,
             pending_changes: self.waiting.clone(),
+            helper_options: match self.enabled {
+                true => self.helpers.menus(&self.helper_assistants()),
+                false => Vec::new(),
+            },
             pending_questions: self
                 .pending_questions
                 .iter()
@@ -6022,6 +6191,93 @@ mod tests {
             .expect("a line about the pages");
         assert!(note.markdown.starts_with("Looked at pages 1\u{2013}2 of "), "{}", note.markdown);
         assert!(note.markdown.ends_with(": Alpha Paper"), "{}", note.markdown);
+    }
+
+    #[test]
+    fn a_model_of_a_connected_assistant_is_chosen_and_explains_in_a_session_of_its_own() {
+        let ws = temp_workspace("helper");
+        let mut ctrl = make_ctrl(true, seed_db(), &ws);
+        ctrl.commands
+            .get_mut("fixture")
+            .expect("fixture")
+            .env
+            .insert("ZN_TEST_CONFIG".to_owned(), "rich".to_owned());
+        connect_and_ack(&mut ctrl);
+        let choose = |ctrl: &mut ChatController, menu: &str, value: &str| {
+            ctrl.handle_event(make_env(ChatSidebarEvent::SetConfigOption {
+                config_id: menu.to_owned(),
+                value: value.to_owned(),
+            }));
+        };
+        let menu = |ctrl: &mut ChatController, id: &str| {
+            ctrl.snapshot()
+                .helper_options
+                .into_iter()
+                .find(|o| o.id == id)
+                .and_then(|o| match o.kind {
+                    DynamicConfigKindView::Select { choices, .. } => Some(choices),
+                    DynamicConfigKindView::Boolean { .. } => None,
+                })
+        };
+
+        choose(&mut ctrl, chat_helper::ASSISTANT_MENU, "fixture");
+        // Its models are asked for in a session of its own.
+        wait_for(&mut ctrl, Duration::from_secs(10), |c| {
+            matches!(
+                c.helpers.models.get("fixture"),
+                Some(chat_helper::Models::Listed { .. })
+            )
+        });
+        let models = menu(&mut ctrl, chat_helper::MODEL_MENU).expect("a model menu");
+        assert!(models.len() > 1, "{models:?}");
+        choose(&mut ctrl, chat_helper::MODEL_MENU, &models[1].value);
+        let saved = ctrl
+            .drain_host_actions()
+            .into_iter()
+            .rev()
+            .find_map(|a| match a {
+                HostAction::PersistPrefs { helper_model, .. } => helper_model,
+                _ => None,
+            })
+            .expect("saved");
+        assert_eq!((saved.agent.as_str(), saved.value.as_str()), ("fixture", models[1].value.as_str()));
+        assert!(!saved.option.is_empty(), "{saved:?}");
+
+        ctrl.explain_answer("answer-1".to_owned(), "| a | b |\n|---|---|\n| 1 | 2 |");
+        let mut result = None;
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while result.is_none() {
+            assert!(std::time::Instant::now() < until, "no explanation");
+            ctrl.poll();
+            result = ctrl.drain_host_actions().into_iter().find_map(|a| match a {
+                HostAction::ReadExplanation { message_id, result } => Some((message_id, result)),
+                _ => None,
+            });
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (id, text) = result.expect("a result");
+        assert_eq!(id, "answer-1");
+        assert!(text.as_ref().is_ok_and(|t| !t.trim().is_empty()), "{text:?}");
+        // The chat itself got nothing.
+        assert!(ctrl.messages.iter().all(|m| m.role != ChatRole::Assistant));
+    }
+
+    #[test]
+    fn a_job_session_carries_the_mark_that_makes_the_zinc_command_ask() {
+        let ws = temp_workspace("helper-mark");
+        let mut ctrl = make_ctrl(true, seed_db(), &ws);
+        ctrl.set_local_server(Some(("http://127.0.0.1:24680".to_owned(), "key".to_owned())));
+        ack(&mut ctrl);
+        let name = zn_engine_ctl::assistant_command::ASSISTANT_ENV;
+        let start = ctrl.helper_for("fixture", Vec::new()).expect("a helper");
+        let reply = zn_chat_acp::helper::ask(
+            &start.helper(Duration::from_secs(20)),
+            vec![PromptPart::Text(format!("echo-env {name}"))],
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .expect("an answer");
+        assert!(reply.contains("value=24680"), "{reply}");
+        ctrl.shutdown();
     }
 
     /// A conversation with the fixture when it offers options (`ZN_TEST_CONFIG`), with what the

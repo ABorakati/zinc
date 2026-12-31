@@ -1650,6 +1650,9 @@ pub struct ChatSidebarSnapshot {
     pub selected_agent_id: Option<String>,
     #[serde(default)]
     pub config_options: Vec<DynamicConfigOptionView>,
+    /// The menus for the assistant and model that look at pictures and explain answers.
+    #[serde(default)]
+    pub helper_options: Vec<DynamicConfigOptionView>,
     /// The selected assistant is started so that it asks before it writes files or runs commands.
     #[serde(default)]
     pub asks_first: bool,
@@ -1723,6 +1726,7 @@ impl Default for ChatSidebarSnapshot {
             agents: Vec::new(),
             selected_agent_id: None,
             config_options: Vec::new(),
+            helper_options: Vec::new(),
             asks_first: false,
             pending_permissions: Vec::new(),
             pending_changes: Vec::new(),
@@ -2043,6 +2047,10 @@ pub enum ChatSidebarEvent {
     ReadAnswer {
         message_id: String,
     },
+    /// Read it after the chosen model has put its tables, formulas and code into sentences.
+    ExplainAnswer {
+        message_id: String,
+    },
     PauseAnswer,
     ResumeAnswer,
     StopAnswer,
@@ -2095,6 +2103,8 @@ impl AnswerVoice {
 /// What the reading of one answer is doing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AnswerSpeech {
+    /// A model is rewriting it for listening.
+    Preparing,
     Playing,
     Paused,
     /// It stopped, with why in plain words.

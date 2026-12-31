@@ -536,6 +536,8 @@ pub struct ChatSidebarView {
     agents: Vec<AgentDescriptor>,
     selected_agent_id: Option<String>,
     config_options: Vec<DynamicConfigOptionView>,
+    /// The menus for the model that looks at pictures and explains answers.
+    helper_options: Vec<DynamicConfigOptionView>,
     /// The keys of the open option menu, if any.
     menu_focus: FocusHandle,
     open_menu: OpenMenu,
@@ -720,6 +722,7 @@ impl ChatSidebarView {
             agents: Vec::new(),
             selected_agent_id: None,
             config_options: Vec::new(),
+            helper_options: Vec::new(),
             menu_focus: cx.focus_handle(),
             open_menu: OpenMenu::default(),
             asks_first: false,
@@ -1907,6 +1910,12 @@ impl ChatSidebarView {
         self.message_index.contains_key(id)
     }
 
+    /// The written answer `id`, `None` when it is not in the chat.
+    pub fn answer_markdown(&self, id: &str) -> Option<&str> {
+        let row = self.messages.get(*self.message_index.get(id)?)?;
+        matches!(row.role, ChatRole::Assistant).then_some(row.markdown.as_str())
+    }
+
     /// The finished answer `id` as text for a voice, `None` when it is not in the chat.
     pub fn spoken_answer(&self, id: &str, options: &zn_speech::SpeechOptions) -> Option<Vec<String>> {
         let row = self.messages.get(*self.message_index.get(id)?)?;
@@ -2019,11 +2028,16 @@ impl ChatSidebarView {
         self.agents = snapshot.agents;
         self.selected_agent_id = snapshot.selected_agent_id;
         self.config_options = snapshot.config_options;
+        self.helper_options = snapshot.helper_options;
         // A change can remove an option whose menu is open: the keys go back to the message box.
         if self.menu_focus.is_focused(window)
             && let Some(open) = self.open_menu.borrow().as_deref()
             && open != PROMPT_MENU
-            && !self.config_options.iter().any(|o| o.id == open)
+            && !self
+                .config_options
+                .iter()
+                .chain(&self.helper_options)
+                .any(|o| o.id == open)
         {
             self.focus_composer(window, cx);
         }
@@ -5791,6 +5805,49 @@ impl ChatSidebarView {
 
         body = body.child(self.render_answer_voice(cx));
 
+        if !self.helper_options.is_empty() {
+            let label_room = Some((self.sidebar_width - px(180.)).clamp(px(60.), px(200.)));
+            let mut helper_box = div().flex().flex_col().gap(px(8.)).child(
+                div()
+                    .text_size(cx.theme().text_size(TextSize::Xs))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(colors.fg_muted)
+                    .child(zn_ui_theme::tr(zn_i18n::MsgId::ChatHelperHeading)),
+            );
+            for opt in self.helper_options.clone() {
+                let name = sanitize_display_text(&opt.name, 64, false);
+                let note = opt
+                    .description
+                    .as_deref()
+                    .map(|d| sanitize_display_text(d, 240, false));
+                let id = format!("settings-option-{}", opt.id);
+                let selector = id.clone();
+                let text_xs = cx.theme().text_size(TextSize::Xs);
+                helper_box = helper_box.child(
+                    div()
+                        .debug_selector(move || selector.clone())
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(text_xs)
+                                .text_color(colors.fg_muted)
+                                .child(name)
+                                .when_some(note, |el, note| {
+                                    el.child(div().text_color(colors.fg_subtle).child(note))
+                                }),
+                        )
+                        .child(self.option_menu(id, vec![opt], label_room, cx)),
+                );
+            }
+            body = body.child(helper_box);
+        }
+
         if let Some(summary) = custom_summary {
             body = body.child(
                 div()
@@ -6249,7 +6306,7 @@ impl ChatSidebarView {
         });
         let own = matches!(row.role, ChatRole::User);
         let speech = matches!(row.role, ChatRole::Assistant)
-            .then(|| self.speech_buttons(&id, view));
+            .then(|| self.speech_buttons(&id, crate::speech::has_hard_parts(&row.parsed), view));
         let speaking = self.speaking.as_ref().filter(|(at, _)| *at == id);
         let failure = match speaking {
             Some((_, AnswerSpeech::Failed(why))) => {
@@ -6293,7 +6350,12 @@ impl ChatSidebarView {
     }
 
     /// Read aloud under an answer; Pause or Resume, and Stop, while it is read.
-    fn speech_buttons(&self, id: &SharedString, view: gpui::WeakEntity<Self>) -> Vec<gpui::AnyElement> {
+    fn speech_buttons(
+        &self,
+        id: &SharedString,
+        hard: bool,
+        view: gpui::WeakEntity<Self>,
+    ) -> Vec<gpui::AnyElement> {
         let button = |name: &str,
                       label: gpui::SharedString,
                       icon: IconName,
@@ -6321,6 +6383,13 @@ impl ChatSidebarView {
         };
         let stop = || button("answer-stop", zn_ui_theme::tr(zn_i18n::MsgId::CommonStop), IconName::Square, ChatSidebarEvent::StopAnswer);
         match self.speaking.as_ref().filter(|(at, _)| at == id) {
+            Some((_, AnswerSpeech::Preparing)) => vec![
+                div()
+                    .px(px(6.))
+                    .child(zn_ui_theme::tr(zn_i18n::MsgId::ChatAnswerPreparing))
+                    .into_any_element(),
+                stop(),
+            ],
             Some((_, AnswerSpeech::Playing)) => vec![
                 button("answer-pause", zn_ui_theme::tr(zn_i18n::MsgId::ChatAnswerPause), IconName::Pause, ChatSidebarEvent::PauseAnswer),
                 stop(),
@@ -6329,14 +6398,27 @@ impl ChatSidebarView {
                 button("answer-resume", zn_ui_theme::tr(zn_i18n::MsgId::ChatAnswerResume), IconName::Play, ChatSidebarEvent::ResumeAnswer),
                 stop(),
             ],
-            Some((_, AnswerSpeech::Failed(_))) | None => vec![button(
-                "answer-read",
-                zn_ui_theme::tr(zn_i18n::MsgId::ReaderTipReadAloud),
-                IconName::Volume2,
-                ChatSidebarEvent::ReadAnswer {
-                    message_id: id.to_string(),
-                },
-            )],
+            Some((_, AnswerSpeech::Failed(_))) | None => {
+                let mut buttons = vec![button(
+                    "answer-read",
+                    zn_ui_theme::tr(zn_i18n::MsgId::ReaderTipReadAloud),
+                    IconName::Volume2,
+                    ChatSidebarEvent::ReadAnswer {
+                        message_id: id.to_string(),
+                    },
+                )];
+                if hard {
+                    buttons.push(button(
+                        "answer-explain",
+                        zn_ui_theme::tr(zn_i18n::MsgId::ChatAnswerExplain),
+                        IconName::Sparkles,
+                        ChatSidebarEvent::ExplainAnswer {
+                            message_id: id.to_string(),
+                        },
+                    ));
+                }
+                buttons
+            }
         }
     }
 

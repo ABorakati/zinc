@@ -187,6 +187,7 @@ impl ChangeQueue {
         let deadline = Instant::now() + wait;
         let mut changes = self.lock();
         loop {
+            let mut change = true;
             let running = match changes.entries.get(&number) {
                 Some(entry) if entry.session == *session => match entry.state {
                     State::Done(_) => {
@@ -195,15 +196,20 @@ impl ChangeQueue {
                             _ => Err(unknown),
                         };
                     }
-                    State::Running => true,
+                    State::Running => {
+                        change = matches!(entry.action, Action::Tool { .. });
+                        true
+                    }
                     State::Waiting => false,
                 },
                 _ => return Err(unknown),
             };
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                let what = if running {
+                let what = if running && change {
                     "The user allowed this change and Zinc is still working on it."
+                } else if running {
+                    "Zinc is still working on it."
                 } else {
                     "The user has not answered yet. The question is open in Zinc."
                 };
@@ -233,6 +239,50 @@ impl ChangeQueue {
     /// How many changes ran since the start.
     pub fn applied(&self) -> u64 {
         self.lock().applied
+    }
+
+    /// Work that needs no answer but may outlast one tool call: it runs on a thread of its own
+    /// at once, and the assistant waits for it as for an approval.
+    pub(crate) fn start(
+        self: &Arc<Self>,
+        session: &SessionId,
+        run: Box<dyn FnOnce() -> Value + Send>,
+    ) -> Result<String, BrokerError> {
+        let id = self.push(
+            session,
+            String::new(),
+            Vec::new(),
+            false,
+            Action::Zinc {
+                run: None,
+                refused: Value::Null,
+            },
+        )?;
+        let number = id_number(&id).expect("just made");
+        if let Some(entry) = self.lock().entries.get_mut(&number) {
+            entry.state = State::Running;
+        }
+        self.spawn(number, Box::new(move || (run(), false)));
+        Ok(id)
+    }
+
+    fn spawn(self: &Arc<Self>, number: u64, job: Box<dyn FnOnce() -> (Value, bool) + Send>) {
+        let queue = Arc::clone(self);
+        let run = move || {
+            let (result, changed) = job();
+            queue.finish(number, result, changed);
+        };
+        if thread::Builder::new()
+            .name("zn-chat-change".to_owned())
+            .spawn(run)
+            .is_err()
+        {
+            self.finish(
+                number,
+                text_result("Zinc could not start this.", true),
+                false,
+            );
+        }
     }
 
     /// The user's answer. An allowed change runs on its own thread, once.
@@ -279,22 +329,7 @@ impl ChangeQueue {
                 }
             }
         };
-        let queue = Arc::clone(self);
-        let run = move || {
-            let (result, changed) = job();
-            queue.finish(number, result, changed);
-        };
-        if thread::Builder::new()
-            .name("zn-chat-change".to_owned())
-            .spawn(run)
-            .is_err()
-        {
-            self.finish(
-                number,
-                text_result("Zinc could not start this.", true),
-                false,
-            );
-        }
+        self.spawn(number, job);
     }
 
     /// `changed` says that the library may have changed.

@@ -5127,13 +5127,26 @@
     "chat.voice.my_server": "خادمي",
     "chat.voice.heading": "صوت قراءة الإجابات",
     "chat.voice.server_hint": "أعِدّ خادمًا متوافقًا مع OpenAI في الإعدادات › القراءة بصوت عالٍ.",
+    "chat.helper.heading": "نموذج الصور والشروح",
+    "chat.answer.preparing": "جارٍ التحضير…",
     "chat.answer.pause": "إيقاف مؤقت",
     "chat.answer.resume": "استئناف",
+    "chat.answer.explain": "قراءة مع الشرح",
     "app.chat.answer.no_voice": "لا يوجد صوت بعد. أعِدّ صوتًا في الإعدادات › القراءة بصوت عالٍ.",
     "app.chat.answer.no_system_voice": "لا يوجد صوت نظام على هذا الحاسوب.",
     "app.chat.answer.server_no_voice": "لا يوجد صوت على خادمك بعد. أضف صوتًا في الإعدادات › القراءة بصوت عالٍ.",
     "app.chat.answer.nothing": "لا يوجد ما يُقرأ في هذه الإجابة.",
     "app.chat.looked_at": {"zero": "اطّلع على الصفحات {pages}: {title}", "one": "اطّلع على الصفحة {pages}: {title}", "two": "اطّلع على الصفحتين {pages}: {title}", "few": "اطّلع على الصفحات {pages}: {title}", "many": "اطّلع على الصفحات {pages}: {title}", "other": "اطّلع على الصفحات {pages}: {title}"},
-    "app.chat.looked_at_of": {"zero": "اطّلع على الصفحات {pages} من {total}: {title}", "one": "اطّلع على الصفحة {pages} من {total}: {title}", "two": "اطّلع على الصفحتين {pages} من {total}: {title}", "few": "اطّلع على الصفحات {pages} من {total}: {title}", "many": "اطّلع على الصفحات {pages} من {total}: {title}", "other": "اطّلع على الصفحات {pages} من {total}: {title}"}
+    "app.chat.looked_at_of": {"zero": "اطّلع على الصفحات {pages} من {total}: {title}", "one": "اطّلع على الصفحة {pages} من {total}: {title}", "two": "اطّلع على الصفحتين {pages} من {total}: {title}", "few": "اطّلع على الصفحات {pages} من {total}: {title}", "many": "اطّلع على الصفحات {pages} من {total}: {title}", "other": "اطّلع على الصفحات {pages} من {total}: {title}"},
+    "app.chat.helper.assistant": "مساعد الصور والشروح",
+    "app.chat.helper.own": "مساعد الدردشة نفسه",
+    "app.chat.helper.default_model": "نموذجه الافتراضي",
+    "app.chat.helper.listing": "جارٍ طلب النماذج من المساعد…",
+    "app.chat.helper.not_ready": "المساعد المختار للصور والشروح غير جاهز. اختر غيره في إعدادات الدردشة.",
+    "app.chat.helper.folder": "تعذّر تجهيز مجلد: {error}",
+    "app.chat.helper.not_signed_in": "لم يُسجَّل الدخول في المساعد.",
+    "app.chat.helper.no_pictures": "لا يمكن إعطاء المساعد صورًا.",
+    "app.chat.helper.timed_out": "لم يُجب المساعد في الوقت المحدد.",
+    "app.chat.helper.failed": "لم يستطع المساعد ذلك: {error}"
   }
 }

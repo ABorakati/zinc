@@ -1674,3 +1674,59 @@ fn a_host_that_shows_no_questions_refuses_them() {
     assert!(!seen.iter().any(|e| matches!(e, SessionEvent::QuestionAsked { .. })));
     handle.join().unwrap();
 }
+
+#[test]
+fn a_helper_session_answers_one_question_and_takes_pictures_only_if_it_can_see() {
+    use std::sync::atomic::AtomicBool;
+    use zn_chat_acp::helper::{self, Helper, HelperError};
+
+    let cwd = std::env::temp_dir();
+    let helper_with = |env: &[(&str, &str)]| {
+        let mut command = AcpCommandSpec::new(fixture_exe_path(), &cwd);
+        command.argv = vec!["--serve-acp".to_string()];
+        for (name, value) in env {
+            command
+                .env_overrides
+                .insert((*name).to_owned(), (*value).to_owned());
+        }
+        Helper {
+            command,
+            settings: Vec::new(),
+            session_meta: None,
+            timeout: Duration::from_secs(20),
+        }
+    };
+    let go = AtomicBool::new(false);
+    let picture = || {
+        vec![
+            PromptPart::Text("inspect-blocks".to_owned()),
+            PromptPart::Image {
+                mime_type: "image/png".to_owned(),
+                data_base64: "iVBORw0KGgo=".to_owned(),
+            },
+        ]
+    };
+
+    let answer = helper::ask(&helper_with(&[("ZN_TEST_IMAGE_CAP", "1")]), picture(), &go)
+        .expect("an answer");
+    assert!(answer.contains("iVBORw0KGgo="), "{answer}");
+    assert_eq!(
+        helper::ask(&helper_with(&[]), picture(), &go),
+        Err(HelperError::NoPictures)
+    );
+
+    let stopped = AtomicBool::new(true);
+    assert_eq!(
+        helper::ask(&helper_with(&[]), picture(), &stopped),
+        Err(HelperError::Stopped)
+    );
+
+    // Listing what it offers asks it nothing.
+    let offered = helper::options(&helper_with(&[("ZN_TEST_CONFIG", "rich")]), &go).expect("options");
+    assert!(
+        offered
+            .iter()
+            .any(|o| matches!(o.kind, ConfigOptionKindSummary::Select { .. })),
+        "{offered:?}"
+    );
+}
