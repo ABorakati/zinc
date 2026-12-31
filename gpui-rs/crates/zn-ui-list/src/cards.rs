@@ -3236,7 +3236,7 @@ fn localized_action_label(action: CardAction, item: &ItemSummary) -> SharedStrin
         CardAction::OpenInLibrary => tr(MsgId::NewTabOpenInLibrary),
         CardAction::FindPdf => tr(MsgId::ListCardFindPdf),
         CardAction::Webpage => tr(MsgId::ListCardActionWeb),
-        CardAction::Cite => tr(MsgId::A11yCite),
+        CardAction::Cite => tr(MsgId::ItemMenuCopyBibliography),
         CardAction::QuickCopy => tr(MsgId::CardOptActionQuickCopy),
     }
 }
@@ -3387,7 +3387,7 @@ fn render_action_strip(
                     theme,
                     move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
                         cx.stop_propagation();
-                        state_cite.update(cx, |st, cx| st.copy_citation(&key_cite, false, cx));
+                        state_cite.update(cx, |st, cx| st.copy_citation(&key_cite, true, cx));
                     },
                 ));
             }
@@ -4112,8 +4112,10 @@ fn card_action_btn(
     };
 
     let compact = m.compact;
+    let id: gpui::ElementId = id.into();
     let mut el = div()
-        .id(id)
+        .id(id.clone())
+        .debug_selector(move || id.to_string())
         .flex()
         .flex_none()
         .h(px(m.btn_h))

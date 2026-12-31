@@ -229,7 +229,7 @@ impl Panel<'_> {
         let buttons = [
             (MsgId::ItemMenuOpenPdf, CardOption::OpenButton),
             (MsgId::CardOptActionWebpage, CardOption::WebpageButton),
-            (MsgId::SettingsSecCite, CardOption::CiteButton),
+            (MsgId::ItemMenuCopyBibliography, CardOption::CiteButton),
             (MsgId::CardOptActionQuickCopy, CardOption::QuickCopyButton),
         ];
         panel

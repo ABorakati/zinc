@@ -170,7 +170,7 @@ Optional and off by default. Turn it on during first setup or in **Settings > AI
 - **Two sync routes**, one active at a time: your **local Zotero** data folder, or **zotero.org** through the Web API (API key kept in Windows Credential Manager or the macOS Keychain, and on Linux in a file that only your account can read; never in the database). zotero.org sync includes **group libraries**: groups appear under *Group Libraries* in the sidebar, with their collections, and read-only groups are never edited or uploaded to.
 - **In step with your other computers**: with **Sync automatically** on, a change on zotero.org arrives within seconds. Zinc also syncs after your own changes and when you come back to it from another program.
 - Linked and stored files, with your own attachment folder (see [ZotMoov file storage](#zotmoov-file-storage)).
-- **Find Full Text** and **Locate** engines, and "Cite" from any row.
+- **Find Full Text** and **Locate** engines, and "Copy Reference" from any row.
 
 ### Getting references in and out
 

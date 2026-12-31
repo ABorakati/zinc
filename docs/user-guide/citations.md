@@ -39,7 +39,7 @@ Click **How do these differ?** under the cards for the longer description.
 - **Recommended (citeproc-rs)** matched Zotero's own formatter on all 84 citations and reference-list entries we checked in real Word, in six common styles (APA, Vancouver, IEEE, Chicago notes, OSCOLA and Nature). Across all 2,867 official styles, 97.8% of 5,728 test citations and reference lists came out exactly as Zotero's formatter makes them. The rest are known mistakes in Zotero's formatter that Recommended does not copy. For exactly what Zotero prints, mistakes included, switch to Zotero's formatter.
 - **Quick preview (Hayagriva)** was written independently, so details can differ from Zotero: the letters that tell apart works by the same author in the same year (2020a, 2020b), name parts such as "van" or "de", when "et al." starts, capitals in titles, and punctuation next to quotation marks.
 
-**Where the choice applies.** It sets how Copy Citation, Copy Bibliography, items dragged out of the window and the live preview in Settings are formatted. Documents in the [Word add-in](word.md), the official LibreOffice Zotero plugin and WordCraft ([Existing Zotero plugins & tools](zotero-plugins.md)), and requests from the browser connector use the same choice, and so does `format_bibliography` over the [MCP server](mcp.md) on stdio. If you pick Quick preview, documents use Recommended instead, so that citations in your documents still match Zotero's. This also applies to `format_document` in the MCP server.
+**Where the choice applies.** It sets how Copy Citation, Copy Reference, items dragged out of the window and the live preview in Settings are formatted. Documents in the [Word add-in](word.md), the official LibreOffice Zotero plugin and WordCraft ([Existing Zotero plugins & tools](zotero-plugins.md)), and requests from the browser connector use the same choice, and so does `format_bibliography` over the [MCP server](mcp.md) on stdio. If you pick Quick preview, documents use Recommended instead, so that citations in your documents still match Zotero's. This also applies to `format_document` in the MCP server.
 
 A journal, magazine or newspaper article that has page numbers is cited without its web address and access date, as in Zotero's default. Styles then do not print "[Internet]" or "Available from" after such an article. To print them, turn on **Include URLs of paper articles in references** under Settings > Cite. It is off by default and applies to every formatter and to the MCP tools.
 
@@ -49,10 +49,10 @@ Quick Copy puts a formatted reference on the clipboard in one step. Select one o
 
 | Action | Shortcut | Result |
 | --- | --- | --- |
-| Copy Citation | Ctrl+Shift+A | In-text citation(s) for the selection |
-| Copy Bibliography | Ctrl+Shift+C | Full bibliography entries for the selection |
+| Copy Citation | Ctrl+Shift+A | In-text citation(s) for the selection, such as "[1]" or "(Smith, 2023)" |
+| Copy Reference | Ctrl+Shift+C | Full reference(s) for the selection |
 
-Both actions are also in the item right-click menu. The clipboard receives rich text (HTML) and plain text together, so pasting into Word keeps italics and other formatting, while pasting into a plain-text editor gives clean text. A copied citation carries the same hidden link as a [Rich Citation](#formats), so **Refresh Clipboard** can update it later. A toast confirms what was copied, how many items, and which style was used.
+Both actions are also in the item right-click menu. **Copy Reference** is also a button in the item pane and on the cards of the List view. The clipboard receives rich text (HTML) and plain text together, so pasting into Word keeps italics and other formatting, while pasting into a plain-text editor gives clean text. A copied citation carries the same hidden link as a [Rich Citation](#formats), so **Refresh Clipboard** can update it later. A toast confirms what was copied, how many items, and which style was used.
 
 If you select a child note or attachment, it resolves to its parent item. Duplicate items are dropped and the order you selected is kept.
 
@@ -62,7 +62,7 @@ Open **Settings > Cite**, or use **Citation Style Settings...** in the Tools men
 
 | Setting | What it does |
 | --- | --- |
-| Quick Copy style | The citation style used by Copy Citation and Copy Bibliography. **Browse all styles...** opens the full picker. |
+| Quick Copy style | The citation style used by Copy Citation and Copy Reference. **Browse all styles...** opens the full picker. |
 | Language | The locale used for citations, for example English (UK). "Style default" uses the style's own locale. |
 | Quick Copy output | Whether the Create Bibliography dialog starts on Bibliography or Citations. |
 | Quick Copy format | Whether the Create Bibliography dialog starts on HTML, Plain text or Rich Text (RTF). |

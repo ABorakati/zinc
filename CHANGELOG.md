@@ -15,6 +15,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **The New Tab page uses the list of the library:** its cards look and work like those of the library. You can select papers there, use the keyboard and the same menus, and open the files and notes below a paper. A click still opens a paper in the place of the page.
 - **Large libraries react faster:** after a change, Zinc reads only the papers that changed instead of the whole list. Undoing, duplicating, attaching a file, adding a note or a tag, sorting and grouping no longer get slow with thousands of papers. Long lists of full-text and semantic results no longer make it pause either.
 - **Full-text and semantic search look where you are:** in a collection, with a tag or in the Trash, they find only the papers there, like the other kinds of search. Before, they always searched the whole library.
+- **"Copy Reference" instead of "Cite" (#148, @alberti42):** the button **Cite** in the item pane and on the cards copied only the short form for a text, such as "[1]" or "(Smith, 2023)". The button is now called **Copy Reference** and copies the full reference in your citation style. **Copy Bibliography** in the menus has the same new name. **Copy Citation** still copies the short form.
 
 ### Fixed
 

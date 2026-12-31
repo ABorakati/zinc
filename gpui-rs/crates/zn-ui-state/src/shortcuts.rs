@@ -69,7 +69,7 @@ pub const COMMANDS: &[CommandDef] = &[
     },
     CommandDef {
         id: "library.copy_bibliography",
-        label: "Copy bibliography for the selected items",
+        label: "Copy references for the selected items",
         group: GROUP_LIBRARY,
         keywords: "quick copy bibliography reference clipboard",
         defaults: &["ctrl-shift-c"],

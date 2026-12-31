@@ -641,6 +641,7 @@ pub fn render_header(
         let hover_bg = theme.muted;
         div()
             .id("ip-action-cite")
+            .debug_selector(|| "ip-action-cite".into())
             .flex_row_dir(theme.dir)
             .flex_none()
             .h(px(theme.fixed_height(30.)))
@@ -657,7 +658,7 @@ pub fn render_header(
             .on_click(cx.listener(move |this, _ev, _window, cx| {
                 cx.stop_propagation();
                 this.state.update(cx, |s, cx| {
-                    s.copy_citation(&cite_key, false, cx);
+                    s.copy_citation(&cite_key, true, cx);
                 });
             }))
             .child(icon("quote", 13., theme.foreground))
@@ -666,7 +667,7 @@ pub fn render_header(
                     .text_size(px(12. * theme.scale))
                     .text_color(theme.foreground)
                     .whitespace_nowrap()
-                    .child(tr(MsgId::A11yCite)),
+                    .child(tr(MsgId::ItemMenuCopyBibliography)),
             )
     };
 
