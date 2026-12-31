@@ -71,8 +71,8 @@ jobs:
 
       - name: Install Forge
         env:
-          FORGE_INSTALL_SHA: 8df6d5b6ec4eaeced5cf2ca24384caf62c3503e9 # v0.2.4
-          FORGE_VERSION: v0.2.4
+          FORGE_INSTALL_SHA: 8c138bdd015732478a8384ad46eb0735d962d50d # v0.3.0
+          FORGE_VERSION: v0.3.0
         run: |
           curl --proto '=https' --tlsv1.2 -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o "$RUNNER_TEMP/forge-install.sh" \
             "https://raw.githubusercontent.com/0xtlt/forge/$FORGE_INSTALL_SHA/install.sh"

@@ -398,10 +398,10 @@ jobs:
         if: runner.os != 'Windows' && (github.job != 'macos' || needs.gate.outputs.macos_test == 'true')
         shell: bash
         env:
-          FORGE_INSTALL_SHA: 8df6d5b6ec4eaeced5cf2ca24384caf62c3503e9 # v0.2.4
-          FORGE_VERSION: v0.2.4
+          FORGE_INSTALL_SHA: 8c138bdd015732478a8384ad46eb0735d962d50d # v0.3.0
+          FORGE_VERSION: v0.3.0
         run: |
-          # The install script is pinned to the v0.2.4 commit SHA and checks the archive's SHA-256.
+          # The install script is pinned to the v0.3.0 commit SHA and checks the archive's SHA-256.
           # The script retries its own downloads.
           curl --proto '=https' --tlsv1.2 -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o "$RUNNER_TEMP/forge-install.sh" \
             "https://raw.githubusercontent.com/0xtlt/forge/$FORGE_INSTALL_SHA/install.sh"
@@ -418,8 +418,8 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         env:
-          FORGE_INSTALL_SHA: 8df6d5b6ec4eaeced5cf2ca24384caf62c3503e9 # v0.2.4
-          FORGE_VERSION: v0.2.4
+          FORGE_INSTALL_SHA: 8c138bdd015732478a8384ad46eb0735d962d50d # v0.3.0
+          FORGE_VERSION: v0.3.0
         run: |
           $script = Invoke-RestMethod -Uri "https://raw.githubusercontent.com/0xtlt/forge/$env:FORGE_INSTALL_SHA/install.ps1" -MaximumRetryCount 5 -RetryIntervalSec 3
           & ([scriptblock]::Create($script)) -Version $env:FORGE_VERSION
@@ -533,7 +533,7 @@ jobs:
           ZN_S3_SECRET_ACCESS_KEY: &s3-secret ${{ (github.event_name == 'pull_request' && secrets.KACHE_S3_READONLY_SECRET_ACCESS_KEY) || (github.event_name != 'pull_request' && secrets.KACHE_S3_SECRET_ACCESS_KEY) || '' }}
           ZN_S3_WRITE: &s3-write ${{ github.ref == 'refs/heads/main' || github.event_name == 'release' || github.event_name == 'workflow_dispatch' }}
         # `forge test --fast` does what nextest's `ci` profile does (each test in its own process, in parallel, every
-        # test run, slow tests reported after 60 s); `forge nextest` would skip Forge.
+        # test run, slow tests reported after 60 s) without another tool. It does not read .config/nextest.toml.
         run: |
           source gpui-rs/scripts/ci-forge-store.sh
           TARGET_DIR="${ZN_TARGET_DIR:-gpui-rs/target}"
