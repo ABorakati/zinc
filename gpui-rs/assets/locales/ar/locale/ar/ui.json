@@ -2083,6 +2083,7 @@
     "security.btn.copy": "نسخ",
     "security.btn.move": "نقل",
     "security.btn.convert": "تحويل",
+    "dialog.organize.copy_ai_notes": "نسخ ملاحظات الذكاء الاصطناعي أيضًا",
     "dialog.organize.copy_summary": {
       "zero": "نسخ {count} ملفات ({size}) إلى {dir}",
       "one": "نسخ ملف واحد ({count}) ({size}) إلى {dir}",

@@ -995,6 +995,24 @@ pub fn attachment_keys_of(db: &dyn SqlBackend, keys: &[String]) -> CoreResult<Ve
     Ok(out)
 }
 
+/// The agent files that [`attachment_keys_of`] leaves out for these keys.
+pub fn agent_files_left_out(db: &dyn SqlBackend, keys: &[String]) -> CoreResult<Vec<String>> {
+    let mut out = Vec::new();
+    for key in keys {
+        let children = db.query_rows(
+            &format!(
+                "SELECT i.key, {FILE_NAME_COLUMN} FROM items i LEFT JOIN attachments a ON a.item_key = i.key
+                 WHERE i.parent_key = ? AND i.item_type = 'attachment' AND i.deleted = 0 ORDER BY i.date_added, i.key"
+            ),
+            &[SqlValue::Text(key.clone())],
+        )?;
+        for child in children.iter().filter(|child| is_agent_file(row_file_name(child))) {
+            out.extend(child.get_str("key").map(str::to_owned).filter(|child| !keys.contains(child)));
+        }
+    }
+    Ok(out)
+}
+
 /// Portable organize planner over `FsBackend`.
 pub fn plan_organize_with(
     db: &dyn SqlBackend,
@@ -1938,6 +1956,9 @@ mod tests {
         }
         assert_eq!(attachment_keys_of(&db, &["PAPERAA2".to_owned()]).unwrap(), ["FILEAAA4", "FILEAAA5", "FILEAAA6"]);
         assert_eq!(attachment_keys_of(&db, &["FILEAAA2".to_owned()]).unwrap(), ["FILEAAA2"], "chosen by itself");
+        let left_out = |keys: [&str; 2]| agent_files_left_out(&db, &keys.map(str::to_owned)).unwrap();
+        assert_eq!(left_out(["PAPERAA2", "FILEAAA6"]), ["FILEAAA2", "FILEAAA3"].map(str::to_owned));
+        assert_eq!(left_out(["PAPERAA2", "FILEAAA2"]), ["FILEAAA3"], "the other one is chosen by itself");
     }
 
     #[test]

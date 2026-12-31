@@ -652,11 +652,18 @@ mod native {
             );
         }
 
+        /// These keys, and the agent files of the papers among them.
+        fn with_agent_files(&self, keys: &[String]) -> Vec<String> {
+            let left_out = zn_db::files::zotmoov::agent_files_left_out(&*self.db, keys).unwrap_or_default();
+            keys.iter().cloned().chain(left_out).collect()
+        }
+
         fn open_move_confirm_dialog(
             &mut self,
-            keys: Vec<String>,
+            mut keys: Vec<String>,
             copy: bool,
             dir: String,
+            copy_agent_files: bool,
             cx: &mut Context<Self>,
         ) {
             let Some(db_path) = self.attachment_db_file().map(str::to_owned) else {
@@ -668,16 +675,31 @@ mod native {
             } else {
                 OrganizeAction::Move
             };
+            let mut agent_files = None;
+            let mut chosen = keys.clone();
+            if copy {
+                let all = self.with_agent_files(&keys);
+                if attachment_keys(&*self.db, &keys).is_empty() {
+                    // The papers have no other files, so there is nothing to choose.
+                    keys.clone_from(&all);
+                    chosen = all;
+                } else if all.len() > keys.len() {
+                    agent_files = Some(copy_agent_files);
+                    if copy_agent_files {
+                        chosen = all;
+                    }
+                }
+            }
             let request = OrganizeRequest {
                 action,
-                keys: keys.clone(),
+                keys: chosen,
                 dir: Some(dir),
                 collection_key: None,
             };
             let title = if copy { "Copied files" } else { "Moved files" };
             match plan_organize(&*self.db, Some(&db_path), None, &request) {
                 Ok(plan) => {
-                    if plan.items.is_empty() {
+                    if plan.items.is_empty() && agent_files.is_none() {
                         let summary = FilesSummary {
                             skipped: plan.skipped.iter().map(|s| s.reason.clone()).collect(),
                             online_only: plan.online_only,
@@ -697,6 +719,7 @@ mod native {
                         keys,
                         target_dir: plan.target.dir,
                         is_copy: copy,
+                        agent_files,
                         summary,
                     });
                     cx.notify();
@@ -704,6 +727,35 @@ mod native {
                 Err(e) => {
                     self.toast(title, Some(e.to_string()), ToastKind::Error, cx);
                 }
+            }
+        }
+
+        /// The checkbox for the agent files in the dialog of "Copy Files to Folder…".
+        pub fn toggle_copy_agent_files(&mut self, cx: &mut Context<Self>) {
+            if let Some(ActiveDialog::ConfirmMoveAttachments {
+                keys,
+                target_dir,
+                is_copy,
+                agent_files: Some(ticked),
+                ..
+            }) = self.open_dialog.clone()
+            {
+                self.open_move_confirm_dialog(keys, is_copy, target_dir, !ticked, cx);
+            }
+        }
+
+        /// Moves or copies the files as the open dialog says, and closes it.
+        pub fn confirm_move_attachments(&mut self, cx: &mut Context<Self>) {
+            if let Some(ActiveDialog::ConfirmMoveAttachments {
+                keys,
+                target_dir,
+                is_copy,
+                agent_files,
+                ..
+            }) = self.open_dialog.take()
+            {
+                let keys = if agent_files == Some(true) { self.with_agent_files(&keys) } else { keys };
+                self.execute_move_attachment_files(keys, target_dir, is_copy, cx);
             }
         }
 
@@ -724,7 +776,7 @@ mod native {
                 return;
             }
             if let Some(target_dir) = dir {
-                self.open_move_confirm_dialog(keys, copy, target_dir, cx);
+                self.open_move_confirm_dialog(keys, copy, target_dir, false, cx);
                 return;
             }
             let start = self.attachment_storage().dir;
@@ -757,14 +809,13 @@ mod native {
                         );
                         return;
                     };
-                    state.open_move_confirm_dialog(keys, copy, dir, cx);
+                    state.open_move_confirm_dialog(keys, copy, dir, false, cx);
                 });
             })
             .detach();
         }
 
-        /// Execute a confirmed move or copy of attachment files (called by the GPUI modal).
-        pub fn execute_move_attachment_files(
+        fn execute_move_attachment_files(
             &mut self,
             keys: Vec<String>,
             target_dir: String,
@@ -1307,13 +1358,9 @@ mod wasm_stubs {
             );
         }
 
-        pub fn execute_move_attachment_files(
-            &mut self,
-            _keys: Vec<String>,
-            _target_dir: String,
-            _is_copy: bool,
-            cx: &mut Context<Self>,
-        ) {
+        pub fn toggle_copy_agent_files(&mut self, _: &mut Context<Self>) {}
+
+        pub fn confirm_move_attachments(&mut self, cx: &mut Context<Self>) {
             self.toast(
                 zn_i18n::t(zn_i18n::MsgId::ToastMoveLocalNoBrowser).to_string(),
                 None,

@@ -1921,6 +1921,7 @@
     "security.btn.copy": "复制",
     "security.btn.move": "移动",
     "security.btn.convert": "转换",
+    "dialog.organize.copy_ai_notes": "同时复制 AI 笔记",
     "dialog.organize.copy_summary": "将 {count} 个文件（{size}）复制到 {dir}",
     "dialog.organize.move_summary": "将 {count} 个文件（{size}）移动到 {dir}",
     "dialog.organize.to_stored_summary": "将 {count} 个文件（{size}）转换为存储文件，保存到 {dir}",
