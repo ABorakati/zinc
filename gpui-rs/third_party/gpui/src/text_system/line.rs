@@ -573,16 +573,36 @@ fn paint_line(
         let mut current_underline: Option<(Point<Pixels>, UnderlineStyle, Range<usize>)> = None;
         let mut current_strikethrough: Option<(Point<Pixels>, StrikethroughStyle)> = None;
         let text_system = window.text_system().clone();
+        // Zinc: RTL paragraphs store visual chunks from logical end (`x = 0`) to logical start
+        // (`x = layout.width`). Paint wrapped RTL chunks bottom-to-top so the logical start sits
+        // on the top line and right-align when the caller left default `TextAlign::Left`.
+        let rtl_wrapped = !wrap_boundaries.is_empty()
+            && crate::text_system::line_layout::is_rtl_visual_layout(layout);
+        let effective_align = if rtl_wrapped && matches!(align, TextAlign::Left) {
+            TextAlign::Right
+        } else {
+            align
+        };
+        let y_step = if rtl_wrapped {
+            -line_height
+        } else {
+            line_height
+        };
+        let initial_y = if rtl_wrapped {
+            origin.y + line_height * (wrap_boundaries.len() as f32)
+        } else {
+            origin.y
+        };
         let mut glyph_origin = point(
             aligned_origin_x(
                 origin,
                 align_width.unwrap_or(layout.width),
                 px(0.0),
-                &align,
+                &effective_align,
                 layout,
                 wraps.peek(),
             ),
-            origin.y,
+            initial_y,
         );
         // Each glyph is placed from an anchor, not by adding up the steps from the start of
         // the line: in f32 the sum drifts by whole pixels over thousands of glyphs.
@@ -616,7 +636,7 @@ fn paint_line(
                         );
                         if (run_start..run_end).contains(&glyph.index) {
                             underline_origin.x = origin.x;
-                            underline_origin.y += line_height;
+                            underline_origin.y += y_step;
                         } else {
                             current_underline = None;
                         }
@@ -634,7 +654,7 @@ fn paint_line(
                         );
                         if (run_start..run_end).contains(&glyph.index) {
                             strikethrough_origin.x = origin.x;
-                            strikethrough_origin.y += line_height;
+                            strikethrough_origin.y += y_step;
                         } else {
                             current_strikethrough = None;
                         }
@@ -644,11 +664,11 @@ fn paint_line(
                         origin,
                         align_width.unwrap_or(layout.width),
                         glyph.position.x,
-                        &align,
+                        &effective_align,
                         layout,
                         wraps.peek(),
                     );
-                    glyph_origin.y += line_height;
+                    glyph_origin.y += y_step;
                     anchor_x = glyph_origin.x;
                     anchor_position = glyph.position.x;
                 }
@@ -851,16 +871,33 @@ fn paint_line_background(
         let mut run_start = 0;
         let mut current_background: Option<(Point<Pixels>, Hsla)> = None;
         let text_system = window.text_system().clone();
+        let rtl_wrapped = !wrap_boundaries.is_empty()
+            && crate::text_system::line_layout::is_rtl_visual_layout(layout);
+        let effective_align = if rtl_wrapped && matches!(align, TextAlign::Left) {
+            TextAlign::Right
+        } else {
+            align
+        };
+        let y_step = if rtl_wrapped {
+            -line_height
+        } else {
+            line_height
+        };
+        let initial_y = if rtl_wrapped {
+            origin.y + line_height * (wrap_boundaries.len() as f32)
+        } else {
+            origin.y
+        };
         let mut glyph_origin = point(
             aligned_origin_x(
                 origin,
                 align_width.unwrap_or(layout.width),
                 px(0.0),
-                &align,
+                &effective_align,
                 layout,
                 wraps.peek(),
             ),
-            origin.y,
+            initial_y,
         );
         // Each glyph is placed from an anchor, not by adding up the steps from the start of
         // the line: in f32 the sum drifts by whole pixels over thousands of glyphs.
@@ -889,7 +926,7 @@ fn paint_line_background(
                         ));
                         if (run_start..run_end).contains(&glyph.index) {
                             background_origin.x = origin.x;
-                            background_origin.y += line_height;
+                            background_origin.y += y_step;
                         } else {
                             current_background = None;
                         }
@@ -899,11 +936,11 @@ fn paint_line_background(
                         origin,
                         align_width.unwrap_or(layout.width),
                         glyph.position.x,
-                        &align,
+                        &effective_align,
                         layout,
                         wraps.peek(),
                     );
-                    glyph_origin.y += line_height;
+                    glyph_origin.y += y_step;
                     anchor_x = glyph_origin.x;
                     anchor_position = glyph.position.x;
                 }

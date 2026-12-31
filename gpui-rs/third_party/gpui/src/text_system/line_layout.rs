@@ -245,6 +245,36 @@ pub struct ShapedGlyph {
     pub is_emoji: bool,
 }
 
+/// Zinc: returns `true` when this shaped line's visual glyph order runs right-to-left (logical
+/// start at the right edge, logical end at `x = 0`), as produced by UAX #9 shaping for RTL
+/// paragraphs. Compares the mean visual x-position of the first logical half (`index < len / 2`)
+/// against the second logical half (`index >= len / 2`), which is immune to zero-width RLI/PDI
+/// edge isolates, combining marks, kerning offsets, and embedded Latin runs.
+pub(crate) fn is_rtl_visual_layout(layout: &LineLayout) -> bool {
+    if layout.len < 2 || layout.width <= px(0.) {
+        return false;
+    }
+    let mid = layout.len / 2;
+    let (mut first_sum, mut first_count) = (0.0f64, 0usize);
+    let (mut second_sum, mut second_count) = (0.0f64, 0usize);
+    for run in &layout.runs {
+        for glyph in run.glyphs.iter() {
+            let x = f32::from(glyph.position.x) as f64;
+            if glyph.index < mid {
+                first_sum += x;
+                first_count += 1;
+            } else {
+                second_sum += x;
+                second_count += 1;
+            }
+        }
+    }
+    if first_count == 0 || second_count == 0 {
+        return false;
+    }
+    (first_sum / first_count as f64) > (second_sum / second_count as f64)
+}
+
 impl LineLayout {
     /// The index for the character at the given x coordinate
     pub fn index_for_x(&self, x: Pixels) -> Option<usize> {
@@ -401,6 +431,81 @@ impl LineLayout {
         break_indices.clear();
         break_indices
             .extend(LineWrapper::break_indices(text).filter(|index| glyph_indices.contains(index)));
+
+        // Zinc: for right-to-left paragraphs, shaped glyphs are stored in visual left-to-right
+        // order (logical start at `x = self.width`, logical end at `x = 0`). Walk from the right
+        // edge leftward so the first visual line holds the logical start of the paragraph and
+        // any short trailing line holds the logical end, then reverse boundaries into ascending
+        // visual `(run_ix, glyph_ix)` order for `paint_line`.
+        if is_rtl_visual_layout(self) {
+            let visual_glyphs: Vec<(WrapBoundary, usize, Pixels)> = self
+                .runs
+                .iter()
+                .enumerate()
+                .flat_map(move |(run_ix, run)| {
+                    run.glyphs.iter().enumerate().map(move |(glyph_ix, glyph)| {
+                        (
+                            WrapBoundary { run_ix, glyph_ix },
+                            glyph.index,
+                            glyph.position.x,
+                        )
+                    })
+                })
+                .dedup_by(|(_, previous_index, ..), (_, index, ..)| previous_index == index)
+                .collect();
+
+            let mut line_right_x = self.width;
+            let mut last_candidate: Option<(WrapBoundary, Pixels)> = None;
+            for k in (0..visual_glyphs.len()).rev() {
+                let (_, index, x) = visual_glyphs[k];
+                let byte = text.as_bytes()[index];
+                if byte == b'\n' {
+                    continue;
+                }
+
+                if byte != b' '
+                    && current_segment
+                        .as_ref()
+                        .is_none_or(|segment| !segment.contains(&index))
+                {
+                    let segment = break_indices.partition_point(|break_index| *break_index <= index);
+                    if current_segment.is_some() && k + 1 < visual_glyphs.len() {
+                        let (prev_b, _, prev_x) = visual_glyphs[k + 1];
+                        last_candidate = Some((prev_b, prev_x));
+                    }
+                    let start = segment
+                        .checked_sub(1)
+                        .and_then(|previous| break_indices.get(previous))
+                        .copied()
+                        .unwrap_or(0);
+                    let end = break_indices.get(segment).copied().unwrap_or(text.len());
+                    current_segment = Some(start..end);
+                }
+
+                let width = line_right_x - x;
+                if width > wrap_width && k + 1 < visual_glyphs.len() {
+                    if let Some(max_lines) = max_lines
+                        && boundaries.len() >= max_lines.saturating_sub(1)
+                    {
+                        break;
+                    }
+
+                    let (split_b, split_x) = last_candidate
+                        .take()
+                        .unwrap_or_else(|| {
+                            let (pb, _, px_val) = visual_glyphs[k + 1];
+                            (pb, px_val)
+                        });
+                    if split_x < line_right_x && boundaries.last() != Some(&split_b) {
+                        boundaries.push(split_b);
+                        line_right_x = split_x;
+                    }
+                }
+            }
+            boundaries.reverse();
+            return boundaries;
+        }
+
         let mut glyphs = self
             .runs
             .iter()
@@ -1266,6 +1371,68 @@ mod tests {
             &[WrapBoundary {
                 run_ix: 0,
                 glyph_ix: 2
+            }],
+        );
+    }
+
+    #[test]
+    fn test_wrap_boundaries_rtl_paragraph_keeps_logical_start_on_right() {
+        // Logical string: 3 Arabic words "أول ثاني ثالث" (first, second, third).
+        // Visual left-to-right order puts the logical end ("ثالث") at x=0 and the logical start
+        // ("أول") on the right edge (`x = width`).
+        let text = "أول ثاني ثالث";
+        let i_w1 = 0; // "أول" (logical start)
+        let i_sp1 = "أول".len();
+        let i_w2 = i_sp1 + 1; // "ثاني"
+        let i_sp2 = i_w2 + "ثاني".len();
+        let i_w3 = i_sp2 + 1; // "ثالث" (logical end)
+
+        // Visual glyphs left-to-right: [W3 (30px)] [sp2 (10px)] [W2 (40px)] [sp1 (10px)] [W1 (30px)]
+        let mut layout = make_layout(vec![
+            glyph_at(0., i_w3),
+            glyph_at(30., i_sp2),
+            glyph_at(40., i_w2),
+            glyph_at(80., i_sp1),
+            glyph_at(90., i_w1),
+        ]);
+        layout.width = px(120.);
+        layout.len = text.len();
+        assert!(is_rtl_visual_layout(&layout));
+
+        // Wrapping at 90px fits logical start "أول ثاني" (80px, x=40..120) on the top line,
+        // and wraps logical end "ثالث" (x=0..40) onto the bottom line -> boundary at glyph 2 (i_w2).
+        assert_eq!(
+            layout
+                .compute_wrap_boundaries(text, px(90.), None, &mut WrapScratch::default())
+                .as_slice(),
+            &[WrapBoundary {
+                run_ix: 0,
+                glyph_ix: 2
+            }],
+        );
+        // Also verify U+2067 RLI / U+2069 PDI isolated Arabic text (zero-advance edge glyphs
+        // at byte indices 0 and len-3) is still recognised as RTL and wraps identically.
+        let isolated = format!("\u{2067}{text}\u{2069}");
+        let off = '\u{2067}'.len_utf8();
+        let mut iso_layout = make_layout(vec![
+            glyph_at(0., 0),           // RLI (zero advance)
+            glyph_at(0., off + i_w3),  // W3 (30px)
+            glyph_at(30., off + i_sp2),
+            glyph_at(40., off + i_w2),
+            glyph_at(80., off + i_sp1),
+            glyph_at(90., off + i_w1),
+            glyph_at(120., isolated.len() - '\u{2069}'.len_utf8()), // PDI (zero advance)
+        ]);
+        iso_layout.width = px(120.);
+        iso_layout.len = isolated.len();
+        assert!(is_rtl_visual_layout(&iso_layout));
+        assert_eq!(
+            iso_layout
+                .compute_wrap_boundaries(&isolated, px(90.), None, &mut WrapScratch::default())
+                .as_slice(),
+            &[WrapBoundary {
+                run_ix: 0,
+                glyph_ix: 3
             }],
         );
     }

@@ -1,11 +1,11 @@
 # Vendored GPUI crates
 
-`gpui/`, `gpui_linux/`, `gpui_windows/` and `gpui_d3d11/` are the crates.io releases
-`gpui`, `gpui_platform_linux`, `gpui_platform_windows` and `gpui_renderer_d3d11` 0.3.0
-(GPUI 2.3, published by zed-industries/gpui from `v0.3.0`, commit `531fd5df`), used through
-`[patch.crates-io]` in `gpui-rs/Cargo.toml`. The commit that adds them changes nothing.
-`examples/`, `tests/`, `benches/` and `Cargo.lock` are left out to keep the copy small; the
-manifests are unchanged.
+`gpui/`, `gpui_linux/`, `gpui_windows/`, `gpui_d3d11/` and `gpui_wgpu/` are the crates.io
+releases `gpui`, `gpui_platform_linux`, `gpui_platform_windows`, `gpui_renderer_d3d11` and
+`gpui_renderer_wgpu` 0.3.0 (GPUI 2.3, published by zed-industries/gpui from `v0.3.0`, commit
+`531fd5df`), used through `[patch.crates-io]` in `gpui-rs/Cargo.toml`. The commit that adds them
+changes nothing. `examples/`, `tests/`, `benches/` and `Cargo.lock` are left out to keep the
+copy small; the manifests are unchanged.
 
 To run these crates' tests, add the folder to the workspace `members` for the run and pass
 `--features test-support`. The `gpui` tests also need upstream's `examples/` and the IBM Plex
@@ -35,13 +35,41 @@ under [Other changes](#other-changes); several of those have no `Zinc:` comment.
   tests run only on Windows.
 - GPUIX 0005 (the glyph order of right-to-left runs) is upstream since 0.3.0.
 
-## `gpui/src/text_system/line.rs`
+## `gpui/src/text_system/line.rs` & `line_layout.rs`
 
 - **Decorations (GPUIX 0008).** `paint_line` and `paint_line_background` look a
   glyph's style run up again from the start when its byte index runs backwards.
   Right-to-left glyphs come in visual order, so the forward-only lookup painted
   a coloured, underlined, struck-through or highlighted Arabic or Hebrew span
   with the previous span's style. This affects every platform.
+- **Multi-line right-to-left wrapping.** Upstream `compute_wrap_boundaries`
+  wraps shaped visual glyphs left-to-right and `paint_line` paints wrapped
+  chunks top-to-bottom. Because an RTL paragraph is shaped in visual order with
+  its logical end at `x = 0` and its logical start at `x = layout.width`, any
+  wrapped Arabic or Hebrew paragraph rendered upside-down (last line on top,
+  first line at the bottom). `is_rtl_visual_layout` detects RTL visual order by
+  comparing the mean visual x-position of the first logical half against the
+  second half (immune to RLI/PDI edge isolates and kerning offsets), wraps RTL
+  lines from the right edge leftward so the first line holds the logical start,
+  and paints wrapped RTL chunks bottom-to-top with right alignment (when default
+  `TextAlign::Left` was given). LTR and single-line text take the original path
+  unchanged. Covered by `test_wrap_boundaries_rtl_paragraph_keeps_logical_start_on_right`.
+
+## `gpui_wgpu/src/cosmic_text_system.rs`
+
+- **Right-to-left punctuation and space run grouping (`compute_run_spans`).** Upstream
+  `compute_run_spans` assigns every ASCII/primary-covered codepoint (spaces, `.`, `…`, `(`, `)`)
+  back to the primary font (`Inter`) even inside an Arabic or Hebrew fallback run (`Noto Sans
+  Arabic` / `Noto Sans Hebrew`). When `cosmic-text` shapes those split font spans, neutral
+  punctuation shifts across RTL word boundaries (`"بحث…"` or `"(واحد في كل سطر)."`). Zinc keeps
+  `Inter` as the primary font for Latin text and numbers, and groups Unicode `Common`/`Inherited`
+  non-digit graphemes between or beside RTL script letters into that RTL fallback's span
+  (using the UAX #9 paragraph direction at line edges and RTL/LTR boundaries). Runs without RTL
+  script characters take the original fast path unchanged, so English and CJK shaping are
+  unaffected. Covered by unit tests `run_spans_arabic_*`, `run_spans_hebrew_*`, and
+  `run_spans_english_sentence_with_one_arabic_word_*`. Windows (`DirectWrite`) and macOS
+  (`CoreText`) perform native paragraph-level bidi and font fallback without `compute_run_spans`
+  and were checked by code inspection only (not tested live on Windows or macOS).
 
 ## `gpui_linux/src/linux/wayland/scroll.rs` & `client.rs`
 
