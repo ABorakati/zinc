@@ -917,9 +917,25 @@ fn old_client_json_config_path(client: McpClient) -> Option<PathBuf> {
         .map(|h| h.join(".gemini").join("antigravity").join("mcp_config.json"))
 }
 
-/// What the switch for other AI apps leaves open while it is off. The Word add-in is Windows only.
-fn word_note(allowed: bool, windows: bool) -> Option<String> {
-    (windows && !allowed).then(|| tr(MsgId::SettingsMcpWordAddinNote).to_string())
+/// The Word add-in on this computer.
+#[derive(Clone, Copy)]
+pub(crate) struct WordAddin {
+    /// Also true while that is not known yet. Always false where there is no such add-in.
+    pub installed: bool,
+    /// Whether its AI tools ask the switch for other AI apps, if known.
+    pub follows_switch: Option<bool>,
+}
+
+/// What the switch for other AI apps means for the Word add-in while it is off.
+fn word_note(allowed: bool, word: WordAddin) -> Option<MsgId> {
+    if allowed || !word.installed {
+        return None;
+    }
+    Some(match word.follows_switch {
+        Some(true) => MsgId::SettingsMcpWordAddinFollows,
+        Some(false) => MsgId::SettingsMcpWordAddinOlder,
+        None => MsgId::SettingsMcpWordAddinUnknown,
+    })
 }
 
 /// Does the setup of an AI app on this computer name Zinc? Only asked at the first start, to keep a
@@ -1415,6 +1431,7 @@ fn render_endpoint_row(
 /// clicks an Add or Remove button.
 pub(crate) fn render_mcp_row(
     allowed: bool,
+    word: WordAddin,
     selected_client: McpClient,
     state: &Entity<AppState>,
     meta: &'static SettingMeta,
@@ -1439,7 +1456,7 @@ pub(crate) fn render_mcp_row(
     let show_setup = allowed || cfg!(target_arch = "wasm32");
     let description = [
         crate::sections::localized_setting_description(meta).map(|s| s.to_string()),
-        word_note(show_setup, cfg!(target_os = "windows")),
+        word_note(show_setup, word).map(|id| tr(id).to_string()),
     ]
     .into_iter()
     .flatten()
@@ -2269,10 +2286,16 @@ mod tests {
     }
 
     #[test]
-    fn the_switch_for_other_ai_apps_names_word_only_on_windows_and_only_when_off() {
-        assert!(word_note(false, true).is_some_and(|note| note.contains("Word add-in")));
-        for (allowed, windows) in [(true, true), (true, false), (false, false)] {
-            assert_eq!(word_note(allowed, windows), None);
+    fn an_older_word_add_in_is_never_said_to_follow_the_switch_for_other_ai_apps() {
+        let note = |allowed, installed, follows_switch| {
+            word_note(allowed, WordAddin { installed, follows_switch })
+        };
+        assert_eq!(note(false, true, Some(false)), Some(MsgId::SettingsMcpWordAddinOlder));
+        assert_eq!(note(false, true, None), Some(MsgId::SettingsMcpWordAddinUnknown));
+        assert_eq!(note(false, true, Some(true)), Some(MsgId::SettingsMcpWordAddinFollows));
+        for follows in [None, Some(false), Some(true)] {
+            assert_eq!(note(true, true, follows), None, "nothing to say while it is on");
+            assert_eq!(note(false, false, follows), None, "no add-in");
         }
     }
 

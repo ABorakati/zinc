@@ -1144,7 +1144,7 @@ fn remove_manifests(
 }
 
 #[cfg(target_os = "windows")]
-fn run_hidden(program: &str, args: &[&str]) -> (i32, String) {
+pub(crate) fn run_hidden(program: &str, args: &[&str]) -> (i32, String) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -2325,6 +2325,8 @@ fn run_chrome_action_direct(
 }
 } // mod native_impl
 
+#[cfg(target_os = "windows")]
+pub(crate) use native_impl::run_hidden;
 #[cfg(not(target_arch = "wasm32"))]
 pub use native_impl::{
     default_integrations_repo, handle_integrations_api, install_browser_connector,
