@@ -31,7 +31,6 @@ use crate::top_bar::topbar_tooltip;
 
 const TAG_LIMIT: usize = 500;
 
-/// The right-click menu of a saved search.
 /// The menu of the Group Libraries heading, and of one group.
 fn groups_menu(st: &AppState, library_id: Option<i64>) -> Vec<PopupMenuItem> {
     let group = st.libraries.iter().find(|lib| Some(lib.id) == library_id && lib.group_id.is_some());
@@ -55,6 +54,7 @@ fn groups_menu(st: &AppState, library_id: Option<i64>) -> Vec<PopupMenuItem> {
     hide.into_iter().chain([show_hidden]).collect()
 }
 
+/// The right-click menu of a saved search.
 fn saved_search_menu(k: String, nm: String) -> Vec<PopupMenuItem> {
     let mut menu = vec![
         PopupMenuItem::Action {
@@ -2282,12 +2282,11 @@ impl SidebarView {
                     (theme.muted_foreground, with_alpha(theme.foreground, 0.9))
                 };
                 let lib_id = lib.id;
-                let row_group = SharedString::from(format!("group-lib-{lib_id}"));
                 let group_ids_for_click = Rc::clone(&group_ids);
 
                 let mut row = div()
                     .id(("group-lib", idx))
-                    .group(row_group.clone())
+                    .debug_selector(move || format!("group-lib-{lib_id}"))
                     .flex()
                     .min_h(px(28.))
                     .mb(px(1.))
@@ -2376,8 +2375,7 @@ impl SidebarView {
                 if !lib.editable {
                     row = row.child(icon("lock", 12., theme.muted_foreground));
                 }
-                if lib.group_id.is_some() {
-                    let (eye, tip) = if hidden { ("eye-off", "Show group") } else { ("eye", "Hide group") };
+                if hidden {
                     let accent = theme.accent;
                     let button = div()
                         .id(("group-lib-eye", idx))
@@ -2388,14 +2386,14 @@ impl SidebarView {
                         .justify_center()
                         .rounded(px(theme.radius_md))
                         .hover(move |s| s.bg(accent))
-                        .tooltip(topbar_tooltip(tip))
+                        .tooltip(topbar_tooltip("Show group"))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.state.update(cx, |st, cx| st.toggle_group_hidden(lib_id, cx));
                         }))
-                        .child(icon(eye, 13., theme.muted_foreground));
+                        .child(icon("eye-off", 13., theme.muted_foreground));
                     // The row would open the group otherwise.
                     let button = div().flex_none().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(button);
-                    row = row.child(button.when(!hidden, |d| d.opacity(0.).group_hover(row_group, |s| s.opacity(1.))));
+                    row = row.child(button);
                 }
 
                 sec = sec.child(row);

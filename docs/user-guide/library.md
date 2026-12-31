@@ -244,7 +244,7 @@ The first group of the sidebar, **Library**, holds fixed views:
 
 If you belong to Zotero groups and [sync with zotero.org](sync.md#group-libraries), a **Group Libraries** group appears in the sidebar. By default it sits below **Library**, **Saved Searches** and **Collections**; drag its heading to move it. Each group is a row with its own collections; click it to list its items, click a collection to list only that collection. Search, tags, the item pane and every view setting work within the selected library, and new items (Add by identifier, from a file, from a link, new item or note) are added to the library you are looking at.
 
-To hide a group that you do not need, point at it and click the eye, or right-click it and choose **Hide Group**. It still syncs. To see the hidden groups again, right-click the heading **Group Libraries** and choose **Show Hidden Groups**. They are grey; click the eye of a group to stop hiding it.
+To hide a group that you do not need, right-click it and choose **Hide Group**. It still syncs. To see the hidden groups again, right-click the heading **Group Libraries** and choose **Show Hidden Groups**. They are grey, with a crossed-out eye; click the eye to stop hiding the group.
 
 Groups where you cannot edit are read-only. Edit actions are hidden or disabled, and fields are locked in the item pane. Anything that still reaches the library, such as a keyboard shortcut, is refused with "is a read-only library".
 

@@ -9,7 +9,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ### Added
 
 - **Give a file a title (#120, @alberti42):** right-click a file and choose **Edit Title…**. The file keeps its name. When you rename a file, a title that was only its old name now changes with it, as in Zotero.
-- **Hide groups you do not need (#126, @alberti42):** point at a group in the sidebar and click the eye. Right-click **Group Libraries** and choose **Show Hidden Groups** to see them again. Hidden groups still sync.
+- **Hide groups you do not need (#126, @alberti42):** right-click a group in the sidebar and choose **Hide Group**. Right-click **Group Libraries** and choose **Show Hidden Groups** to see them again. Hidden groups still sync.
 
 ### Changed
 

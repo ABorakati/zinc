@@ -80,15 +80,27 @@ fn a_group_can_be_hidden_and_shown_again(cx: &mut TestAppContext) {
     cx.simulate_resize(size(px(260.), px(900.)));
     state.update(cx, |st, cx| st.switch_library(2, LibraryView::MyLibrary, cx));
     redraw(cx);
-    let eye = "group-lib-eye-2";
+    let (group, eye) = ("group-lib-2", "group-lib-eye-2");
     let click_eye = |cx: &mut VisualTestContext| {
         let place = cx.debug_bounds(eye).unwrap().center();
         cx.simulate_click(place, Modifiers::default());
         redraw(cx);
     };
+    let hide = |cx: &mut VisualTestContext| {
+        state.update(cx, |st, cx| st.run_menu_action(MenuAction::ToggleGroupHidden(2), cx));
+        redraw(cx);
+    };
 
-    click_eye(cx);
-    assert!(cx.debug_bounds(eye).is_none(), "the group is not in the list");
+    // Nothing appears under the pointer. The menu of the group hides it.
+    let row = cx.debug_bounds(group).expect("the group").center();
+    cx.simulate_mouse_move(row, None, Modifiers::default());
+    redraw(cx);
+    assert!(cx.debug_bounds(eye).is_none(), "only a hidden group has an eye");
+    cx.simulate_mouse_down(row, MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(row, MouseButton::Right, Modifiers::default());
+    assert!(cx.read(|cx| state.read(cx).open_menu.is_some()));
+    hide(cx);
+    assert!(cx.debug_bounds(group).is_none(), "the group is not in the list");
     assert_eq!(cx.read(|cx| state.read(cx).library_id), 1, "the open group is hidden, so My Library opens");
     assert_eq!(drawn(cx), [Library, SavedSearches, Collections, GroupLibraries], "the heading has the menu");
     assert_eq!(open(&fixture).hidden_groups, [99], "the next start hides it too");
@@ -99,7 +111,7 @@ fn a_group_can_be_hidden_and_shown_again(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds(eye).is_some());
     state.update(cx, |st, cx| st.switch_library(1, LibraryView::MyLibrary, cx));
     redraw(cx);
-    assert!(cx.debug_bounds(eye).is_none());
+    assert!(cx.debug_bounds(group).is_none());
 
     // The menu of the heading.
     let heading = cx.debug_bounds("sidebar-hdr-groups").unwrap().center();
@@ -115,7 +127,7 @@ fn a_group_can_be_hidden_and_shown_again(cx: &mut TestAppContext) {
     // While hidden groups are shown, hiding the open one leaves it open.
     state.update(cx, |st, cx| st.switch_library(2, LibraryView::MyLibrary, cx));
     redraw(cx);
-    click_eye(cx);
+    hide(cx);
     assert_eq!(cx.read(|cx| state.read(cx).library_id), 2);
     click_eye(cx);
 
