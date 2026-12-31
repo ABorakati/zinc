@@ -34,7 +34,7 @@ claude mcp add --transport http zinc-http --scope user http://127.0.0.1:23120/mc
 claude mcp add zinc --scope user -- <path-to>/zinc-gpui --mcp-stdio
 ```
 
-Replace `<path-to>/zinc-gpui` with the full path to the Zinc program (`zinc-gpui.exe` on Windows, or your `.AppImage` file on Linux). Zinc starts without a window, answers the assistant, and quits when the assistant does. It opens the library Zinc normally opens; to use another one, add its path after `--mcp-stdio`, for example `--mcp-stdio <path-to>/library.sqlite` (**Settings > Files and folders > Library location** shows where yours is). Both HTTP and stdio expose your enabled plugin tools when you have turned them on under **Settings > Plugins**. Register only one of the two under a given name.
+Replace `<path-to>/zinc-gpui` with the full path to the Zinc program (`zinc-gpui.exe` on Windows, or your `.AppImage` file on Linux). Zinc starts without a window, answers the assistant, and quits when the assistant does. It opens the library Zinc normally opens; to use another one, add its path after `--mcp-stdio`, for example `--mcp-stdio <path-to>/library.sqlite` (**Settings > Files and folders > Library location** shows where yours is). Register only one of the two under a given name.
 
 The HTTP endpoint is stateless (JSON responses, POST only; a GET answers 405). It accepts only loopback `Host` headers, rejects any request with a browser `Origin` that is not its own, and requires your per-user access token in `Authorization: Bearer <token>` (or `X-Zinc-Token`). Zinc generates this token automatically in its settings folder (`api-token`, readable only by your user account); **Settings > Integrations / MCP** shows the ready-to-use HTTP setup with the token. Non-browser clients send no `Origin` and are fine once they include the token.
 
@@ -103,14 +103,7 @@ Item keys are 8-character strings. Results are paged with `limit` and `offset`. 
 
 ### Tools from plugins
 
-A plugin can offer its own tools to the same MCP server. They show up next to the library tools, named `<plugin>__<tool>` (for example `mcp-tools__count_tagged`), and every description starts with the plugin's name in square brackets, so you can tell where a tool comes from.
-
-- **Off by default.** Go to Settings > Plugins. A plugin that asks to offer tools has a row "Offer <plugin>'s tools to AI agents". Turn it on for the plugins you trust. An agent that is connected can then do whatever the plugin is allowed to do (a plugin with the permission to change your library can change it).
-- **Only while the plugin runs.** A plugin that is stopped, disabled or has failed offers nothing. Turning the switch off removes the tools at the next request.
-- **HTTP and stdio.** Plugin tools are available over both the HTTP server (`http://127.0.0.1:23120/mcp`, while Zinc is running) and stdio (`zinc-gpui --mcp-stdio`, even while Zinc is closed). Over stdio, Zinc loads your enabled plugins that have **Offer tools to AI agents** turned on when the assistant starts a session.
-- **Fresh lists.** The server is stateless, so it cannot push `notifications/tools/list_changed`. Clients get the current list each time they ask. If your client caches the list, reconnect or restart it after you change a switch.
-- **Errors.** If a plugin fails, times out, or the agent sends arguments that do not match the tool's schema, the agent receives a tool error with the reason. Zinc checks the arguments before the plugin runs.
-- Tools marked read-only or non-destructive by the plugin are passed to the agent as hints; your agent's own confirmation prompts follow them.
+A plugin can bring tools for AI agents, but Zinc does not offer them yet. It needs your consent for each plugin first, and Settings has no switch for that so far. Until then, agents and [AI Chat](ai-chat.md) get only the tools listed above, whatever plugins you install.
 
 ### Worked examples
 

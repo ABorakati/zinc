@@ -23,6 +23,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 - **Folded sections stay folded (#124, @alberti42):** **Saved Searches** and **Group Libraries** in the sidebar were open again after each start. Zinc now remembers them. A link and a new saved search open the section they belong to.
 - **An emptied field stays empty (#127, @alberti42):** if you deleted the text of a field in the item pane, such as the date, and then clicked elsewhere, the old text came back. Now Zinc saves the empty field, as it already did with `Enter`. A title keeps its text.
+- **AI Chat uses only Zinc's own tools:** tools that plugins bring stay out of AI Chat until you can allow them for each plugin. The user guide no longer mentions a setting for this that does not exist yet.
 
 ## [0.9.7] - 2026-12-30
 

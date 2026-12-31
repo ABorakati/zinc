@@ -2,7 +2,7 @@
 
 Type `zinc` in a terminal or a script to search and change your Zinc library. It is for you and for AI assistants that can run commands, such as Claude Code or Codex: some people prefer this to connecting the assistant through [MCP](mcp.md). It works whether Zinc is open or closed. To use it with an assistant, add the command or the [AI assistant skill](#ai-assistant-skill) below, then ask the assistant to work with your Zinc library.
 
-It is not a separate app. It has no window, and it passes each command to Zinc, which does the work. The commands are the same tools that AI assistants get ([MCP for AI agents](mcp.md)), including those added by your [plugins](plugins.md).
+It is not a separate app. It has no window, and it passes each command to Zinc, which does the work. The commands are the same tools that AI assistants get ([MCP for AI agents](mcp.md)).
 
 Commands such as `add-items`, `update-item` and `trash-item` change your library at once, without asking. Try them on a copy first if you are writing a script (see [Another library](#another-library)).
 

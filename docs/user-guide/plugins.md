@@ -1,6 +1,6 @@
 # Plugins
 
-Plugins add features to Zinc: menu commands, item list columns, item pane sections, settings panes, reader buttons, and tools for AI agents. Zinc plugins are not Zotero XPI plugins. They are WebAssembly components targeting the `zinc:plugin@0.1.0` interface, hosted directly inside Zinc's embedded **Wasmtime** runtime with only the permissions you grant them. An existing in-app Zotero XPI plugin has to be ported first (see [Writing a Zinc plugin](../developer-guide/wasm-plugins/writing-a-plugin.md) and the [agent skills for plugin authors](../developer-guide/wasm-plugins/agent-skills.md)).
+Plugins add features to Zinc: menu commands, item list columns, item pane sections, settings panes, and reader buttons. Zinc plugins are not Zotero XPI plugins. They are WebAssembly components targeting the `zinc:plugin@0.1.0` interface, hosted directly inside Zinc's embedded **Wasmtime** runtime with only the permissions you grant them. An existing in-app Zotero XPI plugin has to be ported first (see [Writing a Zinc plugin](../developer-guide/wasm-plugins/writing-a-plugin.md) and the [agent skills for plugin authors](../developer-guide/wasm-plugins/agent-skills.md)).
 
 > **Looking for external Zotero plugins and tools?** Browser extensions (the official Zotero Connector), word-processor plugins (the official LibreOffice Zotero plugin and WordCraft), Better BibTeX clients, and Zotero 10 Local API tools (Obsidian, `pyzotero`, Raycast) work with Zinc unchanged over Zotero's standard local ports (`23119` and `23116`). See [Existing Zotero plugins & tools](zotero-plugins.md).
 
@@ -45,19 +45,14 @@ A plugin can only perform actions its granted permissions allow. Registering men
 | `library.files.read` | Medium | Read attachment files. |
 | `library.files.write` | High | Rename attachment files, and change a title that is only the name of the file (files Zinc leaves alone, such as those in Zotero's own folder, keep their names). |
 | `reader.ui` | Low | Add buttons and menu entries to the PDF reader. |
-| `mcp.expose` | Medium | Offer tools to AI agents (see below). |
+| `mcp.expose` | Medium | Offer tools to AI agents (not in use yet, see below). |
 | web addresses | Shown by name | Connect to the listed hosts, and only those. |
 
 Every host call from a WebAssembly component is checked by the embedded Wasmtime runtime (`zn-wasm-runtime`). If a plugin crashes or traps, it is isolated inside its Wasmtime store and cannot corrupt the library or bring down Zinc.
 
 ## Tools for AI agents
 
-A plugin can offer tools to AI agents through Zinc's [MCP server](mcp.md#tools-from-plugins) (for example, a tool that tags or summarises selected items) when:
-
-- The plugin declares and has been granted the `mcp.expose` permission, and
-- You enable offering that plugin's tools to AI agents.
-
-With MCP exposure enabled, an agent connected to Zinc's loopback `/mcp` endpoint can invoke the plugin's tools within the plugin's granted permissions. Turn it on only for plugins you trust; disabling or uninstalling the plugin removes its tools immediately.
+A plugin can bring tools for AI agents and ask for the `mcp.expose` permission. Zinc does not offer these tools yet: that needs a switch for each plugin, which Settings does not have so far. The permission alone gives agents and [AI Chat](ai-chat.md) nothing. See [Tools from plugins](mcp.md#tools-from-plugins).
 
 ## Plugins that open more file types
 

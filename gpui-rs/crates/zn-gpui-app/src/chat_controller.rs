@@ -5132,7 +5132,7 @@ mod tests {
 
         let allowed = call(1);
         let question = wait_for_question(&mut ctrl);
-        assert_eq!(question.title, "Add papers");
+        assert_eq!(question.title, "Add items");
         assert!(
             tools.calls.lock().unwrap().is_empty(),
             "ran before the answer"
