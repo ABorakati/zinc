@@ -30,7 +30,7 @@ In the **List** (Cards) view, every card uses the **Folio Split** layout:
   - **Wide** (720–879 px): right rail with the primary action (**Open PDF** / **Find PDF**) labelled.
   - **Spacious** (≥880 px): right rail with every enabled action button labelled.
 - **Always-visible controls & tabular years**: enabled buttons and marks stay visible at rest (no hover-only surprises), and publication years use aligned tabular figures so columns of dates line up cleanly down the list.
-- **Card thumbnails & frameless website icons**: on the right of each card, Zinc shows a lazy-loaded **PDF page-1 thumbnail** when the item has a PDF (click the thumbnail to open the PDF directly), or a **frameless website/publisher favicon** when the item has a web URL (click it to open the webpage). Thumbnails and favicons are pre-warmed in the background when items are added — including browser tab favicons forwarded automatically when you save a page with the Zinc Web extension.
+- **Card thumbnails & frameless website icons**: on the right of each card, Zinc shows a lazy-loaded **PDF page-1 thumbnail** when the item has a PDF (double-click it, or the card, to open the PDF), or a **frameless website/publisher favicon** when the item has a web URL (double-click it to open the webpage). Thumbnails and favicons are pre-warmed in the background when items are added — including browser tab favicons forwarded automatically when you save a page with the Zinc Web extension.
 
 **Customising cards.** In the List view, click **Customise** at the right of the sort bar (or choose **Tools > Customize Cards…**). The **Customise Cards** dialog (and matching options in **Settings > Layout**) lets you choose:
 

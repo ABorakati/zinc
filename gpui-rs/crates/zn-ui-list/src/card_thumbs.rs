@@ -147,7 +147,6 @@ const FALLBACK_ACCENTS: [u32; 10] = [
 pub(crate) enum CardTile {
     Pdf {
         att_key: String,
-        title: String,
     },
     Site {
         url: String,
@@ -184,15 +183,6 @@ pub(crate) fn resolve_card_tile(
         monogram,
         accent_rgb,
     })
-}
-
-fn card_tile_title(item: &ItemSummary) -> String {
-    let trimmed = item.title.trim();
-    if trimmed.is_empty() {
-        "(untitled)".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
 }
 
 fn is_pdf_content_type(ct: &str) -> bool {
@@ -257,7 +247,6 @@ pub(crate) fn pdf_attachment_key(item: &ItemSummary) -> Option<&str> {
 fn resolve_pdf_tile(item: &ItemSummary) -> Option<CardTile> {
     pdf_attachment_key(item).map(|att_key| CardTile::Pdf {
         att_key: att_key.to_owned(),
-        title: card_tile_title(item),
     })
 }
 
@@ -3236,30 +3225,20 @@ fn fetch_cold_favicon_network(host: &str) -> Option<(Arc<RenderImage>, Vec<u8>)>
 }
 
 /// Render a Folio Split card thumbnail tile (PDF page preview or publisher/site plate).
-#[allow(
-    clippy::too_many_arguments,
-    reason = "tile renderer takes tile metadata, geometry, cached images, state, and theme"
-)]
 pub(crate) fn render_card_tile(
     tile: &CardTile,
     row_idx: usize,
-    item_key: &str,
     tile_w: f32,
     tile_h: f32,
     pdf_image: Option<Arc<RenderImage>>,
     site_favicon: Option<Arc<RenderImage>>,
-    state: &Entity<AppState>,
     theme: &ThemeTokens,
 ) -> AnyElement {
     let hover_border = theme.primary;
 
     match tile {
-        CardTile::Pdf { att_key, title } => {
-            let state_click = state.clone();
-            let att_key_click = att_key.clone();
-            let title_click = title.clone();
-            let item_key_click = item_key.to_owned();
-
+        // The card opens the PDF with a double-click, here as everywhere else on it.
+        CardTile::Pdf { .. } => {
             let has_image = pdf_image.is_some();
             let inner = match pdf_image {
                 Some(img_arc) => img(ImageSource::Render(img_arc))
@@ -3280,6 +3259,7 @@ pub(crate) fn render_card_tile(
 
             div()
                 .id(("card-tile-pdf", row_idx))
+                .debug_selector(move || format!("card-tile-pdf-{row_idx}"))
                 .flex()
                 .flex_none()
                 .flex_col()
@@ -3293,12 +3273,6 @@ pub(crate) fn render_card_tile(
                 .border_color(with_alpha(theme.foreground, 0.16))
                 .shadow(theme.sm_shadow())
                 .hover(move |s| s.border_color(hover_border))
-                .on_click(move |_: &ClickEvent, _window: &mut Window, cx: &mut App| {
-                    cx.stop_propagation();
-                    state_click.update(cx, |st, cx| {
-                        st.open_attachment(&att_key_click, &title_click, &item_key_click, cx);
-                    });
-                })
                 .child(inner)
                 .into_any_element()
         }
@@ -3357,6 +3331,7 @@ pub(crate) fn render_card_tile(
 
             div()
                 .id(("card-tile-site", row_idx))
+                .debug_selector(move || format!("card-tile-site-{row_idx}"))
                 .flex()
                 .flex_none()
                 .flex_col()
@@ -3365,9 +3340,12 @@ pub(crate) fn render_card_tile(
                 .w(px(tile_w))
                 .h(px(tile_h))
                 .cursor_pointer()
-                .on_click(move |_: &ClickEvent, _window: &mut Window, cx: &mut App| {
-                    cx.stop_propagation();
-                    cx.open_url(&url_click);
+                // One click selects the card, as on the preview of a PDF.
+                .on_click(move |ev: &ClickEvent, _window: &mut Window, cx: &mut App| {
+                    if ev.click_count() >= 2 {
+                        cx.stop_propagation();
+                        cx.open_url(&url_click);
+                    }
                 })
                 .child(badge)
                 .into_any_element()
@@ -3544,7 +3522,6 @@ mod tests {
             resolve_card_tile(&pdf_item, CardTileMode::PdfOnly, Some("https://nature.com")),
             Some(CardTile::Pdf {
                 att_key: "ATT_PDF".to_owned(),
-                title: "Liver Outcomes".to_owned(),
             })
         );
 
@@ -3586,7 +3563,6 @@ mod tests {
             ),
             Some(CardTile::Pdf {
                 att_key: "ATT_PDF".to_owned(),
-                title: "Both PDF And URL".to_owned(),
             })
         );
     }
@@ -3747,7 +3723,6 @@ mod tests {
             resolve_card_tile(&stored, CardTileMode::PdfOnly, None),
             Some(CardTile::Pdf {
                 att_key: "ITEM1".to_owned(),
-                title: "local.PDF".to_owned(),
             })
         );
     }

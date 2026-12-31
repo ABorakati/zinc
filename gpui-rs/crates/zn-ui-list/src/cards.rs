@@ -22,7 +22,7 @@ use zn_ui_theme::{
 };
 
 use crate::a11y::{row_name, RowClick};
-use crate::card_thumbs::{render_card_tile, resolve_card_tile, CardTile};
+use crate::card_thumbs::{pdf_attachment_key, render_card_tile, resolve_card_tile, CardTile};
 use crate::drag::{build_row_drag_payload, DragGhostView, MultiDragArm};
 use crate::groups::{
     authors_text, child_label, child_look, compute_groups, extra_attachments, field_str,
@@ -2351,12 +2351,10 @@ fn render_card_item_row(
         render_card_tile(
             &tile,
             row_idx,
-            &item.key,
             m.tile_w,
             m.tile_h,
             pdf_image,
             site_favicon,
-            &this.state,
             theme,
         )
     });
@@ -2966,7 +2964,8 @@ fn render_card_row(
                         .get(index)
                         .filter(|it| it.key == key_click)
                         .or_else(|| st.items.iter().find(|it| it.key == key_click))
-                        .and_then(|it| st.main_file_to_open(it));
+                        // A PDF that belongs to no paper is an item of its own.
+                        .and_then(|it| st.main_file_to_open(it).or_else(|| pdf_attachment_key(it).map(str::to_owned)));
                     if let Some(pa_key) = pa_key {
                         st.open_attachment(&pa_key, &title_dbl, &key_click, cx);
                     } else if let Some(url) = &webpage {
