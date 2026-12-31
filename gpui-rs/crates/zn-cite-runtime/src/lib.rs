@@ -262,6 +262,8 @@ pub struct CiteRuntime {
     /// Zotero's "Include URLs of paper articles in references" (off by default): keeps `URL` and
     /// `accessed` on journal, magazine and newspaper articles that have pages.
     include_paper_urls: std::sync::atomic::AtomicBool,
+    /// The Quick Copy style, for plugins that ask for no style of their own.
+    quick_copy_style: std::sync::Mutex<String>,
     styles: StyleRegistry,
     /// Open document citation sessions (`cite_session`).
     sessions: cite_session::SessionRegistry,
@@ -560,6 +562,7 @@ impl CiteRuntime {
                     CiteRuntimeEngine::CiteprocRs,
                 )),
                 include_paper_urls: std::sync::atomic::AtomicBool::new(false),
+                quick_copy_style: std::sync::Mutex::new("apa".to_owned()),
                 styles,
                 sessions: Default::default(),
                 citeproc_path: RwLock::new(citeproc_path),
@@ -577,6 +580,7 @@ impl CiteRuntime {
                     CiteRuntimeEngine::CiteprocRs,
                 )),
                 include_paper_urls: std::sync::atomic::AtomicBool::new(false),
+                quick_copy_style: std::sync::Mutex::new("apa".to_owned()),
                 styles,
                 sessions: Default::default(),
             }
@@ -615,6 +619,16 @@ impl CiteRuntime {
     pub fn set_include_paper_urls(&self, include: bool) {
         self.include_paper_urls
             .store(include, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The app's Quick Copy style. APA until the app sets it.
+    pub fn quick_copy_style(&self) -> String {
+        self.quick_copy_style.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Follow the app's Quick Copy style setting.
+    pub fn set_quick_copy_style(&self, style: &str) {
+        style.clone_into(&mut self.quick_copy_style.lock().unwrap_or_else(|e| e.into_inner()));
     }
 
     /// Converts library items to CSL-JSON for formatting, with this runtime's URL setting.

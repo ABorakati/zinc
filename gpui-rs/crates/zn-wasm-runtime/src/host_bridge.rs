@@ -199,8 +199,6 @@ pub struct PluginHostContext {
     cookie_jars: Arc<Mutex<BTreeMap<(String, String), Vec<StoredCookie>>>>,
     /// Active streamed `body-reader` resources and cancellable request flags.
     streams: Arc<Mutex<StreamRegistry>>,
-    /// Default Quick Copy citation style id when `cite.format` leaves `style` empty.
-    pub default_cite_style: Arc<Mutex<String>>,
     /// How many plugins have the library open to change it (low 32 bits) and how many changes they finished
     /// (high 32 bits), so that the app can tell these changes from those of another program.
     pub library_writes: Arc<AtomicU64>,
@@ -250,7 +248,6 @@ impl PluginHostContext {
             clipboard_writes: Arc::new(Mutex::new(HashMap::new())),
             cookie_jars: Arc::new(Mutex::new(BTreeMap::new())),
             streams: Arc::new(Mutex::new(StreamRegistry::default())),
-            default_cite_style: Arc::new(Mutex::new("apa".to_owned())),
             library_writes: Arc::default(),
         }
     }
@@ -1982,8 +1979,59 @@ fn handle_cite(
             require_any_cap(meta.grants, &["library.cite", "cite.format"])?;
             cite_format(ctx, arg(args, 0))
         }
+        "quick-copy" => {
+            require_any_cap(meta.grants, &["library.cite", "cite.format"])?;
+            cite_quick_copy(ctx, args)
+        }
         other => Err(unavailable(format_args!("cite.{other}"))),
     }
+}
+
+/// The key and the data of the paper `key`. A child stands for its parent.
+fn cited_paper(db: &RusqliteBackend, key: &str) -> HostResult<Option<(String, Value)>> {
+    let found = rows(
+        db,
+        "SELECT p.key, p.data FROM items i JOIN items p ON p.key = COALESCE(i.parent_key, i.key) WHERE i.key = ?",
+        &[sql(key)],
+    )?;
+    let Some(row) = found.first() else { return Ok(None) };
+    let Some(paper) = row.get_str("key").map(str::to_owned) else { return Ok(None) };
+    let mut data: Value =
+        serde_json::from_str(row.get_str("data").unwrap_or("{}")).map_err(internal)?;
+    if let Some(obj) = data.as_object_mut() {
+        obj.insert("key".to_owned(), Value::String(paper.clone()));
+    }
+    Ok(Some((paper, data)))
+}
+
+/// The text of "Copy Reference", or of "Copy Citation" with `as-citations`.
+fn cite_quick_copy(ctx: &PluginHostContext, args: &[Value]) -> HostResult {
+    let keys = list(arg(args, 0), "items")?;
+    if keys.len() > MAX_KEYS {
+        return Err(invalid(format!("more than {MAX_KEYS} keys")));
+    }
+    let as_citations = arg(args, 1).as_bool().unwrap_or(false);
+    let items = ctx.with_db(false, |db| {
+        let mut seen = HashSet::new();
+        let mut items = Vec::new();
+        for key in keys {
+            if let Some((paper, data)) = cited_paper(db, string(key, "items")?)?
+                && seen.insert(paper)
+            {
+                items.push(data);
+            }
+        }
+        Ok(items)
+    })?;
+    let runtime = &ctx.cite_runtime;
+    let style = runtime.quick_copy_style();
+    let render = |format| -> HostResult<String> {
+        let made = runtime
+            .format_references(runtime.document_engine(), &style, &items, format, as_citations)
+            .map_err(|e| internal(format_args!("cite.quick-copy failed: {e:#}")))?;
+        Ok(if as_citations { made.citation } else { made.bibliography })
+    };
+    Ok(json!({ "html": render(CiteOutputFormat::Html)?, "text": render(CiteOutputFormat::Text)? }))
 }
 
 fn cite_format(ctx: &PluginHostContext, request: &Value) -> HostResult {
@@ -2003,11 +2051,7 @@ fn cite_format(ctx: &PluginHostContext, request: &Value) -> HostResult {
     let locale = opt_string(field(request, "locale"), "locale")?.map(str::to_owned);
     let style = match opt_string(field(request, "style"), "style")? {
         Some(s) if !s.trim().is_empty() => s.to_owned(),
-        _ => ctx
-            .default_cite_style
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_else(|_| "apa".to_owned()),
+        _ => ctx.cite_runtime.quick_copy_style(),
     };
     let bibliography = match string(field(request, "mode"), "mode")? {
         "bibliography" => true,
@@ -2026,24 +2070,10 @@ fn cite_format(ctx: &PluginHostContext, request: &Value) -> HostResult {
         let mut cluster_items = Vec::new();
         let mut seen = HashSet::new();
         for mut spec in specs {
-            // A child stands for its parent.
-            let found = rows(
-                db,
-                "SELECT p.key, p.data FROM items i JOIN items p ON p.key = COALESCE(i.parent_key, i.key) WHERE i.key = ?",
-                &[sql(&spec.id)],
-            )?;
-            let Some(row) = found.first() else {
-                continue;
-            };
-            let Some(parent_key) = row.get_str("key").map(str::to_owned) else {
+            let Some((parent_key, data)) = cited_paper(db, &spec.id)? else {
                 continue;
             };
             if seen.insert(parent_key.clone()) {
-                let mut data: Value = serde_json::from_str(row.get_str("data").unwrap_or("{}"))
-                    .map_err(internal)?;
-                if let Some(obj) = data.as_object_mut() {
-                    obj.insert("key".to_owned(), Value::String(parent_key.clone()));
-                }
                 items.push(data);
                 keys.push(parent_key.clone());
             }
@@ -3792,6 +3822,14 @@ fn download_plugin_request(
 // 9. clipboard.*
 // ============================================================================
 
+/// `pbcopy` or `pbpaste`. An app started from the Finder has no locale, and they would take the text for Mac Roman.
+#[cfg(target_os = "macos")]
+fn mac_clipboard_command(program: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    command.env("LC_ALL", "en_US.UTF-8");
+    command
+}
+
 #[cfg(not(test))]
 fn native_clipboard_read() -> Result<ClipboardContent, String> {
     #[cfg(target_os = "windows")]
@@ -3813,7 +3851,7 @@ fn native_clipboard_read() -> Result<ClipboardContent, String> {
     }
     #[cfg(target_os = "macos")]
     {
-        let out = std::process::Command::new("pbpaste")
+        let out = mac_clipboard_command("pbpaste")
             .output()
             .map_err(|e| format!("clipboard read failed: {e}"))?;
         if !out.status.success() {
@@ -3878,7 +3916,7 @@ fn native_clipboard_write(content: &ClipboardContent) -> Result<(), String> {
     }
     #[cfg(target_os = "macos")]
     {
-        let mut child = std::process::Command::new("pbcopy")
+        let mut child = mac_clipboard_command("pbcopy")
             .stdin(std::process::Stdio::piped())
             .spawn()
             .map_err(|e| format!("clipboard write failed: {e}"))?;
@@ -5228,6 +5266,68 @@ mod tests {
         assert!(text.contains("see "), "{text}");
         assert!(text.contains("for details"), "{text}");
         assert!(formatted["rtf"].as_str().is_some_and(|r| !r.is_empty()));
+    }
+
+    #[test]
+    fn quick_copy_gives_the_text_of_copy_reference() {
+        let mut host = Host::new("cite-quick-copy");
+        host.grant(&["library.write"]);
+        let data = json!({
+            "itemType": "journalArticle", "title": "Quiet rooms", "date": "2020",
+            "creators": [{ "creatorType": "author", "firstName": "Jörg", "lastName": "Müller" }],
+        });
+        host.apply(json!([
+            item("QUIET001", data),
+            item("NOTE0001", json!({ "itemType": "note", "note": "x", "parentItem": "QUIET001" })),
+        ]))
+        .unwrap();
+        let denied = host.call("cite", "quick-copy", json!([["QUIET001"], false]));
+        assert!(denied.is_err());
+
+        host.grant(&["library.cite"]);
+        host.ctx.cite_runtime.set_quick_copy_style("ieee");
+        let copy = |keys: Value, as_citations: bool| {
+            host.call("cite", "quick-copy", json!([keys, as_citations])).unwrap()
+        };
+        let reference = copy(json!(["QUIET001"]), false);
+        let text = reference["text"].as_str().unwrap();
+        assert!(text.contains("Müller") && text.contains("Quiet rooms"), "{text}");
+        assert!(!text.contains("[1]"), "{text}");
+        assert!(reference["html"].as_str().unwrap().contains("Müller"), "{reference}");
+        assert_eq!(copy(json!(["QUIET001"]), true)["text"], "[1]");
+        // A note stands for its paper, which is there once.
+        assert_eq!(copy(json!(["NOTE0001", "QUIET001", "MISSING1"]), false), reference);
+
+        // `cite.format` without a style uses the same one, and numbers the list.
+        let request = json!({
+            "items": [{ "key": "QUIET001", "suppressAuthor": false, "authorOnly": false }],
+            "mode": "bibliography", "formats": { "text": true },
+        });
+        let formatted = host.call("cite", "format", json!([request])).unwrap();
+        assert!(formatted["text"].as_str().unwrap().contains("[1]"), "{formatted}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn umlauts_reach_the_clipboard_of_a_mac_without_a_locale() {
+        use std::io::Write as _;
+        // Not the clipboard of the user.
+        let board = ["-pboard", "ruler"];
+        let mut copy = mac_clipboard_command("pbcopy")
+            .args(board)
+            .env_remove("LANG")
+            .env_remove("LC_CTYPE")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        copy.stdin.take().unwrap().write_all("Müller – α".as_bytes()).unwrap();
+        assert!(copy.wait().unwrap().success());
+        let read = std::process::Command::new("pbpaste")
+            .args(board)
+            .env("LC_ALL", "en_US.UTF-8")
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8(read.stdout).unwrap(), "Müller – α");
     }
 
     #[test]

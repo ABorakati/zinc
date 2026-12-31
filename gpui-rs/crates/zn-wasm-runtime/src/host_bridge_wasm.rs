@@ -59,7 +59,6 @@ pub struct PluginHostContext {
     pub shell_open_handler: Option<Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>>,
     pub clipboard_backend: Option<Arc<dyn PluginClipboardBackend>>,
     pub clipboard_confirm_handler: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
-    pub default_cite_style: Arc<Mutex<String>>,
 }
 
 impl std::fmt::Debug for PluginHostContext {
@@ -101,7 +100,6 @@ impl PluginHostContext {
             shell_open_handler: None,
             clipboard_backend: None,
             clipboard_confirm_handler: None,
-            default_cite_style: Arc::new(Mutex::new("apa".to_owned())),
         }
     }
 

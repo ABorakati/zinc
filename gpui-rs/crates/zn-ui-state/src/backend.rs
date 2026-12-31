@@ -1559,6 +1559,7 @@ impl AppState {
             // Word, LibreOffice, Google Docs and the browser connector format with the app's engine
             cite_runtime.set_document_engine(cite_jobs::runtime_engine(prefs.cite_engine));
             cite_runtime.set_include_paper_urls(prefs.cite_paper_article_urls);
+            cite_runtime.set_quick_copy_style(&prefs.cite_style);
             let translators = TranslatorCatalog::discover_background();
             let plugin_context = build_plugin_host_context(
                 &db_path,
@@ -6634,6 +6635,8 @@ impl AppState {
                 .set_document_engine(runtime_engine(self.cite_engine));
             self.cite_runtime
                 .set_include_paper_urls(self.cite_paper_article_urls);
+            // Plugins copy in the style chosen for copying.
+            self.cite_runtime.set_quick_copy_style(&self.cite_style);
 
             // 11. Re-warm citations when the default style changes (after the launch warm-up).
             if self.cite_rt.cite_prewarmed_style.is_some() {
