@@ -504,6 +504,7 @@
     "list.duplicates.choose_desc": "اختر عنصراً رئيسياً للاحتفاظ به وادمج المرفقات والملاحظات والوسوم في سجل واحد.",
     "list.duplicates.merge": "دمج المكررات…",
     "list.tagged": "موسوم",
+    "list.best_match": "الأكثر صلة",
     "list.clear": "مسح",
     "list.plus_more": "+{count} أخرى",
     "list.show_in_tags_pane": "إظهار في لوحة الوسوم: {tags}",

@@ -664,6 +664,7 @@ define_messages! {
     ListDupChooseDesc => { key: "list.duplicates.choose_desc", en: "Choose a master item to keep and merge attachments, notes, and tags into one record." },
     ListMergeDuplicates => { key: "list.duplicates.merge", en: "Merge duplicates…" },
     ListTagged => { key: "list.tagged", en: "Tagged" },
+    ListBestMatch => { key: "list.best_match", en: "Best match" },
     ListClear => { key: "list.clear", en: "Clear" },
     ListPlusMore => { key: "list.plus_more", en: "+{count} more", args: ["count"] },
     ListShowInTagsPane => { key: "list.show_in_tags_pane", en: "Show in Tags pane: {tags}", args: ["tags"] },

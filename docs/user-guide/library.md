@@ -111,6 +111,8 @@ The search box filters the current view with accent- and typographic-insensitive
 | Everything | Also notes and attachment full text — clicking a full-text hit opens the exact matching PDF directly to the matching page |
 | **Semantic & Hybrid** | Search by meaning (semantic search). Combines keyword search with local 256-dim vector similarity (Zotero `#6012` compatible) to find papers by meaning even with zero overlapping keywords. Enabled by default and can be turned off in **Settings > AI**. |
 
+**Full text** and **Semantic & Hybrid** show the best match first. The button on the right above the results sorts them by year, title or another field instead; choosing the same field again turns the order round. They show up to 200 and 80 papers, and the sorting applies to those.
+
 You can also type structured quick-search shorthands directly in the search box (`by:`, `author:`, `after:`, `before:`, `year:`, `tag:`, `title:`, `type:`, `venue:`, `collection:`, plus `AND`, `OR`, `NOT`, `-`, and parentheses); a syntax-highlighted strip appears below the toolbar with an **Open in Advanced Search** shortcut.
 
 ![Semantic & Hybrid Search results showing relevance bars, match badges, and highlighted snippets](../screenshots/semantic-hybrid-search-light.png)

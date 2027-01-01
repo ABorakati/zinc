@@ -697,6 +697,47 @@ fn what_changes_behind_a_search_is_shown_after_it(cx: &mut TestAppContext) {
     }
 }
 
+/// The results can be sorted like the list. The best match is first again when one asks for it.
+#[gpui::test]
+fn the_results_of_a_search_can_be_sorted(cx: &mut TestAppContext) {
+    use zn_ui_state::{MenuAction, QuickSearchMode, SortDir, SortLevel};
+    let mut r = app_rig(300, cx);
+    for mode in [QuickSearchMode::Fulltext, QuickSearchMode::Semantic] {
+        r.state.update(r.cx, |st, cx| {
+            st.set_qmode(mode, cx);
+            st.set_filter_query("calibration".into(), cx);
+        });
+        calm(&mut r);
+        let best = shown(&r);
+        for (key, dir) in [("year", SortDir::Desc), ("title", SortDir::Asc), ("creator", SortDir::Desc)] {
+            let level = SortLevel { key: key.into(), dir };
+            r.state.update(r.cx, |st, cx| {
+                st.run_menu_action(MenuAction::SortResults(Some(level.clone())), cx);
+            });
+            calm(&mut r);
+            let results = shown(&r);
+            let (rows, in_list) = r.cx.read(|cx| {
+                let st = r.state.read(cx);
+                let opts = zn_db::db::items::ListOptions {
+                    library: Some(1),
+                    sort: Some(key.into()),
+                    dir: Some(dir.as_str().into()),
+                    then: Some("title:asc".into()),
+                    ..Default::default()
+                };
+                let all = zn_db::db::items::list_item_keys(st.db(), &opts).unwrap();
+                (st.items.iter().map(|item| item.key.clone()).collect::<Vec<_>>(), all)
+            });
+            let wanted: Vec<String> = in_list.into_iter().filter(|key| best.contains(key)).collect();
+            assert_eq!(results, wanted, "{mode:?} by {key}");
+            assert_eq!(rows, results, "{mode:?} by {key}: the keyboard");
+        }
+        r.state.update(r.cx, |st, cx| st.run_menu_action(MenuAction::SortResults(None), cx));
+        calm(&mut r);
+        assert_eq!(shown(&r), best, "{mode:?}");
+    }
+}
+
 #[gpui::test]
 fn enter_opens_a_result_at_the_page_of_the_match(cx: &mut TestAppContext) {
     use zn_ui_state::QuickSearchMode;

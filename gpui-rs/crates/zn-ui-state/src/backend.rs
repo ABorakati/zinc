@@ -464,6 +464,8 @@ pub struct AppState {
     pub show_unread_dots: bool,
     pub group_by: GroupBy,
     pub sort_levels: Vec<SortLevel>,
+    /// How the results of a full-text or semantic search are sorted; `None` for the best match first.
+    pub results_sort: Option<SortLevel>,
     pub collapsed_groups: HashSet<String>,
     pub visible_columns: Vec<String>,
     pub column_widths: HashMap<String, f32>,
@@ -1792,6 +1794,7 @@ impl AppState {
             show_unread_dots: prefs.show_unread_dots,
             group_by: prefs.group_by,
             sort_levels: prefs.sort_levels,
+            results_sort: None,
             collapsed_groups: HashSet::new(),
             visible_columns,
             column_widths: col_widths,
@@ -6904,6 +6907,11 @@ impl AppState {
                 }
                 self.reload_items_async_or_sync(cx);
                 self.save_prefs_now();
+                cx.notify();
+            }
+            MenuAction::SortResults(level) => {
+                self.results_sort = level;
+                self.reload_items_async_or_sync(cx);
                 cx.notify();
             }
             MenuAction::AddSortLevel { key } => {

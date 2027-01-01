@@ -1396,6 +1396,9 @@ pub(crate) fn card_base_query_sig(st: &AppState) -> u64 {
         level.key.hash(&mut hasher);
         level.dir.as_str().hash(&mut hasher);
     }
+    if let Some(level) = &st.results_sort {
+        (&level.key, level.dir.as_str()).hash(&mut hasher);
+    }
     st.filter_query.hash(&mut hasher);
     st.qmode.label().hash(&mut hasher);
     st.tag_filter.hash(&mut hasher);

@@ -147,6 +147,7 @@ impl RowCacheKey {
 struct ListObserveSnapshot {
     rows_key: RowCacheKey,
     customise: (bool, bool),
+    results_sort: Option<zn_ui_state::SortLevel>,
     groups_len: usize,
     items_ptr: usize,
     selected_len: usize,
@@ -377,6 +378,7 @@ impl ListObserveSnapshot {
         Self {
             rows_key: RowCacheKey::from_state(st),
             customise: (st.customise_open, st.customise_more),
+            results_sort: st.results_sort.clone(),
             groups_len: st.groups.len(),
             items_ptr: st.items.as_ptr() as usize,
             selected_len: st.selected_keys.len(),

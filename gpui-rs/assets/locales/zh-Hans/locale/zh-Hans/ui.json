@@ -426,6 +426,7 @@
     "list.duplicates.choose_desc": "选择要保留的主条目，并将附件、笔记和标签合并到同一记录中。",
     "list.duplicates.merge": "合并重复条目…",
     "list.tagged": "已加标签",
+    "list.best_match": "最佳匹配",
     "list.clear": "清除",
     "list.plus_more": "+{count} 更多",
     "list.show_in_tags_pane": "在标签面板中显示：{tags}",

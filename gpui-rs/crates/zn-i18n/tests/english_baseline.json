@@ -1785,6 +1785,7 @@
     "list.child.epub_attachment": "EPUB Attachment",
     "list.child.note": "Note",
     "list.child.pdf_attachment": "PDF Attachment",
+    "list.best_match": "Best match",
     "list.child.snapshot": "Snapshot",
     "list.clear": "Clear",
     "list.clear_advanced_search": "Clear Advanced Search",

@@ -492,6 +492,24 @@ pub fn sort_level_menu(st: &AppState, index: usize, current_key: &str, removable
     out
 }
 
+/// What the results of a full-text or semantic search can be sorted by. The columns of plugins are not among them.
+/// Choosing the current one again turns the order round.
+pub fn sort_results_menu(st: &AppState) -> Vec<PopupMenuItem> {
+    let now = st.results_sort.as_ref();
+    let mut out = vec![
+        PopupMenuItem::Heading(tr(MsgId::ToolbarSortBy).into()),
+        action_item(tr(MsgId::ListBestMatch), None, None, now.is_none(), false, false, MenuAction::SortResults(None)),
+        PopupMenuItem::Separator,
+    ];
+    for (key, label) in sort_choices(st).filter(|(key, _)| !zn_ui_state::backend::is_plugin_column_id(key)) {
+        let current = now.filter(|level| level.key == key);
+        let dir = current.map_or_else(|| st.default_sort_dir(&key), |level| level.dir.flip());
+        let action = MenuAction::SortResults(Some(SortLevel { key, dir }));
+        out.push(action_item(label, None, None, current.is_some(), false, false, action));
+    }
+    out
+}
+
 pub fn add_sort_level_menu(st: &AppState, existing: &[SortLevel]) -> Vec<PopupMenuItem> {
     let mut out = vec![PopupMenuItem::Heading(tr(MsgId::ListThenSortBy).into())];
     for (key, label) in sort_choices(st) {

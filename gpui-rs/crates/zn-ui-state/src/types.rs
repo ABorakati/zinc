@@ -939,6 +939,8 @@ pub enum MenuAction {
         key: String,
         dir: SortDir,
     },
+    /// Sort the results of a full-text or semantic search; `None` for the best match first.
+    SortResults(Option<SortLevel>),
     AddSortLevel {
         key: String,
     },

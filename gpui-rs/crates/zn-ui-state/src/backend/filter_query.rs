@@ -28,8 +28,9 @@ pub(super) struct SearchScope {
     /// `None` for the whole library.
     views: Option<Vec<ListOptions>>,
     pub(super) in_trash: bool,
-    /// What the rows of the results show.
+    /// What the rows of the results show, and how they are sorted unless the best match is first.
     rows: ListOptions,
+    sorted: bool,
 }
 
 impl SearchScope {
@@ -73,9 +74,26 @@ impl SearchScope {
         found.unwrap_or_default().iter().filter_map(|row| row.get_str("key").map(str::to_owned)).collect()
     }
 
+    /// Sorts `hits` as the list would. The database does it, so that the same rules apply.
+    fn sort<H>(&self, db: &dyn SqlBackend, hits: &mut [H], key: impl Fn(&H) -> &str) {
+        let keys: Vec<&str> = hits.iter().map(&key).collect();
+        let filter = zn_db::db::items::ExtraFilter {
+            sql: "i.key IN (SELECT value FROM json_each(?))".to_owned(),
+            params: vec![zn_base::traits::SqlValue::Text(serde_json::to_string(&keys).unwrap_or_default())],
+            include_trash: false,
+        };
+        let opts = ListOptions { extra_filter: Some(filter), trash: self.in_trash, ..self.rows.clone() };
+        let order = list_item_keys(db, &opts).unwrap_or_default();
+        let places: HashMap<&str, usize> = order.iter().enumerate().map(|(at, key)| (key.as_str(), at)).collect();
+        hits.sort_by_key(|hit| places.get(key(hit)).copied().unwrap_or(usize::MAX));
+    }
+
     /// The rows of the list for `hits`, in the same order. Hits without a row are dropped, so that both have the same
     /// length.
     pub(super) fn rows_of<H>(&self, db: &dyn SqlBackend, hits: &mut Vec<H>, key: impl Fn(&H) -> &str) -> Vec<ItemSummary> {
+        if self.sorted {
+            self.sort(db, hits, &key);
+        }
         let keys: Vec<&str> = hits.iter().map(&key).collect();
         let read = list_items_with_keys(db, &keys, &self.rows).unwrap_or_default();
         let keys: Vec<String> = keys.into_iter().map(str::to_owned).collect();
@@ -388,6 +406,9 @@ impl AppState {
         let rows = ListOptions {
             tags: None,
             extra_filter: None,
+            sort: self.results_sort.as_ref().map(|level| level.key.clone()),
+            dir: self.results_sort.as_ref().map(|level| level.dir.as_str().to_owned()),
+            then: Some("title:asc".to_owned()),
             ..options(&LibraryView::MyLibrary)
         };
         let in_trash = self.view == LibraryView::Trash && self.selected_views.len() < 2;
@@ -397,7 +418,7 @@ impl AppState {
         } else {
             (filtered || self.view != LibraryView::MyLibrary).then(|| vec![options(&self.view)])
         };
-        SearchScope { library_id: self.library_id, views, in_trash, rows }
+        SearchScope { library_id: self.library_id, views, in_trash, rows, sorted: self.results_sort.is_some() }
     }
 
     /// The query for what the list should show now (view, tags, search text, sort, grouping).

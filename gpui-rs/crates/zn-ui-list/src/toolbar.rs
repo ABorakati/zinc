@@ -2904,6 +2904,47 @@ pub fn render_search_filter_bar(
         );
     }
 
+    if this.state.read(cx).ranked_results_shown() {
+        let state = this.state.clone();
+        let st = state.read(cx);
+        let label = match &st.results_sort {
+            None => tr(MsgId::ListBestMatch),
+            Some(level) => format!("{} {}", st.sort_key_label(&level.key), st.sort_dir_label(level)).into(),
+        };
+        row = row.child(div().flex_1()).child(
+            div()
+                .id("sort-results")
+                .debug_selector(|| "sort-results".into())
+                .flex()
+                .flex_none()
+                .h(px(chip_h))
+                .items_center()
+                .gap(px(4.))
+                .rounded_full()
+                .px(px(7.))
+                .cursor_pointer()
+                .text_color(theme.muted_foreground)
+                .hover(move |s| s.bg(clear_hover_bg).text_color(clear_hover_fg))
+                .on_click({
+                    let state = state.clone();
+                    move |ev: &ClickEvent, _: &mut Window, cx: &mut App| {
+                        state.update(cx, |st, cx| {
+                            let items = crate::menus::sort_results_menu(st);
+                            st.open_popup_menu(ev.position(), 208., items, cx);
+                        });
+                    }
+                })
+                .child(icon("arrow-down-up", 12., theme.muted_foreground))
+                .child(
+                    div()
+                        .text_size(px(chip_font))
+                        .font_weight(FontWeight::MEDIUM)
+                        .whitespace_nowrap()
+                        .child(label),
+                ),
+        );
+    }
+
     sections.push(row.into_any_element());
     if has_structured {
         sections.push(render_structured_query_bar(&this.state, &quick_query, theme));
