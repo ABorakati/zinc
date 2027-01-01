@@ -295,20 +295,9 @@ impl Copier<'_> {
     }
 
     pub(super) fn update_existing(&mut self, source: &Source, copies: &[String], update: &Update) -> CoreResult<()> {
-        let mut added = Vec::new();
-        match self.update_pieces(source, copies, update, &mut added) {
-            Ok(changed) => {
-                self.report.updated += usize::from(changed);
-                Ok(())
-            }
-            Err(error) => {
-                for key in &added {
-                    self.erase(key)?;
-                }
-                self.report.files.retain(|file| !added.contains(file));
-                Err(error)
-            }
-        }
+        let changed = self.all_or_nothing(|copier| copier.update_pieces(source, copies, update))?;
+        self.report.updated += usize::from(changed);
+        Ok(())
     }
 
     fn update_pieces(
@@ -316,13 +305,12 @@ impl Copier<'_> {
         source: &Source,
         copies: &[String],
         update: &Update,
-        added: &mut Vec<String>,
     ) -> CoreResult<bool> {
         let (pieces, there) = self.pieces(source, copies)?;
         let parent = (!is_piece(source)).then(|| copies[0].as_str());
         let files_left_out = self.report.files_missing + self.report.files_not_allowed;
-        // Files and notes of the copy that stay, those that another one replaces, and the new links.
-        let (mut stay, mut replaced, mut links, mut same) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        // Files and notes of the copy that stay, those that another one replaces, and the new ones.
+        let (mut stay, mut replaced, mut added, mut same) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for piece in &pieces {
             let found = self.find(piece, &there)?;
             let old = match found {
@@ -347,7 +335,6 @@ impl Copier<'_> {
             }
             let Some(new) = self.copy_one(piece, parent)? else { continue };
             added.push(new.clone());
-            links.push((piece, new.clone()));
             if let Some(old) = old.filter(|_| keep == Keep::New) {
                 replaced.push((old, new));
             }
@@ -364,10 +351,8 @@ impl Copier<'_> {
         }
 
         let db = self.db;
-        // The trash comes last: when something fails before, the copy has lost nothing.
-        let mut changed = !links.is_empty() || !replaced.is_empty();
-        for (piece, new) in &links {
-            self.link(piece, new)?;
+        let mut changed = !added.is_empty() || !replaced.is_empty();
+        for new in &added {
             if parent.is_none() {
                 for collection in collections_of(db, &copies[0])? {
                     add_items_to_collection(db, &collection, std::slice::from_ref(new))?;
@@ -376,22 +361,35 @@ impl Copier<'_> {
         }
         for (piece, key) in &same {
             changed |= self.add_annotations(piece, key, update)?;
-            if *update == Update::Overwrite {
-                changed |= self.update_fields(piece, key, update)?;
+            changed |= self.update_fields(piece, key, update)?;
+            // What is left to do when Zinc stopped right after storing the file.
+            let stored = there.iter().any(|item| item.key == *key && item.link_mode == "imported_file");
+            if stored && piece.link_mode == "imported_url" {
+                let mode = Map::from_iter([("linkMode".to_owned(), Value::from("imported_url"))]);
+                patch_item_at(db, key, &mode, None)?;
+                changed = true;
+            }
+            if let Some(path) = self.file(piece) {
+                changed |= self.copy_pictures(piece, &path, key)?;
             }
         }
         if parent.is_some() {
             changed |= self.update_fields(source, &copies[0], update)?;
         }
-        for (old, new) in &replaced {
-            // The first file is the main file, so the new one takes the place of the old one.
-            db.execute(
-                "UPDATE items SET date_added = old.date_added, data = json_set(data, '$.dateAdded', old.date_added)
-                 FROM (SELECT date_added FROM items WHERE key = ?1) AS old WHERE key = ?2",
-                &[SqlValue::Text(old.clone()), SqlValue::Text(new.clone())],
-            )?;
-            patch_item_at(db, old, &Map::from_iter([("deleted".to_owned(), Value::from(1))]), None)?;
-        }
+        // The trash comes last and at once: when something fails, the copy has lost nothing, and the new files and
+        // notes can be erased again.
+        in_tx(db, || {
+            for (old, new) in &replaced {
+                // The first file is the main file, so the new one takes the place of the old one.
+                db.execute(
+                    "UPDATE items SET date_added = old.date_added, data = json_set(data, '$.dateAdded', old.date_added)
+                     FROM (SELECT date_added FROM items WHERE key = ?1) AS old WHERE key = ?2",
+                    &[SqlValue::Text(old.clone()), SqlValue::Text(new.clone())],
+                )?;
+                patch_item_in_tx(db, old, &Map::from_iter([("deleted".to_owned(), Value::from(1))]), None)?;
+            }
+            Ok(())
+        })?;
         Ok(changed)
     }
 }

@@ -9,6 +9,10 @@ use zn_db::files::storage::{generate_key, storage_view_with, FilesConfig, Native
 
 const ALL: CopyOptions = CopyOptions { notes: true, agent_files: true };
 
+fn key_of(detail: &ItemDetail) -> CoreResult<String> {
+    Ok(detail.data["key"].as_str().unwrap().to_owned())
+}
+
 struct Rig {
     db: RusqliteBackend,
     root: PathBuf,
@@ -684,3 +688,6 @@ mod existing_copies {
         assert_eq!(get_item_detail(&rig.db, &copy).unwrap().unwrap().data["deleted"], 1);
     }
 }
+
+#[path = "stops.rs"]
+mod stops;

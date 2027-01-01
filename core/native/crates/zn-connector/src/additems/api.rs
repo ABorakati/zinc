@@ -284,6 +284,9 @@ pub struct AddFileRequest {
     pub force_storage: Option<bool>,
     #[serde(default)]
     pub keep_name: Option<bool>,
+    /// The key of the new item, for callers inside of Zinc that note it beforehand.
+    #[serde(skip)]
+    pub key: Option<String>,
 }
 
 /// Whether [`add_file_with`] can store the file at `path` below the item `parent_key`, without changing anything.
@@ -378,11 +381,14 @@ pub fn add_file_with(
         .unwrap_or("application/octet-stream")
         .to_owned();
 
-    let mut key = generate_key();
+    let mut key = req.key.clone().unwrap_or_else(generate_key);
     while !db
         .query_rows("SELECT 1 FROM items WHERE key = ?", &[SqlValue::Text(key.clone())])?
         .is_empty()
     {
+        if req.key.is_some() {
+            return Err(CoreError::http(409, format!("item key already used: {key}")));
+        }
         key = generate_key();
     }
     let now = resolve_now_iso(db, env.now_iso.as_deref());

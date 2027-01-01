@@ -2,12 +2,14 @@
 //!
 //! Follows Zotero's drag and drop between libraries (`collectionTree.jsx`, `_copyItem`): the copy gets keys of its
 //! own, `owl:sameAs` links it and its files and notes to the originals, and copying the item again finds that copy.
+//! The link of an item is written before its content, so a copy that stopped half-way is found too, and merging
+//! completes it. `docs/spikes/verus-zn-sync/copies.rs` proves what follows from this order.
 //! Notes and agent files come along only when [`CopyOptions`] asks for them.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 
 use crate::additems::api::{add_file_with, AddFileEnv, AddFileRequest};
 use zn_base::error::{CoreError, CoreResult};
@@ -15,7 +17,8 @@ use zn_base::traits::{FsBackend, SqlBackend, SqlRow, SqlValue};
 use zn_db::db::annotations::{embedded_annotation_key, get_annotations, upsert_annotations};
 use zn_db::db::attachments::is_agent_file;
 use zn_db::db::collections::add_items_to_collection;
-use zn_db::db::items::{create_item, patch_item_at, CreateItemOptions, ItemDetail};
+use zn_db::db::items::{create_item, patch_item_at, patch_item_in_tx, CreateItemOptions, ItemDetail};
+use zn_db::db::keys::{generate_key, in_tx};
 use zn_db::db::libraries::{
     assert_writable, get_library, item_uri, library_of_collection, library_uri_bases, USER_LIBRARY,
 };
@@ -98,6 +101,12 @@ impl Source {
         self.item_type == "attachment" && name.is_some_and(|name| is_agent_file(path_basename(name)))
     }
 
+    fn is_snapshot(&self) -> bool {
+        let content_type = self.content_type.as_deref().unwrap_or_default();
+        self.link_mode == "imported_url"
+            && (content_type.starts_with("text/html") || content_type.starts_with("application/xhtml"))
+    }
+
     /// The fields that mean the same in every library.
     fn fields(&self) -> Map<String, Value> {
         let own = [
@@ -137,11 +146,6 @@ pub fn options_for(db: &dyn SqlBackend, keys: &[String]) -> CoreResult<CopyOptio
     Ok(found)
 }
 
-fn key_of(detail: &ItemDetail) -> CoreResult<String> {
-    let key = detail.data.get("key").and_then(Value::as_str);
-    key.map(str::to_owned).ok_or_else(|| CoreError::Sql("the copy has no key".into()))
-}
-
 /// The URIs under `owl:sameAs`, which may be one text or a list.
 fn same_as(data: &Map<String, Value>) -> Vec<&str> {
     match data.get("relations").and_then(|relations| relations.get(SAME_AS)) {
@@ -151,24 +155,29 @@ fn same_as(data: &Map<String, Value>) -> Vec<&str> {
     }
 }
 
-/// Links the copy to the original. As in Zotero, the item in My Library holds the link, otherwise the copy.
-fn link_copy(db: &dyn SqlBackend, source: &Source, copy: &str, library_id: i64) -> CoreResult<()> {
-    let (holder, uri) = if source.library_id == USER_LIBRARY {
-        (source.key.as_str(), item_uri(db, library_id, copy)?)
-    } else {
-        (copy, item_uri(db, source.library_id, &source.key)?)
-    };
+/// Changes the links that an item holds.
+fn edit_links(db: &dyn SqlBackend, holder: &str, edit: impl FnOnce(&mut Vec<String>)) -> CoreResult<()> {
     let Some(holder) = sources(db, "i.key = ?", holder)?.into_iter().next() else {
         return Err(CoreError::http(404, "item not found"));
     };
-    let mut uris: Vec<Value> = same_as(&holder.data).into_iter().map(Value::from).collect();
-    uris.push(Value::String(uri));
+    let mut uris: Vec<String> = same_as(&holder.data).into_iter().map(str::to_owned).collect();
+    edit(&mut uris);
     let mut relations = holder.data.get("relations").and_then(Value::as_object).cloned().unwrap_or_default();
-    relations.insert(SAME_AS.into(), Value::Array(uris));
+    if uris.is_empty() {
+        relations.remove(SAME_AS);
+    } else {
+        relations.insert(SAME_AS.into(), Value::from(uris));
+    }
     let patch = Map::from_iter([("relations".to_owned(), Value::Object(relations))]);
     // The link is not a change of the paper, so its date stays.
     patch_item_at(db, &holder.key, &patch, Some(&holder.date_modified))?;
     Ok(())
+}
+
+/// An item that this run has made, or is about to make.
+struct Made {
+    original: String,
+    copy: String,
 }
 
 struct Copier<'a> {
@@ -179,6 +188,7 @@ struct Copier<'a> {
     options: CopyOptions,
     env: AddFileEnv,
     report: CopyReport,
+    made: Vec<Made>,
     /// The items of the library that hold a link, by the address of the other item. Read once, when it is needed.
     links: RefCell<Option<HashMap<String, Vec<String>>>>,
 }
@@ -194,7 +204,7 @@ impl<'a> Copier<'a> {
         let files_allowed =
             library_id == USER_LIBRARY || get_library(db, library_id)?.is_some_and(|library| library.files_editable);
         let (env, report, links) = (env.clone(), CopyReport::default(), RefCell::default());
-        Ok(Self { db, fs, library_id, files_allowed, options, env, report, links })
+        Ok(Self { db, fs, library_id, files_allowed, options, env, report, made: Vec::new(), links })
     }
 
     /// The items in this library that are linked to `source`, from either side. Items in the trash do not count.
@@ -263,47 +273,60 @@ impl<'a> Copier<'a> {
             }
             return Ok(Some(key.clone()));
         }
-        let Some(copy) = self.copy_one(source, None)? else {
-            return Ok(None);
-        };
-        let done = self
-            .copy_children(source, &copy)
-            .and_then(|children| children.iter().try_for_each(|(child, copy)| self.link(child, copy)))
-            .and_then(|()| self.link(source, &copy));
-        if let Err(error) = done {
-            self.erase(&copy)?;
-            return Err(error);
-        }
-        self.report.copied += 1;
-        Ok(Some(copy))
+        let copy = self.all_or_nothing(|copier| {
+            let copy = copier.copy_one(source, None)?;
+            if let Some(copy) = &copy {
+                for child in sources(copier.db, "i.parent_key = ?", &source.key)? {
+                    copier.copy_one(&child, Some(copy))?;
+                }
+            }
+            Ok(copy)
+        })?;
+        self.report.copied += usize::from(copy.is_some());
+        Ok(copy)
     }
 
-    /// The copied children, each with the key of its copy.
-    fn copy_children(&mut self, source: &Source, copy: &str) -> CoreResult<Vec<(Source, String)>> {
-        let mut copies = Vec::new();
-        for child in sources(self.db, "i.parent_key = ?", &source.key)? {
-            if let Some(key) = self.copy_one(&child, Some(copy))? {
-                copies.push((child, key));
+    /// When `run` fails, what it has made is erased again, with the links to it.
+    fn all_or_nothing<T>(&mut self, run: impl FnOnce(&mut Self) -> CoreResult<T>) -> CoreResult<T> {
+        let start = self.made.len();
+        let error = match run(self) {
+            Ok(done) => return Ok(done),
+            Err(error) => error,
+        };
+        for Made { original, copy } in self.made.split_off(start).into_iter().rev() {
+            self.erase(&copy)?;
+            self.report.files.retain(|file| *file != copy);
+            let uri = item_uri(self.db, self.library_id, &copy)?;
+            let held = sources(self.db, "i.key = ?", &original)?;
+            if held.first().is_some_and(|original| same_as(&original.data).contains(&uri.as_str())) {
+                edit_links(self.db, &original, |uris| uris.retain(|held| *held != uri))?;
             }
         }
-        Ok(copies)
+        Err(error)
     }
 
-    fn link(&self, source: &Source, copy: &str) -> CoreResult<()> {
-        link_copy(self.db, source, copy, self.library_id)?;
-        if let Some(links) = self.links.borrow_mut().as_mut()
-            && source.library_id != USER_LIBRARY
-        {
-            links.entry(item_uri(self.db, source.library_id, &source.key)?).or_default().push(copy.to_owned());
+    /// Notes that the copy is about to be made, and links it. As in Zotero, the item in My Library holds the link.
+    /// Otherwise the copy does, and this returns the address for it.
+    fn link(&mut self, source: &Source, copy: &str) -> CoreResult<Option<String>> {
+        self.made.push(Made { original: source.key.clone(), copy: copy.to_owned() });
+        if source.library_id == USER_LIBRARY {
+            let uri = item_uri(self.db, self.library_id, copy)?;
+            edit_links(self.db, &source.key, |uris| uris.push(uri))?;
+            return Ok(None);
         }
-        Ok(())
+        let uri = item_uri(self.db, source.library_id, &source.key)?;
+        if let Some(links) = self.links.borrow_mut().as_mut() {
+            links.entry(uri.clone()).or_default().push(copy.to_owned());
+        }
+        Ok(Some(uri))
     }
 
     fn wants(&self, source: &Source) -> bool {
         (source.item_type != "note" || self.options.notes) && (!source.is_agent_file() || self.options.agent_files)
     }
 
-    /// Copies one item without its children. `None` when it is left out, which the report counts.
+    /// Copies one item without its children. `None` when it is left out, which the report counts. Only inside of
+    /// [`Self::all_or_nothing`].
     fn copy_one(&mut self, source: &Source, parent: Option<&str>) -> CoreResult<Option<String>> {
         if source.item_type == "note" && !self.options.notes {
             self.report.notes_left_out += 1;
@@ -323,7 +346,12 @@ impl<'a> Copier<'a> {
         if let Some(parent) = parent {
             data.insert("parentItem".into(), Value::from(parent));
         }
-        let copy = key_of(&create_item(self.db, &data, Some(self.library_id), CreateItemOptions::default())?)?;
+        let copy = generate_key();
+        if let Some(uri) = self.link(source, &copy)? {
+            data.insert("relations".into(), json!({ SAME_AS: [uri] }));
+        }
+        let options = CreateItemOptions { key: Some(copy.clone()), ..CreateItemOptions::default() };
+        create_item(self.db, &data, Some(self.library_id), options)?;
         index_item(self.db, &copy)?;
         Ok(Some(copy))
     }
@@ -338,17 +366,17 @@ impl<'a> Copier<'a> {
             self.report.files_missing += 1;
             return Ok(None);
         };
-        let content_type = source.content_type.as_deref().unwrap_or_default();
-        let snapshot = source.link_mode == "imported_url"
-            && (content_type.starts_with("text/html") || content_type.starts_with("application/xhtml"));
         // Groups have no linked files, and snapshots and agent files always stay in Zinc's own storage.
         let mut env = self.env.clone();
-        if (self.library_id != USER_LIBRARY || snapshot || source.is_agent_file())
+        if (self.library_id != USER_LIBRARY || source.is_snapshot() || source.is_agent_file())
             && let Some(view) = env.storage_view.as_mut()
         {
             view.dir = None;
         }
+        let copy = generate_key();
+        let link = self.link(source, &copy)?;
         let request = AddFileRequest {
+            key: Some(copy.clone()),
             path: Some(path.clone()),
             content_type: source.content_type.clone(),
             parent_key: parent.map(str::to_owned),
@@ -357,11 +385,10 @@ impl<'a> Copier<'a> {
             ..AddFileRequest::default()
         };
         let added = add_file_with(self.db, self.fs, &request, None, &env)?;
-        let copy = key_of(&added)?;
-        if let Err(error) = self.complete_file(source, &path, snapshot, &added, &copy) {
-            self.erase(&copy)?;
-            return Err(error);
+        if let Some(uri) = link {
+            edit_links(self.db, &copy, |uris| uris.push(uri))?;
         }
+        self.complete_file(source, &path, &added, &copy)?;
         self.report.files.push(copy.clone());
         Ok(Some(copy))
     }
@@ -371,7 +398,6 @@ impl<'a> Copier<'a> {
         &self,
         source: &Source,
         path: &str,
-        snapshot: bool,
         added: &ItemDetail,
         copy: &str,
     ) -> CoreResult<()> {
@@ -393,21 +419,34 @@ impl<'a> Copier<'a> {
             set_hidden_annotations(self.db, copy, &hidden)?;
         }
 
+        self.copy_pictures(source, path, copy)?;
+        Ok(())
+    }
+
+    /// Copies the pictures of a snapshot that are not there yet. Returns whether there were any.
+    fn copy_pictures(&self, source: &Source, path: &str, copy: &str) -> CoreResult<bool> {
         let folder = path_dirname(path);
-        if snapshot && path_basename(&folder) == source.key {
-            let rows = self.db.query_rows(
-                "SELECT path FROM attachments WHERE item_key = ?",
-                &[SqlValue::Text(copy.to_owned())],
-            )?;
-            let target = path_dirname(rows.first().and_then(|row| row.get_str("path")).unwrap_or_default());
-            for name in self.fs.read_dir(&folder)? {
-                let from = format!("{folder}/{name}");
-                if name != path_basename(path) && !name.starts_with('.') && self.fs.read_dir(&from).is_err() {
-                    copy_verified_with(self.fs, &from, &format!("{target}/{name}"))?;
-                }
+        if !source.is_snapshot() || path_basename(&folder) != source.key {
+            return Ok(false);
+        }
+        let rows = self
+            .db
+            .query_rows("SELECT path FROM attachments WHERE item_key = ?", &[SqlValue::Text(copy.to_owned())])?;
+        let target = path_dirname(rows.first().and_then(|row| row.get_str("path")).unwrap_or_default());
+        // The folder of the key holds nothing but this snapshot.
+        if path_basename(&target) != copy {
+            return Ok(false);
+        }
+        let mut any = false;
+        for name in self.fs.read_dir(&folder)? {
+            let (from, to) = (format!("{folder}/{name}"), format!("{target}/{name}"));
+            let is_picture = name != path_basename(path) && !name.starts_with('.') && self.fs.read_dir(&from).is_err();
+            if is_picture && !self.fs.exists(&to) {
+                copy_verified_with(self.fs, &from, &to)?;
+                any = true;
             }
         }
-        Ok(())
+        Ok(any)
     }
 
     /// The key that an annotation gets in the copy. For one that is also in the PDF file, the reader looks for this key.

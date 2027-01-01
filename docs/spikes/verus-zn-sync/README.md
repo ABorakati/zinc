@@ -8,6 +8,7 @@ Standalone proofs. None builds Zinc.
 - `convergence.rs`, `restore.rs`, `attachments.rs`, `isolation.rs`: see their sections.
 - `groups.rs`: My Library and any number of groups, the order of a run, rights.
 - `triggers.rs`: what starts a sync, reports by zotero.org, the live connection.
+- `copies.rs`: copying a paper between My Library and groups, merging and overwriting.
 
 ## `three_way.rs`: proven
 
@@ -434,6 +435,34 @@ Tests of the link: `no_sync_starts_next_to_a_running_one` and
 there, and `after_an_upload_one_more_sync_knows_every_version` in `web_sync.rs` of
 `zn-services`. The waits of the live connection are not tested.
 
+## `copies.rs`: copying between libraries
+
+One paper and its copy, for any number of runs, with failures and stops between any two
+committed steps, and edits by people between runs:
+
+- A1 `at_most_one_copy`: there is never a second copy, and the one there is has its link.
+- A2 `nothing_is_lost`: each file and note of the copy stays, at least in the trash.
+- A3 `the_old_pieces_go_last`: at any moment the copy has all its old files and notes in
+  place, or all of the original. An overwrite never leaves a paper with neither PDF.
+- A4 `trying_again_finishes`: one more run without a fault completes a copy that stopped.
+- B1 to B3: a merge empties no field, replaces only what differs and was chosen, removes no
+  tag, and doing it twice is the same as once.
+
+C shows with the earlier order of steps why the link comes first and the trash is one
+transaction: each of them was a fault that `stops.rs` found.
+
+Limit: when Zinc stops between adding the new version of a note or file and trashing the old
+one, the next merge leaves both (`limit_the_old_version_can_stay`). Outside the model, a file
+that was stored just before a stop keeps its file name as its title.
+
+Assumed: one copy at a time, no edits of these two papers meanwhile, atomic transactions.
+Outside: the content of files, annotations, collections, papers copied more than once by other
+programs, and the sync afterwards, for which `groups.rs` and `three_way.rs` hold.
+
+Test of the link to the code: `zn-connector/src/additems/copy_to_library/stops.rs` fails or stops
+a copy, a merge and an overwrite at their statements, checks A1 to A3, tries again and compares
+with an undisturbed run (A4). `ZN_COPY_ALL=1` takes every statement instead of every third.
+
 ## Run
 
 Use the Verus release and Rust toolchain that `.github/workflows/verify.yml` pins
@@ -448,4 +477,5 @@ verus docs/spikes/verus-zn-sync/attachments.rs
 verus docs/spikes/verus-zn-sync/isolation.rs
 verus docs/spikes/verus-zn-sync/groups.rs
 verus docs/spikes/verus-zn-sync/triggers.rs
+verus docs/spikes/verus-zn-sync/copies.rs
 ```
