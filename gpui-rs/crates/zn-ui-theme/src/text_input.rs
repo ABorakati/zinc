@@ -206,6 +206,7 @@ pub struct ZnTextInput {
     aria_label: Option<SharedString>,
     search_role: bool,
     password: bool,
+    read_only: bool,
 }
 
 impl EventEmitter<TextInputEvent> for ZnTextInput {}
@@ -239,6 +240,7 @@ impl ZnTextInput {
             aria_label: None,
             search_role: false,
             password: false,
+            read_only: false,
         }
     }
 
@@ -303,6 +305,14 @@ impl ZnTextInput {
     /// Hides what is typed: on screen, from screen readers and from the clipboard.
     pub fn with_password(mut self) -> Self {
         self.password = true;
+        self
+    }
+
+    /// Text to select and copy, which cannot be changed.
+    pub fn with_read_only(mut self) -> Self {
+        self.read_only = true;
+        self.transparent_bg = true;
+        self.focus_handle = self.focus_handle.tab_stop(false);
         self
     }
 
@@ -784,6 +794,9 @@ impl ZnTextInput {
     }
 
     fn replace(&mut self, range: Range<usize>, new_text: &str, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         if self.marked_range.is_none() {
             self.remember_edit(&range, new_text);
         }
@@ -948,6 +961,9 @@ impl EntityInputHandler for ZnTextInput {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only {
+            return;
+        }
         let range = range_utf16
             .as_ref()
             .map(|r| self.range_from_utf16(r))
@@ -1359,7 +1375,7 @@ impl Render for ZnTextInput {
             .font_family(theme.font_sans.clone())
             .text_size(px(self.font_size * theme.scale))
             .line_height(px(line_h * theme.scale))
-            .text_color(theme.foreground)
+            .text_color(if self.read_only { theme.muted_foreground } else { theme.foreground })
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))
             .on_action(cx.listener(Self::left))
@@ -1427,7 +1443,7 @@ impl Render for ZnTextInput {
         root.child(TextElement {
             input: cx.entity(),
                 placeholder_color: theme.muted_foreground,
-            caret_color: theme.primary,
+            caret_color: if self.read_only { gpui::transparent_black() } else { theme.primary },
             selection_color: with_alpha(theme.primary, 0.22),
         })
     }

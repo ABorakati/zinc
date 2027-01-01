@@ -3,6 +3,8 @@ mod bbt_section;
 mod controls;
 mod extractors_section;
 #[cfg(not(target_arch = "wasm32"))]
+mod file_patterns_section;
+#[cfg(not(target_arch = "wasm32"))]
 mod fulltext_section;
 #[cfg(not(target_arch = "wasm32"))]
 mod fulltext_sources_section;

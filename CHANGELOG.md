@@ -9,6 +9,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ### Added
 
 - **AI notes when you copy or move files to a folder (#144, @alberti42):** **Copy Files to Folder…** and **Move Files to Folder…** left out the AI notes of a paper without saying so. Now Zinc asks whether to include them. They go into a folder of their own for each paper, and you can change its name with **Folder for AI notes** in **Settings > Files and folders**.
+- **See what a file name pattern gives (#145, @alberti42):** in **Settings > Files & Storage**, each pattern for file names and subfolders now shows below it the name that it gives to a paper of your library. It follows while you type, and **Change…** lets you take another paper. The suggestions are next to the fields and no longer in them, where they looked like the default. A pattern is saved when you leave the field too, and a mistake is explained below it. The file name is now first, and **Subfolder** is called **Subfolder for papers**.
 
 ### Changed
 

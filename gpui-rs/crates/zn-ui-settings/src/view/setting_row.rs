@@ -271,7 +271,7 @@ impl SettingsView {
                 self.render_sync_setting_row(meta, last, snap, theme, state, cx)
             }
             id if id.starts_with("files.") => {
-                self.render_files_setting_row(meta, last, snap, theme, state, cx)
+                self.render_files_setting_row(meta, last, snap, theme, cx)
             }
             id if id.starts_with("plugins.")
                 || id.starts_with("integrations.")
@@ -2472,8 +2472,6 @@ impl SettingsView {
         last: bool,
         snap: &SettingsSnapshot,
         theme: &ThemeTokens,
-        #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
-        state: Entity<AppState>,
         cx: &mut Context<Self>,
     ) -> Div {
         let row_label = localized_setting_label(meta);
@@ -2814,131 +2812,7 @@ impl SettingsView {
             }
             #[cfg(not(target_arch = "wasm32"))]
             "files.patterns" => {
-                let view = snap.disk.attachment_storage.clone();
-                let name_draft = self.name_pattern_input.read(cx).text().to_owned();
-                let example = state.read(cx).attachment_name_example(&name_draft);
-                let example_text = if example.is_empty() {
-                    tr(MsgId::SettingsFilesPreviewSelectItem).to_string()
-                } else {
-                    format!("{example}.pdf")
-                };
-                let ctrl = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .rounded(px(theme.radius_md))
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.muted)
-                    .px(px(12.))
-                    .py(px(10.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(8.))
-                            .w_full()
-                            .child(
-                                div()
-                                    .w(px(150.))
-                                    .flex_none()
-                                    .text_size(px(12. * theme.scale))
-                                    .text_color(theme.muted_foreground)
-                                    .child(tr(MsgId::SettingsRowFileName)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .max_w(px(320.))
-                                    .child(self.name_pattern_input.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5 * theme.scale))
-                            .text_color(theme.muted_foreground)
-                            .child(example_text),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .w(px(150.))
-                                    .flex_none()
-                                    .text_size(px(12. * theme.scale))
-                                    .text_color(theme.muted_foreground)
-                                    .child(tr(MsgId::SettingsRowSubfolder)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .max_w(px(320.))
-                                    .child(self.folder_pattern_input.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(8.))
-                            .w_full()
-                            .child(
-                                div()
-                                    .w(px(150.))
-                                    .flex_none()
-                                    .text_size(px(12. * theme.scale))
-                                    .text_color(theme.muted_foreground)
-                                    .child(tr(MsgId::SettingsRowAgentFolder)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .max_w(px(320.))
-                                    .child(self.agent_folder_input.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11. * theme.scale))
-                            .text_color(theme.muted_foreground)
-                            .child(view.pattern_help.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5 * theme.scale))
-                            .text_color(theme.muted_foreground)
-                            .child({
-                                let default_parts = tr(MsgId::SettingsFilesDefaultParts);
-                                let none_lbl = tr(MsgId::SettingsStorageNoneLower);
-                                let sub = if view.subfolder.is_empty() {
-                                    none_lbl.as_ref()
-                                } else {
-                                    view.subfolder.as_str()
-                                };
-                                let file = if view.file_pattern.is_empty() {
-                                    default_parts.as_ref()
-                                } else {
-                                    view.file_pattern.as_str()
-                                };
-                                tr_args(
-                                    MsgId::SettingsFilesCurrentPattern,
-                                    &[("sub", sub), ("file", file), ("notes", view.agent_folder.as_str())],
-                                )
-                            }),
-                    )
-                    .into_any_element();
-                setting_row_block(row_label_str, row_desc_str, last, ctrl, theme)
+                self.file_patterns.render_row(meta, last, &snap.disk.attachment_storage, theme, cx)
             }
             #[cfg(not(target_arch = "wasm32"))]
             "files.auto" => {
