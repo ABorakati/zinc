@@ -1522,13 +1522,15 @@ fn parse_quick_query_to_group(input: &str) -> Option<DraftGroup> {
 
 // ------------------------------------------------------------------ row / group mutations
 
-/// Whether the value is any text. The other kinds take a date, a number, a color or an entry of a list.
-fn takes_any_text(kind: saved_search_full::FieldKind) -> bool {
-    use saved_search_full::FieldKind::{AnnotationAuthor, Any, Creator, Fulltext, Note, Tag, Text};
-    matches!(kind, Text | Creator | Tag | Any | Note | Fulltext | AnnotationAuthor)
+/// Whether both fields take the same values: any text, a date, or an entry of the same list.
+fn takes_the_same_values(a: saved_search_full::FieldKind, b: saved_search_full::FieldKind) -> bool {
+    use saved_search_full::FieldKind::*;
+    let text = |kind| matches!(kind, Text | Creator | Tag | Any | Note | Fulltext | AnnotationAuthor);
+    let date = |kind| matches!(kind, Date | Datetime | AttachmentLastRead);
+    a == b || (text(a) && text(b)) || (date(a) && date(b))
 }
 
-/// Choose a field for a row. The operator and the value stay when the new field can have them.
+/// Choose a field for a row. The value and the operator stay when the new field can have them.
 fn pick_field(
     this: &mut OverlayHostView,
     row_id: u64,
@@ -1538,12 +1540,11 @@ fn pick_field(
     let kind = saved_search_full::field_kind(&field);
     let operators = saved_search_full::operators_for(&field);
     if let Some(row) = this.advanced_search.root_group.find_row_mut(row_id) {
+        let keep = takes_the_same_values(saved_search_full::field_kind(&row.field), kind);
         let operator = saved_search_full::canonical_operator(&row.operator)
-            .filter(|operator| operators.contains(operator))
+            .filter(|operator| keep && operators.contains(operator))
             .or_else(|| operators.first().copied())
             .unwrap_or(saved_search_full::Operator::Contains);
-        let before = saved_search_full::field_kind(&row.field);
-        let keep = before == kind || (takes_any_text(before) && takes_any_text(kind));
         let hint = saved_search_full::value_placeholder(kind, operator);
         row.field = field;
         row.operator = operator.as_str().to_owned();
@@ -3485,9 +3486,10 @@ mod tests {
             for (typed, operator, field, expected) in [
                 ("quiet rooms", "doesNotContain", "creator", ("doesNotContain", "quiet rooms")),
                 ("quiet rooms", "beginsWith", "note", ("contains", "quiet rooms")),
-                ("quiet rooms", "contains", "itemType", ("contains", "")),
+                ("quiet rooms", "contains", "itemType", ("is", "")),
                 ("book", "contains", "dateAdded", ("is", "")),
                 ("2026-12-31", "isAfter", "dateModified", ("isAfter", "2026-12-31")),
+                ("2026-12-31", "isAfter", "date", ("isAfter", "2026-12-31")),
                 ("2026-12-31", "isAfter", "title", ("is", "")),
             ] {
                 let row = this.advanced_search.root_group.find_row_mut(id).expect("the condition");
