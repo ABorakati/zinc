@@ -10,6 +10,7 @@ mod customise;
 mod menus;
 mod new_tab;
 mod place;
+mod rows;
 mod scrollbar;
 mod table;
 mod trash_keys;
@@ -46,7 +47,7 @@ use zn_ui_theme::{
     is_tab_key, mix_hsla, with_alpha,
 };
 
-use crate::cards::{CardListRow, render_cards_view};
+use crate::cards::render_cards_view;
 
 pub use crate::cards::{
     CARD_ACTION_GAP, CardActionFit, TAG_PILL_GAP, TagPillFit, card_action_button_width,
@@ -55,7 +56,8 @@ pub use crate::cards::{
 };
 use crate::fulltext::render_fulltext_view;
 use crate::groups::{compute_groups, webpage_of};
-use crate::table::{TableCol, TableRow, clamp_col_width, render_table_view};
+use crate::rows::{ListRow, build_rows};
+use crate::table::{TableCol, clamp_col_width, render_table_view};
 use crate::toolbar::{
     render_duplicates_banner, render_search_filter_bar, render_sort_bar, render_tag_filter_bar,
     render_toolbar,
@@ -82,11 +84,11 @@ pub fn displayed_groups(st: &AppState) -> Vec<(String, i64)> {
 pub fn displayed_row_counts(st: &AppState) -> (usize, usize) {
     let mut headers = 0usize;
     let mut items = 0usize;
-    for row in crate::cards::build_card_rows(st) {
+    for row in build_rows(st) {
         match row {
-            CardListRow::GroupHeader { .. } => headers += 1,
-            CardListRow::Item { .. } => items += 1,
-            CardListRow::Child { .. } => {}
+            ListRow::GroupHeader { .. } => headers += 1,
+            ListRow::Item { .. } => items += 1,
+            ListRow::Child { .. } => {}
         }
     }
     (headers, items)
@@ -445,7 +447,7 @@ pub struct ItemsPaneView {
     places: [place::Place; 2],
     /// The view that was drawn last.
     drawn_mode: Option<ViewMode>,
-    pub(crate) card_rows: Vec<CardListRow>,
+    pub(crate) card_rows: Vec<ListRow>,
     pub(crate) card_rows_key: Option<RowCacheKey>,
     pub(crate) card_pane_width: std::rc::Rc<std::cell::Cell<f32>>,
     /// Where the button is that opens the options: a press there is not one outside of them.
@@ -457,12 +459,16 @@ pub struct ItemsPaneView {
     last_pane_layout: Option<crate::cards::PaneLayoutSnapshot>,
     width_beside: f32,
     pub(crate) table_scroll_handle: UniformListScrollHandle,
+    /// The results of a full-text or semantic search.
+    pub(crate) results_list: ListState,
+    /// Which search these results belong to, and the revision of the rows.
+    pub(crate) results_of: (u64, u64),
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) file_drop_paper: file_drop::FileDropPaper,
     /// How many files from the desktop are being dragged over the list.
     #[cfg(not(target_arch = "wasm32"))]
     file_drop_count: Rc<std::cell::Cell<usize>>,
-    pub(crate) table_rows: Vec<TableRow>,
+    pub(crate) table_rows: Vec<ListRow>,
     pub(crate) table_rows_key: Option<RowCacheKey>,
     pub(crate) table_cols: Vec<TableCol>,
     pub(crate) table_total_width: f32,
@@ -655,6 +661,8 @@ impl ItemsPaneView {
             last_pane_layout: None,
             width_beside: 0.,
             table_scroll_handle,
+            results_list: ListState::new(0, ListAlignment::Top, px(180.)),
+            results_of: (0, 0),
             table_rows: Vec::new(),
             table_rows_key: None,
             table_cols: Vec::new(),
@@ -1003,7 +1011,7 @@ impl ItemsPaneView {
         if select_all {
             cx.stop_propagation();
             self.state.update(cx, |st, cx| {
-                let order = visible_item_indices(st);
+                let order = crate::rows::shown_items(st);
                 if order.is_empty() {
                     return;
                 }
@@ -1300,10 +1308,9 @@ impl ItemsPaneView {
             // the list does not show it.
             if let Some((parent_key, child_key)) = child
                 && st.selected_keys.len() <= 1
-                && !st.fulltext_results_shown()
-                && !st.is_semantic_results_mode()
+                && !st.ranked_results_shown()
                 && let Some(index) = st.items.iter().position(|it| it.key == parent_key)
-                && visible_item_indices(st).contains(&index)
+                && crate::rows::shown_items(st).contains(&index)
                 && let Some(child) = st
                     .item_children
                     .get(&parent_key)
@@ -1326,13 +1333,8 @@ impl ItemsPaneView {
             let Some(index) = st.items.iter().position(|it| it.key == item.key) else {
                 return;
             };
-            // No menu for an item that a collapsed group or search results hide, as with Delete.
-            let shown = if st.fulltext_results_shown() || st.is_semantic_results_mode() {
-                st.delete_target_keys().contains(&item.key)
-            } else {
-                visible_item_indices(st).contains(&index)
-            };
-            if !shown {
+            // No menu for an item that a collapsed group hides, as with Delete.
+            if !crate::rows::shown_items(st).contains(&index) {
                 return;
             }
             if !st.is_selected(&item.key) {
@@ -1455,225 +1457,72 @@ impl ItemsPaneView {
         self.open_selected_primary(cx);
     }
 
-    fn navigate_relative(
-        &mut self,
-        delta: isize,
-        shift: bool,
-        strategy: ScrollStrategy,
-        cx: &mut Context<Self>,
-    ) {
-        if shift {
-            *self.selected_child.borrow_mut() = None;
-            let mut target: Option<(usize, ViewMode)> = None;
-            self.state.update(cx, |st, cx| {
-                let order = visible_item_indices(st);
-                if order.is_empty() {
-                    return;
-                }
-                let current_pos = st
-                    .primary_selected
-                    .as_deref()
-                    .and_then(|pk| {
-                        order
-                            .iter()
-                            .position(|&i| st.items.get(i).is_some_and(|it| it.key == pk))
-                    })
-                    .or_else(|| order.iter().position(|&i| i == st.focus_index));
+    
 
-                let next_pos = match current_pos {
-                    Some(pos) => {
-                        let raw = pos as isize + delta;
-                        raw.clamp(0, (order.len() - 1) as isize) as usize
-                    }
-                    None => {
-                        if delta < 0 {
-                            order.len() - 1
-                        } else {
-                            0
-                        }
-                    }
-                };
-                let item_idx = order[next_pos];
-                if let Some(item) = st.items.get(item_idx) {
-                    let key = item.key.clone();
-                    let mode = st.view_mode;
-                    st.select_item(key, item_idx, true, false, cx);
-                    target = Some((item_idx, mode));
-                }
-            });
+    
 
-            if let Some((idx, mode)) = target {
-                self.scroll_to_item(idx, strategy, mode);
-            }
-            return;
-        }
-
-        let current_child = self.selected_child.borrow().clone();
-        let mut next_selected_child: Option<(String, String)> = None;
-        let mut scroll_item: Option<(usize, ViewMode)> = None;
-        let mut scroll_child: Option<(String, String, ViewMode)> = None;
-
-        self.state.update(cx, |st, cx| {
-            let entries = visible_nav_entries(st);
-            if entries.is_empty() {
-                return;
-            }
-            let current_pos = if let Some((ref pk, ref ck)) = current_child {
-                entries.iter().position(|e| {
-                    matches!(
-                        e,
-                        ListNavEntry::Child {
-                            parent_key,
-                            child_key,
-                            ..
-                        } if parent_key == pk && child_key == ck
-                    )
-                })
-            } else {
-                st.primary_selected
-                    .as_deref()
-                    .and_then(|pk| {
-                        entries
-                            .iter()
-                            .position(|e| matches!(e, ListNavEntry::Item { key, .. } if key == pk))
-                    })
-                    .or_else(|| {
-                        entries.iter().position(
-                            |e| matches!(e, ListNavEntry::Item { item_index, .. } if *item_index == st.focus_index),
-                        )
-                    })
-            };
-
-            let next_pos = match current_pos {
-                Some(pos) => (pos as isize + delta).clamp(0, (entries.len() - 1) as isize) as usize,
-                None => {
-                    if delta < 0 {
-                        entries.len() - 1
-                    } else {
-                        0
-                    }
-                }
-            };
-            let mode = st.view_mode;
-            match &entries[next_pos] {
-                ListNavEntry::Item { item_index, key } => {
-                    st.select_item(key.clone(), *item_index, false, false, cx);
-                    scroll_item = Some((*item_index, mode));
-                }
-                ListNavEntry::Child {
-                    parent_index,
-                    parent_key,
-                    child_key,
-                    child_type,
-                } => {
-                    select_child_in_state(
-                        st,
-                        *parent_index,
-                        parent_key,
-                        child_key,
-                        child_type,
-                        false,
-                        cx,
-                    );
-                    next_selected_child = Some((parent_key.clone(), child_key.clone()));
-                    scroll_child = Some((parent_key.clone(), child_key.clone(), mode));
-                }
-            }
-        });
-
-        *self.selected_child.borrow_mut() = next_selected_child;
-        if let Some((idx, mode)) = scroll_item {
-            self.scroll_to_item(idx, strategy, mode);
-        } else if let Some((pk, ck, mode)) = scroll_child {
-            self.scroll_to_child(&pk, &ck, strategy, mode);
-        }
-        cx.notify();
+    fn navigate_relative(&mut self, delta: isize, shift: bool, strategy: ScrollStrategy, cx: &mut Context<Self>) {
+        let step = |at: Option<usize>, last: usize| match at {
+            Some(at) => at.saturating_add_signed(delta).min(last),
+            None if delta < 0 => last,
+            None => 0,
+        };
+        self.navigate(shift, strategy, step, cx);
     }
 
     fn navigate_edge(&mut self, to_start: bool, shift: bool, cx: &mut Context<Self>) {
-        if shift {
-            *self.selected_child.borrow_mut() = None;
-            let mut target: Option<(usize, ViewMode)> = None;
-            self.state.update(cx, |st, cx| {
-                let order = visible_item_indices(st);
-                if order.is_empty() {
-                    return;
-                }
-                let item_idx = if to_start {
-                    order[0]
-                } else {
-                    order[order.len() - 1]
-                };
-                if let Some(item) = st.items.get(item_idx) {
-                    let key = item.key.clone();
-                    let mode = st.view_mode;
-                    st.select_item(key, item_idx, true, false, cx);
-                    target = Some((item_idx, mode));
-                }
+        let strategy = if to_start { ScrollStrategy::Top } else { ScrollStrategy::Bottom };
+        self.navigate(shift, strategy, |_, last| if to_start { 0 } else { last }, cx);
+    }
+
+    /// Selects the row that `choose` names, given the selected one and the last one. With Shift, which selects a range
+    /// of items, their files and notes do not count.
+    fn navigate(
+        &mut self,
+        shift: bool,
+        strategy: ScrollStrategy,
+        choose: impl FnOnce(Option<usize>, usize) -> usize,
+        cx: &mut Context<Self>,
+    ) {
+        let selected_child = self.selected_child.borrow_mut().take().filter(|_| !shift);
+        let went_to = self.state.update(cx, |st, cx| {
+            let mut rows = build_rows(st);
+            rows.retain(|row| match row {
+                ListRow::GroupHeader { .. } => false,
+                ListRow::Item { .. } => true,
+                ListRow::Child { .. } => !shift,
             });
-
-            if let Some((idx, mode)) = target {
-                let strategy = if to_start {
-                    ScrollStrategy::Top
-                } else {
-                    ScrollStrategy::Bottom
-                };
-                self.scroll_to_item(idx, strategy, mode);
-            }
-            return;
-        }
-
-        let strategy = if to_start {
-            ScrollStrategy::Top
-        } else {
-            ScrollStrategy::Bottom
-        };
-        let mut next_selected_child: Option<(String, String)> = None;
-        let mut scroll_item: Option<(usize, ViewMode)> = None;
-        let mut scroll_child: Option<(String, String, ViewMode)> = None;
-
-        self.state.update(cx, |st, cx| {
-            let entries = visible_nav_entries(st);
-            if entries.is_empty() {
-                return;
-            }
-            let entry = if to_start {
-                &entries[0]
-            } else {
-                &entries[entries.len() - 1]
+            let row_of = |index: usize| {
+                rows.iter().position(|row| matches!(row, ListRow::Item { item_index, .. } if *item_index == index))
             };
-            let mode = st.view_mode;
-            match entry {
-                ListNavEntry::Item { item_index, key } => {
-                    st.select_item(key.clone(), *item_index, false, false, cx);
-                    scroll_item = Some((*item_index, mode));
+            let at = match &selected_child {
+                Some((_, key)) => rows.iter().position(|row| matches!(row, ListRow::Child { child, .. } if child.key == *key)),
+                None => {
+                    let primary = st.primary_selected.as_deref();
+                    let primary = primary.and_then(|key| st.items.iter().position(|item| item.key == key));
+                    primary.and_then(row_of).or_else(|| row_of(st.focus_index))
                 }
-                ListNavEntry::Child {
-                    parent_index,
-                    parent_key,
-                    child_key,
-                    child_type,
-                } => {
-                    select_child_in_state(
-                        st,
-                        *parent_index,
-                        parent_key,
-                        child_key,
-                        child_type,
-                        false,
-                        cx,
-                    );
-                    next_selected_child = Some((parent_key.clone(), child_key.clone()));
-                    scroll_child = Some((parent_key.clone(), child_key.clone(), mode));
+            };
+            let last = rows.len().checked_sub(1)?;
+            let row = rows.swap_remove(choose(at, last));
+            match &row {
+                ListRow::GroupHeader { .. } => {}
+                ListRow::Item { item_index, .. } => {
+                    st.select_item(st.items[*item_index].key.clone(), *item_index, shift, false, cx);
+                }
+                ListRow::Child { parent_index, parent_key, child, .. } => {
+                    select_child_in_state(st, *parent_index, parent_key, &child.key, &child.item_type, false, cx);
                 }
             }
+            Some((row, st.view_mode))
         });
-
-        *self.selected_child.borrow_mut() = next_selected_child;
-        if let Some((idx, mode)) = scroll_item {
-            self.scroll_to_item(idx, strategy, mode);
-        } else if let Some((pk, ck, mode)) = scroll_child {
-            self.scroll_to_child(&pk, &ck, strategy, mode);
+        match went_to {
+            Some((ListRow::Item { item_index, .. }, mode)) => self.scroll_to_item(item_index, strategy, mode),
+            Some((ListRow::Child { parent_key, child, .. }, mode)) => {
+                self.scroll_to_child(&parent_key, &child.key, strategy, mode);
+                *self.selected_child.borrow_mut() = Some((parent_key, child.key));
+            }
+            _ => {}
         }
         cx.notify();
     }
@@ -1691,7 +1540,7 @@ impl ItemsPaneView {
                 if let Some(row_idx) = self.card_rows.iter().position(|r| {
                     matches!(
                         r,
-                        CardListRow::Child {
+                        ListRow::Child {
                             parent_key: pk,
                             child,
                             ..
@@ -1705,7 +1554,7 @@ impl ItemsPaneView {
                 if let Some(row_idx) = self.table_rows.iter().position(|r| {
                     matches!(
                         r,
-                        TableRow::Child {
+                        ListRow::Child {
                             parent_key: pk,
                             child,
                             ..
@@ -1720,12 +1569,19 @@ impl ItemsPaneView {
 
     fn scroll_to_item(&self, item_idx: usize, strategy: ScrollStrategy, mode: ViewMode) {
         self.inertia.cancel();
+        // Draws nothing unless the results of a full-text or semantic search are on screen. Results that were not
+        // drawn yet have no height, so that one cannot scroll by it.
+        if self.results_list.bounds_for_item(item_idx).is_some() {
+            self.results_list.scroll_to_reveal_item(item_idx);
+        } else {
+            self.results_list.scroll_to(ListOffset { item_ix: item_idx, offset_in_item: px(0.) });
+        }
         match mode {
             ViewMode::Cards => {
                 if let Some(row_idx) = self
                     .card_rows
                     .iter()
-                    .position(|r| matches!(r, CardListRow::Item { item_index, .. } if *item_index == item_idx))
+                    .position(|r| matches!(r, ListRow::Item { item_index, .. } if *item_index == item_idx))
                 {
                     self.card_list_state.scroll_to_reveal_item(row_idx);
                 }
@@ -1734,7 +1590,7 @@ impl ItemsPaneView {
                 if let Some(row_idx) = self
                     .table_rows
                     .iter()
-                    .position(|r| matches!(r, TableRow::Item(i) if *i == item_idx))
+                    .position(|r| matches!(r, ListRow::Item { item_index: i, .. } if *i == item_idx))
                 {
                     self.table_scroll_handle.scroll_to_item(row_idx, strategy);
                 }
@@ -1771,7 +1627,7 @@ impl ItemsPaneView {
             match view_mode {
                 ViewMode::Cards => {
                     let row = self.card_rows.iter().position(|r| match r {
-                        CardListRow::Item { item_index, .. } => *item_index == item_idx,
+                        ListRow::Item { item_index, .. } => *item_index == item_idx,
                         _ => false,
                     });
                     if let Some(row_idx) = row {
@@ -1839,7 +1695,6 @@ impl ItemsPaneView {
             cx.open_url(&url);
         }
     }
-
 
     /// Eagerly predict the new center pane width when sidebars toggle, resize, or the viewport
     /// changes so Frame 1 already renders the right `CardTier`, `ToolbarMode`, `SortBarMode`, and
@@ -1959,9 +1814,11 @@ impl ItemsPaneView {
         let stretch = self.elastic.frame(elastic_on, window, cx);
 
         let body = if in_semantic {
-            render_semantic_hits_view(&self.state, &theme, cx)
+            self.leave_place(cx);
+            render_semantic_hits_view(&self.state, &self.results_list, &theme, cx)
         } else if in_fulltext {
-            render_fulltext_view(&self.state, &theme, cx)
+            self.leave_place(cx);
+            render_fulltext_view(&self.state, &self.results_list, &theme, cx)
         } else {
             match view_mode {
                 ViewMode::Cards => render_cards_view(self, &theme, stretch, cx),
@@ -2194,6 +2051,7 @@ fn semantic_match_badge(
 /// Quiet Paper Semantic & Hybrid search results view (`QuickSearchMode::Semantic`).
 pub fn render_semantic_hits_view(
     state: &Entity<AppState>,
+    results: &gpui::ListState,
     theme: &ThemeTokens,
     cx: &Context<ItemsPaneView>,
 ) -> gpui::AnyElement {
@@ -2205,15 +2063,6 @@ pub fn render_semantic_hits_view(
     let indexed_items = st.semantic.indexed_items;
     let total_items = st.semantic.total_items;
 
-    let match_bg = mix_hsla(theme.amber, 0.34, theme.card);
-    let hover_bg = theme.glass.row_hover;
-    let selected_bg = theme.glass.row_selected;
-    let open_pdf_bg = mix_hsla(theme.orange, 0.11, theme.card);
-    let open_pdf_border = mix_hsla(theme.orange, 0.32, theme.card);
-    let open_pdf_fg = theme.open_pill_fg;
-    let open_pdf_hover = mix_hsla(theme.orange, 0.18, theme.card);
-    let bar_track_bg = with_alpha(theme.foreground, 0.12);
-
     let mut scroll = div()
         .id("semantic-results-list")
         .debug_selector(|| "semantic-results-list".into())
@@ -2222,7 +2071,6 @@ pub fn render_semantic_hits_view(
         .flex_1()
         .min_h_0()
         .w_full()
-        .overflow_y_scroll()
         .pb(px(8.));
 
     if hits.is_empty() {
@@ -2268,335 +2116,9 @@ pub fn render_semantic_hits_view(
                 ),
         );
     } else {
-        for (idx, hit) in hits.iter().enumerate() {
-            let selected = st.is_selected(&hit.key);
-            let title_str = if hit.title.trim().is_empty() {
-                zn_ui_theme::tr(zn_i18n::MsgId::ListUntitled).to_string()
-            } else {
-                hit.title.clone()
-            };
-
-            let rel = if hit.relevance.is_finite() {
-                hit.relevance.clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let rel_pct = (rel * 100.0).round() as u32;
-            let (badge_icon, badge_label, badge_accent) =
-                semantic_match_badge(hit.lexical_rank.is_some(), hit.semantic_score.is_some());
-
-            let page_hint = hit.matched_page.map(|p| {
-                zn_ui_theme::tf(
-                    zn_i18n::MsgId::ReaderPageAbbr,
-                    &[("page", zn_i18n::Arg::Int(p as i64))],
-                )
-                .to_string()
-            });
-            let page_idx = hit
-                .matched_page
-                .map(|p| p.saturating_sub(1) as usize)
-                .unwrap_or(0);
-
-            let has_snippet = !hit.snippet.trim().is_empty();
-            let snippet_block = if has_snippet {
-                let (raw_plain, raw_mark_ranges) = crate::fulltext::parse_snippet(&hit.snippet);
-                let (truncated_plain, mark_ranges) =
-                    crate::fulltext::truncate_snippet_preserving_ranges(
-                        &raw_plain,
-                        raw_mark_ranges,
-                        420,
-                    );
-                let query_ranges =
-                    crate::fulltext::find_query_highlight_ranges(&truncated_plain, &query);
-                let mut combined_ranges = mark_ranges;
-                combined_ranges.extend(query_ranges);
-                let merged_ranges = crate::fulltext::merge_ranges(combined_ranges);
-                let (plain, shifted_ranges, snippet_rtl) =
-                    crate::fulltext::isolate_styled_snippet(truncated_plain, merged_ranges);
-                let highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = shifted_ranges
-                    .into_iter()
-                    .map(|r| {
-                        (
-                            r,
-                            HighlightStyle {
-                                background_color: Some(match_bg),
-                                font_weight: Some(FontWeight::SEMIBOLD),
-                                ..Default::default()
-                            },
-                        )
-                    })
-                    .collect();
-                Some((plain, highlights, snippet_rtl))
-            } else {
-                None
-            };
-
-            let mut meta = hit.creators_summary.clone();
-            if let Some(y) = hit.year {
-                if !meta.is_empty() {
-                    meta.push(' ');
-                }
-                meta.push_str(&format!("({y})"));
-            }
-
-            let state_click = state.clone();
-            let key_click = hit.key.clone();
-            let att_key_click = hit.matched_attachment_key.clone();
-            let hit_title_click = title_str.clone();
-            let query_click = query.clone();
-
-            let state_pdf = state.clone();
-            let key_pdf = hit.key.clone();
-            let att_key_pdf = hit.matched_attachment_key.clone();
-            let hit_title_pdf = title_str.clone();
-            let query_pdf = query.clone();
-
-            let title_rtl = is_rtl(&title_str);
-            let title_display = auto_bidi(&title_str);
-
-            // Header row: title + relevance bar + % + Open PDF
-            let relevance_meter = div()
-                .flex()
-                .flex_none()
-                .h(px(22.))
-                .items_center()
-                .gap(px(6.))
-                .rounded_full()
-                .bg(with_alpha(theme.muted, 0.7))
-                .px(px(8.))
-                .child(
-                    div()
-                        .w(px(54.))
-                        .h(px(5.))
-                        .rounded_full()
-                        .bg(bar_track_bg)
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .h_full()
-                                .w(px(54. * rel))
-                                .rounded_full()
-                                .bg(theme.primary),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(px(11. * theme.scale))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.foreground)
-                        .whitespace_nowrap()
-                        .child(format!("{rel_pct}%")),
-                );
-
-            let open_pdf_btn = div()
-                .id(("sem-open-pdf", idx))
-                .flex()
-                .flex_none()
-                .h(px(24.))
-                .items_center()
-                .gap(px(5.))
-                .rounded(px(theme.radius_md))
-                .border_1()
-                .border_color(open_pdf_border)
-                .bg(open_pdf_bg)
-                .px(px(9.))
-                .cursor_pointer()
-                .hover(move |s| s.bg(open_pdf_hover))
-                .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                    cx.stop_propagation();
-                    state_pdf.update(cx, |st, cx| {
-                        st.select_item(key_pdf.clone(), idx, false, false, cx);
-                        open_semantic_hit_pdf(
-                            st,
-                            &key_pdf,
-                            att_key_pdf.as_deref(),
-                            &hit_title_pdf,
-                            page_idx,
-                            &query_pdf,
-                            cx,
-                        );
-                    });
-                })
-                .child(icon("file-text", 13., open_pdf_fg))
-                .child(
-                    div()
-                        .text_size(px(11.5 * theme.scale))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(open_pdf_fg)
-                        .whitespace_nowrap()
-                        .child(zn_ui_theme::tr(zn_i18n::MsgId::ItemMenuOpenPdf)),
-                );
-
-            let header_row = div()
-                .flex()
-                .w_full()
-                .items_start()
-                .justify_between()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .font_family(theme.font_title.clone())
-                        .text_size(px(15.5 * theme.scale))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.foreground)
-                        .truncate()
-                        .when(title_rtl, |d| d.text_right())
-                        .child(title_display),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(relevance_meter)
-                        .child(open_pdf_btn),
-                );
-
-            // Meta + match-source badge + exact page pill
-            let mut meta_row = div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(6.))
-                .mt(px(2.));
-
-            if !meta.is_empty() {
-                let meta_rtl = is_rtl(&meta);
-                let meta_display = auto_bidi(&meta);
-                meta_row = meta_row.child(
-                    div()
-                        .text_size(px(12. * theme.scale))
-                        .text_color(theme.muted_foreground)
-                        .when(meta_rtl, |d| d.text_right())
-                        .child(meta_display),
-                );
-            }
-
-            meta_row = meta_row.child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .h(px(18.))
-                    .items_center()
-                    .gap(px(4.))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(if badge_accent {
-                        with_alpha(theme.primary, 0.24)
-                    } else {
-                        theme.border
-                    })
-                    .bg(if badge_accent {
-                        theme.primary_soft
-                    } else {
-                        theme.muted
-                    })
-                    .px(px(7.))
-                    .child(icon(
-                        badge_icon,
-                        11.,
-                        if badge_accent {
-                            theme.primary_deep
-                        } else {
-                            theme.muted_foreground
-                        },
-                    ))
-                    .child(
-                        div()
-                            .text_size(px(10.5 * theme.scale))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if badge_accent {
-                                theme.primary_deep
-                            } else {
-                                theme.muted_foreground
-                            })
-                            .whitespace_nowrap()
-                            .child(badge_label),
-                    ),
-            );
-
-            if let Some(page_lbl) = page_hint {
-                meta_row = meta_row.child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .h(px(18.))
-                        .items_center()
-                        .rounded_full()
-                        .bg(with_alpha(theme.primary, 0.10))
-                        .px(px(7.))
-                        .child(
-                            div()
-                                .text_size(px(10.5 * theme.scale))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.primary_deep)
-                                .whitespace_nowrap()
-                                .child(page_lbl),
-                        ),
-                );
-            }
-
-            let mut card = div()
-                .id(("sem-hit", idx))
-                .flex()
-                .flex_col()
-                .flex_none()
-                .w_full()
-                .gap(px(4.))
-                .rounded(px(theme.radius_lg))
-                .px(px(14.))
-                .py(px(10.))
-                .cursor_pointer()
-                .bg(if selected {
-                    selected_bg
-                } else {
-                    theme.card_surface_bg()
-                })
-                .border_1()
-                .border_color(theme.card_surface_border(selected))
-                .when(!selected, |d| d.hover(move |s| s.bg(hover_bg)))
-                .on_click(move |ev: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                    let mods = ev.modifiers();
-                    let ctrl = mods.control || mods.platform;
-                    state_click.update(cx, |st, cx| {
-                        st.select_item(key_click.clone(), idx, false, ctrl, cx);
-                        if ev.click_count() >= 2 && !ctrl {
-                            open_semantic_hit_pdf(
-                                st,
-                                &key_click,
-                                att_key_click.as_deref(),
-                                &hit_title_click,
-                                page_idx,
-                                &query_click,
-                                cx,
-                            );
-                        }
-                    });
-                })
-                .child(header_row)
-                .child(meta_row);
-
-            if let Some((plain, highlights, snippet_rtl)) = snippet_block {
-                card = card.child(
-                    div()
-                        .mt(px(3.))
-                        .rounded(px(theme.radius_md))
-                        .bg(with_alpha(theme.muted, 0.35))
-                        .px(px(10.))
-                        .py(px(7.))
-                        .text_size(px(12.5 * theme.scale))
-                        .line_height(px(18.5 * theme.scale))
-                        .text_color(theme.foreground)
-                        .when(snippet_rtl, |d| d.text_right())
-                        .child(StyledText::new(plain).with_highlights(highlights)),
-                );
-            }
-
-            scroll = scroll.child(div().w_full().px(px(10.)).py(px(2.)).child(card));
-        }
+        let (state, theme) = (state.clone(), theme.clone());
+        let rows = move |idx: usize, _: &mut Window, cx: &mut App| semantic_hit(&state, idx, &theme, cx);
+        scroll = scroll.child(gpui::list(results.clone(), rows).size_full());
     }
 
     let hit_count = hits.len() as i64;
@@ -2649,6 +2171,351 @@ pub fn render_semantic_hits_view(
         .into_any_element()
 }
 
+fn semantic_hit(state: &Entity<AppState>, idx: usize, theme: &ThemeTokens, cx: &App) -> gpui::AnyElement {
+    let st = state.read(cx);
+    let Some(hit) = st.hybrid_search_hits.get(idx) else {
+        return div().into_any_element();
+    };
+    let query = st.filter_query.trim().to_owned();
+    let match_bg = mix_hsla(theme.amber, 0.34, theme.card);
+    let hover_bg = theme.glass.row_hover;
+    let selected_bg = theme.glass.row_selected;
+    let open_pdf_bg = mix_hsla(theme.orange, 0.11, theme.card);
+    let open_pdf_border = mix_hsla(theme.orange, 0.32, theme.card);
+    let open_pdf_fg = theme.open_pill_fg;
+    let open_pdf_hover = mix_hsla(theme.orange, 0.18, theme.card);
+    let bar_track_bg = with_alpha(theme.foreground, 0.12);
+
+    let selected = st.is_selected(&hit.key);
+    let title_str = if hit.title.trim().is_empty() {
+        zn_ui_theme::tr(zn_i18n::MsgId::ListUntitled).to_string()
+    } else {
+        hit.title.clone()
+    };
+
+    let rel = if hit.relevance.is_finite() {
+        hit.relevance.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let rel_pct = (rel * 100.0).round() as u32;
+    let (badge_icon, badge_label, badge_accent) =
+        semantic_match_badge(hit.lexical_rank.is_some(), hit.semantic_score.is_some());
+
+    let page_hint = hit.matched_page.map(|p| {
+        zn_ui_theme::tf(
+            zn_i18n::MsgId::ReaderPageAbbr,
+            &[("page", zn_i18n::Arg::Int(p as i64))],
+        )
+        .to_string()
+    });
+    let page_idx = hit
+        .matched_page
+        .map(|p| p.saturating_sub(1) as usize)
+        .unwrap_or(0);
+
+    let has_snippet = !hit.snippet.trim().is_empty();
+    let snippet_block = if has_snippet {
+        let (raw_plain, raw_mark_ranges) = crate::fulltext::parse_snippet(&hit.snippet);
+        let (truncated_plain, mark_ranges) =
+            crate::fulltext::truncate_snippet_preserving_ranges(
+                &raw_plain,
+                raw_mark_ranges,
+                420,
+            );
+        let query_ranges =
+            crate::fulltext::find_query_highlight_ranges(&truncated_plain, &query);
+        let mut combined_ranges = mark_ranges;
+        combined_ranges.extend(query_ranges);
+        let merged_ranges = crate::fulltext::merge_ranges(combined_ranges);
+        let (plain, shifted_ranges, snippet_rtl) =
+            crate::fulltext::isolate_styled_snippet(truncated_plain, merged_ranges);
+        let highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = shifted_ranges
+            .into_iter()
+            .map(|r| {
+                (
+                    r,
+                    HighlightStyle {
+                        background_color: Some(match_bg),
+                        font_weight: Some(FontWeight::SEMIBOLD),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        Some((plain, highlights, snippet_rtl))
+    } else {
+        None
+    };
+
+    let mut meta = hit.creators_summary.clone();
+    if let Some(y) = hit.year {
+        if !meta.is_empty() {
+            meta.push(' ');
+        }
+        meta.push_str(&format!("({y})"));
+    }
+
+    let state_click = state.clone();
+    let key_click = hit.key.clone();
+    let att_key_click = hit.matched_attachment_key.clone();
+    let hit_title_click = title_str.clone();
+    let query_click = query.clone();
+
+    let state_pdf = state.clone();
+    let key_pdf = hit.key.clone();
+    let att_key_pdf = hit.matched_attachment_key.clone();
+    let hit_title_pdf = title_str.clone();
+    let query_pdf = query.clone();
+
+    let title_rtl = is_rtl(&title_str);
+    let title_display = auto_bidi(&title_str);
+
+    // Header row: title + relevance bar + % + Open PDF
+    let relevance_meter = div()
+        .flex()
+        .flex_none()
+        .h(px(22.))
+        .items_center()
+        .gap(px(6.))
+        .rounded_full()
+        .bg(with_alpha(theme.muted, 0.7))
+        .px(px(8.))
+        .child(
+            div()
+                .w(px(54.))
+                .h(px(5.))
+                .rounded_full()
+                .bg(bar_track_bg)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h_full()
+                        .w(px(54. * rel))
+                        .rounded_full()
+                        .bg(theme.primary),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(11. * theme.scale))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.foreground)
+                .whitespace_nowrap()
+                .child(format!("{rel_pct}%")),
+        );
+
+    let open_pdf_btn = div()
+        .id(("sem-open-pdf", idx))
+        .flex()
+        .flex_none()
+        .h(px(24.))
+        .items_center()
+        .gap(px(5.))
+        .rounded(px(theme.radius_md))
+        .border_1()
+        .border_color(open_pdf_border)
+        .bg(open_pdf_bg)
+        .px(px(9.))
+        .cursor_pointer()
+        .hover(move |s| s.bg(open_pdf_hover))
+        .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+            cx.stop_propagation();
+            state_pdf.update(cx, |st, cx| {
+                st.select_item(key_pdf.clone(), idx, false, false, cx);
+                open_semantic_hit_pdf(
+                    st,
+                    &key_pdf,
+                    att_key_pdf.as_deref(),
+                    &hit_title_pdf,
+                    page_idx,
+                    &query_pdf,
+                    cx,
+                );
+            });
+        })
+        .child(icon("file-text", 13., open_pdf_fg))
+        .child(
+            div()
+                .text_size(px(11.5 * theme.scale))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(open_pdf_fg)
+                .whitespace_nowrap()
+                .child(zn_ui_theme::tr(zn_i18n::MsgId::ItemMenuOpenPdf)),
+        );
+
+    let header_row = div()
+        .flex()
+        .w_full()
+        .items_start()
+        .justify_between()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .font_family(theme.font_title.clone())
+                .text_size(px(15.5 * theme.scale))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.foreground)
+                .truncate()
+                .when(title_rtl, |d| d.text_right())
+                .child(title_display),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(6.))
+                .child(relevance_meter)
+                .child(open_pdf_btn),
+        );
+
+    // Meta + match-source badge + exact page pill
+    let mut meta_row = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.))
+        .mt(px(2.));
+
+    if !meta.is_empty() {
+        let meta_rtl = is_rtl(&meta);
+        let meta_display = auto_bidi(&meta);
+        meta_row = meta_row.child(
+            div()
+                .text_size(px(12. * theme.scale))
+                .text_color(theme.muted_foreground)
+                .when(meta_rtl, |d| d.text_right())
+                .child(meta_display),
+        );
+    }
+
+    meta_row = meta_row.child(
+        div()
+            .flex()
+            .flex_none()
+            .h(px(18.))
+            .items_center()
+            .gap(px(4.))
+            .rounded_full()
+            .border_1()
+            .border_color(if badge_accent {
+                with_alpha(theme.primary, 0.24)
+            } else {
+                theme.border
+            })
+            .bg(if badge_accent {
+                theme.primary_soft
+            } else {
+                theme.muted
+            })
+            .px(px(7.))
+            .child(icon(
+                badge_icon,
+                11.,
+                if badge_accent {
+                    theme.primary_deep
+                } else {
+                    theme.muted_foreground
+                },
+            ))
+            .child(
+                div()
+                    .text_size(px(10.5 * theme.scale))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if badge_accent {
+                        theme.primary_deep
+                    } else {
+                        theme.muted_foreground
+                    })
+                    .whitespace_nowrap()
+                    .child(badge_label),
+            ),
+    );
+
+    if let Some(page_lbl) = page_hint {
+        meta_row = meta_row.child(
+            div()
+                .flex()
+                .flex_none()
+                .h(px(18.))
+                .items_center()
+                .rounded_full()
+                .bg(with_alpha(theme.primary, 0.10))
+                .px(px(7.))
+                .child(
+                    div()
+                        .text_size(px(10.5 * theme.scale))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.primary_deep)
+                        .whitespace_nowrap()
+                        .child(page_lbl),
+                ),
+        );
+    }
+
+    let mut card = div()
+        .id(("sem-hit", idx))
+        .debug_selector(|| format!("result-{idx}"))
+        .flex()
+        .flex_col()
+        .flex_none()
+        .w_full()
+        .gap(px(4.))
+        .rounded(px(theme.radius_lg))
+        .px(px(14.))
+        .py(px(10.))
+        .cursor_pointer()
+        .bg(if selected {
+            selected_bg
+        } else {
+            theme.card_surface_bg()
+        })
+        .border_1()
+        .border_color(theme.card_surface_border(selected))
+        .when(!selected, |d| d.hover(move |s| s.bg(hover_bg)))
+        .on_click(move |ev: &ClickEvent, _w: &mut Window, cx: &mut App| {
+            let mods = ev.modifiers();
+            let ctrl = mods.control || mods.platform;
+            state_click.update(cx, |st, cx| {
+                st.select_item(key_click.clone(), idx, false, ctrl, cx);
+                if ev.click_count() >= 2 && !ctrl {
+                    open_semantic_hit_pdf(
+                        st,
+                        &key_click,
+                        att_key_click.as_deref(),
+                        &hit_title_click,
+                        page_idx,
+                        &query_click,
+                        cx,
+                    );
+                }
+            });
+        })
+        .child(header_row)
+        .child(meta_row);
+
+    if let Some((plain, highlights, snippet_rtl)) = snippet_block {
+        card = card.child(
+            div()
+                .mt(px(3.))
+                .rounded(px(theme.radius_md))
+                .bg(with_alpha(theme.muted, 0.35))
+                .px(px(10.))
+                .py(px(7.))
+                .text_size(px(12.5 * theme.scale))
+                .line_height(px(18.5 * theme.scale))
+                .text_color(theme.foreground)
+                .when(snippet_rtl, |d| d.text_right())
+                .child(StyledText::new(plain).with_highlights(highlights)),
+        );
+    }
+
+    div().w_full().px(px(10.)).py(px(2.)).child(card).into_any_element()
+}
+
 /// Left / Right: close or open the attachments and notes under the primary item.
 fn set_primary_item_open(st: &mut AppState, open: bool, cx: &mut Context<AppState>) {
     let Some(key) = st.primary_selected.clone() else {
@@ -2666,49 +2533,6 @@ fn set_primary_item_open(st: &mut AppState, open: bool, cx: &mut Context<AppStat
 /// `+` and `-`: open every listed item that has attachments or notes, or close every item.
 fn set_all_items_open(st: &mut AppState, open: bool, cx: &mut Context<AppState>) {
     st.set_all_items_expanded(open, cx);
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ListNavEntry {
-    Item {
-        item_index: usize,
-        key: String,
-    },
-    Child {
-        parent_index: usize,
-        parent_key: String,
-        child_key: String,
-        child_type: String,
-    },
-}
-
-/// Flattened visible items and child rows of expanded items, in visual order.
-fn visible_nav_entries(st: &AppState) -> Vec<ListNavEntry> {
-    let order = visible_item_indices(st);
-    let mut out = Vec::with_capacity(order.len());
-    for item_index in order {
-        let Some(item) = st.items.get(item_index) else {
-            continue;
-        };
-        let key = item.key.clone();
-        out.push(ListNavEntry::Item {
-            item_index,
-            key: key.clone(),
-        });
-        if (item.attachment_count + item.note_count) > 0 && st.expanded_items.contains(&key) {
-            if let Some(children) = st.item_children.get(&key) {
-                for child in in_order(children, st.child_order) {
-                    out.push(ListNavEntry::Child {
-                        parent_index: item_index,
-                        parent_key: key.clone(),
-                        child_key: child.key.clone(),
-                        child_type: child.item_type.clone(),
-                    });
-                }
-            }
-        }
-    }
-    out
 }
 
 /// Shared helper for selecting a child attachment or note row (mouse click or keyboard).
@@ -2760,20 +2584,6 @@ fn highlight_first_entry(st: &mut AppState) {
         open.highlight =
             open.items.iter().position(|it| matches!(it, PopupMenuItem::Action { disabled: false, .. }));
     }
-}
-
-fn visible_item_indices(st: &AppState) -> Vec<usize> {
-    if st.group_by == GroupBy::None {
-        return (0..st.items.len()).collect();
-    }
-    let groups = compute_groups(st);
-    let mut out = Vec::with_capacity(st.items.len());
-    for g in groups {
-        if !st.collapsed_groups.contains(&g.key) {
-            out.extend(g.item_indices);
-        }
-    }
-    out
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

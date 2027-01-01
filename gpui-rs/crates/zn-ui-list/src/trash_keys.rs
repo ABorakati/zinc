@@ -20,15 +20,14 @@ impl ItemsPaneView {
             // Only items the list shows: a selection that a search, a filter or a collapsed group hid is
             // never trashed.
             let mut keys = st.delete_target_keys();
-            let shows_items = !st.fulltext_results_shown() && !st.is_semantic_results_mode();
-            if shows_items && st.group_by != GroupBy::None {
+            if st.group_by != GroupBy::None {
                 let shown: HashSet<&str> =
-                    crate::visible_item_indices(st).into_iter().map(|i| st.items[i].key.as_str()).collect();
+                    crate::rows::shown_items(st).into_iter().map(|i| st.items[i].key.as_str()).collect();
                 keys.retain(|key| shown.contains(key.as_str()));
             }
             // The attachment or note selected below an item, not the item. After Select All, all the items.
             if let Some((parent_key, child_key)) = child
-                && shows_items
+                && !st.ranked_results_shown()
                 && st.selected_keys.len() <= 1
             {
                 if !keys.contains(&parent_key) {
@@ -54,9 +53,8 @@ impl ItemsPaneView {
                 return None;
             }
             st.extra.next_after_removal = item_after_removal(st, &keys).map(|next| (keys.clone(), next));
-            // The Trash only ever deletes for good, and always asks first. These two kinds of search also find
-            // papers that are not in it.
-            if st.view == LibraryView::Trash && !st.is_semantic_results_mode() && !st.fulltext_results_shown() {
+            // The Trash only ever deletes for good, and always asks first.
+            if st.view == LibraryView::Trash {
                 st.confirm_delete_permanently(&keys, cx);
                 return None;
             }
@@ -82,13 +80,7 @@ impl ItemsPaneView {
 
 /// The key of the item to select once `removed` are gone: the one below the last of them, else the one above it.
 fn item_after_removal(st: &AppState, removed: &[String]) -> Option<String> {
-    let shown: Vec<&str> = if st.is_semantic_results_mode() {
-        st.hybrid_search_hits.iter().map(|hit| hit.key.as_str()).collect()
-    } else if st.fulltext_results_shown() {
-        st.fulltext_hits.iter().map(|hit| hit.key.as_str()).collect()
-    } else {
-        crate::visible_item_indices(st).into_iter().map(|i| st.items[i].key.as_str()).collect()
-    };
+    let shown: Vec<&str> = crate::rows::shown_items(st).into_iter().map(|i| st.items[i].key.as_str()).collect();
     let removed: HashSet<&str> = removed.iter().map(String::as_str).collect();
     let last = shown.iter().rposition(|key| removed.contains(key))?;
     let next = shown.get(last + 1).or_else(|| shown[..last].iter().rev().find(|key| !removed.contains(*key)))?;
@@ -301,12 +293,10 @@ mod tests {
         state.update(vcx, |st, _| {
             st.qmode = QuickSearchMode::Fulltext;
             st.filter_query = "article".into();
-            let hit = |key: &str| {
-                serde_json::json!({ "key": key, "title": "", "creatorsSummary": "", "year": null, "snippet": "",
-                                    "matchedIn": [], "rank": 0.0 })
-            };
-            st.fulltext_hits =
-                serde_json::from_value(["ARTICLE4", "ARTICLE1", "ARTICLE3"].map(hit).to_vec().into()).expect("hits");
+            st.group_by = GroupBy::Year;
+            let place = |key: &str| ["ARTICLE4", "ARTICLE1", "ARTICLE3"].iter().position(|known| *known == key);
+            st.items.retain(|item| place(&item.key).is_some());
+            st.items.sort_by_key(|item| place(&item.key));
             let after = |removed: &str| super::item_after_removal(st, &[removed.to_owned()]);
             assert_eq!(after("ARTICLE4").as_deref(), Some("ARTICLE1"));
             assert_eq!(after("ARTICLE3").as_deref(), Some("ARTICLE1"));

@@ -5,8 +5,9 @@
 use gpui::{Context, ListOffset, point, px};
 use zn_ui_state::{LibraryView, ViewMode};
 
-use crate::cards::{CardListRow, card_base_query_sig};
-use crate::table::{TableRow, row_height};
+use crate::cards::card_base_query_sig;
+use crate::rows::ListRow;
+use crate::table::row_height;
 use crate::{ItemsPaneView, RowCacheKey};
 
 /// How many rows are remembered from the top one on: if that one goes, the next that is left takes its place.
@@ -24,11 +25,33 @@ pub(crate) struct Place {
     /// How much of the top row is above the edge.
     above: f32,
     keys: Vec<String>,
+    /// The list went to this paper after it was sorted, and nobody has scrolled since. The values that a plugin sorts
+    /// by come later and can move it again.
+    went_to: Option<String>,
     /// For [`zn_ui_state::AppState::list_rows_used`].
     used: usize,
 }
 
 impl ItemsPaneView {
+    /// The results of a full-text or semantic search are on screen instead: the list comes back in another order.
+    /// The results of another search start with the best one. Call this before they are drawn.
+    pub(crate) fn leave_place(&mut self, cx: &mut Context<Self>) {
+        for place in &mut self.places {
+            place.order = 0;
+        }
+        let st = self.state.read(cx);
+        let now = (card_base_query_sig(st), st.list_rows_revision());
+        let count = st.items.len();
+        if !st.search_pending && self.results_of != now {
+            let top = self.results_list.logical_scroll_top();
+            self.results_list.reset(count);
+            if self.results_of.0 == now.0 {
+                self.results_list.scroll_to(top);
+            }
+            self.results_of = now;
+        }
+    }
+
     /// Call this after the rows are built, and before they are drawn.
     pub(crate) fn keep_place(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
         let st = self.state.read(cx);
@@ -49,9 +72,11 @@ impl ItemsPaneView {
         let some_above = if mode == ViewMode::Table { 6 } else { 1 };
         let row_of = |this: &Self, key: &str| (0..this.row_count(mode)).find(|row| this.row_key(mode, *row, cx) == Some(key));
         let old = &self.places[mode as usize];
+        let mut went_to = None;
         if old.rows.is_some_and(|known| known != rows) && old.shown.as_ref() == Some(&shown) {
             let at_top = old.top == 0 && old.above <= 0.;
-            if old.order == order {
+            let again = old.went_to.is_some() && old.went_to == selected;
+            if old.order == order && !again {
                 // At the very top it stays there, so that a new first paper shows.
                 if !at_top {
                     let found = (0..self.row_count(mode))
@@ -67,6 +92,7 @@ impl ItemsPaneView {
                 // Sorted or grouped in another way, or a search was cleared: the selected paper stays in sight. New
                 // results start with the best one.
                 let wanted = selected.clone().filter(|_| search.is_empty() || search == old.search);
+                went_to = wanted.clone();
                 let row = wanted.and_then(|key| row_of(self, &key));
                 self.scroll_row_to_top(mode, row.unwrap_or(0).saturating_sub(some_above), 0., cx);
             }
@@ -92,14 +118,22 @@ impl ItemsPaneView {
         }
         let count = self.row_count(mode);
         let item = |row: usize| match mode {
-            ViewMode::Cards => if let CardListRow::Item { item_index, .. } = self.card_rows[row] { item_index + 1 } else { 0 },
-            ViewMode::Table => if let TableRow::Item(index) = self.table_rows[row] { index + 1 } else { 0 },
+            ViewMode::Cards => match self.card_rows[row] {
+                ListRow::GroupHeader { .. } => 0,
+                ListRow::Item { item_index, .. } => item_index + 1,
+                ListRow::Child { parent_index, .. } => parent_index + 1,
+            },
+            ViewMode::Table => match self.table_rows[row] {
+                ListRow::GroupHeader { .. } => 0,
+                ListRow::Item { item_index: index, .. } => index + 1,
+                ListRow::Child { parent_index, .. } => parent_index + 1,
+            },
         };
         let used = if top == 0 && above <= 0. { 0 } else { (top..count.min(top + ROWS)).map(item).max().unwrap_or(0) };
         self.state.read(cx).list_rows_used.set(used);
         let keys = (top..count.min(top + ROWS)).map(|row| self.row_key(mode, row, cx).unwrap_or_default().to_owned());
         let keys = keys.collect();
-        self.places[mode as usize] = Place { rows: Some(rows), shown: Some(shown), order, search, top, above, keys, used };
+        self.places[mode as usize] = Place { rows: Some(rows), shown: Some(shown), order, search, top, above, keys, went_to, used };
     }
 
     fn row_count(&self, mode: ViewMode) -> usize {
@@ -113,14 +147,14 @@ impl ItemsPaneView {
         let item = |index: usize| self.state.read(cx).items.get(index).map(|item| item.key.as_str());
         match mode {
             ViewMode::Cards => match self.card_rows.get(row)? {
-                CardListRow::GroupHeader { group_key, .. } => Some(group_key),
-                CardListRow::Item { item_index, .. } => item(*item_index),
-                CardListRow::Child { child, .. } => Some(&child.key),
+                ListRow::GroupHeader { group_key, .. } => Some(group_key),
+                ListRow::Item { item_index, .. } => item(*item_index),
+                ListRow::Child { child, .. } => Some(&child.key),
             },
             ViewMode::Table => match self.table_rows.get(row)? {
-                TableRow::GroupHeader { group_key, .. } => Some(group_key),
-                TableRow::Item(index) => item(*index),
-                TableRow::Child { child, .. } => Some(&child.key),
+                ListRow::GroupHeader { group_key, .. } => Some(group_key),
+                ListRow::Item { item_index: index, .. } => item(*index),
+                ListRow::Child { child, .. } => Some(&child.key),
             },
         }
     }
@@ -158,8 +192,8 @@ impl ItemsPaneView {
         let mode = self.state.read(cx).view_mode;
         let (top, above) = self.top_row(mode, cx);
         let paper = |row: &usize| match mode {
-            ViewMode::Cards => matches!(self.card_rows[*row], CardListRow::Item { .. }),
-            ViewMode::Table => matches!(self.table_rows[*row], TableRow::Item(_)),
+            ViewMode::Cards => matches!(self.card_rows[*row], ListRow::Item { .. }),
+            ViewMode::Table => matches!(self.table_rows[*row], ListRow::Item { item_index: _, .. }),
         };
         let row = (top..self.row_count(mode)).find(paper)?;
         Some((self.row_key(mode, row, cx)?.to_owned(), if row == top { above } else { 0. }))

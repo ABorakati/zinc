@@ -8,13 +8,15 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 
-- **Large libraries react faster:** after a change, Zinc reads only the papers that changed instead of the whole list. Undoing, duplicating, attaching a file, adding a note or a tag, sorting and grouping no longer get slow with thousands of papers.
+- **Large libraries react faster:** after a change, Zinc reads only the papers that changed instead of the whole list. Undoing, duplicating, attaching a file, adding a note or a tag, sorting and grouping no longer get slow with thousands of papers. Long lists of full-text and semantic results no longer make it pause either.
+- **Full-text and semantic search look where you are:** in a collection, with a tag or in the Trash, they find only the papers there, like the other kinds of search. Before, they always searched the whole library.
 
 ### Fixed
 
+- **The keyboard works in full-text and semantic results:** the arrow keys, `Home`, `End` and `Ctrl+A` go by the results on screen. Before, they selected papers that the results did not show, and a command for several papers could change those.
 - **The list always shows your last change:** a paper that you deleted while the list was being refreshed could come back on screen, and an edit could show its old text.
 - **Results stay up to date while you search:** after you edit a note, papers that no longer match leave the results. Semantic search no longer finds papers that are in the Trash or in another library, and without a text it no longer blocks sorting and switching collections.
-- **A search in the Trash no longer erases other papers:** full-text and semantic search also find papers that are not in the Trash. Deleting one of them there erased it for good after the usual question. Now it moves to the Trash, and only papers in the Trash can be deleted permanently.
+- **A search in the Trash no longer erases other papers:** full-text and semantic search also found papers that were not in the Trash. Deleting one of them there erased it for good after the usual question. Now they find only what is in the Trash, and nothing else can be deleted permanently.
 - **Undo in a semantic search:** a paper that you deleted from the results comes back into them.
 - **Sort within months:** with the list grouped by **Date Added** or **Date Modified**, sorting by another column, such as the title, changed nothing. Now it sorts the papers of each month.
 - **The selected paper stays in sight:** when you sort or group the list, or switch between **List** and **Classic**, the list goes to the selected paper. Before, it often went to the top or stayed somewhere else.

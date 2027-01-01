@@ -530,11 +530,138 @@ fn a_copy_far_down_is_selected_and_in_sight(cx: &mut TestAppContext) {
     assert!(in_sight(&r, &copy));
 }
 
-/// A full-text or semantic search finds papers outside the Trash also while the Trash is open.
+/// The values that a plugin sorts by can arrive a while after the click, and move every row again.
 #[gpui::test]
-fn a_search_in_the_trash_never_erases_a_paper_that_is_not_in_it(cx: &mut TestAppContext) {
-    use zn_ui_state::{LibraryView, MenuAction, QuickSearchMode};
-    let mut r = app_rig(120, cx);
+fn the_selected_paper_stays_in_sight_when_the_order_settles_later(cx: &mut TestAppContext) {
+    use zn_ui_state::{SortDir, SortLevel, ViewMode};
+    let mut r = app_rig(1_000, cx);
+    for mode in [ViewMode::Cards, ViewMode::Table] {
+        r.state.update(r.cx, |st, cx| st.set_view_mode(mode, cx));
+        let selected = select_in_the_middle(&mut r);
+        let dir = if mode == ViewMode::Cards { SortDir::Asc } else { SortDir::Desc };
+        r.state.update(r.cx, |st, cx| st.set_sort_levels(vec![SortLevel { key: "title".into(), dir }], cx));
+        calm(&mut r);
+        let settle = |r: &mut Rig, last_digits_first: bool| {
+            r.state.update(r.cx, |st, cx| {
+                st.items.sort_by_key(|item| {
+                    let number = item.key.chars();
+                    if last_digits_first { number.rev().collect::<String>() } else { number.collect() }
+                });
+                st.bump_items_revision();
+                cx.notify();
+            });
+            calm(r);
+        };
+        settle(&mut r, true);
+        assert!(in_sight(&r, &selected), "{mode:?}: after sorting");
+        // Whoever has selected another paper since keeps the place.
+        let first = first_paper(&r).expect("a paper").0;
+        r.state.update(r.cx, |st, cx| {
+            let at = st.items.iter().position(|item| item.key == first).unwrap();
+            st.select_item(st.items[at + 3].key.clone(), at + 3, false, false, cx);
+        });
+        calm(&mut r);
+        settle(&mut r, false);
+        assert!(in_sight(&r, &first), "{mode:?}: after a click");
+    }
+}
+
+/// The papers on screen, whichever kind of search is on.
+fn shown(r: &Rig) -> Vec<String> {
+    r.cx.read(|cx| {
+        let st = r.state.read(cx);
+        if st.fulltext_results_shown() {
+            st.fulltext_hits.iter().map(|hit| hit.key.clone()).collect()
+        } else if st.is_semantic_results_mode() {
+            st.hybrid_search_hits.iter().map(|hit| hit.key.clone()).collect()
+        } else {
+            st.items.iter().map(|item| item.key.clone()).collect()
+        }
+    })
+}
+
+/// Keys act on the results, in their order.
+#[gpui::test]
+fn the_keyboard_works_in_the_results_of_each_search(cx: &mut TestAppContext) {
+    use zn_ui_state::QuickSearchMode;
+    let mut r = app_rig(300, cx);
+    for mode in [QuickSearchMode::Everything, QuickSearchMode::Fulltext, QuickSearchMode::Semantic] {
+        r.state.update(r.cx, |st, cx| {
+            st.set_group_by(if mode == QuickSearchMode::Everything { GroupBy::None } else { GroupBy::Year }, cx);
+            st.set_qmode(mode, cx);
+            st.set_filter_query("calibration".into(), cx);
+        });
+        calm(&mut r);
+        let results = shown(&r);
+        assert!((10..200).contains(&results.len()), "{mode:?}: {}", results.len());
+        r.state.update(r.cx, |st, cx| st.select_item(results[1].clone(), 1, false, false, cx));
+        let list = r.cx.read(|cx| gpui::Focusable::focus_handle(r.view.read(cx), cx));
+        r.cx.update(|window, cx| list.focus(window, cx));
+        let primary = |r: &Rig| r.cx.read(|cx| r.state.read(cx).primary_selected.clone());
+        r.cx.simulate_keystrokes("down");
+        assert_eq!(primary(&r).as_ref(), Some(&results[2]), "{mode:?}: down");
+        r.cx.simulate_keystrokes("end");
+        assert_eq!(primary(&r).as_ref(), results.last(), "{mode:?}: end");
+        if mode != QuickSearchMode::Everything {
+            calm(&mut r);
+            let last: &'static str = format!("result-{}", results.len() - 1).leak();
+            let bounds = r.cx.debug_bounds(last).expect("the last result is drawn");
+            let window = r.cx.update(|window, _| window.viewport_size());
+            assert!(bounds.bottom() <= window.height && bounds.top() > px(0.), "{mode:?}: {bounds:?}");
+        }
+        r.cx.simulate_keystrokes("home shift-down");
+        assert_eq!(r.cx.read(|cx| r.state.read(cx).selected_keys.clone()), results[..2], "{mode:?}: shift and down");
+        r.cx.simulate_keystrokes("ctrl-a");
+        assert_eq!(r.cx.read(|cx| r.state.read(cx).selected_keys.clone()), results, "{mode:?}: select all");
+        // Afterwards the whole list is back.
+        r.state.update(r.cx, |st, cx| st.set_filter_query(String::new(), cx));
+        calm(&mut r);
+        assert_eq!(shown(&r).len(), 300, "{mode:?}: without the search");
+    }
+}
+
+/// Each kind of search looks only where one is: in this collection, with this tag, or in the Trash.
+#[gpui::test]
+fn each_search_looks_only_where_one_is(cx: &mut TestAppContext) {
+    use zn_ui_state::{LibraryView, QuickSearchMode};
+    let mut r = app_rig(600, cx);
+    let trashed: Vec<String> = r.cx.read(|cx| r.state.read(cx).items.iter().step_by(3).map(|item| item.key.clone()).collect());
+    r.state.update(r.cx, |st, cx| st.set_items_deleted(&trashed, true, cx));
+    calm(&mut r);
+    let tag = r.cx.read(|cx| {
+        let items = &r.state.read(cx).items;
+        let found = items.iter().find(|item| item.title.to_lowercase().contains("calibration")).expect("a paper");
+        found.tags.as_ref().expect("tags")[0].tag.clone()
+    });
+    for mode in QuickSearchMode::ALL {
+        for (view, tag) in [(LibraryView::Collection("LCOL0001".into()), None), (LibraryView::MyLibrary, Some(tag.as_str())), (LibraryView::Trash, None), (LibraryView::MyLibrary, None)] {
+            r.state.update(r.cx, |st, cx| {
+                st.set_filter_query(String::new(), cx);
+                st.clear_tag_filter(cx);
+                st.set_view(view.clone(), cx);
+                if let Some(tag) = tag {
+                    st.toggle_tag_filter(tag, cx);
+                }
+            });
+            calm(&mut r);
+            let here: std::collections::HashSet<String> = shown(&r).into_iter().collect();
+            r.state.update(r.cx, |st, cx| {
+                st.set_qmode(*mode, cx);
+                st.set_filter_query("calibration".into(), cx);
+            });
+            calm(&mut r);
+            let results = shown(&r);
+            assert!(!results.is_empty(), "{mode:?} {view:?} {tag:?}");
+            assert!(results.iter().all(|key| here.contains(key)), "{mode:?} {view:?} {tag:?}");
+        }
+    }
+}
+
+/// Only what is in the Trash can be erased.
+#[gpui::test]
+fn a_paper_that_is_not_in_the_trash_is_never_erased(cx: &mut TestAppContext) {
+    use zn_ui_state::MenuAction;
+    let mut r = app_rig(60, cx);
     let deleted = |r: &Rig, key: &str| -> Option<i64> {
         r.cx.read(|cx| {
             let sql = "SELECT deleted FROM items WHERE key = ?";
@@ -542,36 +669,12 @@ fn a_search_in_the_trash_never_erases_a_paper_that_is_not_in_it(cx: &mut TestApp
             rows.first().and_then(|row| row.get_i64("deleted"))
         })
     };
-    for (mode, from_menu) in [(QuickSearchMode::Fulltext, false), (QuickSearchMode::Fulltext, true), (QuickSearchMode::Semantic, false)] {
-        r.state.update(r.cx, |st, cx| {
-            st.set_view(LibraryView::Trash, cx);
-            st.set_qmode(mode, cx);
-            st.set_filter_query("calibration".into(), cx);
-        });
-        calm(&mut r);
-        let key = r.cx.read(|cx| {
-            let st = r.state.read(cx);
-            if mode == QuickSearchMode::Fulltext { st.fulltext_hits[0].key.clone() } else { st.hybrid_search_hits[0].key.clone() }
-        });
-        assert_eq!(deleted(&r, &key), Some(0), "{mode:?} finds a paper that is not in the Trash");
-        r.state.update(r.cx, |st, cx| st.select_item(key.clone(), 0, false, false, cx));
-        if from_menu {
-            r.state.update(r.cx, |st, cx| st.run_menu_action(MenuAction::ConfirmDeletePermanently(vec![key.clone()]), cx));
-        } else {
-            let list = r.cx.read(|cx| gpui::Focusable::focus_handle(r.view.read(cx), cx));
-            r.cx.update(|window, cx| list.focus(window, cx));
-            r.cx.simulate_keystrokes("delete");
-        }
-        r.state.update(r.cx, |st, cx| {
-            if let Some(zn_ui_state::ActiveDialog::TrashConfirm(action)) = st.open_dialog.take() {
-                st.confirm_trash_action(&action, cx);
-            }
-            st.delete_permanently(&["STR00050".into()], cx);
-        });
-        calm(&mut r);
-        assert_eq!(deleted(&r, &key), Some(1), "{mode:?}: it is in the Trash now");
-        assert_eq!(deleted(&r, "STR00050"), Some(0), "only what is in the Trash can be erased");
-    }
+    r.state.update(r.cx, |st, cx| {
+        st.delete_permanently(&["STR00050".into()], cx);
+        st.run_menu_action(MenuAction::ConfirmDeletePermanently(vec!["STR00051".into()]), cx);
+    });
+    calm(&mut r);
+    assert_eq!((deleted(&r, "STR00050"), deleted(&r, "STR00051")), (Some(0), Some(1)));
 }
 
 /// A refresh reads the library on another thread. A change that is made meanwhile, at whatever moment, is not undone
@@ -724,18 +827,7 @@ fn the_list_works_while_semantic_search_waits_for_a_text(cx: &mut TestAppContext
 fn delete_and_undo_work_in_each_kind_of_search(cx: &mut TestAppContext) {
     use zn_ui_state::QuickSearchMode;
     let mut r = app_rig(300, cx);
-    let results = |r: &Rig| -> Vec<String> {
-        r.cx.read(|cx| {
-            let st = r.state.read(cx);
-            if st.fulltext_results_shown() {
-                st.fulltext_hits.iter().map(|hit| hit.key.clone()).collect()
-            } else if st.is_semantic_results_mode() {
-                st.hybrid_search_hits.iter().map(|hit| hit.key.clone()).collect()
-            } else {
-                st.items.iter().map(|item| item.key.clone()).collect()
-            }
-        })
-    };
+    let results = shown;
     for mode in QuickSearchMode::ALL {
         r.state.update(r.cx, |st, cx| {
             st.set_qmode(*mode, cx);

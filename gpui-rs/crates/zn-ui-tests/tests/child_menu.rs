@@ -353,7 +353,7 @@ fn a_hidden_row_has_no_menu(cx: &mut TestAppContext, hide: fn(&mut AppState, &mu
         assert!(!menu(&mut r), "{child:?}: hidden");
         r.state.update(r.cx, |s, cx| {
             s.collapsed_groups.clear();
-            s.filter_query.clear();
+            s.set_filter_query(String::new(), cx);
             s.bump_items_revision();
             cx.notify();
         });
@@ -371,9 +371,9 @@ fn a_row_in_a_collapsed_group_has_no_menu(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_row_behind_the_full_text_results_has_no_menu(cx: &mut TestAppContext) {
-    a_hidden_row_has_no_menu(cx, |s, _| {
-        s.qmode = QuickSearchMode::Fulltext;
-        s.filter_query = "paper".into();
+    a_hidden_row_has_no_menu(cx, |s, cx| {
+        s.set_qmode(QuickSearchMode::Fulltext, cx);
+        s.set_filter_query("nothing has this".into(), cx);
     });
 }
 

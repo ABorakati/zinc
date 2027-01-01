@@ -211,7 +211,7 @@ pub(super) struct ListLoadOutcome {
 
 /// Run one [`ListLoadRequest`] against `db`. Pure with respect to `AppState`.
 /// The items in the order of `keys`: from `read`, or else from `known`.
-fn in_order(keys: &[String], known: Vec<ItemSummary>, read: Vec<ItemSummary>) -> Vec<ItemSummary> {
+pub(super) fn in_order(keys: &[String], known: Vec<ItemSummary>, read: Vec<ItemSummary>) -> Vec<ItemSummary> {
     let places: HashMap<&str, usize> = keys.iter().enumerate().map(|(at, key)| (key.as_str(), at)).collect();
     let mut items: Vec<Option<ItemSummary>> = keys.iter().map(|_| None).collect();
     for item in known.into_iter().chain(read) {
@@ -671,6 +671,47 @@ impl AppState {
         }
     }
 
+    fn select_first_row(&mut self, detail: Option<ItemDetail>) {
+        self.primary_selected = self.items.first().map(|item| item.key.clone());
+        self.selected_keys = self.primary_selected.iter().cloned().collect();
+        self.focus_index = 0;
+        self.invalidate_selection_cache();
+        match detail {
+            Some(detail) => self.selected_detail = Some(detail),
+            None => self.load_selected_detail_sync(),
+        }
+        self.sync_services_selection();
+    }
+
+    fn rows_were_read(&mut self) {
+        self.list_load.changed = ChangedItems::None;
+        self.list_load.shown = Some(ShownList {
+            library: self.library_id,
+            view: self.view.clone(),
+            search: self.filter_query.trim().to_owned(),
+            fields: self.chosen_fields().collect(),
+        });
+    }
+
+    fn show_ranked_rows(&mut self, rows: Vec<ItemSummary>) {
+        self.total_items = rows.len() as i64;
+        self.items = rows;
+        self.groups.clear();
+        self.rows_were_read();
+    }
+
+    pub(super) fn show_semantic_results(&mut self, found: semantic_search::SemanticResults) {
+        self.hybrid_search_hits = found.hits;
+        self.show_ranked_rows(found.rows);
+        self.search_pending = false;
+        if std::mem::take(&mut self.list_load.select_first_after_query) {
+            self.select_first_row(None);
+        } else {
+            self.reconcile_selection();
+        }
+        self.bump_items_revision();
+    }
+
     /// The rows in memory, unless some are still missing or any of them may have changed.
     fn known_rows(&self) -> Option<KnownRows> {
         let shown = self.list_load.shown.as_ref()?;
@@ -718,11 +759,14 @@ impl AppState {
         {
             return false;
         }
-        let fulltext = matches!(outcome.result, filter_query::ItemsQueryResult::Fulltext(_));
         #[cfg(not(target_arch = "wasm32"))]
         self.list_load.cancel_hydration();
-        self.search_pending = false;
-        self.list_load.select_first_after_query = false;
+        // The results of a semantic search come on their own, and it is not over before that.
+        let semantic = matches!(outcome.result, filter_query::ItemsQueryResult::Semantic);
+        if !semantic {
+            self.search_pending = false;
+            self.list_load.select_first_after_query = false;
+        }
 
         if let Some(children) = outcome.children {
             // Closed items read their attachments and notes again when they are opened.
@@ -739,11 +783,13 @@ impl AppState {
         let mut first_detail_loaded: Option<ItemDetail> = None;
         match outcome.result {
             filter_query::ItemsQueryResult::Fulltext(found) => {
-                if let Some((total, hits)) = found {
+                if let Some((total, hits, rows)) = found {
                     self.fulltext_total = total;
                     self.fulltext_hits = hits;
+                    self.show_ranked_rows(rows);
                 }
             }
+            filter_query::ItemsQueryResult::Semantic => {}
             filter_query::ItemsQueryResult::List {
                 loaded,
                 groups,
@@ -773,13 +819,7 @@ impl AppState {
                             }
                         }
                     }
-                    self.list_load.changed = ChangedItems::None;
-                    self.list_load.shown = Some(ShownList {
-                        library: self.library_id,
-                        view: self.view.clone(),
-                        search: self.filter_query.trim().to_owned(),
-                        fields: self.chosen_fields().collect(),
-                    });
+                    self.rows_were_read();
                 }
                 self.groups = groups;
                 let first_before = self.items.first().map(|i| i.key.clone());
@@ -799,27 +839,12 @@ impl AppState {
             }
         }
 
-        if outcome.select_first && !fulltext {
-            if let Some(first) = self.items.first().map(|i| i.key.clone()) {
-                self.selected_keys = vec![first.clone()];
-                self.primary_selected = Some(first);
-                self.focus_index = 0;
-                self.invalidate_selection_cache();
-                if let Some(det) = first_detail_loaded {
-                    self.selected_detail = Some(det);
-                } else {
-                    self.load_selected_detail_sync();
-                }
-            } else {
-                self.selected_keys.clear();
-                self.primary_selected = None;
-                self.focus_index = 0;
-                self.invalidate_selection_cache();
-                self.selected_detail = None;
-            }
-            self.sync_services_selection();
+        if outcome.select_first && !semantic {
+            self.select_first_row(first_detail_loaded);
         } else {
-            self.reconcile_selection(fulltext);
+            if !semantic {
+                self.reconcile_selection();
+            }
             if outcome.selected_detail_fetched {
                 if self.primary_selected == outcome.primary_selected {
                     self.selected_detail = outcome.selected_detail;
@@ -1491,7 +1516,7 @@ impl AppState {
                 self.items_revision = self.items_revision.wrapping_add(1);
                 // The last page is in: a selected item that the list does not hold is hidden.
                 if items_changed {
-                    self.reconcile_selection(false);
+                    self.reconcile_selection();
                 }
             }
             if items_changed {
@@ -1651,7 +1676,10 @@ impl AppState {
         if !self.tag_filter.is_empty() {
             opts.tags = Some(self.tag_filter.clone());
         }
-        if !self.filter_query.trim().is_empty() && self.qmode != QuickSearchMode::Semantic {
+        // The other two do their own search, in what is left by the rest.
+        if !self.filter_query.trim().is_empty()
+            && !matches!(self.qmode, QuickSearchMode::Fulltext | QuickSearchMode::Semantic)
+        {
             let used_structured = filter_query::apply_structured_quick_query(
                 &*self.db,
                 &self.filter_query,

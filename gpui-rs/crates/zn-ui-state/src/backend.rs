@@ -3686,35 +3686,19 @@ impl AppState {
 
     pub fn set_filter_query(&mut self, q: String, cx: &mut Context<Self>) {
         self.filter_query = q;
-        if self.qmode == QuickSearchMode::Semantic {
-            let text = self.filter_query.clone();
-            if text.trim().is_empty() {
-                self.hybrid_search_hits.clear();
-                self.search_pending = false;
-                self.reload_items_async_or_sync(cx);
-            } else {
-                self.run_hybrid_semantic_search(&text, cx);
-            }
-        } else {
-            self.reload_items_async_or_sync(cx);
+        if !self.is_semantic_results_mode() {
+            self.leave_semantic_results();
         }
+        self.reload_items_async_or_sync(cx);
         cx.notify();
     }
 
     pub fn set_qmode(&mut self, m: QuickSearchMode, cx: &mut Context<Self>) {
         self.qmode = m;
-        if m == QuickSearchMode::Semantic {
-            let text = self.filter_query.clone();
-            if text.trim().is_empty() {
-                self.hybrid_search_hits.clear();
-                self.reload_items_async_or_sync(cx);
-            } else {
-                self.run_hybrid_semantic_search(&text, cx);
-            }
-        } else {
-            self.hybrid_search_hits.clear();
-            self.reload_items_async_or_sync(cx);
+        if !self.is_semantic_results_mode() {
+            self.leave_semantic_results();
         }
+        self.reload_items_async_or_sync(cx);
         self.save_prefs_now();
         cx.notify();
     }
@@ -8043,21 +8027,10 @@ impl AppState {
         if self.selected_keys.len() > 1 {
             return ItemsToExport::Keys(self.selected_keys.clone());
         }
-        if self.is_semantic_results_mode() {
-            return ItemsToExport::Keys(
-                self.hybrid_search_hits
-                    .iter()
-                    .map(|hit| hit.key.clone())
-                    .collect(),
-            );
-        }
         match self.items_query() {
-            filter_query::ItemsQuery::Fulltext { .. } => ItemsToExport::Keys(
-                self.fulltext_hits
-                    .iter()
-                    .map(|hit| hit.key.clone())
-                    .collect(),
-            ),
+            filter_query::ItemsQuery::Fulltext { .. } | filter_query::ItemsQuery::Semantic => {
+                ItemsToExport::Keys(self.items.iter().map(|item| item.key.clone()).collect())
+            }
             filter_query::ItemsQuery::List { opts, .. } => ItemsToExport::Views(vec![opts]),
             filter_query::ItemsQuery::MultiView { views, .. } => ItemsToExport::Views(views),
         }

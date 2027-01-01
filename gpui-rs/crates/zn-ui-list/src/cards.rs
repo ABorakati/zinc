@@ -13,7 +13,7 @@ use serde_json::Value;
 use zn_i18n::MsgId;
 use zn_ui_state::{
     AppState, CardDensity, CardTileMode, CardViewConfig, ChildOrder, ChildSummary, CitationCopy,
-    DragItemsPayload, GroupBy, ItemSummary, LibraryView, MenuAction, ViewMode,
+    DragItemsPayload, ItemSummary, LibraryView, MenuAction, ViewMode,
 };
 use zn_ui_theme::bidi::{bidi_isolate, field_direction, safe_truncate_chars, Dir};
 use zn_ui_theme::{
@@ -23,42 +23,18 @@ use zn_ui_theme::{
     LogicalStyled, ScrollEdges, ThemeTokens, WhenExt,
 };
 
-use zn_ui_state::attachment_kind::{in_order, main_file_to_label};
-
 use crate::a11y::{row_name, RowClick};
 use crate::card_thumbs::{pdf_attachment_key, render_card_tile, resolve_card_tile, CardTile};
 use crate::drag::{build_row_drag_payload, DragGhostView, MultiDragArm};
 use crate::groups::{
-    authors_text, child_label, child_look, compute_groups, extra_attachments, field_str,
-    is_regular, is_starred, needs_full_text, open_icon, open_label, webpage_of, DisplayGroup,
+    authors_text, child_label, child_look, extra_attachments, field_str,
+    is_regular, is_starred, needs_full_text, open_icon, open_label, webpage_of,
     STAR_TAG,
 };
 use crate::menus::{item_context_menu, localized_column_label};
+use crate::rows::{build_rows, ListRow};
 use crate::ItemsPaneView;
 use zn_ui_state::backend::is_plugin_column_id;
-
-/// Flattened row model for the virtualised Quiet Paper CardList.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum CardListRow {
-    GroupHeader {
-        label: String,
-        count: i64,
-        group_key: String,
-        collapsed: bool,
-    },
-    Item {
-        item_index: usize,
-        expanded: bool,
-    },
-    Child {
-        parent_index: usize,
-        parent_key: String,
-        child: ChildSummary,
-        child_index: usize,
-        is_last: bool,
-        is_main: bool,
-    },
-}
 
 /// Vertical padding `(top, bottom)` of a group header row; always equal so content is centred.
 pub(crate) fn group_header_padding(_scale: f32) -> (f32, f32) {
@@ -1333,98 +1309,7 @@ fn abstract_snippet(item: &ItemSummary) -> Option<String> {
     Some(safe_truncate_chars(&collapsed, 220))
 }
 
-pub(crate) fn build_card_rows(st: &AppState) -> Vec<CardListRow> {
-    let groups = if st.group_by != GroupBy::None {
-        compute_groups(st)
-    } else {
-        Vec::new()
-    };
-    build_card_rows_from(
-        &st.items,
-        st.group_by,
-        &groups,
-        &st.collapsed_groups,
-        &st.expanded_items,
-        &st.item_children,
-        st.child_order,
-    )
-}
-
 /// Pure flattening helper for grouping, collapsed groups, and expanded child attachment/note rows.
-pub(crate) fn build_card_rows_from(
-    items: &[ItemSummary],
-    group_by: GroupBy,
-    groups: &[DisplayGroup],
-    collapsed_groups: &HashSet<String>,
-    expanded_items: &HashSet<String>,
-    item_children: &HashMap<String, Vec<ChildSummary>>,
-    child_order: ChildOrder,
-) -> Vec<CardListRow> {
-    let mut rows = Vec::with_capacity(items.len());
-    if group_by != GroupBy::None {
-        for group in groups {
-            let collapsed = collapsed_groups.contains(&group.key);
-            rows.push(CardListRow::GroupHeader {
-                label: group.label.clone(),
-                count: group.count,
-                group_key: group.key.clone(),
-                collapsed,
-            });
-            if !collapsed {
-                for &idx in &group.item_indices {
-                    push_card_item_and_children(
-                        items,
-                        idx,
-                        expanded_items,
-                        item_children,
-                        child_order,
-                        &mut rows,
-                    );
-                }
-            }
-        }
-    } else {
-        for idx in 0..items.len() {
-            push_card_item_and_children(items, idx, expanded_items, item_children, child_order, &mut rows);
-        }
-    }
-    rows
-}
-
-fn push_card_item_and_children(
-    items: &[ItemSummary],
-    idx: usize,
-    expanded_items: &HashSet<String>,
-    item_children: &HashMap<String, Vec<ChildSummary>>,
-    child_order: ChildOrder,
-    rows: &mut Vec<CardListRow>,
-) {
-    let Some(item) = items.get(idx) else {
-        return;
-    };
-    let has_children = (item.attachment_count + item.note_count) > 0;
-    let expanded = has_children && expanded_items.contains(&item.key);
-    rows.push(CardListRow::Item {
-        item_index: idx,
-        expanded,
-    });
-    if expanded {
-        if let Some(children) = item_children.get(&item.key) {
-            let count = children.len();
-            let main = main_file_to_label(children);
-            for (c_idx, child) in in_order(children, child_order).into_iter().enumerate() {
-                rows.push(CardListRow::Child {
-                    parent_index: idx,
-                    parent_key: item.key.clone(),
-                    child: child.clone(),
-                    child_index: c_idx,
-                    is_last: c_idx + 1 == count,
-                    is_main: main == Some(child.key.as_str()),
-                });
-            }
-        }
-    }
-}
 
 /// Which ends of the card list the view sits on. Read from the rows the list has laid out: the
 /// first row at offset zero is the top, the last row's bottom at the view's bottom is the end.
@@ -1515,6 +1400,7 @@ pub(crate) fn card_base_query_sig(st: &AppState) -> u64 {
     st.qmode.label().hash(&mut hasher);
     st.tag_filter.hash(&mut hasher);
     st.active_advanced_search.hash(&mut hasher);
+    format!("{:?}{:?}", st.active_advanced_search_tree, st.selected_views).hash(&mut hasher);
     hasher.finish()
 }
 
@@ -1741,7 +1627,7 @@ pub(crate) fn sync_visible_thumb_keys(
             let keys = this.card_rows[vis_start..end_row]
                 .iter()
                 .filter_map(|row| {
-                    let CardListRow::Item { item_index, .. } = row else {
+                    let ListRow::Item { item_index, .. } = row else {
                         return None;
                     };
                     let item = st.items.get(*item_index)?;
@@ -1755,7 +1641,7 @@ pub(crate) fn sync_visible_thumb_keys(
                 let visible_hosts = this.card_rows[vis_start..end_row]
                     .iter()
                     .filter_map(|row| {
-                        let CardListRow::Item { item_index, .. } = row else {
+                        let ListRow::Item { item_index, .. } = row else {
                             return None;
                         };
                         let item = st.items.get(*item_index)?;
@@ -1777,10 +1663,10 @@ pub(crate) fn sync_visible_thumb_keys(
             // scroll direction so LIFO workers decode the closest incoming cards first.
             let mut targets: Vec<(String, Option<String>)> = Vec::new();
             let mut favicon_hosts: Vec<String> = Vec::new();
-            let push_row = |row: &CardListRow,
+            let push_row = |row: &ListRow,
                             out_pdf: &mut Vec<(String, Option<String>)>,
                             out_fav: &mut Vec<String>| {
-                let CardListRow::Item { item_index, .. } = row else {
+                let ListRow::Item { item_index, .. } = row else {
                     return;
                 };
                 let Some(item) = st.items.get(*item_index) else {
@@ -1839,7 +1725,7 @@ pub(crate) fn sync_visible_thumb_keys(
 /// Compute a minimal `(old_start, old_end, new_count)` splice transforming `old` into `new`
 /// while preserving unchanged leading and trailing rows. Returns `None` if no leading or
 /// trailing row is shared.
-fn diff_card_rows(old: &[CardListRow], new: &[CardListRow]) -> Option<(usize, usize, usize)> {
+fn diff_card_rows(old: &[ListRow], new: &[ListRow]) -> Option<(usize, usize, usize)> {
     let max_prefix = old.len().min(new.len());
     let prefix = old[..max_prefix]
         .iter()
@@ -1943,7 +1829,7 @@ pub(crate) fn render_cards_view(
                     this.card_rows_key = Some(key);
                     skipped_identical = true;
                 } else {
-                    let new_rows = build_card_rows(st);
+                    let new_rows = build_rows(st);
                     let same_prefix = prev.items_len > 0
                         && this.card_list_count == this.card_rows.len()
                         && this.card_list_count > 0
@@ -2170,10 +2056,10 @@ pub(crate) fn render_cards_view(
             #[cfg(not(target_arch = "wasm32"))]
             let row = {
                 let paper_key = match this.card_rows.get(row_idx) {
-                    Some(CardListRow::Item { item_index, expanded: true }) => {
+                    Some(ListRow::Item { item_index, expanded: true }) => {
                         this.state.read(cx).items.get(*item_index).map(|item| item.key.clone())
                     }
-                    Some(CardListRow::Child { parent_key, .. }) => Some(parent_key.clone()),
+                    Some(ListRow::Child { parent_key, .. }) => Some(parent_key.clone()),
                     _ => None,
                 };
                 match paper_key {
@@ -2240,7 +2126,7 @@ fn render_card_list_row(
     cx: &mut Context<ItemsPaneView>,
 ) -> AnyElement {
     let item_row = match this.card_rows.get(row_idx) {
-        Some(CardListRow::Item {
+        Some(ListRow::Item {
             item_index,
             expanded,
         }) => Some((*item_index, *expanded)),
@@ -2253,7 +2139,7 @@ fn render_card_list_row(
 
     let compact = this.state.read(cx).card_view_config().density == CardDensity::Compact;
     match this.card_rows.get(row_idx) {
-        Some(CardListRow::GroupHeader {
+        Some(ListRow::GroupHeader {
             label,
             count,
             group_key,
@@ -2269,7 +2155,7 @@ fn render_card_list_row(
             theme,
         )
         .into_any_element(),
-        Some(CardListRow::Child {
+        Some(ListRow::Child {
             parent_index,
             parent_key,
             child,
@@ -2293,7 +2179,7 @@ fn render_card_list_row(
             theme,
         )
         .into_any_element(),
-        Some(CardListRow::Item { .. }) | None => div().into_any_element(),
+        Some(ListRow::Item { .. }) | None => div().into_any_element(),
     }
 }
 
@@ -4244,6 +4130,9 @@ fn meta_sep(size: gpui::Pixels, theme: &ThemeTokens) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::groups::DisplayGroup;
+    use crate::rows::build_rows_from;
+    use zn_ui_state::GroupBy;
 
     fn sample_item(
         key: &str,
@@ -4338,7 +4227,7 @@ mod tests {
             ],
         );
 
-        let rows = build_card_rows_from(
+        let rows = build_rows_from(
             &items,
             GroupBy::Year,
             &groups,
@@ -4351,33 +4240,33 @@ mod tests {
         assert_eq!(rows.len(), 6);
         assert!(matches!(
             &rows[0],
-            CardListRow::GroupHeader { group_key, collapsed: false, count: 2, .. } if group_key == "2026"
+            ListRow::GroupHeader { group_key, collapsed: false, count: 2, .. } if group_key == "2026"
         ));
         assert!(matches!(
             &rows[1],
-            CardListRow::Item {
+            ListRow::Item {
                 item_index: 0,
                 expanded: true
             }
         ));
         assert!(matches!(
             &rows[2],
-            CardListRow::Child { parent_index: 0, child_index: 0, is_last: false, child, .. } if child.key == "C1"
+            ListRow::Child { parent_index: 0, child_index: 0, is_last: false, child, .. } if child.key == "C1"
         ));
         assert!(matches!(
             &rows[3],
-            CardListRow::Child { parent_index: 0, child_index: 1, is_last: true, child, .. } if child.key == "C2"
+            ListRow::Child { parent_index: 0, child_index: 1, is_last: true, child, .. } if child.key == "C2"
         ));
         assert!(matches!(
             &rows[4],
-            CardListRow::Item {
+            ListRow::Item {
                 item_index: 1,
                 expanded: false
             }
         ));
         assert!(matches!(
             &rows[5],
-            CardListRow::GroupHeader { group_key, collapsed: true, count: 1, .. } if group_key == "2025"
+            ListRow::GroupHeader { group_key, collapsed: true, count: 1, .. } if group_key == "2025"
         ));
     }
 
@@ -4397,7 +4286,7 @@ mod tests {
             vec![sample_child("P1", "attachment", "doc.pdf")],
         );
 
-        let rows = build_card_rows_from(
+        let rows = build_rows_from(
             &items,
             GroupBy::None,
             &[],
@@ -4410,14 +4299,14 @@ mod tests {
         assert_eq!(rows.len(), 3);
         assert!(matches!(
             rows[0],
-            CardListRow::Item {
+            ListRow::Item {
                 item_index: 0,
                 expanded: true
             }
         ));
         assert!(matches!(
             rows[1],
-            CardListRow::Child {
+            ListRow::Child {
                 parent_index: 0,
                 is_last: true,
                 ..
@@ -4425,7 +4314,7 @@ mod tests {
         ));
         assert!(matches!(
             rows[2],
-            CardListRow::Item {
+            ListRow::Item {
                 item_index: 1,
                 expanded: false
             }
@@ -4795,11 +4684,11 @@ mod tests {
 
     #[test]
     fn diff_card_rows_computes_minimal_splices() {
-        let row = |i| CardListRow::Item {
+        let row = |i| ListRow::Item {
             item_index: i,
             expanded: false,
         };
-        let hdr = |k: &str, c: i64| CardListRow::GroupHeader {
+        let hdr = |k: &str, c: i64| ListRow::GroupHeader {
             label: k.into(),
             count: c,
             group_key: k.into(),
@@ -4820,11 +4709,11 @@ mod tests {
         let old_exp = vec![row(0), row(1), row(2)];
         let new_exp = vec![
             row(0),
-            CardListRow::Item {
+            ListRow::Item {
                 item_index: 1,
                 expanded: true,
             },
-            CardListRow::Child {
+            ListRow::Child {
                 parent_index: 1,
                 parent_key: "B".into(),
                 child: sample_child("C1", "note", "N"),

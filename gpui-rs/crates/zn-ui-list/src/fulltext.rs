@@ -12,6 +12,7 @@ use crate::ItemsPaneView;
 
 pub fn render_fulltext_view(
     state: &Entity<AppState>,
+    results: &gpui::ListState,
     theme: &ThemeTokens,
     cx: &Context<ItemsPaneView>,
 ) -> gpui::AnyElement {
@@ -21,15 +22,6 @@ pub fn render_fulltext_view(
     let query = st.filter_query.trim().to_owned();
     let has_query = !query.is_empty();
 
-    // Warm Quiet Paper highlight tint blending yellow/amber with the card surface
-    let match_bg = mix_hsla(theme.amber, 0.34, theme.card);
-    let hover_bg = theme.glass.row_hover;
-    let selected_bg = theme.glass.row_selected;
-    let open_pdf_bg = mix_hsla(theme.orange, 0.11, theme.card);
-    let open_pdf_border = mix_hsla(theme.orange, 0.32, theme.card);
-    let open_pdf_fg = theme.open_pill_fg;
-    let open_pdf_hover = mix_hsla(theme.orange, 0.18, theme.card);
-
     let mut scroll = div()
         .id("items-scroll")
         .flex()
@@ -37,7 +29,6 @@ pub fn render_fulltext_view(
         .flex_1()
         .min_h_0()
         .w_full()
-        .overflow_y_scroll()
         .pb(px(8.));
 
     if hits.is_empty() {
@@ -59,307 +50,9 @@ pub fn render_fulltext_view(
                 ),
         );
     } else {
-        for (idx, hit) in hits.iter().enumerate() {
-            let selected = st.is_selected(&hit.key);
-            let title_str = if hit.title.trim().is_empty() {
-                zn_ui_theme::tr(zn_i18n::MsgId::ListUntitled).to_string()
-            } else {
-                hit.title.clone()
-            };
-
-            let matched_sources: Vec<(&'static str, gpui::SharedString)> = hit
-                .matched_in
-                .iter()
-                .map(|m| {
-                    let s = format!("{m:?}").to_ascii_lowercase();
-                    if s.contains("fulltext") || s.contains("full_text") || s.contains("pdf") {
-                        ("file-text", zn_ui_theme::tr(zn_i18n::MsgId::ListFulltextPdfSource))
-                    } else if s.contains("note") {
-                        ("sticky-note", zn_ui_theme::tr(zn_i18n::MsgId::ColNotes))
-                    } else if s.contains("title") {
-                        ("book-open", zn_ui_theme::tr(zn_i18n::MsgId::ColTitle))
-                    } else {
-                        ("tag", zn_ui_theme::tr(zn_i18n::MsgId::ListFulltextMetadataSource))
-                    }
-                })
-                .collect();
-
-            let (raw_plain, raw_mark_ranges) = parse_snippet(&hit.snippet);
-            let page_hint = hit
-                .matched_page
-                .map(|p| {
-                    zn_ui_theme::tf(
-                        zn_i18n::MsgId::ReaderPageAbbr,
-                        &[("page", zn_i18n::Arg::Int(p as i64))],
-                    )
-                    .to_string()
-                })
-                .or_else(|| extract_page_hint(&raw_plain));
-            let page_idx = hit
-                .matched_page
-                .map(|p| p.saturating_sub(1) as usize)
-                .unwrap_or_else(|| extract_page_index(&raw_plain));
-            let (truncated_plain, mark_ranges) =
-                truncate_snippet_preserving_ranges(&raw_plain, raw_mark_ranges, 420);
-            let query_ranges = find_query_highlight_ranges(&truncated_plain, &query);
-            let mut combined_ranges = mark_ranges;
-            combined_ranges.extend(query_ranges);
-            let merged_ranges = merge_ranges(combined_ranges);
-            let match_count = merged_ranges.len();
-            let (plain, shifted_ranges, snippet_rtl) =
-                isolate_styled_snippet(truncated_plain, merged_ranges);
-
-            let highlights: Vec<(Range<usize>, HighlightStyle)> = shifted_ranges
-                .into_iter()
-                .map(|r| {
-                    (
-                        r,
-                        HighlightStyle {
-                            background_color: Some(match_bg),
-                            font_weight: Some(FontWeight::SEMIBOLD),
-                            ..Default::default()
-                        },
-                    )
-                })
-                .collect();
-
-            let mut meta = hit.creators_summary.clone();
-            if let Some(y) = hit.year {
-                if !meta.is_empty() {
-                    meta.push(' ');
-                }
-                meta.push_str(&format!("({y})"));
-            }
-
-            let state_click = state.clone();
-            let key_click = hit.key.clone();
-            let att_key_click = hit.matched_attachment_key.clone();
-            let hit_title_click = title_str.clone();
-            let query_click = query.clone();
-
-            let state_pdf = state.clone();
-            let key_pdf = hit.key.clone();
-            let att_key_pdf = hit.matched_attachment_key.clone();
-            let hit_title_pdf = title_str.clone();
-            let query_pdf = query.clone();
-
-            let title_rtl = is_rtl(&title_str);
-            let title_display = auto_bidi(&title_str);
-
-            // Header row: title + match count pill + Open PDF button
-            let mut header_row = div()
-                .flex()
-                .w_full()
-                .items_start()
-                .justify_between()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .font_family(theme.font_title.clone())
-                        .text_size(px(15.5 * theme.scale))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.foreground)
-                        .truncate()
-                        .when(title_rtl, |d| d.text_right())
-                        .child(title_display),
-                );
-
-            let mut right_actions = div().flex().flex_none().items_center().gap(px(6.));
-
-            if match_count > 0 {
-                right_actions = right_actions.child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .h(px(22.))
-                        .items_center()
-                        .rounded_full()
-                        .bg(theme.primary_soft)
-                        .border_1()
-                        .border_color(with_alpha(theme.primary, 0.24))
-                        .px(px(8.))
-                        .child(
-                            div()
-                                .text_size(px(11. * theme.scale))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.primary_deep)
-                                .whitespace_nowrap()
-                                .child(zn_ui_theme::tp(
-                                    zn_i18n::MsgId::ListMatchCount,
-                                    match_count as i64,
-                                    &[("count", zn_i18n::Arg::Int(match_count as i64))],
-                                )),
-                        ),
-                );
-            }
-
-            right_actions = right_actions.child(
-                div()
-                    .id(("ft-open-pdf", idx))
-                    .flex()
-                    .flex_none()
-                    .h(px(24.))
-                    .items_center()
-                    .gap(px(5.))
-                    .rounded(px(theme.radius_md))
-                    .border_1()
-                    .border_color(open_pdf_border)
-                    .bg(open_pdf_bg)
-                    .px(px(9.))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(open_pdf_hover))
-                    .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                        cx.stop_propagation();
-                        state_pdf.update(cx, |st, cx| {
-                            st.select_item(key_pdf.clone(), idx, false, false, cx);
-                            open_hit_pdf(
-                                st,
-                                &key_pdf,
-                                att_key_pdf.as_deref(),
-                                &hit_title_pdf,
-                                page_idx,
-                                &query_pdf,
-                                cx,
-                            );
-                        });
-                    })
-                    .child(icon("file-text", 13., open_pdf_fg))
-                    .child(
-                        div()
-                            .text_size(px(11.5 * theme.scale))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(open_pdf_fg)
-                            .whitespace_nowrap()
-                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ItemMenuOpenPdf)),
-                    ),
-            );
-
-            header_row = header_row.child(right_actions);
-
-            // Meta + source/page indicator row
-            let mut meta_row = div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(6.))
-                .mt(px(2.));
-
-            if !meta.is_empty() {
-                let meta_rtl = is_rtl(&meta);
-                let meta_display = auto_bidi(&meta);
-                meta_row = meta_row.child(
-                    div()
-                        .text_size(px(12. * theme.scale))
-                        .text_color(theme.muted_foreground)
-                        .when(meta_rtl, |d| d.text_right())
-                        .child(meta_display),
-                );
-            }
-
-            for (ic_name, source_lbl) in matched_sources {
-                meta_row = meta_row.child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .h(px(18.))
-                        .items_center()
-                        .gap(px(4.))
-                        .rounded_full()
-                        .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.muted)
-                        .px(px(7.))
-                        .child(icon(ic_name, 11., theme.muted_foreground))
-                        .child(
-                            div()
-                                .text_size(px(10.5 * theme.scale))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.muted_foreground)
-                                .whitespace_nowrap()
-                                .child(source_lbl),
-                        ),
-                );
-            }
-
-            if let Some(page_lbl) = page_hint {
-                meta_row = meta_row.child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .h(px(18.))
-                        .items_center()
-                        .gap(px(3.))
-                        .rounded_full()
-                        .bg(with_alpha(theme.primary, 0.10))
-                        .px(px(7.))
-                        .child(
-                            div()
-                                .text_size(px(10.5 * theme.scale))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.primary_deep)
-                                .whitespace_nowrap()
-                                .child(page_lbl),
-                        ),
-                );
-            }
-
-            let card = div()
-                .id(("ft-hit", idx))
-                .flex()
-                .flex_col()
-                .flex_none()
-                .w_full()
-                .gap(px(4.))
-                .rounded(px(theme.radius_lg))
-                .px(px(14.))
-                .py(px(10.))
-                .cursor_pointer()
-                .bg(if selected {
-                    selected_bg
-                } else {
-                    theme.card_surface_bg()
-                })
-                .border_1()
-                .border_color(theme.card_surface_border(selected))
-                .when(!selected, |d| d.hover(move |s| s.bg(hover_bg)))
-                .on_click(move |ev: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                    let mods = ev.modifiers();
-                    let ctrl = mods.control || mods.platform;
-                    state_click.update(cx, |st, cx| {
-                        st.select_item(key_click.clone(), idx, false, ctrl, cx);
-                        if ev.click_count() >= 2 && !ctrl {
-                            open_hit_pdf(
-                                st,
-                                &key_click,
-                                att_key_click.as_deref(),
-                                &hit_title_click,
-                                page_idx,
-                                &query_click,
-                                cx,
-                            );
-                        }
-                    });
-                })
-                .child(header_row)
-                .child(meta_row)
-                .child(
-                    div()
-                        .mt(px(3.))
-                        .rounded(px(theme.radius_md))
-                        .bg(with_alpha(theme.muted, 0.35))
-                        .px(px(10.))
-                        .py(px(7.))
-                        .text_size(px(12.5 * theme.scale))
-                        .line_height(px(18.5 * theme.scale))
-                        .text_color(theme.foreground)
-                        .when(snippet_rtl, |d| d.text_right())
-                        .child(StyledText::new(plain).with_highlights(highlights)),
-                );
-
-            scroll = scroll.child(div().w_full().px(px(10.)).py(px(2.)).child(card));
-        }
+        let (state, theme) = (state.clone(), theme.clone());
+        let rows = move |idx: usize, _: &mut Window, cx: &mut App| fulltext_hit(&state, idx, &theme, cx);
+        scroll = scroll.child(gpui::list(results.clone(), rows).size_full());
     }
 
     let footer = div()
@@ -402,6 +95,323 @@ pub fn render_fulltext_view(
         .child(scroll)
         .child(footer)
         .into_any_element()
+}
+
+fn fulltext_hit(state: &Entity<AppState>, idx: usize, theme: &ThemeTokens, cx: &App) -> gpui::AnyElement {
+    let st = state.read(cx);
+    let Some(hit) = st.fulltext_hits.get(idx) else {
+        return div().into_any_element();
+    };
+    let query = st.filter_query.trim().to_owned();
+    // Warm Quiet Paper highlight tint blending yellow/amber with the card surface
+    let match_bg = mix_hsla(theme.amber, 0.34, theme.card);
+    let hover_bg = theme.glass.row_hover;
+    let selected_bg = theme.glass.row_selected;
+    let open_pdf_bg = mix_hsla(theme.orange, 0.11, theme.card);
+    let open_pdf_border = mix_hsla(theme.orange, 0.32, theme.card);
+    let open_pdf_fg = theme.open_pill_fg;
+    let open_pdf_hover = mix_hsla(theme.orange, 0.18, theme.card);
+
+    let selected = st.is_selected(&hit.key);
+    let title_str = if hit.title.trim().is_empty() {
+        zn_ui_theme::tr(zn_i18n::MsgId::ListUntitled).to_string()
+    } else {
+        hit.title.clone()
+    };
+
+    let matched_sources: Vec<(&'static str, gpui::SharedString)> = hit
+        .matched_in
+        .iter()
+        .map(|m| {
+            let s = format!("{m:?}").to_ascii_lowercase();
+            if s.contains("fulltext") || s.contains("full_text") || s.contains("pdf") {
+                ("file-text", zn_ui_theme::tr(zn_i18n::MsgId::ListFulltextPdfSource))
+            } else if s.contains("note") {
+                ("sticky-note", zn_ui_theme::tr(zn_i18n::MsgId::ColNotes))
+            } else if s.contains("title") {
+                ("book-open", zn_ui_theme::tr(zn_i18n::MsgId::ColTitle))
+            } else {
+                ("tag", zn_ui_theme::tr(zn_i18n::MsgId::ListFulltextMetadataSource))
+            }
+        })
+        .collect();
+
+    let (raw_plain, raw_mark_ranges) = parse_snippet(&hit.snippet);
+    let page_hint = hit
+        .matched_page
+        .map(|p| {
+            zn_ui_theme::tf(
+                zn_i18n::MsgId::ReaderPageAbbr,
+                &[("page", zn_i18n::Arg::Int(p as i64))],
+            )
+            .to_string()
+        })
+        .or_else(|| extract_page_hint(&raw_plain));
+    let page_idx = hit
+        .matched_page
+        .map(|p| p.saturating_sub(1) as usize)
+        .unwrap_or_else(|| extract_page_index(&raw_plain));
+    let (truncated_plain, mark_ranges) =
+        truncate_snippet_preserving_ranges(&raw_plain, raw_mark_ranges, 420);
+    let query_ranges = find_query_highlight_ranges(&truncated_plain, &query);
+    let mut combined_ranges = mark_ranges;
+    combined_ranges.extend(query_ranges);
+    let merged_ranges = merge_ranges(combined_ranges);
+    let match_count = merged_ranges.len();
+    let (plain, shifted_ranges, snippet_rtl) =
+        isolate_styled_snippet(truncated_plain, merged_ranges);
+
+    let highlights: Vec<(Range<usize>, HighlightStyle)> = shifted_ranges
+        .into_iter()
+        .map(|r| {
+            (
+                r,
+                HighlightStyle {
+                    background_color: Some(match_bg),
+                    font_weight: Some(FontWeight::SEMIBOLD),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+
+    let mut meta = hit.creators_summary.clone();
+    if let Some(y) = hit.year {
+        if !meta.is_empty() {
+            meta.push(' ');
+        }
+        meta.push_str(&format!("({y})"));
+    }
+
+    let state_click = state.clone();
+    let key_click = hit.key.clone();
+    let att_key_click = hit.matched_attachment_key.clone();
+    let hit_title_click = title_str.clone();
+    let query_click = query.clone();
+
+    let state_pdf = state.clone();
+    let key_pdf = hit.key.clone();
+    let att_key_pdf = hit.matched_attachment_key.clone();
+    let hit_title_pdf = title_str.clone();
+    let query_pdf = query.clone();
+
+    let title_rtl = is_rtl(&title_str);
+    let title_display = auto_bidi(&title_str);
+
+    // Header row: title + match count pill + Open PDF button
+    let mut header_row = div()
+        .flex()
+        .w_full()
+        .items_start()
+        .justify_between()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .font_family(theme.font_title.clone())
+                .text_size(px(15.5 * theme.scale))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.foreground)
+                .truncate()
+                .when(title_rtl, |d| d.text_right())
+                .child(title_display),
+        );
+
+    let mut right_actions = div().flex().flex_none().items_center().gap(px(6.));
+
+    if match_count > 0 {
+        right_actions = right_actions.child(
+            div()
+                .flex()
+                .flex_none()
+                .h(px(22.))
+                .items_center()
+                .rounded_full()
+                .bg(theme.primary_soft)
+                .border_1()
+                .border_color(with_alpha(theme.primary, 0.24))
+                .px(px(8.))
+                .child(
+                    div()
+                        .text_size(px(11. * theme.scale))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.primary_deep)
+                        .whitespace_nowrap()
+                        .child(zn_ui_theme::tp(
+                            zn_i18n::MsgId::ListMatchCount,
+                            match_count as i64,
+                            &[("count", zn_i18n::Arg::Int(match_count as i64))],
+                        )),
+                ),
+        );
+    }
+
+    right_actions = right_actions.child(
+        div()
+            .id(("ft-open-pdf", idx))
+            .flex()
+            .flex_none()
+            .h(px(24.))
+            .items_center()
+            .gap(px(5.))
+            .rounded(px(theme.radius_md))
+            .border_1()
+            .border_color(open_pdf_border)
+            .bg(open_pdf_bg)
+            .px(px(9.))
+            .cursor_pointer()
+            .hover(move |s| s.bg(open_pdf_hover))
+            .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                cx.stop_propagation();
+                state_pdf.update(cx, |st, cx| {
+                    st.select_item(key_pdf.clone(), idx, false, false, cx);
+                    open_hit_pdf(
+                        st,
+                        &key_pdf,
+                        att_key_pdf.as_deref(),
+                        &hit_title_pdf,
+                        page_idx,
+                        &query_pdf,
+                        cx,
+                    );
+                });
+            })
+            .child(icon("file-text", 13., open_pdf_fg))
+            .child(
+                div()
+                    .text_size(px(11.5 * theme.scale))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(open_pdf_fg)
+                    .whitespace_nowrap()
+                    .child(zn_ui_theme::tr(zn_i18n::MsgId::ItemMenuOpenPdf)),
+            ),
+    );
+
+    header_row = header_row.child(right_actions);
+
+    // Meta + source/page indicator row
+    let mut meta_row = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.))
+        .mt(px(2.));
+
+    if !meta.is_empty() {
+        let meta_rtl = is_rtl(&meta);
+        let meta_display = auto_bidi(&meta);
+        meta_row = meta_row.child(
+            div()
+                .text_size(px(12. * theme.scale))
+                .text_color(theme.muted_foreground)
+                .when(meta_rtl, |d| d.text_right())
+                .child(meta_display),
+        );
+    }
+
+    for (ic_name, source_lbl) in matched_sources {
+        meta_row = meta_row.child(
+            div()
+                .flex()
+                .flex_none()
+                .h(px(18.))
+                .items_center()
+                .gap(px(4.))
+                .rounded_full()
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.muted)
+                .px(px(7.))
+                .child(icon(ic_name, 11., theme.muted_foreground))
+                .child(
+                    div()
+                        .text_size(px(10.5 * theme.scale))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.muted_foreground)
+                        .whitespace_nowrap()
+                        .child(source_lbl),
+                ),
+        );
+    }
+
+    if let Some(page_lbl) = page_hint {
+        meta_row = meta_row.child(
+            div()
+                .flex()
+                .flex_none()
+                .h(px(18.))
+                .items_center()
+                .gap(px(3.))
+                .rounded_full()
+                .bg(with_alpha(theme.primary, 0.10))
+                .px(px(7.))
+                .child(
+                    div()
+                        .text_size(px(10.5 * theme.scale))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.primary_deep)
+                        .whitespace_nowrap()
+                        .child(page_lbl),
+                ),
+        );
+    }
+
+    let card = div()
+        .id(("ft-hit", idx))
+        .debug_selector(|| format!("result-{idx}"))
+        .flex()
+        .flex_col()
+        .flex_none()
+        .w_full()
+        .gap(px(4.))
+        .rounded(px(theme.radius_lg))
+        .px(px(14.))
+        .py(px(10.))
+        .cursor_pointer()
+        .bg(if selected {
+            selected_bg
+        } else {
+            theme.card_surface_bg()
+        })
+        .border_1()
+        .border_color(theme.card_surface_border(selected))
+        .when(!selected, |d| d.hover(move |s| s.bg(hover_bg)))
+        .on_click(move |ev: &ClickEvent, _w: &mut Window, cx: &mut App| {
+            let mods = ev.modifiers();
+            let ctrl = mods.control || mods.platform;
+            state_click.update(cx, |st, cx| {
+                st.select_item(key_click.clone(), idx, false, ctrl, cx);
+                if ev.click_count() >= 2 && !ctrl {
+                    open_hit_pdf(
+                        st,
+                        &key_click,
+                        att_key_click.as_deref(),
+                        &hit_title_click,
+                        page_idx,
+                        &query_click,
+                        cx,
+                    );
+                }
+            });
+        })
+        .child(header_row)
+        .child(meta_row)
+        .child(
+            div()
+                .mt(px(3.))
+                .rounded(px(theme.radius_md))
+                .bg(with_alpha(theme.muted, 0.35))
+                .px(px(10.))
+                .py(px(7.))
+                .text_size(px(12.5 * theme.scale))
+                .line_height(px(18.5 * theme.scale))
+                .text_color(theme.foreground)
+                .when(snippet_rtl, |d| d.text_right())
+                .child(StyledText::new(plain).with_highlights(highlights)),
+        );
+
+    div().w_full().px(px(10.)).py(px(2.)).child(card).into_any_element()
 }
 
 fn open_hit_pdf(

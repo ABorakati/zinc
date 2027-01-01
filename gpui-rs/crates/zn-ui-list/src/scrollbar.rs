@@ -28,9 +28,8 @@ use zn_ui_theme::{
 };
 
 use crate::ItemsPaneView;
-use crate::cards::CardListRow;
+use crate::rows::ListRow;
 use crate::groups::field_str;
-use crate::table::TableRow;
 
 /// Width of the strip that takes the mouse (the painted thumb sits inside it).
 pub(crate) const STRIP_W: f32 = 14.0;
@@ -238,7 +237,7 @@ impl ScrollModel {
 /// the list exactly. Rows still loading count `est_unloaded_h` each.
 #[cfg(test)]
 pub(crate) fn card_model(
-    rows: &[CardListRow],
+    rows: &[ListRow],
     item_h: impl Fn(usize) -> f32,
     est_unloaded_h: f32,
     header_h: f32,
@@ -252,12 +251,12 @@ pub(crate) fn card_model(
     tops.push(y);
     for (i, r) in rows.iter().enumerate() {
         let h = match r {
-            CardListRow::GroupHeader { .. } => {
+            ListRow::GroupHeader { .. } => {
                 headers.push(i);
                 f64::from(header_h)
             }
-            CardListRow::Item { item_index, .. } => f64::from(item_h(*item_index)),
-            CardListRow::Child { is_last, .. } => {
+            ListRow::Item { item_index, .. } => f64::from(item_h(*item_index)),
+            ListRow::Child { is_last, .. } => {
                 f64::from(child_h) + if *is_last { f64::from(last_child_tail) } else { 0.0 }
             }
         };
@@ -279,7 +278,7 @@ pub(crate) fn card_model(
 /// `(ScrollModel, avg_item_h)` so the caller can reuse both for `CardListSyncState` and list
 /// height hints without measuring every item twice.
 pub(crate) fn card_model_single_pass(
-    rows: &[CardListRow],
+    rows: &[ListRow],
     mut item_h: impl FnMut(usize) -> f32,
     fallback_unloaded_h: f32,
     header_h: f32,
@@ -295,18 +294,18 @@ pub(crate) fn card_model_single_pass(
     tops.push(y);
     for (i, r) in rows.iter().enumerate() {
         let h = match r {
-            CardListRow::GroupHeader { .. } => {
+            ListRow::GroupHeader { .. } => {
                 headers.push(i);
                 f64::from(header_h)
             }
-            CardListRow::Item { item_index, .. } => {
+            ListRow::Item { item_index, .. } => {
                 let raw = item_h(*item_index);
                 let ih = if raw.is_finite() { f64::from(raw).max(0.0) } else { 0.0 };
                 item_sum += ih;
                 item_count += 1;
                 ih
             }
-            CardListRow::Child { is_last, .. } => {
+            ListRow::Child { is_last, .. } => {
                 f64::from(child_h) + if *is_last { f64::from(last_child_tail) } else { 0.0 }
             }
         };
@@ -334,11 +333,11 @@ pub(crate) fn card_model_single_pass(
 }
 
 /// Row model for the table: every row is the same height.
-pub(crate) fn table_model(rows: &[TableRow], row_h: f32, unloaded_rows: usize) -> ScrollModel {
+pub(crate) fn table_model(rows: &[ListRow], row_h: f32, unloaded_rows: usize) -> ScrollModel {
     let headers = rows
         .iter()
         .enumerate()
-        .filter(|(_, r)| matches!(r, TableRow::GroupHeader { .. }))
+        .filter(|(_, r)| matches!(r, ListRow::GroupHeader { .. }))
         .map(|(i, _)| i)
         .collect();
     let mut model = ScrollModel::new(std::iter::repeat_n(row_h, rows.len()), headers, 0.0);
@@ -365,19 +364,11 @@ pub(crate) enum RowRef<'a> {
     Child(usize),
 }
 
-pub(crate) fn card_row_ref(row: &CardListRow) -> RowRef<'_> {
+pub(crate) fn row_ref(row: &ListRow) -> RowRef<'_> {
     match row {
-        CardListRow::GroupHeader { label, count, .. } => RowRef::Header { label, count: *count },
-        CardListRow::Item { item_index, .. } => RowRef::Item(*item_index),
-        CardListRow::Child { parent_index, .. } => RowRef::Child(*parent_index),
-    }
-}
-
-pub(crate) fn table_row_ref(row: &TableRow) -> RowRef<'_> {
-    match row {
-        TableRow::GroupHeader { label, count, .. } => RowRef::Header { label, count: *count },
-        TableRow::Item(i) => RowRef::Item(*i),
-        TableRow::Child { parent_index, .. } => RowRef::Child(*parent_index),
+        ListRow::GroupHeader { label, count, .. } => RowRef::Header { label, count: *count },
+        ListRow::Item { item_index, .. } => RowRef::Item(*item_index),
+        ListRow::Child { parent_index, .. } => RowRef::Child(*parent_index),
     }
 }
 
@@ -708,7 +699,7 @@ impl ItemsPaneView {
             ViewMode::Cards => scroll_label(
                 &self.scrollbar.model,
                 row,
-                |i| self.card_rows.get(i).map(card_row_ref),
+                |i| self.card_rows.get(i).map(row_ref),
                 &st.items,
                 key,
                 st.total_items,
@@ -716,7 +707,7 @@ impl ItemsPaneView {
             ViewMode::Table => scroll_label(
                 &self.scrollbar.model,
                 row,
-                |i| self.table_rows.get(i).map(table_row_ref),
+                |i| self.table_rows.get(i).map(row_ref),
                 &st.items,
                 key,
                 st.total_items,
@@ -768,7 +759,7 @@ impl ItemsPaneView {
             .take(at.item_ix.saturating_add(1))
             .rev()
             .find_map(|r| match r {
-                CardListRow::GroupHeader { label, .. } => Some(label.clone()),
+                ListRow::GroupHeader { label, .. } => Some(label.clone()),
                 _ => None,
             })
     }
@@ -956,8 +947,8 @@ mod tests {
         }
     }
 
-    fn header(label: &str, count: i64) -> CardListRow {
-        CardListRow::GroupHeader {
+    fn header(label: &str, count: i64) -> ListRow {
+        ListRow::GroupHeader {
             label: label.into(),
             count,
             group_key: label.into(),
@@ -1077,7 +1068,7 @@ mod tests {
         for g in 0..240 {
             rows.push(header(&format!("Group {g}"), 50));
             for i in 0..50 {
-                rows.push(CardListRow::Item { item_index: g * 50 + i, expanded: false });
+                rows.push(ListRow::Item { item_index: g * 50 + i, expanded: false });
             }
         }
         let model = card_model(&rows, |_| 132.0, 132.0, 49.0, 36.0, 0.0, 0);
@@ -1101,8 +1092,8 @@ mod tests {
     fn card_model_uses_each_row_kind_height() {
         let rows = vec![
             header("2024", 2),
-            CardListRow::Item { item_index: 0, expanded: true },
-            CardListRow::Child {
+            ListRow::Item { item_index: 0, expanded: true },
+            ListRow::Child {
                 parent_index: 0,
                 parent_key: "A".into(),
                 child: ChildSummary {
@@ -1119,7 +1110,7 @@ mod tests {
                 is_last: true,
                 is_main: false,
             },
-            CardListRow::Item { item_index: 1, expanded: false },
+            ListRow::Item { item_index: 1, expanded: false },
         ];
         let m = card_model(&rows, |_| 132.0, 132.0, 49.0, 36.0, 10.0, 3);
         assert_eq!(m.loaded_height(), 49.0 + 132.0 + 36.0 + 10.0 + 132.0);
@@ -1133,9 +1124,9 @@ mod tests {
         let heights = [90.0_f32, 150.0, 120.0];
         let rows = vec![
             header("2024", 3),
-            CardListRow::Item { item_index: 2, expanded: false },
-            CardListRow::Item { item_index: 0, expanded: false },
-            CardListRow::Item { item_index: 1, expanded: false },
+            ListRow::Item { item_index: 2, expanded: false },
+            ListRow::Item { item_index: 0, expanded: false },
+            ListRow::Item { item_index: 1, expanded: false },
         ];
         let m = card_model(
             &rows,
@@ -1172,14 +1163,14 @@ mod tests {
     fn grouped_label_names_the_group_with_its_count() {
         let rows = vec![
             header("March 2024", 214),
-            CardListRow::Item { item_index: 0, expanded: false },
+            ListRow::Item { item_index: 0, expanded: false },
             header("February 2024", 1),
-            CardListRow::Item { item_index: 1, expanded: false },
+            ListRow::Item { item_index: 1, expanded: false },
         ];
         let model = card_model(&rows, |_| 100.0, 100.0, 40.0, 30.0, 0.0, 0);
         let items = vec![item("A", "First", Some(2024)), item("B", "Second", Some(2024))];
         let at = |row| {
-            scroll_label(&model, row, |i| rows.get(i).map(card_row_ref), &items, Some("title"), 2)
+            scroll_label(&model, row, |i| rows.get(i).map(row_ref), &items, Some("title"), 2)
         };
         assert_eq!(
             at(1).unwrap(),
@@ -1193,13 +1184,13 @@ mod tests {
     #[test]
     fn ungrouped_label_uses_the_sort_value_then_the_position() {
         let rows = vec![
-            CardListRow::Item { item_index: 0, expanded: false },
-            CardListRow::Item { item_index: 1, expanded: false },
+            ListRow::Item { item_index: 0, expanded: false },
+            ListRow::Item { item_index: 1, expanded: false },
         ];
         let model = card_model(&rows, |_| 100.0, 100.0, 40.0, 30.0, 0.0, 0);
         let items = vec![item("A", "alpha paper", Some(2019)), item("B", "", None)];
         let label = |row, key| {
-            scroll_label(&model, row, |i| rows.get(i).map(card_row_ref), &items, key, 12_000)
+            scroll_label(&model, row, |i| rows.get(i).map(row_ref), &items, key, 12_000)
         };
         assert_eq!(label(0, Some("title")).unwrap().title, "A");
         assert_eq!(label(0, Some("year")).unwrap().title, "2019");
@@ -1225,9 +1216,9 @@ mod tests {
         let heights = [80.0_f32, 120.0, 160.0];
         let rows = vec![
             header("2025", 3),
-            CardListRow::Item { item_index: 0, expanded: false },
-            CardListRow::Item { item_index: 1, expanded: false },
-            CardListRow::Item { item_index: 2, expanded: false },
+            ListRow::Item { item_index: 0, expanded: false },
+            ListRow::Item { item_index: 1, expanded: false },
+            ListRow::Item { item_index: 2, expanded: false },
         ];
         let mut calls = 0usize;
         let (model, avg) = card_model_single_pass(

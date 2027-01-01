@@ -13,7 +13,7 @@ use gpui::{
 };
 use zn_i18n::MsgId;
 use zn_ui_state::{
-    AppState, ChildSummary, DragItemsPayload, GroupBy, ItemSummary, LibraryView, MenuAction,
+    AppState, ChildSummary, DragItemsPayload, ItemSummary, LibraryView, MenuAction,
     PluginColumnAlign, PluginColumnDef, SortDir, SortLevel, TableColumnAction, ViewMode,
 };
 use zn_ui_state::backend::is_plugin_column_id;
@@ -25,13 +25,12 @@ use zn_ui_theme::{
     with_alpha,
 };
 
-use zn_ui_state::attachment_kind::{in_order, main_file_to_label};
-
 use crate::a11y::{RowClick, row_name};
+use crate::rows::{build_rows, ListRow};
 use crate::ItemsPaneView;
 use crate::drag::{DragGhostView, MultiDragArm, build_row_drag_payload};
 use crate::groups::{
-    STAR_TAG, child_label, child_look, compute_groups, date10, field_str, webpage_of,
+    STAR_TAG, child_label, child_look, date10, field_str, webpage_of,
 };
 use crate::menus::{
     canonical_column_id, column_picker_menu, is_plugin_enabled, item_context_menu,
@@ -336,24 +335,6 @@ pub(crate) struct TableCol {
     pub plugin_id: Option<String>,
 }
 
-/// Flattened fixed-height (30px) virtualised table row model.
-#[derive(Clone)]
-pub(crate) enum TableRow {
-    GroupHeader {
-        label: String,
-        count: i64,
-        group_key: String,
-        collapsed: bool,
-    },
-    Item(usize),
-    Child {
-        parent_index: usize,
-        parent_key: String,
-        child: ChildSummary,
-        is_main: bool,
-    },
-}
-
 pub(crate) fn resolve_columns(st: &AppState) -> Vec<TableCol> {
     let mut seen_canon: HashSet<&str> = HashSet::new();
     let mut cols: Vec<TableCol> = Vec::with_capacity(st.visible_columns.len());
@@ -424,53 +405,6 @@ fn plugin_table_col(st: &AppState, column: &PluginColumnDef) -> Option<TableCol>
         header_icon: None,
         plugin_id: Some(column.plugin_id.clone()),
     })
-}
-
-pub(crate) fn build_table_rows(st: &AppState) -> Vec<TableRow> {
-    let mut rows = Vec::with_capacity(st.items.len());
-    if st.group_by != GroupBy::None {
-        let groups = compute_groups(st);
-        for group in groups {
-            let collapsed = st.collapsed_groups.contains(&group.key);
-            rows.push(TableRow::GroupHeader {
-                label: group.label,
-                count: group.count,
-                group_key: group.key,
-                collapsed,
-            });
-            if !collapsed {
-                for idx in group.item_indices {
-                    push_item_and_children(st, idx, &mut rows);
-                }
-            }
-        }
-    } else {
-        for idx in 0..st.items.len() {
-            push_item_and_children(st, idx, &mut rows);
-        }
-    }
-    rows
-}
-
-fn push_item_and_children(st: &AppState, idx: usize, rows: &mut Vec<TableRow>) {
-    let Some(item) = st.items.get(idx) else {
-        return;
-    };
-    rows.push(TableRow::Item(idx));
-    let has_children = (item.attachment_count + item.note_count) > 0;
-    if has_children && st.expanded_items.contains(&item.key) {
-        if let Some(children) = st.item_children.get(&item.key) {
-            let main = main_file_to_label(children);
-            for child in in_order(children, st.child_order) {
-                rows.push(TableRow::Child {
-                    parent_index: idx,
-                    parent_key: item.key.clone(),
-                    child: child.clone(),
-                    is_main: main == Some(child.key.as_str()),
-                });
-            }
-        }
-    }
 }
 
 fn extract_citation_key(item: &ItemSummary) -> Option<String> {
@@ -584,7 +518,7 @@ fn measure_text_width(
 }
 
 fn sample_item_indices_for_autofit(
-    rows: &[TableRow],
+    rows: &[ListRow],
     total_items: usize,
     scroll_top: f32,
     viewport_h: f32,
@@ -606,7 +540,7 @@ fn sample_item_indices_for_autofit(
         let count = (vh / row_h).ceil() as usize + 6;
         let end = first.saturating_add(count).min(rows.len());
         for row in &rows[first.min(rows.len())..end] {
-            if let TableRow::Item(idx) = *row {
+            if let ListRow::Item { item_index: idx, .. } = *row {
                 if idx < total_items && seen.insert(idx) {
                     out.push(idx);
                     if out.len() >= AUTOFIT_SAMPLE_CAP {
@@ -987,7 +921,7 @@ impl ItemsPaneView {
             let st = self.state.read(cx);
             let cols = resolve_columns(st);
             let rows = if self.table_rows.is_empty() {
-                build_table_rows(st)
+                build_rows(st)
             } else {
                 self.table_rows.clone()
             };
@@ -1261,7 +1195,7 @@ pub(crate) fn render_table_view(
         let cols = resolve_columns(st);
         let key = crate::RowCacheKey::from_state(st);
         if this.table_rows_key != Some(key) {
-            this.table_rows = build_table_rows(st);
+            this.table_rows = build_rows(st);
             this.table_rows_key = Some(key);
         }
         if st.selected_keys.len() <= 1 {
@@ -1472,7 +1406,7 @@ fn request_plugin_cells(
     let rows: Vec<usize> = this.table_rows[first..last]
         .iter()
         .filter_map(|row| match row {
-            TableRow::Item(idx) => Some(*idx),
+            ListRow::Item { item_index: idx, .. } => Some(*idx),
             _ => None,
         })
         .collect();
@@ -1500,7 +1434,7 @@ fn render_table_range(
             continue;
         };
         let el = match row {
-            TableRow::GroupHeader {
+            ListRow::GroupHeader {
                 label,
                 count,
                 group_key,
@@ -1516,7 +1450,7 @@ fn render_table_range(
                 &theme,
             )
             .into_any_element(),
-            TableRow::Item(item_idx) => {
+            ListRow::Item { item_index: item_idx, .. } => {
                 if let Some(item) = st.items.get(*item_idx) {
                     let selected = match selected_set.as_ref() {
                         Some(set) => set.contains(item.key.as_str()),
@@ -1546,11 +1480,12 @@ fn render_table_range(
                         .into_any_element()
                 }
             }
-            TableRow::Child {
+            ListRow::Child {
                 parent_index,
                 parent_key,
                 child,
                 is_main,
+                ..
             } => render_table_child_row(
                 &this.state,
                 parent_key,
@@ -1570,15 +1505,15 @@ fn render_table_range(
         #[cfg(not(target_arch = "wasm32"))]
         let el = {
             let paper_key = match row {
-                TableRow::GroupHeader { .. } => None,
-                TableRow::Item(item_idx) => st
+                ListRow::GroupHeader { .. } => None,
+                ListRow::Item { item_index: item_idx, .. } => st
                     .items
                     .get(*item_idx)
                     .filter(|item| {
                         item.attachment_count + item.note_count > 0 && st.expanded_items.contains(&item.key)
                     })
                     .map(|item| item.key.as_str()),
-                TableRow::Child { parent_key, .. } => Some(parent_key.as_str()),
+                ListRow::Child { parent_key, .. } => Some(parent_key.as_str()),
             };
             match paper_key {
                 Some(key) => {
@@ -1907,7 +1842,7 @@ fn sort_by_column(
     }
 
     // While grouped, level 0 is the group field: plain click edits level 1 if different
-    let target_idx = if st.group_by != GroupBy::None && st.group_by.api_key() != Some(sort_key) {
+    let target_idx = if st.group_by != zn_ui_state::GroupBy::None && st.group_by.api_key() != Some(sort_key) {
         1
     } else {
         0

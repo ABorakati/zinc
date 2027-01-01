@@ -577,14 +577,7 @@ impl crate::AppState {
         if keys != removed {
             return;
         }
-        let at = if self.is_semantic_results_mode() {
-            self.hybrid_search_hits.iter().position(|hit| hit.key == next)
-        } else if self.fulltext_results_shown() {
-            self.fulltext_hits.iter().position(|hit| hit.key == next)
-        } else {
-            self.items.iter().position(|item| item.key == next)
-        };
-        if let Some(at) = at {
+        if let Some(at) = self.items.iter().position(|item| item.key == next) {
             self.select_item(next, at, false, false, cx);
         }
     }

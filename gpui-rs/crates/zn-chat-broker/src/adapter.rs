@@ -2195,6 +2195,7 @@ fn search_in_scope(
         &SearchWithin {
             keys: scope_keys,
             may_read: &|key| files.contains(key),
+            in_trash: false,
         },
     )
     .map_err(core_err_to_host)?;

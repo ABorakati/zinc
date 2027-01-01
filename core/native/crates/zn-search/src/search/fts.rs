@@ -57,6 +57,8 @@ pub struct SearchWithin<'a> {
     pub keys: &'a [String],
     /// Whether the text of this attachment may be used.
     pub may_read: &'a dyn Fn(&str) -> bool,
+    /// Search the papers in the Trash instead of the others.
+    pub in_trash: bool,
 }
 
 pub(crate) fn with_tx<T>(db: &dyn SqlBackend, f: impl FnOnce() -> CoreResult<T>) -> CoreResult<T> {
@@ -515,10 +517,11 @@ fn search(
         Some(_) => "AND i.key IN (SELECT value FROM json_each(?3))",
         None => "AND ?3 IS NULL",
     };
+    let deleted = i64::from(within.is_some_and(|w| w.in_trash));
     let total_rows = db.query_rows(
         &format!(
             "SELECT count(*) AS n FROM search s CROSS JOIN items i ON i.rowid = s.rowid \
-             WHERE search MATCH ?1 AND i.deleted = 0 AND i.library_id = ?2 {in_keys}"
+             WHERE search MATCH ?1 AND i.deleted = {deleted} AND i.library_id = ?2 {in_keys}"
         ),
         &[
             SqlValue::Text(match_expr.clone()),
@@ -532,7 +535,7 @@ fn search(
         &format!(
             "SELECT s.rowid AS rowid, bm25(search, 10.0, 5.0, 3.0, 2.0, 2.0, 1.0, 1.0) AS rank \
              FROM search s CROSS JOIN items i ON i.rowid = s.rowid \
-             WHERE search MATCH ?1 AND i.deleted = 0 AND i.library_id = ?2 {in_keys} \
+             WHERE search MATCH ?1 AND i.deleted = {deleted} AND i.library_id = ?2 {in_keys} \
              ORDER BY rank, s.rowid LIMIT ?4 OFFSET ?5"
         ),
         &[

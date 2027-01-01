@@ -21,12 +21,79 @@ const WASM_FIRST_PAGE_ITEMS: i64 = 200;
 #[cfg(target_arch = "wasm32")]
 const WASM_HYDRATE_PAGE_SIZE: i64 = 400;
 
+/// Where a full-text or semantic search looks: the library, or only what the view, the tags and the advanced
+/// search leave of it.
+pub(super) struct SearchScope {
+    library_id: i64,
+    /// `None` for the whole library.
+    views: Option<Vec<ListOptions>>,
+    pub(super) in_trash: bool,
+    /// What the rows of the results show.
+    rows: ListOptions,
+}
+
+impl SearchScope {
+    /// The items to search, or `None` for all of the library.
+    pub(super) fn keys(&self, db: &dyn SqlBackend) -> Option<Vec<String>> {
+        let views = self.views.as_ref()?;
+        Some(views.iter().flat_map(|opts| list_item_keys(db, opts).unwrap_or_default()).collect())
+    }
+
+    /// Every item of the library that is not in the Trash.
+    pub(super) fn whole_library(&self, db: &dyn SqlBackend) -> Vec<ItemSummary> {
+        list_all_items(db, &mut self.rows.clone()).map(|(items, _)| items).unwrap_or_default()
+    }
+
+    pub(super) fn is_whole_library(&self) -> bool {
+        self.views.is_none()
+    }
+
+    pub(super) fn search(
+        &self,
+        db: &dyn SqlBackend,
+        query: &str,
+        limit: i64,
+        keys: Option<&[String]>,
+    ) -> zn_base::error::CoreResult<zn_search::search::fts::SearchResult> {
+        let opts = SearchOpts { limit: Some(limit), offset: Some(0), library: Some(self.library_id) };
+        match keys {
+            None => search_items(db, query, opts),
+            Some(keys) => {
+                let within = zn_search::search::fts::SearchWithin { keys, may_read: &|_| true, in_trash: self.in_trash };
+                zn_search::search::fts::search_items_within(db, query, opts, &within)
+            }
+        }
+    }
+
+    /// Of these keys, the ones of items in this library, in the Trash or not in it.
+    pub(super) fn in_library(&self, db: &dyn SqlBackend, keys: &[&str]) -> HashSet<String> {
+        let sql = "SELECT i.key FROM json_each(?) j CROSS JOIN items i ON i.key = j.value WHERE i.deleted = ? AND i.library_id = ?";
+        let keys = zn_base::traits::SqlValue::Text(serde_json::to_string(keys).unwrap_or_default());
+        let found = db.query_rows(sql, &[keys, zn_base::traits::SqlValue::Integer(self.in_trash.into()), zn_base::traits::SqlValue::Integer(self.library_id)]);
+        found.unwrap_or_default().iter().filter_map(|row| row.get_str("key").map(str::to_owned)).collect()
+    }
+
+    /// The rows of the list for `hits`, in the same order. Hits without a row are dropped, so that both have the same
+    /// length.
+    pub(super) fn rows_of<H>(&self, db: &dyn SqlBackend, hits: &mut Vec<H>, key: impl Fn(&H) -> &str) -> Vec<ItemSummary> {
+        let keys: Vec<&str> = hits.iter().map(&key).collect();
+        let read = list_items_with_keys(db, &keys, &self.rows).unwrap_or_default();
+        let keys: Vec<String> = keys.into_iter().map(str::to_owned).collect();
+        let rows = list_load::in_order(&keys, Vec::new(), read);
+        let listed: HashSet<&str> = rows.iter().map(|item| item.key.as_str()).collect();
+        hits.retain(|hit| listed.contains(key(hit)));
+        rows
+    }
+}
+
 /// What one list query needs, copied out of `AppState` so it can run on another thread.
 pub(super) enum ItemsQuery {
     Fulltext {
         query: String,
-        library_id: i64,
+        scope: SearchScope,
     },
+    /// Nothing: [`AppState::run_hybrid_semantic_search`] reads the results with their rows.
+    Semantic,
     List {
         opts: ListOptions,
         group_mode: list_load::ListGroupMode,
@@ -47,7 +114,8 @@ pub(super) enum ItemsQuery {
 
 pub(super) enum ItemsQueryResult {
     /// `None` when the search failed: the hits on screen stay.
-    Fulltext(Option<(i64, Vec<SearchHit>)>),
+    Fulltext(Option<(i64, Vec<SearchHit>, Vec<ItemSummary>)>),
+    Semantic,
     List {
         loaded: Option<LoadedRows>,
         groups: Vec<ItemGroup>,
@@ -106,18 +174,14 @@ fn read_what_changed(db: &dyn SqlBackend, opts: &ListOptions, known: list_load::
 /// `base_dir` is the folder of linked files with a relative path.
 pub(super) fn run_items_query(db: &dyn SqlBackend, query: ItemsQuery, base_dir: Option<&str>) -> ItemsQueryResult {
     match query {
-        ItemsQuery::Fulltext { query, library_id } => {
-            let res = search_items(
-                db,
-                &query,
-                SearchOpts {
-                    limit: Some(200),
-                    offset: Some(0),
-                    library: Some(library_id),
-                },
-            );
-            ItemsQueryResult::Fulltext(res.ok().map(|r| (r.total, r.hits)))
+        ItemsQuery::Fulltext { query, scope } => {
+            let found = scope.search(db, &query, 200, scope.keys(db).as_deref());
+            ItemsQueryResult::Fulltext(found.ok().map(|mut found| {
+                let rows = scope.rows_of(db, &mut found.hits, |hit| &hit.key);
+                (found.total, found.hits, rows)
+            }))
         }
+        ItemsQuery::Semantic => ItemsQueryResult::Semantic,
         ItemsQuery::List {
             mut opts,
             group_mode,
@@ -315,14 +379,38 @@ impl AppState {
         }
     }
 
+    /// Where the full-text and semantic searches look now.
+    pub(super) fn search_scope(&self) -> SearchScope {
+        let filtered = !self.tag_filter.is_empty()
+            || self.active_advanced_search.is_some()
+            || self.active_advanced_search_tree.is_some();
+        let options = |view: &LibraryView| self.build_list_options_for(self.library_id, view, ITEM_PAGE_SIZE, 0);
+        let rows = ListOptions {
+            tags: None,
+            extra_filter: None,
+            ..options(&LibraryView::MyLibrary)
+        };
+        let in_trash = self.view == LibraryView::Trash && self.selected_views.len() < 2;
+        let views = if self.selected_views.len() >= 2 {
+            let here = self.selected_views.iter().filter(|(library, _)| *library == self.library_id);
+            Some(here.map(|(_, view)| options(view)).collect())
+        } else {
+            (filtered || self.view != LibraryView::MyLibrary).then(|| vec![options(&self.view)])
+        };
+        SearchScope { library_id: self.library_id, views, in_trash, rows }
+    }
+
     /// The query for what the list should show now (view, tags, search text, sort, grouping).
     pub(super) fn items_query(&self) -> ItemsQuery {
         let text = self.filter_query.trim();
         if self.qmode == QuickSearchMode::Fulltext && !text.is_empty() {
             return ItemsQuery::Fulltext {
                 query: text.to_owned(),
-                library_id: self.library_id,
+                scope: self.search_scope(),
             };
+        }
+        if self.is_semantic_results_mode() {
+            return ItemsQuery::Semantic;
         }
         if self.selected_views.len() >= 2 {
             let views = self
@@ -482,7 +570,12 @@ impl AppState {
     /// synchronously on `:memory:`, demo, and browser libraries (with cooperative page
     /// hydration on `wasm32`).
     pub(super) fn reload_items_async_or_sync(&mut self, cx: &mut Context<Self>) {
-        if self.async_ui_ops_ok() {
+        if self.is_semantic_results_mode() {
+            // A list that is still loading is not the results.
+            self.list_load.begin_list_load();
+            let text = self.filter_query.clone();
+            self.run_hybrid_semantic_search(&text, cx);
+        } else if self.async_ui_ops_ok() {
             let generation = self.list_load.begin_list_load();
             self.search_pending = true;
             self.spawn_filter_query(generation, Duration::ZERO, cx);
@@ -497,7 +590,7 @@ impl AppState {
     /// event-loop turns so large browser libraries never freeze the tab.
     #[cfg(target_arch = "wasm32")]
     pub(super) fn spawn_wasm_hydration_if_needed(&mut self, cx: &mut Context<Self>) {
-        if self.fulltext_results_shown() || (self.items.len() as i64) >= self.total_items {
+        if (self.items.len() as i64) >= self.total_items {
             return;
         }
         let load_gen = self.list_load.generation;
@@ -528,7 +621,7 @@ impl AppState {
                                 st.bump_items_revision();
                                 let more = n > 0 && (st.items.len() as i64) < st.total_items;
                                 if !more {
-                                    st.reconcile_selection(false);
+                                    st.reconcile_selection();
                                 }
                                 cx.notify();
                                 more
@@ -679,17 +772,9 @@ impl AppState {
     }
 }
 
-/// The keys the list shows: the full-text hits while those are on screen, else the items.
-fn listed_keys<'a>(
-    items: &'a [ItemSummary],
-    hits: &'a [SearchHit],
-    fulltext: bool,
-) -> HashSet<&'a str> {
-    if fulltext {
-        hits.iter().map(|hit| hit.key.as_str()).collect()
-    } else {
-        items.iter().map(|item| item.key.as_str()).collect()
-    }
+/// The keys the list shows.
+fn listed_keys(items: &[ItemSummary]) -> HashSet<&str> {
+    items.iter().map(|item| item.key.as_str()).collect()
 }
 
 /// Drop the selected keys that are not `listed`. A primary selection that is gone moves to the
@@ -739,32 +824,22 @@ impl AppState {
         self.qmode == QuickSearchMode::Semantic && !self.filter_query.trim().is_empty()
     }
 
+    /// Does the list show the results of a full-text or semantic search? [`Self::items`] are then these results, the
+    /// best one first. They are not grouped, and their files and notes are not shown.
+    pub fn ranked_results_shown(&self) -> bool {
+        self.fulltext_results_shown() || self.is_semantic_results_mode()
+    }
+
     /// What Delete and Shift+Delete may act on: the selected items that the list shows right
     /// now. A selection the search, tag filter or view has hidden never reaches the Trash.
     pub fn delete_target_keys(&self) -> Vec<String> {
-        let listed = if self.is_semantic_results_mode() {
-            self.hybrid_search_hits
-                .iter()
-                .map(|hit| hit.key.as_str())
-                .collect()
-        } else {
-            listed_keys(
-                &self.items,
-                &self.fulltext_hits,
-                self.fulltext_results_shown(),
-            )
-        };
-        delete_targets(
-            &self.selected_keys,
-            self.primary_selected.as_deref(),
-            &listed,
-        )
+        delete_targets(&self.selected_keys, self.primary_selected.as_deref(), &listed_keys(&self.items))
     }
 
     /// After the list changed, drop selected items it no longer shows. A list that is still
     /// loading page by page is left alone until its last page arrives (`drain_bg_hydration`).
-    pub(super) fn reconcile_selection(&mut self, fulltext: bool) {
-        if !fulltext && (self.items.len() as i64) < self.total_items {
+    pub(super) fn reconcile_selection(&mut self) {
+        if (self.items.len() as i64) < self.total_items {
             return;
         }
         if self.selected_keys.is_empty() && self.primary_selected.is_none() {
@@ -772,15 +847,13 @@ impl AppState {
         }
         let primary_before = self.primary_selected.clone();
         let changed = {
-            let listed = listed_keys(&self.items, &self.fulltext_hits, fulltext);
+            let listed = listed_keys(&self.items);
             prune_selection(&mut self.selected_keys, &mut self.primary_selected, &listed)
         };
         if !changed {
             return;
         }
-        if !fulltext {
-            self.focus_index = self.focus_index.min(self.items.len().saturating_sub(1));
-        }
+        self.focus_index = self.focus_index.min(self.items.len().saturating_sub(1));
         if self.primary_selected != primary_before {
             self.editing_field = None;
             self.editing_note_key = None;
