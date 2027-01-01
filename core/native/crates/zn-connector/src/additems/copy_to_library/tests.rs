@@ -100,6 +100,7 @@ fn a_paper_goes_to_a_group_with_its_pdf_link_annotations_and_tags() {
     rig.patch(&pdf, json!({ "tags": [{ "tag": "scan" }] }));
     let mark = json!({ "id": "MARK2345", "key": "MARK2345", "version": 7, "type": "highlight", "text": "nice", "sortIndex": "1" });
     upsert_annotations(&rig.db, &pdf, &[mark]).unwrap();
+    set_hidden_annotations(&rig.db, &pdf, &["GONE2345".to_owned()]).unwrap();
     rig.item(json!({ "itemType": "attachment", "linkMode": "linked_url", "title": "Page", "url": "https://example.org", "parentItem": paper }));
     let mut group = rig.group(1, true, true);
     let collection = create_collection(
@@ -128,6 +129,9 @@ fn a_paper_goes_to_a_group_with_its_pdf_link_annotations_and_tags() {
     let marks = get_annotations(&rig.db, &file.key).unwrap();
     assert_eq!((marks.len(), &marks[0]["text"]), (1, &json!("nice")));
     assert!(marks[0]["id"] != "MARK2345" && marks[0].get("version").is_none() && marks[0].get("key").is_none());
+    let in_file = embedded_annotation_key(&rig.db, &file.key, "MARK2345", false).unwrap();
+    assert_eq!(marks[0]["id"], in_file.as_str(), "the reader finds it when it is in the file too");
+    assert_eq!(get_hidden_annotations(&rig.db, &file.key).unwrap(), ["GONE2345"]);
 
     // Two files: writing into one, as a PDF viewer does, leaves the other as it was.
     let original = rig.get(&pdf);
@@ -219,7 +223,10 @@ fn files_links_and_notes_are_linked_to_their_originals_too() {
     let (group, other) = (rig.group(1, true, true), rig.group(2, true, true));
     let linked = |from: &str, to: &CopyTarget| {
         let mut copies: Vec<String> =
-            rig.children(from).iter().map(|child| linked_copies(&rig.db, child, to.library_id).unwrap().remove(0)).collect();
+            rig.children(from).iter().map(|child| {
+                let copier = Copier::new(&rig.db, &NativeFs, to.library_id, ALL, &rig.env).unwrap();
+                copier.linked_copies(child).unwrap().remove(0)
+            }).collect();
         copies.sort();
         copies
     };
@@ -307,6 +314,8 @@ fn a_failed_copy_leaves_nothing_behind_and_the_others_are_copied() {
     let rig = Rig::new();
     let (bad, good) = (rig.paper(), rig.paper());
     rig.file(Some(&bad), "first.pdf", "application/pdf", "imported_file");
+    let page = rig.file(Some(&bad), "page.html", "text/html", "imported_url");
+    std::fs::write(path(&rig.get(&page)).with_file_name("figure.png"), "png").unwrap();
     let broken = rig.file(Some(&bad), "second.pdf", "application/pdf", "imported_file");
     // This mark is not JSON, so the second file fails after the first was copied.
     rig.db.execute(
@@ -372,7 +381,8 @@ mod existing_copies {
 
         /// The copy's child that was copied from this one.
         fn twin(&self, key: &str) -> String {
-            linked_copies(&self.rig.db, &self.rig.get(key), self.group.library_id).unwrap().remove(0)
+            let copier = Copier::new(&self.rig.db, &NativeFs, self.group.library_id, ALL, &self.rig.env).unwrap();
+            copier.linked_copies(&self.rig.get(key)).unwrap().remove(0)
         }
 
         fn update(&self, options: CopyOptions, update: &Update) -> CopyReport {
@@ -443,6 +453,52 @@ mod existing_copies {
         assert_eq!(pair.update(ALL, &MERGE).updated, 1);
         assert_eq!(pair.pieces().iter().filter(|piece| piece.as_str() == "<p>two</p>").count(), 1);
         assert_eq!(pair.update(ALL, &MERGE).updated, 0, "the second time there is nothing to add");
+    }
+
+    #[test]
+    fn an_annotation_that_was_changed_on_one_side_is_there_once() {
+        let pair = Pair::new();
+        let rig = &pair.rig;
+        let mark = |id: &str, page: i32, comment: &str| {
+            json!({ "id": id, "type": "highlight", "text": "nice", "comment": comment, "position": { "pageIndex": page } })
+        };
+        upsert_annotations(&rig.db, &pair.pdf, &[mark("MARK2345", 1, "old"), mark("MARK2346", 2, "old")]).unwrap();
+        pair.update(ALL, &MERGE);
+        let twin = pair.twin(&pair.pdf);
+        let comments = || get_annotations(&rig.db, &twin).unwrap().iter().map(|a| a["comment"].clone()).collect::<Vec<_>>();
+        assert_eq!(comments(), ["old", "old"]);
+
+        // One has another comment, the other one lies somewhere else.
+        upsert_annotations(&rig.db, &pair.pdf, &[mark("MARK2345", 1, "new"), mark("MARK2346", 3, "new")]).unwrap();
+        assert_eq!(pair.update(ALL, &MERGE).updated, 0);
+        assert_eq!(comments(), ["old", "old"]);
+        assert_eq!(pair.update(ALL, &Update::Overwrite).updated, 1);
+        assert_eq!(comments(), ["new", "new"]);
+        assert_eq!(pair.update(ALL, &Update::Overwrite).updated, 0);
+
+        // Zotero gives the annotation of a copy another key.
+        upsert_annotations(&rig.db, &twin, &[mark("MARK2347", 4, "theirs")]).unwrap();
+        upsert_annotations(&rig.db, &pair.pdf, &[mark("MARK2348", 4, "mine")]).unwrap();
+        assert_eq!(pair.update(ALL, &MERGE).updated, 0);
+        assert_eq!(pair.update(ALL, &Update::Overwrite).updated, 1);
+        assert_eq!(comments(), ["new", "new", "mine"]);
+    }
+
+    #[test]
+    fn a_copy_that_keeps_its_item_type_gets_only_fields_of_that_type() {
+        let pair = Pair::new();
+        let rig = &pair.rig;
+        rig.patch(&pair.copy, json!({ "itemType": "book" }));
+        rig.patch(&pair.paper, json!({ "publicationTitle": "Journal", "volume": "7", "abstractNote": "Text" }));
+        assert!(pair.differences(ALL).iter().any(|d| d.part == "itemType"));
+        pair.update(ALL, &MERGE);
+        let copy = rig.get(&pair.copy);
+        assert_eq!((copy.item_type.as_str(), &copy.data["volume"], &copy.data["abstractNote"]), ("book", &json!("7"), &json!("Text")));
+        assert!(!copy.data.contains_key("publicationTitle"), "{:?}", copy.data);
+
+        pair.update(ALL, &Update::Merge(vec![pair.choose("itemType", Keep::New)]));
+        let copy = rig.get(&pair.copy);
+        assert_eq!((copy.item_type.as_str(), &copy.data["publicationTitle"]), ("journalArticle", &json!("Journal")));
     }
 
     #[test]

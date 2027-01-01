@@ -4,20 +4,24 @@
 //! own, `owl:sameAs` links it and its files and notes to the originals, and copying the item again finds that copy.
 //! Notes and agent files come along only when [`CopyOptions`] asks for them.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use serde_json::{Map, Value};
 
 use crate::additems::api::{add_file_with, AddFileEnv, AddFileRequest};
 use zn_base::error::{CoreError, CoreResult};
 use zn_base::traits::{FsBackend, SqlBackend, SqlRow, SqlValue};
-use zn_db::db::annotations::{get_annotations, new_annotation_key, upsert_annotations};
+use zn_db::db::annotations::{embedded_annotation_key, get_annotations, upsert_annotations};
 use zn_db::db::attachments::is_agent_file;
 use zn_db::db::collections::add_items_to_collection;
 use zn_db::db::items::{create_item, patch_item_at, CreateItemOptions, ItemDetail};
 use zn_db::db::libraries::{
     assert_writable, get_library, item_uri, library_of_collection, library_uri_bases, USER_LIBRARY,
 };
+use zn_db::db::view_state::{get_hidden_annotations, set_hidden_annotations};
 use zn_db::files::storage::{copy_verified_with, path_basename, path_dirname, resolve_stored_path_with_base};
-use zn_ops::maintenance::erase_items_with_fs;
+use zn_ops::maintenance::{erase_items_with_fs, EraseStorageConfig};
 use zn_search::search::fts::index_item;
 
 pub mod existing;
@@ -43,6 +47,8 @@ pub struct CopyOptions {
 pub struct CopyReport {
     /// The items in the target library, new copies and those that were there already.
     pub keys: Vec<String>,
+    /// How many copies are new.
+    pub copied: usize,
     /// The originals of the copies that were there already.
     pub existing: Vec<String>,
     /// How many of those copies were changed.
@@ -118,7 +124,7 @@ fn sources(db: &dyn SqlBackend, condition: &str, key: &str) -> CoreResult<Vec<So
 pub fn options_for(db: &dyn SqlBackend, keys: &[String]) -> CoreResult<CopyOptions> {
     let mut found = CopyOptions::default();
     for key in keys {
-        for item in sources(db, "?1 IN (i.key, i.parent_key)", key)? {
+        for item in sources(db, "(i.key = ?1 OR i.parent_key = ?1)", key)? {
             found.notes |= item.item_type == "note";
             found.agent_files |= item.is_agent_file();
         }
@@ -141,29 +147,6 @@ fn same_as(data: &Map<String, Value>) -> Vec<&str> {
         Some(Value::Array(uris)) => uris.iter().filter_map(Value::as_str).collect(),
         _ => Vec::new(),
     }
-}
-
-/// The items in `library_id` that are linked to `source`, from either side. Items in the trash do not count.
-fn linked_copies(db: &dyn SqlBackend, source: &Source, library_id: i64) -> CoreResult<Vec<String>> {
-    let mut copies = Vec::new();
-    for base in library_uri_bases(db, library_id)? {
-        let prefix = format!("{base}/items/");
-        for key in same_as(&source.data).into_iter().filter_map(|uri| uri.strip_prefix(&prefix)) {
-            let found = sources(db, "i.key = ?", key)?;
-            if found.iter().any(|item| item.library_id == library_id) {
-                copies.push(key.to_owned());
-            }
-        }
-    }
-    let uris: Vec<String> = library_uri_bases(db, source.library_id)?
-        .iter()
-        .map(|base| format!("{base}/items/{}", source.key))
-        .collect();
-    let candidates = sources(db, "i.data LIKE '%/items/' || ? || '\"%'", &source.key)?;
-    let linked =
-        |item: &Source| item.library_id == library_id && same_as(&item.data).iter().any(|uri| uris.iter().any(|u| u == uri));
-    copies.extend(candidates.into_iter().filter(linked).map(|item| item.key));
-    Ok(copies)
 }
 
 /// Links the copy to the original. As in Zotero, the item in My Library holds the link, otherwise the copy.
@@ -194,6 +177,8 @@ struct Copier<'a> {
     options: CopyOptions,
     env: AddFileEnv,
     report: CopyReport,
+    /// The items of the library that hold a link, by the address of the other item. Read once, when it is needed.
+    links: RefCell<Option<HashMap<String, Vec<String>>>>,
 }
 
 impl<'a> Copier<'a> {
@@ -206,7 +191,40 @@ impl<'a> Copier<'a> {
     ) -> CoreResult<Self> {
         let files_allowed =
             library_id == USER_LIBRARY || get_library(db, library_id)?.is_some_and(|library| library.files_editable);
-        Ok(Self { db, fs, library_id, files_allowed, options, env: env.clone(), report: CopyReport::default() })
+        let (env, report, links) = (env.clone(), CopyReport::default(), RefCell::default());
+        Ok(Self { db, fs, library_id, files_allowed, options, env, report, links })
+    }
+
+    /// The items in this library that are linked to `source`, from either side. Items in the trash do not count.
+    fn linked_copies(&self, source: &Source) -> CoreResult<Vec<String>> {
+        let mut keys = Vec::new();
+        for base in library_uri_bases(self.db, self.library_id)? {
+            let prefix = format!("{base}/items/");
+            keys.extend(same_as(&source.data).into_iter().filter_map(|uri| uri.strip_prefix(&prefix)).map(str::to_owned));
+        }
+        let mut links = self.links.borrow_mut();
+        if links.is_none() {
+            let mut found: HashMap<String, Vec<String>> = HashMap::new();
+            let condition = format!("i.library_id = {} AND i.data LIKE '%\"' || ? || '\"%'", self.library_id);
+            for item in sources(self.db, &condition, SAME_AS)? {
+                for uri in same_as(&item.data) {
+                    found.entry(uri.to_owned()).or_default().push(item.key.clone());
+                }
+            }
+            *links = Some(found);
+        }
+        for base in library_uri_bases(self.db, source.library_id)? {
+            let uri = format!("{base}/items/{}", source.key);
+            keys.extend(links.iter().filter_map(|links| links.get(&uri)).flatten().cloned());
+        }
+        let mut copies = Vec::new();
+        for key in keys {
+            let there = sources(self.db, "i.key = ?", &key)?.iter().any(|item| item.library_id == self.library_id);
+            if there && !copies.contains(&key) {
+                copies.push(key);
+            }
+        }
+        Ok(copies)
     }
 
     fn copy_into(&mut self, key: &str, collection: Option<&str>, update: Option<&Update>) -> CoreResult<()> {
@@ -226,7 +244,7 @@ impl<'a> Copier<'a> {
     }
 
     fn copy_top_level(&mut self, source: &Source, update: Option<&Update>) -> CoreResult<Option<String>> {
-        let copies = linked_copies(self.db, source, self.library_id)?;
+        let copies = self.linked_copies(source)?;
         if let Some(key) = copies.first() {
             self.report.existing.push(source.key.clone());
             if let Some(update) = update {
@@ -245,6 +263,7 @@ impl<'a> Copier<'a> {
             self.erase(&copy)?;
             return Err(error);
         }
+        self.report.copied += 1;
         Ok(Some(copy))
     }
 
@@ -260,7 +279,13 @@ impl<'a> Copier<'a> {
     }
 
     fn link(&self, source: &Source, copy: &str) -> CoreResult<()> {
-        link_copy(self.db, source, copy, self.library_id)
+        link_copy(self.db, source, copy, self.library_id)?;
+        if let Some(links) = self.links.borrow_mut().as_mut()
+            && source.library_id != USER_LIBRARY
+        {
+            links.entry(item_uri(self.db, source.library_id, &source.key)?).or_default().push(copy.to_owned());
+        }
+        Ok(())
     }
 
     fn wants(&self, source: &Source) -> bool {
@@ -350,7 +375,12 @@ impl<'a> Copier<'a> {
         }
         patch_item_at(self.db, copy, &patch, None)?;
 
-        self.copy_annotations(&mut get_annotations(self.db, &source.key)?, copy)?;
+        self.copy_annotations(get_annotations(self.db, &source.key)?, copy)?;
+        // Those that the user removed in Zinc, but that are still in the file.
+        let hidden = get_hidden_annotations(self.db, &source.key)?;
+        if !hidden.is_empty() {
+            set_hidden_annotations(self.db, copy, &hidden)?;
+        }
 
         let folder = path_dirname(path);
         if snapshot && path_basename(&folder) == source.key {
@@ -369,18 +399,42 @@ impl<'a> Copier<'a> {
         Ok(())
     }
 
-    fn copy_annotations(&self, annotations: &mut [Value], copy: &str) -> CoreResult<()> {
-        for annotation in annotations.iter_mut().filter_map(Value::as_object_mut) {
-            annotation.remove("version");
-            annotation.remove("key");
-            annotation.insert("id".into(), Value::String(new_annotation_key(self.db)?));
-        }
-        upsert_annotations(self.db, copy, annotations)
+    /// The key that an annotation gets in the copy. For one that is also in the PDF file, the reader looks for this key.
+    fn annotation_key(&self, annotation: &Value, copy: &str) -> CoreResult<String> {
+        embedded_annotation_key(self.db, copy, annotation["id"].as_str().unwrap_or_default(), false)
     }
 
+    fn copy_annotations(&self, mut annotations: Vec<Value>, copy: &str) -> CoreResult<()> {
+        for annotation in &mut annotations {
+            let key = self.annotation_key(annotation, copy)?;
+            if let Some(annotation) = annotation.as_object_mut() {
+                annotation.remove("version");
+                annotation.remove("key");
+                annotation.insert("id".into(), Value::String(key));
+            }
+        }
+        upsert_annotations(self.db, copy, &annotations)
+    }
+
+    /// Erases what Zinc has just made, with its files: also one in a folder that the user chose, and the pictures of a
+    /// snapshot.
     fn erase(&self, key: &str) -> CoreResult<()> {
+        for item in sources(self.db, "(i.key = ?1 OR i.parent_key = ?1)", key)? {
+            let folder = path_dirname(item.path.as_deref().unwrap_or_default());
+            if item.link_mode == "imported_url" && path_basename(&folder) == item.key {
+                for name in self.fs.read_dir(&folder).unwrap_or_default() {
+                    self.fs.remove_file(&format!("{folder}/{name}"))?;
+                }
+            }
+        }
+        let linked = self.env.storage_view.as_ref().map(|view| EraseStorageConfig {
+            dir: view.dir.clone(),
+            delete_files: true,
+            prune_empty_dirs: view.prune_empty_dirs,
+            base_dir: self.env.base_dir.clone(),
+        });
         let storage = self.env.own_storage_dir.as_deref();
-        erase_items_with_fs(self.db, Some(self.fs), &[key.to_owned()], storage, None)?;
+        erase_items_with_fs(self.db, Some(self.fs), &[key.to_owned()], storage, linked.as_ref())?;
         Ok(())
     }
 }

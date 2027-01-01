@@ -4,6 +4,7 @@
 //! know which side was changed, so the user decides where the two differ.
 
 use super::*;
+use zn_base::schema::{canonical_field, has_field};
 
 /// What to do with copies that exist already.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,7 +149,7 @@ impl Copier<'_> {
                 return Ok(Match::Same(other.key.clone()));
             }
         }
-        let linked = linked_copies(self.db, piece, self.library_id)?;
+        let linked = self.linked_copies(piece)?;
         // After "Keep both" there are two, and the later one is the closer relative.
         let other = there.iter().rev().find(|other| linked.contains(&other.key));
         Ok(other.map_or(Match::Missing, |other| Match::Differs(other.key.clone())))
@@ -176,7 +177,7 @@ impl Copier<'_> {
         let Some(source) = sources(self.db, "i.parent_key IS NULL AND i.key = ?", key)?.into_iter().next() else {
             return Ok(Vec::new());
         };
-        let copies = linked_copies(self.db, &source, self.library_id)?;
+        let copies = self.linked_copies(&source)?;
         let Some(copy) = copies.first() else {
             return Ok(Vec::new());
         };
@@ -212,19 +213,39 @@ impl Copier<'_> {
         Ok(found)
     }
 
-    /// Adds the annotations that only the original file has.
-    fn add_annotations(&self, source: &Source, copy: &str) -> CoreResult<bool> {
+    /// Adds the annotations that only the original file has. One with another comment or color in the copy stays as it
+    /// is there, except with [`Update::Overwrite`].
+    fn add_annotations(&self, source: &Source, copy: &str, update: &Update) -> CoreResult<bool> {
         if source.item_type != "attachment" {
             return Ok(false);
         }
-        let content = |annotation: &Value| {
-            ["type", "text", "comment", "color", "position"].map(|field| annotation.get(field).cloned().unwrap_or_default())
-        };
-        let known: Vec<_> = get_annotations(self.db, copy)?.iter().map(content).collect();
-        let mut new = get_annotations(self.db, &source.key)?;
-        new.retain(|annotation| !known.contains(&content(annotation)));
-        self.copy_annotations(&mut new, copy)?;
-        Ok(!new.is_empty())
+        let place = |annotation: &Value| ["type", "text", "position"].map(|field| annotation[field].clone());
+        let content = |annotation: &Value| (place(annotation), ["comment", "color"].map(|field| annotation[field].clone()));
+        let known = get_annotations(self.db, copy)?;
+        let (mut new, mut changed) = (Vec::new(), Vec::new());
+        for mut annotation in get_annotations(self.db, &source.key)? {
+            if known.iter().any(|old| content(old) == content(&annotation)) {
+                continue;
+            }
+            let key = self.annotation_key(&annotation, copy)?;
+            let same = |old: &&Value| old["id"] == key.as_str() || place(old) == place(&annotation);
+            match known.iter().find(same) {
+                None => new.push(annotation),
+                Some(old) if *update == Update::Overwrite => {
+                    annotation["id"] = old["id"].clone();
+                    if let Some(annotation) = annotation.as_object_mut() {
+                        annotation.remove("version");
+                        annotation.remove("key");
+                    }
+                    changed.push(annotation);
+                }
+                Some(_) => {}
+            }
+        }
+        let any = !new.is_empty() || !changed.is_empty();
+        self.copy_annotations(new, copy)?;
+        upsert_annotations(self.db, copy, &changed)?;
+        Ok(any)
     }
 
     /// Whether the patch changed anything.
@@ -258,10 +279,16 @@ impl Copier<'_> {
             return Ok(self.patch(&there, left)? || changed);
         };
         let differing = differing_fields(source, &there);
+        let chosen = |field: &str| {
+            choices.iter().any(|c| c.item == source.key && c.part == field && c.keep == Keep::New)
+        };
         patch.retain(|field, value| {
-            let chosen = |c: &Choice| c.item == source.key && c.part == *field && c.keep == Keep::New;
-            !is_empty(Some(value)) && (!differing.contains(field) || choices.iter().any(chosen))
+            !is_empty(Some(value)) && (!differing.contains(field) || chosen(field))
         });
+        // The copy can have another item type, and keep it. It then takes only the fields that this type has.
+        if !chosen("itemType") {
+            patch.retain(|field, _| canonical_field(field).is_none() || has_field(&there.item_type, field));
+        }
         patch.remove("tags");
         patch.extend(all_tags(source, &there).map(|tags| ("tags".to_owned(), tags)));
         self.patch(&there, patch)
@@ -348,7 +375,7 @@ impl Copier<'_> {
             }
         }
         for (piece, key) in &same {
-            changed |= self.add_annotations(piece, key)?;
+            changed |= self.add_annotations(piece, key, update)?;
             if *update == Update::Overwrite {
                 changed |= self.update_fields(piece, key, update)?;
             }

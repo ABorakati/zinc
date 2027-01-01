@@ -425,7 +425,7 @@ mod job {
                     let (count, done) = if updating {
                         (report.updated, MsgId::CopyUpdated)
                     } else {
-                        (report.keys.len() - report.existing.len(), MsgId::CopyDone)
+                        (report.copied, MsgId::CopyDone)
                     };
                     // Not while another dialog is open: then the message says that the copies are there.
                     let ask = !updating && !report.existing.is_empty() && state.open_dialog.is_none();
