@@ -216,6 +216,7 @@ fn create_wgpu_instance() -> wgpu::Instance {
     if let Some(backends) = wgpu::Backends::from_env() {
         desc.backends = backends;
     }
+    desc.flags = wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL.with_env();
     wgpu::Instance::new(desc)
 }
 
@@ -255,6 +256,7 @@ impl WgpuModernBertEngine {
     /// Initialize a headless `wgpu 30` compute device, compile the 6 ModernBERT WGSL pipelines,
     /// and upload all transformer layer weights to GPU memory.
     pub fn new(cfg: ModernBertConfig, weights: &ModernBertWeights) -> EmbedResult<Self> {
+        let setup = zn_gpu_lock::hold();
         let instance = create_wgpu_instance();
         let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -290,6 +292,7 @@ impl WgpuModernBertEngine {
             ..Default::default()
         }))
         .map_err(|e| EmbedError::GpuUnavailable(format!("wgpu request_device failed: {e}")))?;
+        drop(setup);
 
         // Capture all driver/validation/OOM/device-lost errors without panicking.
         let error_state = GpuErrorState::new();

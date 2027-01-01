@@ -1,0 +1,10 @@
+[package]
+name = "zn-gpu-lock"
+version.workspace = true
+edition.workspace = true
+description = "Keeps Zinc from setting up two graphics connections at the same moment."
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true

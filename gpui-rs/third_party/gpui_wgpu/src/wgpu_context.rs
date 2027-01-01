@@ -157,6 +157,8 @@ impl WgpuContext {
         compositor_gpu: Option<CompositorGpuHint>,
         reject_software: bool,
     ) -> anyhow::Result<Self> {
+        // This makes devices and configures the surface with each.
+        let _setup = zn_gpu_lock::hold();
         let device_id_filter = Self::device_id_filter();
 
         // Select an adapter by actually testing surface configuration with the real device.
@@ -490,9 +492,12 @@ impl WgpuContext {
 
     #[cfg(not(target_family = "wasm"))]
     pub fn instance(display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>) -> wgpu::Instance {
+        let _setup = zn_gpu_lock::hold();
         wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
-            flags: wgpu::InstanceFlags::default(),
+            // As in a release build. The default of a debug build names every object, also each frame, which the
+            // lock does not cover. `WGPU_DEBUG=1` and `WGPU_VALIDATION=1` turn that on.
+            flags: wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL.with_env(),
             backend_options: wgpu::BackendOptions::default(),
             memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
             display,

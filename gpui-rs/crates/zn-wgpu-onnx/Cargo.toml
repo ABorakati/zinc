@@ -7,6 +7,7 @@ description = "Pure-Rust, zero-unsafe wgpu 30 ONNX graph runtime for PP-OCRv6, D
 publish = false
 
 [dependencies]
+zn-gpu-lock = { path = "../zn-gpu-lock" }
 bytemuck = { version = "1", features = ["bytemuck_derive"] }
 log.workspace = true
 serde.workspace = true

@@ -3711,6 +3711,7 @@ dependencies = [
  "web-sys",
  "wgpu 31.0.1",
  "zed-font-kit",
+ "zn-gpu-lock",
 ]
 
 [[package]]
@@ -11560,6 +11561,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "zn-gpu-lock"
+version = "0.1.0"
+
+[[package]]
 name = "zn-gpui-app"
 version = "0.1.0"
 dependencies = [
@@ -12146,6 +12151,7 @@ dependencies = [
  "wgpu 30.0.2",
  "zn-connector",
  "zn-db",
+ "zn-gpu-lock",
  "zn-gpui-workspace-hack",
  "zn-i18n",
  "zn-ocr",
@@ -12390,6 +12396,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "wgpu 30.0.2",
+ "zn-gpu-lock",
  "zn-gpui-workspace-hack",
 ]
 
@@ -12404,6 +12411,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "wgpu 30.0.2",
+ "zn-gpu-lock",
 ]
 
 [[package]]

@@ -55,6 +55,13 @@ under [Other changes](#other-changes); several of those have no `Zinc:` comment.
   `TextAlign::Left` was given). LTR and single-line text take the original path
   unchanged. Covered by `test_wrap_boundaries_rtl_paragraph_keeps_logical_start_on_right`.
 
+## `gpui_wgpu/src/wgpu_context.rs` & `wgpu_renderer.rs`
+
+- **One setup of graphics at a time.** Zinc opens further connections to the graphics card on
+  other threads (PDF pages, text recognition, search). The Vulkan loader crashes when that
+  happens while a window makes its swapchain. Both hold the lock of `crates/zn-gpu-lock`, which
+  explains it. Debug builds do not name graphics objects unless `WGPU_DEBUG=1` is set.
+
 ## `gpui_wgpu/src/cosmic_text_system.rs`
 
 - **Right-to-left punctuation and space run grouping (`compute_run_spans`).** Upstream

@@ -735,8 +735,10 @@ mod native {
 
     impl GpuContext {
         fn init() -> Option<Self> {
-            let instance =
-                wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+            let setup = zn_gpu_lock::hold();
+            let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+            desc.flags = wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL.with_env();
+            let instance = wgpu::Instance::new(desc);
             let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 force_fallback_adapter: false,
@@ -775,6 +777,7 @@ mod native {
                 ..Default::default()
             }))
             .ok()?;
+            drop(setup);
 
             let cached_bytes = supports_cache
                 .then(|| load_pipeline_cache_bytes(&info))

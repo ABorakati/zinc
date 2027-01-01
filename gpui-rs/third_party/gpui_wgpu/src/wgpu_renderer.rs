@@ -499,7 +499,7 @@ impl WgpuRenderer {
         // Adapter selection configures the surface with this same configuration when it
         // creates the context, so only configure it here when that did not happen.
         if !surface_configured {
-            surface.configure(&context.device, &surface_config);
+            configure(&surface, &context.device, &surface_config);
         }
 
         let surface_format = surface_config.format;
@@ -1022,7 +1022,7 @@ impl WgpuRenderer {
         self.surface_config.height = clamped_height.max(1);
 
         if let RendererState::Ready { surface, core } = &self.state {
-            surface.configure(&core.resources.device, &self.surface_config);
+            configure(surface, &core.resources.device, &self.surface_config);
         }
     }
 
@@ -1051,7 +1051,7 @@ impl WgpuRenderer {
         core.rebuild_pipelines(format, new_alpha_mode);
 
         if let RendererState::Ready { surface, core } = &self.state {
-            surface.configure(&core.resources.device, &self.surface_config);
+            configure(surface, &core.resources.device, &self.surface_config);
         }
     }
 
@@ -1135,11 +1135,11 @@ impl WgpuRenderer {
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
                 // Textures must be destroyed before the surface can be reconfigured.
                 drop(frame);
-                surface.configure(&core.resources.device, &self.surface_config);
+                configure(surface, &core.resources.device, &self.surface_config);
                 return false;
             }
             wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
-                surface.configure(&core.resources.device, &self.surface_config);
+                configure(surface, &core.resources.device, &self.surface_config);
                 return false;
             }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
@@ -2158,7 +2158,7 @@ impl WgpuRenderer {
         if alpha_mode_changed {
             core.rebuild_pipelines(self.surface_config.format, alpha_mode);
         }
-        surface.configure(&core.resources.device, &self.surface_config);
+        configure(&surface, &core.resources.device, &self.surface_config);
         self.state = RendererState::Ready { surface, core };
 
         Ok(())
@@ -2806,6 +2806,16 @@ trait FrameQueries {
 
 fn instance_range(range: Range<usize>) -> Range<u32> {
     range.start as u32..range.end as u32
+}
+
+/// Configures the surface while no other thread sets up graphics.
+fn configure(
+    surface: &wgpu::Surface<'_>,
+    device: &wgpu::Device,
+    config: &wgpu::SurfaceConfiguration,
+) {
+    let _setup = zn_gpu_lock::hold();
+    surface.configure(device, config);
 }
 
 #[cfg(not(target_family = "wasm"))]

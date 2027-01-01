@@ -18,6 +18,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ### Fixed
 
 - **Text under highlights stays readable (#134, reported by @tuoyuangui):** highlights that some other programs save in a PDF covered the text with solid yellow. Now the text shows through, as in other PDF readers.
+- **A rare crash on Linux:** Zinc could close by itself while it started, when it opened its window and prepared the drawing of PDF pages at the same moment.
 
 ## [0.10.1] - 2027-01-01
 

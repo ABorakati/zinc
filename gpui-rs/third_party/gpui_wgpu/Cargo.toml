@@ -48,6 +48,9 @@ name = "layout_line"
 path = "benches/layout_line.rs"
 harness = false
 
+[dependencies.zn-gpu-lock]
+path = "../../crates/zn-gpu-lock"
+
 [dependencies.anyhow]
 version = "1.0.86"
 

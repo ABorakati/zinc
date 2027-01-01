@@ -1463,7 +1463,9 @@ enum GpuDispatchOutcome {
 #[cfg(not(target_arch = "wasm32"))]
 impl GpuContext {
     fn try_new(graph: &OnnxGraph) -> OnnxResult<Self> {
+        let setup = zn_gpu_lock::hold();
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.flags = wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL.with_env();
         if let Some(backends) = wgpu::Backends::from_env() {
             desc.backends = backends;
         }
@@ -1521,6 +1523,7 @@ impl GpuContext {
             ..Default::default()
         }))
         .map_err(|e| OnnxError::GpuUnavailable(format!("wgpu request_device failed: {e}")))?;
+        drop(setup);
 
         // Capture all driver/validation/OOM/device-lost errors without panicking.
         let error_state = GpuErrorState::new();

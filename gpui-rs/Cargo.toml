@@ -23,6 +23,7 @@ members = [
     "crates/zn-ui-reader",
     "crates/zn-ui-webview",
     "crates/zn-ui-settings",
+    "crates/zn-gpu-lock",
     "crates/zn-wgpu-embed",
     "crates/zn-wgpu-onnx",
     "crates/zn-gpui-app",
