@@ -457,7 +457,8 @@ mod job {
                     if !report.keys.is_empty() {
                         state.record_cannot_undo(MsgId::CopyToTitle, &report.keys);
                         state.services.acknowledge_db_self_write();
-                        state.reload_after_write(cx);
+                        state.items_changed(&report.keys);
+                        state.reload_changed(cx);
                     }
                     if ask {
                         let prompt = CopyExistsPrompt {

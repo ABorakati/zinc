@@ -773,7 +773,8 @@ impl AppState {
         if !added.is_empty() {
             self.services.acknowledge_db_self_write();
             self.record_cannot_undo(zn_i18n::MsgId::ToolbarAddItem, &added);
-            self.reload_all_sync();
+            self.items_changed(&added);
+            self.reload_all_changed_sync();
         }
         let title = match added.len() {
             0 => "No items added".to_owned(),
@@ -890,6 +891,7 @@ impl AppState {
             );
         }
         self.services.acknowledge_db_self_write();
+        self.items_changed([parent_key]);
         if self.item_children.contains_key(parent_key)
             && let Ok(Some(detail)) = get_item_detail(&*self.db, parent_key)
         {
@@ -971,7 +973,8 @@ impl AppState {
         if !copies.is_empty() {
             self.services.acknowledge_db_self_write();
             self.record_cannot_undo(zn_i18n::MsgId::ItemMenuDuplicateItem, &copies);
-            self.reload_all_sync();
+            self.items_changed(keys.iter().chain(&copies));
+            self.reload_all_changed_sync();
             if self.library_still_loading() && !self.items.iter().any(|item| item.key == copies[0]) {
                 self.queue_reveal_when_loaded(copies[0].clone(), None);
             } else {
@@ -1249,7 +1252,8 @@ impl AppState {
         let _ = index_item(&*self.db, &parent_key);
         self.services.acknowledge_db_self_write();
         self.record_cannot_undo(zn_i18n::MsgId::ItemMenuMetaCreateParent, std::slice::from_ref(&parent_key));
-        self.reload_all_sync();
+        self.items_changed([item_key, &parent_key]);
+        self.reload_all_changed_sync();
         self.reveal_item_sync(&parent_key);
         if created {
             // A parent made from scratch opens its title for editing, as in Zotero.
@@ -1288,6 +1292,7 @@ impl AppState {
         }
         let _ = index_item(&*self.db, &found.key);
         self.services.acknowledge_db_self_write();
+        self.items_changed([&found.key, pdf_key]);
         Some((found.key, found.title))
     }
 }

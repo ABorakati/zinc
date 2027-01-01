@@ -420,7 +420,8 @@ mod native {
             let key = key.to_owned();
             match self.store_fulltext_pdf(&key, None, bytes, cx) {
                 Ok(true) => {
-                    self.reload_items_sync();
+                    self.items_changed([&key]);
+                    self.reload_changed_items_sync();
                     self.load_selected_detail_sync();
                     self.close_reader_tab(tab_id, cx);
                     self.toast(zn_i18n::t(zn_i18n::MsgId::ToastPdfAdded).to_string(), None, ToastKind::Success, cx);
@@ -487,6 +488,7 @@ mod native {
             self.queue_attachment_index(vec![attachment_key], cx);
             self.institutional_pdf.publisher_pages.remove(parent_key);
             self.services.acknowledge_db_self_write();
+            self.items_changed([parent_key]);
             if self.item_children.contains_key(parent_key)
                 && let Ok(Some(detail)) = get_item_detail(&*self.db, parent_key)
             {

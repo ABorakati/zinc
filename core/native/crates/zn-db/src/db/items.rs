@@ -1012,9 +1012,13 @@ fn attach_fields(
     Ok(())
 }
 
+/// What [`summarize`] reads from the table of items.
+const ROW_COLUMNS: &str = "i.key, i.item_type, i.title, i.creators_summary, i.year, i.publication, i.date_added";
+
 /// The bare rows of the listing: `limit` of them (all when negative) from row `offset` on.
 fn list_rows(
     db: &dyn SqlBackend,
+    columns: &str,
     opts: &ListOptions,
     f: &FilterSql,
     limit: i64,
@@ -1057,8 +1061,7 @@ fn list_rows(
     params.push(SqlValue::Integer(offset));
     let page = |src: &str| {
         let sql = format!(
-            "SELECT i.key, i.item_type, i.title, i.creators_summary, i.year, i.publication, i.date_added
-         FROM {src} WHERE {}
+            "SELECT {columns} FROM {src} WHERE {}
          ORDER BY {order_by} LIMIT ? OFFSET ?",
             f.where_sql
         );
@@ -1077,7 +1080,7 @@ pub fn list_items(db: &dyn SqlBackend, opts: &ListOptions) -> CoreResult<ItemLis
     let f = build_filter(db, opts)?;
     let limit = opts.limit.unwrap_or(50).clamp(1, MAX_PAGE);
     let offset = opts.offset.unwrap_or(0).max(0);
-    let rows = list_rows(db, opts, &f, limit, offset)?;
+    let rows = list_rows(db, ROW_COLUMNS, opts, &f, limit, offset)?;
 
     // A short page proves the exact count unless the offset skipped to or past the end.
     let total = if (f.expensive || f.has_quick_query)
@@ -1136,6 +1139,26 @@ fn items_from_rows(
     Ok(items)
 }
 
+/// The keys of the whole listing in its order. With 12,000 items this takes a fraction of the time that
+/// [`list_items_to_end`] needs, because nothing else about the items is read.
+pub fn list_item_keys(db: &dyn SqlBackend, opts: &ListOptions) -> CoreResult<Vec<String>> {
+    let f = build_filter(db, opts)?;
+    let rows = list_rows(db, "i.key", opts, &f, -1, 0)?;
+    Ok(rows.iter().filter_map(|row| row.get_str("key").map(str::to_owned)).collect())
+}
+
+/// The items with these keys as the listing shows them, in any order. Keys that do not exist are left out.
+pub fn list_items_with_keys(db: &dyn SqlBackend, keys: &[&str], opts: &ListOptions) -> CoreResult<Vec<ItemSummary>> {
+    let (field_names, inc) = parse_item_extras(opts)?;
+    let mut items = Vec::with_capacity(keys.len());
+    for keys in keys.chunks(MAX_PAGE as usize) {
+        let sql = format!("SELECT {ROW_COLUMNS} FROM json_each(?) j CROSS JOIN items i ON i.key = j.value");
+        let rows = db.query_rows(&sql, &[SqlValue::Text(serde_json::to_string(keys)?)])?;
+        items.extend(items_from_rows(db, &rows, &field_names, &inc)?);
+    }
+    Ok(items)
+}
+
 /// Every item of the listing from `opts.offset` on, handed to `on_page` in pages of up to 1,000
 /// with the total of the listing. Stops when `on_page` returns `false`.
 ///
@@ -1149,7 +1172,7 @@ pub fn list_items_to_end(
     let f = build_filter(db, opts)?;
     let (field_names, inc) = parse_item_extras(opts)?;
     let offset = opts.offset.unwrap_or(0).max(0);
-    let rows = list_rows(db, opts, &f, -1, offset)?;
+    let rows = list_rows(db, ROW_COLUMNS, opts, &f, -1, offset)?;
     let total = offset + rows.len() as i64;
     for rows in rows.chunks(MAX_PAGE as usize) {
         let items = items_from_rows(db, rows, &field_names, &inc)?;
@@ -1179,7 +1202,7 @@ pub fn list_items_to_end_together<D: SqlBackend>(
     let f = build_filter(db, opts)?;
     let (field_names, inc) = parse_item_extras(opts)?;
     let offset = opts.offset.unwrap_or(0).max(0);
-    let rows = list_rows(db, opts, &f, -1, offset)?;
+    let rows = list_rows(db, ROW_COLUMNS, opts, &f, -1, offset)?;
     let total = offset + rows.len() as i64;
     let pages: Vec<&[SqlRow]> = rows.chunks(MAX_PAGE as usize).collect();
     let readers = std::thread::available_parallelism()
@@ -3938,6 +3961,35 @@ mod tests {
         };
         assert_eq!(sizes(true), [1000, 1000, 1]);
         assert_eq!(sizes(false), [1000]);
+    }
+
+    #[test]
+    fn the_keys_and_the_items_with_them_make_up_the_listing() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        for n in 0..1100 {
+            let title = format!("Book {}", n * 7919 % 1100);
+            create_with_key(&db, json!({"itemType": "book", "title": title, "publisher": format!("P{n}")}), &format!("B{n:07}"));
+        }
+        add_tags(&db, "B0000003", &["third".into()]).unwrap();
+        db.execute("UPDATE items SET deleted = 1 WHERE key = 'B0000004'", &[]).unwrap();
+        let opts = ListOptions {
+            sort: Some("title".into()),
+            fields: vec!["publisher".into()],
+            include: vec!["creators".into(), "tags".into()],
+            ..Default::default()
+        };
+        let mut want = Vec::new();
+        list_items_to_end(&db, &opts, |page| {
+            want.extend(page.items);
+            true
+        })
+        .unwrap();
+        let keys = list_item_keys(&db, &opts).unwrap();
+        assert_eq!(keys, want.iter().map(|item| item.key.clone()).collect::<Vec<_>>());
+        let asked: Vec<&str> = keys.iter().map(String::as_str).chain(["GONE0001"]).collect();
+        let mut got = list_items_with_keys(&db, &asked, &opts).unwrap();
+        got.sort_by_key(|item| keys.iter().position(|key| *key == item.key));
+        assert!(got == want);
     }
 
     #[test]

@@ -529,6 +529,7 @@ impl AppState {
         match zn_services::mark_set_not_duplicates(&*self.db, &keys) {
             Ok(()) => {
                 self.services.acknowledge_db_self_write();
+                self.items_changed(&keys);
                 self.record_cannot_undo(zn_i18n::MsgId::ChromeNotDuplicates, &keys);
                 let marked: std::collections::HashSet<&str> =
                     keys.iter().map(String::as_str).collect();

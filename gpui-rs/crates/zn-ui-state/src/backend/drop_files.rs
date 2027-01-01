@@ -220,7 +220,8 @@ impl AppState {
                 if result.added > 0 {
                     state.services.acknowledge_db_self_write();
                     state.record_cannot_undo(zn_i18n::MsgId::ToolbarAddItem, &[]);
-                    state.reload_all_sync();
+                    state.items_changed(&result.added_keys);
+                    state.reload_all_changed_sync();
                 }
                 state.toast(title, description, kind, cx);
                 if !result.added_keys.is_empty() {
@@ -269,7 +270,8 @@ impl AppState {
                 if result.added > 0 {
                     state.services.acknowledge_db_self_write();
                     state.record_cannot_undo(zn_i18n::MsgId::ItemPaneBtnAttachFile, &[]);
-                    state.reload_after_write(cx);
+                    state.items_changed(&result.added_keys);
+                    state.reload_changed(cx);
                 }
                 match result.failed {
                     0 => {}

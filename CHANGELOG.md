@@ -6,6 +6,10 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Changed
+
+- **Large libraries react faster:** after a change, Zinc reads only the papers that changed instead of the whole list. Undoing, duplicating, attaching a file, adding a note or a tag, sorting and grouping no longer get slow with thousands of papers.
+
 ### Fixed
 
 - **The list stays where you are:** after `Delete`, an undo or a sync, the list went back to the top, or to about the 500th paper in larger libraries. The same happened when you added a note, changed a year or chose another field. Now the paper at the top stays where it is, in both views. After a search, and when you sort or group in another way, the selected paper stays in sight.

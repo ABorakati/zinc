@@ -105,6 +105,19 @@ pub enum UndoAction {
 }
 
 impl UndoAction {
+    /// Whether nothing in the list of papers changes but the items of [`Self::item_keys`].
+    pub(crate) fn only_changes_items(&self) -> bool {
+        match self {
+            Self::ItemFieldEdits { .. }
+            | Self::CollectionMembership { .. }
+            | Self::TagMembership { .. }
+            | Self::TrashToggle { .. }
+            | Self::DeleteCollection { .. } => true,
+            Self::Group(actions) => actions.iter().all(Self::only_changes_items),
+            _ => false,
+        }
+    }
+
     /// The keys of the items or attachments this action writes to.
     pub(crate) fn item_keys(&self) -> Box<dyn Iterator<Item = &str> + '_> {
         let (changes, keys, pairs, attachment): (

@@ -34,6 +34,8 @@ pub(super) enum ItemsQuery {
         load_everything: bool,
         /// Pre-fetch the first row's `ItemDetail` on the worker thread (for view/library switches).
         fetch_first_detail: bool,
+        /// The rows in memory, when only the order and the others have to be read.
+        known: Option<list_load::KnownRows>,
     },
     /// Deduplicated union across two or more selected collections, saved searches, or libraries.
     MultiView {
@@ -47,10 +49,51 @@ pub(super) enum ItemsQueryResult {
     /// `None` when the search failed: the hits on screen stay.
     Fulltext(Option<(i64, Vec<SearchHit>)>),
     List {
-        loaded: Option<(Vec<ItemSummary>, i64)>,
+        loaded: Option<LoadedRows>,
         groups: Vec<ItemGroup>,
         first_detail: Option<ItemDetail>,
     },
+}
+
+pub(super) enum LoadedRows {
+    /// Rows from the first one on, and the total of the view.
+    First(Vec<ItemSummary>, i64),
+    /// The whole view: the order of its items, and those that were not in memory or have changed.
+    Order { keys: Vec<String>, read: Vec<ItemSummary> },
+}
+
+impl LoadedRows {
+    fn first_key(&self) -> Option<&str> {
+        match self {
+            Self::First(items, _) => items.first().map(|item| item.key.as_str()),
+            Self::Order { keys, .. } => keys.first().map(String::as_str),
+        }
+    }
+
+    pub(super) fn read(&self) -> &[ItemSummary] {
+        match self {
+            Self::First(items, _) | Self::Order { read: items, .. } => items,
+        }
+    }
+}
+
+/// Reads the order of the view and only the items that are not `known`. `None` when so many are missing that a first
+/// page shows sooner.
+fn read_what_changed(db: &dyn SqlBackend, opts: &ListOptions, known: list_load::KnownRows, all: bool) -> Option<LoadedRows> {
+    let list_load::KnownRows { mut keys, changed } = known;
+    // The row of an item shows its files and notes as well.
+    let sql = "SELECT i.parent_key AS key FROM json_each(?) j CROSS JOIN items i ON i.key = j.value WHERE i.parent_key IS NOT NULL";
+    let parents = db.query_rows(sql, &[zn_base::traits::SqlValue::Text(serde_json::to_string(&changed).ok()?)]).ok()?;
+    for key in changed.iter().map(String::as_str).chain(parents.iter().filter_map(|row| row.get_str("key"))) {
+        keys.remove(key);
+    }
+    let order = list_item_keys(db, opts).ok()?;
+    let missing: Vec<&str> = order.iter().map(String::as_str).filter(|key| !keys.contains(*key)).collect();
+    if !all && missing.len() as i64 > opts.limit.unwrap_or(ITEM_PAGE_SIZE) {
+        return None;
+    }
+    let read = list_items_with_keys(db, &missing, opts).ok()?;
+    Some(LoadedRows::Order { keys: order, read })
 }
 
 /// Run `query` on `db`. Pure with respect to `AppState`, so it may run on any thread.
@@ -74,19 +117,23 @@ pub(super) fn run_items_query(db: &dyn SqlBackend, query: ItemsQuery, base_dir: 
             group_mode,
             load_everything,
             fetch_first_detail,
+            known,
         } => {
-            let loaded = if load_everything {
-                list_all_items(db, &mut opts)
+            let changed = known.and_then(|known| read_what_changed(db, &opts, known, load_everything));
+            let loaded = if changed.is_some() {
+                changed
+            } else if load_everything {
+                list_all_items(db, &mut opts).map(|(items, total)| LoadedRows::First(items, total))
             } else if let Some(wanted) = opts.limit.filter(|limit| *limit > ITEM_PAGE_SIZE) {
-                list_first_items(db, &mut opts, wanted as usize)
+                list_first_items(db, &mut opts, wanted as usize).map(|(items, total)| LoadedRows::First(items, total))
             } else {
-                list_items(db, &opts).ok().map(|l| (l.items, l.total))
+                list_items(db, &opts).ok().map(|l| LoadedRows::First(l.items, l.total))
             };
             let first_detail = if fetch_first_detail {
                 loaded
                     .as_ref()
-                    .and_then(|(items, _)| items.first())
-                    .and_then(|first| item_detail_in(db, &first.key, base_dir))
+                    .and_then(LoadedRows::first_key)
+                    .and_then(|first| item_detail_in(db, first, base_dir))
             } else {
                 None
             };
@@ -133,7 +180,7 @@ pub(super) fn run_items_query(db: &dyn SqlBackend, query: ItemsQuery, base_dir: 
                 None
             };
             ItemsQueryResult::List {
-                loaded: any_ok.then_some((union_items, total)),
+                loaded: any_ok.then_some(LoadedRows::First(union_items, total)),
                 groups: Vec::new(),
                 first_detail,
             }
@@ -305,12 +352,13 @@ impl AppState {
             opts,
             group_mode,
             load_everything,
+            known: None,
             fetch_first_detail: self.list_load.select_first_after_query,
         }
     }
 
     fn shows_list_of_this_view(&self) -> bool {
-        self.list_load.shown.as_ref().is_some_and(|(library, view, _)| (*library, view) == (self.library_id, &self.view))
+        self.list_load.shown.as_ref().is_some_and(|shown| (shown.library, &shown.view) == (self.library_id, &self.view))
     }
 
     /// [`Self::items_query`] for a search or another order. Where the list goes to the selected item, which can be
@@ -319,7 +367,7 @@ impl AppState {
     fn reordered_items_query(&self) -> ItemsQuery {
         let mut query = self.items_query();
         if let ItemsQuery::List { load_everything, .. } = &mut query {
-            let searched = self.list_load.shown.as_ref().is_some_and(|(_, _, searched)| *searched);
+            let searched = self.list_load.shown.as_ref().is_some_and(|shown| shown.searched);
             *load_everything |= self.shows_list_of_this_view()
                 && self.filter_query.trim().is_empty()
                 && self.primary_selected.is_some()
@@ -432,7 +480,7 @@ impl AppState {
             self.search_pending = true;
             self.spawn_filter_query(generation, Duration::ZERO, cx);
         } else {
-            self.reload_items_sync();
+            self.reload_changed_items_sync();
             #[cfg(target_arch = "wasm32")]
             self.spawn_wasm_hydration_if_needed(cx);
         }
@@ -565,7 +613,7 @@ impl AppState {
             return None;
         }
         if !self.background_reads_ok() {
-            self.reload_items_sync();
+            self.reload_changed_items_sync();
             cx.notify();
             return None;
         }
@@ -592,7 +640,7 @@ impl AppState {
             self.run_hybrid_semantic_search(&text, cx);
             return None;
         }
-        self.reload_items_sync();
+        self.reload_changed_items_sync();
         self.spawn_wasm_hydration_if_needed(cx);
         cx.notify();
         None
@@ -617,7 +665,7 @@ impl AppState {
                     return;
                 }
             }
-            None => self.reload_items_sync(),
+            None => self.reload_changed_items_sync(),
         }
         cx.notify();
     }

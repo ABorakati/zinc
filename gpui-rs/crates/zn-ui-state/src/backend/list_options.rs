@@ -39,7 +39,8 @@ impl AppState {
 
     /// The fields that the list has to read for the columns and the cards, besides those it always reads.
     pub(super) fn chosen_fields(&self) -> impl Iterator<Item = &'static str> {
-        self.visible_columns.iter().chain(&self.card_fields).filter_map(|id| canonical_field(id))
+        let fields = self.visible_columns.iter().chain(&self.card_fields).filter_map(|id| canonical_field(id));
+        fields.chain(self.show_card_citekey.then_some("citationKey"))
     }
 
     pub(super) fn toggle_card_field(&mut self, id: String) {

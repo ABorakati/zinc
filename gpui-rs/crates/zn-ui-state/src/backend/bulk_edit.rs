@@ -225,7 +225,8 @@ impl AppState {
             );
             self.reindex_items(&removed_keys);
             self.services.acknowledge_db_self_write();
-            self.reload_after_write(cx);
+            self.items_changed(&removed_keys);
+            self.reload_changed(cx);
         }
         self.toast(
             zn_i18n::tf(zn_i18n::MsgId::ToastRemovedTagFromItems, &[("tag", zn_i18n::Arg::Text(tag)), ("count", zn_i18n::Arg::Int(count as i64))]),
@@ -295,7 +296,8 @@ impl AppState {
         }
         self.reindex_items(keys);
         self.services.acknowledge_db_self_write();
-        self.reload_after_write(cx);
+        self.items_changed(keys);
+        self.reload_changed(cx);
         let message = if clearing {
             format!("Cleared \"{label}\" on {count} item(s)")
         } else {
@@ -482,7 +484,8 @@ impl AppState {
             );
             self.reindex_items(&touched_keys);
             self.services.acknowledge_db_self_write();
-            self.reload_after_write(cx);
+            self.items_changed(&touched_keys);
+            self.reload_changed(cx);
         }
         let message = match mode {
             BulkFieldEditMode::Set => format!("Set \"{label}\" on {count} item(s)"),

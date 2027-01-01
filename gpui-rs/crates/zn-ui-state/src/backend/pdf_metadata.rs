@@ -740,6 +740,7 @@ impl AppState {
         }
         self.reindex_item(&input.key);
         self.services.acknowledge_db_self_write();
+        self.items_changed([&parent_key, &input.key]);
         Ok((parent_key, parent_title))
     }
 

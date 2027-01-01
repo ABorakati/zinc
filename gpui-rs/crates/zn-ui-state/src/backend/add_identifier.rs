@@ -1170,7 +1170,8 @@ impl AppState {
                 let count = added.len();
                 if count > 0 {
                     st.record_cannot_undo(zn_i18n::MsgId::ToolbarAddItem, &added);
-                    st.reload_all_sync();
+                    st.items_changed(&added);
+                    st.reload_all_changed_sync();
                     if st.auto_attach_pdfs {
                         for key in added {
                             // A PDF the page itself offered is saved with the item; no need to search for one.

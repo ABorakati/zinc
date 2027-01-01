@@ -108,7 +108,8 @@ mod native {
                         Ok((key, title, typed)) => {
                             state.services.acknowledge_db_self_write();
                             state.record_cannot_undo(zn_i18n::MsgId::ItemPaneBtnAttachFile, std::slice::from_ref(&key));
-                            state.reload_after_write(cx);
+                            state.items_changed([&key]);
+                            state.reload_changed(cx);
                             let typed = typed.then(|| (key.clone(), title));
                             Some((key, typed, state.services.begin_db_self_write()))
                         }

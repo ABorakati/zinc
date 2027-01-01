@@ -38,7 +38,7 @@ use zn_db::db::{
     },
     items::{
         ChildSummary, CreateItemOptions, DeletedItemChange, ItemDetail, ItemGroup, ItemSummary,
-        ListOptions, create_item, get_item_detail, list_item_groups, list_items, list_items_to_end,
+        ListOptions, create_item, get_item_detail, list_item_groups, list_items, list_item_keys, list_items_to_end, list_items_with_keys,
         patch_item, set_items_deleted as db_set_items_deleted,
     },
     libraries::{Library, USER_LIBRARY, library_of_item, list_libraries},
@@ -4080,6 +4080,7 @@ impl AppState {
                 #[cfg(not(target_arch = "wasm32"))]
                 self.live_bib.mark_dirty();
                 if self.apply_patched_item_in_place(key, field, detail) {
+                    self.items_changed([key]);
                     self.reload_items_async_or_sync(cx);
                 }
                 cx.notify();
@@ -4114,6 +4115,7 @@ impl AppState {
         if self.apply_patched_item_in_place(note_key, "note", detail)
             && !self.filter_query.trim().is_empty()
         {
+            self.items_changed([note_key]);
             self.reload_items_async_or_sync(cx);
         }
         cx.notify();
@@ -4162,7 +4164,8 @@ impl AppState {
         if let Some(key) = det.data.get("key").and_then(Value::as_str) {
             self.record_cannot_undo(zn_i18n::MsgId::MenuNewNote, std::slice::from_ref(&key.to_owned()));
         }
-        self.reload_after_write(cx);
+        self.items_changed(det.data.get("key").and_then(Value::as_str));
+        self.reload_changed(cx);
         Ok(det
             .data
             .get("key")
@@ -4196,7 +4199,8 @@ impl AppState {
             }
             self.reindex_item(key);
             self.services.acknowledge_db_self_write();
-            self.reload_after_write(cx);
+            self.items_changed([key]);
+            self.reload_changed(cx);
         }
     }
 
@@ -4221,7 +4225,8 @@ impl AppState {
             }
             self.reindex_item(key);
             self.services.acknowledge_db_self_write();
-            self.reload_after_write(cx);
+            self.items_changed([key]);
+            self.reload_changed(cx);
         }
     }
 
@@ -4566,7 +4571,8 @@ impl AppState {
                 }
                 self.services.acknowledge_db_self_write();
                 self.record_cannot_undo(zn_i18n::MsgId::DialogNewItemTitle, std::slice::from_ref(&key));
-                self.reload_all_sync();
+                self.items_changed([&key]);
+                self.reload_all_changed_sync();
                 if !key.is_empty() {
                     self.selected_keys = vec![key.clone()];
                     self.primary_selected = Some(key);
@@ -4639,9 +4645,8 @@ impl AppState {
             if let Some(nk) = det.data.get("key").and_then(Value::as_str) {
                 self.editing_note_key = Some(nk.to_owned());
             }
-            self.reload_items_sync();
-            self.load_selected_detail_sync();
-            cx.notify();
+            self.items_changed([parent_key]);
+            self.reload_changed(cx);
         }
     }
 
@@ -4969,7 +4974,8 @@ impl AppState {
             }
         };
         if self.apply_deleted_changes_in_memory(&changes, deleted) {
-            self.reload_all_async(cx);
+            self.items_changed(keys);
+            self.reload_all_changed_async(cx);
         }
         if deleted {
             self.select_next_after_removal(keys, cx);
@@ -5547,6 +5553,7 @@ impl AppState {
         match result {
             Ok(touched) => {
                 self.note_annotation_change(&entry.action);
+                let changed = entry.action.only_changes_items().then(|| entry.action.item_keys().map(str::to_owned).collect::<Vec<_>>());
                 let done = if is_redo { zn_i18n::MsgId::ToastRedidLabel } else { zn_i18n::MsgId::ToastUndidLabel };
                 let message = zn_i18n::tf(done, &[("label", zn_i18n::Arg::Text(&entry.label))]);
                 let mut detail = self.undo_titles(&entry.action);
@@ -5567,7 +5574,12 @@ impl AppState {
                     self.reindex_items(&touched);
                 }
                 self.services.acknowledge_db_self_write();
-                self.reload_after_write(cx);
+                if let Some(keys) = changed {
+                    self.items_changed(keys);
+                    self.reload_changed(cx);
+                } else {
+                    self.reload_after_write(cx);
+                }
                 self.toast(message, detail, ToastKind::Info, cx);
                 true
             }
@@ -7494,6 +7506,9 @@ impl AppState {
             }
             MenuAction::ToggleCardOption(option) => {
                 self.toggle_card_option(option);
+                if option == CardOption::Citekey && self.show_card_citekey {
+                    self.reload_items_async_or_sync(cx);
+                }
                 self.save_prefs_now();
                 cx.notify();
             }
@@ -8639,7 +8654,8 @@ impl AppState {
         self.reindex_item(parent_item_key);
         self.services.acknowledge_db_self_write();
         self.record_cannot_undo(zn_i18n::MsgId::ReaderAddNoteFromAnnotations, std::slice::from_ref(&parent_item_key.to_owned()));
-        self.reload_after_write(cx);
+        self.items_changed([parent_item_key]);
+        self.reload_changed(cx);
     }
 }
 

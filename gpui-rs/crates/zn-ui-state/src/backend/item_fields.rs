@@ -369,7 +369,7 @@ impl AppState {
                         added: true,
                     },
                 );
-                self.after_collection_membership_change(cx);
+                self.after_collection_membership_change(item_key, cx);
                 true
             }
             Err(e) => {
@@ -398,7 +398,7 @@ impl AppState {
         match remove_items_from_collection(&*self.db, collection_key, &[item_key.to_owned()]) {
             Ok(()) => {
                 self.record_removal_from_collection(collection_key, vec![item_key.to_owned()]);
-                self.after_collection_membership_change(cx);
+                self.after_collection_membership_change(item_key, cx);
                 true
             }
             Err(e) => {
@@ -428,10 +428,11 @@ impl AppState {
         );
     }
 
-    fn after_collection_membership_change(&mut self, cx: &mut Context<Self>) {
+    fn after_collection_membership_change(&mut self, item_key: &str, cx: &mut Context<Self>) {
         self.services.acknowledge_db_self_write();
         // Collection counts in the sidebar change as well as the open item.
-        self.reload_after_write(cx);
+        self.items_changed([item_key]);
+        self.reload_changed(cx);
     }
 }
 

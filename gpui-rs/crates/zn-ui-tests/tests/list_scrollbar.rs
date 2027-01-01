@@ -309,11 +309,11 @@ fn delete_cards_in_the_middle(r: &mut Rig) -> (usize, gpui::Bounds<gpui::Pixels>
     (row, place, group)
 }
 
-/// Each action, with the keyboard or from a menu, leaves the paper at the top where it is, in both views.
-#[gpui::test]
-fn no_action_moves_the_list(cx: &mut TestAppContext) {
-    use zn_ui_state::{CardDensity, ChildOrder, MenuAction, SortDir, SortLevel, ViewMode};
-    type Act = Box<dyn Fn(&mut Rig, &str)>;
+type Act = Box<dyn Fn(&mut Rig, &str)>;
+
+/// Actions with the keyboard and from menus, on the selected paper.
+fn actions() -> Vec<(&'static str, Act)> {
+    use zn_ui_state::{CardDensity, ChildOrder, MenuAction, ViewMode};
     let keys = |k: &'static str| -> Act { Box::new(move |r, _| r.cx.simulate_keystrokes(k)) };
     let menu = |f: fn(&str) -> MenuAction| -> Act {
         Box::new(move |r, key| {
@@ -324,7 +324,7 @@ fn no_action_moves_the_list(cx: &mut TestAppContext) {
     let act = |f: fn(&mut AppState, &str, &mut gpui::Context<AppState>)| -> Act {
         Box::new(move |r, key| r.state.update(r.cx, |st, cx| f(st, key, cx)))
     };
-    let actions: Vec<(&str, Act)> = vec![
+    vec![
         ("space", keys("space")),
         ("m", keys("m")),
         ("1 (colour tag)", keys("1")),
@@ -376,7 +376,90 @@ fn no_action_moves_the_list(cx: &mut TestAppContext) {
             st.set_view_mode(other, cx);
             st.set_view_mode(now, cx);
         })),
-    ];
+    ]
+}
+
+/// Zinc reads only what changed. After each action, the list is what reading all of it again gives.
+#[gpui::test]
+fn after_each_action_the_list_is_what_the_library_says(cx: &mut TestAppContext) {
+    use zn_ui_state::{CardOption, MenuAction, SortDir, SortLevel};
+    let act = |f: fn(&mut AppState, &str, &mut gpui::Context<AppState>)| -> Act {
+        Box::new(move |r, key| r.state.update(r.cx, |st, cx| f(st, key, cx)))
+    };
+    let mut all = actions();
+    all.extend([
+        ("duplicate", act(|st, k, cx| st.duplicate_items(vec![k.to_owned()], cx))),
+        ("delete two", act(|st, k, cx| {
+            let other = st.items[0].key.clone();
+            st.set_items_deleted(&[k.to_owned(), other], true, cx);
+        })),
+        ("undo both", act(|st, _, cx| { st.undo(cx); })),
+        ("note for delete", act(|st, k, cx| st.create_child_note(k, cx))),
+        ("delete the note", act(|st, k, cx| {
+            let note = st.db().query_rows("SELECT key FROM items WHERE parent_key = ? AND item_type = 'note'", &[zn_base::traits::SqlValue::Text(k.to_owned())]).unwrap();
+            let note = note[0].get_str("key").unwrap().to_owned();
+            st.set_items_deleted(&[note], true, cx);
+        })),
+        ("undo the note", act(|st, _, cx| { st.undo(cx); })),
+        ("remove a tag", act(|st, k, cx| {
+            st.add_tag_to_item(k, "fresh", cx);
+            st.remove_tag_from_item(k, "fresh", cx);
+        })),
+        ("rename a tag", act(|st, _, cx| st.rename_tag("GPU", "Graphics", cx))),
+        ("two at once", act(|st, k, cx| {
+            st.add_tag_to_item(k, "one", cx);
+            st.create_child_note(k, cx);
+            st.reload_all_async(cx);
+            st.patch_item_field(k, "title", "Zebra".into(), cx);
+        })),
+        ("sort by title", act(|st, _, cx| st.set_sort_levels(vec![SortLevel { key: "title".into(), dir: SortDir::Asc }], cx))),
+        ("search", act(|st, _, cx| st.set_filter_query("calibration".into(), cx))),
+        ("edit in a search", act(|st, k, cx| st.patch_item_field(k, "title", "no longer found".into(), cx))),
+        ("search cleared", act(|st, _, cx| st.set_filter_query(String::new(), cx))),
+        ("star in the list", act(|st, k, cx| st.run_menu_action(MenuAction::ToggleStar(k.into()), cx))),
+    ]);
+    for (group, tags_open) in [(GroupBy::Year, true), (GroupBy::None, false)] {
+        let mut r = app_rig(120, cx);
+        r.state.update(r.cx, |st, cx| {
+            st.tags_section_open = tags_open;
+            st.set_group_by(group, cx);
+        });
+        calm(&mut r);
+        for (name, run) in &all {
+            let key = select_in_the_middle(&mut r);
+            run(&mut r, &key);
+            calm(&mut r);
+            // Citation keys are made in the background. They are only in the list when it shows them.
+            let list = |r: &Rig| r.cx.read(|cx| {
+                let st = r.state.read(cx);
+                let mut items = st.items.clone();
+                items.iter_mut().filter_map(|item| item.fields.as_mut()).for_each(|fields| drop(fields.remove("citationKey")));
+                (items, zn_ui_list::displayed_groups(st))
+            });
+            let shown = list(&r);
+            r.state.update(r.cx, |st, cx| st.reload_all_async(cx));
+            calm(&mut r);
+            let fresh = list(&r);
+            let differs = shown.0.iter().zip(&fresh.0).find(|(a, b)| a != b);
+            assert!(shown.0 == fresh.0, "{name}: {} and {} items\n{differs:?}", shown.0.len(), fresh.0.len());
+            assert_eq!(shown.1, fresh.1, "{name}");
+        }
+        r.state.update(r.cx, |st, cx| st.run_menu_action(MenuAction::ToggleCardOption(CardOption::Citekey), cx));
+        calm(&mut r);
+        r.cx.read(|cx| {
+            let without = r.state.read(cx).items.iter().filter(|item| {
+                !item.fields.as_ref().is_some_and(|fields| fields["citationKey"].is_string())
+            });
+            assert_eq!(without.count(), 0, "citation keys that are missing");
+        });
+    }
+}
+
+/// Each action leaves the paper at the top where it is, in both views.
+#[gpui::test]
+fn no_action_moves_the_list(cx: &mut TestAppContext) {
+    use zn_ui_state::{SortDir, SortLevel, ViewMode};
+    let actions = actions();
     // Far enough down that the first page alone does not reach the middle.
     let mut r = app_rig(2400, cx);
     let mut moved = Vec::new();

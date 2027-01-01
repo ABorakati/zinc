@@ -71,8 +71,9 @@ pub(super) struct ListLoadState {
         allow(dead_code, reason = "async sidebar reloads are native-only")
     )]
     pub(super) sidebar_generation: u64,
-    /// The library and view of the rows on screen, and whether they are results of a search.
-    pub(super) shown: Option<(i64, LibraryView, bool)>,
+    pub(super) shown: Option<ShownList>,
+    /// What has changed in the library since the rows in memory were read.
+    changed: ChangedItems,
     /// When `true`, the next finished list query selects the first returned row (view/library switch).
     pub(super) select_first_after_query: bool,
     #[cfg(target_arch = "wasm32")]
@@ -138,6 +139,31 @@ impl ListLoadState {
     }
 }
 
+/// What the rows in memory are.
+pub(super) struct ShownList {
+    pub(super) library: i64,
+    pub(super) view: LibraryView,
+    /// They are the results of a search.
+    pub(super) searched: bool,
+    /// The fields that were read besides the usual ones.
+    fields: Vec<&'static str>,
+}
+
+#[derive(Default)]
+enum ChangedItems {
+    #[default]
+    None,
+    /// These, or files and notes of theirs.
+    These(HashSet<String>),
+    Any,
+}
+
+/// The rows in memory, for a load that reads only the others.
+pub(super) struct KnownRows {
+    pub(super) keys: HashSet<String>,
+    pub(super) changed: Vec<String>,
+}
+
 /// How group buckets should be computed for a [`filter_query::ItemsQuery::List`] request.
 pub(super) enum ListGroupMode {
     /// No buckets: the list groups the items it has.
@@ -189,6 +215,18 @@ pub(super) struct ListLoadOutcome {
 }
 
 /// Run one [`ListLoadRequest`] against `db`. Pure with respect to `AppState`.
+/// The items in the order of `keys`: from `read`, or else from `known`.
+fn in_order(keys: &[String], known: Vec<ItemSummary>, read: Vec<ItemSummary>) -> Vec<ItemSummary> {
+    let places: HashMap<&str, usize> = keys.iter().enumerate().map(|(at, key)| (key.as_str(), at)).collect();
+    let mut items: Vec<Option<ItemSummary>> = keys.iter().map(|_| None).collect();
+    for item in known.into_iter().chain(read) {
+        if let Some(&at) = places.get(item.key.as_str()) {
+            items[at] = Some(item);
+        }
+    }
+    items.into_iter().flatten().collect()
+}
+
 pub(super) fn execute_list_load(db: &dyn SqlBackend, request: ListLoadRequest) -> ListLoadOutcome {
     let (db_path, base_dir) = (request.db_path.as_str(), request.attachments_base_dir.as_deref());
     let mut result = filter_query::run_items_query(db, request.query, base_dir);
@@ -214,8 +252,8 @@ pub(super) fn execute_list_load(db: &dyn SqlBackend, request: ListLoadRequest) -
         ChildrenToRead::Changed(mut known) => {
             let selected = request.primary_selected.as_ref().and_then(|key| known.remove_entry(key));
             let mut keys: Vec<String> = selected.into_iter().map(|(key, _)| key).collect();
-            if let filter_query::ItemsQueryResult::List { loaded: Some((items, _)), .. } = &result {
-                keys.extend(items.iter().filter_map(|item| {
+            if let filter_query::ItemsQueryResult::List { loaded: Some(loaded), .. } = &result {
+                keys.extend(loaded.read().iter().filter_map(|item| {
                     let now = usize::try_from(item.attachment_count + item.note_count).unwrap_or(0);
                     known.get(&item.key).is_some_and(|before| *before != now).then(|| item.key.clone())
                 }));
@@ -617,11 +655,14 @@ impl AppState {
     pub(super) fn build_list_load_request(
         &self,
         generation: u64,
-        query: filter_query::ItemsQuery,
+        mut query: filter_query::ItemsQuery,
         expected_items_revision: Option<u64>,
         fetch_selected_detail: bool,
         hydrate_remaining: bool,
     ) -> ListLoadRequest {
+        if let filter_query::ItemsQuery::List { known, .. } = &mut query {
+            *known = self.known_rows();
+        }
         ListLoadRequest {
             generation,
             db_path: self.db_path.clone(),
@@ -636,6 +677,42 @@ impl AppState {
             fetch_selected_detail,
             hydrate_remaining,
         }
+    }
+
+    /// The rows in memory, unless some are still missing or any of them may have changed.
+    fn known_rows(&self) -> Option<KnownRows> {
+        let shown = self.list_load.shown.as_ref()?;
+        let changed = match &self.list_load.changed {
+            ChangedItems::None => Vec::new(),
+            ChangedItems::These(keys) => keys.iter().cloned().collect(),
+            ChangedItems::Any => return None,
+        };
+        let complete = !self.library_still_loading() && self.items.len() as i64 == self.total_items;
+        (complete && shown.library == self.library_id && shown.fields.iter().copied().eq(self.chosen_fields())).then(|| KnownRows {
+            keys: self.items.iter().map(|item| item.key.clone()).collect(),
+            changed,
+        })
+    }
+
+    /// Call this after a change to these items, or to files and notes with these keys, and then
+    /// [`Self::reload_changed`] or another function that reloads: it reads only what changed.
+    pub(super) fn items_changed<K: AsRef<str>>(&mut self, keys: impl IntoIterator<Item = K>) {
+        let keys = keys.into_iter().map(|key| key.as_ref().to_owned());
+        match &mut self.list_load.changed {
+            ChangedItems::None => self.list_load.changed = ChangedItems::These(keys.collect()),
+            ChangedItems::These(known) => known.extend(keys),
+            ChangedItems::Any => {}
+        }
+    }
+
+    /// New citation keys were made. They are in the rows only if the list shows them; else the rows are read again
+    /// when it does.
+    pub(super) fn citation_keys_changed(&mut self) -> bool {
+        let shows_them = self.chosen_fields().any(|field| field == "citationKey");
+        if !shows_them && let Some(shown) = &mut self.list_load.shown {
+            shown.fields.retain(|field| *field != "citationKey");
+        }
+        shows_them
     }
 
     /// Single apply point for every list load (sync, async, search, view switch, and fast boot).
@@ -660,7 +737,6 @@ impl AppState {
         self.list_load.cancel_hydration();
         self.search_pending = false;
         self.list_load.select_first_after_query = false;
-        self.list_load.shown = Some((self.library_id, self.view.clone(), !self.filter_query.trim().is_empty()));
 
         if let Some(children) = outcome.children {
             // Closed items read their attachments and notes again when they are opened.
@@ -690,11 +766,26 @@ impl AppState {
                 self.fulltext_hits.clear();
                 self.fulltext_total = 0;
                 first_detail_loaded = first_detail;
-                #[cfg(not(target_arch = "wasm32"))]
                 let rows_are_new = loaded.is_some();
-                if let Some((items, total)) = loaded {
-                    self.total_items = total;
-                    self.items = items;
+                match loaded {
+                    Some(filter_query::LoadedRows::First(items, total)) => {
+                        self.total_items = total;
+                        self.items = items;
+                    }
+                    Some(filter_query::LoadedRows::Order { keys, read }) => {
+                        self.items = in_order(&keys, std::mem::take(&mut self.items), read);
+                        self.total_items = self.items.len() as i64;
+                    }
+                    None => {}
+                }
+                if rows_are_new {
+                    self.list_load.changed = ChangedItems::None;
+                    self.list_load.shown = Some(ShownList {
+                        library: self.library_id,
+                        view: self.view.clone(),
+                        searched: !self.filter_query.trim().is_empty(),
+                        fields: self.chosen_fields().collect(),
+                    });
                 }
                 self.groups = groups;
                 let first_before = self.items.first().map(|i| i.key.clone());
@@ -846,6 +937,7 @@ impl AppState {
             opts,
             group_mode: ListGroupMode::None,
             load_everything: false,
+            known: None,
             fetch_first_detail: false,
         };
         // `build_from_backend` explicitly spawns `spawn_background_hydration` right after this
@@ -856,6 +948,12 @@ impl AppState {
     }
 
     pub fn reload_all_sync(&mut self) {
+        self.list_load.changed = ChangedItems::Any;
+        self.reload_all_changed_sync();
+    }
+
+    /// [`Self::reload_all_sync`] after [`Self::items_changed`].
+    pub(super) fn reload_all_changed_sync(&mut self) {
         self.list_load.begin_sidebar_load();
         let duplicates_active = matches!(self.view, LibraryView::Duplicates)
             || matches!(self.open_dialog, Some(ActiveDialog::DuplicateMerge));
@@ -869,7 +967,7 @@ impl AppState {
             },
         );
         self.apply_sidebar_snapshot(snap);
-        self.reload_items_sync();
+        self.reload_changed_items_sync();
     }
 
     /// Reload libraries, collections, saved searches, tags (if open), duplicates (if active),
@@ -877,9 +975,15 @@ impl AppState {
     /// sync completion never stalls painting. Falls back to synchronous reload for in-memory,
     /// demo, and browser libraries.
     pub fn reload_all_async(&mut self, cx: &mut Context<Self>) {
+        self.list_load.changed = ChangedItems::Any;
+        self.reload_all_changed_async(cx);
+    }
+
+    /// [`Self::reload_all_async`] after [`Self::items_changed`].
+    pub(super) fn reload_all_changed_async(&mut self, cx: &mut Context<Self>) {
         #[cfg(target_arch = "wasm32")]
         {
-            self.reload_all_sync();
+            self.reload_all_changed_sync();
             self.load_selected_detail_sync();
             self.spawn_wasm_hydration_if_needed(cx);
             cx.notify();
@@ -887,7 +991,7 @@ impl AppState {
         #[cfg(not(target_arch = "wasm32"))]
         {
             if !self.background_reads_ok() {
-                self.reload_all_sync();
+                self.reload_all_changed_sync();
                 self.load_selected_detail_sync();
                 cx.notify();
                 return;
@@ -970,13 +1074,19 @@ impl AppState {
     /// the open item is read at once and the rest off the UI thread; headless states reload in
     /// place.
     pub(super) fn reload_after_write(&mut self, cx: &mut Context<Self>) {
+        self.list_load.changed = ChangedItems::Any;
+        self.reload_changed(cx);
+    }
+
+    /// [`Self::reload_after_write`] after [`Self::items_changed`].
+    pub(super) fn reload_changed(&mut self, cx: &mut Context<Self>) {
         // Bump immediately so the item pane refreshes even before an async disk reload lands.
         self.item_pane_changed();
         if cfg!(target_arch = "wasm32") || self.async_ui_ops_ok() {
             self.load_selected_detail_sync();
-            self.reload_all_async(cx);
+            self.reload_all_changed_async(cx);
         } else {
-            self.reload_all_sync();
+            self.reload_all_changed_sync();
             self.load_selected_detail_sync();
         }
         cx.notify();
@@ -1425,6 +1535,12 @@ impl AppState {
     }
 
     pub fn reload_items_sync(&mut self) {
+        self.list_load.changed = ChangedItems::Any;
+        self.reload_changed_items_sync();
+    }
+
+    /// [`Self::reload_items_sync`] for another order or search, or after [`Self::items_changed`].
+    pub(super) fn reload_changed_items_sync(&mut self) {
         let generation = self.list_load.begin_list_load();
         let mut req = self.build_list_load_request(generation, self.items_query(), None, false, true);
         req.children_to_read = self.changed_children();
@@ -2092,6 +2208,7 @@ mod tests {
             };
             assert_eq!(read(st, st.changed_children()), Some(vec![]));
             add_link(st, "LINK0001", "ITEM0001");
+            st.items_changed(["LINK0001"]);
             assert_eq!(read(st, st.changed_children()), Some(vec!["ITEM0001".to_owned()]));
             st.primary_selected = Some("ITEM0002".into());
             assert_eq!(read(st, st.changed_children()), Some(vec!["ITEM0001".into(), "ITEM0002".into()]));
