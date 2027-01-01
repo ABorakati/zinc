@@ -1522,7 +1522,13 @@ fn parse_quick_query_to_group(input: &str) -> Option<DraftGroup> {
 
 // ------------------------------------------------------------------ row / group mutations
 
-/// Choose a field for a row: keep a valid default operator, clear the value and update the hint.
+/// Whether the value is any text. The other kinds take a date, a number, a color or an entry of a list.
+fn takes_any_text(kind: saved_search_full::FieldKind) -> bool {
+    use saved_search_full::FieldKind::{AnnotationAuthor, Any, Creator, Fulltext, Note, Tag, Text};
+    matches!(kind, Text | Creator | Tag | Any | Note | Fulltext | AnnotationAuthor)
+}
+
+/// Choose a field for a row. The operator and the value stay when the new field can have them.
 fn pick_field(
     this: &mut OverlayHostView,
     row_id: u64,
@@ -1530,17 +1536,22 @@ fn pick_field(
     cx: &mut Context<OverlayHostView>,
 ) {
     let kind = saved_search_full::field_kind(&field);
-    let operator = saved_search_full::operators_for(&field)
-        .first()
-        .copied()
-        .unwrap_or(saved_search_full::Operator::Contains);
-    let hint = saved_search_full::value_placeholder(kind, operator);
+    let operators = saved_search_full::operators_for(&field);
     if let Some(row) = this.advanced_search.root_group.find_row_mut(row_id) {
+        let operator = saved_search_full::canonical_operator(&row.operator)
+            .filter(|operator| operators.contains(operator))
+            .or_else(|| operators.first().copied())
+            .unwrap_or(saved_search_full::Operator::Contains);
+        let before = saved_search_full::field_kind(&row.field);
+        let keep = before == kind || (takes_any_text(before) && takes_any_text(kind));
+        let hint = saved_search_full::value_placeholder(kind, operator);
         row.field = field;
         row.operator = operator.as_str().to_owned();
         row.input.update(cx, |input, cx| {
             input.set_placeholder(hint.to_string(), cx);
-            input.set_text("", cx);
+            if !keep {
+                input.set_text("", cx);
+            }
         });
     }
     this.advanced_search.expanded_picker = None;
@@ -3464,6 +3475,27 @@ mod tests {
                 pick_operator(this, id, operator, cx);
                 let expected = leaf("title", operator.as_str(), searched);
                 assert_eq!(this.advanced_search.draft_tree(cx).children, [expected]);
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn another_field_keeps_the_operator_and_the_value_when_they_fit(cx: &mut TestAppContext) {
+        with_one_condition(cx, |this, id, input, cx| {
+            for (typed, operator, field, expected) in [
+                ("quiet rooms", "doesNotContain", "creator", ("doesNotContain", "quiet rooms")),
+                ("quiet rooms", "beginsWith", "note", ("contains", "quiet rooms")),
+                ("quiet rooms", "contains", "itemType", ("contains", "")),
+                ("book", "contains", "dateAdded", ("is", "")),
+                ("2026-12-31", "isAfter", "dateModified", ("isAfter", "2026-12-31")),
+                ("2026-12-31", "isAfter", "title", ("is", "")),
+            ] {
+                let row = this.advanced_search.root_group.find_row_mut(id).expect("the condition");
+                row.operator = operator.to_owned();
+                input.update(cx, |input, cx| input.set_text(typed, cx));
+                pick_field(this, id, field.to_owned(), cx);
+                let (operator, value) = expected;
+                assert_eq!(this.advanced_search.draft_tree(cx).children, [leaf(field, operator, value)]);
             }
         });
     }

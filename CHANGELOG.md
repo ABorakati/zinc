@@ -22,7 +22,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **The selected paper stays in sight:** when you sort or group the list, or switch between **List** and **Classic**, the list goes to the selected paper. Before, it often went to the top or stayed somewhere else.
 - **The list stays where you are:** after `Delete`, an undo or a sync, the list went back to the top, or to about the 500th paper in larger libraries. The same happened when you added a note, changed a year or chose another field. Now the paper at the top stays where it is, in both views. After a search, and when you sort or group in another way, the selected paper stays in sight.
 - **Duplicate an item in larger libraries:** the copy is selected and shown, so that you can change its title at once. With more than 500 papers, Zinc did not find it in the list.
-- **Advanced Search keeps what you typed (#152, @alberti42):** when you changed a condition, for example from **contains** to **is not**, Zinc emptied the text field. Now the text stays.
+- **Advanced Search keeps what you typed (#152, @alberti42):** when you changed a condition, for example from **contains** to **is not**, or from **Title** to **Creator**, Zinc emptied the text field. Now the text stays when it fits the new field, and so does the condition.
 
 ## [0.10.2] - 2027-01-01
 
