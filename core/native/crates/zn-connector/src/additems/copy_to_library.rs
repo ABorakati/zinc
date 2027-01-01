@@ -28,6 +28,7 @@ use zn_ops::maintenance::{erase_items_with_fs, EraseStorageConfig};
 use zn_search::search::fts::index_item;
 
 pub mod existing;
+mod rules;
 use existing::Update;
 
 const SAME_AS: &str = "owl:sameAs";

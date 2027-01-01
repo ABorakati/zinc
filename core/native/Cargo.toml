@@ -35,6 +35,10 @@ license = "Apache-2.0"
 
 # Note: `[workspace.lints.cargo]` requires nightly `-Zcargo-lints` and spams unused-key warnings on stable.
 
+[workspace.lints.rust]
+# Set by Verus when it reads a file of Zinc (`copy_to_library/rules.rs`).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_keep_ghost)"] }
+
 [workspace.lints.clippy]
 # Safety & hygiene guardrails (adapted from ohmyrust / BeautifulRust).
 undocumented_unsafe_blocks = "deny"

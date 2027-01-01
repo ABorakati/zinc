@@ -9,6 +9,7 @@ Standalone proofs. None builds Zinc.
 - `groups.rs`: My Library and any number of groups, the order of a run, rights.
 - `triggers.rs`: what starts a sync, reports by zotero.org, the live connection.
 - `copies.rs`: copying a paper between My Library and groups, merging and overwriting.
+- `copy_rules.rs`: what merging and overwriting decide. **Proves the code itself, not a model.**
 
 ## `three_way.rs`: proven
 
@@ -463,6 +464,24 @@ Test of the link to the code: `zn-connector/src/additems/copy_to_library/stops.r
 a copy, a merge and an overwrite at their statements, checks A1 to A3, tries again and compares
 with an undisturbed run (A4). `ZN_COPY_ALL=1` takes every statement instead of every third.
 
+## `copy_rules.rs`: the code that decides
+
+Verus reads `zn-connector/src/additems/copy_to_library/rules.rs`, the file that Zinc is built
+from. The contracts stand at the functions, behind `cfg(verus_keep_ghost)`, so Zinc does not
+depend on Verus. Proven for every input:
+
+- `merge_takes_original`: a merge empties no field, fills empty ones, and replaces a value
+  only when the person chose that.
+- `piece_act`: what the copy has is not added again, what it lacks is added, and something is
+  replaced only by an overwrite or by choice.
+- `goes_to_trash`: a merge trashes only what has a new one in its place. What the original
+  still has stays, which an earlier version got wrong. Notes that were not ticked stay, and so
+  do files when one of the original could not be copied.
+
+Not proven: that the callers in `existing.rs` pass the right facts (whether two files are equal,
+what was chosen) and carry out the answer. They use SQLite, files and JSON, which Verus cannot
+look into. The tests beside the code cover that.
+
 ## Run
 
 Use the Verus release and Rust toolchain that `.github/workflows/verify.yml` pins
@@ -478,4 +497,5 @@ verus docs/spikes/verus-zn-sync/isolation.rs
 verus docs/spikes/verus-zn-sync/groups.rs
 verus docs/spikes/verus-zn-sync/triggers.rs
 verus docs/spikes/verus-zn-sync/copies.rs
+verus docs/spikes/verus-zn-sync/copy_rules.rs
 ```

@@ -1,8 +1,10 @@
 //! What happens to a copy that exists already: it is compared with its original, then merged or overwritten.
 //!
 //! The `owl:sameAs` links say which file or note of the copy belongs to which one of the original. Zinc does not
-//! know which side was changed, so the user decides where the two differ.
+//! know which side was changed, so the user decides where the two differ. What follows from the answers is decided in
+//! [`rules`], which is proven.
 
+use super::rules::{self, Act, Found, Old};
 use super::*;
 use zn_base::schema::{canonical_field, has_field};
 
@@ -23,14 +25,7 @@ pub struct Choice {
     pub keep: Keep,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Keep {
-    #[default]
-    Existing,
-    New,
-    /// Both files or notes. A field has room for one value only.
-    Both,
-}
+pub use super::rules::Keep;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PartKind {
@@ -73,13 +68,6 @@ impl Side {
     }
 }
 
-/// How a file or note of the original relates to those of the copy.
-enum Match {
-    Same(String),
-    Differs(String),
-    Missing,
-}
-
 fn is_empty(value: Option<&Value>) -> bool {
     match value {
         None | Some(Value::Null) => true,
@@ -114,7 +102,8 @@ fn differing_fields(source: &Source, copy: &Source) -> Vec<String> {
         .iter()
         .filter(|(name, value)| {
             let there = copy.data.get(*name);
-            name.as_str() != "tags" && !is_empty(Some(value)) && !is_empty(there) && there != Some(value)
+            name.as_str() != "tags"
+                && rules::field_differs(is_empty(Some(value)), is_empty(there), there == Some(value))
         })
         .map(|(name, _)| name.clone())
         .collect()
@@ -143,16 +132,17 @@ impl Copier<'_> {
         Ok(self.fs.file_size(&one)? == self.fs.file_size(&other)? && self.fs.read_bytes(&one)? == self.fs.read_bytes(&other)?)
     }
 
-    fn find(&self, piece: &Source, there: &[Source]) -> CoreResult<Match> {
+    /// The counterpart of a piece in the copy, unless it is missing there.
+    fn find<'s>(&self, piece: &Source, there: &'s [Source]) -> CoreResult<(Found, Option<&'s Source>)> {
         for other in there {
             if self.same_piece(piece, other)? {
-                return Ok(Match::Same(other.key.clone()));
+                return Ok((Found::Same, Some(other)));
             }
         }
         let linked = self.linked_copies(piece)?;
         // After "Keep both" there are two, and the later one is the closer relative.
         let other = there.iter().rev().find(|other| linked.contains(&other.key));
-        Ok(other.map_or(Match::Missing, |other| Match::Differs(other.key.clone())))
+        Ok((if other.is_some() { Found::Differs } else { Found::Missing }, other))
     }
 
     /// The pieces to compare: of a paper its files and notes, of a file or note without a paper itself.
@@ -195,8 +185,7 @@ impl Copier<'_> {
         }
         let (pieces, there) = self.pieces(&source, &copies)?;
         for piece in pieces.iter().filter(|piece| self.can_copy(piece)) {
-            let Match::Differs(other) = self.find(piece, &there)? else { continue };
-            let Some(other) = there.iter().find(|item| item.key == other) else { continue };
+            let (Found::Differs, Some(other)) = self.find(piece, &there)? else { continue };
             let (kind, field) = match (piece.item_type.as_str(), piece.link_mode.as_str()) {
                 ("note", _) => (PartKind::Note, "note"),
                 (_, "linked_url") => (PartKind::File, "url"),
@@ -278,12 +267,12 @@ impl Copier<'_> {
             }
             return Ok(self.patch(&there, left)? || changed);
         };
-        let differing = differing_fields(source, &there);
         let chosen = |field: &str| {
             choices.iter().any(|c| c.item == source.key && c.part == field && c.keep == Keep::New)
         };
         patch.retain(|field, value| {
-            !is_empty(Some(value)) && (!differing.contains(field) || chosen(field))
+            let old = there.data.get(field);
+            rules::merge_takes_original(is_empty(Some(value)), is_empty(old), old == Some(value), chosen(field))
         });
         // The copy can have another item type, and keep it. It then takes only the fields that this type has.
         if !chosen("itemType") {
@@ -309,49 +298,45 @@ impl Copier<'_> {
         let (pieces, there) = self.pieces(source, copies)?;
         let parent = (!is_piece(source)).then(|| copies[0].as_str());
         let files_left_out = self.report.files_missing + self.report.files_not_allowed;
-        // Files and notes of the copy that stay, those that another one replaces, and the new ones.
-        let (mut stay, mut replaced, mut added, mut same) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let overwrite = *update == Update::Overwrite;
+        // The new files and notes, those that take the place of an old one, and those that both sides have.
+        let (mut added, mut replaced, mut same) = (Vec::new(), Vec::new(), Vec::new());
         for piece in &pieces {
-            let found = self.find(piece, &there)?;
-            let old = match found {
-                Match::Same(key) => {
-                    stay.push(key.clone());
-                    same.push((piece, key));
-                    continue;
-                }
-                Match::Missing => None,
-                Match::Differs(key) => Some(key),
+            let (found, old) = self.find(piece, &there)?;
+            let chosen = match update {
+                Update::Overwrite => None,
+                Update::Merge(all) => all.iter().find(|c| c.item == source.key && c.part == piece.key).map(|c| c.keep),
             };
-            let keep = match (update, &old) {
-                (Update::Overwrite, _) | (_, None) => Keep::New,
-                (Update::Merge(choices), Some(_)) => choices
-                    .iter()
-                    .find(|choice| choice.item == source.key && choice.part == piece.key)
-                    .map(|choice| choice.keep)
-                    .unwrap_or_default(),
-            };
-            if keep == Keep::Existing {
+            let act = rules::piece_act(found, overwrite, chosen.unwrap_or_default());
+            if let (Found::Same, Some(old)) = (found, old) {
+                same.push((piece, old));
+            }
+            if act == Act::Leave {
                 continue;
             }
             let Some(new) = self.copy_one(piece, parent)? else { continue };
             added.push(new.clone());
-            if let Some(old) = old.filter(|_| keep == Keep::New) {
-                replaced.push((old, new));
+            if let (Act::Replace, Some(old)) = (act, old) {
+                replaced.push((&old.key, new));
             }
         }
-        if *update == Update::Overwrite {
-            let files_stay = self.report.files_missing + self.report.files_not_allowed > files_left_out;
-            for old in &there {
-                let is_file = old.item_type == "attachment" && old.link_mode != "linked_url";
-                let known = stay.contains(&old.key) || replaced.iter().any(|(key, _)| *key == old.key);
-                if !known && self.wants(old) && !(is_file && files_stay) {
-                    replaced.push((old.key.clone(), String::new()));
-                }
-            }
-        }
+        let files_left_out = self.report.files_missing + self.report.files_not_allowed > files_left_out;
+        let trash: Vec<&String> = there
+            .iter()
+            .filter(|old| {
+                let state = Old {
+                    same: same.iter().any(|(_, other)| other.key == old.key),
+                    replaced: replaced.iter().any(|(key, _)| **key == old.key),
+                    wanted: self.wants(old),
+                    is_file: old.item_type == "attachment" && old.link_mode != "linked_url",
+                };
+                rules::goes_to_trash(state, overwrite, files_left_out)
+            })
+            .map(|old| &old.key)
+            .collect();
 
         let db = self.db;
-        let mut changed = !added.is_empty() || !replaced.is_empty();
+        let mut changed = !added.is_empty() || !trash.is_empty();
         for new in &added {
             if parent.is_none() {
                 for collection in collections_of(db, &copies[0])? {
@@ -359,12 +344,12 @@ impl Copier<'_> {
                 }
             }
         }
-        for (piece, key) in &same {
+        for (piece, other) in &same {
+            let key = &other.key;
             changed |= self.add_annotations(piece, key, update)?;
             changed |= self.update_fields(piece, key, update)?;
             // What is left to do when Zinc stopped right after storing the file.
-            let stored = there.iter().any(|item| item.key == *key && item.link_mode == "imported_file");
-            if stored && piece.link_mode == "imported_url" {
+            if other.link_mode == "imported_file" && piece.link_mode == "imported_url" {
                 let mode = Map::from_iter([("linkMode".to_owned(), Value::from("imported_url"))]);
                 patch_item_at(db, key, &mode, None)?;
                 changed = true;
@@ -384,8 +369,10 @@ impl Copier<'_> {
                 db.execute(
                     "UPDATE items SET date_added = old.date_added, data = json_set(data, '$.dateAdded', old.date_added)
                      FROM (SELECT date_added FROM items WHERE key = ?1) AS old WHERE key = ?2",
-                    &[SqlValue::Text(old.clone()), SqlValue::Text(new.clone())],
+                    &[SqlValue::Text((*old).clone()), SqlValue::Text(new.clone())],
                 )?;
+            }
+            for old in &trash {
                 patch_item_in_tx(db, old, &Map::from_iter([("deleted".to_owned(), Value::from(1))]), None)?;
             }
             Ok(())

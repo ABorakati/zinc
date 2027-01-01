@@ -188,7 +188,9 @@ jobs:
           /tmp/verus-ci/verus-x86-linux/verus --time docs/spikes/verus-zn-sync/triggers.rs
 
       - name: Verify copying between libraries with Verus
-        run: /tmp/verus-ci/verus-x86-linux/verus --time docs/spikes/verus-zn-sync/copies.rs
+        run: |
+          /tmp/verus-ci/verus-x86-linux/verus --time docs/spikes/verus-zn-sync/copies.rs
+          /tmp/verus-ci/verus-x86-linux/verus --time docs/spikes/verus-zn-sync/copy_rules.rs
 
       - name: Verify plugin permission gates with Verus
         run: /tmp/verus-ci/verus-x86-linux/verus --time docs/spikes/verus-zn-wasm-runtime/permissions.rs

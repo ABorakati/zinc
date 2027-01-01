@@ -640,6 +640,19 @@ mod existing_copies {
         assert_eq!((report.files_missing, pair.pieces().len()), (1, 3), "{:?}", pair.pieces());
     }
 
+    /// The person changed a note, and keeps the old text in a second one.
+    #[test]
+    fn replacing_keeps_what_the_original_still_has() {
+        for overwrite in [true, false] {
+            let pair = Pair::new();
+            pair.rig.patch(&pair.note, json!({ "note": "<p>changed</p>" }));
+            pair.rig.item(json!({ "itemType": "note", "note": "<p>one</p>", "parentItem": pair.paper }));
+            let merge = Update::Merge(vec![pair.choose(&pair.note, Keep::New)]);
+            pair.update(ALL, if overwrite { &Update::Overwrite } else { &merge });
+            assert_eq!(pair.pieces(), ["<p>changed</p>", "<p>one</p>", "AGENTS.md", "paper.pdf"], "{overwrite}");
+        }
+    }
+
     #[test]
     fn a_failed_update_leaves_the_copy_as_it_was() {
         let pair = Pair::new();
