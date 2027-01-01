@@ -329,9 +329,21 @@ pub fn plugin_command(plugin: &str, id: &str, label: &str, default: Option<&str>
 /// The keys a plugin asks for, when it may have them without a question. They need Shift or Alt with the main
 /// shortcut key, or a function key: the others belong to the text fields, the system and Zinc's fixed keys.
 fn plugin_default(accelerator: &str) -> Option<String> {
-    const FIXED: &[&str] = &["ctrl-shift-z", "ctrl-shift-t", "ctrl-alt-n", "ctrl-alt-h"];
+    const FIXED: &[&str] = &[
+        "ctrl-shift-z",
+        "ctrl-shift-t",
+        "ctrl-alt-n",
+        "ctrl-alt-h",
+        "ctrl-shift-g",
+        "ctrl-shift-[",
+        "ctrl-shift-]",
+        "f2",
+        "f3",
+        "shift-f3",
+    ];
     let chord = Chord::parse(&accelerator.replace('+', "-"))?;
-    let free = chord.is_function_key() || (chord.primary && (chord.shift || chord.alt));
+    // Alt+F4 closes a window on Windows.
+    let free = (chord.is_function_key() && !chord.alt) || (chord.primary && (chord.shift || chord.alt));
     let stored = chord.to_storage();
     (free && !FIXED.contains(&stored.as_str())).then_some(stored)
 }
@@ -636,8 +648,17 @@ impl ShortcutRegistry {
     }
 
     /// Take the commands of the plugins that run now. Returns whether something changed.
+    ///
+    /// While a plugin did not run, the person could give its keys to another command. The plugin loses them then.
     pub fn set_plugin_commands(&mut self, commands: Vec<&'static CommandDef>) -> bool {
         let changed = self.plugins != commands;
+        let new: Vec<_> = commands.iter().filter(|new| self.command(new.id).is_none()).collect();
+        for new in new {
+            let Some(mut keys) = self.overrides.get(new.id).cloned() else { continue };
+            let others = || COMMANDS.iter().chain(commands.iter().copied()).filter(|other| other.id != new.id);
+            keys.retain(|key| !others().any(|other| self.overrides.get(other.id).is_some_and(|keys| keys.contains(key))));
+            self.overrides.insert(new.id.to_owned(), keys);
+        }
         self.plugins = commands;
         changed
     }
@@ -692,7 +713,7 @@ impl ShortcutRegistry {
         let stored = chord.to_storage();
         let mut earlier = self.plugins.iter().take_while(|c| c.id != id);
         !COMMANDS.iter().any(|c| self.chords(c.id).contains(chord))
-            && !earlier.any(|c| c.defaults.contains(&stored.as_str()))
+            && !earlier.any(|c| c.defaults.contains(&stored.as_str()) && !self.overrides.contains_key(c.id))
     }
 
     fn is_taken_by_person(&self, chord: &Chord) -> bool {
@@ -893,8 +914,32 @@ mod tests {
         assert_eq!(later.command_for(&ks("ctrl-shift-c")), None);
         later.reset("library.copy_bibliography");
         assert_eq!(later.command_for(&ks("ctrl-shift-c")).map(|c| c.id), Some("library.copy_bibliography"));
-        later.set_plugin_commands(plugins);
+        later.set_plugin_commands(plugins.clone());
         assert_eq!(later.display_for(of_zinc.id, false), "Ctrl+Shift+C");
+
+        // The person gives the keys of a plugin that does not run to another command.
+        later.set_plugin_commands(Vec::new());
+        assert_eq!(later.assign("tabs.close", &chord("ctrl-shift-c"), false), Err(ShortcutError::InUse(command("library.copy_bibliography").unwrap())));
+        later.assign("tabs.close", &chord("ctrl-shift-c"), true).unwrap();
+        later.set_plugin_commands(plugins);
+        assert_eq!(later.display_for(of_zinc.id, false), "Not set");
+        assert_eq!(later.command_for(&ks("ctrl-shift-c")).map(|c| c.id), Some("tabs.close"));
+    }
+
+    #[test]
+    fn a_plugin_gets_no_keys_that_are_used_elsewhere_but_those_that_are_free_again() {
+        let keys = |keys: &str| plugin_command("keys@zinc.test", "copy", "Copy", Some(keys)).defaults.to_vec();
+        for used in ["mod+shift+g", "mod+shift+[", "f2", "f3", "shift+f3", "alt+f4", "mod+k"] {
+            assert!(keys(used).is_empty(), "{used}");
+        }
+        assert_eq!(keys("shift+f8"), ["shift-f8"]);
+
+        let [first, second] = ["first", "second"].map(|id| plugin_command("keys@zinc.test", id, "Copy", Some("mod+shift+y")));
+        let mut reg = ShortcutRegistry::new();
+        reg.set_plugin_commands(vec![first, second]);
+        assert_eq!(reg.display_for(second.id, false), "Not set");
+        reg.assign(first.id, &chord("ctrl-shift-j"), false).unwrap();
+        assert_eq!(reg.display_for(second.id, false), "Ctrl+Shift+Y");
     }
 
     #[test]

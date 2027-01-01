@@ -544,14 +544,15 @@ impl AppState {
     }
 
     /// Lists the commands that plugins registered (`extend.register-shortcut`) under Settings > Shortcuts.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn poll_plugin_shortcuts(&mut self, cx: &mut Context<Self>) {
-        let commands = {
+        let mut commands: Vec<_> = {
             let registry = self.plugin_extend_registry();
             let registry = registry.lock();
             let shortcuts = registry.shortcuts().list().iter();
             shortcuts.map(|s| plugin_command(&s.plugin, &s.id, &shortcut_label(&s.reg, &s.id), s.reg["defaultAccelerator"].as_str())).collect()
         };
+        // Of two plugins that ask for the same keys, always the same one gets them.
+        commands.sort_by_key(|command| command.id);
         if self.shortcuts.set_plugin_commands(commands) {
             self.shortcuts_revision = self.shortcuts_revision.wrapping_add(1);
             cx.notify();
@@ -559,7 +560,6 @@ impl AppState {
     }
 
     /// Runs `command` when it is one of a plugin and applies here: `extend-handlers.on-shortcut`.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn run_plugin_shortcut(&self, command: &str) -> bool {
         let Some((plugin, args)) = self.plugin_shortcut_call(command) else {
             return false;
