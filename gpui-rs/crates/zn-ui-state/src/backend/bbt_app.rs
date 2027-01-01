@@ -699,18 +699,14 @@ impl AppState {
         if self.keys_left_to_background() {
             return bbt_service::stored_key_info(&*self.db, item_key).map(|i| (i.key, i.pinned));
         }
-        let exists = |table: &str| -> bool {
-            self.db
-                .query_rows(
-                    &format!("SELECT 1 AS x FROM {table} WHERE item_key = ?"),
-                    &[zn_base::traits::SqlValue::Text(item_key.to_owned())],
-                )
-                .map(|r| !r.is_empty())
-                .unwrap_or(true)
+        // This also updates the keys of other items that wait, such as the one just moved to the Trash.
+        let keys = || {
+            let waiting = bbt_service::keys_waiting(&*self.db, KEYS_MADE_WHILE_DRAWING + 1);
+            (waiting, bbt_service::stored_key_info(&*self.db, item_key).is_some())
         };
-        let will_write = !exists("bbt_keys") || exists("bbt_dirty");
+        let before = keys();
         let info = bbt_service::key_info(&*self.db, item_key).ok().flatten();
-        if will_write {
+        if keys() != before {
             self.services.acknowledge_db_self_write();
         }
         info.map(|i| (i.key, i.pinned))
@@ -1359,5 +1355,29 @@ mod tests {
             ),
             (true, false)
         );
+    }
+
+    #[gpui::test]
+    fn the_key_of_a_deleted_item_is_not_removed_by_another_program(cx: &mut gpui::TestAppContext) {
+        let fixture = zn_test_fixtures::TempLibraryFixture::empty("deleted-key").unwrap();
+        let path = fixture.db_path_str().unwrap().to_owned();
+        let db = fixture.open_db().unwrap();
+        for key in ["ITEMAAA1", "ITEMAAA2"] {
+            let insert = "INSERT INTO items(key, item_type, title, year, data, date_added, date_modified)
+                          VALUES(?, 'book', 'Quiet rooms', 2020, '{\"itemType\":\"book\",\"title\":\"Quiet rooms\"}', '', '')";
+            db.execute(insert, &[SqlValue::Text(key.to_owned())]).unwrap();
+        }
+        bbt_service::backfill_keys_step(&db, 10).unwrap();
+        drop(db);
+        cx.executor().allow_parking();
+        let state = cx.update(|cx| gpui::AppContext::new(cx, |_| AppState::open(Some(path.clone()), false).unwrap()));
+        state.update(cx, |st, cx| {
+            st.services.start_db_watcher(&path);
+            st.set_items_deleted(&["ITEMAAA1".to_owned()], true, cx);
+            assert_eq!(bbt_service::keys_waiting(&*st.db, 10), 1, "the key of the deleted item");
+            assert!(st.bbt_key_info("ITEMAAA2").is_some());
+            assert_eq!(bbt_service::keys_waiting(&*st.db, 10), 0);
+            assert!(!st.services.db_change_waits(), "Zinc's own change");
+        });
     }
 }

@@ -3,6 +3,7 @@
 //! collection (they stay in the library), anywhere else it moves them to the Trash.
 //! An attachment or a note selected below an item is deleted instead of the item.
 //! Shift+Delete always moves them to the Trash and skips the question.
+//! Afterwards the next row is selected, so that Delete can be pressed again.
 
 use std::collections::HashSet;
 
@@ -52,6 +53,7 @@ impl ItemsPaneView {
             if keys.is_empty() {
                 return None;
             }
+            st.extra.next_after_removal = item_after_removal(st, &keys).map(|next| (keys.clone(), next));
             // The Trash only ever deletes for good, and always asks first.
             if st.view == LibraryView::Trash {
                 st.confirm_delete_permanently(&keys, cx);
@@ -75,6 +77,21 @@ impl ItemsPaneView {
             cx.notify();
         }
     }
+}
+
+/// The key of the item to select once `removed` are gone: the one below the last of them, else the one above it.
+fn item_after_removal(st: &AppState, removed: &[String]) -> Option<String> {
+    let shown: Vec<&str> = if st.is_semantic_results_mode() {
+        st.hybrid_search_hits.iter().map(|hit| hit.key.as_str()).collect()
+    } else if st.fulltext_results_shown() {
+        st.fulltext_hits.iter().map(|hit| hit.key.as_str()).collect()
+    } else {
+        crate::visible_item_indices(st).into_iter().map(|i| st.items[i].key.as_str()).collect()
+    };
+    let removed: HashSet<&str> = removed.iter().map(String::as_str).collect();
+    let last = shown.iter().rposition(|key| removed.contains(key))?;
+    let next = shown.get(last + 1).or_else(|| shown[..last].iter().rev().find(|key| !removed.contains(*key)))?;
+    Some((*next).to_owned())
 }
 
 /// The key and the type of the attachment or note to select once `child_key` is gone: the one below it, else the one
@@ -164,6 +181,152 @@ mod tests {
                 assert_eq!(below_the_article(st), ["ATTACHM1", "ATTACHM2", "NOTE0001"]);
             });
         }
+    }
+
+    /// `ARTICLE1` and four more articles, in this order. The first one is selected.
+    fn add_four_articles(state: &gpui::Entity<AppState>, vcx: &mut gpui::VisualTestContext) {
+        state.update(vcx, |st, cx| {
+            st.db()
+                .execute("UPDATE items SET data = '{\"key\":\"ARTICLE1\"}' WHERE key = 'ARTICLE1'", &[])
+                .expect("the first article");
+            for n in 2..=5 {
+                st.db()
+                    .execute(
+                        &format!(
+                            "INSERT INTO items(key, item_type, title, data, date_added, date_modified, deleted, library_id)
+                             VALUES ('ARTICLE{n}', 'journalArticle', 'Article {n}', '{{\"key\":\"ARTICLE{n}\"}}', '2026-01-0{n}', '2026-01-0{n}', 0, 1)"
+                        ),
+                        &[],
+                    )
+                    .expect("an article");
+                st.db()
+                    .execute(
+                        &format!("INSERT INTO collection_items(collection_key, item_key) VALUES('ANYCOLL1', 'ARTICLE{n}')"),
+                        &[],
+                    )
+                    .expect("in the collection");
+            }
+            st.sort_levels = vec![zn_ui_state::SortLevel { key: "dateAdded".into(), dir: zn_ui_state::SortDir::Asc }];
+            st.reload_items_sync();
+            assert_eq!(listed(st), ["ARTICLE1", "ARTICLE2", "ARTICLE3", "ARTICLE4", "ARTICLE5"]);
+            set_primary_item_open(st, false, cx);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+    }
+
+    fn select(state: &gpui::Entity<AppState>, vcx: &mut gpui::VisualTestContext, keys: &[&str]) {
+        state.update(vcx, |st, cx| {
+            for (n, key) in keys.iter().enumerate() {
+                let at = st.items.iter().position(|i| i.key == *key).expect("listed");
+                st.select_item((*key).into(), at, false, n > 0, cx);
+            }
+        });
+    }
+
+    fn selected(state: &gpui::Entity<AppState>, vcx: &mut gpui::VisualTestContext) -> Vec<String> {
+        vcx.read(|cx| {
+            let st = state.read(cx);
+            let shown = st.selected_detail.as_ref().and_then(|d| d.data["key"].as_str());
+            assert_eq!(shown, st.primary_selected.as_deref(), "the item pane shows the selected item");
+            st.selected_keys.clone()
+        })
+    }
+
+    fn accept(state: &gpui::Entity<AppState>, vcx: &mut gpui::VisualTestContext) {
+        state.update(vcx, |st, cx| {
+            let Some(zn_ui_state::ActiveDialog::TrashConfirm(action)) = st.open_dialog.take() else {
+                panic!("no question");
+            };
+            st.confirm_trash_action(&action, cx);
+        });
+        vcx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn delete_can_be_pressed_again_for_the_next_item(cx: &mut TestAppContext) {
+        let (state, _list, vcx) = list_of_one_article(cx);
+        add_four_articles(&state, vcx);
+        select(&state, vcx, &["ARTICLE3"]);
+        vcx.simulate_keystrokes("delete");
+        assert_eq!(selected(&state, vcx), ["ARTICLE4"]);
+        vcx.simulate_keystrokes("shift-delete");
+        assert_eq!(selected(&state, vcx), ["ARTICLE5"]);
+        // Nothing below: the one above.
+        vcx.simulate_keystrokes("delete");
+        assert_eq!(selected(&state, vcx), ["ARTICLE2"]);
+        vcx.simulate_keystrokes("delete delete");
+        assert!(vcx.read(|cx| state.read(cx).items.is_empty()));
+    }
+
+    #[gpui::test]
+    fn the_next_item_is_selected_after_the_question(cx: &mut TestAppContext) {
+        let (state, _list, vcx) = list_of_one_article(cx);
+        add_four_articles(&state, vcx);
+        // Out of a collection.
+        state.update(vcx, |st, _| {
+            st.view = LibraryView::Collection("ANYCOLL1".into());
+            st.reload_items_sync();
+        });
+        select(&state, vcx, &["ARTICLE1"]);
+        vcx.simulate_keystrokes("delete");
+        accept(&state, vcx);
+        assert_eq!(selected(&state, vcx), ["ARTICLE2"]);
+        // Several items, not next to each other.
+        state.update(vcx, |st, _| {
+            st.view = LibraryView::MyLibrary;
+            st.reload_items_sync();
+        });
+        select(&state, vcx, &["ARTICLE1", "ARTICLE3"]);
+        vcx.simulate_keystrokes("delete");
+        accept(&state, vcx);
+        assert_eq!(selected(&state, vcx), ["ARTICLE4"]);
+        // For good, in the Trash.
+        state.update(vcx, |st, _| {
+            st.view = LibraryView::Trash;
+            st.reload_items_sync();
+            assert_eq!(listed(st), ["ARTICLE1", "ARTICLE3"]);
+        });
+        select(&state, vcx, &["ARTICLE1"]);
+        vcx.simulate_keystrokes("delete");
+        accept(&state, vcx);
+        assert_eq!(selected(&state, vcx), ["ARTICLE3"]);
+    }
+
+    #[gpui::test]
+    fn the_next_search_result_follows_the_order_of_the_results(cx: &mut TestAppContext) {
+        let (state, _list, vcx) = list_of_one_article(cx);
+        add_four_articles(&state, vcx);
+        state.update(vcx, |st, _| {
+            st.qmode = QuickSearchMode::Fulltext;
+            st.filter_query = "article".into();
+            let hit = |key: &str| {
+                serde_json::json!({ "key": key, "title": "", "creatorsSummary": "", "year": null, "snippet": "",
+                                    "matchedIn": [], "rank": 0.0 })
+            };
+            st.fulltext_hits =
+                serde_json::from_value(["ARTICLE4", "ARTICLE1", "ARTICLE3"].map(hit).to_vec().into()).expect("hits");
+            let after = |removed: &str| super::item_after_removal(st, &[removed.to_owned()]);
+            assert_eq!(after("ARTICLE4").as_deref(), Some("ARTICLE1"));
+            assert_eq!(after("ARTICLE3").as_deref(), Some("ARTICLE1"));
+            assert_eq!(after("ARTICLE2"), None);
+        });
+    }
+
+    #[gpui::test]
+    fn holding_delete_removes_one_item(cx: &mut TestAppContext) {
+        let (state, _list, vcx) = list_of_one_article(cx);
+        add_four_articles(&state, vcx);
+        select(&state, vcx, &["ARTICLE2"]);
+        for is_held in [false, true, true] {
+            vcx.simulate_event(gpui::KeyDownEvent {
+                keystroke: gpui::Keystroke::parse("delete").expect("a key"),
+                is_held,
+                prefer_character_input: false,
+            });
+        }
+        assert_eq!(vcx.read(|cx| listed(state.read(cx)).len()), 4);
+        assert_eq!(selected(&state, vcx), ["ARTICLE3"]);
     }
 
     #[gpui::test]

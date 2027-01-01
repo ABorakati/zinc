@@ -60,6 +60,8 @@ pub struct ExtraState {
     /// The attachment or note that the menu of its row in the list has just moved to the Trash: the item pane then
     /// follows to its neighbour.
     pub trashed_child: Option<String>,
+    /// The items that the Delete key is about to remove, and the item to select once they are gone.
+    pub next_after_removal: Option<(Vec<String>, String)>,
     #[doc(hidden)]
     pub url_open_hook: Option<UrlOpenHook>,
     #[doc(hidden)]
