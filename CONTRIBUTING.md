@@ -47,7 +47,7 @@ Tests show that some cases work. Where a mistake would lose data or corrupt memo
 
 ```
 uv run --with z3-solver python gpui-rs/scripts/verify_codebase_proofs.py
-MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-tree-borrows" cargo +nightly miri test --manifest-path core/native/Cargo.toml -p zn-onnx --lib
+RUSTFLAGS="-C target-feature=+avx2" MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-tree-borrows" cargo +nightly miri test --manifest-path core/native/Cargo.toml -p zn-search --lib semantic::simd
 ```
 
 CI runs the proofs and Miri when the code they cover changes, and mutation tests on your diff: small deliberate mistakes that your tests should catch.

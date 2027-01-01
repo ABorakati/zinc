@@ -6,13 +6,13 @@ Follow these rules for all Rust development in this repository (`gpui-rs/`, `cor
 
 Zinc has two primary Rust workspaces that share a single pure-Rust desktop/web binary (`zinc-gpui` / `zn-gpui-web`) with **zero Bun or Node runtime** required at runtime:
 
-### Shared Core Workspace (`core/native/`, 20 crates)
+### Shared Core Workspace (`core/native/`, 23 crates)
 Keep `core/native/crates/` split along an acyclic layered DAG so edits recompile and relink only the touched crate (~1–3 s loops):
 - **Layer 0 (`zn-base`)**: `error`, `types`, `traits`, `schema`, `util`, `html`, and pure `http` helpers. Zero heavy dependencies (no `rusqlite`, `hayro`, or `flate2`).
-- **Layer 1 (pure leaf)**: `zn-io`, `zn-bbt`, `zn-cite` (`hayagriva` CSL), `zn-pdf` (`hayro-interpret`/`hayro-syntax`/`kurbo` isolated here), `zn-pdf-annot`, `zn-notes`, `zn-plugin-sup`, `zn-onnx`.
+- **Layer 1 (pure leaf)**: `zn-io`, `zn-bbt`, `zn-cite` (`hayagriva` CSL), `zn-pdf` (`hayro-interpret`/`hayro-syntax`/`kurbo` isolated here), `zn-pdf-annot`, `zn-notes`, `zn-plugin-sup`, `zn-epub`, `zn-richtext`, `zn-speech`.
 - **Layer 2 (storage, search, ops)**: `zn-db`, `zn-search`, `zn-ops`.
 - **Layer 3 (independent features)**: `zn-sync`, `zn-zport`, `zn-connector`, `zn-mcp`.
-- **Layer 4 (facade & targets)**: `zn-core` (thin re-export facade + `route_core_api`), `zn-core-napi` (legacy `zn_core.node`), `zn-core-wasm` (`wasm32-unknown-unknown`), `zn-connector-host` (`zotero-next-host.exe`).
+- **Layer 4 (facade & targets)**: `zn-core` (thin re-export facade + `route_core_api`), `zn-core-wasm` (`wasm32-unknown-unknown`), `zn-connector-host` (`zotero-next-host.exe`).
 
 Place new core logic in the matching focused crate (or a new leaf crate re-exported by `zn-core`). Do not add new feature modules directly inside `zn-core`.
 
@@ -72,7 +72,7 @@ Keep desktop Zinc strictly **1 OS process** (`zinc-gpui`). For JS/TS legacy suit
 ## 5. Disk Hygiene
 - Prefer targeted cleans (`cargo clean --manifest-path gpui-rs/Cargo.toml -p <crate>`) over full cleans during active development.
 - Run `bun run rust:clean` to inspect target directory sizes (`CARGO_TARGET_DIR`, `gpui-rs/target`, `core/native/target`) and pass `--apply` to prune stale `release/build/zn-*` folders or invoke `cargo-gc` / `cargo-steward` when installed (`cargo-gc` composes cleanly with `kache`).
-- Once release artifacts are copied (`gpui-rs/dist/`, `core/native/zn_core.node`, `connector-host/dist/zotero-next-host.exe`), `target/` directories are disposable if disk space gets tight.
+- Once release artifacts are copied (`gpui-rs/dist/`, `connector-host/dist/zotero-next-host.exe`), `target/` directories are disposable if disk space gets tight.
 - Periodically check and prune unused `rustup` toolchains (`rustup toolchain list`).
 
 ## 6. Runtime, SQLite, Lints & Safety Invariants

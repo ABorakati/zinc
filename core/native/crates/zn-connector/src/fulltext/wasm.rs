@@ -1,7 +1,7 @@
 //! Host-bridge interface, ABI envelope & candidate parsing for `fulltext.wasm` (`core/src/fulltext/wasm.ts`).
 //!
-//! Pure Rust and `wasm32-unknown-unknown` clean: no direct `wasmtime` dependency. Native N-API
-//! or browser Wasm hosts implement [`FulltextEngineBackend`] to bridge `fx_step`, `fx_inspect`,
+//! Pure Rust and `wasm32-unknown-unknown` clean: no direct `wasmtime` dependency. Hosts
+//! implement [`FulltextEngineBackend`] to bridge `fx_step`, `fx_inspect`,
 //! `fx_login_state`, and `fx_reset` across the ABI boundary.
 
 use std::collections::BTreeMap;
@@ -242,7 +242,7 @@ pub fn parse_login_state(envelope_json: &str) -> Result<LoginState, EngineError>
     parse_envelope(envelope_json)
 }
 
-/// Bridge implemented by the runtime hosting `fulltext.wasm` (Bun/Node via N-API or browser Wasm).
+/// Bridge implemented by the runtime hosting `fulltext.wasm`.
 ///
 /// The methods return raw JSON envelope strings (matching `fx_step`, `fx_inspect`, `fx_login_state`),
 /// or an [`EngineBridgeError::Trap`] if the underlying Wasm instance trapped.

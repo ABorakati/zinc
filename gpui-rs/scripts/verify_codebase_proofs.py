@@ -6,12 +6,9 @@ Proves six multi-part theorems across the entire mathematical domain (negation p
        - Inductive proof over Insert/Replace/Trim/Clear/SwitchItem/DrainGpuDrop that
          `allocated_images == live_cached + pending_gpu_drops + dropped_on_gpu` (zero GPU leaks),
          `in_flight <= 2`, and `active_mmaps == in_flight` (0 idle mmaps; Windows/POSIX lock-free).
-  TC2. 0-ULP Exact `PageAppearance::Sepia` Q16 SIMD Identity & 256-bit `zn-onnx::crop` SIMD Ink Mask:
+  TC2. 0-ULP Exact `PageAppearance::Sepia` Q16 SIMD Identity:
        - TC2a: `((x + 1 + (x >> 8)) >> 8) == x // 255` in exact 16-bit unsigned arithmetic for all
          `c in 0..=255` and `num in 0..=255` (0-ULP bit-exact AVX2 & ARM64 NEON Sepia kernel).
-       - TC2b: AVX2 256-bit `subs_epu8(245, px | 0xFF000000)` + `cmpeq_epi32` + `movemask_ps` and
-         ARM64 NEON `vmin_u8(B,G,R) < 245` 8-pixel ink bitmask match scalar `b<245 || g<245 || r<245`
-         across all 2^256 8-pixel BGRA8 vectors, with exact `ctz`/`clz` first/last ink pixel index.
   TC3. 30k Search SIMD Case-Fold UTF-8 Safety, SWAR ISO-Date Normalizer & FTS5 Trigram Soundness:
        - TC3a: Vectorized ASCII case-fold `b | (((b>='A' & b<='Z')) << 5)` matches `to_ascii_lowercase`
          for all 256 byte values and leaves all UTF-8 non-ASCII bytes `0x80..=0xFF` untouched.
@@ -146,8 +143,8 @@ def theorem_c1_itempane_gpu_atlas_conservation() -> None:
     )
 
 
-def theorem_c2_sepia_q16_and_crop_simd() -> None:
-    print("Theorem C2: 0-ULP Sepia u16 SIMD formula & 256-bit zn-onnx::crop SIMD ink detector")
+def theorem_c2_sepia_q16() -> None:
+    print("Theorem C2: 0-ULP Sepia u16 SIMD formula")
 
     # TC2a: Prove `((x + 1 + (x >> 8)) >> 8) == x / 255` in exact 16-bit unsigned BitVec arithmetic
     # for ALL c in [0..=255] and ALL num in [0..=244] (covering SEPIA R=244, G=236, B=216)!
@@ -166,75 +163,6 @@ def theorem_c2_sepia_q16_and_crop_simd() -> None:
     sum32 = x32 + z3.BitVecVal(1, 32) + z3.LShR(x32, 8)
     s.add(z3.Or(simd_u16 != exact_lut, z3.UGT(sum32, z3.BitVecVal(65535, 32))))
     prove_unsat("TC2a: u16 SIMD `((x + 1 + (x >> 8)) >> 8)` is 0-ULP bit-exact vs SEPIA_LUT_{R,G,B}", s)
-
-    # TC2b: 256-bit (8-pixel BGRA8) white-margin ink detector (`b < 245 || g < 245 || r < 245`)
-    reg = z3.BitVec("bgra_8px", 256)
-
-    def byte_at(bv: z3.BitVecRef, i: int) -> z3.BitVecRef:
-        return z3.Extract(8 * i + 7, 8 * i, bv)
-
-    def px_dword(bv: z3.BitVecRef, p: int) -> z3.BitVecRef:
-        return z3.Extract(32 * p + 31, 32 * p, bv)
-
-    # Scalar 8-bit truth mask: bit p is 1 iff pixel p has B<245 or G<245 or R<245
-    scalar_bits = []
-    for p in range(8):
-        b = byte_at(reg, 4 * p + 0)
-        g = byte_at(reg, 4 * p + 1)
-        r = byte_at(reg, 4 * p + 2)
-        is_ink = z3.Or(
-            z3.ULT(b, z3.BitVecVal(245, 8)),
-            z3.ULT(g, z3.BitVecVal(245, 8)),
-            z3.ULT(r, z3.BitVecVal(245, 8)),
-        )
-        scalar_bits.append(z3.If(is_ink, z3.BitVecVal(1, 1), z3.BitVecVal(0, 1)))
-    scalar_mask8 = z3.Concat(*reversed(scalar_bits))
-
-    # AVX2 algorithm:
-    # 1. Force alpha byte of each pixel to 0xFF (`px | 0xFF00_0000`)
-    # 2. Unsigned saturating subtract `_mm256_subs_epu8(244, masked)`? Careful!
-    #    Wait: `subs_epu8(244, val)` is `max(0, 244 - val)`, which is `> 0` iff `val < 244` (WRONG by 1!).
-    #    For `val < 245` (`val <= 244`), we want `subs_epu8(245, val)`:
-    #      - if `val == 244`: `245 - 244 = 1 > 0` (INK!)
-    #      - if `val == 245`: `245 - 245 = 0` (WHITE!)
-    #      - if `val == 255` (incl. forced alpha 0xFF): `max(0, 245 - 255) = 0` (WHITE!)
-    # 3. `eq_zero = _mm256_cmpeq_epi32(diff, 0)` -> lane p is `0xFFFFFFFF` if blank, `0` if ink.
-    # 4. `blank_mask = _mm256_movemask_ps(cast_ps(eq_zero))` (8 bits), `ink_mask = (~blank_mask) & 0xFF`.
-    avx_bits = []
-    for p in range(8):
-        dw = px_dword(reg, p) | z3.BitVecVal(0xFF00_0000, 32)
-        diff_bytes = []
-        for k in range(4):
-            ch = z3.Extract(8 * k + 7, 8 * k, dw)
-            sat_sub = z3.If(
-                z3.ULT(ch, z3.BitVecVal(245, 8)),
-                z3.BitVecVal(245, 8) - ch,
-                z3.BitVecVal(0, 8),
-            )
-            diff_bytes.append(sat_sub)
-        diff_dw = z3.Concat(*reversed(diff_bytes))
-        eq_zero_msb = z3.If(diff_dw == z3.BitVecVal(0, 32), z3.BitVecVal(1, 1), z3.BitVecVal(0, 1))
-        avx_bits.append(~eq_zero_msb)
-    avx_mask8 = z3.Concat(*reversed(avx_bits))
-
-    # ARM64 NEON algorithm (`vld4_u8` deinterleaves B, G, R, A into 8-byte vectors):
-    # `min_bgr = vmin_u8(vmin_u8(B, G), R)`, `ink_bytes = vclt_u8(min_bgr, 245)` (0xFF if <245 else 0x00)
-    neon_bits = []
-    for p in range(8):
-        b = byte_at(reg, 4 * p + 0)
-        g = byte_at(reg, 4 * p + 1)
-        r = byte_at(reg, 4 * p + 2)
-        m1 = z3.If(z3.ULT(b, g), b, g)
-        m2 = z3.If(z3.ULT(m1, r), m1, r)
-        neon_bits.append(z3.If(z3.ULT(m2, z3.BitVecVal(245, 8)), z3.BitVecVal(1, 1), z3.BitVecVal(0, 1)))
-    neon_mask8 = z3.Concat(*reversed(neon_bits))
-
-    s2 = z3.Solver()
-    s2.add(z3.Or(avx_mask8 != scalar_mask8, neon_mask8 != scalar_mask8))
-    prove_unsat(
-        "TC2b: AVX2 `subs_epu8(245, px|0xFF000000)` & NEON `vmin_u8` 8-pixel ink masks are bit-exact",
-        s2,
-    )
 
 
 def theorem_c3_search_simd_casefold_and_date_swar() -> None:
@@ -560,7 +488,7 @@ def theorem_c6_scroll_model_and_bidi_swar() -> None:
 def main() -> int:
     print("=== Running Z3 Formal Verification Suite for Zinc Codebase Wave (Items 1-6) ===")
     theorem_c1_itempane_gpu_atlas_conservation()
-    theorem_c2_sepia_q16_and_crop_simd()
+    theorem_c2_sepia_q16()
     theorem_c3_search_simd_casefold_and_date_swar()
     theorem_c4_zport_citation_reconciliation()
     theorem_c5_bibtex_memchr3_utf8_safety()

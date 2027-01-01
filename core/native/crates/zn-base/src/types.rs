@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Coarse HTTP API request passed across N-API / Wasm in Phase 3.
+/// Coarse HTTP API request passed across the Wasm boundary.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiRequest {
     pub method: String,
@@ -16,7 +16,7 @@ pub struct ApiRequest {
     pub body: Option<Vec<u8>>,
 }
 
-/// Coarse HTTP API response returned across N-API / Wasm in Phase 3.
+/// Coarse HTTP API response returned across the Wasm boundary.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiResponse {
     pub status: u16,

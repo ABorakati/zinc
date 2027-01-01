@@ -978,26 +978,29 @@ mod tests {
 
     #[test]
     fn parallel_arena_scan_matches_single_threaded_on_6000_vectors() {
-        let mut arena = VectorArena::with_capacity(6000);
+        // Miri is far too slow for the full size; four chunks for each item in both.
+        let chunks = if cfg!(miri) { 120 } else { 6000 };
+        let items = chunks / 4;
+        let mut arena = VectorArena::with_capacity(chunks);
         let mut seed = 0x1234_5678_9ABC_DEF0u64;
-        for i in 0..6000usize {
+        for i in 0..chunks {
             let mut v = [0i8; EMBED_DIM];
             for slot in &mut v {
                 *slot = (next_rng(&mut seed) >> 56) as i8;
             }
             arena.push(
                 ChunkMeta {
-                    item_key: format!("ITEM{:04}", i % 1500),
-                    chunk_index: (i / 1500) as i32,
-                    attachment_key: Some(format!("ATT{:04}", i % 1500)),
-                    page_num: Some(((i / 1500) + 1) as u32),
+                    item_key: format!("ITEM{:04}", i % items),
+                    chunk_index: (i / items) as i32,
+                    attachment_key: Some(format!("ATT{:04}", i % items)),
+                    page_num: Some(((i / items) + 1) as u32),
                 },
                 &v,
             );
         }
-        assert_eq!(arena.len(), 6000);
-        assert_eq!(arena.unique_item_count(), 1500);
-        assert!(arena.approx_bytes() > 6000 * EMBED_DIM);
+        assert_eq!(arena.len(), chunks);
+        assert_eq!(arena.unique_item_count(), items);
+        assert!(arena.approx_bytes() > chunks * EMBED_DIM);
 
         let mut query = [0i8; EMBED_DIM];
         for slot in &mut query {
@@ -1189,11 +1192,14 @@ mod tests {
     #[test]
     fn proof_topk_arena_matches_exhaustive_reference_with_multichunk_and_ties() {
         let mut seed = 0xCAFE_F00D_1234_5678u64;
-        let mut arena = VectorArena::with_capacity(20_000);
-        // 5,000 items × 4 chunks = 20,000 chunks (exercises multi-threaded path & per-item dedup)
-        for idx in 0..20_000usize {
-            let item_num = idx % 5_000;
-            let chunk_index = (idx / 5_000) as i32;
+        // 5,000 items × 4 chunks = 20,000 chunks (exercises multi-threaded path & per-item dedup);
+        // fewer under Miri, which is far too slow for that.
+        let chunks = if cfg!(miri) { 120 } else { 20_000 };
+        let items = chunks / 4;
+        let mut arena = VectorArena::with_capacity(chunks);
+        for idx in 0..chunks {
+            let item_num = idx % items;
+            let chunk_index = (idx / items) as i32;
             let mut v = [0i8; EMBED_DIM];
             if idx < 12 {
                 // Force exact ties across distinct items

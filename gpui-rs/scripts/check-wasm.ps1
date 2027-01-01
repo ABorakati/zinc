@@ -43,8 +43,8 @@ $coreTargetDir = Join-Path $repoRoot "core/native/target"
 $gpuiManifest = Join-Path $gpuiRsDir "Cargo.toml"
 $gpuiTargetDir = Join-Path $gpuiRsDir "target"
 
-# Verified wasm32-unknown-unknown clean crates in core/native (17 of 20 workspace members).
-# Native-only exclusions: zn-onnx (ort-sys), zn-core-napi (N-API + ort-sys), zn-connector-host (rusqlite + NativeFs).
+# Verified wasm32-unknown-unknown clean crates in core/native.
+# Native-only exclusion: zn-connector-host (rusqlite + NativeFs).
 $coreWasmCrates = @(
     "zn-base",
     "zn-io",
@@ -202,8 +202,8 @@ if ($BuildWasm) {
 
 Write-Host ""
 Write-Host "=== Summary ===" -ForegroundColor Cyan
-Write-Host ("Verified core/native crates : {0} / 20 ({1})" -f $coreWasmCrates.Count, ($coreWasmCrates -join ", "))
-Write-Host "Excluded native-only crates : zn-onnx, zn-core-napi, zn-connector-host"
+Write-Host ("Verified core/native crates : {0} ({1})" -f $coreWasmCrates.Count, ($coreWasmCrates -join ", "))
+Write-Host "Excluded native-only crate  : zn-connector-host"
 Write-Host "gpui-rs UI workspace status : zn-gpui-web compiles cleanly to wasm32-unknown-unknown via gpui_web + gpui_wgpu"
 $results | Format-Table -AutoSize | Out-String | Write-Host
 

@@ -222,11 +222,11 @@ describe("workflows", () => {
 		expect(verusRuns).toContain("docs/spikes/verus-zn-sync/sync_state_machine.rs");
 		expect(verusRuns).toContain("docs/spikes/verus-zinc-doc-session/doc_session_state_machine.rs");
 
-		// Miri checks pure-Rust core/native crates and AVX2+FMA SIMD kernels under Tree Borrows
+		// Miri checks pure-Rust core/native crates and AVX2 SIMD kernels under Tree Borrows
 		const miriRuns = (wf.jobs.miri!.steps ?? []).map((s) => s.run ?? "").join("\n");
 		expect(miriRuns).toContain("cargo +nightly miri test");
-		expect(miriRuns).toContain("-p zn-onnx");
-		expect(miriRuns).toContain("repair_mlp::tests");
+		expect(miriRuns).toContain("-p zn-search");
+		expect(miriRuns).toContain("semantic::simd::tests");
 
 		// PR mutation testing is PR-only, fetches full history for diffing, and uses --in-diff
 		const mutantsPr = wf.jobs["mutants-pr"]!;
@@ -244,7 +244,6 @@ describe("workflows", () => {
 		const nightlyRuns = (mutantsNightly.steps ?? []).map((s) => s.run ?? "").join("\n");
 		expect(nightlyRuns).toContain("-p zn-sync");
 		expect(nightlyRuns).toContain("-p zn-connector");
-		expect(nightlyRuns).toContain("-p zn-onnx");
 		expect(nightlyRuns).toContain("-p zn-cite");
 	});
 

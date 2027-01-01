@@ -72,7 +72,7 @@ flowchart LR
 | Path | What is in it |
 | --- | --- |
 | `gpui-rs/` | The pure-Rust GPUI desktop and WebAssembly workspace (`zn-gpui-app`, `zn-gpui-web`, `zn-cli`, UI crates, `zn-services`, `zn-updater`, `zn-cite-runtime`, `zn-wasm-runtime`, `zn-ui-tests`, `zn-bench`), bundled assets (variable fonts, Lucide SVG icons), and packaging/WASM build scripts |
-| `core/native/` | Shared pure-Rust core workspace (`zn-base`, `zn-db`, `zn-search`, `zn-ops`, `zn-notes`, `zn-pdf`, `zn-pdf-annot`, `zn-cite`, `zn-io`, `zn-bbt`, `zn-zport`, `zn-sync`, `zn-connector`, `zn-mcp`, `zn-plugin-sup`, `zn-core`, `zn-connector-host`, plus N-API/WASM bindings) |
+| `core/native/` | Shared pure-Rust core workspace (`zn-base`, `zn-db`, `zn-search`, `zn-ops`, `zn-notes`, `zn-pdf`, `zn-pdf-annot`, `zn-cite`, `zn-io`, `zn-bbt`, `zn-zport`, `zn-sync`, `zn-connector`, `zn-mcp`, `zn-plugin-sup`, `zn-core`, `zn-connector-host`, plus WASM bindings) |
 | `core/` | Reference TypeScript core, database schema and migrations, earlier vendor fetcher (`fetch-zotero-vendor.ts`; the Rust `zinc-vendor` in `gpui-rs/crates/zn-bench` replaces it), MCP stdio entry point, and integration/fuzz tests |
 | `gpui-ui/` | Legacy Bun/SolidJS/GPUIX desktop frontend and historical packaging/benchmark scripts |
 | `word/` | `addin/` (C# COM add-in, .NET Framework 4.8), `sidebar/` (TypeScript sidebar and agent API), `harness/` (test harness), `build.ps1`, `install.ps1`, `uninstall.ps1` |

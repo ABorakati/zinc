@@ -109,7 +109,7 @@ jobs:
         run: cargo nextest run --manifest-path core/native/Cargo.toml --workspace --locked --target-dir core/native/target
 
       - name: Run core/native doctests
-        run: cargo test --manifest-path core/native/Cargo.toml --workspace --exclude zn-core-napi --locked --doc --target-dir core/native/target
+        run: cargo test --manifest-path core/native/Cargo.toml --workspace --locked --doc --target-dir core/native/target
 
       - name: Check core/native zn-core-wasm for wasm32-unknown-unknown
         run: cargo check --manifest-path core/native/Cargo.toml -p zn-core-wasm --target wasm32-unknown-unknown --locked --target-dir core/native/target

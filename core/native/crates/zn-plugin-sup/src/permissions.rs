@@ -1245,41 +1245,6 @@ pub fn diff_install_permissions(
     diff_install_permissions_with_seen(prev_manifest, next_manifest, None)
 }
 
-/// JSON request payload for `diff_plugin_permissions_json`.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DiffPermissionsRequest {
-    #[serde(
-        default,
-        alias = "prev_manifest",
-        alias = "previousManifest",
-        alias = "previous_manifest"
-    )]
-    pub prev_manifest: Option<PluginManifest>,
-    #[serde(alias = "next_manifest")]
-    pub next_manifest: PluginManifest,
-    #[serde(default)]
-    pub seen: Option<Vec<String>>,
-}
-
-/// Coarse JSON entry point for computing an install/upgrade permission diff.
-pub fn diff_plugin_permissions_json(req_json: &str) -> CoreResult<String> {
-    let req: DiffPermissionsRequest = serde_json::from_str(req_json)?;
-    let diff = diff_install_permissions_with_seen(
-        req.prev_manifest.as_ref(),
-        &req.next_manifest,
-        req.seen.as_deref(),
-    );
-    Ok(serde_json::to_string(&diff)?)
-}
-
-/// Coarse JSON entry point checking whether a URL is permitted by a JSON array
-/// of `permissions.net.hosts` patterns.
-pub fn check_net_host_allowed(patterns_json: &str, url: &str) -> CoreResult<bool> {
-    let patterns: Vec<String> = serde_json::from_str(patterns_json)?;
-    Ok(match_net_host(&patterns, url).is_some())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1490,14 +1455,6 @@ mod tests {
             Some(RiskTier::Medium)
         );
         assert_eq!(permission_tier("net.hosts:*"), Some(RiskTier::High));
-
-        // Coarse JSON check
-        assert!(
-            check_net_host_allowed(r#"["*.example.org"]"#, "https://sub.example.org/a").unwrap()
-        );
-        assert!(
-            !check_net_host_allowed(r#"["*.example.org"]"#, "https://evil-example.org/a").unwrap()
-        );
     }
 
     #[test]
@@ -1628,16 +1585,6 @@ mod tests {
         assert_eq!(reinstall.action, InstallAction::Reinstall);
         assert!(!reinstall.needs_approval);
         assert!(reinstall.groups.is_empty());
-
-        // Coarse JSON entry point round-trip
-        let req = serde_json::json!({
-            "prevManifest": v1,
-            "nextManifest": v2,
-        })
-        .to_string();
-        let diff_json = diff_plugin_permissions_json(&req).unwrap();
-        let parsed: ApprovalDiff = serde_json::from_str(&diff_json).unwrap();
-        assert_eq!(parsed, upgrade);
     }
 
     #[test]

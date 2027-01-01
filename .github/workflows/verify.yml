@@ -1,6 +1,6 @@
 name: Rust Verification (Miri, Verus & Mutants)
 
-# Undefined-behavior checking (Miri + Tree Borrows) on pure-Rust core/native crates and AVX2+FMA SIMD kernels,
+# Undefined-behavior checking (Miri + Tree Borrows) on pure-Rust core/native crates and AVX2 SIMD kernels,
 # unbounded Z3 SMT proofs (Verus) for zn-sync (state machine, three-way sync rules, groups, triggers and copies between libraries) and ZincDocSession, plus diff-scoped PR mutation testing
 # and nightly mutation testing on critical logic crates (`cargo-mutants`).
 on:
@@ -86,29 +86,23 @@ jobs:
           restore-keys: |
             cargo-registry-verify-${{ runner.os }}-
 
-      # Enable AVX2+FMA compile-time features first so Miri + Tree Borrows exercises repair_mlp.rs's
-      # 18 unsafe AVX2/FMA kernels and crop.rs's 256-bit AVX2 white-margin ink scanner right away.
-      - name: Run Miri on zn-onnx AVX2+FMA SIMD kernels
+      # Miri reports only the compile-time CPU features, so without AVX2 here the semantic search
+      # would take its SSE2 path and the AVX2 kernels would never run.
+      - name: Run Miri on zn-search AVX2 SIMD kernels
         env:
           MIRIFLAGS: "-Zmiri-disable-isolation -Zmiri-tree-borrows"
-          RUSTFLAGS: "-C target-feature=+avx2,+fma"
+          RUSTFLAGS: "-C target-feature=+avx2"
         run: |
           cargo +nightly miri test \
             --manifest-path core/native/Cargo.toml \
             --locked \
-            -p zn-onnx \
+            -p zn-search \
             --lib \
-            repair_mlp::tests
-          cargo +nightly miri test \
-            --manifest-path core/native/Cargo.toml \
-            --locked \
-            -p zn-onnx \
-            --lib \
-            crop::tests
+            semantic::simd::tests
 
-      # Audited pure-Rust --lib test suites (no C FFI calls under Miri; zn-onnx's optional ort tests short-circuit
-      # when vendor/document-worker is absent). zn-epub (#![forbid(unsafe_code)]) is omitted here because workspace
-      # feature unification pulls in upstream zlib-rs 0.6.8, which hits a Miri UB error in zlib-rs/src/allocate.rs:185.
+      # Audited pure-Rust --lib test suites (no C FFI calls under Miri). zn-epub (#![forbid(unsafe_code)])
+      # is omitted here because workspace feature unification pulls in upstream zlib-rs 0.6.8, which hits a Miri UB
+      # error in zlib-rs/src/allocate.rs:185.
       # Skip zn-base::schema_l10n / schema:: JSON-pack tests, which deserialize 30+ locale packs and take >20 min under Miri.
       - name: Run Miri on pure-Rust core/native crates
         env:
@@ -120,7 +114,6 @@ jobs:
           cargo +nightly miri test \
             --manifest-path core/native/Cargo.toml \
             --locked \
-            -p zn-onnx \
             -p zn-notes \
             --lib
           cargo +nightly miri test \
@@ -410,14 +403,13 @@ jobs:
           tool: cargo-mutants
           fallback: none
 
-      # Too many mutants for one night (~92k LOC across 4 crates): each run takes 1 of 32 slices.
+      # Too many mutants for one night (~98k LOC across 3 crates): each run takes 1 of 32 slices.
       - name: Run nightly cargo-mutants on critical crates
         run: |
           cargo mutants \
             --manifest-path core/native/Cargo.toml \
             -p zn-sync \
             -p zn-connector \
-            -p zn-onnx \
             -p zn-cite \
             --shard "$((10#$(date -u +%j) % 32))/32" \
             --timeout 120 \

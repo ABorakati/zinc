@@ -7,7 +7,7 @@
 //! Reads and writes Zotero/Zinc-compatible PDF annotations (`/Highlight`,
 //! `/Underline`, `/Squiggly`, `/StrikeOut`, `/Text`, `/Square`, `/Circle`,
 //! `/FreeText`, `/Ink`, `/Line`, `/Polygon`, `/PolyLine`, `/Stamp`, `/Caret`)
-//! without external C/JS runtimes, suitable for both native N-API and
+//! without external C/JS runtimes, suitable for both native and
 //! `wasm32-unknown-unknown` builds.
 
 pub mod appearance;

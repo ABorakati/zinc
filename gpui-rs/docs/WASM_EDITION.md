@@ -10,7 +10,7 @@ Offline `wasm32-unknown-unknown` verification (automated by [`gpui-rs/scripts/ch
 
 | Layer | Verified Status (`wasm32-unknown-unknown`, `--offline`) | Notes |
 | --- | --- | --- |
-| **`core/native` workspace** | **17 / 20 crates PASS** | Every pure-Rust domain crate compiles cleanly today, including `zn-core`, `zn-core-wasm`, `zn-cite` (`hayagriva 0.9.1`), `zn-pdf` (`hayro-interpret 0.8` + `hayro-syntax 0.8`), `zn-pdf-annot`, `zn-notes`, `zn-db`, `zn-sync`, `zn-search`, `zn-ops`, `zn-bbt`, `zn-io`, `zn-zport`, `zn-connector`, `zn-mcp`, `zn-plugin-sup`, `zn-base`. |
+| **`core/native` workspace** | **17 / 18 crates PASS** | Every pure-Rust domain crate compiles cleanly today, including `zn-core`, `zn-core-wasm`, `zn-cite` (`hayagriva 0.9.1`), `zn-pdf` (`hayro-interpret 0.8` + `hayro-syntax 0.8`), `zn-pdf-annot`, `zn-notes`, `zn-db`, `zn-sync`, `zn-search`, `zn-ops`, `zn-bbt`, `zn-io`, `zn-zport`, `zn-connector`, `zn-mcp`, `zn-plugin-sup`, `zn-base`. |
 | **Full PDF rasterizer (`hayro 0.8.0`)** | **PASS** | `cargo check --offline --manifest-path gpui-rs/Cargo.toml -p hayro --target wasm32-unknown-unknown` exits `0` (`vello_cpu 0.3.0`, `skrifa`, `hayro-jbig2`, `hayro-jpeg2000`, `hayro-ccitt`, `image`). Eliminates `@embedpdf/pdfium` (`pdfium.wasm`, 4.6 MB raw / 2.1 MB gzip). |
 | **`zn-core-wasm` tests & exports** | **PASS** | `cargo test --offline -p zn-core-wasm` passes all unit tests; exports `JsSqlBackend`, schema, IO importers/exporters, BBT, references/identifiers/venue/dates, `hayro` PDF & HTML extraction, `zn-pdf-annot`, `zn-notes` HTML↔GFM Markdown, `zn-cite` Hayagriva CSL, migrations, FTS5 search, and coarse `/api/*` dispatch. |
 | **`gpui-rs` workspace (`gpui-unofficial 1.30.2` + `gpui_web` + `gpui_wgpu`)** | **PASS (`zn-ui-theme` + `zn-gpui-web`)** | Migrated all 15 `gpui-rs` crates from desktop-only `gpui 0.2.2` to `gpui-unofficial 1.30.2` + `gpui_platform` + single-threaded `gpui_web` (`default-features = false`, zero `wasm_thread`/`SharedArrayBuffer`/COOP+COEP required, builds on stable Rust). `zn-gpui-web` compiles cleanly to `wasm32-unknown-unknown` and renders the Quiet Paper 3-pane UI + live `zn-cite` Hayagriva CSL + `zn-notes` + pure-Rust `hayro 0.8` PDF Reader directly on `<canvas>` via WebGPU/WebGL2 (`gpui-rs/scripts/build-wasm-app.ps1`). Remaining desktop UI crates (`zn-ui-chrome`, `zn-ui-list`, `zn-ui-itempane`, `zn-ui-reader`, `zn-ui-settings`, `zn-gpui-app`) will plug directly into `zn-gpui-web` once the 4 native `AppState`/`FsBackend` seams below are abstracted. |
@@ -41,11 +41,9 @@ cargo check --offline --manifest-path core/native/Cargo.toml -p <crate> --target
 | 13 | `zn-pdf-annot` | **PASS** | `zn-base`, `flate2` (`#![forbid(unsafe_code)]`) | Pure-Rust PDF annotation reader & incremental-update writer (highlight, underline, strike, note, square, freetext, ink). |
 | 14 | `zn-plugin-sup` | **PASS** | `zn-base` | Plugin permission risk evaluator & NDJSON JSON-RPC framer. |
 | 15 | `zn-notes` | **PASS** | `zn-base` (`#![forbid(unsafe_code)]`) | Pure-Rust Note HTML ↔ GFM Markdown converter, XSS sanitizer, single-pass plain-text/title extractor (replaces `turndown`, `marked`, `linkedom`). |
-| 16 | `zn-core` | **PASS** | Re-exports all 15 crates above + coarse `http::route_core_api` | Single portable Rust facade shared by desktop N-API, desktop GPUI, and browser WASM. |
+| 16 | `zn-core` | **PASS** | Re-exports all 15 crates above + coarse `http::route_core_api` | Single portable Rust facade shared by desktop GPUI and browser WASM. |
 | 17 | `zn-core-wasm` | **PASS** | `zn-core`, `wasm-bindgen 0.2`, `serde_json` | `cdylib` + `rlib` WASM bridge with `JsSqlBackend` (`globalThis.js_sql_*`) and coarse JSON/byte exports. |
-| 18 | `zn-onnx` | **FAIL (native-only)** | `ort 2.0.0-rc.15` (`ort-sys`) | Error: `ort-sys@2.0.0-rc.15: no prebuilt binaries available for target wasm32-unknown-unknown`. Desktop ML layout acceleration only (browser uses geometric text-layer fallback or optional WebGPU ONNX in JS). |
-| 19 | `zn-core-napi` | **FAIL (native-only)** | `napi 3.12`, `zn-onnx` | Node/Bun native `.node` addon; not used in browsers. |
-| 20 | `zn-connector-host` | **FAIL (native-only)** | `zn-core` (`RusqliteBackend`, `NativeFs`) | Standalone OS native-messaging executable (`zinc-host.exe`) talking Chrome stdio. |
+| 18 | `zn-connector-host` | **FAIL (native-only)** | `zn-core` (`RusqliteBackend`, `NativeFs`) | Standalone OS native-messaging executable (`zinc-host.exe`) talking Chrome stdio. |
 
 ---
 

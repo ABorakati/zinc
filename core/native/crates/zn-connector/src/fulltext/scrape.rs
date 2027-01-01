@@ -1668,13 +1668,6 @@ pub fn extract_pdf_candidates(html: &str, base_url: &str) -> ScrapeResult {
     state.into_result()
 }
 
-/// Coarse JSON helper wrapping [`extract_pdf_candidates`] for N-API / Wasm boundaries.
-pub fn extract_pdf_candidates_json(html: &str, base_url: &str) -> String {
-    serde_json::to_string(&extract_pdf_candidates(html, base_url)).unwrap_or_else(|_| {
-        r#"{"candidates":[],"rejected":[],"fulltext_html_urls":[],"meta":{}}"#.to_owned()
-    })
-}
-
 // ============================================================================
 // Fast PDF Magic-Byte & HTML Paywall / Login / Challenge Sniffer
 // ============================================================================
@@ -2179,13 +2172,6 @@ pub fn sniff_pdf_or_html(bytes: &[u8], content_type: Option<&str>) -> SniffResul
     }
 }
 
-/// Coarse JSON helper wrapping [`sniff_pdf_or_html`] for N-API / Wasm boundaries.
-pub fn sniff_response_json(bytes: &[u8], content_type: Option<&str>) -> String {
-    serde_json::to_string(&sniff_pdf_or_html(bytes, content_type)).unwrap_or_else(|_| {
-        r#"{"kind":"other","is_pdf":false,"is_html":false,"signals":[]}"#.to_owned()
-    })
-}
-
 // ============================================================================
 // Unit Tests
 // ============================================================================
@@ -2541,25 +2527,6 @@ mod tests {
         assert_eq!(oa_res.kind, SniffKind::Html);
         assert_eq!(oa_res.gate, None);
         assert!(oa_res.is_html);
-    }
-
-    #[test]
-    fn json_helpers_roundtrip_cleanly() {
-        let html = r#"<meta name="citation_pdf_url" content="/paper.pdf"><meta name="DC.identifier" content="10.1000/test">"#;
-        let cand_json = extract_pdf_candidates_json(html, "https://example.org/art/1");
-        let parsed: ScrapeResult = serde_json::from_str(&cand_json).unwrap();
-        assert_eq!(parsed.candidates.len(), 1);
-        assert_eq!(parsed.candidates[0].url, "https://example.org/paper.pdf");
-        assert_eq!(parsed.doi.as_deref(), Some("10.1000/test"));
-
-        let sniff_json = sniff_response_json(b"%PDF-1.5\n...", Some("application/pdf"));
-        let sniffed: SniffResult = serde_json::from_str(&sniff_json).unwrap();
-        assert_eq!(sniffed.kind, SniffKind::Pdf);
-        assert_eq!(sniffed.pdf_version.as_deref(), Some("1.5"));
-
-        let empty_json = sniff_response_json(b"", None);
-        let empty: SniffResult = serde_json::from_str(&empty_json).unwrap();
-        assert_eq!(empty.kind, SniffKind::Empty);
     }
 
     #[test]

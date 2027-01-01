@@ -13,7 +13,7 @@ Detailed Rust workspace rules live in [`.agents/rules/rust-policy.md`](.agents/r
   - `crates/zn-cli` — `zinc`, the command line. It builds its commands from the MCP tool list at run time: never add a tool name to it.
   - `crates/zn-starter`, `zn-gpui-dll` — Windows packages only: the tiny `zinc-gpui.exe` that shows a window while Windows checks Zinc, and Zinc itself as `zinc_app.dll`, which it loads. `cargo run -p zn-gpui-app` stays one program; both run `zn_gpui_app::desktop::run`.
   - `crates/zn-ui-tests`, `zn-bench` — Headless E2E tests, Word/connector tests, pure-Rust property fuzz suite (`fuzz_rust`), and `--release` benchmarks.
-- `core/native/` — Shared 21-crate pure-Rust core (`zn-base`, `zn-db`, `zn-search`, `zn-ops`, `zn-pdf` on `hayro 0.10`, `zn-pdf-annot`, `zn-ocr`, `zn-cite`, `zn-notes`, `zn-io`, `zn-bbt`, `zn-zport`, `zn-sync`, `zn-connector`, `zn-mcp`, `zn-plugin-sup`, `zn-onnx`, `zn-core`, `zn-core-napi`, `zn-core-wasm`, `zn-connector-host`).
+- `core/native/` — Shared 23-crate pure-Rust core (`zn-base`, `zn-db`, `zn-search`, `zn-ops`, `zn-pdf` on `hayro 0.10`, `zn-pdf-annot`, `zn-ocr`, `zn-cite`, `zn-notes`, `zn-io`, `zn-bbt`, `zn-zport`, `zn-sync`, `zn-connector`, `zn-mcp`, `zn-plugin-sup`, `zn-epub`, `zn-richtext`, `zn-speech`, `zn-core`, `zn-core-wasm`, `zn-connector-host`, `zn-core-workspace-hack`).
 - `word/` — Microsoft Word COM add-in (`word/addin`, `word/sidebar`, `word/harness`) and Office.js task-pane add-in (`word/officejs`).
 - `connector-host/` — Windows native-messaging host registration scripts (`install.ps1`, `uninstall.ps1`) for the pure-Rust `zn-connector-host` binary.
 - `website/` & `docs/` — Astro documentation site (GitHub Pages at `https://aborakati.github.io/zinc/`) and user/developer guides.

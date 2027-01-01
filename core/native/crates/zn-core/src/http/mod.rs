@@ -1,4 +1,4 @@
-//! Coarse HTTP request/response router (`ApiRequest -> ApiResponse`) shared by `zn-core-napi` and `zn-core-wasm`.
+//! Coarse HTTP request/response router (`ApiRequest -> ApiResponse`) used by `zn-core-wasm`.
 //! Keeps `/api/translate/*` and `/api/cite/*` in JS/Bun for upstream Zotero translators and `citeproc-js`.
 
 use serde_json::Value;
