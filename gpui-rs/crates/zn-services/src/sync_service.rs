@@ -984,14 +984,15 @@ pub fn run_full_zotero_sync_with_progress(
     })
 }
 
-fn max_conflict_id(db: &dyn SqlBackend) -> i64 {
+/// The number of the newest conflict that a sync recorded, 0 for none.
+pub fn max_conflict_id(db: &dyn SqlBackend) -> i64 {
     db.query_rows("SELECT COALESCE(MAX(id), 0) AS max_id FROM sync_conflicts", &[])
         .ok()
         .and_then(|rows| rows.first().and_then(|r| r.get_i64("max_id")))
         .unwrap_or(0)
 }
 
-fn load_sync_conflicts_since(db: &dyn SqlBackend, after_id: i64, library: i64) -> Vec<SyncConflict> {
+pub fn load_sync_conflicts_since(db: &dyn SqlBackend, after_id: i64, library: i64) -> Vec<SyncConflict> {
     let Ok(rows) = db.query_rows(
         "SELECT id, type, key, local, remote, resolved, at FROM sync_conflicts WHERE id > ? ORDER BY id ASC",
         &[SqlValue::Integer(after_id)],
@@ -1550,6 +1551,7 @@ fn merge_staged_into_target(
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use native_impl::{
+    load_sync_conflicts_since, max_conflict_id,
     import_zotero_sqlite, run_full_zotero_sync, run_full_zotero_sync_with_http,
     run_full_zotero_sync_with_progress, sync_library_once,
 };

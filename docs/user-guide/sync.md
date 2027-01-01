@@ -122,6 +122,7 @@ You start the first sync of a library yourself, with **Sync now**. After that, w
 - a few seconds after it starts;
 - when you come back to Zinc from another program, unless it synced less than a minute ago;
 - about 10 seconds after your last change, if **Send changes to zotero.org** is on;
+- when you quit before a change was sent: the window closes at once, and Zinc ends after the sync, at the latest after 10 seconds. A conflict found then is shown at the next start;
 - a few seconds after something changed on zotero.org, for example from another computer;
 - every 5 minutes.
 

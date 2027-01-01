@@ -25,6 +25,8 @@ pub mod foreground_app;
 pub mod global_hotkey;
 pub mod layout_editor;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod last_sync;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod linux_desktop;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod mcp_cite;

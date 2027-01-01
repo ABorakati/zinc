@@ -107,7 +107,7 @@ pub use sync_service::{
     sync_library_once,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use sync_service::run_full_zotero_sync_with_progress;
+pub use sync_service::{load_sync_conflicts_since, max_conflict_id, run_full_zotero_sync_with_progress};
 #[cfg(not(target_arch = "wasm32"))]
 pub use zn_sync::websync::client::SyncStep;
 pub use watched_folder::{

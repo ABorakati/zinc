@@ -257,6 +257,11 @@ pub struct WebSyncTracker {
     schedule: automatic::Schedule,
     #[cfg(not(target_arch = "wasm32"))]
     live: Option<automatic::Live>,
+    /// The conflicts of the sync before the last quit were looked for.
+    #[cfg(not(target_arch = "wasm32"))]
+    looked_for_conflicts: bool,
+    /// The number of the newest conflict when this sync started.
+    newest_conflict_before: i64,
     /// Replaces the network (tests only).
     #[doc(hidden)]
     pub http_hook: Option<WebSyncHttpHook>,
@@ -1047,6 +1052,7 @@ mod native {
             self.web_sync.generation += 1;
             let generation = self.web_sync.generation;
             self.web_sync.running = true;
+            self.web_sync.newest_conflict_before = zn_services::max_conflict_id(&*self.db);
             self.web_sync.progress = Some(WebSyncProgress::new(WebSyncPhase::Starting, 0));
             self.web_sync.sync_db_path = Some(db_path.clone());
             self.web_sync.library_was_empty = self

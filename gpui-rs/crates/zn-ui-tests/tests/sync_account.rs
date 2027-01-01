@@ -842,6 +842,146 @@ fn first_sync_shows_its_progress_and_the_items_before_the_files(cx: &mut TestApp
     assert!(cx.debug_bounds("status-sync-pill").is_none(), "the status bar still shows the sync");
 }
 
+/// A change made just before quitting is sent before Zinc ends. Without one, or without a network, quitting does not wait.
+#[gpui::test]
+fn the_last_changes_are_sent_before_zinc_quits(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::seeded("sync-quit").expect("fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let zotero = Arc::new(CalmZotero::default());
+    let state = linked_library(cx, &fixture, &zotero);
+    sync_now(cx, &state);
+    pass(cx, &state, 10);
+    zotero.sent();
+    let quits = |cx: &mut TestAppContext, tried: &mut i64| {
+        let waits = state.update(cx, |st, cx| st.should_sync_before_quit() && st.sync_before_quit(tried, cx));
+        wait_for_sync(cx, &state, "the end of the sync", |st| !st.web_sync.is_running());
+        !waits
+    };
+    assert!(quits(cx, &mut 0), "nothing to send");
+
+    retitle(cx, &state, "Last words");
+    for automatically in [false, true] {
+        state.update(cx, |st, cx| {
+            st.set_zotero_sync_automatically(automatically, cx);
+            assert_eq!(st.should_sync_before_quit(), automatically);
+        });
+    }
+    let mut tried = 0;
+    assert!(!quits(cx, &mut tried));
+    assert!(zotero.sent().contains("Last words"));
+    assert!(quits(cx, &mut tried), "everything is sent");
+
+    zotero.offline.store(true, Ordering::SeqCst);
+    retitle(cx, &state, "No network");
+    assert!(!quits(cx, &mut 0));
+    assert!(quits(cx, &mut 0), "it does not try again after a failure");
+    zotero.offline.store(false, Ordering::SeqCst);
+    sync_now(cx, &state);
+    assert!(zotero.sent().contains("No network"), "the change is not lost");
+}
+
+/// Quit closes the window first and sends the change afterwards. Opening Zinc again meanwhile keeps it open.
+#[gpui::test]
+fn the_window_closes_before_the_last_changes_are_sent(cx: &mut TestAppContext) {
+    use zn_gpui_app::last_sync::{LastSync, is_waiting, quit};
+
+    let fixture = TempLibraryFixture::seeded("sync-quit-window").expect("fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let zotero = Arc::new(CalmZotero::default());
+    let state = linked_library(cx, &fixture, &zotero);
+    sync_now(cx, &state);
+    zotero.sent();
+    retitle(cx, &state, "Last words");
+    cx.update(|cx| {
+        cx.set_global(state.read(cx).build_theme_tokens());
+        cx.set_global(LastSync::new(state.clone(), Arc::default()));
+    });
+    for opened_again in [true, false] {
+        let shown = state.clone();
+        cx.add_window(move |_, cx| ZincApp::new(shown, cx));
+        cx.run_until_parked();
+        cx.update(quit);
+        assert!(cx.windows().is_empty() && cx.read(is_waiting));
+        assert_eq!(zotero.sent(), "", "the window closes first");
+        if opened_again {
+            let shown = state.clone();
+            let window = cx.add_window(move |_, cx| ZincApp::new(shown, cx));
+            cx.executor().advance_clock(Duration::from_millis(100));
+            cx.run_until_parked();
+            assert!(!cx.read(is_waiting) && cx.windows().len() == 1);
+            window.update(cx, |_, window, _| window.remove_window()).unwrap();
+        }
+    }
+    wait_for_sync(cx, &state, "the last change", |_| zotero.sent.lock().unwrap().concat().contains("Last words"));
+}
+
+/// The window shows a conflict itself when the person opens Zinc again during the sync before quitting.
+#[gpui::test]
+fn a_conflict_is_not_shown_again_when_zinc_stays_open(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::seeded("sync-quit-stays").expect("fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let state = linked_library(cx, &fixture, &Arc::default());
+    sync_now(cx, &state);
+    retitle(cx, &state, "Mine");
+    state.update(cx, |st, cx| {
+        assert!(st.sync_before_quit(&mut 0, cx));
+        let noted = st.show_conflicts_at_next_start();
+        st.stays_after_all(noted);
+    });
+    wait_for_sync(cx, &state, "the end of the sync", |st| !st.web_sync.is_running());
+    state.update(cx, |st, _| {
+        let sql = "INSERT INTO sync_conflicts(type, key, local, remote, resolved)
+                   SELECT 'item', min(key), '{\"title\": \"Mine\"}', '{\"title\": \"Theirs\"}', 'remote' FROM items";
+        st.db().execute(sql, &[]).unwrap();
+        st.toasts.clear();
+    });
+    pass(cx, &state, 5);
+    assert!(cx.read(|cx| state.read(cx).sync_conflicts.is_empty()));
+}
+
+/// A conflict in the sync before quitting is shown after the next start: nobody was there to see it.
+#[gpui::test]
+fn a_conflict_found_while_quitting_is_shown_at_the_next_start(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::seeded("sync-quit-conflict").expect("fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let (zotero, store) = (Arc::new(CalmZotero::default()), Arc::default());
+    // As a sync records a conflict.
+    let conflict = |state: &Entity<AppState>, cx: &mut TestAppContext, theirs: &str| {
+        let sql = format!(
+            r#"INSERT INTO sync_conflicts(type, key, local, remote, resolved)
+               SELECT 'item', min(key), '{{"title": "Mine"}}', '{{"title": "{theirs}"}}', 'remote' FROM items
+               WHERE item_type = 'journalArticle'"#
+        );
+        state.update(cx, |st, _| st.db().execute(&sql, &[]).unwrap());
+    };
+    let state = linked_library_with(cx, &fixture, &zotero, &store);
+    sync_now(cx, &state);
+    conflict(&state, cx, "Seen before");
+    pass(cx, &state, 10);
+    retitle(cx, &state, "Mine");
+    assert!(state.update(cx, |st, cx| st.sync_before_quit(&mut 0, cx)));
+    conflict(&state, cx, "Theirs");
+    state.update(cx, |st, _| st.show_conflicts_at_next_start());
+    wait_for_sync(cx, &state, "the end of the sync", |st| !st.web_sync.is_running());
+    drop(state);
+
+    for starts in 0..2 {
+        let state = open_state(cx, &fixture, &store, &KeysServer::start(Vec::new()));
+        state.update(cx, |st, cx| {
+            st.web_sync.http_hook = Some(zotero.clone());
+            st.poll_automatic_sync(cx);
+            let shown: Vec<_> = st.sync_conflicts.iter().map(|c| c.diff_summary.clone()).collect();
+            let says = st.toasts.iter().any(|t| format!("{:?}", t.description).contains("1 conflict needs your review"));
+            if starts == 0 {
+                assert!(shown.len() == 1 && shown[0].contains("Theirs"), "{shown:?}");
+                assert!(says);
+            } else {
+                assert!(shown.is_empty() && !says, "shown once");
+            }
+        });
+    }
+}
+
 /// The status bar shows how much of the current step is done, and a click on it opens the details.
 #[gpui::test]
 fn the_status_bar_shows_the_percentage_and_opens_the_details(cx: &mut TestAppContext) {
