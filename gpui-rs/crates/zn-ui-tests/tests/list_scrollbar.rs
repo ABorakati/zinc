@@ -530,6 +530,44 @@ fn a_copy_far_down_is_selected_and_in_sight(cx: &mut TestAppContext) {
     assert!(in_sight(&r, &copy));
 }
 
+/// Whatever kind of search is on, its results lose a deleted paper and get it back with undo, at the same place.
+#[gpui::test]
+fn delete_and_undo_work_in_each_kind_of_search(cx: &mut TestAppContext) {
+    use zn_ui_state::QuickSearchMode;
+    let mut r = app_rig(300, cx);
+    let results = |r: &Rig| -> Vec<String> {
+        r.cx.read(|cx| {
+            let st = r.state.read(cx);
+            if st.fulltext_results_shown() {
+                st.fulltext_hits.iter().map(|hit| hit.key.clone()).collect()
+            } else if st.is_semantic_results_mode() {
+                st.hybrid_search_hits.iter().map(|hit| hit.key.clone()).collect()
+            } else {
+                st.items.iter().map(|item| item.key.clone()).collect()
+            }
+        })
+    };
+    for mode in QuickSearchMode::ALL {
+        r.state.update(r.cx, |st, cx| {
+            st.set_qmode(*mode, cx);
+            st.set_filter_query("calibration".into(), cx);
+        });
+        calm(&mut r);
+        let before = results(&r);
+        assert!((10..200).contains(&before.len()), "{mode:?}: {}", before.len());
+        let gone = before[before.len() / 2].clone();
+        r.state.update(r.cx, |st, cx| st.set_items_deleted(std::slice::from_ref(&gone), true, cx));
+        calm(&mut r);
+        let rest: Vec<String> = before.iter().filter(|key| **key != gone).cloned().collect();
+        assert_eq!(results(&r), rest, "{mode:?}: deleted");
+        r.state.update(r.cx, |st, cx| {
+            st.undo(cx);
+        });
+        calm(&mut r);
+        assert_eq!(results(&r), before, "{mode:?}: undone");
+    }
+}
+
 #[gpui::test]
 fn the_selected_paper_is_in_sight_in_the_other_view(cx: &mut TestAppContext) {
     use zn_ui_state::ViewMode;

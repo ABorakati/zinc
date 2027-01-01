@@ -5580,6 +5580,11 @@ impl AppState {
                 } else {
                     self.reload_after_write(cx);
                 }
+                // Its results are not read with the list.
+                if self.is_semantic_results_mode() {
+                    let query = self.filter_query.clone();
+                    self.run_hybrid_semantic_search(&query, cx);
+                }
                 self.toast(message, detail, ToastKind::Info, cx);
                 true
             }
