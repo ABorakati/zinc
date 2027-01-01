@@ -145,7 +145,7 @@ Right-click an item (or a selection) for the menu — nested entries such as **A
 - **Mark as Read** and **Mark as Unread**;
 - **Show in collection…**, **Add to collection** (prepends up to 5 **Recently Used** collections with full folder paths), **Relate Items** / **Unrelate Items** (with two or more items selected), **Copy DOI**, **Copy Link** (see [Links to papers](#links-to-papers));
 - **Show in My Publications** or **Remove from My Publications**;
-- entries for adding notes and attachments, **Duplicate Item**, **Merge Items…** (with two or more items selected), **Copy Bibliography**, **Copy Citation**, **Retrieve Metadata for PDF**, **Create Parent Item…**, **Rename File from Parent Metadata** and **Edit Title…** (for a file that lies directly in a collection) where they apply;
+- entries for adding notes and attachments, **Duplicate Item**, [**Copy to…**](#copy-items-to-another-library), **Merge Items…** (with two or more items selected), **Copy Bibliography**, **Copy Citation**, **Retrieve Metadata for PDF**, **Create Parent Item…**, **Rename File from Parent Metadata** and **Edit Title…** (for a file that lies directly in a collection) where they apply;
 - **Move to Trash**.
 
 ### Links to papers
@@ -253,6 +253,19 @@ Groups where you cannot edit are read-only. Edit actions are hidden or disabled,
 The **Duplicate Items** merge works inside one library; items are never merged across libraries. Whole-library export and the MCP server accept a library choice too.
 
 **Upgrading.** The first time the app (or the MCP server) opens an existing library after this change, the library file is upgraded. The change only adds: a Libraries table and a library column on items and collections, with your current data marked as My Library. Before it runs, a backup is written next to your library as `library.backup-v3-to-v4-<date>.sqlite`.
+
+### Copy items to another library
+
+Drag items from the list onto a group or onto **My Library** in the sidebar. Zinc copies them there, and the originals stay where they are. To put them into a collection of the other library, right-click them, choose **Copy to…** and pick the collection.
+
+- **What is copied:** the item with its tags, files, links and annotations. Each copy has its own file, so a later change in one library does not appear in the other. A file or note that belongs to an item is copied only together with the item.
+- **Notes** and [AI notes](mcp.md#ai-notes) are left out, because everyone in a group can read them. When an item has some, **Copy to…** has a box to include them. Pictures in notes are not copied.
+- **Copying an item again** makes no second copy. Zinc finds the one that is there, also when Zotero made it, puts it into the collection that you picked, and asks what to do with it:
+  - **Merge** adds the files, links, notes, annotations and tags that the copy does not have, and fills in empty fields. Where a field, note or file differs, Zinc shows both sides, and you choose which one to keep. You can also keep both files or notes. An annotation with another comment or color stays as it is in the copy. **Show** opens one side in its library, and a bar at the bottom brings you back to your choices with **Back to Merge**.
+  - **Overwrite** makes the copy like the original. Its other files and notes go to the Trash. Without the box for notes or AI notes, those stay as they are. Annotations that only the copy has on a PDF that is the same on both sides stay too.
+- **Groups:** you can copy into groups that you may edit. From a read-only group, you can copy an item into My Library and change it there. If a group does not allow files, the item is copied without them.
+
+The browser edition cannot copy between libraries.
 
 ### My Publications
 

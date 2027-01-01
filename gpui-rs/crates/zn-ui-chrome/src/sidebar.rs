@@ -7,7 +7,7 @@ use std::rc::Rc;
 #[cfg(not(target_arch = "wasm32"))]
 use gpui::ExternalPaths;
 use gpui::{
-    App, AppContext, ClickEvent, ClickTiming, Context, Div, Entity, FocusHandle, Focusable, FontWeight,
+    App, AppContext, ClickEvent, ClickTiming, Context, CursorStyle, Div, Entity, FocusHandle, Focusable, FontWeight,
     Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, Role, ScrollHandle,
     SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, point, px, relative,
@@ -16,7 +16,7 @@ use zn_ui_state::backend::zinc_link::copy_view_link_entry;
 use zn_ui_state::{
     build_collection_rows, palette_hex, ActiveDialog, AppState, Collection,
     CollectionGroupKey, CollectionHeaderRow, CollectionItemRow, CollectionListRow,
-    CollectionSortKey, CollectionStyleStore, DragCollectionPayload, DragItemsPayload,
+    CollectionSortKey, CollectionStyleStore, CopyOptions, CopyTarget, DragCollectionPayload, DragItemsPayload,
     DragSidebarSectionPayload, Library, LibraryView, MenuAction, PopupMenuItem, SavedSearchInfo,
     SidebarSection, TagColor, TagCount,
 };
@@ -196,6 +196,23 @@ impl Render for DragCollectionGhost {
                     .child(auto_bidi(&self.name)),
             )
     }
+}
+
+/// Lets items be dropped on a library, which copies them into it. The pointer shows a plus.
+fn copies_items(row: Stateful<Div>, library_id: i64, theme: &ThemeTokens, cx: &mut Context<SidebarView>) -> Stateful<Div> {
+    let (background, border) = (theme.primary_tint, theme.primary_line);
+    row.drag_over::<DragItemsPayload>(move |style, _, _, _| style.bg(background).border_color(border))
+        .on_drag_move::<DragItemsPayload>(|ev, window, cx| {
+            if ev.bounds.contains(&ev.event.position) {
+                cx.set_active_drag_cursor_style(CursorStyle::DragCopy, window);
+            }
+        })
+        .on_drop::<DragItemsPayload>(cx.listener(move |this, payload: &DragItemsPayload, _, cx| {
+            let target = CopyTarget { library_id, collection: None };
+            this.state.update(cx, |st, cx| {
+                st.copy_items_to_library(payload.keys.clone(), target, CopyOptions::default(), cx);
+            });
+        }))
 }
 
 impl SidebarView {
@@ -946,6 +963,12 @@ impl SidebarView {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_move(cx.listener(Self::on_split_move))
+            // The plus of `copies_items` goes away when the pointer leaves the library.
+            .on_drag_move::<DragItemsPayload>(|_, window, cx| {
+                if cx.active_drag_cursor_style() == Some(CursorStyle::DragCopy) {
+                    cx.set_active_drag_cursor_style(CursorStyle::PointingHand, window);
+                }
+            })
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_split_end))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_split_end));
 
@@ -1248,6 +1271,8 @@ impl SidebarView {
             with_alpha(theme.foreground, 0.9)
         };
 
+        let takes_copies = target_view == LibraryView::MyLibrary && self.state.read(cx).can_copy_to(1);
+
         let mut row = div()
             .id(id)
             .debug_selector(move || id.into())
@@ -1333,6 +1358,10 @@ impl SidebarView {
 
         if let Some(n) = count {
             row = row.child(count_badge(n, theme));
+        }
+
+        if takes_copies {
+            row = copies_items(row, 1, theme, cx);
         }
 
         if is_trash {
@@ -2425,6 +2454,9 @@ impl SidebarView {
                             .child(auto_bidi(&lib.name)),
                     );
 
+                if self.state.read(cx).can_copy_to(lib_id) {
+                    row = copies_items(row, lib_id, theme, cx);
+                }
                 if !lib.editable {
                     row = row.child(icon("lock", 12., theme.muted_foreground));
                 }

@@ -5343,6 +5343,56 @@
     "itempane.section.ai_notes": "ملاحظات الذكاء الاصطناعي",
     "itempane.no_ai_notes": "لا توجد ملاحظات للذكاء الاصطناعي",
     "settings.row.integrations.agent_files_section.label": "إظهار ملاحظات الذكاء الاصطناعي في قسم خاص بها",
-    "settings.row.integrations.agent_files_section.desc": "تعرض لوحة العنصر الملفات التي يحتفظ فيها المساعدون بملاحظاتهم ضمن «ملاحظات الذكاء الاصطناعي». عند إيقاف هذا الخيار، تظهر ملفات مثل AGENTS.md وAGENTS-<name>.md مع المرفقات الأخرى."
+    "settings.row.integrations.agent_files_section.desc": "تعرض لوحة العنصر الملفات التي يحتفظ فيها المساعدون بملاحظاتهم ضمن «ملاحظات الذكاء الاصطناعي». عند إيقاف هذا الخيار، تظهر ملفات مثل AGENTS.md وAGENTS-<name>.md مع المرفقات الأخرى.",
+    "item_menu.copy_to": "نسخ إلى…",
+    "copy_to.title": "نسخ إلى مكتبة أخرى",
+    "copy_to.desc": "يبقى الأصل في مكانه. تُنسخ أيضًا الملفات والروابط والتعليقات التوضيحية والوسوم.",
+    "copy_to.include_notes": "تضمين الملاحظات",
+    "copy_to.include_ai_notes": "تضمين ملاحظات الذكاء الاصطناعي",
+    "copy_to.done": {"zero": "لم يُنسخ أي عنصر إلى «{library}» ({count})", "one": "تم نسخ عنصر واحد ({count}) إلى «{library}»", "two": "تم نسخ عنصرين ({count}) إلى «{library}»", "few": "تم نسخ {count} عناصر إلى «{library}»", "many": "تم نسخ {count} عنصرًا إلى «{library}»", "other": "تم نسخ {count} عنصر إلى «{library}»"},
+    "copy_to.all_there": "موجود بالفعل في «{library}»",
+    "copy_to.nothing": "لم يُنسخ أي شيء",
+    "copy_to.failed": "تعذّر نسخ كل شيء إلى «{library}»",
+    "copy_to.notes_left_out": "ملاحظات لم تُنسخ: {count}",
+    "copy_to.parts_left_out": "لا يُنسخ الملف أو الملاحظة إلا مع العنصر التابع له. لم يُنسخ: {count}",
+    "copy_to.ai_notes_left_out": "ملاحظات الذكاء الاصطناعي التي لم تُنسخ: {count}",
+    "copy_to.files_not_allowed": "ملفات لم تُنسخ لأن المجموعة لا تسمح بها: {count}",
+    "copy_to.files_missing": "ملفات لم تُنسخ لأنها غير موجودة على هذا الكمبيوتر: {count}",
+    "copy_to.notes_hint": "يمكن لخيار «نسخ إلى…» في قائمة النقر بزر الفأرة الأيمن تضمينها.",
+    "copy_to.exists_title": {
+      "zero": "{count} عنصر موجود بالفعل في «{library}»",
+      "one": "عنصر واحد ({count}) موجود بالفعل في «{library}»",
+      "two": "عنصران ({count}) موجودان بالفعل في «{library}»",
+      "few": "{count} عناصر موجودة بالفعل في «{library}»",
+      "many": "{count} عنصرًا موجودًا بالفعل في «{library}»",
+      "other": "{count} عنصر موجود بالفعل في «{library}»"
+    },
+    "copy_to.exists_desc": "الدمج يضيف ما ينقص هناك، وتختار أنت ما يُحتفظ به عند الاختلاف. الاستبدال يجعل النسخة مثل الأصل، وتُنقل ملفاتها وملاحظاتها الأخرى إلى سلة المهملات.",
+    "copy_to.merge": "دمج",
+    "copy_to.overwrite": "استبدال",
+    "copy_to.choose_title": "اختر ما تريد الاحتفاظ به",
+    "copy_to.choose_desc": "هذه ليست متطابقة في النسخة والأصل.",
+    "copy_to.note": "ملاحظة",
+    "copy_to.keep_both": "الاحتفاظ بكليهما",
+    "copy_to.updated": {
+      "zero": "تم تحديث {count} عنصر في «{library}»",
+      "one": "تم تحديث عنصر واحد ({count}) في «{library}»",
+      "two": "تم تحديث عنصرين ({count}) في «{library}»",
+      "few": "تم تحديث {count} عناصر في «{library}»",
+      "many": "تم تحديث {count} عنصرًا في «{library}»",
+      "other": "تم تحديث {count} عنصر في «{library}»"
+    },
+    "copy_to.no_change": "لم يتغيّر شيء في «{library}»",
+    "copy_to.changed_meanwhile": "تغيّر شيء في هذه الأثناء. لم يُدمج أي شيء بعد: راجع القائمة مرة أخرى.",
+    "copy_to.show": "عرض",
+    "copy_to.waiting": {
+      "zero": "{count} اختلاف بانتظار قرارك",
+      "one": "اختلاف واحد ({count}) بانتظار قرارك",
+      "two": "اختلافان ({count}) بانتظار قرارك",
+      "few": "{count} اختلافات بانتظار قرارك",
+      "many": "{count} اختلافًا بانتظار قرارك",
+      "other": "{count} اختلاف بانتظار قرارك"
+    },
+    "copy_to.back_to_merge": "العودة إلى الدمج"
   }
 }

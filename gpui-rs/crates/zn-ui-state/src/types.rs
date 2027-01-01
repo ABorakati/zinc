@@ -998,6 +998,8 @@ pub enum MenuAction {
     FindReferenceUpdates(Vec<String>),
     /// "Duplicate Item": copy these top-level items (fields, creators, tags, collections; no children).
     DuplicateItems(Vec<String>),
+    /// "Copy to…": ask for the library or collection.
+    CopyItemsTo(Vec<String>),
     /// "Create Parent Item…": ask for an identifier or an item type, then move the attachment or note under the new item.
     OpenCreateParentDialog(String),
     PinCitekey(String),

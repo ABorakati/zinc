@@ -55,6 +55,8 @@ pub struct ExtraState {
     pub pending_reader_annotation: Option<(String, String)>,
     /// The file or note of a `zinc://` link, shown once its paper is selected: the paper, the child and its type.
     pub(super) pending_link_child: Option<(String, String, String)>,
+    /// The "Choose what to keep" panel while the user looks at one of the two entries, and its library file.
+    pub(super) waiting_copy_panel: Option<(String, super::copy_to_library::CopyExistsPrompt)>,
     /// The attachment or note that the menu of its row in the list has just moved to the Trash: the item pane then
     /// follows to its neighbour.
     pub trashed_child: Option<String>,

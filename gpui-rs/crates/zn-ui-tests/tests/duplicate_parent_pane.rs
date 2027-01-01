@@ -61,11 +61,11 @@ fn seed(db: &dyn SqlBackend) {
     patch_item(db, "TRASH001", &patch).expect("move to the Trash");
 }
 
-fn menu_labels(db: &dyn SqlBackend, key: &str) -> Vec<String> {
-    let detail = get_item_detail(db, key)
+fn menu_labels(st: &AppState, key: &str) -> Vec<String> {
+    let detail = get_item_detail(&*st.db(), key)
         .expect("read the item")
         .expect("the item exists");
-    item_copy_menu_items(&detail)
+    item_copy_menu_items(st, &detail)
         .into_iter()
         .filter_map(|item| match item {
             PopupMenuItem::Action { label, .. } => Some(label),
@@ -77,31 +77,31 @@ fn menu_labels(db: &dyn SqlBackend, key: &str) -> Vec<String> {
 #[test]
 fn more_menu_offers_duplicate_and_create_parent_by_the_list_menu_rules() {
     let fixture = TempLibraryFixture::empty("dup-parent-menu-rules").expect("empty fixture");
-    let db = fixture.open_db().expect("open db");
-    seed(&db);
-    let db: &dyn SqlBackend = &db;
+    seed(&fixture.open_db().expect("open db"));
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let st = &AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false).expect("open library");
 
-    assert_eq!(menu_labels(db, "REG00001"), ["Duplicate Item"]);
+    assert_eq!(menu_labels(st, "REG00001"), ["Duplicate Item"]);
     assert_eq!(
-        menu_labels(db, "ATT00001"),
+        menu_labels(st, "ATT00001"),
         ["Duplicate Item", "Create Parent Item…"]
     );
     assert_eq!(
-        menu_labels(db, "NOTE0001"),
+        menu_labels(st, "NOTE0001"),
         ["Duplicate Item", "Create Parent Item…"]
     );
     assert!(
-        menu_labels(db, "NOTE0002").is_empty(),
+        menu_labels(st, "NOTE0002").is_empty(),
         "a note under an item can be neither duplicated nor given a parent"
     );
     assert!(
-        menu_labels(db, "TRASH001").is_empty(),
+        menu_labels(st, "TRASH001").is_empty(),
         "nothing is offered for an item in the Trash"
     );
 
     // Each entry runs the action the list menu runs.
-    let detail = get_item_detail(db, "ATT00001").unwrap().unwrap();
-    let actions: Vec<MenuAction> = item_copy_menu_items(&detail)
+    let detail = get_item_detail(&*st.db(), "ATT00001").unwrap().unwrap();
+    let actions: Vec<MenuAction> = item_copy_menu_items(st, &detail)
         .into_iter()
         .filter_map(|item| match item {
             PopupMenuItem::Action { action, .. } => Some(action),

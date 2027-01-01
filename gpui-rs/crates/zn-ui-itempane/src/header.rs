@@ -12,7 +12,7 @@ use gpui::{
 };
 use web_time::Instant;
 use zn_i18n::MsgId;
-use zn_ui_state::{AttachmentKind, ItemDetail, ItemSection, MenuAction, PopupMenuItem};
+use zn_ui_state::{AppState, AttachmentKind, ItemDetail, ItemSection, MenuAction, PopupMenuItem};
 use zn_ui_theme::bidi::{bidi_isolate, field_direction, Dir};
 use zn_ui_theme::{
     LogicalStyled, ScrollEdges, ScrollInertia, ThemeTokens, glow_layer, icon, inertia_listener,
@@ -32,10 +32,10 @@ use crate::util::{
 use crate::ItemPaneView;
 use crate::sections::files_of;
 
-/// "Duplicate Item" and "Create Parent Item…" for the More (...) menu, with the same rules as the item list's
+/// "Duplicate Item", "Copy to…" and "Create Parent Item…" for the More (...) menu, with the same rules as the item list's
 /// right-click menu: nothing for an item in the Trash, a child item or an annotation; Create Parent Item only for a
 /// standalone attachment or note.
-pub fn item_copy_menu_items(detail: &ItemDetail) -> Vec<PopupMenuItem> {
+pub fn item_copy_menu_items(st: &AppState, detail: &ItemDetail) -> Vec<PopupMenuItem> {
     let key = data_str(detail, "key");
     let item_type = data_str(detail, "itemType");
     // The library stores the Trash flag as `1`; a synced or imported record may carry `true`.
@@ -48,15 +48,29 @@ pub fn item_copy_menu_items(detail: &ItemDetail) -> Vec<PopupMenuItem> {
     if key.is_empty() || in_trash || is_child || item_type == "annotation" {
         return Vec::new();
     }
-    let mut out = vec![PopupMenuItem::Action {
-        label: tr(MsgId::ItemMenuDuplicateItem).to_string(),
-        icon: Some("copy".into()),
-        shortcut: None,
-        checked: false,
-        danger: false,
-        disabled: false,
-        action: MenuAction::DuplicateItems(vec![key.to_owned()]),
-    }];
+    let mut out = Vec::new();
+    if !st.is_active_library_readonly() {
+        out.push(PopupMenuItem::Action {
+            label: tr(MsgId::ItemMenuDuplicateItem).to_string(),
+            icon: Some("copy".into()),
+            shortcut: None,
+            checked: false,
+            danger: false,
+            disabled: false,
+            action: MenuAction::DuplicateItems(vec![key.to_owned()]),
+        });
+    }
+    if !st.copy_targets().is_empty() {
+        out.push(PopupMenuItem::Action {
+            label: tr(MsgId::ItemMenuCopyTo).to_string(),
+            icon: Some("folders".into()),
+            shortcut: None,
+            checked: false,
+            danger: false,
+            disabled: false,
+            action: MenuAction::CopyItemsTo(vec![key.to_owned()]),
+        });
+    }
     if matches!(item_type, "attachment" | "note") {
         out.push(PopupMenuItem::Action {
             label: tr(MsgId::ItemMenuCreateParentItem).to_string(),
@@ -739,7 +753,7 @@ pub fn render_header(
     let more_btn = {
         let more_key = item_key.clone();
         let more_doi = doi.clone();
-        let copy_items = item_copy_menu_items(detail);
+        let copy_items = item_copy_menu_items(view.state.read(cx), detail);
         let hover_bg = theme.muted;
 
         div()

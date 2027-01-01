@@ -150,6 +150,7 @@ mod attach_file;
 pub(crate) mod attachment_files;
 mod bulk_edit;
 pub mod zinc_link;
+pub mod copy_to_library;
 #[cfg(not(target_arch = "wasm32"))]
 mod drop_files;
 mod fulltext_attach;
@@ -7261,6 +7262,7 @@ impl AppState {
                 self.find_reference_updates(keys, cx);
             }
             MenuAction::DuplicateItems(keys) => self.duplicate_items(keys, cx),
+            MenuAction::CopyItemsTo(keys) => self.open_copy_dialog(keys, cx),
             MenuAction::OpenCreateParentDialog(key) => self.open_create_parent_dialog(key, cx),
             MenuAction::EditAttachmentTitle(key) => self.open_attachment_title_dialog(key, cx),
             MenuAction::CopyCitationKeys(keys) => self.copy_citation_keys(&keys, cx),

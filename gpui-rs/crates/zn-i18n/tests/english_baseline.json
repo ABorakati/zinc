@@ -4906,6 +4906,44 @@
     "itempane.section.ai_notes": "AI notes",
     "itempane.no_ai_notes": "No AI notes",
     "settings.row.integrations.agent_files_section.label": "Show AI notes in their own section",
-    "settings.row.integrations.agent_files_section.desc": "The item pane shows the files in which assistants keep their notes under \"AI notes\". When this is off, files such as AGENTS.md and AGENTS-<name>.md are shown together with the other attachments."
+    "settings.row.integrations.agent_files_section.desc": "The item pane shows the files in which assistants keep their notes under \"AI notes\". When this is off, files such as AGENTS.md and AGENTS-<name>.md are shown together with the other attachments.",
+    "item_menu.copy_to": "Copy to…",
+    "copy_to.title": "Copy to another library",
+    "copy_to.desc": "The original stays where it is. Files, links, annotations and tags are copied too.",
+    "copy_to.include_notes": "Include notes",
+    "copy_to.include_ai_notes": "Include AI notes",
+    "copy_to.done": {"one": "Copied {count} item to “{library}”", "other": "Copied {count} items to “{library}”"},
+    "copy_to.all_there": "Already in “{library}”",
+    "copy_to.nothing": "Nothing was copied",
+    "copy_to.failed": "Could not copy everything to “{library}”",
+    "copy_to.notes_left_out": "Notes left out: {count}",
+    "copy_to.ai_notes_left_out": "AI notes left out: {count}",
+    "copy_to.files_not_allowed": "Files left out, because the group does not allow them: {count}",
+    "copy_to.files_missing": "Files left out, because they are not on this computer: {count}",
+    "copy_to.notes_hint": "“Copy to…” in the right-click menu can include them.",
+    "copy_to.exists_title": {
+      "one": "{count} item is already in “{library}”",
+      "other": "{count} items are already in “{library}”"
+    },
+    "copy_to.exists_desc": "Merge adds what is missing there. Where the two differ, you choose what to keep. Overwrite makes the copy like the original, and its other files and notes go to the Trash.",
+    "copy_to.merge": "Merge",
+    "copy_to.overwrite": "Overwrite",
+    "copy_to.parts_left_out": "A file or note is copied only together with its item. Left out: {count}",
+    "copy_to.choose_title": "Choose what to keep",
+    "copy_to.choose_desc": "These are not the same in the copy and in the original.",
+    "copy_to.note": "Note",
+    "copy_to.keep_both": "Keep both",
+    "copy_to.updated": {
+      "one": "Updated {count} item in “{library}”",
+      "other": "Updated {count} items in “{library}”"
+    },
+    "copy_to.no_change": "Nothing was changed in “{library}”",
+    "copy_to.changed_meanwhile": "Something changed in the meantime. Nothing was merged yet: please check the list again.",
+    "copy_to.show": "Show",
+    "copy_to.waiting": {
+      "one": "{count} difference to decide",
+      "other": "{count} differences to decide"
+    },
+    "copy_to.back_to_merge": "Back to Merge"
   }
 }

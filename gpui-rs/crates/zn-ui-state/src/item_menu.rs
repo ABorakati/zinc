@@ -29,6 +29,7 @@ pub enum ItemMenuEntry {
     MyPublications,
     RemoveFromCollection,
     DuplicateItem,
+    CopyTo,
     CreateParent,
     MergeItems,
     MarkRead,
@@ -66,6 +67,7 @@ impl ItemMenuEntry {
         Self::MyPublications,
         Self::RemoveFromCollection,
         Self::DuplicateItem,
+        Self::CopyTo,
         Self::CreateParent,
         Self::MergeItems,
         Self::MarkRead,
@@ -103,6 +105,7 @@ impl ItemMenuEntry {
             Self::MyPublications => "my_publications",
             Self::RemoveFromCollection => "remove_from_collection",
             Self::DuplicateItem => "duplicate_item",
+            Self::CopyTo => "copy_to",
             Self::CreateParent => "create_parent",
             Self::MergeItems => "merge_items",
             Self::MarkRead => "mark_read",
@@ -146,6 +149,7 @@ impl ItemMenuEntry {
             Self::MyPublications => MsgId::SidebarMyPublications,
             Self::RemoveFromCollection => MsgId::ItemMenuRemoveFromCollection,
             Self::DuplicateItem => MsgId::ItemMenuDuplicateItem,
+            Self::CopyTo => MsgId::ItemMenuCopyTo,
             Self::CreateParent => MsgId::ItemMenuMetaCreateParent,
             Self::MergeItems => MsgId::ChromeMergeItemsTitle,
             Self::MarkRead => MsgId::ItemMenuMetaMarkRead,
@@ -194,6 +198,7 @@ impl ItemMenuEntry {
             | Self::MyPublications
             | Self::RemoveFromCollection
             | Self::DuplicateItem
+            | Self::CopyTo
             | Self::CreateParent
             | Self::MergeItems => 2,
             Self::MarkRead | Self::Star => 3,
@@ -226,6 +231,7 @@ impl ItemMenuEntry {
                 | Self::RetrieveMetadata
                 | Self::AddToCollection
                 | Self::DuplicateItem
+                | Self::CopyTo
                 | Self::CreateParent
                 | Self::CopyCitation
                 | Self::CopyBibliography
