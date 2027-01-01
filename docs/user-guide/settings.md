@@ -75,7 +75,7 @@ How the library's panes and Folio Split item cards are arranged. See [Layouts](l
 | Show selection checkboxes | Display checkboxes on the item list for quick multi-selection. The one at the top selects all items, or deselects them when any is selected. | On |
 | Reset layout (button: **Reset**) | Puts every pane, card badge and panel width back where the default layout has it. | |
 
-For finer per-card controls — including venue/publication, abstract snippet, DOI, citation key, unread dots, and individual action button toggles (**Open / Find PDF**, **Open webpage**, **Cite**, **Quick Copy**) — click the **Customise List View** icon in the item list (or choose **Tools > Customise List View**).
+For finer per-card controls — including venue/publication, abstract snippet, DOI, citation key, unread dots, more fields such as volume, issue and pages, fields from plugins, and individual action button toggles (**Open / Find PDF**, **Open webpage**, **Cite**, **Quick Copy**) — click the **Customise List View** icon in the item list (or choose **Tools > Customise List View**).
 
 ## General
 

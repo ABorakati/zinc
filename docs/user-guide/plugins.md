@@ -31,7 +31,7 @@ Both **Settings > Plugins** and the **Plugin Manager** modal list every installe
 
 A plugin that defines its own settings pane appears in Settings with its controls.
 
-Plugins can also add custom columns to the Classic table view (listed under **Plugin Columns** in the column menu; see [Library basics](library.md#list-and-classic-views)).
+Plugins can also add fields to the item list: as columns in the Classic view and in the line of extra fields on the cards of the List view. The **Customise** panel lists them under **From plugins**, and the column menu of the Classic view under **Plugin Columns** (see [Library basics](library.md#list-and-classic-views)).
 
 ## Permissions
 
