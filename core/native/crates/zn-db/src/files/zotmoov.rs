@@ -2263,6 +2263,57 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn renamed_files_get_their_old_names_and_titles_back() {
+        let dir = std::env::temp_dir().join(format!("zn-rename-back-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_file = dir.join("lib.sqlite").to_string_lossy().into_owned();
+        let db = RusqliteBackend::open_library(&db_file).unwrap();
+        // The title of the first file changed with its name; the user gave the second a title since.
+        for (key, name, title) in [("ATT00001", "new.pdf", "new.pdf"), ("ATT00002", "second.pdf", "My own title")] {
+            let path = dir.join(name).to_string_lossy().into_owned();
+            std::fs::write(&path, key).unwrap();
+            db.execute(
+                "INSERT INTO items(key, item_type, title, data, date_added, date_modified) VALUES(?, 'attachment', ?, '{}', '', '')",
+                &[SqlValue::Text(key.to_owned()), SqlValue::Text(title.to_owned())],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO attachments(item_key, link_mode, content_type, path) VALUES(?, 'linked_file', 'application/pdf', ?)",
+                &[SqlValue::Text(key.to_owned()), SqlValue::Text(path)],
+            )
+            .unwrap();
+        }
+        let pair = |before: &str, after: &str| (before.to_owned(), after.to_owned());
+        let files = [
+            RenamedFile { key: "ATT00001".to_owned(), name: pair("old.pdf", "new.pdf"), title: Some(pair("Main PDF", "new.pdf")) },
+            RenamedFile { key: "ATT00002".to_owned(), name: pair("2.pdf", "second.pdf"), title: Some(pair("2.pdf", "second.pdf")) },
+        ];
+        let now = || -> Vec<(String, String)> {
+            let sql = "SELECT i.title, a.path FROM items i JOIN attachments a ON a.item_key = i.key ORDER BY i.key";
+            let rows = db.query_rows(sql, &[]).unwrap();
+            rows.iter()
+                .map(|r| {
+                    let path = r.get_str("path").unwrap();
+                    assert!(std::path::Path::new(path).exists(), "{path}");
+                    let name = crate::files::storage::path_basename(path).to_owned();
+                    (name, r.get_str("title").unwrap().to_owned())
+                })
+                .collect()
+        };
+        for (back, first, second) in
+            [(true, pair("old.pdf", "Main PDF"), "2.pdf"), (false, pair("new.pdf", "new.pdf"), "second.pdf")]
+        {
+            let (_, report) = run_rename_back(&db, Some(&db_file), &files, back).unwrap();
+            assert_eq!(report.moved, 2);
+            assert_eq!(now(), [first, pair(second, "My own title")]);
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn rename_plan_uses_pattern_typed_name_and_skips_missing_files() {
         use crate::files::storage::{StoragePatch, own_storage_dir, read_config, set_storage};
         use std::path::PathBuf;
