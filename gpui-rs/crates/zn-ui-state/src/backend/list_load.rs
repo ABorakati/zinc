@@ -71,6 +71,8 @@ pub(super) struct ListLoadState {
         allow(dead_code, reason = "async sidebar reloads are native-only")
     )]
     pub(super) sidebar_generation: u64,
+    /// The library and view of the rows on screen, and whether they are results of a search.
+    pub(super) shown: Option<(i64, LibraryView, bool)>,
     /// When `true`, the next finished list query selects the first returned row (view/library switch).
     pub(super) select_first_after_query: bool,
     #[cfg(target_arch = "wasm32")]
@@ -658,6 +660,7 @@ impl AppState {
         self.list_load.cancel_hydration();
         self.search_pending = false;
         self.list_load.select_first_after_query = false;
+        self.list_load.shown = Some((self.library_id, self.view.clone(), !self.filter_query.trim().is_empty()));
 
         if let Some(children) = outcome.children {
             // Closed items read their attachments and notes again when they are opened.

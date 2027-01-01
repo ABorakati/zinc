@@ -77,6 +77,8 @@ pub(super) fn run_items_query(db: &dyn SqlBackend, query: ItemsQuery, base_dir: 
         } => {
             let loaded = if load_everything {
                 list_all_items(db, &mut opts)
+            } else if let Some(wanted) = opts.limit.filter(|limit| *limit > ITEM_PAGE_SIZE) {
+                list_first_items(db, &mut opts, wanted as usize)
             } else {
                 list_items(db, &opts).ok().map(|l| (l.items, l.total))
             };
@@ -285,15 +287,14 @@ impl AppState {
         #[cfg(target_arch = "wasm32")]
         let (load_everything, first_limit) = (false, WASM_FIRST_PAGE_ITEMS);
         #[cfg(not(target_arch = "wasm32"))]
-        // Only the first list of a session comes in pages. A later one replaces what is on screen as a whole (12,000
-        // items take about 15 ms): with the first page alone, whoever is further down would lose the place.
         let (load_everything, first_limit) = if !self.background_reads_ok()
             || self.sorts_by_plugin_column()
-            || !self.items.is_empty()
         {
             (true, ITEM_PAGE_SIZE)
         } else {
-            (false, FIRST_PAGE_ITEMS)
+            // The first page reaches beyond what is on screen, or whoever is further down would lose the place.
+            let on_screen = if self.shows_list_of_this_view() { self.list_rows_used.get() } else { 0 };
+            (false, FIRST_PAGE_ITEMS + on_screen as i64)
         };
         let opts = self.build_list_options(first_limit, 0);
         let group_mode = self
@@ -306,6 +307,25 @@ impl AppState {
             load_everything,
             fetch_first_detail: self.list_load.select_first_after_query,
         }
+    }
+
+    fn shows_list_of_this_view(&self) -> bool {
+        self.list_load.shown.as_ref().is_some_and(|(library, view, _)| (*library, view) == (self.library_id, &self.view))
+    }
+
+    /// [`Self::items_query`] for a search or another order. Where the list goes to the selected item, which can be
+    /// anywhere, it loads everything. That takes a quarter of a second for 12,000 items: not for the UI thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn reordered_items_query(&self) -> ItemsQuery {
+        let mut query = self.items_query();
+        if let ItemsQuery::List { load_everything, .. } = &mut query {
+            let searched = self.list_load.shown.as_ref().is_some_and(|(_, _, searched)| *searched);
+            *load_everything |= self.shows_list_of_this_view()
+                && self.filter_query.trim().is_empty()
+                && self.primary_selected.is_some()
+                && (searched || self.list_rows_used.get() > 0);
+        }
+        query
     }
 
     /// Toggle `(library_id, view)` in the multi-view union selection (Ctrl/Cmd+Click).
@@ -549,7 +569,7 @@ impl AppState {
             cx.notify();
             return None;
         }
-        let req = self.build_list_load_request(generation, self.items_query(), None, false, true);
+        let req = self.build_list_load_request(generation, self.reordered_items_query(), None, false, true);
         let db_path = req.db_path.clone();
         Some(cx.background_spawn(async move {
             let db = RusqliteBackend::open_readonly(&db_path).ok()?;

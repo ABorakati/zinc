@@ -377,8 +377,8 @@ fn no_action_moves_the_list(cx: &mut TestAppContext) {
             st.set_view_mode(now, cx);
         })),
     ];
-    // More than the first page, as in most libraries.
-    let mut r = app_rig(700, cx);
+    // Far enough down that the first page alone does not reach the middle.
+    let mut r = app_rig(2400, cx);
     let mut moved = Vec::new();
     for mode in [ViewMode::Cards, ViewMode::Table] {
         r.state.update(r.cx, |st, cx| {
@@ -403,11 +403,55 @@ fn no_action_moves_the_list(cx: &mut TestAppContext) {
     assert!(moved.is_empty(), "{moved:#?}");
 }
 
+/// The window waits for these loads: they read what is on screen and some more, never the whole library.
+#[gpui::test]
+fn a_change_does_not_wait_for_the_whole_list(cx: &mut TestAppContext) {
+    let mut r = app_rig(5000, cx);
+    let mut loaded_at_once = |r: &mut Rig| {
+        let loaded = r.state.update(r.cx, |st, _| {
+            st.reload_items_sync();
+            st.items.len()
+        });
+        calm(r);
+        assert_eq!(r.cx.read(|cx| r.state.read(cx).items.len()), 5000, "the rest follows");
+        loaded
+    };
+    assert_eq!(loaded_at_once(&mut r), 500);
+    select_in_the_middle(&mut r);
+    let loaded = loaded_at_once(&mut r);
+    assert!((2500..=4000).contains(&loaded), "{loaded}");
+    r.state.update(r.cx, |st, cx| st.set_view(zn_ui_state::LibraryView::Unfiled, cx));
+    calm(&mut r);
+    r.state.update(r.cx, |st, cx| st.set_view(zn_ui_state::LibraryView::MyLibrary, cx));
+    calm(&mut r);
+    assert_eq!(loaded_at_once(&mut r), 500, "another view starts at the top");
+}
+
+/// The copy is the newest paper, so here it comes last, long after the first page.
+#[gpui::test]
+fn a_copy_far_down_is_selected_and_in_sight(cx: &mut TestAppContext) {
+    use zn_ui_state::{SortDir, SortLevel};
+    let mut r = app_rig(2000, cx);
+    r.state.update(r.cx, |st, cx| {
+        st.set_group_by(GroupBy::None, cx);
+        st.set_sort_levels(vec![SortLevel { key: "dateAdded".into(), dir: SortDir::Asc }], cx);
+    });
+    calm(&mut r);
+    let original = r.cx.read(|cx| r.state.read(cx).items[0].key.clone());
+    r.state.update(r.cx, |st, cx| st.duplicate_items(vec![original.clone()], cx));
+    calm(&mut r);
+    calm(&mut r);
+    let copy = r.cx.read(|cx| r.state.read(cx).primary_selected.clone()).expect("selected");
+    assert_ne!(copy, original);
+    assert_eq!(r.cx.read(|cx| r.state.read(cx).items.last().unwrap().key.clone()), copy);
+    assert!(in_sight(&r, &copy));
+}
+
 /// New results start with the best one. After the search, and in another order, the selected paper is in sight.
 #[gpui::test]
 fn the_selected_paper_stays_in_sight_after_a_search_and_in_another_order(cx: &mut TestAppContext) {
     use zn_ui_state::{SortDir, SortLevel, ViewMode};
-    let mut r = app_rig(700, cx);
+    let mut r = app_rig(3000, cx);
     for mode in [ViewMode::Cards, ViewMode::Table] {
         r.state.update(r.cx, |st, cx| {
             st.set_view_mode(mode, cx);

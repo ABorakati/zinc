@@ -24,6 +24,8 @@ pub(crate) struct Place {
     /// How much of the top row is above the edge.
     above: f32,
     keys: Vec<String>,
+    /// For [`zn_ui_state::AppState::list_rows_used`].
+    used: usize,
 }
 
 impl ItemsPaneView {
@@ -73,13 +75,21 @@ impl ItemsPaneView {
             old.rows == Some(rows) && old.top == top
         };
         if same {
-            self.places[mode as usize].above = above;
+            let place = &mut self.places[mode as usize];
+            place.above = above;
+            self.state.read(cx).list_rows_used.set(place.used);
             return;
         }
         let count = self.row_count(mode);
+        let item = |row: usize| match mode {
+            ViewMode::Cards => if let CardListRow::Item { item_index, .. } = self.card_rows[row] { item_index + 1 } else { 0 },
+            ViewMode::Table => if let TableRow::Item(index) = self.table_rows[row] { index + 1 } else { 0 },
+        };
+        let used = if top == 0 && above <= 0. { 0 } else { (top..count.min(top + ROWS)).map(item).max().unwrap_or(0) };
+        self.state.read(cx).list_rows_used.set(used);
         let keys = (top..count.min(top + ROWS)).map(|row| self.row_key(mode, row, cx).unwrap_or_default().to_owned());
         let keys = keys.collect();
-        self.places[mode as usize] = Place { rows: Some(rows), shown: Some(shown), order, searching, top, above, keys };
+        self.places[mode as usize] = Place { rows: Some(rows), shown: Some(shown), order, searching, top, above, keys, used };
     }
 
     fn row_count(&self, mode: ViewMode) -> usize {

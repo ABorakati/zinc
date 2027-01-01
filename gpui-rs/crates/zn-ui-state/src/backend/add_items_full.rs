@@ -972,7 +972,11 @@ impl AppState {
             self.services.acknowledge_db_self_write();
             self.record_cannot_undo(zn_i18n::MsgId::ItemMenuDuplicateItem, &copies);
             self.reload_all_sync();
-            self.reveal_item_sync(&copies[0]);
+            if self.library_still_loading() && !self.items.iter().any(|item| item.key == copies[0]) {
+                self.queue_reveal_when_loaded(copies[0].clone(), None);
+            } else {
+                self.reveal_item_sync(&copies[0]);
+            }
             if copies.len() > 1 {
                 self.selected_keys = copies.clone();
                 self.primary_selected = Some(copies[0].clone());

@@ -697,6 +697,8 @@ pub struct AppState {
     reference_updates_generation: u64,
     pub import_in_progress: bool,
     pub export_in_progress: bool,
+    /// How many items the list needs for what is on screen, or 0 at its top. The list view sets it.
+    pub list_rows_used: std::cell::Cell<usize>,
     /// Number of background pages applied since the last view change (tests and diagnostics).
     #[doc(hidden)]
     pub bg_hydrate_batches: u32,
@@ -1993,6 +1995,7 @@ impl AppState {
             reference_updates_generation: 0,
             import_in_progress: false,
             export_in_progress: false,
+            list_rows_used: Default::default(),
             bg_hydrate_batches: 0,
             external_open_hook: None,
             metadata_http_hook: None,
@@ -4159,9 +4162,7 @@ impl AppState {
         if let Some(key) = det.data.get("key").and_then(Value::as_str) {
             self.record_cannot_undo(zn_i18n::MsgId::MenuNewNote, std::slice::from_ref(&key.to_owned()));
         }
-        self.reload_items_sync();
-        self.load_selected_detail_sync();
-        cx.notify();
+        self.reload_after_write(cx);
         Ok(det
             .data
             .get("key")
@@ -8638,9 +8639,7 @@ impl AppState {
         self.reindex_item(parent_item_key);
         self.services.acknowledge_db_self_write();
         self.record_cannot_undo(zn_i18n::MsgId::ReaderAddNoteFromAnnotations, std::slice::from_ref(&parent_item_key.to_owned()));
-        self.reload_items_sync();
-        self.load_selected_detail_sync();
-        cx.notify();
+        self.reload_after_write(cx);
     }
 }
 
@@ -9289,13 +9288,18 @@ const BG_HYDRATE_BATCH_ITEMS: usize = 15_000;
 /// Load every item of the view described by `opts` (all pages). Returns the items and the
 /// reported total, or `None` when the first page fails. A failing later page keeps what loaded.
 fn list_all_items(db: &dyn SqlBackend, opts: &mut ListOptions) -> Option<(Vec<ItemSummary>, i64)> {
+    list_first_items(db, opts, usize::MAX)
+}
+
+/// [`list_all_items`], up to the page with the item number `wanted`.
+fn list_first_items(db: &dyn SqlBackend, opts: &mut ListOptions, wanted: usize) -> Option<(Vec<ItemSummary>, i64)> {
     opts.offset = Some(0);
     let mut items: Vec<ItemSummary> = Vec::new();
     let mut total = 0;
     let read = list_items_to_end(db, opts, |page| {
         total = page.total;
         items.extend(page.items);
-        true
+        items.len() < wanted
     });
     (read.is_ok() || !items.is_empty()).then_some((items, total))
 }
