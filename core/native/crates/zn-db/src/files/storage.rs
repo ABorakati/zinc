@@ -3319,8 +3319,10 @@ fn commit_move(
     } else {
         data.remove("path");
     }
-    // A new title is always the name of the file, which can have got another free name than planned.
-    let title = item.title.as_ref().map(|_| path_basename(to).to_owned());
+    // A title that is the name of the file takes the one that the file got: a free name can differ from the plan.
+    let title = item.title.as_ref().map(|title| {
+        if title == path_basename(&item.to) { path_basename(to).to_owned() } else { title.clone() }
+    });
     if let Some(title) = &title {
         data.insert("title".to_owned(), Value::String(title.clone()));
     }

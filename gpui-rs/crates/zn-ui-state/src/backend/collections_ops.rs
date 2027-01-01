@@ -51,7 +51,9 @@ impl AppState {
             Ok(after) => {
                 self.services.acknowledge_db_self_write();
                 let old = before.as_ref().map(|c| c.name.clone()).unwrap_or_default();
-                self.record_collection_edit(format!("Rename Collection \"{old}\" to \"{}\"", after.name), before, &after);
+                if old != after.name {
+                    self.record_collection_edit(format!("Rename Collection \"{old}\" to \"{}\"", after.name), before, &after);
+                }
                 self.reload_after_write(cx);
             }
             Err(e) => self.toast(

@@ -6,6 +6,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
+    use std::collections::HashMap;
     use std::path::Path;
 
     use gpui::SharedString;
@@ -15,6 +16,7 @@ mod native {
     use gpui::{AsyncApp, Context, WeakEntity};
     use serde_json::{Map, Value};
     use zn_base::error::CoreResult;
+    use zn_base::traits::{SqlBackend, SqlValue};
     use zn_db::db::items::patch_item;
     use zn_db::db::libraries::USER_LIBRARY;
     use zn_db::db::rusqlite_backend::RusqliteBackend;
@@ -24,7 +26,7 @@ mod native {
         zotero_base_pref,
     };
     use zn_db::files::zotmoov::{
-        AttachNewestRequest, OrganizeAction, OrganizeRequest, attach_newest, plan_organize,
+        AttachNewestRequest, OrganizeAction, OrganizeRequest, RenamedFile, attach_newest, plan_organize,
         run_organize, run_rename,
     };
 
@@ -42,8 +44,7 @@ mod native {
         left_behind: Vec<String>,
         online_only: usize,
         locked: usize,
-        /// The renamed files: the attachment, and the file name before and after.
-        renamed: Vec<(String, String, String)>,
+        renamed: Vec<RenamedFile>,
     }
 
     impl FilesSummary {
@@ -172,6 +173,13 @@ mod native {
         new_name: Option<String>,
     ) -> CoreResult<FilesSummary> {
         let db = RusqliteBackend::open_existing(&db_path)?;
+        let titles: HashMap<String, String> = attachment_keys(&db, &keys)
+            .into_iter()
+            .filter_map(|key| {
+                let rows = db.query_rows("SELECT title FROM items WHERE key = ?", &[SqlValue::Text(key.clone())]).ok()?;
+                Some((key, rows.first()?.get_str("title")?.to_owned()))
+            })
+            .collect();
         let (plan, report) = rename_and_index(&db, &db_path, &keys, new_name.as_deref())?;
         let mut summary = FilesSummary::from_report(&report, false);
         let extra: Vec<String> = plan
@@ -188,7 +196,11 @@ mod native {
             .filter(|item| {
                 !report.failed.iter().any(|f| f.key == item.key) && !report.skipped.iter().any(|s| s.key == item.key)
             })
-            .map(|item| (item.key.clone(), name(&item.from).to_owned(), name(&item.to).to_owned()))
+            .map(|item| RenamedFile {
+                key: item.key.clone(),
+                name: (name(&item.from).to_owned(), name(&item.to).to_owned()),
+                title: titles.get(&item.key).cloned().zip(item.title.clone()),
+            })
             .collect();
         Ok(summary)
     }
@@ -497,8 +509,9 @@ mod native {
         }
 
         /// Undo gives the files their old names back.
-        fn record_file_renames(&mut self, files: &[(String, String, String)]) {
-            let (Some(db_file), Some((_, before, after))) = (self.attachment_db_file().map(str::to_owned), files.first())
+        fn record_file_renames(&mut self, files: &[RenamedFile]) {
+            let (Some(db_file), Some(RenamedFile { name: (before, after), .. })) =
+                (self.attachment_db_file().map(str::to_owned), files.first())
             else {
                 return;
             };

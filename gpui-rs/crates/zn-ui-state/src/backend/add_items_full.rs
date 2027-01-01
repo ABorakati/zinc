@@ -1284,7 +1284,6 @@ impl AppState {
         }
         let _ = index_item(&*self.db, &found.key);
         self.services.acknowledge_db_self_write();
-        self.record_cannot_undo(zn_i18n::MsgId::ItemMenuRetrieveMetadata, std::slice::from_ref(&found.key));
         Some((found.key, found.title))
     }
 }

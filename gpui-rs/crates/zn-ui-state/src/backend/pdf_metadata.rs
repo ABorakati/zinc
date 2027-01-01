@@ -740,7 +740,6 @@ impl AppState {
         }
         self.reindex_item(&input.key);
         self.services.acknowledge_db_self_write();
-        self.record_cannot_undo(zn_i18n::MsgId::ItemMenuRetrieveMetadata, std::slice::from_ref(&parent_key));
         Ok((parent_key, parent_title))
     }
 
@@ -839,6 +838,7 @@ impl AppState {
                     st.pdf_metadata_progress.completed += 1;
                     match &applied_res {
                         Ok((parent_key, _)) => {
+                            st.record_cannot_undo(zn_i18n::MsgId::ItemMenuRetrieveMetadata, std::slice::from_ref(parent_key));
                             st.pdf_metadata_progress.found += 1;
                             st.reload_all_sync();
                             if st.primary_selected.as_deref() == Some(input.key.as_str()) {

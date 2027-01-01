@@ -63,8 +63,8 @@ pub enum UndoAction {
     SavedSearch { key: String, before: Option<Value>, after: Option<Value> },
     /// Renaming, merging or deleting tags, and changing their colours.
     Tags(zn_ops::maintenance::TagChange),
-    /// Renaming files: the attachment, and its file name before and after.
-    FileRename { db_file: String, files: Vec<(String, String, String)> },
+    /// Renaming files.
+    FileRename { db_file: String, files: Vec<zn_db::files::zotmoov::RenamedFile> },
     /// Several changes that the user made in one step.
     Group(Vec<UndoAction>),
     /// Adding or removing a tag across one or more items.
@@ -140,7 +140,7 @@ impl UndoAction {
                 Self::Tags(change) => {
                     change.removed.iter().chain(&change.added).map(|row| row.item_key.as_str()).collect()
                 }
-                Self::FileRename { files, .. } => files.iter().map(|(key, ..)| key.as_str()).collect(),
+                Self::FileRename { files, .. } => files.iter().map(|file| file.key.as_str()).collect(),
                 Self::Group(actions) => actions
                     .iter()
                     .flat_map(|action| -> Box<dyn Iterator<Item = &str>> { Box::new(action.item_keys()) })
@@ -185,16 +185,22 @@ impl UndoStack {
     }
 
     /// Record a new reversible action. Clears the redo stack and evicts the oldest entry if full.
+    /// The same change that cannot be undone, several times in a row, stays one entry.
     pub fn push(&mut self, label: impl Into<String>, action: UndoAction) {
         self.redo_entries.clear();
+        let label = label.into();
+        if let (UndoAction::CannotUndo { item_keys: new }, Some(last)) = (&action, self.undo_entries.last_mut())
+            && let UndoAction::CannotUndo { item_keys } = &mut last.action
+            && last.label == label
+        {
+            item_keys.extend(new.iter().filter(|key| !item_keys.contains(key)).cloned().collect::<Vec<_>>());
+            return;
+        }
         if self.undo_entries.len() >= self.max_entries {
             let overflow = self.undo_entries.len() + 1 - self.max_entries;
             self.undo_entries.drain(0..overflow);
         }
-        self.undo_entries.push(UndoEntry {
-            label: label.into(),
-            action,
-        });
+        self.undo_entries.push(UndoEntry { label, action });
     }
 
     pub fn undo_label(&self) -> Option<&str> {
@@ -407,7 +413,11 @@ pub fn apply_undo_action(
         }
         UndoAction::CollectionEdit { key, before, after } => {
             let (name, parent) = if is_redo { after } else { before };
-            let patch = UpdateCollectionPatch { name: Some(name.clone()), parent_key: Some(parent.clone()) };
+            // Only what the change was: the other part may have a newer value from a sync.
+            let patch = UpdateCollectionPatch {
+                name: (before.0 != after.0).then(|| name.clone()),
+                parent_key: (before.1 != after.1).then(|| parent.clone()),
+            };
             update_collection(db, key, patch).map_err(|e| e.to_string())?;
         }
         UndoAction::SavedSearch { key, before, after } => {
@@ -427,21 +437,13 @@ pub fn apply_undo_action(
         UndoAction::FileRename { .. } => return Err("Files can be renamed only in the desktop app.".to_owned()),
         #[cfg(not(target_arch = "wasm32"))]
         UndoAction::FileRename { db_file, files } => {
-            let mut problem = None;
-            for (key, before, after) in files {
-                let name = if is_redo { after } else { before };
-                let (_, report) =
-                    zn_db::files::zotmoov::run_rename(db, Some(db_file), None, std::slice::from_ref(key), Some(name))
-                        .map_err(|e| e.to_string())?;
-                if report.moved > 0 {
-                    touched.push(key.clone());
-                } else {
-                    let failed = report.failed.into_iter().map(|f| f.error);
-                    problem = failed.chain(report.skipped.into_iter().map(|s| s.reason)).next().or(problem);
-                }
-            }
+            let (plan, report) = zn_db::files::zotmoov::run_rename_back(db, Some(db_file), files, !is_redo)
+                .map_err(|e| e.to_string())?;
+            let failed: Vec<_> = report.failed.iter().map(|f| (&f.key, &f.error)).collect();
+            let problems = || failed.iter().copied().chain(report.skipped.iter().map(|s| (&s.key, &s.reason)));
+            touched.extend(plan.items.iter().filter(|i| problems().all(|(key, _)| *key != i.key)).map(|i| i.key.clone()));
             if touched.is_empty() {
-                return Err(problem.unwrap_or_default());
+                return Err(problems().next().map(|(_, why)| why.clone()).unwrap_or_default());
             }
         }
         UndoAction::Group(actions) => {

@@ -242,6 +242,9 @@ impl ItemPaneView {
                             },
                         );
                     });
+                } else {
+                    // The editor has its own Undo while it is open.
+                    self.state.update(cx, |s, _| s.record_cannot_undo(zn_i18n::MsgId::NoteBtnEditNote, &[key]));
                 }
             }
             NoteFlush::SavedAsCopy {

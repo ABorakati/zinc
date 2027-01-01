@@ -239,16 +239,52 @@ fn edit_title_changes_the_title_and_not_the_file(cx: &mut TestAppContext) {
 
     // Undo gives the file its old name back, and the title that followed it.
     let (first, second) = (path.with_file_name("first.pdf"), path.with_file_name("second.pdf"));
-    state.update(vcx, |s, cx| assert!(s.undo(cx)));
+    state.update(vcx, |s, cx| {
+        assert!(s.undo(cx));
+        assert!(!s.undo(cx), "one after the other");
+    });
+    vcx.run_until_parked();
     assert!(first.exists() && !second.exists());
     assert_eq!(attachment_row(&fixture, ATT).1, first.to_string_lossy());
     state.update(vcx, |s, cx| assert!(s.redo(cx)));
+    vcx.run_until_parked();
     assert!(second.exists() && !first.exists());
     for _ in 0..3 {
         state.update(vcx, |s, cx| assert!(s.undo(cx)));
+        vcx.run_until_parked();
     }
     assert!(path.exists() && !first.exists() && !second.exists());
     assert_eq!(title(vcx), "original.pdf");
+
+    // A name that Zinc would not give itself, and a title without the ending.
+    let odd = path.with_file_name("Two  spaces.pdf");
+    fs::rename(&path, &odd).unwrap();
+    fixture
+        .open_db()
+        .unwrap()
+        .execute("UPDATE attachments SET path = ? WHERE item_key = ?", &[SqlValue::Text(odd.to_string_lossy().into_owned()), SqlValue::Text(ATT.to_owned())])
+        .unwrap();
+    state.update(vcx, |s, cx| {
+        s.save_attachment_title(ATT, "Two  spaces", cx);
+        s.execute_rename_attachment_file(vec![ATT.to_owned()], "new.pdf".to_owned(), cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(title(vcx), "new.pdf");
+    state.update(vcx, |s, cx| assert!(s.undo(cx)));
+    vcx.run_until_parked();
+    assert!(odd.exists() && !path.with_file_name("new.pdf").exists());
+    assert_eq!(title(vcx), "Two  spaces");
+
+    // The file is gone: the message says it, and the next undo takes the change before.
+    state.update(vcx, |s, cx| assert!(s.redo(cx)));
+    vcx.run_until_parked();
+    fs::remove_file(path.with_file_name("new.pdf")).unwrap();
+    state.update(vcx, |s, cx| assert!(s.undo(cx)));
+    vcx.run_until_parked();
+    let message = state.read_with(vcx, |s, _| s.toasts.last().unwrap().description.clone()).unwrap();
+    assert!(message.contains("file is missing"), "{message}");
+    state.update(vcx, |s, cx| assert!(s.undo(cx)));
+    assert_ne!(title(vcx), "new.pdf");
 }
 
 #[gpui::test]

@@ -1137,7 +1137,8 @@ pub fn apply_tag_change(db: &dyn SqlBackend, change: &TagChange, undo: bool) -> 
                 ],
             )?;
         }
-        for row in add.iter().filter(|row| items.contains(&row.item_key)) {
+        // `items` is in order.
+        for row in add.iter().filter(|row| items.binary_search(&row.item_key).is_ok()) {
             db.execute(
                 "INSERT OR IGNORE INTO item_tags(item_key, tag, type) VALUES(?, ?, ?)",
                 &[

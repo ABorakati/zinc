@@ -4784,6 +4784,7 @@
     "state.toast.cannot_undo_label": "تعذر التراجع عن: {label}",
     "state.toast.undo_again_hint": "لم يتغير شيء. اضغط {shortcut} مرة أخرى للتراجع عن: {label}",
     "state.toast.nothing_changed": "لم يتغير شيء.",
+    "state.toast.undo_files_left": "احتفظت {count} ملفات باسمها.",
     "state.toast.undo_title_and_more": "“{title}” و{count} أخرى",
     "state.toast.redid_label": "تمت إعادة {label}",
     "state.toast.fulltext_lookup_finished": "انتهى البحث عن النص الكامل (تم العثور على {found}/{total})",

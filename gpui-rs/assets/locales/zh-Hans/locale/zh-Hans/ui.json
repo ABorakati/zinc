@@ -4156,6 +4156,7 @@
     "state.toast.cannot_undo_label": "无法撤销：{label}",
     "state.toast.undo_again_hint": "未做任何更改。再次按 {shortcut} 可撤销：{label}",
     "state.toast.nothing_changed": "未做任何更改。",
+    "state.toast.undo_files_left": "{count} 个文件保留了原名。",
     "state.toast.undo_title_and_more": "“{title}”及另外 {count} 项",
     "state.toast.redid_label": "已重做：{label}",
     "state.toast.fulltext_lookup_finished": "全文查找完成（找到 {found}/{total}）",

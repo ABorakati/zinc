@@ -786,6 +786,8 @@ pub struct AppState {
     pub library_read_only_reason: Option<String>,
     /// Global bounded Undo / Redo history for library mutations.
     pub undo_stack: crate::undo::UndoStack,
+    /// An undo or redo works in the background.
+    undo_running: bool,
     /// Raised when undo or redo changes stored reader annotations: an open reader that sees a
     /// new value reads its annotations again.
     pub annotations_revision: u64,
@@ -2030,6 +2032,7 @@ impl AppState {
             library_read_only: false,
             library_read_only_reason: None,
             undo_stack: crate::undo::UndoStack::new(),
+            undo_running: false,
             annotations_revision: 0,
             reader_tab_page_labels: HashMap::new(),
             pinned_tabs: HashSet::new(),
@@ -3840,13 +3843,14 @@ impl AppState {
         if !self.guard_writable(cx) {
             return;
         }
+        // From the library: the paper may be outside the list that is shown.
         let is_starred = self
-            .items
-            .iter()
-            .find(|i| i.key == key)
-            .and_then(|i| i.tags.as_ref())
-            .map(|ts| ts.iter().any(|t| t.tag == "Starred"))
-            .unwrap_or(false);
+            .db
+            .query_rows(
+                "SELECT 1 FROM item_tags WHERE item_key = ? AND tag = 'Starred'",
+                &[zn_base::traits::SqlValue::Text(key.to_owned())],
+            )
+            .is_ok_and(|rows| !rows.is_empty());
         let res = if is_starred {
             remove_tags(&*self.db, key, &["Starred".into()])
         } else {
@@ -5310,7 +5314,7 @@ impl AppState {
     }
 
     /// Remember a change that Zinc cannot undo, so that Undo does not take back an older one instead.
-    pub(crate) fn record_cannot_undo(&mut self, label: zn_i18n::MsgId, item_keys: &[String]) {
+    pub fn record_cannot_undo(&mut self, label: zn_i18n::MsgId, item_keys: &[String]) {
         let label = zn_i18n::t(label).to_string();
         self.undo_stack.push(
             label.trim_end_matches('…'),
@@ -5391,10 +5395,9 @@ impl AppState {
         })
     }
 
-    /// Undo after a change that Zinc cannot undo: say so and change nothing. The next Undo takes the change before it.
-    fn skip_cannot_undo(&mut self, entry: &crate::undo::UndoEntry, cx: &mut Context<Self>) {
-        let mut detail = self.undo_titles(&entry.action).map(|titles| format!("{titles}. ")).unwrap_or_default();
-        detail.push_str(&match self.undo_stack.undo_label() {
+    /// What the next Undo takes back, after one that changed nothing.
+    fn next_undo_hint(&self) -> String {
+        match self.undo_stack.undo_label() {
             Some(next) => zn_i18n::tf(
                 zn_i18n::MsgId::ToastUndoAgainHint,
                 &[
@@ -5403,9 +5406,24 @@ impl AppState {
                 ],
             ),
             None => zn_i18n::t(zn_i18n::MsgId::ToastNothingChanged).to_string(),
-        });
+        }
+    }
+
+    /// Undo after changes that Zinc cannot undo: name them and change nothing. The next Undo takes the change before them.
+    fn skip_cannot_undo(&mut self, entry: crate::undo::UndoEntry, cx: &mut Context<Self>) {
+        let titles = self.undo_titles(&entry.action);
+        let mut labels = vec![entry.label];
+        while self.undo_stack.last_cannot_be_undone()
+            && let Some(before) = self.undo_stack.take_undo()
+        {
+            if !labels.contains(&before.label) {
+                labels.insert(0, before.label);
+            }
+        }
+        let mut detail = titles.filter(|_| labels.len() == 1).map(|titles| format!("{titles}. ")).unwrap_or_default();
+        detail.push_str(&self.next_undo_hint());
         self.toast(
-            zn_i18n::tf(zn_i18n::MsgId::ToastCannotUndoLabel, &[("label", zn_i18n::Arg::Text(&entry.label))]),
+            zn_i18n::tf(zn_i18n::MsgId::ToastCannotUndoLabel, &[("label", zn_i18n::Arg::Text(&labels.join(", ")))]),
             Some(detail),
             ToastKind::Info,
             cx,
@@ -5440,41 +5458,27 @@ impl AppState {
     }
 
     pub fn undo(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.undo_running {
+            return false;
+        }
         let Some(entry) = self.undo_stack.take_undo() else {
             return false;
         };
         if matches!(entry.action, crate::undo::UndoAction::CannotUndo { .. }) {
-            self.skip_cannot_undo(&entry, cx);
+            self.skip_cannot_undo(entry, cx);
             return true;
         }
         if !self.guard_undo_target(&entry.action, cx) {
             self.undo_stack.restore_undo(entry);
             return false;
         }
-        match crate::undo::apply_undo_action(&*self.db, &entry.action, false) {
-            Ok(touched) => {
-                self.note_annotation_change(&entry.action);
-                let label = entry.label.clone();
-                let titles = self.undo_titles(&entry.action);
-                self.refresh_after_undo(&entry.action);
-                self.undo_stack.push_redo(entry);
-                if !touched.is_empty() {
-                    self.reindex_items(&touched);
-                }
-                self.services.acknowledge_db_self_write();
-                self.reload_after_write(cx);
-                self.toast(zn_i18n::tf(zn_i18n::MsgId::ToastUndidLabel, &[("label", zn_i18n::Arg::Text(&label))]), titles, ToastKind::Info, cx);
-                true
-            }
-            Err(err) => {
-                self.undo_stack.restore_undo(entry);
-                self.toast(zn_i18n::t(zn_i18n::MsgId::ToastUndoErr).to_string(), Some(err), ToastKind::Error, cx);
-                false
-            }
-        }
+        self.run_undo(entry, false, cx)
     }
 
     pub fn redo(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.undo_running {
+            return false;
+        }
         let Some(entry) = self.undo_stack.take_redo() else {
             return false;
         };
@@ -5482,24 +5486,78 @@ impl AppState {
             self.undo_stack.push_redo(entry);
             return false;
         }
-        match crate::undo::apply_undo_action(&*self.db, &entry.action, true) {
+        self.run_undo(entry, true, cx)
+    }
+
+    fn run_undo(&mut self, entry: crate::undo::UndoEntry, is_redo: bool, cx: &mut Context<Self>) -> bool {
+        // Many files can take long, so they are renamed in the background. Until then, no other undo starts.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let crate::undo::UndoAction::FileRename { db_file, .. } = &entry.action {
+            self.undo_running = true;
+            let (db_file, action) = (db_file.clone(), entry.action.clone());
+            let db_guard = self.services.begin_db_self_write();
+            let job = cx.background_executor().spawn(async move {
+                let _db_guard = db_guard;
+                let db = zn_db::db::rusqlite_backend::RusqliteBackend::open_existing(&db_file).map_err(|e| e.to_string())?;
+                crate::undo::apply_undo_action(&db, &action, is_redo)
+            });
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let result = job.await;
+                let _ = this.update(cx, |state, cx| {
+                    state.undo_running = false;
+                    state.finish_undo(entry, is_redo, result, cx)
+                });
+            })
+            .detach();
+            return true;
+        }
+        let result = crate::undo::apply_undo_action(&*self.db, &entry.action, is_redo);
+        self.finish_undo(entry, is_redo, result, cx)
+    }
+
+    fn finish_undo(
+        &mut self,
+        entry: crate::undo::UndoEntry,
+        is_redo: bool,
+        result: Result<Vec<String>, String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match result {
             Ok(touched) => {
                 self.note_annotation_change(&entry.action);
-                let label = entry.label.clone();
-                let titles = self.undo_titles(&entry.action);
+                let done = if is_redo { zn_i18n::MsgId::ToastRedidLabel } else { zn_i18n::MsgId::ToastUndidLabel };
+                let message = zn_i18n::tf(done, &[("label", zn_i18n::Arg::Text(&entry.label))]);
+                let mut detail = self.undo_titles(&entry.action);
+                if let crate::undo::UndoAction::FileRename { files, .. } = &entry.action
+                    && touched.len() < files.len()
+                {
+                    let left = [("count", zn_i18n::Arg::Int((files.len() - touched.len()) as i64))];
+                    detail = Some(zn_i18n::tf(zn_i18n::MsgId::ToastUndoFilesLeft, &left));
+                }
                 self.refresh_after_undo(&entry.action);
-                self.undo_stack.restore_undo(entry);
+                if is_redo {
+                    self.undo_stack.restore_undo(entry);
+                } else {
+                    self.undo_stack.push_redo(entry);
+                }
                 if !touched.is_empty() {
                     self.reindex_items(&touched);
                 }
                 self.services.acknowledge_db_self_write();
                 self.reload_after_write(cx);
-                self.toast(zn_i18n::tf(zn_i18n::MsgId::ToastRedidLabel, &[("label", zn_i18n::Arg::Text(&label))]), titles, ToastKind::Info, cx);
+                self.toast(message, detail, ToastKind::Info, cx);
                 true
             }
-            Err(err) => {
+            Err(err) if is_redo => {
                 self.undo_stack.push_redo(entry);
                 self.toast(zn_i18n::t(zn_i18n::MsgId::ToastRedoErr).to_string(), Some(err), ToastKind::Error, cx);
+                false
+            }
+            // The step is gone: it would fail again and keep the older ones out of reach.
+            Err(err) => {
+                let message = format!("{}: {}", zn_i18n::t(zn_i18n::MsgId::ToastUndoErr), entry.label);
+                let detail = [err, self.next_undo_hint()].join(". ");
+                self.toast(message, Some(detail), ToastKind::Error, cx);
                 false
             }
         }
@@ -7020,6 +7078,7 @@ impl AppState {
         {
             Ok(outcome) => {
                 self.services.acknowledge_db_self_write();
+                self.record_cannot_undo(zn_i18n::MsgId::SetRowSyncConflictPolicyLbl, &[]);
                 self.sync_conflicts = self.services.sync_conflicts();
                 self.reload_all_sync();
                 self.load_selected_detail_sync();
@@ -11852,6 +11911,74 @@ mod tests {
             assert!(st.redo(cx));
             assert_eq!(text(st, "volume"), "12");
             assert_eq!(last_message(st), ("Redid Edit Volume".into(), "“A paper”".into()));
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[gpui::test]
+    fn changes_that_cannot_be_undone_take_one_undo(cx: &mut gpui::TestAppContext) {
+        let (state, key, _) = undo_state(cx);
+        state.update(cx, |st, cx| {
+            st.patch_item_field(&key, "volume", json!("12"), cx);
+            let before = st.undo_stack.undo_len();
+            st.record_cannot_undo(zn_i18n::MsgId::DialogImportTitle, &[]);
+            for _ in 0..200 {
+                st.record_cannot_undo(zn_i18n::MsgId::ItemMenuRetrieveMetadata, std::slice::from_ref(&key));
+            }
+            assert_eq!(st.undo_stack.undo_len(), before + 2, "the older changes stay in the history");
+            assert!(st.undo(cx));
+            let (title, detail) = last_message(st);
+            let names = [zn_i18n::MsgId::DialogImportTitle, zn_i18n::MsgId::ItemMenuRetrieveMetadata]
+                .map(|id| zn_i18n::t(id).to_string().trim_end_matches('…').to_owned());
+            assert_eq!(title, format!("Cannot undo: {}", names.join(", ")));
+            assert!(detail.ends_with("again to undo: Edit Volume"), "{detail}");
+            assert!(st.undo(cx));
+            assert_eq!(last_message(st).0, "Undid Edit Volume");
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[gpui::test]
+    fn a_step_that_fails_does_not_keep_older_ones_out_of_reach(cx: &mut gpui::TestAppContext) {
+        let (state, key, col) = undo_state(cx);
+        state.update(cx, |st, cx| {
+            st.patch_item_field(&key, "volume", json!("12"), cx);
+            st.rename_collection(&col, "Later", cx);
+            let steps = st.undo_stack.undo_len();
+            st.rename_collection(&col, "Later", cx);
+            assert_eq!(st.undo_stack.undo_len(), steps, "nothing changed");
+            zn_db::db::collections::delete_collection(&*st.db, &col).unwrap();
+            assert!(!st.undo(cx));
+            let (title, detail) = last_message(st);
+            assert_eq!(title, "Could not undo: Rename Collection \"To read\" to \"Later\"");
+            assert!(detail.ends_with("again to undo: Edit Volume"), "{detail}");
+            assert!(st.undo(cx));
+            assert_eq!(last_message(st).0, "Undid Edit Volume");
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[gpui::test]
+    fn undo_leaves_what_somebody_else_changed_since(cx: &mut gpui::TestAppContext) {
+        let (state, key, col) = undo_state(cx);
+        state.update(cx, |st, cx| {
+            let shelf = create_collection(&*st.db, "Shelf", None, Some(USER_LIBRARY), CreateCollectionOptions::default()).unwrap().key;
+            st.reload_all_sync();
+            st.reparent_collection(&col, Some(&shelf), cx);
+            let name = zn_db::db::collections::UpdateCollectionPatch { name: Some("From a sync".into()), parent_key: None };
+            zn_db::db::collections::update_collection(&*st.db, &col, name).unwrap();
+            assert!(st.undo(cx));
+            let now = zn_db::db::collections::get_collection(&*st.db, &col).unwrap().unwrap();
+            assert_eq!((now.name.as_str(), now.parent_key), ("From a sync", None));
+
+            // A star on a paper that the list does not show.
+            zn_db::db::tags::add_tags(&*st.db, &key, &["Starred".to_owned()]).unwrap();
+            st.items.retain(|item| item.key != key);
+            let starred = |st: &AppState| get_item_detail(&*st.db, &key).unwrap().unwrap().tags.iter().any(|t| t.tag == "Starred");
+            st.toggle_star(&key, cx);
+            assert!(!starred(st));
+            assert!(st.undo(cx));
+            assert!(starred(st));
         });
     }
 

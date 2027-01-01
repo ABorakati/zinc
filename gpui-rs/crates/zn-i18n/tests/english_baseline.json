@@ -4391,6 +4391,7 @@
     "state.toast.cannot_undo_label": "Cannot undo: {label}",
     "state.toast.undo_again_hint": "Nothing was changed. Press {shortcut} again to undo: {label}",
     "state.toast.nothing_changed": "Nothing was changed.",
+    "state.toast.undo_files_left": "{count} files kept their name.",
     "state.toast.undo_title_and_more": "“{title}” and {count} more",
     "state.toast.redid_label": "Redid {label}",
     "state.toast.fulltext_lookup_finished": "Full-text lookup finished ({found}/{total} found)",

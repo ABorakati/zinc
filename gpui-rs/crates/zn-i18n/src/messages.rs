@@ -4419,6 +4419,7 @@ define_messages! {
     ToastUndidLabel => { key: "state.toast.undid_label", en: "Undid {label}", args: ["label"] },
     ToastCannotUndoLabel => { key: "state.toast.cannot_undo_label", en: "Cannot undo: {label}", args: ["label"] },
     ToastUndoAgainHint => { key: "state.toast.undo_again_hint", en: "Nothing was changed. Press {shortcut} again to undo: {label}", args: ["shortcut", "label"] },
+    ToastUndoFilesLeft => { key: "state.toast.undo_files_left", en: "{count} files kept their name.", args: ["count"] },
     ToastNothingChanged => { key: "state.toast.nothing_changed", en: "Nothing was changed." },
     ToastUndoTitleAndMore => { key: "state.toast.undo_title_and_more", en: "“{title}” and {count} more", args: ["title", "count"] },
     ToastRedidLabel => { key: "state.toast.redid_label", en: "Redid {label}", args: ["label"] },
