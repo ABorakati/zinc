@@ -482,6 +482,7 @@ impl crate::AppState {
         match removed {
             Ok(()) => {
                 self.clear_selection_after_delete(cx);
+                self.select_next_after_removal(keys, cx);
                 self.toast(
                     zn_i18n::tf(zn_i18n::MsgId::ToastRemovedFromCollection, &[("items", zn_i18n::Arg::Text(&items_text(keys.len())))]),
                     None,
@@ -525,6 +526,26 @@ impl crate::AppState {
                 ToastKind::Error,
                 cx,
             ),
+        }
+    }
+
+    /// After the Delete key removed `removed`, selects the item that the list chose before.
+    pub(crate) fn select_next_after_removal(&mut self, removed: &[String], cx: &mut Context<Self>) {
+        let Some((keys, next)) = self.extra.next_after_removal.take() else {
+            return;
+        };
+        if keys != removed {
+            return;
+        }
+        let at = if self.is_semantic_results_mode() {
+            self.hybrid_search_hits.iter().position(|hit| hit.key == next)
+        } else if self.fulltext_results_shown() {
+            self.fulltext_hits.iter().position(|hit| hit.key == next)
+        } else {
+            self.items.iter().position(|item| item.key == next)
+        };
+        if let Some(at) = at {
+            self.select_item(next, at, false, false, cx);
         }
     }
 
@@ -618,6 +639,9 @@ impl crate::AppState {
         }
         if needs_async_reload {
             self.reload_all_async(cx);
+        }
+        if let Some(keys) = erased_keys {
+            self.select_next_after_removal(keys, cx);
         }
 
         let mut parts: Vec<String> = Vec::new();

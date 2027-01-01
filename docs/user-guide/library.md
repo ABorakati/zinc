@@ -213,7 +213,7 @@ You can change any of these under Settings > Shortcuts. Add by Identifier does n
 | `+` and `-` | Open and close the attachments and notes under every item (see [Attachments and notes under an item](#attachments-and-notes-under-an-item)) |
 | `Enter` | Open the item's PDF, EPUB or snapshot |
 | `Ctrl+A` | Select all items |
-| `Delete` | Move to the Trash (asks first for several items). With an attachment or a note selected below an item, only that one is moved. In a collection: remove from the collection; the items stay in the library. In the Trash: delete permanently. |
+| `Delete` | Move to the Trash (asks first for several items). With an attachment or a note selected below an item, only that one is moved. In a collection: remove from the collection; the items stay in the library. In the Trash: delete permanently. Afterwards the next item is selected, so that you can press `Delete` again. |
 | `Shift+Delete` | Move to the Trash without asking; in a collection, move to the Trash instead of removing from it |
 | `1` to `9` | Add the tag coloured at that position to the selected items, or remove it when they all have it |
 

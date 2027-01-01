@@ -4903,6 +4903,9 @@ impl AppState {
         if self.apply_deleted_changes_in_memory(&changes, deleted) {
             self.reload_all_async(cx);
         }
+        if deleted {
+            self.select_next_after_removal(keys, cx);
+        }
         self.toast(
             if deleted {
                 zn_i18n::t(zn_i18n::MsgId::ToastMovedToTrash).to_string()

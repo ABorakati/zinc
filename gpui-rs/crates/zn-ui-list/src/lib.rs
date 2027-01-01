@@ -1112,7 +1112,10 @@ impl ItemsPaneView {
             }
             "delete" | "backspace" => {
                 cx.stop_propagation();
-                self.delete_selected(mods.shift, cx);
+                // The next row is selected afterwards: holding the key must not remove one after the other.
+                if !ev.is_held {
+                    self.delete_selected(mods.shift, cx);
+                }
             }
             "escape" => {
                 cx.stop_propagation();

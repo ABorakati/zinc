@@ -10,6 +10,10 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 - **Copy papers to another library (#135, @alberti42):** drag them from the list onto a group or onto **My Library** in the sidebar, or right-click them and choose **Copy to…** to pick a collection. Files, links, annotations and tags are copied too. Notes and AI notes only if you tick them, because everyone in a group can read them. If the paper is there already, you choose: **Merge** adds what is missing and shows you where the two differ, **Overwrite** makes the copy like the original.
 
+### Fixed
+
+- **Press Delete again for the next paper (#138, @alberti42):** after you remove a paper with `Delete` or `Shift+Delete`, Zinc selects the one below it, as a mail program does. Before, nothing was selected and the next `Delete` did nothing. Holding the key removes only one.
+
 ## [0.10.1] - 2027-01-01
 
 ### Added
