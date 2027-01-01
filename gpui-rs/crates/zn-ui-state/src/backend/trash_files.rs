@@ -15,7 +15,7 @@ use std::collections::HashSet;
 use gpui::Context;
 use zn_base::error::CoreResult;
 use zn_base::traits::{SqlBackend, SqlValue};
-use zn_ops::maintenance::{EraseReport, TrashCounts, erase_items_with_fs};
+use zn_ops::maintenance::{EraseReport, TagSnapshot, TrashCounts, erase_items_with_fs};
 
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ops::maintenance::EraseStorageConfig;
@@ -36,6 +36,7 @@ pub(crate) fn rename_tag_in_app(
     if clean.is_empty() || clean == old || !st.guard_writable(cx) {
         return;
     }
+    let before = TagSnapshot::take(&*st.db, st.library_id, Some(&[old, clean]));
     let renamed = zn_ops::maintenance::rename_tag(&*st.db, old, clean, st.library_id);
     match renamed {
         Ok(report) => {
@@ -51,7 +52,7 @@ pub(crate) fn rename_tag_in_app(
                 }
             }
             st.tag_filter = updated;
-            st.record_cannot_undo(zn_i18n::MsgId::DialogA11yRenameTag, &[]);
+            st.record_tag_change(format!("Rename tag \"{old}\" to \"{clean}\""), before);
             st.after_tag_change(cx);
             st.toast(
                 if report.merged {
@@ -84,6 +85,7 @@ pub(crate) fn merge_tag_in_app(
     if clean.is_empty() || clean == source || !st.guard_writable(cx) {
         return;
     }
+    let before = TagSnapshot::take(&*st.db, st.library_id, Some(&[source, clean]));
     let merged = zn_ops::maintenance::rename_tag(&*st.db, source, clean, st.library_id);
     match merged {
         Ok(report) => {
@@ -92,7 +94,7 @@ pub(crate) fn merge_tag_in_app(
             if had_source && !st.tag_filter.iter().any(|t| t == clean) {
                 st.tag_filter.push(clean.to_owned());
             }
-            st.record_cannot_undo(zn_i18n::MsgId::DialogA11yMergeTag, &[]);
+            st.record_tag_change(format!("Merge tag \"{source}\" into \"{clean}\""), before);
             st.after_tag_change(cx);
             st.toast(
                 zn_i18n::tf(zn_i18n::MsgId::ToastMergedTagInto, &[("old", zn_i18n::Arg::Text(source)), ("new", zn_i18n::Arg::Text(clean))]),
@@ -115,11 +117,12 @@ pub(crate) fn delete_tag_in_app(st: &mut AppState, tag: &str, cx: &mut Context<A
     if !st.guard_writable(cx) {
         return;
     }
+    let before = TagSnapshot::take(&*st.db, st.library_id, Some(&[tag]));
     let deleted = zn_ops::maintenance::delete_tags(&*st.db, &[tag.to_owned()], st.library_id);
     match deleted {
         Ok(report) => {
             st.tag_filter.retain(|t| t != tag);
-            st.record_cannot_undo(zn_i18n::MsgId::DialogDeleteTagConfirm, &[]);
+            st.record_tag_change(format!("Delete tag \"{tag}\""), before);
             st.after_tag_change(cx);
             st.toast(
                 zn_i18n::tf(zn_i18n::MsgId::ToastDeletedTagNamed, &[("tag", zn_i18n::Arg::Text(tag))]),
@@ -520,10 +523,11 @@ impl crate::AppState {
         if !self.guard_writable(cx) {
             return;
         }
+        let before = TagSnapshot::take(&*self.db, self.library_id, None);
         let deleted = zn_ops::maintenance::delete_automatic_tags(&*self.db, self.library_id);
         match deleted {
             Ok(report) => {
-                self.record_cannot_undo(zn_i18n::MsgId::TrashConfirmDeleteAutoTagsBtn, &[]);
+                self.record_tag_change(zn_i18n::t(zn_i18n::MsgId::TrashConfirmDeleteAutoTagsBtn).to_string(), before);
                 self.after_tag_change(cx);
                 let gone = if report.tags == 1 {
                     "1 automatic tag".to_owned()

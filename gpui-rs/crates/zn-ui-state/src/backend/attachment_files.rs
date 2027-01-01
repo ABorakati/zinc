@@ -42,6 +42,8 @@ mod native {
         left_behind: Vec<String>,
         online_only: usize,
         locked: usize,
+        /// The renamed files: the attachment, and the file name before and after.
+        renamed: Vec<(String, String, String)>,
     }
 
     impl FilesSummary {
@@ -55,6 +57,7 @@ mod native {
                 left_behind: report.left_behind.iter().map(|l| l.error.clone()).collect(),
                 online_only: report.online_only,
                 locked: report.locked,
+                renamed: Vec::new(),
             }
         }
 
@@ -178,6 +181,15 @@ mod native {
             .filter(|reason| !summary.skipped.contains(reason))
             .collect();
         summary.skipped.extend(extra);
+        let name = zn_db::files::storage::path_basename;
+        summary.renamed = plan
+            .items
+            .iter()
+            .filter(|item| {
+                !report.failed.iter().any(|f| f.key == item.key) && !report.skipped.iter().any(|s| s.key == item.key)
+            })
+            .map(|item| (item.key.clone(), name(&item.from).to_owned(), name(&item.to).to_owned()))
+            .collect();
         Ok(summary)
     }
 
@@ -435,7 +447,7 @@ mod native {
         fn run_attachment_job(
             &mut self,
             title: String,
-            // What Undo says about it: nothing for a copy, which leaves the library as it is.
+            // For a change that cannot be undone. A copy leaves the library as it is; a rename is recorded below.
             cannot_undo: Option<(zn_i18n::MsgId, Vec<String>)>,
             job: impl FnOnce() -> CoreResult<FilesSummary> + Send + 'static,
             cx: &mut Context<Self>,
@@ -451,6 +463,7 @@ mod native {
                                 if let Some((label, keys)) = cannot_undo {
                                     state.record_cannot_undo(label, &keys);
                                 }
+                                state.record_file_renames(&summary.renamed);
                                 state.services.acknowledge_db_self_write();
                                 state.reload_all_sync();
                                 state.load_selected_detail_sync();
@@ -481,6 +494,20 @@ mod native {
                 });
             })
             .detach();
+        }
+
+        /// Undo gives the files their old names back.
+        fn record_file_renames(&mut self, files: &[(String, String, String)]) {
+            let (Some(db_file), Some((_, before, after))) = (self.attachment_db_file().map(str::to_owned), files.first())
+            else {
+                return;
+            };
+            let label = if files.len() == 1 {
+                format!("Rename \"{before}\" to \"{after}\"")
+            } else {
+                format!("Rename {} files", files.len())
+            };
+            self.undo_stack.push(label, crate::undo::UndoAction::FileRename { db_file, files: files.to_vec() });
         }
 
         /// Ask for the linked files folder, then use it for new linked files.
@@ -564,7 +591,7 @@ mod native {
             };
             self.run_attachment_job(
                 "Renamed files".to_owned(),
-                Some((zn_i18n::MsgId::ItemMenuRenameFile, keys.clone())),
+                None,
                 move || job_rename(db_path, keys, None),
                 cx,
             );
@@ -606,7 +633,7 @@ mod native {
             };
             self.run_attachment_job(
                 "Renamed files".to_owned(),
-                Some((zn_i18n::MsgId::ItemMenuRenameFile, keys.clone())),
+                None,
                 move || job_rename(db_path, keys, Some(trimmed)),
                 cx,
             );

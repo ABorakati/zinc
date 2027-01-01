@@ -46,10 +46,12 @@ impl AppState {
             name: Some(name.to_owned()),
             parent_key: None,
         };
+        let before = zn_db::db::collections::get_collection(&*self.db, key).ok().flatten();
         match update_collection(&*self.db, key, patch) {
-            Ok(_) => {
+            Ok(after) => {
                 self.services.acknowledge_db_self_write();
-                self.record_cannot_undo(zn_i18n::MsgId::DialogRenameCollectionTitle, &[]);
+                let old = before.as_ref().map(|c| c.name.clone()).unwrap_or_default();
+                self.record_collection_edit(format!("Rename Collection \"{old}\" to \"{}\"", after.name), before, &after);
                 self.reload_after_write(cx);
             }
             Err(e) => self.toast(
@@ -61,11 +63,8 @@ impl AppState {
         }
     }
 
-    pub fn delete_collection(&mut self, key: &str, cx: &mut Context<Self>) {
-        if !self.guard_writable(cx) {
-            return;
-        }
-        // Snapshot the collection subtree (parent-before-child) and item memberships for Undo.
+    /// The collection and everything below it, each parent before its children, with the items in them, for Undo.
+    fn collection_snapshots(&self, key: &str) -> Vec<crate::undo::DeletedCollectionSnapshot> {
         let mut undo_snapshots = Vec::new();
         if let Ok(all_cols) = zn_db::db::collections::list_collections(&*self.db, self.library_id) {
             let mut queue = std::collections::VecDeque::new();
@@ -102,6 +101,29 @@ impl AppState {
                 }
             }
         }
+        undo_snapshots
+    }
+
+    /// Remember the name and the parent that a collection had, for Undo.
+    fn record_collection_edit(&mut self, label: String, before: Option<Collection>, after: &Collection) {
+        let Some(before) = before else {
+            return;
+        };
+        self.undo_stack.push(
+            label,
+            crate::undo::UndoAction::CollectionEdit {
+                key: after.key.clone(),
+                before: (before.name, before.parent_key),
+                after: (after.name.clone(), after.parent_key.clone()),
+            },
+        );
+    }
+
+    pub fn delete_collection(&mut self, key: &str, cx: &mut Context<Self>) {
+        if !self.guard_writable(cx) {
+            return;
+        }
+        let undo_snapshots = self.collection_snapshots(key);
         if let Err(e) = delete_collection(&*self.db, key) {
             self.toast(
                 zn_i18n::t(zn_i18n::MsgId::ToastDeleteCollectionErr).to_string(),
@@ -170,7 +192,8 @@ impl AppState {
         }
 
         let item_keys: Vec<String> = item_keys.into_iter().collect();
-        let changes = match self.write_items_deleted(&item_keys, true) {
+        let undo_snapshots = self.collection_snapshots(key);
+        let (changes, trash) = match self.write_items_deleted_unrecorded(&item_keys, true) {
             Ok(changes) => changes,
             Err(e) => {
                 self.toast(
@@ -185,6 +208,9 @@ impl AppState {
         self.apply_deleted_changes_in_memory(&changes, true);
 
         if let Err(e) = delete_collection(&*self.db, key) {
+            if let Some((label, action)) = trash {
+                self.undo_stack.push(label, action);
+            }
             self.reload_after_write(cx);
             self.toast(
                 zn_i18n::t(zn_i18n::MsgId::ToastDeleteCollectionErr).to_string(),
@@ -195,7 +221,13 @@ impl AppState {
             return;
         }
         self.services.acknowledge_db_self_write();
-        self.record_cannot_undo(zn_i18n::MsgId::DialogDeleteCollectionAndItemsConfirm, &[]);
+        let name = undo_snapshots.first().map(|root| root.name.clone()).unwrap_or_default();
+        let mut actions: Vec<_> = trash.into_iter().map(|(_, action)| action).collect();
+        actions.push(crate::undo::UndoAction::DeleteCollection { collections: undo_snapshots });
+        self.undo_stack.push(
+            format!("Delete Collection \"{name}\" and its items"),
+            crate::undo::UndoAction::Group(actions),
+        );
         for ck in &target_cols {
             self.collection_styles.forget(ck);
         }
@@ -246,10 +278,11 @@ impl AppState {
             name: None,
             parent_key: Some(new_parent_key.map(str::to_owned)),
         };
+        let before = zn_db::db::collections::get_collection(&*self.db, key).ok().flatten();
         match update_collection(&*self.db, key, patch) {
-            Ok(_) => {
+            Ok(after) => {
                 self.services.acknowledge_db_self_write();
-                self.record_cannot_undo(zn_i18n::MsgId::AskUpdateCollection, &[]);
+                self.record_collection_edit(format!("Move Collection \"{}\"", after.name), before, &after);
                 if let Some(pk) = new_parent_key {
                     self.expanded_collections.insert(pk.to_owned());
                 }

@@ -236,6 +236,19 @@ fn edit_title_changes_the_title_and_not_the_file(cx: &mut TestAppContext) {
         assert!(path.with_file_name(name).exists(), "{name}");
         assert_eq!(title(vcx), expected);
     }
+
+    // Undo gives the file its old name back, and the title that followed it.
+    let (first, second) = (path.with_file_name("first.pdf"), path.with_file_name("second.pdf"));
+    state.update(vcx, |s, cx| assert!(s.undo(cx)));
+    assert!(first.exists() && !second.exists());
+    assert_eq!(attachment_row(&fixture, ATT).1, first.to_string_lossy());
+    state.update(vcx, |s, cx| assert!(s.redo(cx)));
+    assert!(second.exists() && !first.exists());
+    for _ in 0..3 {
+        state.update(vcx, |s, cx| assert!(s.undo(cx)));
+    }
+    assert!(path.exists() && !first.exists() && !second.exists());
+    assert_eq!(title(vcx), "original.pdf");
 }
 
 #[gpui::test]

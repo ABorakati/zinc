@@ -473,6 +473,7 @@ impl AppState {
             "includeTrash": options.include_trash,
         });
         let clock = SystemClock;
+        let before = edit_key.and_then(|key| self.saved_search_value(key));
 
         let saved_key = if let Some(ek) = edit_key {
             if !ek.starts_with("MEM") {
@@ -532,9 +533,10 @@ impl AppState {
         };
 
         self.services.acknowledge_db_self_write();
-        self.record_cannot_undo(
+        self.record_saved_search_undo(
             if edit_key.is_some() { zn_i18n::MsgId::DialogA11yEditSavedSearch } else { zn_i18n::MsgId::SidebarNewSavedSearchTip },
-            &[],
+            &saved_key,
+            before,
         );
         self.active_advanced_search = None;
         self.active_advanced_search_tree = None;

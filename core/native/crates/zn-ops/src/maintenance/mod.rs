@@ -1,7 +1,7 @@
 //! Library maintenance: tag rename/merge/delete/prune, trash/erase, and attachment file rename planning & execution.
 //! Exact parity with `core/src/maintenance/{tags,erase,rename-files}.ts`, portable across native and `wasm32-unknown-unknown`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
@@ -1044,6 +1044,119 @@ pub fn delete_automatic_tags_at(
         .filter_map(|r| r.get_str("tag").map(str::to_owned))
         .collect();
     delete_tag_rows(db, &names, true, library_id, now_iso)
+}
+
+/// One row of `item_tags`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TagRow {
+    pub item_key: String,
+    pub tag: String,
+    pub kind: i64,
+}
+
+/// The tags of a library and the tag colours at one moment, to record what a change did to them.
+#[derive(Debug, Clone)]
+pub struct TagSnapshot {
+    library_id: i64,
+    tags: Option<Vec<String>>,
+    rows: BTreeSet<TagRow>,
+    colors: Vec<TagColor>,
+}
+
+/// What a change did to tags and tag colours; [`apply_tag_change`] takes it back or does it again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagChange {
+    pub removed: Vec<TagRow>,
+    pub added: Vec<TagRow>,
+    /// The colours before and after, if they changed.
+    pub colors: Option<(Vec<TagColor>, Vec<TagColor>)>,
+}
+
+impl TagSnapshot {
+    /// The rows of `tags`, or of every tag when it is `None`.
+    pub fn take(db: &dyn SqlBackend, library_id: i64, tags: Option<&[&str]>) -> CoreResult<Self> {
+        let tags: Option<Vec<String>> = tags.map(|tags| tags.iter().map(|t| (*t).to_owned()).collect());
+        let rows = tag_rows(db, library_id, tags.as_deref())?;
+        Ok(Self { library_id, tags, rows, colors: get_tag_colors(db)? })
+    }
+
+    /// What changed since this snapshot.
+    pub fn change_until_now(self, db: &dyn SqlBackend) -> CoreResult<TagChange> {
+        let now = tag_rows(db, self.library_id, self.tags.as_deref())?;
+        let colors = get_tag_colors(db)?;
+        Ok(TagChange {
+            removed: self.rows.difference(&now).cloned().collect(),
+            added: now.difference(&self.rows).cloned().collect(),
+            colors: (colors != self.colors).then_some((self.colors, colors)),
+        })
+    }
+}
+
+fn tag_rows(db: &dyn SqlBackend, library_id: i64, tags: Option<&[String]>) -> CoreResult<BTreeSet<TagRow>> {
+    let mut sql = "SELECT t.item_key, t.tag, t.type FROM item_tags t JOIN items i ON i.key = t.item_key
+         WHERE i.library_id = ?"
+        .to_owned();
+    let mut params = vec![SqlValue::Integer(library_id)];
+    if let Some(tags) = tags {
+        sql.push_str(&format!(" AND t.tag IN ({})", sql_placeholders(tags.len())));
+        params.extend(tags.iter().map(|tag| SqlValue::Text(tag.clone())));
+    }
+    Ok(db
+        .query_rows(&sql, &params)?
+        .iter()
+        .filter_map(|row| {
+            Some(TagRow {
+                item_key: row.get_str("item_key")?.to_owned(),
+                tag: row.get_str("tag")?.to_owned(),
+                kind: row.get_i64("type").unwrap_or(0),
+            })
+        })
+        .collect())
+}
+
+/// Take `change` back (`undo`) or do it again. Items that are gone for good are left out, and colours that somebody
+/// changed since then stay. Returns the items it wrote to.
+pub fn apply_tag_change(db: &dyn SqlBackend, change: &TagChange, undo: bool) -> CoreResult<Vec<String>> {
+    let (remove, add) = if undo { (&change.added, &change.removed) } else { (&change.removed, &change.added) };
+    with_tx(db, || {
+        let mut items = Vec::new();
+        for key in remove.iter().chain(add).map(|row| &row.item_key).collect::<BTreeSet<_>>() {
+            let library = db.query_rows("SELECT library_id FROM items WHERE key = ?", &[SqlValue::Text(key.clone())])?;
+            if let Some(library) = library.first().and_then(|row| row.get_i64("library_id")) {
+                assert_writable(db, library)?;
+                items.push(key.clone());
+            }
+        }
+        for row in remove {
+            db.execute(
+                "DELETE FROM item_tags WHERE item_key = ? AND tag = ? AND type = ?",
+                &[
+                    SqlValue::Text(row.item_key.clone()),
+                    SqlValue::Text(row.tag.clone()),
+                    SqlValue::Integer(row.kind),
+                ],
+            )?;
+        }
+        for row in add.iter().filter(|row| items.contains(&row.item_key)) {
+            db.execute(
+                "INSERT OR IGNORE INTO item_tags(item_key, tag, type) VALUES(?, ?, ?)",
+                &[
+                    SqlValue::Text(row.item_key.clone()),
+                    SqlValue::Text(row.tag.clone()),
+                    SqlValue::Integer(row.kind),
+                ],
+            )?;
+        }
+        finish_tag_items(db, &items, &default_now_iso())?;
+        if let Some((before, after)) = &change.colors {
+            let (from, to) = if undo { (after, before) } else { (before, after) };
+            if get_tag_colors(db)? == *from {
+                let to: Vec<(String, String)> = to.iter().map(|c| (c.name.clone(), c.color.clone())).collect();
+                set_tag_colors(db, &to)?;
+            }
+        }
+        Ok(items)
+    })
 }
 
 /// Remove `tagColors` entries whose tag no longer exists anywhere in `item_tags`.
@@ -2173,6 +2286,75 @@ mod tests {
                 .unwrap();
             }
         }
+    }
+
+    #[test]
+    fn a_tag_change_is_taken_back_and_done_again() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        for (key, tags) in [("AAAAAAAA", vec!["old", "new"]), ("BBBBBBBB", vec!["old"]), ("CCCCCCCC", vec!["new", "x"])] {
+            let tags: Vec<Value> = tags.into_iter().map(|t| json!({ "tag": t })).collect();
+            insert_test_item(&db, json!({ "key": key, "itemType": "book", "title": key, "tags": tags }), None, 0);
+        }
+        // An automatic tag stays automatic.
+        db.execute("UPDATE item_tags SET type = 1 WHERE item_key = 'BBBBBBBB'", &[]).unwrap();
+        db.execute("UPDATE item_tags SET type = 1 WHERE item_key = 'AAAAAAAA' AND tag = 'new'", &[]).unwrap();
+        set_tag_colors(&db, &[("old".into(), "#FF0000".into()), ("x".into(), "#00FF00".into())]).unwrap();
+        let state = || {
+            let data = db.query_rows("SELECT data FROM items ORDER BY key", &[]).unwrap();
+            let in_data: Vec<Value> = data
+                .iter()
+                .map(|r| serde_json::from_str::<Value>(r.get_str("data").unwrap()).unwrap()["tags"].clone())
+                .collect();
+            (tag_rows(&db, 1, None).unwrap(), get_tag_colors(&db).unwrap(), in_data)
+        };
+        finish_tag_items(&db, &["AAAAAAAA".into(), "BBBBBBBB".into(), "CCCCCCCC".into()], "2026-01-01").unwrap();
+        let before = state();
+
+        let snapshot = TagSnapshot::take(&db, 1, Some(&["old", "new"])).unwrap();
+        rename_tag(&db, "old", "new", 1).unwrap();
+        let change = snapshot.change_until_now(&db).unwrap();
+        let after = state();
+        assert_ne!(before, after);
+        assert_eq!(apply_tag_change(&db, &change, true).unwrap(), ["AAAAAAAA", "BBBBBBBB"]);
+        assert_eq!(state(), before);
+        assert_eq!(apply_tag_change(&db, &change, false).unwrap(), ["AAAAAAAA", "BBBBBBBB"]);
+        assert_eq!(state(), after);
+
+        // All automatic tags: a snapshot without names. Only what changed is recorded.
+        let snapshot = TagSnapshot::take(&db, 1, None).unwrap();
+        delete_automatic_tags(&db, 1).unwrap();
+        let change = snapshot.change_until_now(&db).unwrap();
+        assert_eq!(change.removed.len(), 1);
+        assert_eq!((change.removed[0].item_key.as_str(), change.removed[0].kind), ("BBBBBBBB", 1));
+        assert_eq!((change.added.as_slice(), &change.colors), ([].as_slice(), &None));
+        apply_tag_change(&db, &change, true).unwrap();
+        assert_eq!(state(), after);
+    }
+
+    #[test]
+    fn taking_back_a_tag_change_keeps_newer_colours_and_skips_erased_items() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        for key in ["AAAAAAAA", "BBBBBBBB"] {
+            let item = json!({ "key": key, "itemType": "book", "title": key, "tags": [{ "tag": "gone" }] });
+            insert_test_item(&db, item, None, 0);
+        }
+        set_tag_colors(&db, &[("gone".into(), "#FF0000".into())]).unwrap();
+        let snapshot = TagSnapshot::take(&db, 1, Some(&["gone"])).unwrap();
+        delete_tags(&db, &["gone".into()], 1).unwrap();
+        let change = snapshot.change_until_now(&db).unwrap();
+        assert!(change.colors.is_some());
+        db.execute("DELETE FROM items WHERE key = 'AAAAAAAA'", &[]).unwrap();
+        set_tag_colors(&db, &[("other".into(), "#0000FF".into())]).unwrap();
+
+        assert_eq!(apply_tag_change(&db, &change, true).unwrap(), ["BBBBBBBB"]);
+        assert_eq!(items_with_tag(&db, "gone", 1, false).unwrap(), ["BBBBBBBB"]);
+        assert_eq!(get_tag_colors(&db).unwrap()[0].name, "other");
+
+        // A group that became read-only refuses the change.
+        db.execute("INSERT INTO libraries(id, type, group_id, name, editable) VALUES(2, 'group', 7, 'Group', 0)", &[]).unwrap();
+        db.execute("UPDATE items SET library_id = 2", &[]).unwrap();
+        assert!(apply_tag_change(&db, &change, false).is_err());
+        assert_eq!(items_with_tag(&db, "gone", 2, false).unwrap(), ["BBBBBBBB"]);
     }
 
     fn insert_test_attachment(

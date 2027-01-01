@@ -51,7 +51,7 @@ use zn_engine_ctl::ai_skill::AiSkill;
 use zn_engine_ctl::terminal_command::TerminalCommand;
 use zn_http_fetch::FullTextJobProgress;
 #[cfg(not(target_arch = "wasm32"))]
-use zn_search::searches::store::SystemClock;
+pub(crate) use zn_search::searches::store::SystemClock;
 use zn_search::{
     search::fts::{SearchHit, SearchOpts, search_items},
     searches::{
@@ -235,7 +235,7 @@ static WASM_CLOCK_SEQ: AtomicI64 = AtomicI64::new(1);
 
 #[cfg(target_arch = "wasm32")]
 #[derive(Debug, Clone, Copy, Default)]
-struct SystemClock;
+pub(crate) struct SystemClock;
 
 #[cfg(target_arch = "wasm32")]
 impl Clock for SystemClock {
@@ -4270,6 +4270,7 @@ impl AppState {
             .collect();
         let db_opts = json!({ "match": if match_all { "all" } else { "any" } });
         let clock = SystemClock;
+        let before = edit_key.and_then(|key| self.saved_search_value(key));
 
         let saved_key = if let Some(ek) = edit_key {
             if !ek.starts_with("MEM") {
@@ -4327,9 +4328,10 @@ impl AppState {
         };
 
         self.services.acknowledge_db_self_write();
-        self.record_cannot_undo(
+        self.record_saved_search_undo(
             if edit_key.is_some() { zn_i18n::MsgId::DialogA11yEditSavedSearch } else { zn_i18n::MsgId::SidebarNewSavedSearchTip },
-            &[],
+            &saved_key,
+            before,
         );
         self.apply_saved_search_update_sync(&saved_key, final_name, match_all, active);
         self.searches_section_open = true;
@@ -4398,6 +4400,7 @@ impl AppState {
         if clean.is_empty() || !self.guard_library_writable(USER_LIBRARY, cx) {
             return;
         }
+        let before = self.saved_search_value(key);
         if !key.starts_with("MEM") {
             if let Err(e) =
                 update_saved_search(&*self.db, key, &json!({ "name": clean }), &SystemClock)
@@ -4415,7 +4418,7 @@ impl AppState {
         if let Some(d) = self.saved_search_defs.iter_mut().find(|s| s.key == key) {
             d.name = clean.to_owned();
         }
-        self.record_cannot_undo(zn_i18n::MsgId::DialogA11yRenameSavedSearch, &[]);
+        self.record_saved_search_undo(zn_i18n::MsgId::DialogA11yRenameSavedSearch, key, before);
         self.reload_after_write(cx);
     }
 
@@ -4423,6 +4426,7 @@ impl AppState {
         if !self.guard_library_writable(USER_LIBRARY, cx) {
             return;
         }
+        let before = self.saved_search_value(key);
         if !key.starts_with("MEM") {
             if let Err(e) = delete_saved_search(&*self.db, key) {
                 self.toast(
@@ -4435,7 +4439,7 @@ impl AppState {
             }
             self.services.acknowledge_db_self_write();
         }
-        self.record_cannot_undo(zn_i18n::MsgId::ToastDeletedSavedSearch, &[]);
+        self.record_saved_search_undo(zn_i18n::MsgId::ToastDeletedSavedSearch, key, before);
         self.saved_search_defs.retain(|s| s.key != key);
         if self.view == LibraryView::SavedSearch(key.to_owned()) {
             self.view = LibraryView::MyLibrary;
@@ -4867,6 +4871,20 @@ impl AppState {
         keys: &[String],
         deleted: bool,
     ) -> zn_base::error::CoreResult<Vec<DeletedItemChange>> {
+        let (changes, undo) = self.write_items_deleted_unrecorded(keys, deleted)?;
+        if let Some((label, action)) = undo {
+            self.undo_stack.push(label, action);
+        }
+        Ok(changes)
+    }
+
+    /// The same without the undo step, for a caller that records it together with another change.
+    fn write_items_deleted_unrecorded(
+        &mut self,
+        keys: &[String],
+        deleted: bool,
+    ) -> zn_base::error::CoreResult<(Vec<DeletedItemChange>, Option<(String, crate::undo::UndoAction)>)> {
+        let mut undo = None;
         let changes = db_set_items_deleted(&*self.db, keys, deleted)?;
         // FTS5 `search` filters `items.deleted = 0` at query time, so flipping `deleted` on a
         // top-level item never changes its FTS row. Only distinct parents of changed child items
@@ -4893,19 +4911,19 @@ impl AppState {
             } else {
                 format!("Restore {n} item(s)")
             };
-            self.undo_stack.push(
+            undo = Some((
                 undo_label,
                 crate::undo::UndoAction::TrashToggle {
                     item_keys: changed_keys,
                     trashed: deleted,
                 },
-            );
+            ));
         }
         if !reindex_parents.is_empty() {
             self.reindex_items(&reindex_parents);
         }
         self.services.acknowledge_db_self_write();
-        Ok(changes)
+        Ok((changes, undo))
     }
 
     pub fn set_items_deleted(&mut self, keys: &[String], deleted: bool, cx: &mut Context<Self>) {
@@ -4981,16 +4999,14 @@ impl AppState {
                 c.position = i;
             }
         }
+        let before = zn_ops::maintenance::TagSnapshot::take(&*self.db, self.library_id, Some(&[tag]));
         let saved = serde_json::to_value(&list)
             .map_err(|e| e.to_string())
             .and_then(|val| set_tag_colors(&*self.db, &val).map_err(|e| e.to_string()));
         match saved {
             Ok(_) => {
                 self.services.acknowledge_db_self_write();
-                self.record_cannot_undo(
-                    if color.is_some() { zn_i18n::MsgId::SidebarChangeColour } else { zn_i18n::MsgId::SidebarRemoveColour },
-                    &[],
-                );
+                self.record_tag_change(format!("Colour of tag \"{tag}\""), before);
                 self.reload_after_write(cx);
             }
             Err(e) => self.toast(zn_i18n::t(zn_i18n::MsgId::ToastSaveTagColorErr).to_string(), Some(e), ToastKind::Error, cx),
@@ -5302,10 +5318,55 @@ impl AppState {
         );
     }
 
+    /// Record a saved search that was created, changed or deleted; `before` is the search until then.
+    pub(crate) fn record_saved_search_undo(&mut self, label: zn_i18n::MsgId, key: &str, before: Option<Value>) {
+        let after = self.saved_search_value(key);
+        if before.is_none() && after.is_none() {
+            self.record_cannot_undo(label, &[]); // kept in memory only
+            return;
+        }
+        let name = before.as_ref().or(after.as_ref()).and_then(|s| s["name"].as_str()).unwrap_or_default();
+        self.undo_stack.push(
+            format!("{} \"{name}\"", zn_i18n::t(label).to_string().trim_end_matches('…')),
+            crate::undo::UndoAction::SavedSearch { key: key.to_owned(), before, after },
+        );
+    }
+
+    pub(crate) fn saved_search_value(&self, key: &str) -> Option<Value> {
+        let search = zn_search::searches::store::get_saved_search(&*self.db, key).ok()??;
+        serde_json::to_value(search).ok()
+    }
+
+    /// Record what a change did to tags and their colours since `before`.
+    pub(crate) fn record_tag_change(
+        &mut self,
+        label: String,
+        before: zn_base::error::CoreResult<zn_ops::maintenance::TagSnapshot>,
+    ) {
+        let action = match before.and_then(|before| before.change_until_now(&*self.db)) {
+            Ok(change) => crate::undo::UndoAction::Tags(change),
+            Err(_) => crate::undo::UndoAction::CannotUndo { item_keys: Vec::new() },
+        };
+        self.undo_stack.push(label, action);
+    }
+
+    /// What an undo or redo changes besides the lists: a renamed file, or the shown saved search that is gone now.
+    fn refresh_after_undo(&mut self, action: &crate::undo::UndoAction) {
+        match action {
+            crate::undo::UndoAction::FileRename { .. } => self.attachment_files_revision += 1,
+            crate::undo::UndoAction::SavedSearch { key, .. }
+                if self.view == LibraryView::SavedSearch(key.clone()) && self.saved_search_value(key).is_none() =>
+            {
+                self.view = LibraryView::MyLibrary;
+            }
+            _ => {}
+        }
+    }
+
     /// The papers that an undo or redo changed, for its message: the first title and how many more.
     fn undo_titles(&self, action: &crate::undo::UndoAction) -> Option<String> {
-        if matches!(action, crate::undo::UndoAction::DeleteCollection { .. }) {
-            return None; // its label names the collection
+        if matches!(action, crate::undo::UndoAction::DeleteCollection { .. } | crate::undo::UndoAction::Tags(_)) {
+            return None; // the label names the collection or the tag
         }
         let mut seen = HashSet::new();
         let keys: Vec<&str> = action.item_keys().filter(|key| seen.insert(*key)).collect();
@@ -5395,6 +5456,7 @@ impl AppState {
                 self.note_annotation_change(&entry.action);
                 let label = entry.label.clone();
                 let titles = self.undo_titles(&entry.action);
+                self.refresh_after_undo(&entry.action);
                 self.undo_stack.push_redo(entry);
                 if !touched.is_empty() {
                     self.reindex_items(&touched);
@@ -5425,6 +5487,7 @@ impl AppState {
                 self.note_annotation_change(&entry.action);
                 let label = entry.label.clone();
                 let titles = self.undo_titles(&entry.action);
+                self.refresh_after_undo(&entry.action);
                 self.undo_stack.restore_undo(entry);
                 if !touched.is_empty() {
                     self.reindex_items(&touched);
@@ -10432,9 +10495,19 @@ mod tests {
             );
 
             st.delete_collection_and_items(&collection.key, cx);
-            assert_eq!(st.undo_label(), Some("Delete Collection & Items"));
-            st.undo(cx);
-            assert_eq!(st.undo_label(), Some("Move 1001 item(s) to Trash"));
+            let count = |st: &AppState, sql: &str| {
+                st.db.query_rows(sql, &[]).expect("count")[0].get_i64("n").expect("a number")
+            };
+            let members = "SELECT count(*) AS n FROM collection_items ci JOIN items i ON i.key = ci.item_key
+                           WHERE i.title LIKE 'Bulk %' AND i.deleted = 0";
+            assert_eq!(count(st, members), 0);
+            assert_eq!(st.undo_label(), Some("Delete Collection \"Bulk\" and its items"));
+            assert!(st.undo(cx));
+            assert_eq!(count(st, members), 1001);
+            assert!(st.collections.iter().any(|c| c.key == collection.key && c.name == "Bulk"));
+            assert!(st.redo(cx));
+            assert_eq!(count(st, members), 0);
+            assert!(!st.collections.iter().any(|c| c.key == collection.key));
         });
         let _ = std::fs::remove_file(out);
     }
@@ -11755,21 +11828,21 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[gpui::test]
     fn undo_never_takes_back_an_older_change_instead_of_the_last_one(cx: &mut gpui::TestAppContext) {
-        let (state, key, col) = undo_state(cx);
+        let (state, key, _) = undo_state(cx);
         state.update(cx, |st, cx| {
             let text = |st: &AppState, field: &str| {
                 get_item_detail(&*st.db, &key).unwrap().unwrap().data[field].as_str().unwrap().to_owned()
             };
             // A good change, then one that Zinc cannot undo.
             st.patch_item_field(&key, "volume", json!("12"), cx);
-            st.rename_collection(&col, "Wrong name", cx);
+            st.create_child_note(&key, cx);
 
             assert!(st.undo(cx));
             assert_eq!(text(st, "volume"), "12", "the good change stays");
             let (title, detail) = last_message(st);
-            assert_eq!(title, "Cannot undo: Rename Collection");
+            assert_eq!(title, "Cannot undo: Add Note");
             let keys = crate::platform_keys("Ctrl+Z");
-            assert_eq!(detail, format!("Nothing was changed. Press {keys} again to undo: Edit Volume"));
+            assert_eq!(detail, format!("“A paper”. Nothing was changed. Press {keys} again to undo: Edit Volume"));
             assert!(st.redo_label().is_none(), "nothing was undone that could come back");
 
             assert!(st.undo(cx));
@@ -11843,8 +11916,138 @@ mod tests {
             assert!(starred(st));
             assert!(st.undo(cx));
             assert!(!starred(st));
-            st.undo(cx);
-            assert_eq!(last_message(st).0, "Cannot undo: Change colour");
+            assert!(st.undo(cx));
+            assert_eq!(last_message(st).0, "Undid Colour of tag \"Starred\"");
+            assert!(!st.tag_colors.iter().any(|(name, _)| name == "Starred"));
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[gpui::test]
+    fn undo_takes_back_changes_to_collections(cx: &mut gpui::TestAppContext) {
+        let (state, key, col) = undo_state(cx);
+        state.update(cx, |st, cx| {
+            let collection = |st: &AppState| {
+                let found = st.collections.iter().find(|c| c.key == col).map(|c| (c.name.clone(), c.parent_key.clone()));
+                found.expect("the collection")
+            };
+            let in_trash = |st: &AppState| {
+                let sql = "SELECT 1 FROM items WHERE key = ? AND deleted = 1";
+                !st.db.query_rows(sql, &[zn_base::traits::SqlValue::Text(key.clone())]).unwrap().is_empty()
+            };
+            st.add_items_to_collection(std::slice::from_ref(&key), &col, cx);
+            st.rename_collection(&col, "Read", cx);
+            assert!(st.undo(cx));
+            assert_eq!(collection(st), ("To read".into(), None));
+            assert_eq!(last_message(st).0, "Undid Rename Collection \"To read\" to \"Read\"");
+            assert!(st.redo(cx));
+            assert_eq!(collection(st).0, "Read");
+
+            let parent = create_collection(&*st.db, "Parent", None, Some(USER_LIBRARY), CreateCollectionOptions::default());
+            let parent = parent.unwrap().key;
+            st.reparent_collection(&col, Some(&parent), cx);
+            assert_eq!(collection(st).1, Some(parent.clone()));
+            assert!(st.undo(cx));
+            assert_eq!(collection(st), ("Read".into(), None));
+            assert!(st.redo(cx));
+            assert_eq!(collection(st).1, Some(parent.clone()));
+
+            // One step brings back the papers and both collections, each in its place.
+            st.delete_collection_and_items(&parent, cx);
+            assert!(!st.collections.iter().any(|c| c.key == col || c.key == parent));
+            assert!(in_trash(st));
+            assert!(st.undo(cx));
+            assert_eq!(collection(st), ("Read".into(), Some(parent)));
+            let item = get_item_detail(&*st.db, &key).unwrap().unwrap();
+            assert!(!in_trash(st));
+            assert!(item.collections.contains(&col));
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[gpui::test]
+    fn undo_takes_back_changes_to_tags(cx: &mut gpui::TestAppContext) {
+        let (state, key, _) = undo_state(cx);
+        state.update(cx, |st, cx| {
+            let tags = |st: &AppState| {
+                let item = get_item_detail(&*st.db, &key).unwrap().unwrap();
+                let mut tags: Vec<String> = item.tags.into_iter().map(|t| t.tag).collect();
+                tags.sort();
+                let colour = st.tag_colors.iter().find(|(name, _)| name.ends_with("-tag")).map(|(name, _)| name.clone());
+                (tags, colour.unwrap_or_default())
+            };
+            let is = |names: &[&str], colour: &str| {
+                (names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>(), colour.to_owned())
+            };
+            st.add_tag_to_items(std::slice::from_ref(&key), "a-tag", cx);
+            st.add_tag_to_items(std::slice::from_ref(&key), "b", cx);
+            st.set_tag_color("a-tag", Some("#ff0000"), cx);
+            let before = is(&["a-tag", "b"], "a-tag");
+            assert_eq!(tags(st), before);
+
+            st.rename_tag("a-tag", "c-tag", cx);
+            assert_eq!(tags(st), is(&["b", "c-tag"], "c-tag"));
+            assert!(st.undo(cx));
+            assert_eq!(tags(st), before);
+            assert_eq!(last_message(st).0, "Undid Rename tag \"a-tag\" to \"c-tag\"");
+            assert!(st.redo(cx));
+            assert_eq!(tags(st), is(&["b", "c-tag"], "c-tag"));
+            assert!(st.undo(cx));
+
+            st.merge_tag("a-tag", "b", cx);
+            assert_eq!(tags(st).0, ["b"]);
+            assert!(st.undo(cx));
+            assert_eq!(tags(st), before);
+
+            st.delete_tag("a-tag", cx);
+            assert_eq!(tags(st), is(&["b"], ""));
+            assert!(st.undo(cx));
+            assert_eq!(tags(st), before);
+
+            st.db.execute("UPDATE item_tags SET type = 1 WHERE tag = 'b'", &[]).unwrap();
+            st.delete_automatic_tags(cx);
+            assert_eq!(tags(st).0, ["a-tag"]);
+            assert!(st.undo(cx));
+            assert_eq!(tags(st), before);
+
+            st.set_tag_color("a-tag", None, cx);
+            assert_eq!(tags(st).1, "");
+            assert!(st.undo(cx));
+            assert_eq!(tags(st), before);
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[gpui::test]
+    fn undo_takes_back_changes_to_saved_searches(cx: &mut gpui::TestAppContext) {
+        let (state, ..) = undo_state(cx);
+        state.update(cx, |st, cx| {
+            let condition = |value: &str| {
+                vec![SavedSearchCondition { field: "title".into(), operator: "contains".into(), value: value.into() }]
+            };
+            st.save_saved_search(None, "Papers", true, condition("paper"), cx);
+            let LibraryView::SavedSearch(key) = st.view.clone() else { panic!("the new search is shown") };
+            let search = |st: &AppState| {
+                let found = st.saved_search_defs.iter().find(|s| s.key == key);
+                found.map(|s| (s.name.clone(), s.conditions[0].value.clone())).unwrap_or_default()
+            };
+            let is = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+            assert!(st.undo(cx));
+            assert_eq!(search(st), is("", ""));
+            assert_eq!(st.view, LibraryView::MyLibrary, "a search that is gone is not shown");
+            assert!(st.redo(cx));
+            assert_eq!(search(st), is("Papers", "paper"));
+
+            st.save_saved_search(Some(&key), "Books", true, condition("book"), cx);
+            st.rename_saved_search(&key, "All books", cx);
+            st.delete_saved_search(&key, cx);
+            assert_eq!(search(st), is("", ""));
+            assert!(st.undo(cx));
+            assert_eq!(search(st), is("All books", "book"));
+            assert!(st.undo(cx));
+            assert_eq!(search(st), is("Books", "book"));
+            assert!(st.undo(cx));
+            assert_eq!(search(st), is("Papers", "paper"));
         });
     }
 

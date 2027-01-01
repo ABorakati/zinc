@@ -1109,7 +1109,7 @@
     "dialog.delete_collection.body": "The items inside are kept in your library; only the collection is removed.",
     "dialog.delete_collection_and_items.body": "The collection, its subcollections, and all items inside will be moved to Trash.",
     "dialog.delete_collection_and_items.confirm": "Delete Collection & Items",
-    "dialog.delete_saved_search.body": "Its search conditions are removed for good. The items it finds stay in your library.",
+    "dialog.delete_saved_search.body": "The items it finds stay in your library.",
     "dialog.delete_tag.body": "The tag will be removed from all matching items in your library.",
     "dialog.delete_tag.confirm": "Delete Tag",
     "dialog.edit_title.hint": "Zinc shows this title in the library. The file keeps its name.",

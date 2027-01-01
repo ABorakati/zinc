@@ -2085,7 +2085,7 @@
     },
     "dialog.first_sync.local_zotero_body": "ستُطبَّق التغييرات والحذوفات التي تُجرى في Zotero على مكتبتك في Zinc أيضًا. ينسخ Zinc مكتبته أولاً حتى تتمكن من الرجوع إليها.\n\nيقرأ Zinc مكتبة Zotero فقط، أما الكتابة فيها فلها مفتاح منفصل يبدأ متوقفًا.\n\n{backup}",
     "dialog.delete_collection.body": "ستبقى العناصر الموجودة بداخلها في مكتبتك؛ ستُزال المجموعة فقط.",
-    "dialog.delete_saved_search.body": "ستُزال شروط البحث نهائيًا، وستبقى العناصر التي يعثر عليها في مكتبتك.",
+    "dialog.delete_saved_search.body": "ستبقى العناصر التي يعثر عليها في مكتبتك.",
     "dialog.delete_tag.body": "سيُزال هذا الوسم من جميع العناصر المطابقة في مكتبتك.",
     "dialog.delete_tag.confirm": "حذف الوسم",
     "dialog.delete_collection_and_items.body": "ستُنقل المجموعة ومجموعاتها الفرعية وجميع العناصر بداخلها إلى سلة المهملات.",
