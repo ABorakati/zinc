@@ -2836,11 +2836,41 @@ impl SettingsView {
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.))
+                            .w_full()
+                            .child(
+                                div()
+                                    .w(px(150.))
+                                    .flex_none()
+                                    .text_size(px(12. * theme.scale))
+                                    .text_color(theme.muted_foreground)
+                                    .child(tr(MsgId::SettingsRowFileName)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .max_w(px(320.))
+                                    .child(self.name_pattern_input.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5 * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .child(example_text),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
                             .items_center()
                             .gap(px(8.))
                             .child(
                                 div()
-                                    .w(px(120.))
+                                    .w(px(150.))
                                     .flex_none()
                                     .text_size(px(12. * theme.scale))
                                     .text_color(theme.muted_foreground)
@@ -2864,31 +2894,7 @@ impl SettingsView {
                             .w_full()
                             .child(
                                 div()
-                                    .w(px(120.))
-                                    .flex_none()
-                                    .text_size(px(12. * theme.scale))
-                                    .text_color(theme.muted_foreground)
-                                    .child(tr(MsgId::SettingsRowFileName)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .max_w(px(320.))
-                                    .child(self.name_pattern_input.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(8.))
-                            .w_full()
-                            .child(
-                                div()
-                                    .w(px(120.))
+                                    .w(px(150.))
                                     .flex_none()
                                     .text_size(px(12. * theme.scale))
                                     .text_color(theme.muted_foreground)
@@ -2901,12 +2907,6 @@ impl SettingsView {
                                     .max_w(px(320.))
                                     .child(self.agent_folder_input.clone()),
                             ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5 * theme.scale))
-                            .text_color(theme.muted_foreground)
-                            .child(example_text),
                     )
                     .child(
                         div()
