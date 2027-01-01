@@ -2945,6 +2945,68 @@ pub(crate) fn unique_name_for_plan(
     unique_name_with(dir, name, Some(taken), exists)
 }
 
+fn same_bytes(a: &str, b: &str) -> bool {
+    std::fs::read(a).is_ok_and(|a| std::fs::read(b).is_ok_and(|b| a == b))
+}
+
+/// Chooses the folder for each agent file, so that the files of two papers never share one.
+#[derive(Default)]
+struct AgentFolders<'a> {
+    /// The agent files of each paper: where they are, and whether this plan places them.
+    files: HashMap<&'a str, Vec<(&'a str, bool)>>,
+    /// The paper that got a folder in this plan.
+    given: HashMap<String, &'a str>,
+}
+
+impl<'a> AgentFolders<'a> {
+    /// The folder `first` for the agent file `from` of `paper`, or `first (2)` and so on.
+    fn choose(
+        &mut self,
+        first: String,
+        paper: &'a str,
+        from: &str,
+        copy: bool,
+        taken: &HashSet<String>,
+        exists: &dyn Fn(&str) -> bool,
+    ) -> String {
+        let name = path_basename(from);
+        let files = self.files.get(paper).map(Vec::as_slice).unwrap_or_default();
+        let mut dir = first.clone();
+        for i in 2.. {
+            let key = normalized_path_cmp_key(&dir);
+            let given = self.given.get(&key);
+            let to = join_path(&dir, &[name]);
+            let fits = || {
+                if same_on_disk(&path_dirname(from), &dir) || !exists(&dir) {
+                    return true;
+                }
+                if exists(&to) {
+                    // An earlier copy of the same files. Zinc does not know whose files are in a folder of copies.
+                    return copy
+                        && files.iter().all(|(file, placed)| {
+                            !placed || same_bytes(file, &join_path(&dir, &[path_basename(file)]))
+                        });
+                }
+                given.is_some()
+                    || files.iter().any(|(file, _)| normalized_path_cmp_key(&path_dirname(file)) == key)
+                    || std::fs::read_dir(&dir).is_ok_and(|mut entries| {
+                        entries.all(|entry| {
+                            entry.is_ok_and(|entry| {
+                                JUNK_FILES.contains(&entry.file_name().to_string_lossy().to_lowercase().as_str())
+                            })
+                        })
+                    })
+            };
+            if given.is_none_or(|other| *other == paper) && !taken.contains(&path_cmp_key(&to)) && fits() {
+                self.given.insert(key, paper);
+                break;
+            }
+            dir = format!("{first} ({i})");
+        }
+        dir
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn plan_relocate(
     db: &dyn SqlBackend,
@@ -3030,6 +3092,18 @@ pub fn plan_relocate(
             uses.add(path);
         }
         resolved.insert(key, p);
+    }
+
+    let mut agent_folders = AgentFolders::default();
+    for r in rows.iter().filter(|r| r.get_i64("deleted") != Some(1)) {
+        let key = r.get_str("key").unwrap_or("");
+        if let Some(paper) = r.get_str("parent_key")
+            && let Some(file) = resolved.get(key).and_then(Option::as_deref)
+            && is_agent_file(path_basename(file))
+        {
+            let placed = wanted.as_ref().is_none_or(|wanted| wanted.contains(key));
+            agent_folders.files.entry(paper).or_default().push((file, placed));
+        }
     }
 
     let mut taken = HashSet::new();
@@ -3158,16 +3232,8 @@ pub fn plan_relocate(
                 push_skip("the subfolder pattern leaves the storage folder", None);
                 continue;
             }
-            if agent_file_of.is_some() {
-                let first = dir.clone();
-                for i in 2..1000 {
-                    if same_on_disk(&path_dirname(from), &dir)
-                        || unique_name_for_plan(&dir, &name, &taken, from, exists, file_size) == name
-                    {
-                        break;
-                    }
-                    dir = format!("{first} ({i})");
-                }
+            if let Some(paper) = agent_file_of {
+                dir = agent_folders.choose(dir, paper, from, copy, &taken, exists);
             } else {
                 let p = planned_name(db, &s, &name, parent_key)?;
                 name = fit_name(&dir, &p.name);
@@ -3578,9 +3644,9 @@ pub fn run_move(
             match std::fs::remove_file(&item.from) {
                 Ok(()) => {
                     let dir = path_dirname(&item.from);
-                    if let Some(ref own_d) = own
-                        && is_inside(&dir, own_d)
-                    {
+                    // Zinc made a folder for the agent files of each paper, too.
+                    let own_folder = own.as_ref().is_some_and(|own| is_inside(&dir, own));
+                    if own_folder || is_agent_file(path_basename(&item.from)) {
                         prune_empty_dirs(&dir, &path_dirname(&dir));
                     } else if let Some(ref s_dir) = s.dir
                         && s.prune_empty_dirs

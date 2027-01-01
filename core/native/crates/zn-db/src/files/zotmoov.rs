@@ -2011,9 +2011,43 @@ mod tests {
         let papers = ["PAPERAA2".to_owned()];
         assert_eq!(agent_files_left_out(&db, &papers).unwrap(), ["NOTESAA2", "OTHERAA2"], "still agent files");
 
-        // "Convert to stored" on the paper takes them back.
+        // Another paper with the same text, moved later. A new file of a paper goes to the others.
+        set("{%t}").unwrap();
+        let moved = |key: &str| {
+            let rows = db.query_rows("SELECT path FROM attachments WHERE item_key = ?", &[SqlValue::Text(key.to_owned())]);
+            let path = PathBuf::from(rows.unwrap()[0].get_str("path").unwrap());
+            assert!(path.exists());
+            path.strip_prefix(dir.join("later")).unwrap().to_string_lossy().replace('\\', "/")
+        };
+        assert_eq!(run(OrganizeAction::ToStored, "", &["PAPERAA2", "PAPERAA3"]).moved, 4);
+        for (key, name) in [("NOTESAA2", "AGENTS.md"), ("NOTESAA3", "AGENTS.md"), ("OTHERAA3", "AGENTS-methods.md")] {
+            std::fs::write(own.join(key).join(name), "the same").unwrap();
+        }
+        for (keys, folders) in [
+            (["OTHERAA2"].as_slice(), ["Quiet rooms/AGENTS-methods.md"].as_slice()),
+            (&["NOTESAA3"], &["Quiet rooms (2)/AGENTS.md"]),
+            (&["NOTESAA2", "OTHERAA3"], &["Quiet rooms/AGENTS.md", "Quiet rooms (2)/AGENTS-methods.md"]),
+        ] {
+            assert_eq!(run(OrganizeAction::Move, "later", keys).moved, keys.len());
+            assert_eq!(keys.iter().map(|key| moved(key)).collect::<Vec<_>>(), folders);
+        }
+        // Also when the two papers have files with different names.
+        assert_eq!(run(OrganizeAction::Copy, "names", &["NOTESAA2", "OTHERAA3"]).copied, 2);
+        assert_eq!(std::fs::read_dir(dir.join("names")).unwrap().count(), 2);
+        // The same again makes no second copy; with a changed file, all files go into a new folder.
+        for folders in [2, 2, 3] {
+            run(OrganizeAction::Copy, "again", &["NOTESAA2", "OTHERAA2", "NOTESAA3", "OTHERAA3"]);
+            assert_eq!(std::fs::read_dir(dir.join("again")).unwrap().count(), folders);
+            if std::fs::metadata(dir.join("once")).is_ok() {
+                std::fs::write(dir.join("later/Quiet rooms/AGENTS.md"), "changed").unwrap();
+            }
+            std::fs::write(dir.join("once"), "").unwrap();
+        }
+
+        // "Convert to stored" on the paper takes them back, and leaves no empty folder.
         assert_eq!(run(OrganizeAction::ToStored, "", &["PAPERAA2"]).moved, 2);
-        assert_eq!(std::fs::read_to_string(own.join("NOTESAA2/AGENTS.md")).unwrap(), "AGENTS.md of PAPERAA2!!");
+        assert_eq!(std::fs::read_to_string(own.join("NOTESAA2/AGENTS.md")).unwrap(), "changed");
+        assert!(!dir.join("later/Quiet rooms").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
