@@ -470,7 +470,7 @@ impl Call<'_> {
     fn creators(&self, paper: &PatternMeta) -> String {
         let mut names: Vec<String> = creators_of(paper, self.name).map(|creator| self.creator(creator)).collect();
         if let Some(max) = self.option("max").and_then(|max| max.parse::<i32>().ok()) {
-            if max < 0 {
+            if max.is_negative() {
                 // The last ones, beginning with the very last.
                 names.reverse();
             }
@@ -701,6 +701,13 @@ mod tests {
             (r#"{{ volume suffix="-" }}{{ year prefix="-" }}"#, "114-2026"),
             (r#"{{ issue suffix=" - " }}{{ volume prefix=" no. " }}"#, "no. 114"),
             (r#"{{ year }} - {{ issue }}"#, "2026 -"),
+            (r#"{{ volume suffix=" - " }}{{ year prefix=", " }}"#, "114 - , 2026"),
+            (r#"{{ volume suffix=" - " }}{{ year prefix=" - " }}"#, "114 - 2026"),
+            (r#"{{ volume }}{{ year prefix=" - " }}"#, "114 - 2026"),
+            (r#"{{ volume suffix="(" }}{{ year prefix="(" }}"#, "114((2026"),
+            (r#"{{ publicationTitle case="lower" }}"#, "journal of cold atoms"),
+            (r#"{{ publicationTitle case="sentence" }} {{ title replaceFrom="C" replaceTo="c" case="sentence" }}"#, "Journal of Cold Atoms Cold atoms a review"),
+            (r#"{{ title start="11" case="title" }}"#, "A Review"),
         ] {
             assert_eq!(name(template, &paper), expected, "{template}");
         }
@@ -723,6 +730,25 @@ mod tests {
             ("authorsCount == 2", true),
             ("{{ authorsCount >= 10 }}", false),
             ("authorsCount < 10", true),
+            ("authorsCount < 2", false),
+            ("authorsCount > 2", false),
+            ("authorsCount > 1", true),
+            ("authorsCount <= 1", false),
+            ("authorsCount <= 2", true),
+            ("authorsCount <= 3", true),
+            ("authorsCount >= 1", true),
+            ("authorsCount >= 2", true),
+            ("authorsCount >= 3", false),
+            ("authorsCount != 2", false),
+            ("authorsCount != 1", true),
+            ("authorsCount != 3", true),
+            // Not numbers, so they are compared as texts.
+            ("\"10\" < \"9a\"", true),
+            ("\"1.x\" == \"1.0\"", false),
+            ("\"\" < \"0\"", true),
+            ("\"2.\" == \"2\"", false),
+            ("\"1.5e1\" == \"15\"", false),
+            ("\".5\" == \"0.5\"", false),
             ("{{ authorsCount }} != \"2.0\"", false),
             ("itemType == 'JOURNALARTICLE'", true),
             ("\"book\" == itemType", false),
@@ -741,6 +767,7 @@ mod tests {
     fn only_a_slash_of_the_template_makes_a_folder() {
         let mut paper = article(&["Smith/Jones"]);
         let folders = |template: &str, paper: &PatternMeta| expand_pattern(template, paper, &PatternOptions::default());
+        assert_eq!(expand(r#"{{ year prefix=" - " }}/{{ volume prefix=" - " }}"#, &paper), "2026\u{1}114", "no separator at the start");
         assert_eq!(folders("{{ authors }}/{{ year }}", &paper), ["SmithJones", "2026"]);
         assert_eq!(folders("{{ collectionPath }}/{{ issue }}/{{ year }}", &paper), ["Physics", "AtomsIons", "2026"]);
         assert_eq!(folders(r#"{{ authors suffix=" - " }}/{{ year suffix="/../" }}"#, &paper), ["SmithJones", "2026"]);
@@ -766,6 +793,7 @@ mod tests {
             ("{{ if title }}x", "{{ endif }} is missing"),
             ("x{{ endif }}", "{{ endif }} without {{ if … }}"),
             ("{{ if title }}a{{ else }}b{{ else }}c{{ endif }}", "{{ else }} after {{ else }}"),
+            ("{{ if title }}a{{ else }}b{{ elseif year }}c{{ endif }}", "{{ elseif }} after {{ else }}"),
             ("{{ if }}a{{ endif }}", "a condition is not complete"),
             ("{{ if \"a\" }}a{{ endif }}", "\"a\" is not compared with anything"),
             ("{{ if title = \"a\" }}a{{ endif }}", "this is not expected here: = \"a\" }}a{{ "),
@@ -775,7 +803,8 @@ mod tests {
             assert_eq!(validate_pattern(template).as_deref(), Some(reason), "{template}");
         }
         assert!(expand("{{ title", &article(&[])).is_empty());
-        assert!(mistake(&"x".repeat(3000)).is_some());
+        assert_eq!(mistake(&"x".repeat(2000)), None);
+        assert_eq!(mistake(&"x".repeat(2001)).as_deref(), Some("the template is too long"));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
