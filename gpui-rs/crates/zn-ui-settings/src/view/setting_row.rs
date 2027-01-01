@@ -3938,7 +3938,7 @@ impl SettingsView {
                 .text_color(color)
                 .child(text)
         };
-        let switch = self.render_backup_switch(snap, theme, cx);
+        let switches = self.render_backup_switches(snap, theme, cx);
         let copies = &snap.disk.library_copies;
         let none = copies.is_empty().then(|| {
             text(tr(MsgId::SettingsFilesNoBackups).to_string(), theme.muted_foreground)
@@ -4041,7 +4041,7 @@ impl SettingsView {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(switch)
+            .child(switches)
             .children(question)
             .children(none)
             .children(rows)
@@ -4052,32 +4052,45 @@ impl SettingsView {
                     .border_color(theme.border)
                     .child(text(tr(MsgId::SettingsBackupSameDisk).to_string(), theme.muted_foreground)),
             )
+            .child(
+                text(tr(MsgId::SettingsBackupOwnScript).to_string(), theme.muted_foreground)
+                    .debug_selector(|| "settings-backup-own-script".into()),
+            )
+            .child(
+                text("zinc backup-library backup.sqlite --exclude-cache-data".to_owned(), theme.foreground)
+                    .font_family(theme.font_mono.clone()),
+            )
             .into_any_element()
     }
 
-    /// The switch for the backups before a sync. Turning it off asks first, in a dialog.
-    fn render_backup_switch(
+    /// The switches for the backups before a sync. Turning these off and leaving out cache data ask
+    /// first, in a dialog.
+    fn render_backup_switches(
         &self,
         snap: &SettingsSnapshot,
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> Div {
+        use zn_ui_state::BackupQuestion;
+        fn ask(state: &mut AppState, question: BackupQuestion, cx: &mut Context<AppState>) {
+            state.open_dialog = Some(ActiveDialog::ConfirmBackupChange(question));
+            cx.notify();
+        }
+        let text = |text: SharedString| {
+            div()
+                .text_size(px(12. * theme.scale))
+                .text_color(theme.foreground)
+                .child(text)
+        };
         let on = snap.disk.backs_up_before_sync;
         let bytes: u64 = snap.disk.library_copies.iter().filter(|c| c.before_sync).map(|c| c.bytes).sum();
         let size = (bytes > 0).then(|| zn_ui_state::size_in_mb(bytes));
         let label = tr(MsgId::SettingsBackupBeforeSync);
-        div()
+        let daily = div()
             .flex()
             .items_center()
             .gap(px(12.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(12. * theme.scale))
-                    .text_color(theme.foreground)
-                    .child(label.clone()),
-            )
+            .child(text(label.clone()).flex_1().min_w_0())
             .child(
                 toggle_switch("settings-backup-before-sync", on, theme)
                     .aria_label(label)
@@ -4085,15 +4098,41 @@ impl SettingsView {
                     .on_click(cx.listener(move |this, _ev, _window, cx| {
                         this.state.clone().update(cx, |s, cx| {
                             if on {
-                                let question = zn_ui_state::BackupQuestion::TurnOff { size: size.clone() };
-                                s.open_dialog = Some(ActiveDialog::ConfirmBackupChange(question));
-                                cx.notify();
+                                ask(s, BackupQuestion::TurnOff { size: size.clone() }, cx);
                             } else {
                                 s.set_backup_before_sync(true, false, cx);
                             }
                         });
                     })),
-            )
+            );
+        let exclude = snap.disk.backups_exclude_cache_data;
+        let label = tr(MsgId::SettingsBackupExcludeCache);
+        let without_cache = on.then(|| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .child(
+                    div().flex_1().min_w_0().child(text(label.clone())).child(
+                        text(tr(MsgId::SettingsBackupExcludeCacheDesc)).text_color(theme.muted_foreground),
+                    ),
+                )
+                .child(
+                    toggle_switch("settings-backup-exclude-cache", exclude, theme)
+                        .aria_label(label)
+                        .debug_selector(|| "settings-backup-exclude-cache".into())
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            this.state.clone().update(cx, |s, cx| {
+                                if exclude {
+                                    s.set_backups_exclude_cache_data(false, cx);
+                                } else {
+                                    ask(s, BackupQuestion::ExcludeCacheData, cx);
+                                }
+                            });
+                        })),
+                )
+        });
+        div().flex().flex_col().gap(px(8.)).child(daily).children(without_cache)
     }
 }
 

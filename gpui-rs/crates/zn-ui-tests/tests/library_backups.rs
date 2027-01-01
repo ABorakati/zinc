@@ -161,6 +161,22 @@ fn the_backups_before_a_sync_are_turned_off_after_a_question(cx: &mut TestAppCon
     };
     assert!(is_on(cx));
     assert!(warning(cx).contains("Zinc copies its library first"));
+    assert!(cx.debug_bounds("settings-backup-own-script").is_some());
+
+    let excludes = |cx: &mut VisualTestContext| cx.read(|cx| state.read(cx).backups_exclude_cache_data());
+    click(cx, "settings-backup-exclude-cache");
+    click(cx, "backup-change-cancel");
+    click(cx, "settings-backup-exclude-cache");
+    assert!(cx.debug_bounds("backup-change-own").is_none(), "Zinc still makes its daily backup");
+    pass(cx, 4);
+    click(cx, "backup-change-confirm");
+    assert!(!excludes(cx), "4 seconds are too early");
+    pass(cx, 1);
+    click(cx, "backup-change-confirm");
+    assert!(excludes(cx) && is_on(cx));
+    assert!(cx.debug_bounds("backup-change-confirm").is_none());
+    click(cx, "settings-backup-exclude-cache");
+    assert!(!excludes(cx), "complete backups again, without a question");
 
     click(cx, "settings-backup-before-sync");
     click(cx, "backup-change-own");
@@ -186,6 +202,8 @@ fn the_backups_before_a_sync_are_turned_off_after_a_question(cx: &mut TestAppCon
     click(cx, "backup-change-confirm");
     assert!(!is_on(cx));
     assert!(cx.debug_bounds("backup-change-confirm").is_none());
+    assert!(cx.debug_bounds("settings-backup-exclude-cache").is_none(), "it concerns these backups only");
+    assert!(cx.debug_bounds("settings-backup-own-script").is_some(), "the command is there in any case");
     assert_eq!(before_sync(cx), 1, "the box ticked before Cancel was forgotten");
     assert!(warning(cx).contains("Zinc makes no copy of it first"));
     let for_zotero_org = cx.read(|cx| state.read(cx).first_sync_warning(zn_ui_state::SyncPartner::ZoteroOrg));

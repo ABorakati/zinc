@@ -34,6 +34,7 @@ fn tool_message(name: &str, action: Option<&str>) -> Option<MsgId> {
         ("manage_tags", None) => MsgId::AskManageTags,
         ("export_items", None) => MsgId::AskExportItems,
         ("import_items", None) => MsgId::AskImportItems,
+        ("backup_library", None) => MsgId::AskBackupLibrary,
         _ => return None,
     })
 }
@@ -70,6 +71,7 @@ fn argument_message(name: &str) -> Option<MsgId> {
         "write_to_pdf" => MsgId::AskArgWriteToPdf,
         "content" => MsgId::AskArgContent,
         "dry_run" | "dryRun" => MsgId::AskArgDryRun,
+        "excludeCacheData" => MsgId::AskArgExcludeCacheData,
         "in_place" => MsgId::AskArgInPlace,
         "include_bibliography" => MsgId::AskArgIncludeBibliography,
         "input_path" => MsgId::AskArgInputPath,

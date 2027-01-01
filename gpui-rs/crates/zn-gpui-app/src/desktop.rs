@@ -2633,6 +2633,9 @@ fn finish_startup_with_state(
             launch.demo,
             std::env::var("ZN_AUTOMATION").ok().as_deref(),
         );
+    if startup_error.is_none() {
+        app_state.update(cx, |s, cx| s.read_files_after_restore(cx));
+    }
     if main_window_stays {
         zn_ui_state::backend::reopen_tabs_after_first_picture(&app_state, had_prev_crash, cx);
     }

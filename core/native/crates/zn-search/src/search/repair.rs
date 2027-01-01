@@ -14,7 +14,7 @@ use zn_base::traits::{SqlBackend, SqlRow, SqlValue};
 use crate::search::fts::{index_columns, index_item_in_transaction, with_tx};
 
 /// The rowid up to which the items are checked, or [`DONE`].
-const POSITION: &str = "search_index_checked";
+const POSITION: &str = zn_db::migrations::SEARCH_INDEX_CHECKED;
 const DONE: &str = "done";
 /// Start of the names under which changes wait to be indexed, one for each [`IndexLater`].
 const WAITING: &str = "search_index_waiting:";

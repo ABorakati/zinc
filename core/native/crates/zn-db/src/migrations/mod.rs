@@ -21,6 +21,9 @@ pub const SEARCHES_SCHEMA_SQL: &str = include_str!("../../schema/searches.sql");
 pub const DUPLICATES_SCHEMA_SQL: &str = include_str!("../../schema/duplicates.sql");
 
 pub const SCHEMA_HEAD: u32 = 9;
+
+/// In `meta`: how far the full-text index is checked, see `zn_search::search::repair`.
+pub const SEARCH_INDEX_CHECKED: &str = "search_index_checked";
 #[cfg(not(target_arch = "wasm32"))]
 const DEFAULT_KEEP_BACKUPS: usize = 3;
 
@@ -1005,6 +1008,11 @@ fn ensure_indexes(db: &dyn SqlBackend) {
          DROP INDEX IF EXISTS item_tags_tag;",
     );
     ensure_quick_all_update_trigger(db);
+    // If this fails, the library is still marked as a backup, and the next start tries again.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Err(error) = crate::library_backup::finish_restored_backup(db) {
+        eprintln!("The search indexes of the restored library could not be made: {error}");
+    }
     let _ = db.execute_batch(&pristine_sql("sync_pristine", "sync_sent", "sync_outbox", "websync_versions", "suppress"));
 }
 
