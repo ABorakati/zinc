@@ -62,6 +62,12 @@ under [Other changes](#other-changes); several of those have no `Zinc:` comment.
   happens while a window makes its swapchain. Both hold the lock of `crates/zn-gpu-lock`, which
   explains it. Debug builds do not name graphics objects unless `WGPU_DEBUG=1` is set.
 
+## `gpui_linux/src/linux/x11/client.rs`
+
+- **A held key is marked as held (`is_held`).** X11 repeats the press of a held key and, unless
+  asked not to, sends a release before each. Zinc asks for repeats without releases, and keeps
+  the keys that are down. Without it, a held Delete key emptied the list.
+
 ## `gpui_wgpu/src/cosmic_text_system.rs`
 
 - **Right-to-left punctuation and space run grouping (`compute_run_spans`).** Upstream
