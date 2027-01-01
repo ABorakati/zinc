@@ -2730,7 +2730,7 @@
     "settings.files.example_paper": "Example paper",
     "settings.files.file_name": "File name",
     "settings.files.find_paper": "Find a paper in your library",
-    "settings.files.for_example": "e.g.",
+    "settings.files.for_example": "e.g.,",
     "settings.files.keeps_name": "The file keeps its name",
     "settings.files.lib_changed_body": "Restart Zinc to open {path}",
     "settings.files.lib_changed_title": "Library file changed",

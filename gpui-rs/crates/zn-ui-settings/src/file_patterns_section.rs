@@ -37,11 +37,13 @@ impl Pattern {
         }
     }
 
-    fn example(self) -> &'static str {
+    fn example(self) -> Option<&'static str> {
         match self {
-            Self::FileName => "{%a - }{%y}{ - %t}",
-            Self::Papers => "{%a}/{%y}",
-            Self::AiNotes => DEFAULT_AGENT_FOLDER,
+            Self::FileName => Some(
+                r#"{{ year }} {{ authors max="1" }}{{ if authorsCount > 1 }}-{{ authors max="-1" }}{{ endif }}"#,
+            ),
+            Self::Papers => Some(r#"{{ creators max="1" }}/{{ year }}"#),
+            Self::AiNotes => None,
         }
     }
 
@@ -66,7 +68,7 @@ impl Pattern {
 struct Field {
     pattern: Pattern,
     input: Entity<ZnTextInput>,
-    example: Entity<ZnTextInput>,
+    example: Option<Entity<ZnTextInput>>,
     /// The saved pattern that the field showed last.
     saved: String,
 }
@@ -105,12 +107,14 @@ impl FilePatterns {
                     cx.notify();
                 }),
             ));
-            let example = cx.new(|cx| {
-                ZnTextInput::new("", cx)
-                    .with_value(pattern.example())
-                    .with_read_only()
-                    .with_font_size(12.)
-                    .with_aria_label(format!("{} {}", tr(MsgId::SettingsFilesForExample), tr(pattern.label())))
+            let example = pattern.example().map(|example| {
+                cx.new(|cx| {
+                    ZnTextInput::new("", cx)
+                        .with_value(example)
+                        .with_read_only()
+                        .with_font_size(12.)
+                        .with_aria_label(format!("{} {}", tr(MsgId::SettingsFilesForExample), tr(pattern.label())))
+                })
             });
             Field { pattern, input, example, saved }
         });
@@ -193,7 +197,7 @@ impl FilePatterns {
             s.attachment_storage()
         });
         let now = pattern.of(&view);
-        // An empty field for AI notes stands for the default, which it then shows.
+        // An empty field for file names or AI notes stands for the default, which it then shows.
         if now == text || text.is_empty() {
             field.saved = now.to_owned();
             if now != text {
@@ -420,61 +424,27 @@ fn render_field(
             false,
         ),
     };
-    let example = div()
-        .flex()
-        .flex_row_dir(theme.dir)
-        .items_center()
-        .gap(px(4.))
-        .flex_1()
-        .min_w(px(210.))
-        .child(
-            div()
-                .flex_none()
-                .text_size(px(12. * theme.scale))
-                .text_color(theme.muted_foreground)
-                .child(tr(MsgId::SettingsFilesForExample)),
-        )
-        .child(div().flex_1().min_w_0().child(field.example.clone()));
-    // In a narrow window the example goes below the field.
-    let row = labelled(tr(field.pattern.label()), theme).items_start().child(
-        div()
-            .flex()
-            .flex_row_dir(theme.dir)
-            .flex_wrap()
-            .items_center()
-            .gap(px(8.))
-            .flex_1()
-            .min_w_0()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(180.))
-                    .max_w(px(320.))
-                    .child(field.input.clone()),
-            )
-            .child(example),
-    );
-    let mut block = div().flex().flex_col().gap(px(3.)).w_full().child(row);
+    let line = |text: SharedString| {
+        div().text_size(px(12. * theme.scale)).text_color(theme.muted_foreground).text_start(theme.dir).child(text)
+    };
+    let mut label = div().flex().flex_row_dir(theme.dir).items_center().w_full().child(line(tr(field.pattern.label())).flex_none());
+    if let Some(example) = &field.example {
+        label = label
+            .child(line(format!("\u{a0}— {}\u{a0}", tr(MsgId::SettingsFilesForExample)).into()).flex_none())
+            .child(div().flex_1().min_w_0().child(example.clone()));
+    }
+    let mut block = div().flex().flex_col().gap(px(3.)).w_full().child(label).child(field.input.clone());
     if let Some(result) = result {
         block = block.child(
             div()
-                .flex()
-                .flex_row_dir(theme.dir)
-                .gap(px(8.))
-                .child(div().w(px(LABEL_WIDTH)).flex_none())
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(11.5 * theme.scale))
-                        .text_color(if mistake { theme.destructive } else { theme.foreground })
-                        .text_start(theme.dir)
-                        .debug_selector({
-                            let result = result.clone();
-                            move || format!("pattern-result {result}")
-                        })
-                        .child(result),
-                ),
+                .text_size(px(11.5 * theme.scale))
+                .text_color(if mistake { theme.destructive } else { theme.foreground })
+                .text_start(theme.dir)
+                .debug_selector({
+                    let result = result.clone();
+                    move || format!("pattern-result {result}")
+                })
+                .child(result),
         );
     }
     block.into_any_element()

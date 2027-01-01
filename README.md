@@ -193,7 +193,7 @@ Built in, no plugin to install:
 
 Built in, no plugin to install:
 
-- **Keep attachments in your own folder** (for example in OneDrive), as linked files, with a subfolder pattern in ZotMoov's wildcards such as `{%a}/{%y}`. One click applies ZotMoov's defaults.
+- **Keep attachments in your own folder** (for example in OneDrive), as linked files, with subfolders and file names from a template, in the syntax of Zotero. One click applies ZotMoov's defaults.
 - New files from the browser, imports and Find Full Text **go there automatically**, named `Author - Year - Title` from their item and tagged `zotmoov`.
 - **Move or copy existing attachments** there with a preview first, convert linked files back to stored files, and delete files with their items.
 - **Attach Newest File** from a folder such as Downloads.

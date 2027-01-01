@@ -12,15 +12,16 @@ use serde_json::{Map, Value};
 
 use zn_base::error::{CoreError, CoreResult};
 use crate::db::attachments::is_agent_file;
+use crate::files::name_template::DEFAULT_FILE_NAME;
 use crate::files::zotmoov::{
-    PATTERN_HELP, PatternOptions, base_name_for, clean_segment, expand_pattern, meta_of_item,
+    PATTERN_HELP, PatternOptions, clean_segment, expand_pattern, meta_of_item, name_from_paper,
     strip_accents, validate_pattern,
 };
 use zn_base::traits::{FsBackend, SqlBackend, SqlValue};
 use zn_base::util::platform_dirs::{DirInput, join_path, zotero_profiles_dir};
 
 /// The folder for the agent files of a paper, when the user set none.
-pub const DEFAULT_AGENT_FOLDER: &str = "AGENTS {%a} {%y} {%t}";
+pub const DEFAULT_AGENT_FOLDER: &str = r#"AGENTS {{ creators max="1" suffix=" " }}{{ year suffix=" " }}{{ title truncate="60" }}"#;
 pub const RELATIVE_PREFIX: &str = "attachments:";
 pub const USER_LIBRARY: i64 = 1;
 pub const ZOTMOOV_EXTENSIONS: &[&str] = &["pdf", "epub", "docx", "djvu"];
@@ -607,7 +608,7 @@ pub struct StorageConfig {
     pub allowed_ext: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rename: Option<bool>,
-    /// File name pattern for renames (`{%a - }{%y}{ - %t}`); empty means creator, year, title.
+    /// Template for file names; empty means `DEFAULT_FILE_NAME`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_pattern: Option<String>,
     /// Folder pattern for the agent files of a paper; empty means `DEFAULT_AGENT_FOLDER`.
@@ -1778,7 +1779,7 @@ pub struct StorageView {
     pub behavior: String,
     pub allowed_ext: Vec<String>,
     pub rename: bool,
-    /// File name pattern for renames; empty means creator, year, title.
+    /// Template for file names, never empty.
     pub file_pattern: String,
     /// Folder pattern for the agent files of a paper.
     pub agent_folder: String,
@@ -1881,7 +1882,10 @@ pub fn storage_view_with(
         },
         allowed_ext: s.allowed_ext.unwrap_or_default(),
         rename: s.rename.unwrap_or(false),
-        file_pattern: s.file_pattern.unwrap_or_default(),
+        file_pattern: s
+            .file_pattern
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| DEFAULT_FILE_NAME.to_owned()),
         agent_folder: s
             .agent_folder
             .filter(|p| !p.is_empty())
@@ -2190,38 +2194,11 @@ pub fn planned_name(
     let mut out = name.to_owned();
     let mut renamed = false;
     if s.rename
-        && let Some(pk) = parent_key.filter(|k| !k.is_empty())
+        && let Some(paper) = parent_key.filter(|k| !k.is_empty())
+        && let Some(base) = name_from_paper(db, s, Some(paper))?
     {
-        let pattern_base = if s.file_pattern.is_empty() {
-            None
-        } else {
-            crate::files::zotmoov::pattern_file_name(
-                db,
-                &s.file_pattern,
-                Some(pk),
-                &s.undefined_str,
-                s.strip_diacritics,
-            )?
-        };
-        if let Some(base) = pattern_base {
-            out = format!("{base}{}", path_extname(name));
-            renamed = true;
-        } else {
-            let rows = db.query_rows(
-                "SELECT creators_summary, year, title FROM items WHERE key = ?",
-                &[SqlValue::Text(pk.to_owned())],
-            )?;
-            if let Some(p) = rows.first()
-                && let Some(base) = base_name_for(
-                    p.get_str("creators_summary"),
-                    p.get_i64("year"),
-                    p.get_str("title"),
-                )
-            {
-                out = format!("{base}{}", path_extname(name));
-                renamed = true;
-            }
-        }
+        out = format!("{base}{}", path_extname(name));
+        renamed = true;
     }
     if s.strip_diacritics {
         out = strip_accents(&out);

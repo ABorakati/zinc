@@ -4,7 +4,7 @@ use gpui::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext
 use zn_base::traits::{SqlBackend as _, SqlValue};
 use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 use zn_ui_settings::SettingsView;
-use zn_ui_state::{AppState, StoragePatch};
+use zn_ui_state::{AppState, DEFAULT_FILE_NAME, StoragePatch};
 
 const FILE_NAME: &str = "text-input File name";
 const PAPERS: &str = "text-input Subfolder for papers";
@@ -119,7 +119,7 @@ fn each_pattern_shows_what_it_gives_for_a_paper(cx: &mut TestAppContext) {
     rig.type_in(FILE_NAME, "{%y} {%t}");
     assert!(rig.shows("pattern-result 2020 Quiet rooms.pdf"));
     assert_eq!(rig.saved()[1], "{%a}/{%y}");
-    assert_eq!(rig.saved()[0], "");
+    assert_eq!(rig.saved()[0], DEFAULT_FILE_NAME);
     rig.cx.simulate_keystrokes("enter");
     assert_eq!(rig.saved()[0], "{%y} {%t}");
 
@@ -175,7 +175,18 @@ fn a_mistake_is_shown_and_not_saved(cx: &mut TestAppContext) {
     rig.click(FILE_NAME);
     assert_eq!(rig.saved()[1], "");
 
-    // An empty field for AI notes goes back to the default.
+    rig.type_in(FILE_NAME, "{{ autor }}");
+    assert!(rig.shows("pattern-result Not saved: unknown name: autor"));
+    rig.type_in(FILE_NAME, r#"{{ authors max="1" }} {{ volume prefix="vol. " }}"#);
+    assert!(rig.shows("pattern-result Smith.pdf"));
+    rig.click(PAPERS);
+    assert_ne!(rig.saved()[0], DEFAULT_FILE_NAME);
+
+    // An empty field for file names or AI notes goes back to the default.
+    rig.type_in(FILE_NAME, "");
+    assert!(rig.shows("pattern-result Smith - 2020 - Quiet rooms.pdf"));
+    rig.click(PAPERS);
+    assert_eq!(rig.saved()[0], DEFAULT_FILE_NAME);
     rig.type_in(AI_NOTES, "Notes {%y}");
     rig.click(FILE_NAME);
     assert_eq!(rig.saved()[2], "Notes {%y}");
@@ -213,12 +224,12 @@ fn an_example_can_be_copied_but_not_changed(cx: &mut TestAppContext) {
     let mut rig = open(cx, &fixture);
     let key = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
 
-    rig.click("text-input e.g. Subfolder for papers");
+    rig.click("text-input e.g., Subfolder for papers");
     rig.cx.simulate_input("x");
     rig.cx.simulate_keystrokes(&format!("{key}-a {key}-x backspace"));
     rig.cx.simulate_keystrokes(&format!("{key}-a {key}-c"));
     let copied = rig.cx.read_from_clipboard().and_then(|c| c.text());
-    assert_eq!(copied.as_deref(), Some("{%a}/{%y}"));
+    assert_eq!(copied.as_deref(), Some(r#"{{ creators max="1" }}/{{ year }}"#));
 
     rig.click(PAPERS);
     rig.cx.simulate_keystrokes(&format!("{key}-v"));
@@ -245,7 +256,7 @@ fn a_field_that_is_left_shows_what_was_saved(cx: &mut TestAppContext) {
     }
 
     rig.type_in(FILE_NAME, "{%t}");
-    assert_eq!(rig.saved()[0], "");
+    assert_eq!(rig.saved()[0], DEFAULT_FILE_NAME);
     app.update(rig.cx, |app, cx| app.flush_pending_edits(cx));
     assert_eq!(rig.saved()[0], "{%t}");
 
