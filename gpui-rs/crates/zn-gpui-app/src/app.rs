@@ -3976,6 +3976,36 @@ impl ZincApp {
             pill
         });
 
+        // The message of the search index can be closed while it goes on.
+        let index_pill = self.state.read(cx).fulltext_index_percent().map(|percent| {
+            let line = SharedString::from(self.state.read(cx).fulltext_index_status().unwrap_or_default());
+            let pill = div()
+                .id("status-index-pill")
+                .debug_selector(|| "status-index-pill".into())
+                .flex_row_dir(theme.dir)
+                .h(px(18.))
+                .items_center()
+                .gap(px(4.))
+                .rounded_full()
+                .px(px(if show_sync_label { 7. } else { 5. }))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .tooltip(move |_window, cx| cx.new(|_| StatusTooltip(line.clone())).into())
+                .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                    this.state.update(cx, |s, cx| s.open_settings(Some("files"), cx));
+                }))
+                .child(icon("search", 11., theme.primary_deep));
+            pill.when(show_sync_label, |pill| {
+                pill.child(
+                    div()
+                        .text_size(px(11. * theme.scale))
+                        .text_color(theme.primary_deep)
+                        .whitespace_nowrap()
+                        .child(tf(MsgId::StatusIndexingPercent, &[("percent", Arg::Int(percent as i64))])),
+                )
+            })
+        });
+
         // Said here too, because the scan window is rarely open.
         let watch_pill = self
             .state
@@ -4147,6 +4177,7 @@ impl ZincApp {
                     .children(update_pill)
                     .child(conn_pill)
                     .when_some(sync_pill, |d, pill| d.child(pill))
+                    .children(index_pill)
                     .children(watch_pill)
                     // Notification bell: unread count, opens the tray of past toasts
                     .child(

@@ -10,6 +10,10 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 - **Copy papers to another library (#135, @alberti42):** drag them from the list onto a group or onto **My Library** in the sidebar, or right-click them and choose **Copy to…** to pick a collection. Files, links, annotations and tags are copied too. Notes and AI notes only if you tick them, because everyone in a group can read them. If the paper is there already, you choose: **Merge** adds what is missing and shows you where the two differ, **Overwrite** makes the copy like the original.
 
+### Fixed
+
+- **Stop the search index (#140, @alberti42):** the message of **Rebuild** and **Index missing files** has a **Stop** button, and so has the row in **Settings > Files**. Before, the index could only be stopped by quitting Zinc. If you close the message, it no longer comes back; the status bar shows **Indexing…** until the index is done. The files that Zinc reads by itself after an import show there too, and **Stop** ends that as well.
+
 ## [0.10.1] - 2027-01-01
 
 ### Added

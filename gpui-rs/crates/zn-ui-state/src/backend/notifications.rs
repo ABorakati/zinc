@@ -260,6 +260,11 @@ impl AppState {
             .toasts
             .iter()
             .any(|t| t.id == id && t.action == Some(ToastAction::DownloadSemanticModel));
+        if self.is_search_index_message(id) {
+            // The index goes on without its message. It is shown in the status bar.
+            self.notifications.retain(|n| n.id != id);
+            self.refresh_unread_count();
+        }
         self.toasts.retain(|t| t.id != id);
         if dismissed_legacy_model_notice && !self.semantic.legacy_notice_dismissed {
             self.semantic.legacy_notice_dismissed = true;

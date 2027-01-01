@@ -315,8 +315,9 @@ pub struct AppState {
     fast_boot: bool,
     #[cfg(not(target_arch = "wasm32"))]
     fulltext_index_progress: Option<Arc<fulltext_index::IndexProgress>>,
+    /// The user stopped the last update of the search index.
     #[cfg(not(target_arch = "wasm32"))]
-    fulltext_missing_scan_in_flight: Arc<AtomicBool>,
+    search_index_stopped: bool,
     pub attachments_base_dir: Option<String>,
     pub is_demo: bool,
     cite_runtime: Arc<CiteRuntime>,
@@ -1665,7 +1666,7 @@ impl AppState {
             #[cfg(not(target_arch = "wasm32"))]
             fulltext_index_progress: None,
             #[cfg(not(target_arch = "wasm32"))]
-            fulltext_missing_scan_in_flight: Arc::new(AtomicBool::new(false)),
+            search_index_stopped: false,
             attachments_base_dir,
             is_demo,
             cite_runtime,

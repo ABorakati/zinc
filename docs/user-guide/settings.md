@@ -281,6 +281,7 @@ Where the library, Zotero's data and the attachments live. The storage rows are 
 | Folder and file names | Strip diacritics; the text `%U` stands for in subfolder patterns. | Off; `undefined` |
 | Delete files with their items | Delete the file when a linked attachment in the storage folder is deleted permanently. A second switch removes folders that become empty. | Off; empty folders removed: On |
 | Attach newest file from | The folder (for example Downloads) used by **Attach Newest File**. Switch: ask for the file name first. | None; ask: Off |
+| Search index maintenance | **Rebuild** reads the text of all files again; **Index missing files** reads only the files that have no text yet. **Stop** ends it after the current file, and the text read until then stays. Zinc also reads files without text by itself, for example after an import or when the Connector saves a PDF. After **Stop** it does not, until you press one of the two buttons or start Zinc again. Meanwhile the status bar shows **Indexing…**; click it to come here. | |
 | Update feeds automatically | Not available yet. | |
 
 ## AI
