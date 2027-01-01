@@ -1554,6 +1554,7 @@ fn security_surfaces_use_only_critical_messages() {
         ("zn-ui-chrome/src/overlays.rs", "fn render_question_dialog("),
         ("zn-ui-chrome/src/overlays.rs", "fn render_attachment_confirm_dialog("),
         ("zn-ui-chrome/src/overlays.rs", "ActiveDialog::ConfirmFirstSync(partner) =>"),
+        ("zn-ui-chrome/src/overlays/backup_dialog.rs", "fn render_backup_question("),
         ("zn-ui-chrome/src/overlays.rs", "ActiveDialog::ConfirmBulkEdit {"),
         ("zn-ui-chrome/src/overlays.rs", "ActiveDialog::ConfirmMoveAttachments {"),
         ("zn-ui-chrome/src/overlays.rs", "ActiveDialog::ConfirmConvertToStored { keys, summary } =>"),
@@ -2683,6 +2684,7 @@ fn qps_ploc_renders_translated_surfaces_without_english_leaks(cx: &mut TestAppCo
         },
         ActiveDialog::ConfirmFirstSync(zn_ui_state::SyncPartner::ZoteroOrg),
         ActiveDialog::ConfirmFirstSync(zn_ui_state::SyncPartner::LocalZotero),
+        ActiveDialog::ConfirmBackupChange(zn_ui_state::BackupQuestion::TurnOff { size: Some("1 MB".into()) }),
         ActiveDialog::ConfirmEmptyTrash { count: 3 },
         ActiveDialog::ConfirmDeleteCollection {
             key: "COL1".into(),

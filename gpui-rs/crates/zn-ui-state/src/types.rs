@@ -1261,6 +1261,14 @@ pub enum SyncPartner {
     LocalZotero,
 }
 
+/// A change to the backups before a sync. The dialog lets the person accept it only after a few
+/// seconds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackupQuestion {
+    /// `size` is that of the daily backups that are there, which can be deleted with it.
+    TurnOff { size: Option<String> },
+}
+
 #[derive(Debug, Clone)]
 pub enum ActiveDialog {
     NewCollection {
@@ -1283,6 +1291,7 @@ pub enum ActiveDialog {
     },
     /// What a library's first sync can do, and the advice to make a backup.
     ConfirmFirstSync(SyncPartner),
+    ConfirmBackupChange(BackupQuestion),
     /// A permanent delete, collection removal or automatic-tag clean-up waiting to be accepted.
     TrashConfirm(crate::backend::trash_files::TrashConfirm),
     /// A question while items are being added: the item is already in the library, which of several found items to add,

@@ -696,6 +696,8 @@ struct DiskReads {
     web_extractors: zn_ui_state::WebExtractorsStatus,
     #[cfg(not(target_arch = "wasm32"))]
     library_copies: Vec<zn_ui_state::LibraryCopyRow>,
+    #[cfg(not(target_arch = "wasm32"))]
+    backs_up_before_sync: bool,
 }
 
 impl DiskReads {
@@ -709,6 +711,8 @@ impl DiskReads {
             web_extractors: s.web_extractors_status(),
             #[cfg(not(target_arch = "wasm32"))]
             library_copies: s.library_copies(&s.db_path),
+            #[cfg(not(target_arch = "wasm32"))]
+            backs_up_before_sync: s.backs_up_before_sync(),
         }
     }
 }

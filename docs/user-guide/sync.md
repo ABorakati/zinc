@@ -146,17 +146,20 @@ Conflicts are counted in the status rows. The sync indicator in the top bar list
 
 ## Backups
 
-Zinc copies your library file before its first sync, with zotero.org or with Zotero on this computer, and then once a day before it syncs. It keeps the last 2 of these copies beside your library. If the copy cannot be made, for example because the disk is full, Zinc does not sync and changes nothing.
+Zinc makes a daily backup: it copies your library file before its first sync, with zotero.org or with Zotero on this computer, and then once a day before it syncs. It also makes a backup before an update. It keeps two daily backups and, separately, three made before an update, beside your library. If the copy cannot be made, for example because the disk is full, Zinc does not sync and changes nothing.
+
+If you back up this library with a third-party backup solution, you can turn the daily backup off: in **Settings > Files & Storage > Library backups**, switch off **Make a daily backup before syncing**. Zinc first asks you to confirm that you have such a backup, which you can do after 5 seconds. It can also delete the daily backups that are there. Backups made before a Zinc update stay. Zinc then makes no copy before a sync, also not before the first one, so after a sync that goes wrong you need your third-party backup. The switch is for this library only, and it stays as it is when you go back to a backup. Zinc still makes a backup before an update.
 
 To go back to a backup:
 
-1. Open **Settings > Files & Storage > Library backups**. The list also shows the backups made before upgrades.
+1. Open **Settings > Files & Storage > Library backups**. The list names each one: a daily backup, or one made before a Zinc update, for example.
 2. Click **Restore…** next to the one you want, then **Restore and restart**.
 
 The library you replace is not deleted: it joins the list, so you can go back to it too. If your library cannot be opened at all, the page that says so offers its newest backup.
 
 - **zotero.org is not changed.** Syncing stays off until you press **Sync now**. That sync brings in newer changes from zotero.org again, including any you wanted to undo.
-- **PDFs and other files are not in a backup.** They stay in your storage folder as they are.
+- **PDFs and other files are not in these backups.** They stay in your storage folder as they are.
+- **They do not replace a third-party backup of your computer.** The backups are on the same disk as your library. With them you can go back after a mistake, or when the library is damaged. Back up your computer as well, on an external storage device or in the cloud.
 
 ## Not available yet
 

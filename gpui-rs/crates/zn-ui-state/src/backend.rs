@@ -125,7 +125,7 @@ pub use text_recognition::TextRecognition;
 #[cfg(not(target_arch = "wasm32"))]
 mod library_copies;
 #[cfg(not(target_arch = "wasm32"))]
-pub use library_copies::LibraryCopyRow;
+pub use library_copies::{LibraryCopyRow, size_in_mb};
 #[cfg(not(target_arch = "wasm32"))]
 mod export_full;
 #[cfg(not(target_arch = "wasm32"))]

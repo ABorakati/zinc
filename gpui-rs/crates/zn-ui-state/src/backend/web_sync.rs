@@ -440,6 +440,15 @@ impl AppState {
             ),
             None => zn_i18n::t(zn_i18n::MsgId::DialogFirstSyncBackupNoDir).to_string(),
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        let copies = self.backs_up_before_sync();
+        #[cfg(target_arch = "wasm32")]
+        let copies = true;
+        let copy = zn_i18n::t(match partner {
+            _ if !copies => zn_i18n::MsgId::DialogFirstSyncNoCopy,
+            SyncPartner::ZoteroOrg => zn_i18n::MsgId::DialogFirstSyncZoteroOrgCopy,
+            SyncPartner::LocalZotero => zn_i18n::MsgId::DialogFirstSyncLocalZoteroCopy,
+        });
         match partner {
             SyncPartner::ZoteroOrg => {
                 let waiting = self
@@ -452,12 +461,12 @@ impl AppState {
                 if !self.zotero_sync_account().settings.push {
                     zn_i18n::tf(
                         zn_i18n::MsgId::DialogFirstSyncZoteroOrgNoPush,
-                        &[("backup", zn_i18n::Arg::Text(&backup))],
+                        &[("copy", zn_i18n::Arg::Text(&copy)), ("backup", zn_i18n::Arg::Text(&backup))],
                     )
                 } else if waiting <= 0 {
                     zn_i18n::tf(
                         zn_i18n::MsgId::DialogFirstSyncZoteroOrgPush,
-                        &[("backup", zn_i18n::Arg::Text(&backup))],
+                        &[("copy", zn_i18n::Arg::Text(&copy)), ("backup", zn_i18n::Arg::Text(&backup))],
                     )
                 } else {
                     zn_i18n::tp(
@@ -465,6 +474,7 @@ impl AppState {
                         waiting,
                         &[
                             ("count", zn_i18n::Arg::Int(waiting)),
+                            ("copy", zn_i18n::Arg::Text(&copy)),
                             ("backup", zn_i18n::Arg::Text(&backup)),
                         ],
                     )
@@ -472,7 +482,7 @@ impl AppState {
             }
             SyncPartner::LocalZotero => zn_i18n::tf(
                 zn_i18n::MsgId::DialogFirstSyncLocalZoteroBody,
-                &[("backup", zn_i18n::Arg::Text(&backup))],
+                &[("copy", zn_i18n::Arg::Text(&copy)), ("backup", zn_i18n::Arg::Text(&backup))],
             ),
         }
     }

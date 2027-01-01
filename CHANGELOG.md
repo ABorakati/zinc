@@ -6,6 +6,10 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Added
+
+- **Turn off the daily backup (#141, @alberti42):** if you back up your library with a third-party backup solution, switch off **Make a daily backup before syncing** in **Settings > Files & Storage > Library backups**. Each daily backup is as large as your library. Zinc asks you to confirm that you have such a backup, and can delete the daily backups that are there. The list now says which backups are daily ones. Zinc still makes a backup before an update.
+
 ### Changed
 
 - **Large libraries react faster:** after a change, Zinc reads only the papers that changed instead of the whole list. Undoing, duplicating, attaching a file, adding a note or a tag, sorting and grouping no longer get slow with thousands of papers.

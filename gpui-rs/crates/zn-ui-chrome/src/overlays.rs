@@ -30,6 +30,7 @@ use zn_ui_theme::{
 use crate::RemoveTagColorTarget;
 
 mod add_items_dialog;
+mod backup_dialog;
 pub mod edge_cite_sidebar;
 pub(crate) mod integration_dialog;
 mod plugin_dialog_render;
@@ -174,6 +175,7 @@ pub struct OverlayHostView {
     pub(crate) zotero_oauth_started: bool,
     /// Redraws the open Sync Status dialog so "5 minutes ago" keeps counting.
     sync_status_tick: Option<gpui::Task<()>>,
+    backup_answers: backup_dialog::BackupAnswers,
     plugin_dialog_tabs: HashMap<String, String>,
     plugin_dialog_accordions: HashMap<String, bool>,
     plugin_dialog_selects: HashMap<String, String>,
@@ -291,6 +293,10 @@ impl OverlayHostView {
                         )
                     };
                     this.last_dialog_tag = raw_tag;
+                    this.backup_answers = match dialog {
+                        Some(ActiveDialog::ConfirmBackupChange(_)) => backup_dialog::BackupAnswers::asked(cx),
+                        _ => Default::default(),
+                    };
                     this.sync_status_tick = matches!(dialog, Some(ActiveDialog::SyncStatus))
                         .then(|| redraw_every(std::time::Duration::from_secs(15), cx));
                     match dialog {
@@ -640,6 +646,7 @@ impl OverlayHostView {
             duplicates_pane: RefCell::new(None),
             zotero_oauth_started: false,
             sync_status_tick: None,
+            backup_answers: Default::default(),
             plugin_dialog_tabs: HashMap::new(),
             plugin_dialog_accordions: HashMap::new(),
             plugin_dialog_selects: HashMap::new(),
@@ -1402,7 +1409,7 @@ impl OverlayHostView {
             // approves.
             Some(ActiveDialog::Question(_)) => true,
             // To be read, not to be skipped with Enter.
-            Some(ActiveDialog::ConfirmFirstSync(_)) => true,
+            Some(ActiveDialog::ConfirmFirstSync(_) | ActiveDialog::ConfirmBackupChange(_)) => true,
             Some(ActiveDialog::ConfirmDeleteTag { tag }) => {
                 self.state.update(cx, |st, cx| {
                     st.open_dialog = None;
@@ -2322,7 +2329,8 @@ impl OverlayHostView {
             | ActiveDialog::RenameAttachmentFile { .. }
             | ActiveDialog::ConfirmMoveAttachments { .. }
             | ActiveDialog::ConfirmConvertToStored { .. }
-            | ActiveDialog::ConfirmFirstSync(_) => 440.,
+            | ActiveDialog::ConfirmFirstSync(_)
+            | ActiveDialog::ConfirmBackupChange(_) => 440.,
             ActiveDialog::ImportFile
             | ActiveDialog::ExportLibrary { .. }
             | ActiveDialog::CollectionStylePicker { .. } => 480.,
@@ -2424,6 +2432,9 @@ impl OverlayHostView {
                     cx,
                 )
                 .into_any_element()
+            }
+            ActiveDialog::ConfirmBackupChange(question) => {
+                self.render_backup_question(question.clone(), theme, cx).into_any_element()
             }
             ActiveDialog::ConfirmDeleteCollection { key, name } => {
                 let key = key.clone();
@@ -7391,6 +7402,9 @@ fn dialog_a11y_role_and_label(dialog: &ActiveDialog) -> (Role, String) {
         ActiveDialog::ConfirmFirstSync(_) => {
             (Role::AlertDialog, tr(MsgId::DialogA11yBeforeYouSync).to_string())
         }
+        ActiveDialog::ConfirmBackupChange(question) => {
+            (Role::AlertDialog, backup_dialog::title(question).to_string())
+        }
         ActiveDialog::ConfirmDeleteCollection { name, .. } => (
             Role::AlertDialog,
             tf(MsgId::DialogA11yDeleteCollection, &[("name", Arg::Text(name))]),
@@ -8219,6 +8233,7 @@ fn dialog_identity_tag(dialog: &ActiveDialog) -> String {
         ActiveDialog::TagColorPicker { tag } => format!("tag-color:{tag}"),
         ActiveDialog::ConfirmEmptyTrash { count } => format!("empty-trash:{count}"),
         ActiveDialog::ConfirmFirstSync(partner) => format!("first-sync:{partner:?}"),
+        ActiveDialog::ConfirmBackupChange(question) => format!("backup-change:{question:?}"),
         ActiveDialog::ConfirmDeleteCollection { key, .. } => format!("del-col:{key}"),
         ActiveDialog::ConfirmDeleteCollectionAndItems { key, .. } => {
             format!("del-col-items:{key}")
