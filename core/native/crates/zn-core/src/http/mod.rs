@@ -306,18 +306,18 @@ fn dispatch_inner(db: &dyn SqlBackend, req: &ApiRequest) -> CoreResult<Option<Ap
         && !col_key.contains('/')
     {
         let body = read_json_body(req)?;
-        let item_keys: Vec<String> = body
-            .get("itemKeys")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
+        // `keys` as in Zinc on the desktop; `itemKeys` is the older name here.
+        let keys = body.get("keys").or_else(|| body.get("itemKeys")).and_then(Value::as_array);
+        let Some(keys) = keys else {
+            return Err(CoreError::http(400, "keys must be an array of item keys"));
+        };
+        let item_keys: Vec<String> = keys
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
         if !item_keys.is_empty() {
             crate::db::collections::add_items_to_collection(db, col_key, &item_keys)?;
         }
@@ -590,6 +590,20 @@ mod tests {
         assert_eq!(st, 201);
         assert_eq!(in_col["item"]["data"]["itemType"], "encyclopediaArticle");
         assert_eq!(in_col["item"]["collections"], serde_json::json!([col_key]));
+
+        for (body, status) in [
+            (serde_json::json!({ "keys": [lancet_key] }), 200),
+            (serde_json::json!({ "itemKeys": [lancet_key] }), 200),
+            (serde_json::json!({}), 400),
+        ] {
+            db.execute("DELETE FROM collection_items", &[]).unwrap();
+            let mut add = req("POST", &format!("/api/collections/{col_key}/items"));
+            add.headers.insert("Content-Type".into(), "application/json".into());
+            add.body = Some(body.to_string().into_bytes());
+            assert_eq!(route_core_api(&db, &add).unwrap().status, status, "{body}");
+            let added = db.query_rows("SELECT item_key FROM collection_items", &[]).unwrap();
+            assert_eq!(added.len(), usize::from(status == 200), "{body}");
+        }
 
         let (st_bad, _) = post_add_url(&db, serde_json::json!({}));
         assert_eq!(st_bad, 400);
