@@ -337,14 +337,23 @@ pub fn creator_name_match(term: &str, quick_all: bool, params: &mut Vec<SqlValue
         candidates = "i.rowid IN (SELECT rowid FROM quick_all WHERE quick_all MATCH ?) AND ";
         params.push(SqlValue::Text(format!("\"{}\"", term.replace('"', "\"\""))));
     }
-    // LIKE ignores the case of ASCII letters only: look for "özel" as "Özel", too.
+    // LIKE ignores the case of ASCII letters only: look for "jan özel" as "Jan Özel" and "JAN ÖZEL", too.
     let mut spellings = vec![term.to_owned()];
     if !term.is_ascii() {
         let lower = term.to_lowercase();
-        let mut rest = lower.chars();
-        let capitalised = rest.next().into_iter().flat_map(char::to_uppercase).chain(rest.clone()).collect();
-        spellings.extend([lower, capitalised]);
-        spellings.dedup();
+        let mut capitalised = String::new();
+        for c in lower.chars() {
+            if capitalised.chars().next_back().is_none_or(|before| !before.is_alphanumeric()) {
+                capitalised.extend(c.to_uppercase());
+            } else {
+                capitalised.push(c);
+            }
+        }
+        for spelling in [term.to_uppercase(), capitalised, lower] {
+            if !spellings.contains(&spelling) {
+                spellings.push(spelling);
+            }
+        }
     }
     let likes = vec![format!("n.name LIKE ? {LIKE_ESCAPE}"); spellings.len()].join(" OR ");
     params.extend(spellings.iter().map(|s| SqlValue::Text(format!("%{}%", like_escape(s)))));
@@ -352,7 +361,7 @@ pub fn creator_name_match(term: &str, quick_all: bool, params: &mut Vec<SqlValue
         "({candidates}EXISTS (SELECT 1 FROM
              (SELECT COALESCE(json_extract(j.value, '$.firstName'), '') || ' ' || COALESCE(json_extract(j.value, '$.lastName'), '')
                      || ' ' || COALESCE(json_extract(j.value, '$.name'), '') AS name
-              FROM json_each(i.data, '$.creators') j) n
+              FROM json_each(CASE WHEN json_valid(i.data) THEN i.data ELSE '{{}}' END, '$.creators') j) n
           WHERE {likes}))"
     )
 }
@@ -4079,7 +4088,7 @@ mod tests {
     #[test]
     fn the_title_creator_year_search_finds_every_author() {
         let db = build_fixture();
-        let names = [("Ann", "Smith"), ("Bob", "Jones"), ("Carl", "Miller"), ("Jan", "Özel"), ("Xin", "Li")];
+        let names = [("Ann", "Smith"), ("Bob", "Jones"), ("Carl", "Miller"), ("Jan", "Özel"), ("Xin", "Li"), ("Jean-Éric", "MÜLLER")];
         let creators: Vec<Value> = names
             .iter()
             .map(|(first, last)| json!({ "creatorType": "author", "firstName": first, "lastName": last }))
@@ -4090,7 +4099,11 @@ mod tests {
         let cited = json!({ "itemType": "journalArticle", "title": "Another", "abstractNote": "The Miller indices" });
         create_with_key(&db, cited, "CITED001");
 
-        for q in ["miller", "özel", "ÖZEL", "li ann hands", "carl atlas", "ller"] {
+        create_with_key(&db, json!({ "itemType": "book", "title": "Damaged" }), "DAMAGED1");
+        db.execute("UPDATE items SET data = '{' WHERE key = 'DAMAGED1'", &[]).unwrap();
+
+        let spelled = ["özel", "ÖZEL", "\"jan özel\"", "jean-éric", "müller"];
+        for q in ["miller", "li ann hands", "carl atlas", "ller"].into_iter().chain(spelled) {
             assert_eq!(quick_keys(&db, q, "titleCreatorYear"), ["MANY0001"], "{q}");
         }
         assert!(quick_keys(&db, "miller radiology", "titleCreatorYear").is_empty());

@@ -4747,7 +4747,12 @@ mod tests {
             &db,
             &obj(json!({
                 "itemType": "journalArticle",
-                "title": "Deep Learning in C++"
+                "title": "Deep Learning in C++",
+                "creators": [
+                    { "creatorType": "author", "firstName": "Ann", "lastName": "Smith" },
+                    { "creatorType": "author", "firstName": "Bob", "lastName": "Jones" },
+                    { "creatorType": "author", "firstName": "Carl", "lastName": "Miller" }
+                ]
             })),
             None,
             CreateItemOptions {
@@ -4779,8 +4784,15 @@ mod tests {
             assert_eq!(hdr(&pct_plus, "Total-Results"), Some("1"));
             assert_eq!(json_body(&pct_plus)[0]["key"], json!("PLUS0001"));
 
-            // Words in quotation marks stay together.
-            for (q, found) in [("%22deep+learning%22", "1"), ("learning+deep", "1"), ("%22learning+deep%22", "0")] {
+            // Every author is found, and words in quotation marks stay together.
+            for (q, found) in [
+                ("miller", "1"),
+                ("%22carl+miller%22+deep", "1"),
+                ("%22ann+miller%22", "0"),
+                ("%22deep+learning%22", "1"),
+                ("learning+deep", "1"),
+                ("%22learning+deep%22", "0"),
+            ] {
                 for qmode in ["titleCreatorYear", "everything"] {
                     let path = format!("/api/users/0/items?q={q}&qmode={qmode}");
                     let answer = handle(ctx, &req("GET", &path, &[]), true).unwrap();
