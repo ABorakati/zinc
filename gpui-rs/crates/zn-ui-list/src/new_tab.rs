@@ -2256,8 +2256,8 @@ impl NewTabView {
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_accent))
                     .on_click(move |ev: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                        let items = sort_level_menu(primary_idx, &key_c, removable);
                         state_lv.update(cx, |st, cx| {
+                            let items = sort_level_menu(st, primary_idx, &key_c, removable);
                             st.open_popup_menu(ev.position(), 208., items, cx);
                         });
                     });

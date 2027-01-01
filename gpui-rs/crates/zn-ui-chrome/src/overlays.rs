@@ -13,8 +13,8 @@ use gpui::{
     WeakEntity, Window, div, px, relative, rgba,
 };
 use zn_ui_state::{
-    ActiveDialog, ActiveTab, AppState, SyncPartner, COLLECTION_ICONS, COLLECTION_PALETTE, CardDensity,
-    CardTileMode, ChildOrder, ConflictResolution, MenuAction, NotificationEntry, OpenMenu,
+    ActiveDialog, ActiveTab, AppState, SyncPartner, COLLECTION_ICONS, COLLECTION_PALETTE,
+    ConflictResolution, MenuAction, NotificationEntry, OpenMenu,
     PendingExternalAttachment, PendingUpdateNotificationAction, PopupMenuItem, SyncConflictChoice,
     SyncState, TOAST_VISIBLE_LIMIT, ToastKind, ToastMessage, UpdateNotificationPhase, ViewMode,
     notifications_now_ms, palette_hex, parse_date_ms,
@@ -1110,13 +1110,6 @@ impl OverlayHostView {
                 self.state.update(cx, |st, cx| {
                     st.open_menu = None;
                     st.set_view_mode(ViewMode::Table, cx);
-                });
-                return;
-            } else if l == tr(MsgId::MenuCustomizeCards).as_ref() || l == "Customise List View…" {
-                self.state.update(cx, |st, cx| {
-                    st.open_menu = None;
-                    st.open_dialog = Some(ActiveDialog::CustomizeCards);
-                    cx.notify();
                 });
                 return;
             }
@@ -2323,8 +2316,7 @@ impl OverlayHostView {
         let card_w: f32 = match dialog {
             ActiveDialog::TagColorPicker { .. } => 360.,
             ActiveDialog::MergeTag { .. } => 430.,
-            ActiveDialog::CustomizeCards
-            | ActiveDialog::NewItem { .. }
+            ActiveDialog::NewItem { .. }
             | ActiveDialog::AddByIdentifier
             | ActiveDialog::EditAttachmentTitle { .. }
             | ActiveDialog::RenameAttachmentFile { .. }
@@ -2526,9 +2518,6 @@ impl OverlayHostView {
                     cx,
                 )
                 .into_any_element()
-            }
-            ActiveDialog::CustomizeCards => {
-                self.render_customize_cards_dialog(theme, cx).into_any_element()
             }
             ActiveDialog::ImportFile => self.render_import_dialog(theme, cx).into_any_element(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -3687,234 +3676,6 @@ impl OverlayHostView {
                         )
                         .debug_selector(|| "dialog-attachment-confirm-btn".into())
                         .on_click(on_confirm),
-                    ),
-            )
-    }
-
-    fn render_customize_cards_dialog(
-        &self,
-        theme: &ThemeTokens,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let cards = self.state.read(cx).card_view_config();
-        let toggle = |id, label: SharedString, checked, field: fn(&mut AppState) -> &mut bool| {
-            customize_toggle_row(
-                id,
-                label,
-                checked,
-                theme,
-                cx.listener(move |this, _, _, cx| {
-                    this.state.update(cx, |st, cx| {
-                        let value = field(st);
-                        *value = !*value;
-                        st.save_prefs_now();
-                        cx.notify();
-                    });
-                }),
-            )
-        };
-        let heading = |label: SharedString| {
-            div()
-                .text_size(px(13. * theme.scale))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.popover_foreground)
-                .child(label)
-        };
-        let body = div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .gap(px(10.))
-            .child(card_choice_row(
-                heading(tr(MsgId::CardDensityLabel)),
-                cards.density,
-                &[
-                    (
-                        "density-comfortable",
-                        tr(MsgId::CardDensityComfortable),
-                        CardDensity::Comfortable,
-                    ),
-                    ("density-compact", tr(MsgId::CardDensityCompact), CardDensity::Compact),
-                ],
-                theme,
-                &self.state,
-                |st, density| st.card_density = density,
-            ))
-            .child(card_choice_row(
-                heading(tr(MsgId::CardPreviewRightSide)),
-                cards.tile,
-                &[
-                    ("card-tile-pdf-site", tr(MsgId::CardPreviewPdfAndSite), CardTileMode::PdfOrSite),
-                    ("card-tile-pdf", tr(MsgId::CardPreviewPdfOnly), CardTileMode::PdfOnly),
-                    ("card-tile-off", tr(MsgId::CommonOff), CardTileMode::Off),
-                ],
-                theme,
-                &self.state,
-                |st, mode| st.card_tile_mode = mode,
-            ))
-            .child(card_choice_row(
-                heading(tr(MsgId::CardChildOrder)),
-                cards.child_order,
-                &[
-                    ("child-order-date", tr(MsgId::CardChildOrderDate), ChildOrder::ByDate),
-                    ("child-order-title", tr(MsgId::CardChildOrderTitle), ChildOrder::ByTitle),
-                ],
-                theme,
-                &self.state,
-                AppState::set_child_order,
-            ))
-            .child(toggle(
-                "card-opt-fetch-site-icons",
-                tr(MsgId::CardOptFetchFavicons),
-                cards.fetch_site_icons,
-                |st| &mut st.card_fetch_site_icons,
-            ))
-            .child(
-                div()
-                    .text_size(px(12. * theme.scale))
-                    .text_color(theme.muted_foreground)
-                    .child(tr(MsgId::ChromeFetchIconsHint)),
-            )
-            .child(divider(theme))
-            .child(heading(tr(MsgId::ListCompactFields)))
-            .child(toggle(
-                "card-opt-star",
-                tr(MsgId::CardOptShowStar),
-                cards.show_star,
-                |st| &mut st.show_card_star,
-            ))
-            .child(toggle(
-                "card-opt-tags",
-                tr(MsgId::CardOptShowTags),
-                cards.show_tags,
-                |st| &mut st.show_card_tags,
-            ))
-            .child(toggle(
-                "card-opt-venue",
-                tr(MsgId::CardOptShowVenue),
-                cards.show_venue,
-                |st| &mut st.show_card_venue,
-            ))
-            .child(toggle(
-                "card-opt-abstract",
-                tr(MsgId::CardOptShowAbstract),
-                cards.show_abstract,
-                |st| &mut st.show_card_abstract,
-            ))
-            .child(toggle("card-opt-doi", tr(MsgId::ChromeShowDoi), cards.show_doi, |st| {
-                &mut st.show_card_doi
-            }))
-            .child(toggle(
-                "card-opt-citekey",
-                tr(MsgId::CardOptShowCitekey),
-                cards.show_citekey,
-                |st| &mut st.show_card_citekey,
-            ))
-            .child(toggle(
-                "card-opt-icons",
-                tr(MsgId::CardOptShowIcons),
-                cards.show_icons,
-                |st| &mut st.show_card_icons,
-            ))
-            .child(toggle(
-                "card-opt-unread",
-                tr(MsgId::CardOptShowUnread),
-                cards.show_unread,
-                |st| &mut st.show_unread_dots,
-            ))
-            .child(toggle(
-                "card-opt-checkboxes",
-                tr(MsgId::CardOptShowCheckboxes),
-                cards.show_checkbox,
-                |st| &mut st.show_list_checkboxes,
-            ))
-            .child(divider(theme))
-            .child(heading(tr(MsgId::ChromeActionButtons)))
-            .child(toggle(
-                "card-opt-actions",
-                tr(MsgId::CardOptShowActions),
-                cards.show_actions,
-                |st| &mut st.show_card_actions,
-            ))
-            .when(cards.show_actions, |d| {
-                d.child(toggle(
-                    "card-opt-action-primary",
-                    tr(MsgId::CardOptActionPrimary),
-                    cards.actions.primary,
-                    |st| &mut st.show_card_action_primary,
-                ))
-                .child(toggle(
-                    "card-opt-action-webpage",
-                    tr(MsgId::CardOptActionWebpage),
-                    cards.actions.webpage,
-                    |st| &mut st.show_card_action_webpage,
-                ))
-                .child(toggle(
-                    "card-opt-action-cite",
-                    tr(MsgId::SettingsSecCite),
-                    cards.actions.cite,
-                    |st| &mut st.show_card_action_cite,
-                ))
-                .child(toggle(
-                    "card-opt-action-quick-copy",
-                    tr(MsgId::CardOptActionQuickCopy),
-                    cards.actions.quick_copy,
-                    |st| &mut st.show_card_action_quick_copy,
-                ))
-            });
-
-        div()
-            .flex()
-            .flex_col()
-            .min_h_0()
-            .gap(px(10.))
-            .w_full()
-            .child(dialog_title(tr(MsgId::ChromeCustomizeCardsTitle).as_ref(), theme))
-            .child(
-                div()
-                    .id("customize-cards-scroll")
-                    .debug_selector(|| "customize-cards-scroll".into())
-                    .min_h_0()
-                    .max_h(px(540.))
-                    .overflow_y_scroll()
-                    .child(body),
-            )
-            .child(divider(theme))
-            .child(
-                div()
-                    .flex_none()
-                    .mt(px(2.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(
-                        button(
-                            "dialog-customize-reset",
-                            zn_ui_theme::tr(zn_i18n::MsgId::ChromeResetDefaultsBtn),
-                            None,
-                            ButtonVariant::Ghost,
-                            30.,
-                            theme,
-                        )
-                        .debug_selector(|| "dialog-customize-reset".into())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.state.update(cx, |st, cx| {
-                                st.reset_card_defaults(cx);
-                            });
-                        })),
-                    )
-                    .child(
-                        button(
-                            "dialog-customize-done",
-                            zn_ui_theme::tr(zn_i18n::MsgId::CommonDone),
-                            None,
-                            ButtonVariant::Primary,
-                            30.,
-                            theme,
-                        )
-                        .debug_selector(|| "dialog-customize-done".into())
-                        .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
                     ),
             )
     }
@@ -7666,9 +7427,6 @@ fn dialog_a11y_role_and_label(dialog: &ActiveDialog) -> (Role, String) {
             Role::Dialog,
             tf(MsgId::ChromeColorForTag, &[("tag", Arg::Text(tag))]),
         ),
-        ActiveDialog::CustomizeCards => {
-            (Role::Dialog, tr(MsgId::DialogA11yCustomizeCards).to_string())
-        }
         ActiveDialog::ImportFile => (Role::Dialog, tr(MsgId::DialogImportTitle).to_string()),
         ActiveDialog::ExportLibrary { .. } => {
             (Role::Dialog, tr(MsgId::DialogExportTitle).to_string())
@@ -8126,92 +7884,6 @@ fn dialog_field_label(
         .child(input)
 }
 
-fn card_choice_row<T: Copy + Eq + 'static>(
-    heading: gpui::Div,
-    current: T,
-    choices: &[(&'static str, SharedString, T)],
-    theme: &ThemeTokens,
-    state: &Entity<AppState>,
-    select: fn(&mut AppState, T),
-) -> gpui::Div {
-    let mut bar = div()
-        .flex()
-        .flex_wrap()
-        .gap(px(2.))
-        .rounded(px(theme.radius_md))
-        .bg(theme.muted)
-        .p(px(2.));
-    let hover_bg = with_alpha(theme.foreground, 0.05);
-    for (id, label, value) in choices {
-        let id = *id;
-        let label = label.clone();
-        let value = *value;
-        let state = state.clone();
-        let active = value == current;
-        bar = bar.child(
-            div()
-                .id(id)
-                .debug_selector(move || id.into())
-                .flex()
-                .h(px(crate::grow(theme.scale, 26.)))
-                .items_center()
-                .rounded(px(theme.radius_md))
-                .px(px(10.))
-                .cursor_pointer()
-                .text_size(px(12. * theme.scale))
-                .text_color(theme.foreground)
-                .when(active, |d| {
-                    d.bg(theme.background)
-                        .shadow(theme.sm_shadow())
-                        .font_weight(FontWeight::MEDIUM)
-                })
-                .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
-                .on_click(move |_, _, cx| {
-                    state.update(cx, |st, cx| {
-                        select(st, value);
-                        st.save_prefs_now();
-                        cx.notify();
-                    });
-                })
-                .child(label),
-        );
-    }
-    div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap(px(8.))
-        .child(heading)
-        .child(bar)
-}
-
-fn customize_toggle_row(
-    id: &'static str,
-    label: impl Into<SharedString>,
-    checked: bool,
-    theme: &ThemeTokens,
-    on_toggle: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
-    let label = label.into();
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(12.))
-        .child(
-            div()
-                .text_size(px(13. * theme.scale))
-                .text_color(theme.popover_foreground)
-                .child(label),
-        )
-        .child(
-            toggle_switch(id, checked, theme)
-                .debug_selector(move || id.into())
-                .on_click(on_toggle),
-        )
-}
-
 /// Where the attachment files of My Library are kept, for the sync status.
 fn file_storage_label(settings: &zn_ui_state::ZoteroSyncSettings) -> String {
     match settings.file_storage {
@@ -8533,7 +8205,6 @@ fn dialog_identity_tag(dialog: &ActiveDialog) -> String {
         ActiveDialog::Question(prompt) => format!("question:{}", prompt.id()),
         ActiveDialog::TrashConfirm(action) => format!("trash-confirm:{}", action.identity()),
         ActiveDialog::AddItems(add) => format!("add-items:{}", add.prompt.identity()),
-        ActiveDialog::CustomizeCards => "customize-cards".into(),
         ActiveDialog::ImportFile => "import-file".into(),
         ActiveDialog::ExportLibrary { scope } => format!("export-lib:{scope}"),
         ActiveDialog::SavedSearchBuilder => "saved-search-builder".into(),

@@ -32,27 +32,28 @@ In the **List** (Cards) view, every card uses the **Folio Split** layout:
 - **Always-visible controls & tabular years**: enabled buttons and marks stay visible at rest (no hover-only surprises), and publication years use aligned tabular figures so columns of dates line up cleanly down the list.
 - **Card thumbnails & frameless website icons**: on the right of each card, Zinc shows a lazy-loaded **PDF page-1 thumbnail** when the item has a PDF (double-click it, or the card, to open the PDF), or a **frameless website/publisher favicon** when the item has a web URL (double-click it to open the webpage). Thumbnails and favicons are pre-warmed in the background when items are added — including browser tab favicons forwarded automatically when you save a page with the Zinc Web extension.
 
-**Customising cards.** In the List view, click the **Customise List View** icon at the right of the sort bar (or choose **Tools > Customise List View…**). The dialog (and matching options in **Settings > Layout**) lets you choose:
+**Customising cards.** In the List view, click the **Customise List View** icon at the right of the sort bar (or choose **Tools > Customise List View**). A small panel opens beside the list, never on it, and stays open, so you can try several options and watch the list change. Click outside or press Esc to close it. The same options are in **Settings > Layout**. You can choose:
 
 - **Card density**: **Comfortable** or **Compact**.
 - **Right-side preview** (tile mode): **PDF & Site** (`PDF + Website`), **PDF only**, or **Off**.
 - **Files and notes of a paper**: **By date** (the default, the oldest one first) or **By title**. This is the order in the List and Classic views and in the item pane, for the attachments and for the notes. In the list, the attachments always come before the notes.
 - **Fetch website favicons** (`card_fetch_site_icons`): on by default; turn off if you do not want Zinc to fetch favicons from websites in your library.
 - **Fields**: toggle the star button, tag badges, venue/publication, abstract snippet, DOI, citation key, item type & attachment icons, unread dots, and selection checkboxes. When any item is selected, clicking the box at the top of the list deselects everything first.
-- **Action buttons**: turn the action bar on or off, and toggle individual actions (**Open / Find PDF**, **Open webpage**, **Cite**, **Quick Copy**).
+- **More fields**: volume, issue, pages, series, place, ISBN, call number and more. What you choose appears in a line of its own on the card, for example "Volume 12 · Pages 3-9". Fields that plugins add are listed too, under **From plugins**.
+- **Action buttons**: choose which ones a card has (**Open / Find PDF**, **Open webpage**, **Cite**, **Quick Copy**).
 
 **Reset Defaults** restores the defaults.
 
-**Customising columns.** In the Classic view, click the **Customise Classic View** icon at the right of the sort bar (or choose **Tools > Customise Classic View**, or right-click a column header). There you can also show or hide the selection checkboxes. The column picker follows Zotero's list: Title, Creator, Item Type, Date, Year, Publisher, Publication, Journal Abbr, Language, Accessed, Library Catalog, Call Number, Rights, Date Added, Date Modified, Archive, Loc. in Archive, Place, Volume, Edition, Number, Pages, Issue, Series, Section, Short Title, Extra, Citation Key, Attachments, Notes and DOI, plus any other field the item schema defines. The default columns are Title, Creator, Year, Publication, Date Added and Attachments.
+**Customising columns.** In the Classic view, click the **Customise Classic View** icon at the right of the sort bar (or choose **Tools > Customise Classic View**, or right-click a column header). The panel stays open beside the list while you choose. There you can also show or hide the selection checkboxes. You can choose Creator, Year, Publication, Item Type, Citation Key, DOI, Tags, Publisher, Language, Extra, Date Added, Date Modified, Attachments and Notes, and under **More fields** also Date, Journal Abbreviation, Volume, Issue, Pages, Number, Edition, Series, Section, Place, Short Title, ISBN, ISSN, PMID, PMCID, URL, Accessed, Library Catalog, Call Number, Archive, Archive Location and Rights. The title is always there. The default columns are Title, Creator, Year, Publication, Date Added and Attachments.
 
-Plugins can add columns of their own, for example with a rating or a number of citations. The column menu lists them under **Plugin Columns**. They are hidden until you choose them, and you can move and resize them like the other columns. A click on the header sorts the list if the plugin allows it. When the list is grouped by first author or by whether an item has a PDF, these columns do not sort inside the groups.
+Plugins can add columns of their own, for example with a rating or a number of citations. The panel lists them under **From plugins**, and the menu of the column headers under **Plugin Columns**. They are hidden until you choose them, and you can move and resize them like the other columns. A click on the header sorts the list if the plugin allows it. When the list is grouped by first author or by whether an item has a PDF, these columns do not sort inside the groups.
 
 ### Grouping and sorting
 
 The bar under the toolbar controls both:
 
-- **Group**: None, Year, Item type or Publication. The default is Year. Each group gets a collapsible header with a count.
-- **Sort**: up to four levels. Click a level chip to pick its field, click the arrow or "A-Z" part to reverse it, and use **Add level** for a tie-breaker. When the list is grouped, the first level is the grouping field and cannot be removed.
+- **Group**: None, Year, Item type, Publication, First author, Date added, Date modified, Has PDF, Language or Publisher. The default is Year. Each group gets a collapsible header with a count.
+- **Sort**: up to four levels. Click a level chip to pick its field, click the arrow or "A-Z" part to reverse it, and use **Add level** for a tie-breaker. When the list is grouped, the first level is the grouping field and cannot be removed. You can also sort by every other field that you have chosen to see, also by those of plugins.
 
 The status bar at the bottom of the window shows the item count and how many items are selected.
 

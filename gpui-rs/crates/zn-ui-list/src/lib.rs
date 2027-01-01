@@ -6,6 +6,7 @@ mod drag;
 mod file_drop;
 mod fulltext;
 mod groups;
+mod customise;
 mod menus;
 mod new_tab;
 mod scrollbar;
@@ -442,6 +443,10 @@ pub struct ItemsPaneView {
     pub(crate) card_rows: Vec<CardListRow>,
     pub(crate) card_rows_key: Option<RowCacheKey>,
     pub(crate) card_pane_width: std::rc::Rc<std::cell::Cell<f32>>,
+    /// Where the button is that opens the options: a press there is not one outside of them.
+    /// The line with the grouping and the sorting, which is as wide as the list.
+    pub(crate) sort_bar: std::rc::Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
+    pub(crate) customise_button: std::rc::Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
     pub(crate) toolbar_width: std::rc::Rc<std::cell::Cell<f32>>,
     pub(crate) tag_bar_width: std::rc::Rc<std::cell::Cell<f32>>,
     last_pane_layout: Option<crate::cards::PaneLayoutSnapshot>,
@@ -636,6 +641,8 @@ impl ItemsPaneView {
             card_rows: Vec::new(),
             card_rows_key: None,
             card_pane_width: std::rc::Rc::new(std::cell::Cell::new(0.0)),
+            sort_bar: std::rc::Rc::default(),
+            customise_button: std::rc::Rc::default(),
             toolbar_width: std::rc::Rc::new(std::cell::Cell::new(0.0)),
             tag_bar_width: std::rc::Rc::new(std::cell::Cell::new(0.0)),
             last_pane_layout: None,
@@ -2031,7 +2038,9 @@ impl ItemsPaneView {
         } else {
             Role::List
         };
+        let taken = crate::customise::open_place(self, &theme, window, cx).map_or(0., |place| place.taken_from_list);
         let list_area = div()
+            .when(taken > 0., |d| if theme.dir == zn_ui_theme::Dir::Rtl { d.pl(px(taken)) } else { d.pr(px(taken)) })
             .id("items-list-container")
             .role(list_role)
             .aria_label(zn_ui_theme::tr(zn_i18n::MsgId::ListItemsAria))

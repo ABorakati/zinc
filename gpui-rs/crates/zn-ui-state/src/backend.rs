@@ -185,6 +185,7 @@ pub use zn_wasm_runtime::{EventOutcome, PluginEventReport};
 mod plugin_columns;
 pub use plugin_columns::is_plugin_column_id;
 pub mod child_menu;
+pub mod list_options;
 pub mod menus_extra;
 mod proxies;
 mod read_state;
@@ -451,6 +452,8 @@ pub struct AppState {
     pub show_card_venue: bool,
     pub show_card_doi: bool,
     pub show_card_citekey: bool,
+    /// Fields in the extra line of the cards, in the order they were chosen.
+    pub card_fields: Vec<String>,
     pub show_card_actions: bool,
     pub show_card_action_primary: bool,
     pub show_card_action_webpage: bool,
@@ -723,6 +726,10 @@ pub struct AppState {
 
     // Overlays
     pub open_menu: Option<OpenMenu>,
+    /// The panel with the options of the list is open.
+    pub customise_open: bool,
+    /// It shows the rarer fields too.
+    pub customise_more: bool,
     pub open_dialog: Option<ActiveDialog>,
     /// Toasts still on screen, oldest first; the overlay draws `visible_toasts`.
     pub toasts: Vec<ToastMessage>,
@@ -1770,6 +1777,7 @@ impl AppState {
             show_card_venue: prefs.show_card_venue,
             show_card_doi: prefs.show_card_doi,
             show_card_citekey: prefs.show_card_citekey,
+            card_fields: prefs.card_fields,
             show_card_actions: prefs.show_card_actions,
             show_card_action_primary: prefs.show_card_action_primary,
             show_card_action_webpage: prefs.show_card_action_webpage,
@@ -1998,6 +2006,8 @@ impl AppState {
             style_preview: style_preview::StylePreviewState::default(),
             pending_drag_out: None,
             open_menu: None,
+            customise_open: false,
+            customise_more: false,
             open_dialog: None,
             toasts: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -4427,6 +4437,7 @@ impl AppState {
             show_venue: self.show_card_venue,
             show_doi: self.show_card_doi,
             show_citekey: self.show_card_citekey,
+            extra_line: self.shown_card_fields().next().is_some(),
             show_icons: self.show_card_icons,
             show_actions: self.show_card_actions,
             show_unread: self.show_unread_dots,
@@ -4464,6 +4475,7 @@ impl AppState {
         self.show_card_venue = true;
         self.show_card_doi = false;
         self.show_card_citekey = false;
+        self.card_fields.clear();
         self.show_card_actions = true;
         self.show_card_action_primary = true;
         self.show_card_action_webpage = true;
@@ -7027,6 +7039,7 @@ impl AppState {
                         self.visible_columns.remove(pos);
                     } else {
                         self.visible_columns.push(col);
+                        self.reload_items_async_or_sync(cx);
                     }
                     self.save_prefs_now();
                     cx.notify();
@@ -7230,10 +7243,32 @@ impl AppState {
                 self.open_dialog = Some(ActiveDialog::PluginManager);
                 cx.notify();
             }
-            MenuAction::OpenCustomizeCards => {
-                self.open_dialog = Some(ActiveDialog::CustomizeCards);
+            MenuAction::ToggleCustomisePanel => {
+                self.customise_open = !self.customise_open;
                 cx.notify();
             }
+            MenuAction::SetCardDensity(density) => {
+                self.card_density = density;
+                self.save_prefs_now();
+                cx.notify();
+            }
+            MenuAction::SetCardPreview(mode) => {
+                self.card_tile_mode = mode;
+                self.save_prefs_now();
+                cx.notify();
+            }
+            MenuAction::ToggleCardOption(option) => {
+                self.toggle_card_option(option);
+                self.save_prefs_now();
+                cx.notify();
+            }
+            MenuAction::ToggleCardField(id) => {
+                self.toggle_card_field(id);
+                self.reload_items_async_or_sync(cx);
+                self.save_prefs_now();
+                cx.notify();
+            }
+            MenuAction::ResetCardDefaults => self.reset_card_defaults(cx),
             MenuAction::OpenZoteroSignIn => {
                 self.open_dialog = Some(ActiveDialog::ZoteroSignIn);
                 cx.notify();

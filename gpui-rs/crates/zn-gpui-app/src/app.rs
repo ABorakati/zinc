@@ -428,6 +428,9 @@ fn dismiss_overlay(
         } else if s.open_menu.take().is_some() {
             closed = true;
             cx.notify();
+        } else if std::mem::take(&mut s.customise_open) {
+            closed = true;
+            cx.notify();
         } else if s.tabs_switcher_open {
             s.close_tabs_switcher(cx);
             closed = true;

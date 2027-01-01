@@ -2647,7 +2647,6 @@ fn qps_ploc_renders_translated_surfaces_without_english_leaks(cx: &mut TestAppCo
         ActiveDialog::FirstRun,
         ActiveDialog::SyncStatus,
         ActiveDialog::DocumentScanner,
-        ActiveDialog::CustomizeCards,
         ActiveDialog::DuplicateMerge,
         ActiveDialog::PluginManager,
         ActiveDialog::ZoteroSignIn,

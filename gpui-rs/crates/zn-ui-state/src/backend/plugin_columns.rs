@@ -107,7 +107,10 @@ impl AppState {
     pub fn sort_key_label(&self, key: &str) -> String {
         self.plugin_column(key)
             .map(|c| c.label.clone())
-            .unwrap_or_else(|| SortLevel::key_label(key).to_owned())
+            .unwrap_or_else(|| match SortLevel::key_msg_id(key) {
+                zn_i18n::MsgId::StateFieldGeneric => super::list_options::field_name(key),
+                _ => SortLevel::localized_key_label(key).to_string(),
+            })
     }
 
     /// The direction of a sort level in words ("A–Z") or as an arrow.
@@ -339,7 +342,7 @@ mod native {
                 .plugins
                 .columns
                 .iter()
-                .filter(|c| self.shows_plugin_column(c))
+                .filter(|c| self.shows_plugin_column(c) || self.card_fields.contains(&c.id))
                 .map(|c| c.id.clone())
                 .collect();
             if shown.is_empty() {

@@ -278,6 +278,7 @@ impl AppState {
                 show_card_venue: self.show_card_venue,
                 show_card_doi: self.show_card_doi,
                 show_card_citekey: self.show_card_citekey,
+                card_fields: self.card_fields.clone(),
                 show_card_actions: self.show_card_actions,
                 show_card_action_primary: self.show_card_action_primary,
                 show_card_action_webpage: self.show_card_action_webpage,

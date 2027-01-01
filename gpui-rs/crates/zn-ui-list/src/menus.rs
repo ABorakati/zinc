@@ -1,7 +1,7 @@
 use gpui::SharedString;
 use zn_i18n::{Arg, MsgId};
 use zn_ui_state::{
-    AppState, ChildOrder, ExtraAction, GroupBy, ItemMenuEntry, ItemSummary, LibraryView, MenuAction,
+    AppState, ExtraAction, GroupBy, ItemMenuEntry, ItemSummary, LibraryView, MenuAction,
     PluginColumnDef, PopupMenuItem, QuickSearchMode, SortLevel, ViewMode,
 };
 use zn_ui_theme::{tp, tr};
@@ -64,6 +64,10 @@ pub fn column_label(id: &str) -> &'static str {
 }
 
 pub fn localized_column_label(id: &str) -> SharedString {
+    let canon = canonical_column_id(id);
+    if !TABLE_PICKER_COLUMNS.iter().any(|(known, _)| *known == canon) {
+        return zn_ui_state::backend::list_options::field_name(canon).into();
+    }
     if zn_i18n::is_english() {
         return SharedString::from(column_label(id));
     }
@@ -269,26 +273,18 @@ pub fn tools_menu(st: &AppState) -> Vec<PopupMenuItem> {
             false,
             MenuAction::IndexMissingFiles,
         ),
-        match st.view_mode {
-            ViewMode::Cards => action_item(
-                tr(MsgId::MenuCustomizeCards),
-                Some("sliders-horizontal"),
-                None,
-                false,
-                false,
-                false,
-                MenuAction::OpenCustomizeCards,
-            ),
-            ViewMode::Table => action_item(
-                format!("{} ›", tr(MsgId::MenuCustomiseClassic)),
-                Some("sliders-horizontal"),
-                None,
-                false,
-                false,
-                false,
-                MenuAction::Extra(ExtraAction::Enter(customise_table_menu(st))),
-            ),
-        },
+        action_item(
+            tr(match st.view_mode {
+                ViewMode::Cards => MsgId::ListCustomiseCards,
+                ViewMode::Table => MsgId::MenuCustomiseClassic,
+            }),
+            Some("sliders-horizontal"),
+            None,
+            false,
+            false,
+            false,
+            MenuAction::ToggleCustomisePanel,
+        ),
     ];
 
     let plugin_tools: Vec<_> = st
@@ -449,7 +445,15 @@ pub fn group_by_menu(current: GroupBy) -> Vec<PopupMenuItem> {
     out
 }
 
-pub fn sort_level_menu(index: usize, current_key: &str, removable: bool) -> Vec<PopupMenuItem> {
+/// What the list can be sorted by, with the names: the usual fields, and what else the person chose to see.
+fn sort_choices(st: &AppState) -> impl Iterator<Item = (String, SharedString)> + use<> {
+    let usual = SORT_OPTION_KEYS.iter().map(|key| ((*key).to_owned(), SortLevel::localized_key_label(key)));
+    let more = st.more_sort_keys(SORT_OPTION_KEYS);
+    let more: Vec<_> = more.into_iter().map(|key| (key.clone(), st.sort_key_label(&key).into())).collect();
+    usual.chain(more)
+}
+
+pub fn sort_level_menu(st: &AppState, index: usize, current_key: &str, removable: bool) -> Vec<PopupMenuItem> {
     let mut out = vec![PopupMenuItem::Heading(
         zn_ui_theme::tf(
             MsgId::ListSortLevelBy,
@@ -457,18 +461,18 @@ pub fn sort_level_menu(index: usize, current_key: &str, removable: bool) -> Vec<
         )
         .to_string(),
     )];
-    for &k in SORT_OPTION_KEYS {
-        let dir = SortLevel::default_dir_for(k);
+    for (key, label) in sort_choices(st) {
+        let dir = st.default_sort_dir(&key);
         out.push(action_item(
-            SortLevel::localized_key_label(k),
+            label,
             None,
             None,
-            k == current_key,
+            key == current_key,
             false,
             false,
             MenuAction::SetSortLevel {
                 index,
-                key: k.to_owned(),
+                key,
                 dir,
             },
         ));
@@ -488,20 +492,20 @@ pub fn sort_level_menu(index: usize, current_key: &str, removable: bool) -> Vec<
     out
 }
 
-pub fn add_sort_level_menu(existing: &[SortLevel]) -> Vec<PopupMenuItem> {
+pub fn add_sort_level_menu(st: &AppState, existing: &[SortLevel]) -> Vec<PopupMenuItem> {
     let mut out = vec![PopupMenuItem::Heading(tr(MsgId::ListThenSortBy).into())];
-    for &k in SORT_OPTION_KEYS {
-        if existing.iter().any(|l| l.key == k) {
+    for (key, label) in sort_choices(st) {
+        if existing.iter().any(|l| l.key == key) {
             continue;
         }
         out.push(action_item(
-            SortLevel::localized_key_label(k),
+            label,
             None,
             None,
             false,
             false,
             false,
-            MenuAction::AddSortLevel { key: k.to_owned() },
+            MenuAction::AddSortLevel { key },
         ));
     }
     out
@@ -1197,40 +1201,6 @@ fn item_menu_entry_items(
     out
 }
 
-/// What can be changed about the Classic view: the checkboxes, the order of files and notes, and the columns.
-pub fn customise_table_menu(st: &AppState) -> Vec<PopupMenuItem> {
-    let mut out = vec![
-        action_item(
-            tr(MsgId::CardOptShowCheckboxes),
-            None,
-            None,
-            st.show_list_checkboxes,
-            false,
-            false,
-            MenuAction::ToggleListCheckboxes,
-        ),
-        PopupMenuItem::Separator,
-        PopupMenuItem::Heading(tr(MsgId::CardChildOrder).into()),
-    ];
-    for (order, label) in [
-        (ChildOrder::ByDate, MsgId::CardChildOrderDate),
-        (ChildOrder::ByTitle, MsgId::CardChildOrderTitle),
-    ] {
-        out.push(action_item(
-            tr(label),
-            None,
-            None,
-            st.child_order == order,
-            false,
-            false,
-            MenuAction::SetChildOrder(order),
-        ));
-    }
-    out.push(PopupMenuItem::Separator);
-    out.extend(column_picker_menu(&st.visible_columns, &st.plugins.columns, None));
-    out
-}
-
 pub fn column_picker_menu(
     visible_columns: &[String],
     plugin_columns: &[PluginColumnDef],
@@ -1344,22 +1314,6 @@ mod tests {
             item_count: 0,
             library_id: None,
         }
-    }
-
-    #[test]
-    fn tools_menu_customize_cards_dispatches_open_customize_cards() {
-        let st = AppState::open(None, true).expect("demo state");
-        let items = tools_menu(&st);
-        let found = items.iter().find_map(|item| match item {
-            PopupMenuItem::Action { label, action, .. } if label.contains("Customise List View") => {
-                Some(action.clone())
-            }
-            _ => None,
-        });
-        assert!(
-            matches!(found, Some(MenuAction::OpenCustomizeCards)),
-            "expected MenuAction::OpenCustomizeCards, got {found:?}"
-        );
     }
 
     #[test]

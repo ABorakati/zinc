@@ -34,7 +34,7 @@ use zn_ui_chrome::{
 use zn_ui_list::ItemsPaneView;
 use zn_ui_reader::{PageAppearance, ReaderView};
 use zn_ui_state::{
-    ActiveDialog, ActiveTab, AppState, AttachmentKind, CardDensity, CardTileMode, GroupBy,
+    ActiveDialog, ActiveTab, AppState, AttachmentKind, CardDensity, GroupBy,
     MenuAction, SyncState, ToastKind, ViewMode, classify_attachment,
 };
 use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture, find_repo_demo_pdf};
@@ -972,65 +972,6 @@ fn epub_attachment_tab_opens_serves_and_mounts_cleanly(cx: &mut TestAppContext) 
 // ============================================================================
 // 4. Responsive layout & compact card height non-clipping
 // ============================================================================
-
-#[gpui::test]
-fn customise_cards_keeps_reset_and_done_visible_in_a_short_window(cx: &mut TestAppContext) {
-    let fixture = TempLibraryFixture::empty("customise-cards").expect("fixture");
-    let _env = EnvIsolationGuard::enter(Some(&fixture));
-    let mut app =
-        AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false).expect("open");
-    let defaults = app.card_view_config();
-    app.open_dialog = Some(ActiveDialog::CustomizeCards);
-    app.show_card_action_primary = false;
-    app.show_card_action_webpage = false;
-    app.show_card_action_cite = false;
-    app.show_card_action_quick_copy = true;
-    cx.update(|cx| {
-        bind_text_input_keys(cx);
-        cx.set_global(app.build_theme_tokens());
-    });
-    let state = cx.update(|cx| cx.new(|_| app));
-    let overlay_state = state.clone();
-    let (overlays, vcx) = cx.add_window_view(move |_, cx| OverlayHostView::new(overlay_state, cx));
-    vcx.simulate_resize(size(px(520.), px(400.)));
-    draw_frames(vcx, &overlays, 520., 400., 2);
-    let body = vcx.debug_bounds("customize-cards-scroll").expect("body");
-    for id in ["dialog-customize-reset", "dialog-customize-done"] {
-        let button = vcx.debug_bounds(id).expect("footer button");
-        assert!(body.top() >= px(0.) && body.bottom() <= button.top());
-        assert!(
-            button.bottom() <= px(400.),
-            "{id} outside window: {button:?}"
-        );
-    }
-    let click = |vcx: &mut VisualTestContext, id: &'static str| {
-        let bounds = vcx.debug_bounds(id).expect("card control");
-        vcx.simulate_click(bounds.center(), gpui::Modifiers::default());
-        vcx.run_until_parked();
-        draw_frames(vcx, &overlays, 520., 400., 2);
-    };
-    click(vcx, "card-opt-fetch-site-icons");
-    click(vcx, "card-tile-pdf");
-    click(vcx, "child-order-title");
-    let custom = state.read_with(vcx, |st, _| st.card_view_config());
-    assert!(!custom.fetch_site_icons);
-    assert_eq!(custom.tile, CardTileMode::PdfOnly);
-    assert_eq!(custom.child_order, zn_ui_state::ChildOrder::ByTitle);
-    let reload = || {
-        AppState::open(Some(":memory:".into()), false)
-            .expect("reload isolated preferences")
-            .card_view_config()
-    };
-    assert_eq!(reload(), custom);
-    click(vcx, "dialog-customize-reset");
-    assert_eq!(
-        state.read_with(vcx, |st, _| st.card_view_config()),
-        defaults
-    );
-    assert_eq!(reload(), defaults);
-    click(vcx, "dialog-customize-done");
-    assert!(state.read_with(vcx, |st, _| st.open_dialog.is_none()));
-}
 
 #[gpui::test]
 fn responsive_cards_compact_and_comfortable_stay_non_clipped_across_widths_and_font_sizes(

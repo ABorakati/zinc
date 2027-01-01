@@ -1,6 +1,6 @@
 //! Headless GPUI tests covering:
 //! 1. Nested dropdown scroll isolation (`ip-item-type-list` scrolls without bleeding to `ItemPane`).
-//! 2. Wrench (Tools) menu "Customise List View…" opening `ActiveDialog::CustomizeCards`.
+//! 2. The panel that customises the List and the Classic view, which stays open while one changes the options.
 //! 3. List selection checkboxes & Select All in both Cards and Classic Table views.
 
 use std::time::Duration;
@@ -14,7 +14,7 @@ use zn_base::traits::SqlBackend;
 use zn_db::db::items::{CreateItemOptions, create_item};
 use zn_ui_itempane::ItemPaneView;
 use zn_ui_list::{ItemsPaneView, tools_menu};
-use zn_ui_state::{ActiveDialog, AppState, MenuAction, PopupMenuItem, ViewMode};
+use zn_ui_state::{AppState, CardDensity, PopupMenuItem, ViewMode};
 use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 
 fn seed_three_items(db: &dyn SqlBackend) {
@@ -125,41 +125,71 @@ fn nested_item_type_dropdown_scroll_does_not_bleed_to_item_pane(cx: &mut TestApp
     );
 }
 
+/// Presses something in the list, or in the panel that customises it.
+fn press(vcx: &mut VisualTestContext, selector: &'static str) {
+    let bounds = vcx.debug_bounds(selector).unwrap_or_else(|| panic!("no {selector}"));
+    vcx.simulate_click(bounds.center(), Modifiers::default());
+    vcx.run_until_parked();
+}
+
 #[gpui::test]
-fn wrench_menu_customize_cards_opens_customize_cards_dialog(cx: &mut TestAppContext) {
-    let fixture = TempLibraryFixture::empty("wrench-customize-cards").expect("fixture");
+fn the_panel_beside_the_list_stays_open_while_one_changes_the_view(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("customise-panel").expect("fixture");
     let _env = EnvIsolationGuard::enter(Some(&fixture));
-    let app_state =
-        AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false).expect("open");
-    let state = cx.update(|cx| cx.new(|_| app_state));
+    let app = AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false).expect("open");
+    let defaults = app.card_view_config();
+    let columns = app.visible_columns.clone();
+    cx.update(|cx| cx.set_global(app.build_theme_tokens()));
+    let state = cx.update(|cx| cx.new(|_| app));
+    let (_view, vcx) = cx.add_window_view({
+        let state = state.clone();
+        move |_, cx| ItemsPaneView::new(state, cx)
+    });
+    vcx.simulate_resize(size(px(1300.), px(820.)));
+    vcx.run_until_parked();
+    let now = |vcx: &mut VisualTestContext| state.read_with(vcx, |st, _| (st.card_view_config(), st.customise_open));
+    let reload = || AppState::open(Some(":memory:".into()), false).expect("reload").card_view_config();
 
-    let action = state.read_with(cx, |st, _| {
-        tools_menu(st)
-            .into_iter()
-            .find_map(|item| match item {
-                PopupMenuItem::Action { label, action, .. }
-                    if label.contains("Customise List View") =>
-                {
-                    Some(action)
-                }
-                _ => None,
-            })
-            .expect("Customise List View entry in wrench tools_menu")
-    });
-    assert!(
-        matches!(action, MenuAction::OpenCustomizeCards),
-        "expected MenuAction::OpenCustomizeCards, got {action:?}"
-    );
+    press(vcx, "sortbar-customise-btn");
+    press(vcx, "customise-SetCardDensity(Compact)");
+    press(vcx, "customise-ToggleCardOption(Doi)");
+    press(vcx, "customise-ToggleCardOption(CiteButton)");
+    let (custom, open) = now(vcx);
+    assert!(open && custom.density == CardDensity::Compact && custom.show_doi && !custom.actions.cite);
+    assert_eq!(reload(), custom);
 
-    state.update(cx, |st, cx| {
-        st.run_menu_action(action, cx);
+    // All buttons are hidden in Settings: the one that is pressed here is then the only one.
+    state.update(vcx, |st, _| st.show_card_actions = false);
+    press(vcx, "customise-ToggleCardOption(CiteButton)");
+    let (custom, _) = now(vcx);
+    assert!(custom.show_actions && custom.actions.cite && !custom.actions.primary && !custom.actions.webpage);
+
+    press(vcx, "customise-ResetCardDefaults");
+    assert_eq!((now(vcx), reload()), ((defaults, true), defaults));
+
+    // The same button closes the panel again, and so does the entry in the wrench menu.
+    press(vcx, "sortbar-customise-btn");
+    assert!(!now(vcx).1);
+    let entry = state.read_with(vcx, |st, _| {
+        tools_menu(st).into_iter().find_map(|item| match item {
+            PopupMenuItem::Action { label, action, .. } if label == "Customise List View" => Some(action),
+            _ => None,
+        })
     });
-    state.read_with(cx, |st, _| {
-        assert!(
-            matches!(st.open_dialog, Some(ActiveDialog::CustomizeCards)),
-            "expected ActiveDialog::CustomizeCards"
-        );
+    state.update(vcx, |st, cx| {
+        st.run_menu_action(entry.expect("entry"), cx);
+        st.set_view_mode(ViewMode::Table, cx);
     });
+    vcx.run_until_parked();
+    press(vcx, "customise-ToggleColumn(\"DOI\")");
+    assert!(now(vcx).1);
+    let with_doi = state.read_with(vcx, |st, _| st.visible_columns.clone());
+    assert_eq!(with_doi, [columns, vec!["DOI".to_owned()]].concat());
+
+    // A press anywhere else closes it.
+    vcx.simulate_click(point(px(300.), px(600.)), Modifiers::default());
+    vcx.run_until_parked();
+    assert!(!now(vcx).1);
 }
 
 #[gpui::test]

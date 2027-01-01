@@ -510,6 +510,41 @@ fn item_keys(r: &Rig) -> Vec<String> {
     r.cx.read(|cx| r.state.read(cx).items.iter().map(|i| i.key.clone()).collect())
 }
 
+/// The List view has no columns. What a plugin adds can be shown there in the extra line, and sorted by.
+#[gpui::test]
+fn a_plugin_field_is_offered_for_the_cards_and_for_sorting(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    r.state.update(r.cx, |st, cx| {
+        st.set_group_by(GroupBy::None, cx);
+        st.set_view_mode(ViewMode::Cards, cx);
+    });
+    r.wait_for_full_load();
+    r.settle();
+    let registry = register_rating_column(&mut r, true);
+    let sort_keys = |r: &Rig| r.cx.read(|cx| r.state.read(cx).more_sort_keys(&[]));
+    assert!(!sort_keys(&r).iter().any(|key| key == RATING));
+
+    // `settle` draws at a size of its own, and the click goes by the size of the window.
+    r.cx.simulate_resize(size(px(1300.), px(820.)));
+    r.state.update(r.cx, |st, cx| st.run_menu_action(MenuAction::ToggleCustomisePanel, cx));
+    r.cx.run_until_parked();
+    let chip: &'static str = format!("customise-ToggleCardField({RATING:?})").leak();
+    let bounds = r.cx.debug_bounds(chip).expect("the panel offers the field of the plugin");
+    r.cx.simulate_click(bounds.center(), Modifiers::default());
+    r.cx.run_until_parked();
+    answer_rating(&registry, &item_keys(&r), |_| 4);
+    r.cx.read(|cx| {
+        let st = r.state.read(cx);
+        assert!(st.card_view_config().extra_line);
+        assert_eq!(st.shown_card_fields().collect::<Vec<_>>(), [RATING]);
+    });
+    assert!(sort_keys(&r).iter().any(|key| key == RATING));
+
+    // The plugin is switched off: its field waits, and the cards have no empty line.
+    r.state.update(r.cx, |st, _| st.plugins.columns.clear());
+    assert!(!r.cx.read(|cx| r.state.read(cx).card_view_config().extra_line));
+}
+
 #[gpui::test]
 fn a_plugin_column_is_chosen_in_the_column_menu_and_sorts_the_list(cx: &mut TestAppContext) {
     let mut r = rig(cx);

@@ -1473,6 +1473,11 @@ impl AppState {
             include: vec!["creators".into(), "tags".into()],
             ..Default::default()
         };
+        for field in self.chosen_fields() {
+            if !opts.fields.iter().any(|known| known == field) {
+                opts.fields.push(field.to_owned());
+            }
+        }
 
         match view {
             LibraryView::MyLibrary => {}

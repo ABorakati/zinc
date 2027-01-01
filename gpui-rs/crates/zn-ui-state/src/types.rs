@@ -224,6 +224,30 @@ pub enum CardTileMode {
     PdfOnly,
 }
 
+/// What the cards of the List view can show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardOption {
+    SiteIcons,
+    Star,
+    Tags,
+    Venue,
+    Abstract,
+    Doi,
+    Citekey,
+    Icons,
+    Unread,
+    OpenButton,
+    WebpageButton,
+    CiteButton,
+    QuickCopyButton,
+}
+
+impl CardOption {
+    pub fn is_button(self) -> bool {
+        matches!(self, Self::OpenButton | Self::WebpageButton | Self::CiteButton | Self::QuickCopyButton)
+    }
+}
+
 /// The order of the attachments of a paper, and of its notes, in the list and in the item pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -276,6 +300,8 @@ pub struct CardViewConfig {
     pub show_venue: bool,
     pub show_doi: bool,
     pub show_citekey: bool,
+    /// The line with the fields that were chosen besides the usual ones.
+    pub extra_line: bool,
     pub show_icons: bool,
     pub show_actions: bool,
     pub show_unread: bool,
@@ -983,7 +1009,14 @@ pub enum MenuAction {
     /// "Merge Items…" on a hand-picked selection: open the merge pane for those items.
     OpenMergeItems(Vec<String>),
     OpenPluginManager,
-    OpenCustomizeCards,
+    /// Open the panel with the options of this view, or close it.
+    ToggleCustomisePanel,
+    SetCardDensity(CardDensity),
+    SetCardPreview(CardTileMode),
+    ToggleCardOption(CardOption),
+    /// Show a field, or a column of a plugin, in the extra line of the cards.
+    ToggleCardField(String),
+    ResetCardDefaults,
     OpenZoteroSignIn,
     FindFullText(String),
     #[cfg(not(target_arch = "wasm32"))]
@@ -1267,7 +1300,6 @@ pub enum ActiveDialog {
     },
     /// A program asks for something that only the person may allow.
     Question(zn_engine_ctl::PendingPrompt),
-    CustomizeCards,
     ImportFile,
     ExportLibrary {
         scope: String,
@@ -1575,6 +1607,9 @@ pub struct PersistedPrefs {
     pub show_card_doi: bool,
     #[serde(default)]
     pub show_card_citekey: bool,
+    /// Fields in the extra line of the cards: names of the schema, and columns of plugins.
+    #[serde(default)]
+    pub card_fields: Vec<String>,
     #[serde(default = "default_true")]
     pub show_card_actions: bool,
     #[serde(default = "default_true")]
@@ -1842,6 +1877,7 @@ impl Default for PersistedPrefs {
             show_card_venue: true,
             show_card_doi: false,
             show_card_citekey: false,
+            card_fields: Vec::new(),
             show_card_actions: true,
             show_card_action_primary: true,
             show_card_action_webpage: true,

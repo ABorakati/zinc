@@ -636,13 +636,16 @@ impl TopBarView {
                     ),
                     PopupMenuItem::Separator,
                     menu_action(
-                        tr(MsgId::MenuCustomizeCards).as_ref(),
+                        tr(match st.view_mode {
+                            ViewMode::Cards => MsgId::ListCustomiseCards,
+                            ViewMode::Table => MsgId::MenuCustomiseClassic,
+                        }),
                         Some("sliders-horizontal"),
                         None,
                         false,
                         false,
-                        st.view_mode != ViewMode::Cards,
-                        MenuAction::OpenCustomizeCards,
+                        false,
+                        MenuAction::ToggleCustomisePanel,
                     ),
                     PopupMenuItem::Separator,
                     menu_action(

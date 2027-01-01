@@ -10,6 +10,11 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 - **Copy papers to another library (#135, @alberti42):** drag them from the list onto a group or onto **My Library** in the sidebar, or right-click them and choose **Copy to…** to pick a collection. Files, links, annotations and tags are copied too. Notes and AI notes only if you tick them, because everyone in a group can read them. If the paper is there already, you choose: **Merge** adds what is missing and shows you where the two differ, **Overwrite** makes the copy like the original. If Zinc closes in the middle, copy the paper again: Zinc finds the unfinished copy, and **Merge** completes it.
 
+### Changed
+
+- **A small panel to customise both views (#130, suggested by @alberti42):** the **Customise** icon now opens the same kind of panel in the List and the Classic view. It lies beside the list and stays open, so you can try several options and see each change at once. Click outside or press Esc to close it.
+- **More fields in both views:** under **More fields** you can now show volume, issue, pages, series, place, ISBN, call number and more, as columns in the Classic view and in a line of their own on the cards of the List view. Fields that plugins add, such as a rating, can now be shown in the List view too. You can sort by every field that you have chosen, and volumes, issues and pages are sorted as numbers.
+
 ## [0.10.1] - 2027-01-01
 
 ### Added

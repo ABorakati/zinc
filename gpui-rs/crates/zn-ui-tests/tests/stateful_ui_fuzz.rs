@@ -123,7 +123,6 @@ enum DialogKind {
     NewCollection,
     NewItem,
     AddByIdentifier,
-    CustomizeCards,
     ImportFile,
     ExportLibrary,
     SavedSearchBuilder,
@@ -144,7 +143,6 @@ impl DialogKind {
         Self::NewCollection,
         Self::NewItem,
         Self::AddByIdentifier,
-        Self::CustomizeCards,
         Self::ImportFile,
         Self::ExportLibrary,
         Self::SavedSearchBuilder,
@@ -170,7 +168,6 @@ impl DialogKind {
                 item_type: "journalArticle".into(),
             },
             Self::AddByIdentifier => ActiveDialog::AddByIdentifier,
-            Self::CustomizeCards => ActiveDialog::CustomizeCards,
             Self::ImportFile => ActiveDialog::ImportFile,
             Self::ExportLibrary => ActiveDialog::ExportLibrary {
                 scope: "library".into(),
@@ -200,7 +197,7 @@ enum SafeMenuAction {
     SetThemeLight,
     SetThemeDark,
     SetThemeSystem,
-    OpenCustomizeCards,
+    ToggleCustomisePanel,
     OpenSavedSearchBuilder,
     OpenDuplicateMerge,
     OpenPluginManager,
@@ -225,7 +222,7 @@ impl SafeMenuAction {
         Self::SetThemeLight,
         Self::SetThemeDark,
         Self::SetThemeSystem,
-        Self::OpenCustomizeCards,
+        Self::ToggleCustomisePanel,
         Self::OpenSavedSearchBuilder,
         Self::OpenDuplicateMerge,
         Self::OpenPluginManager,
@@ -879,7 +876,7 @@ impl FuzzRig<'_> {
                             checked: false,
                             danger: false,
                             disabled: false,
-                            action: MenuAction::OpenCustomizeCards,
+                            action: MenuAction::ToggleCustomisePanel,
                         },
                     ];
                     s.open_popup_menu(point(px(*x), px(*y)), 220.0, items, cx);
@@ -898,7 +895,7 @@ impl FuzzRig<'_> {
                         SafeMenuAction::SetThemeSystem => {
                             MenuAction::SetThemeMode(ThemeMode::System)
                         }
-                        SafeMenuAction::OpenCustomizeCards => MenuAction::OpenCustomizeCards,
+                        SafeMenuAction::ToggleCustomisePanel => MenuAction::ToggleCustomisePanel,
                         SafeMenuAction::OpenSavedSearchBuilder => {
                             MenuAction::OpenSavedSearchBuilder
                         }

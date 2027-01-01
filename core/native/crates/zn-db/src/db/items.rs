@@ -230,10 +230,14 @@ fn resolve_sort(sort: &str) -> Option<SortSpec> {
         }),
         _ => {
             let field = canonical_field(sort)?;
-            Some(SortSpec {
-                expr: format!("NULLIF(json_extract(i.data, '$.{field}'), '') COLLATE NOCASE"),
-                nulls_last: true,
-            })
+            let value = format!("NULLIF(json_extract(i.data, '$.{field}'), '')");
+            // Volume 8 comes before volume 394.
+            let expr = if matches!(field, "volume" | "issue" | "pages" | "number" | "edition" | "section") {
+                format!("CASE WHEN {value} IS NOT NULL THEN printf('%012d%s', CAST({value} AS INTEGER), {value}) END")
+            } else {
+                value
+            };
+            Some(SortSpec { expr: format!("{expr} COLLATE NOCASE"), nulls_last: true })
         }
     }
 }
@@ -3311,6 +3315,25 @@ mod tests {
         patch_item(&db, "BBBBBBB2", &obj(json!({ "inPublications": false }))).unwrap();
         let detail = get_item_detail(&db, "BBBBBBB2").unwrap().unwrap();
         assert!(!detail.data.contains_key("inPublications"));
+    }
+
+    #[test]
+    fn numbers_in_fields_sort_as_numbers() {
+        let db = build_fixture();
+        let volumes = [Some("394"), Some("8"), None, Some("12B"), Some("12A")];
+        for (at, volume) in volumes.into_iter().enumerate() {
+            let data = json!({ "itemType": "journalArticle", "title": format!("v{at}"), "volume": volume.unwrap_or("") });
+            create_item(&db, &obj(data), None, CreateItemOptions::default()).unwrap();
+        }
+        let sorted = |dir: &str| {
+            let options =
+                ListOptions { sort: Some("volume".into()), dir: Some(dir.into()), fields: vec!["volume".into()], ..Default::default() };
+            let items = list_items(&db, &options).unwrap().items;
+            let volume = |item: &ItemSummary| item.fields.as_ref()?["volume"].as_str().map(str::to_owned);
+            items.iter().filter(|item| item.title.starts_with('v')).filter_map(volume).filter(|v| !v.is_empty()).collect::<Vec<_>>()
+        };
+        assert_eq!(sorted("asc"), ["8", "12A", "12B", "394"]);
+        assert_eq!(sorted("desc"), ["394", "12B", "12A", "8"]);
     }
 
     #[test]

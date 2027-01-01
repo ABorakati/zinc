@@ -33,8 +33,9 @@ use crate::groups::{
     is_regular, is_starred, needs_full_text, open_icon, open_label, webpage_of, DisplayGroup,
     STAR_TAG,
 };
-use crate::menus::item_context_menu;
+use crate::menus::{item_context_menu, localized_column_label};
 use crate::ItemsPaneView;
+use zn_ui_state::backend::is_plugin_column_id;
 
 /// Flattened row model for the virtualised Quiet Paper CardList.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -766,7 +767,10 @@ fn card_item_height_with_flags(
         0.0
     };
 
-    let main_h = band_h + ident_h + abstract_h + tags_h + footer_h;
+    // Every card has the line once a field is chosen, so that the cards do not jump when a plugin answers.
+    let extra_h = if cfg.extra_line { m.meta_mt + m.meta_lh } else { 0.0 };
+
+    let main_h = band_h + ident_h + extra_h + abstract_h + tags_h + footer_h;
     let body_h = main_h.max(m.lead_h(cfg, card_has_children(item)));
     (CARD_OUTER_PAD_Y + CARD_BORDER_Y + m.pad_t + m.pad_b + body_h + CARD_SLACK_Y).ceil()
 }
@@ -2307,6 +2311,10 @@ fn render_card_item_row(
     cx: &mut Context<ItemsPaneView>,
 ) -> AnyElement {
     let tier = CardTier::of(this.card_pane_width.get(), theme.scale);
+    if this.state.read(cx).shown_card_fields().any(is_plugin_column_id) {
+        let state = this.state.clone();
+        cx.defer(move |cx| state.update(cx, |st, cx| st.request_plugin_cells(&[item_index], cx)));
+    }
     let prepared = {
         let st = this.state.read(cx);
         st.items.get(item_index).map(|item| {
@@ -2801,6 +2809,22 @@ fn render_card_row(
         main = main.child(render_ident_row(item, cfg, &m, theme));
     }
 
+    if cfg.extra_line {
+        main = main.child(
+            div()
+                .mt(px(m.meta_mt))
+                .h(px(m.meta_lh))
+                .w_full()
+                .min_w_0()
+                .text_size(px(m.meta_font))
+                .line_height(px(m.meta_lh))
+                .text_color(theme.muted_foreground)
+                .text_start(theme.dir)
+                .truncate()
+                .child(extra_line(st, item)),
+        );
+    }
+
     // Optional muted 2-line abstract snippet, under the whole band.
     if cfg.show_abstract
         && let Some(snippet) = abstract_snippet(item)
@@ -3172,6 +3196,25 @@ fn render_source_line(
         );
     }
     row
+}
+
+/// The fields that were chosen besides the usual ones: "Volume 12 · Pages 3-9".
+fn extra_line(st: &AppState, item: &ItemSummary) -> String {
+    let mut line = String::new();
+    for id in st.shown_card_fields() {
+        let value = crate::table::cell_text(st, id, item);
+        if value.is_empty() {
+            continue;
+        }
+        if !line.is_empty() {
+            line.push_str(" · ");
+        }
+        let name = st.plugins.columns.iter().find(|column| column.id == id).map(|column| column.label.clone());
+        line.push_str(&name.unwrap_or_else(|| localized_column_label(id).to_string()));
+        line.push(' ');
+        line.push_str(&value);
+    }
+    line
 }
 
 /// Optional full-width identifier row for DOI and citekey pills.
@@ -4428,6 +4471,7 @@ mod tests {
             show_venue: true,
             show_doi: false,
             show_citekey: false,
+            extra_line: false,
             show_icons: true,
             show_actions: true,
             show_unread: true,

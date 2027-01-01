@@ -379,7 +379,10 @@ pub(crate) fn resolve_columns(st: &AppState) -> Vec<TableCol> {
             .unwrap_or(default_w);
         let width = clamp_col_width(raw_w);
         let label = localized_column_label(id).to_string();
-        let sort_key = spec.and_then(|s| s.sort_key.map(str::to_owned));
+        let sort_key = match spec {
+            Some(spec) => spec.sort_key.map(str::to_owned),
+            None => zn_ui_state::backend::list_options::schema_field(canon).map(str::to_owned),
+        };
         let align = spec.map(|s| s.align).unwrap_or(ColAlign::Left);
         let header_icon = spec.and_then(|s| s.header_icon);
 
@@ -487,12 +490,12 @@ fn extract_citation_key(item: &ItemSummary) -> Option<String> {
     None
 }
 
-fn cell_text(st: &AppState, col: &TableCol, item: &ItemSummary) -> String {
-    if col.plugin_id.is_some() {
-        return st.plugin_cell_text(&col.id, &item.key);
+pub(crate) fn cell_text(st: &AppState, column_id: &str, item: &ItemSummary) -> String {
+    if is_plugin_column_id(column_id) {
+        return st.plugin_cell_text(column_id, &item.key);
     }
 
-    match canonical_column_id(&col.id) {
+    match canonical_column_id(column_id) {
         "title" => {
             if item.title.trim().is_empty() {
                 tr(MsgId::ListUntitledItem).to_string()
@@ -540,6 +543,7 @@ fn cell_text(st: &AppState, col: &TableCol, item: &ItemSummary) -> String {
                 String::new()
             }
         }
+        "accessDate" => field_str(item, "accessDate").map(|s| date10(&s)).unwrap_or_default(),
         other => field_str(item, other).unwrap_or_default(),
     }
 }
@@ -667,7 +671,7 @@ fn autofit_column_width(
         };
         let cell_w = match canon {
             "title" => {
-                let txt = cell_text(st, col, item);
+                let txt = cell_text(st, &col.id, item);
                 if !seen_texts.insert(txt.clone()) {
                     continue;
                 }
@@ -751,7 +755,7 @@ fn autofit_column_width(
                 }
             }
             _ => {
-                let txt = cell_text(st, col, item);
+                let txt = cell_text(st, &col.id, item);
                 if txt.is_empty() || !seen_texts.insert(txt.clone()) {
                     continue;
                 }
@@ -2532,7 +2536,7 @@ fn render_table_row(
                 tags_cell
             }
             _ => {
-                let txt = cell_text(st, col, item);
+                let txt = cell_text(st, &col.id, item);
                 let cell_dir = resolve_table_cell_dir(canon, &txt, item_lang_opt);
                 let is_rtl_cell = cell_dir == Dir::Rtl;
                 let display_txt = if txt.is_empty() {

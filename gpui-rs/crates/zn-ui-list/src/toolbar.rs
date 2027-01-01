@@ -17,7 +17,7 @@ use zn_ui_theme::{
 use crate::ItemsPaneView;
 use crate::cards::tag_tooltip;
 use crate::menus::{
-    add_menu, add_sort_level_menu, customise_table_menu, group_by_menu, localized_column_label, localized_group_label,
+    add_menu, add_sort_level_menu, group_by_menu, localized_group_label,
     localized_qmode_label, quick_search_mode_menu, sort_level_menu, toolbar_overflow_menu,
     tools_menu,
 };
@@ -905,11 +905,7 @@ pub fn render_sort_bar(
                     .text_size(px(12. * theme.scale))
                     .text_color(with_alpha(theme.foreground, 0.90))
                     .whitespace_nowrap()
-                    .child(if zn_i18n::is_english() {
-                        SharedString::from(st.sort_key_label(&key))
-                    } else {
-                        localized_column_label(&key)
-                    }),
+                    .child(SharedString::from(st.sort_key_label(&key))),
             );
 
         if !locked {
@@ -919,8 +915,8 @@ pub fn render_sort_bar(
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_accent))
                 .on_click(move |ev: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                    let items = sort_level_menu(idx, &key_c, removable);
                     state_lv.update(cx, |st, cx| {
+                        let items = sort_level_menu(st, idx, &key_c, removable);
                         st.open_popup_menu(ev.position(), 208., items, cx);
                     });
                 });
@@ -1004,8 +1000,8 @@ pub fn render_sort_bar(
                 d.tooltip(tag_tooltip(tr(MsgId::ListAddSortLevelTooltip)))
             })
             .on_click(move |ev: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                let items = add_sort_level_menu(&levels_for_menu);
                 state_add_lv.update(cx, |st, cx| {
+                    let items = add_sort_level_menu(st, &levels_for_menu);
                     st.open_popup_menu(ev.position(), 208., items, cx);
                 });
             })
@@ -1023,6 +1019,8 @@ pub fn render_sort_bar(
     }
 
     let state_cust = state.clone();
+    let place = this.customise_button.clone();
+    let customise_open = st.customise_open;
     let cust_btn = div()
         .id("sortbar-customise-btn")
         .debug_selector(|| "sortbar-customise-btn".into())
@@ -1034,27 +1032,27 @@ pub fn render_sort_bar(
         .justify_center()
         .rounded(px(theme.radius_md))
         .cursor_pointer()
-        .tooltip(tag_tooltip(tr(if is_cards {
-            MsgId::ListCustomiseCards
-        } else {
-            MsgId::MenuCustomiseClassic
-        })))
-        .on_click(move |ev: &ClickEvent, _w: &mut Window, cx: &mut App| {
-            state_cust.update(cx, |st, cx| {
-                if is_cards {
-                    st.run_menu_action(MenuAction::OpenCustomizeCards, cx);
-                } else {
-                    let items = customise_table_menu(st);
-                    st.open_popup_menu(ev.position(), 220., items, cx);
-                }
-            });
+        .when(!customise_open, |d| {
+            d.tooltip(tag_tooltip(tr(if is_cards {
+                MsgId::ListCustomiseCards
+            } else {
+                MsgId::MenuCustomiseClassic
+            })))
         })
+        .when(customise_open, |d| d.bg(hover_accent))
+        .on_click(move |_, _w: &mut Window, cx: &mut App| {
+            state_cust.update(cx, |st, cx| st.run_menu_action(MenuAction::ToggleCustomisePanel, cx));
+        })
+        .child(gpui::canvas(move |bounds, _, _| place.set(bounds), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
         .child(icon("settings-2", 14., theme.muted_foreground));
     let right_controls = div()
         .flex()
         .flex_none()
         .items_center()
         .child(pressable(cust_btn, theme, hover_wash, false));
+    let bar = this.sort_bar.clone();
+    let panel = crate::customise::open_place(this, theme, window, cx)
+        .map(|place| crate::customise::render(this, theme, place, window, cx));
 
     div()
         .id("items-sort-bar")
@@ -1073,8 +1071,11 @@ pub fn render_sort_bar(
         .px(px(pad_x))
         .py(px(6.))
         .overflow_hidden()
+        .relative()
+        .child(gpui::canvas(move |bounds, _, _| bar.set(bounds), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
         .child(left_controls)
         .child(right_controls)
+        .children(panel)
 }
 
 /// Quiet Paper banner shown above the item list when viewing Duplicate Items.
