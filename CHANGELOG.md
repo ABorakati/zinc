@@ -6,6 +6,8 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+## [0.10.1] - 2027-01-01
+
 ### Added
 
 - **Sort, group and filter citation styles (#131, asked for by @alberti42):** the list under **Settings > Cite** is now in alphabetical order. You can also sort it from Z to A or by the latest update, group it by field of study or citation type, and show only one field of study, for the installed styles and for the ones online. The styles in the document settings of the Word and LibreOffice add-ins are in alphabetical order too.
@@ -14,7 +16,12 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Reopen your tabs at the start (#115, @MDrueke):** switch on **Reopen tabs at the start** in **Settings > General**, and the papers, notes and library tabs of last time are open again. It is off by default.
 - **Ask while the assistant is still working:** press **Enter** during an answer, and your question waits above the message box until the answer is finished. **Send now** gives it to the assistant at once: Claude Code and Codex take it into the running answer, other assistants are stopped first.
 - **Several chats at once:** **+** in AI Chat now opens another chat beside the first, each with its own assistant, and the chats are tabs at the top of the sidebar. Drag a chat to the tabs of the window to give it the whole width or to have it beside a paper, and drag it back when you like.
+
+  ![A chat in a tab beside the library, and another chat in the sidebar](https://raw.githubusercontent.com/ABorakati/zinc/main/gpui-rs/assets/whats-new/0.10.1-chat-tabs.webp)
+
 - **Previous chats:** the clock at the top of AI Chat lists the chats your assistant kept, with a search for their titles. Click one to read it again and go on with it, also after you have closed Zinc. The assistant keeps the chats, not Zinc, so this works with assistants that can list them, such as Claude Code, Codex and Oh My Pi. **Show chats of all assistants** adds those of the others.
+
+  ![The list of previous chats with the search field](https://raw.githubusercontent.com/ABorakati/zinc/main/gpui-rs/assets/whats-new/0.10.1-previous-chats.webp)
 
 ### Changed
 
@@ -32,12 +39,17 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **The assistant knows why it cannot read a paper:** it is told whether the PDF is missing, not downloaded to this computer, or an e-book or a web page, instead of always "this item has no PDF". PDFs whose file type is missing or has extra details are found as well.
 - **AI Chat in group libraries:** the assistant can now read the papers of a group library, and a chat you start there is about that library. Before, it found them but could not open them.
 - **AI Chat no longer gets stuck:** an assistant that never answers can be closed and no longer keeps Zinc from quitting. One that does not stop when you press Stop is let go after 15 seconds.
-- **Your question no longer gets lost:** if the session has expired, for example after the computer slept, the question you send starts a new one. While a plugin uses the assistant, your question waits until it is done.
+- **Your question no longer gets lost:** if the session has expired, for example after the computer slept, the question you send connects again, and the assistant goes on with the same chat if it can open earlier ones. While a plugin uses the assistant, your question waits until it is done.
 - **Very long chats keep working:** after about 250 questions the sidebar stopped updating. Now it shows the newest 500 messages.
 - **A PDF when the browser finds none (#114, @MDrueke):** if you save a paper with the Zotero Connector and the browser cannot download its PDF, the Connector asks Zinc for an open-access copy. Zinc never looked for one. Now it searches the sources chosen under **Settings > Find Full Text** and attaches the PDF. It does this only for papers with a DOI, so that you do not get the PDF of another paper.
 - **The Zinc Connector finds more PDFs and keeps Zinc free:** if the page has no PDF that can be downloaded, it now looks in the sources you chose under **Settings > Find Full Text**, like the rest of Zinc. Before, it had a short list of its own. While it searches, you can go on changing your library. The same goes for papers an assistant adds.
 - **Enter sends while the assistant is still connecting:** after you open AI Chat, Zinc connects to the assistant for a few seconds, and until then Enter and the send button did nothing. Now your question is sent as soon as it is connected.
 - **Scrollbars in the menus of AI Chat:** long lists, such as the modes and models, show a scrollbar while the pointer is over them.
+
+### Contributors
+
+- **Andrea Alberti (@alberti42):** notes files for assistants (#121) and their section in the item pane (#122), attachments before notes (#128), and the label for the main file (#129). He also asked for sorted citation styles (#131) and for options that fit the view (#130).
+- **Moritz Drüke (@MDrueke):** open-access PDFs for the Zotero Connector (#114), and tabs that open again at the start (#115).
 
 ## [0.10.0] - 2026-12-31
 
@@ -1374,7 +1386,8 @@ The first start upgrades the library database to schema v3 (it adds the search i
 - Institution sign-in window (OpenAthens, Shibboleth, library proxy) for Find Full Text; a sign-in from the earlier Electrobun build is carried over.
 - Browser connector (native messaging) included in the installer.
 
-[unreleased]: https://github.com/ABorakati/zinc/compare/v0.10.0...HEAD
+[unreleased]: https://github.com/ABorakati/zinc/compare/v0.10.1...HEAD
+[0.10.1]: https://github.com/ABorakati/zinc/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/ABorakati/zinc/compare/v0.9.7...v0.10.0
 [0.9.7]: https://github.com/ABorakati/zinc/compare/v0.9.6...v0.9.7
 [0.9.6]: https://github.com/ABorakati/zinc/compare/v0.9.5...v0.9.6
