@@ -22,6 +22,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **AI Chat no longer freezes Zinc while it searches a large library:** the assistant now reads the library away from the window, and its passage searches are much faster. Closing Zinc while the assistant works no longer waits for its searches either.
 - **Find Full Text no longer takes the PDF of another paper:** for a paper without a DOI, OpenAlex is searched by the title, and Zinc took the first result, even if it was another paper with a similar title. Now the title has to match.
 
 ## [0.10.0] - 2026-12-31

@@ -6919,6 +6919,7 @@ impl ZincApp {
                 library_id: 1,
                 attachments_base_dir,
                 executor,
+                library_db_path: self.state.read(cx).db_path_for_readonly(),
                 discovery_override: None,
                 custom_path_env: None,
                 session_ttl_ms: None,
@@ -7280,12 +7281,14 @@ impl ZincApp {
 
     fn shutdown_chat_controller(&mut self) {
         self.chat_pump_task = None;
+        // Before the chat's threads are joined: one of them may wait for the library, which only
+        // this thread could give it. Without a receiver its request fails at once.
+        self.chat_db_task = None;
+        self.chat_db_rx = None;
+        self.chat_db_tx = None;
         if let Some(mut ctrl) = self.chat_controller.take() {
             ctrl.shutdown();
         }
-        self.chat_db_tx = None;
-        self.chat_db_rx = None;
-        self.chat_db_task = None;
     }
 
     /// Sets the sidebar width, clamped to `CHAT_SIDEBAR_MIN_W..=CHAT_SIDEBAR_MAX_W`.

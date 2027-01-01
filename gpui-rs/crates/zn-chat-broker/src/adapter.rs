@@ -201,6 +201,12 @@ impl SingleConnDb {
         Self::spawn(|| RusqliteBackend::open_library(":memory:"))
     }
 
+    /// A second, read-only connection to the library at `path`, for [`ZincAdapterConfig::reader`].
+    pub fn open_readonly(path: &str) -> Result<Self, HostError> {
+        let path = path.to_owned();
+        Self::spawn(move || RusqliteBackend::open_readonly(&path))
+    }
+
     /// Spawn a single owner thread running `open` to construct one [`RusqliteBackend`].
     ///
     /// Callers must pass a throwaway temp path or `:memory:` for tests — never
@@ -2109,9 +2115,12 @@ fn query_scoped_fts_with_notes(
         return Ok((out, note_keys));
     }
 
+    // Rank first and mark up only the page asked for: `snippet` and `highlight` read the whole
+    // indexed text, so doing them for every match takes seconds in a large library. The search
+    // table leads the join, because a MATCH per scope key is just as slow.
     let sql = format!(
         "SELECT i.key, i.title, i.creators_summary, i.year, {SNIPPET_SQL},
-                bm25(search, 10.0, 5.0, 3.0, 2.0, 2.0, 1.0, 1.0) AS rank,
+                best.score AS rank,
                 highlight(search, 0, '\x01', '\x02') AS c0,
                 highlight(search, 1, '\x01', '\x02') AS c1,
                 highlight(search, 2, '\x01', '\x02') AS c2,
@@ -2119,14 +2128,20 @@ fn query_scoped_fts_with_notes(
                 highlight(search, 4, '\x01', '\x02') AS c4,
                 highlight(search, 5, '\x01', '\x02') AS c5,
                 highlight(search, 6, '\x01', '\x02') AS c6
-         FROM json_each(?1) j
-         JOIN items i ON i.key = j.value
-         CROSS JOIN search s ON s.rowid = i.rowid
+         FROM (SELECT s.rowid AS id,
+                      bm25(search, 10.0, 5.0, 3.0, 2.0, 2.0, 1.0, 1.0) AS score
+               FROM search s
+               CROSS JOIN items i ON i.rowid = s.rowid
+               WHERE search MATCH ?2
+                 AND i.deleted = 0
+                 AND i.library_id = ?3
+                 AND i.key IN (SELECT value FROM json_each(?1))
+               ORDER BY score, s.rowid
+               LIMIT ?4 OFFSET ?5) best
+         CROSS JOIN search ON search.rowid = best.id
+         JOIN items i ON i.rowid = best.id
          WHERE search MATCH ?2
-           AND i.deleted = 0
-           AND i.library_id = ?3
-         ORDER BY rank
-         LIMIT ?4 OFFSET ?5"
+         ORDER BY best.score, best.id"
     );
     let rows = db
         .query_rows(

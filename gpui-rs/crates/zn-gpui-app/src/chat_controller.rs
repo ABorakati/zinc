@@ -59,8 +59,8 @@ use zn_chat_broker::{
     PaperReadProjection, PaperSectionProjection, PdfBackend, PdfInspectProjection, PdfOutlineEntry,
     PdfPageImageProjection, ProposalAction, ProposalDigest, ProposalId, ProposalKind,
     ProposalSnapshot, ProposalStatus, QueryEmbedder, ReadPaperRequest, ReadTool, ResourceTarget,
-    SessionId, SessionScope, WAIT_TOOL, WaitingChange, ZincAdapterConfig, ZincChatBrokerService,
-    exec_on,
+    SessionId, SessionScope, SingleConnDb, WAIT_TOOL, WaitingChange, ZincAdapterConfig,
+    ZincChatBrokerService, exec_on,
 };
 use zn_chat_discovery::{
     AddonHttp, AddonRequest, AgentAvailability, AgentCommand, AgentId, AgentStatus,
@@ -685,6 +685,9 @@ pub struct ChatControllerConfig {
     pub library_id: u64,
     pub attachments_base_dir: Option<String>,
     pub executor: Arc<dyn LibraryExecutor>,
+    /// Library file for the assistant's reads, on a connection of their own. Without it they
+    /// run on `executor`, which in the app is the UI thread.
+    pub library_db_path: Option<String>,
     /// Optional command override for tests (never uses PATH discovery if set).
     pub discovery_override: Option<Vec<AgentStatus>>,
     /// Optional PATH/PATHEXT override for deterministic tests.
@@ -2039,6 +2042,7 @@ fn resolve_citations_on_bg(
 fn spawn_broker_thread(
     executor: Arc<dyn LibraryExecutor>,
     adapter_config: ZincAdapterConfig,
+    library_db_path: Option<String>,
     broker_holder: Arc<Mutex<Option<ZincChatBrokerService>>>,
     query_embedder: Option<Arc<dyn QueryEmbedder>>,
     library_tools: Arc<KnownTools>,
@@ -2055,9 +2059,16 @@ fn spawn_broker_thread(
             let ensure_service = || -> Result<(), BrokerError> {
                 let mut guard = broker_holder.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.is_none() {
+                    let mut config = adapter_config.clone();
+                    if let Some(path) = &library_db_path {
+                        match SingleConnDb::open_readonly(path) {
+                            Ok(reader) => config.reader = Some(Arc::new(reader)),
+                            Err(e) => log::warn!("AI Chat reads on the UI thread: {e:?}"),
+                        }
+                    }
                     let svc = ZincChatBrokerService::start_with_embedder(
                         Arc::clone(&executor),
-                        adapter_config.clone(),
+                        config,
                         BrokerConfig {
                             library_tools: Some(
                                 Arc::clone(&library_tools) as Arc<dyn LibraryTools>
@@ -2530,6 +2541,7 @@ pub struct ChatController {
     connect_started_at: Option<std::time::Instant>,
     executor: Arc<dyn LibraryExecutor>,
     adapter_config: ZincAdapterConfig,
+    library_db_path: Option<String>,
     query_embedder: Option<Arc<dyn QueryEmbedder>>,
     discovery_override: Option<Vec<AgentStatus>>,
     custom_path_env: Option<(Option<std::ffi::OsString>, Option<std::ffi::OsString>)>,
@@ -2678,6 +2690,7 @@ impl ChatController {
             connect_started_at: None,
             executor: config.executor,
             adapter_config,
+            library_db_path: config.library_db_path,
             query_embedder: config.query_embedder,
             discovery_override: config.discovery_override,
             custom_path_env: config.custom_path_env,
@@ -3378,6 +3391,7 @@ impl ChatController {
             let (tx, rx, join) = spawn_broker_thread(
                 Arc::clone(&self.executor),
                 self.adapter_config.clone(),
+                self.library_db_path.clone(),
                 Arc::clone(&self.broker_holder),
                 self.query_embedder.clone(),
                 Arc::clone(&self.library_tools),
@@ -5866,6 +5880,7 @@ mod tests {
             addon_http: None,
             library_id: 1,
             attachments_base_dir: None,
+            library_db_path: None,
             executor: db,
             discovery_override: Some(fixture_status(exe)),
             custom_path_env: None,
@@ -7477,6 +7492,7 @@ mod tests {
             addon_http: None,
             library_id: 1,
             attachments_base_dir: None,
+            library_db_path: None,
             executor: db,
             discovery_override: Some(fixture_status(exe)),
             custom_path_env: None,
@@ -7913,6 +7929,7 @@ mod tests {
             addon_http: None,
             library_id: 1,
             attachments_base_dir: None,
+            library_db_path: None,
             executor: db,
             discovery_override: None,
             custom_path_env: Some((Some(std::ffi::OsString::new()), None)),
@@ -7963,6 +7980,7 @@ mod tests {
             addon_http: Some(npm.clone()),
             library_id: 1,
             attachments_base_dir: None,
+            library_db_path: None,
             executor: seed_db(),
             discovery_override: None,
             custom_path_env: Some((Some(bin.into_os_string()), None)),
@@ -8200,6 +8218,7 @@ mod tests {
             addon_http: None,
             library_id: 1,
             attachments_base_dir: None,
+            library_db_path: None,
             executor: db,
             discovery_override: Some(fixture_status(exe)),
             custom_path_env: None,
@@ -8314,6 +8333,7 @@ mod tests {
             addon_http: None,
             library_id: 1,
             attachments_base_dir: None,
+            library_db_path: None,
             executor: db,
             discovery_override: Some(fixture_status(exe)),
             custom_path_env: None,
