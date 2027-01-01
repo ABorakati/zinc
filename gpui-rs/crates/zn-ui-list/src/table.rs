@@ -696,8 +696,9 @@ fn autofit_column_width(
                         FontWeight::NORMAL,
                         theme.muted_foreground,
                     );
-                    // cell px(4)*2 + btn px(4)*2 + icon(14) + gap(3) + slack(4)
-                    37.0 + num_w
+                    // The icon is in the middle: on each side half of it (7), a gap (3) and room for
+                    // the number, plus slack (6).
+                    26.0 + 2.0 * num_w
                 } else if item.attachment_count == 1 {
                     34.0
                 } else {
@@ -2404,12 +2405,12 @@ fn render_table_row(
                     let hover_att = with_alpha(theme.foreground, 0.12);
                     let mut btn = div()
                         .id(("table-att-btn", row_idx))
+                        .debug_selector(move || format!("table-att-btn-{row_idx}"))
                         .flex()
                         .h(px(24.))
                         .px(px(4.))
                         .items_center()
                         .justify_center()
-                        .gap(px(3.))
                         .rounded(px(theme.radius_sm))
                         .cursor_pointer()
                         .hover(move |s| s.bg(hover_att))
@@ -2424,14 +2425,31 @@ fn render_table_row(
                                 }
                             });
                         })
-                        .child(icon(att_ic, 14., theme.muted_foreground));
-
-                    if item.attachment_count > 1 {
-                        btn = btn.child(
+                        .child(
                             div()
-                                .text_size(px(11. * theme.scale))
-                                .text_color(theme.muted_foreground)
-                                .child(item.attachment_count.to_string()),
+                                .debug_selector(move || format!("table-att-icon-{row_idx}"))
+                                .flex_none()
+                                .child(icon(att_ic, 14., theme.muted_foreground)),
+                        );
+
+                    // The number hangs beside the icon, so the icons of all rows are in one line.
+                    if item.attachment_count > 1 {
+                        btn = btn.relative().child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left(gpui::relative(0.5))
+                                .ml(px(14. / 2. + 3.))
+                                .flex()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .debug_selector(move || format!("table-att-count-{row_idx}"))
+                                        .text_size(px(11. * theme.scale))
+                                        .text_color(theme.muted_foreground)
+                                        .child(item.attachment_count.to_string()),
+                                ),
                         );
                     }
                     att_cell = att_cell.child(btn);
