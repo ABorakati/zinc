@@ -1,7 +1,7 @@
 //! The page with the chats the assistant kept: search by title, open one again, delete one.
 
 use super::*;
-use crate::contract::PastChatView;
+use crate::contract::{OtherPastChats, OwnPastChats, PastChatView};
 use gpui::AnyElement;
 use zn_i18n::MsgId;
 use zn_ui_theme::{tr, tr_args};
@@ -26,20 +26,12 @@ impl ChatSidebarView {
 
     /// Takes over the list. It is the same one for most snapshots, and then nothing is searched.
     pub(super) fn take_past_chats(&mut self, past: PastChatsView, cx: &mut Context<Self>) {
-        let same = match (&self.past_chats, &past) {
-            (PastChatsView::Ready { chats: old, .. }, PastChatsView::Ready { chats: new, .. }) => {
-                std::sync::Arc::ptr_eq(old, new)
-            }
-            _ => false,
-        };
+        let same = std::sync::Arc::ptr_eq(&self.past_chats.chats, &past.chats);
         self.past_chats = past;
         if !same {
-            self.past_titles = match &self.past_chats {
-                PastChatsView::Ready { chats, .. } => {
-                    chats.iter().map(|chat| chat.title.to_lowercase()).collect()
-                }
-                _ => Vec::new(),
-            };
+            let chats = &self.past_chats.chats;
+            self.past_titles = chats.iter().map(|chat| chat.title.to_lowercase()).collect();
+            self.past_mixed = chats.windows(2).any(|two| two[0].agent_id != two[1].agent_id);
             self.search_past_chats(cx);
         }
     }
@@ -60,9 +52,9 @@ impl ChatSidebarView {
     }
 
     pub(super) fn render_past_chats(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (colors, text_xs) = {
+        let (colors, text_sm, text_xs) = {
             let theme = cx.theme();
-            (theme.colors.clone(), theme.text_size(TextSize::Xs))
+            (theme.colors.clone(), theme.text_size(TextSize::Sm), theme.text_size(TextSize::Xs))
         };
         let agent = self
             .selected_agent()
@@ -72,70 +64,109 @@ impl ChatSidebarView {
         let note = |text: SharedString, color: gpui::Hsla| {
             div().px(px(16.)).py(px(14.)).text_size(text_xs).text_color(color).child(text)
         };
-        let body = match &self.past_chats {
-            PastChatsView::NotConnected => note(tr(MsgId::ChatPastConnect), colors.fg_muted).into_any_element(),
-            PastChatsView::Unsupported => note(named(MsgId::ChatPastUnsupported), colors.fg_muted).into_any_element(),
-            PastChatsView::Failed(message) => {
-                note(sanitize_display_text(message, 400, true).into(), colors.danger).into_any_element()
-            }
-            PastChatsView::Loading => div()
-                .flex()
-                .justify_center()
-                .p(px(24.))
-                .child(
-                    Spinner::new("past-chats-spinner")
-                        .style(SpinnerStyle::Ring)
-                        .size(IconSize::Md)
-                        .color(colors.accent),
-                )
-                .into_any_element(),
-            PastChatsView::Ready { chats, can_delete } => {
-                let can_delete = *can_delete;
-                if chats.is_empty() {
-                    note(named(MsgId::ChatPastNone), colors.fg_muted).into_any_element()
-                } else if self.past_found.is_empty() {
-                    let query = self.past_search.read(cx).text().trim().to_owned();
-                    let query = sanitize_display_text(&query, 64, false);
-                    let text = tr_args(MsgId::ChatPastNoMatch, &[("query", query.as_str())]);
-                    note(text, colors.fg_muted).into_any_element()
-                } else {
-                    let handle = self.past_scroll.0.borrow().base_handle.clone();
-                    let scrollbar =
-                        render_list_scrollbar("past-chats-sb", ScrollTarget::from(&handle), window, cx);
-                    let rows = cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                        let PastChatsView::Ready { chats, .. } = this.past_chats.clone() else {
-                            return Vec::new();
-                        };
-                        let found = this.past_found.get(range).unwrap_or_default().to_vec();
-                        found.into_iter().map(|ix| this.render_past_chat(&chats[ix], can_delete, cx)).collect()
-                    });
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_h(px(0.))
-                        .child(
-                            div()
-                                .relative()
-                                .flex()
-                                .flex_col()
-                                .flex_1()
-                                .min_h(px(0.))
-                                .group(LIST_GROUP)
-                                .child(
-                                    // Only the rows on screen are made.
-                                    gpui::uniform_list("past-chats-list", self.past_found.len(), rows)
-                                        .track_scroll(&self.past_scroll)
-                                        .flex_1()
-                                        .px(px(8.)),
-                                )
-                                .child(scrollbar),
-                        )
-                        .child(note(named(MsgId::ChatPastKept), colors.fg_subtle).flex_none().py(px(8.)))
-                        .into_any_element()
-                }
-            }
+        let spinner = |id: &'static str, size| {
+            Spinner::new(id).style(SpinnerStyle::Ring).size(size).color(colors.accent)
         };
+        let PastChatsView { chats, own, others } = &self.past_chats;
+        // What the connected assistant says instead of its chats.
+        let own_note = match own {
+            OwnPastChats::NotConnected => Some((tr(MsgId::ChatPastConnect), colors.fg_muted)),
+            OwnPastChats::Unsupported => Some((named(MsgId::ChatPastUnsupported), colors.fg_muted)),
+            OwnPastChats::Failed(why) => {
+                Some((sanitize_display_text(why, 400, true).into(), colors.danger))
+            }
+            OwnPastChats::Listed if chats.is_empty() => {
+                Some((named(MsgId::ChatPastNone), colors.fg_muted))
+            }
+            OwnPastChats::Loading | OwnPastChats::Listed => None,
+        };
+        let list = if chats.is_empty() {
+            None
+        } else if self.past_found.is_empty() {
+            let query = self.past_search.read(cx).text().trim().to_owned();
+            let query = sanitize_display_text(&query, 64, false);
+            let text = tr_args(MsgId::ChatPastNoMatch, &[("query", query.as_str())]);
+            Some(note(text, colors.fg_muted).flex_1().into_any_element())
+        } else {
+            let handle = self.past_scroll.0.borrow().base_handle.clone();
+            let scrollbar =
+                render_list_scrollbar("past-chats-sb", ScrollTarget::from(&handle), window, cx);
+            let rows = cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                let chats = this.past_chats.chats.clone();
+                let found = this.past_found.get(range).unwrap_or_default().to_vec();
+                found.into_iter().map(|ix| this.render_past_chat(&chats[ix], cx)).collect()
+            });
+            Some(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .group(LIST_GROUP)
+                    .child(
+                        // Only the rows on screen are made.
+                        gpui::uniform_list("past-chats-list", self.past_found.len(), rows)
+                            .track_scroll(&self.past_scroll)
+                            .flex_1()
+                            .px(px(8.)),
+                    )
+                    .child(scrollbar)
+                    .into_any_element(),
+            )
+        };
+        let all = cx.entity().downgrade();
+        let others = match others {
+            OtherPastChats::None => None,
+            OtherPastChats::Offered => Some(
+                div()
+                    .debug_selector(|| "past-chats-all".into())
+                    .px(px(10.))
+                    .pt(px(8.))
+                    .child(
+                        Button::new("past-chats-all", tr(MsgId::ChatPastAll))
+                            .variant(ButtonVariant::Secondary)
+                            .size(ControlSize::Sm)
+                            .on_click(move |_, _, cx| {
+                                let _ = all.update(cx, |this, _| {
+                                    this.emit_event(ChatSidebarEvent::ListAllPastChats)
+                                });
+                            }),
+                    ),
+            ),
+            OtherPastChats::Loading => Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .px(px(16.))
+                    .pt(px(8.))
+                    .text_size(text_xs)
+                    .text_color(colors.fg_muted)
+                    .child(spinner("past-others-spinner", IconSize::Sm))
+                    .child(tr(MsgId::ChatPastAsking)),
+            ),
+            OtherPastChats::Listed { silent } => (!silent.is_empty()).then(|| {
+                let agents = sanitize_display_text(&silent.join(", "), 200, false);
+                let text = tr_args(MsgId::ChatPastSilent, &[("agents", agents.as_str())]);
+                note(text, colors.fg_muted).py(px(0.)).pt(px(8.))
+            }),
+        };
+        let body = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .when(*own == OwnPastChats::Loading, |el| {
+                let spinner = spinner("past-chats-spinner", IconSize::Md);
+                el.child(div().flex_none().flex().justify_center().p(px(16.)).child(spinner))
+            })
+            .when_some(own_note, |el, (text, color)| el.child(note(text, color).flex_none()))
+            .when(list.is_some(), |el| el.children(list))
+            .children(others.map(|el| el.flex_none()))
+            .when(!chats.is_empty(), |el| {
+                el.child(note(tr(MsgId::ChatPastKept), colors.fg_subtle).flex_none().py(px(8.)))
+            });
         let back = cx.entity().downgrade();
         div()
             .id("past-chats")
@@ -167,7 +198,7 @@ impl ChatSidebarView {
                     )
                     .child(
                         div()
-                            .text_size(text_xs)
+                            .text_size(text_sm)
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(colors.fg)
                             .child(tr(MsgId::ChatPast)),
@@ -184,7 +215,7 @@ impl ChatSidebarView {
             .child(body)
     }
 
-    fn render_past_chat(&self, chat: &PastChatView, can_delete: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn render_past_chat(&self, chat: &PastChatView, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let (colors, radius) = (theme.colors.clone(), theme.radius(Radius::Md));
         let (text_sm, text_xs) = (theme.text_size(TextSize::Sm), theme.text_size(TextSize::Xs));
@@ -193,8 +224,13 @@ impl ChatSidebarView {
             title => title.into(),
         };
         let sure = self.past_deleting.as_deref() == Some(chat.id.as_str());
-        let (open, opened) = (cx.entity().downgrade(), (chat.id.clone(), title.to_string()));
+        let (open, opened) =
+            (cx.entity().downgrade(), (chat.agent_id.clone(), chat.id.clone(), title.to_string()));
         let (delete, id) = (cx.entity().downgrade(), chat.id.clone());
+        let agent_id = chat.agent_id.clone();
+        let agent = self.agents.iter().find(|agent| agent.id == chat.agent_id);
+        let agent_name = agent.map(|agent| sanitize_display_text(&agent.display_name, 48, false));
+        let logo = assistant_icon(agent.map(|agent| agent.kind));
         let group = SharedString::from(format!("past-chat-{}", chat.id));
         let name = group.to_string();
         let hover = colors.sunken;
@@ -206,7 +242,7 @@ impl ChatSidebarView {
             .aria_label(title.clone())
             .flex()
             .items_center()
-            .gap(px(6.))
+            .gap(px(8.))
             .w_full()
             .h(px(44.))
             .px(px(8.))
@@ -214,11 +250,20 @@ impl ChatSidebarView {
             .cursor_pointer()
             .hover(move |style| style.bg(hover))
             .on_click(move |_, window, cx| {
-                let (id, title) = opened.clone();
+                let (agent_id, id, title) = opened.clone();
                 let _ = open.update(cx, |this, cx| {
-                    this.emit_event(ChatSidebarEvent::OpenPastChat { id, title });
+                    this.emit_event(ChatSidebarEvent::OpenPastChat { agent_id, id, title });
                     this.set_past_open(false, window, cx);
                 });
+            })
+            .when(self.past_mixed, |row| {
+                row.child(
+                    div()
+                        .id("past-chat-agent")
+                        .flex_none()
+                        .when_some(agent_name, |el, name| el.tooltip(Tooltip::text(name)))
+                        .child(logo.size(IconSize::Sm).color(colors.fg_muted)),
+                )
             })
             .child(
                 div()
@@ -229,7 +274,7 @@ impl ChatSidebarView {
                         el.child(div().text_size(text_xs).text_color(colors.fg_muted).child(chat.when.clone()))
                     }),
             )
-            .when(can_delete, |row| {
+            .when(chat.can_delete, |row| {
                 let button = div()
                     .id(SharedString::from(format!("past-delete-{id}")))
                     .debug_selector({
@@ -244,10 +289,10 @@ impl ChatSidebarView {
                     if click.click_count() > 1 {
                         return;
                     }
-                    let id = id.clone();
+                    let (agent_id, id) = (agent_id.clone(), id.clone());
                     let _ = delete.update(cx, |this, cx| {
                         if this.past_deleting.take().as_deref() == Some(id.as_str()) {
-                            this.emit_event(ChatSidebarEvent::DeletePastChat { id });
+                            this.emit_event(ChatSidebarEvent::DeletePastChat { agent_id, id });
                         } else {
                             this.past_deleting = Some(id);
                         }

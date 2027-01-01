@@ -62,6 +62,7 @@ fn main() {
     let mut first_change_seen = false;
     let mut held: Option<String> = None;
     // Keeps two chats of this folder and one of another.
+    let mut deleted = false;
     let keeps_chats = env::var("ZN_TEST_KEEPS_CHATS").is_ok();
     let mut queued: Option<String> = None;
 
@@ -229,12 +230,15 @@ fn main() {
                             "updatedAt": "2026-01-01T10:00:00Z"
                         }
                     ], "nextCursor": "2" })
+                } else if deleted {
+                    json!({ "sessions": [] })
                 } else {
                     json!({ "sessions": [{ "sessionId": "gone", "cwd": here, "title": "Lost chat" }] })
                 };
                 write_json(&mut out, &json!({ "jsonrpc": "2.0", "id": id, "result": result }));
             }
             "session/delete" => {
+                deleted = true;
                 write_json(&mut out, &json!({ "jsonrpc": "2.0", "id": id, "result": {} }));
             }
             "session/load" => {

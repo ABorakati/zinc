@@ -242,7 +242,7 @@ impl ZincApp {
                 self.sync_chat_context(cx);
                 self.resume_chat(*id);
             }
-            Event::OpenPastChat { id: session, title } => {
+            Event::OpenPastChat { agent_id, id: session, title } => {
                 let open = self.chats.iter().find(|chat| !chat.closed && chat.ctrl.is_past_chat(session));
                 if let Some(open) = open.map(|chat| chat.id) {
                     self.state.update(cx, |st, cx| match st.chats.is_tab(open) {
@@ -253,16 +253,13 @@ impl ZincApp {
                     let Some(asked) = self.chat(id) else {
                         return true;
                     };
-                    let Some(agent) = asked.ctrl.selected_agent().map(str::to_owned) else {
-                        return true;
-                    };
                     // An empty chat makes room for it.
                     let target = match asked.ctrl.title() {
                         None => id,
                         Some(_) => self.add_chat(in_tab, cx),
                     };
                     if let Some(chat) = self.chat_mut(target) {
-                        chat.ctrl.open_past_chat(agent, session.clone(), title.clone());
+                        chat.ctrl.open_past_chat(agent_id.clone(), session.clone(), title.clone());
                     }
                 }
             }

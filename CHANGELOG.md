@@ -14,7 +14,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Reopen your tabs at the start (#115, @MDrueke):** switch on **Reopen tabs at the start** in **Settings > General**, and the papers, notes and library tabs of last time are open again. It is off by default.
 - **Ask while the assistant is still working:** press **Enter** during an answer, and your question waits above the message box until the answer is finished. **Send now** gives it to the assistant at once: Claude Code and Codex take it into the running answer, other assistants are stopped first.
 - **Several chats at once:** **+** in AI Chat now opens another chat beside the first, each with its own assistant, and the chats are tabs at the top of the sidebar. Drag a chat to the tabs of the window to give it the whole width or to have it beside a paper, and drag it back when you like.
-- **Previous chats:** the clock at the top of AI Chat lists the chats your assistant kept, with a search for their titles. Click one to read it again and go on with it, also after you have closed Zinc. The assistant keeps the chats, not Zinc, so this works with assistants that can list them, such as Claude Code and Codex.
+- **Previous chats:** the clock at the top of AI Chat lists the chats your assistant kept, with a search for their titles. Click one to read it again and go on with it, also after you have closed Zinc. The assistant keeps the chats, not Zinc, so this works with assistants that can list them, such as Claude Code, Codex and Oh My Pi. **Show chats of all assistants** adds those of the others.
 
 ### Changed
 

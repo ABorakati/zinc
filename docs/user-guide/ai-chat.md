@@ -84,10 +84,10 @@ Click **Previous chats** (the clock) at the top of AI Chat to see your earlier c
 
 The assistant keeps these chats on your computer, not Zinc. That means:
 
-- You see only the chats you started in Zinc with this assistant. To see those of another one, pick it in the message box first.
+- You see only the chats you started in Zinc, and at first only those with the connected assistant. Click **Show chats of all assistants** to add the others. Zinc then starts each assistant you have used in AI Chat for a moment to ask for its chats, which can take a few seconds. A logo shows which assistant a chat belongs to, and the chat opens with that one.
 - How long they are kept is up to the assistant. Claude Code deletes chats after 30 days unless you change that in its settings.
-- It works with assistants that can list and open their chats, such as Claude Code and Codex. For others, Zinc says that it is not possible.
-- To delete a chat, point at it, click the bin and then **Delete this chat?**. The assistant then deletes it for good.
+- It works with assistants that can list and open their chats, such as Claude Code, Codex, Antigravity and Oh My Pi. For others, Zinc says that it is not possible. An assistant may not give its chats a name; they are then shown as **Untitled chat**.
+- To delete a chat, point at it, click the bin and then **Delete this chat?**. The assistant then deletes it for good. Without a bin, the assistant cannot delete chats from Zinc.
 
 An old chat that you open again can use your library as it is now, and as far as you allow it now.
 

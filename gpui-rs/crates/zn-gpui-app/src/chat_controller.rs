@@ -78,7 +78,7 @@ use zn_chat_ui::{
     DynamicConfigOptionView, PendingChangeView, PendingPermissionRequest,
     PendingQuestionView, PermissionChoiceKind, PermissionChoiceView, PermissionPosture,
     ProposalActionView, ProposalReviewItem, ProposalReviewStatus, QuestionReply,
-    PastChatView, PastChatsView, QueuedQuestionView, SafeCitationTarget, SelectionItemRef, SidebarLimits, SignInView, ToolCallView,
+    OtherPastChats, OwnPastChats, PastChatView, PastChatsView, QueuedQuestionView, SafeCitationTarget, SelectionItemRef, SidebarLimits, SignInView, ToolCallView,
     TrustWarningState, TrustedCitations, TurnPhase, default_external_cli_trust_notice,
     format_quotes_for_prompt, parse_safe_citation_uri, sanitize_display_text,
 };
@@ -656,8 +656,19 @@ enum PastChats {
     Unknown,
     Loading,
     Failed(String),
-    Listed(Arc<Vec<PastChatView>>),
+    Listed(Vec<PastChatView>),
 }
+
+/// The chats of an assistant that the chat is not connected to.
+#[derive(Debug)]
+enum OtherChats {
+    Loading,
+    /// `None` when it could not show them.
+    Listed(Option<Vec<PastChatView>>),
+}
+
+/// An assistant and the chats it kept, when it can list them.
+type KeptBy = (String, Result<Option<zn_chat_acp::KeptChats>, zn_chat_acp::HelperError>);
 
 /// What the chats save together.
 #[derive(Debug, Clone, PartialEq)]
@@ -2716,6 +2727,12 @@ pub struct ChatController {
     /// The name under which a previous chat was opened.
     past_title: Option<String>,
     past_chats: PastChats,
+    /// Those of the other assistants, once the user asked for them, and when that was.
+    other_chats: BTreeMap<String, OtherChats>,
+    other_chats_at: Option<std::time::Instant>,
+    kept_by: (mpsc::Sender<KeptBy>, mpsc::Receiver<KeptBy>),
+    /// All of them as they are shown.
+    past_list: Arc<Vec<PastChatView>>,
     /// The assistant lists its chats and can open them again.
     keeps_chats: bool,
     deletes_chats: bool,
@@ -2869,6 +2886,10 @@ impl ChatController {
             show_replay: false,
             past_title: None,
             past_chats: PastChats::default(),
+            other_chats: BTreeMap::new(),
+            other_chats_at: None,
+            kept_by: mpsc::channel(),
+            past_list: Arc::default(),
             keeps_chats: false,
             deletes_chats: false,
             id_prefix: String::new(),
@@ -2935,6 +2956,13 @@ impl ChatController {
     }
 
     fn list_past_chats(&mut self) {
+        // What the others had may have changed since.
+        const KEPT: std::time::Duration = std::time::Duration::from_secs(300);
+        if self.other_chats_at.take_if(|at| at.elapsed() > KEPT).is_some() {
+            self.other_chats.clear();
+            self.collect_past_chats();
+        }
+        self.dirty = true;
         let Some(worker) = self.worker.as_ref().filter(|_| self.keeps_chats) else {
             return;
         };
@@ -2943,46 +2971,145 @@ impl ChatController {
         {
             self.past_chats = PastChats::Loading;
         }
+    }
+
+    /// The assistants the user accepted, without the one this chat is connected to.
+    fn other_assistants(&self) -> Vec<(String, String)> {
+        let connected = matches!(self.connection, AgentConnectionState::Connected { .. });
+        let own = self.selected_agent_id.as_ref().filter(|_| connected);
+        let mut others = self.helper_assistants();
+        others.retain(|(id, _)| own != Some(id));
+        others
+    }
+
+    fn list_all_past_chats(&mut self) {
+        self.other_chats_at = Some(std::time::Instant::now());
+        for (agent, _) in self.other_assistants() {
+            self.visit(agent, None);
+        }
         self.dirty = true;
     }
 
-    fn past_chats_view(&self) -> PastChatsView {
-        if !matches!(self.connection, AgentConnectionState::Connected { .. }) {
-            return match self.connection {
-                AgentConnectionState::Connecting => PastChatsView::Loading,
-                _ => PastChatsView::NotConnected,
-            };
-        }
-        if !self.keeps_chats {
-            return PastChatsView::Unsupported;
-        }
-        match &self.past_chats {
-            PastChats::Unknown | PastChats::Loading => PastChatsView::Loading,
-            PastChats::Failed(message) => PastChatsView::Failed(message.clone()),
-            PastChats::Listed(chats) => {
-                PastChatsView::Ready { chats: chats.clone(), can_delete: self.deletes_chats }
+    /// Starts an assistant for a moment to ask for its chats, after deleting one of them.
+    fn visit(&mut self, agent: String, delete: Option<String>) {
+        let start = match self.helper_for(&agent, Vec::new()) {
+            Ok(start) => start.in_folder(self.workspace_dir.clone()),
+            Err(_) => {
+                self.other_chats.insert(agent, OtherChats::Listed(None));
+                return;
             }
+        };
+        if delete.is_none() {
+            self.other_chats.insert(agent.clone(), OtherChats::Loading);
+        }
+        let _ = std::fs::create_dir_all(&self.workspace_dir);
+        let tx = self.kept_by.0.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send((agent, start.kept_chats(delete)));
+        });
+    }
+
+    fn poll_kept_chats(&mut self) {
+        while let Ok((agent, kept)) = self.kept_by.1.try_recv() {
+            let chats = match kept {
+                Ok(Some(kept)) => Some(self.past_chats(&agent, kept.chats, kept.can_delete)),
+                Ok(None) => None,
+                Err(err) => {
+                    log::warn!("{agent} did not list its chats: {err}");
+                    None
+                }
+            };
+            self.other_chats.insert(agent, OtherChats::Listed(chats));
+            self.collect_past_chats();
+            self.dirty = true;
         }
     }
 
-    /// The list as it is shown. Made once, when it comes.
-    fn past_chats(&self, sessions: Vec<zn_chat_acp::StoredSession>) -> Vec<PastChatView> {
-        let now = zn_ui_state::notifications_now_ms();
-        let when = |text: String| match zn_ui_state::parse_date_ms(&text) {
-            0 => String::new(),
-            then => zn_ui_state::relative_age_label(now.saturating_sub(then)),
+    /// Puts the chats of all assistants into one list, the latest first.
+    fn collect_past_chats(&mut self) {
+        let own = match &self.past_chats {
+            PastChats::Listed(chats) => Some(chats),
+            _ => None,
         };
+        let connected = self.selected_agent_id.as_ref().filter(|_| own.is_some());
+        let others = self.other_chats.iter().filter(|(agent, _)| connected != Some(*agent));
+        let others = others.filter_map(|(_, chats)| match chats {
+            OtherChats::Listed(chats) => chats.as_ref(),
+            OtherChats::Loading => None,
+        });
+        let mut all: Vec<PastChatView> = own.into_iter().chain(others).flatten().cloned().collect();
+        all.sort_by_key(|chat| std::cmp::Reverse(chat.at_ms));
+        self.past_list = Arc::new(all);
+    }
+
+    fn past_chats_view(&self) -> PastChatsView {
+        let own = match self.connection {
+            AgentConnectionState::Connected { .. } if !self.keeps_chats => OwnPastChats::Unsupported,
+            AgentConnectionState::Connected { .. } => match &self.past_chats {
+                PastChats::Unknown | PastChats::Loading => OwnPastChats::Loading,
+                PastChats::Failed(message) => OwnPastChats::Failed(message.clone()),
+                PastChats::Listed(_) => OwnPastChats::Listed,
+            },
+            AgentConnectionState::Connecting => OwnPastChats::Loading,
+            _ => OwnPastChats::NotConnected,
+        };
+        let assistants = self.other_assistants();
+        let asked = |agent: &String| self.other_chats.get(agent);
+        let others = if assistants.is_empty() {
+            OtherPastChats::None
+        } else if assistants.iter().any(|(id, _)| matches!(asked(id), Some(OtherChats::Loading))) {
+            OtherPastChats::Loading
+        } else if self.other_chats_at.is_none() || assistants.iter().any(|(id, _)| asked(id).is_none()) {
+            OtherPastChats::Offered
+        } else {
+            let silent = assistants
+                .into_iter()
+                .filter(|(id, _)| matches!(asked(id), Some(OtherChats::Listed(None))))
+                .map(|(_, name)| name)
+                .collect();
+            OtherPastChats::Listed { silent }
+        };
+        PastChatsView { chats: self.past_list.clone(), own, others }
+    }
+
+    /// The chats of `agent` as they are shown.
+    fn past_chats(
+        &self,
+        agent: &str,
+        sessions: Vec<zn_chat_acp::StoredSession>,
+        can_delete: bool,
+    ) -> Vec<PastChatView> {
+        let now = zn_ui_state::notifications_now_ms();
         // Not the empty one that was made to connect.
         let own = self.session.as_ref().filter(|_| self.messages.is_empty());
         sessions
             .into_iter()
-            .filter(|chat| own.is_none_or(|own| own.session_id != chat.id))
-            .map(|chat| PastChatView {
-                title: past_chat_title(chat.title.as_deref().unwrap_or_default()),
-                when: chat.updated_at.map(when).unwrap_or_default(),
-                id: chat.id,
+            .filter(|chat| own.is_none_or(|own| own.agent_id != agent || own.session_id != chat.id))
+            .map(|chat| {
+                let at_ms = chat.updated_at.as_deref().map_or(0, zn_ui_state::parse_date_ms);
+                PastChatView {
+                    title: past_chat_title(chat.title.as_deref().unwrap_or_default()),
+                    when: match at_ms {
+                        0 => String::new(),
+                        at => zn_ui_state::relative_age_label(now.saturating_sub(at)),
+                    },
+                    at_ms,
+                    agent_id: agent.to_owned(),
+                    id: chat.id,
+                    can_delete,
+                }
             })
             .collect()
+    }
+
+    fn delete_past_chat(&mut self, agent: String, id: String) {
+        let own = matches!(self.connection, AgentConnectionState::Connected { .. })
+            && self.selected_agent_id.as_ref() == Some(&agent);
+        if !own {
+            self.visit(agent, Some(id));
+        } else if let Some(worker) = self.worker.as_ref() {
+            let _ = worker.send(SessionCommand::DeleteSession { session_id: id });
+        }
     }
 
     /// Shows what was said in a chat that was opened again.
@@ -3718,6 +3845,7 @@ impl ChatController {
         self.agent_steers = false;
         self.session = None;
         self.past_chats = PastChats::Unknown;
+        self.collect_past_chats();
         self.steering = None;
         self.connect_started_at = None;
         self.needs_paragraph_break = false;
@@ -3826,11 +3954,8 @@ impl ChatController {
                 }
             }
             ChatSidebarEvent::ListPastChats => self.list_past_chats(),
-            ChatSidebarEvent::DeletePastChat { id } => {
-                if let Some(worker) = self.worker.as_ref() {
-                    let _ = worker.send(SessionCommand::DeleteSession { session_id: id });
-                }
-            }
+            ChatSidebarEvent::ListAllPastChats => self.list_all_past_chats(),
+            ChatSidebarEvent::DeletePastChat { agent_id, id } => self.delete_past_chat(agent_id, id),
             ChatSidebarEvent::NewChat => {
                 self.disconnect_agent_only("new conversation started");
                 self.restore = None;
@@ -4928,6 +5053,7 @@ impl ChatController {
         self.poll_addon();
         self.poll_catalog();
         self.poll_removal();
+        self.poll_kept_chats();
 
         let mut worker_evs = Vec::new();
         if let Some(ref mut rx) = self.worker_events {
@@ -5406,6 +5532,7 @@ impl ChatController {
                 self.dirty = true;
             }
             SessionEvent::RestoreFailed(err) => {
+                (self.past_title, self.show_replay) = (None, false);
                 self.status_banner = Some(zn_i18n::tf(
                     zn_i18n::MsgId::ChatPastGone,
                     &[("err", zn_i18n::Arg::Text(&err))],
@@ -5414,15 +5541,19 @@ impl ChatController {
             }
             SessionEvent::SessionsListed(listed) => {
                 self.past_chats = match listed {
-                    Ok(sessions) => PastChats::Listed(Arc::new(self.past_chats(sessions))),
+                    Ok(sessions) => {
+                        let agent = self.selected_agent_id.clone().unwrap_or_default();
+                        PastChats::Listed(self.past_chats(&agent, sessions, self.deletes_chats))
+                    }
                     Err(err) => PastChats::Failed(err),
                 };
+                self.collect_past_chats();
                 self.dirty = true;
             }
             SessionEvent::SessionDeleted { session_id, result } => {
                 match (result, &mut self.past_chats) {
                     (Ok(()), PastChats::Listed(chats)) => {
-                        Arc::make_mut(chats).retain(|chat| chat.id != session_id)
+                        chats.retain(|chat| chat.id != session_id)
                     }
                     (Ok(()), _) => {}
                     (Err(err), _) => {
@@ -5432,6 +5563,7 @@ impl ChatController {
                         ));
                     }
                 }
+                self.collect_past_chats();
                 self.dirty = true;
             }
             SessionEvent::SessionReady {
@@ -6983,11 +7115,10 @@ mod tests {
         let mut ctrl = make_ctrl(true, seed_db(), &ws);
         let command = ctrl.commands.get_mut("fixture").unwrap();
         command.env.insert("ZN_TEST_KEEPS_CHATS".to_owned(), "1".to_owned());
-        assert_eq!(ctrl.snapshot().past_chats, PastChatsView::NotConnected);
+        assert_eq!(ctrl.snapshot().past_chats.own, OwnPastChats::NotConnected);
         connect_and_ack(&mut ctrl);
-        let titles = |c: &mut ChatController| match c.snapshot().past_chats {
-            PastChatsView::Ready { chats, .. } => chats.iter().map(|chat| chat.title.clone()).collect(),
-            _ => Vec::new(),
+        let titles = |c: &mut ChatController| -> Vec<String> {
+            c.snapshot().past_chats.chats.iter().map(|chat| chat.title.clone()).collect()
         };
         let listed = |c: &mut ChatController| {
             c.handle_event(make_env(ChatSidebarEvent::ListPastChats));
@@ -7031,7 +7162,10 @@ mod tests {
         assert_eq!(ctrl.messages.len(), 6);
 
         listed(&mut ctrl);
-        ctrl.handle_event(make_env(ChatSidebarEvent::DeletePastChat { id: "gone".to_owned() }));
+        ctrl.handle_event(make_env(ChatSidebarEvent::DeletePastChat {
+            agent_id: "fixture".to_owned(),
+            id: "gone".to_owned(),
+        }));
         wait_for(&mut ctrl, Duration::from_secs(5), |c| {
             matches!(&c.past_chats, PastChats::Listed(chats) if chats.len() == 1)
         });
@@ -7041,6 +7175,57 @@ mod tests {
         open(&mut ctrl, "gone", "Lost chat");
         assert!(ctrl.status_banner.as_deref().is_some_and(|b| b.contains("no such chat")), "{:?}", ctrl.status_banner);
         assert!(ctrl.session.as_ref().is_some_and(|s| s.session_id == "sess-new"));
+        assert_eq!(ctrl.title(), None, "it is a new chat");
+        ctrl.shutdown();
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn the_chats_of_other_assistants_come_only_when_asked_for_and_open_with_theirs() {
+        let ws = temp_workspace("all-chats");
+        let mut ctrl = make_ctrl(true, seed_db(), &ws);
+        let keeps = ("ZN_TEST_KEEPS_CHATS".to_owned(), "1".to_owned());
+        let agent = ctrl.agents.iter().find(|a| a.id == "fixture").unwrap().clone();
+        let command = ctrl.commands["fixture"].clone();
+        // One that keeps chats, one that does not, and one the user never accepted.
+        for (id, keeps_chats) in [("second", true), ("third", false), ("stranger", true)] {
+            let mut command = command.clone();
+            command.env.extend(keeps_chats.then(|| keeps.clone()));
+            ctrl.commands.insert(id.to_owned(), command);
+            let display_name = id.to_uppercase();
+            ctrl.agents.push(AgentDescriptor { id: id.to_owned(), display_name, ..agent.clone() });
+        }
+        ctrl.acknowledged_agents.extend(["second".to_owned(), "third".to_owned()]);
+        connect_and_ack(&mut ctrl);
+        ctrl.handle_event(make_env(ChatSidebarEvent::ListPastChats));
+        ctrl.poll();
+        let view = ctrl.snapshot().past_chats;
+        assert_eq!((view.own, view.others), (OwnPastChats::Unsupported, OtherPastChats::Offered));
+        assert!(view.chats.is_empty());
+
+        ctrl.handle_event(make_env(ChatSidebarEvent::ListAllPastChats));
+        assert_eq!(ctrl.snapshot().past_chats.others, OtherPastChats::Loading);
+        let listed = |c: &ChatController| {
+            matches!(c.past_chats_view().others, OtherPastChats::Listed { .. })
+        };
+        wait_for(&mut ctrl, Duration::from_secs(10), listed);
+        let view = ctrl.snapshot().past_chats;
+        assert_eq!(view.others, OtherPastChats::Listed { silent: vec!["THIRD".to_owned()] });
+        let shown: Vec<_> =
+            view.chats.iter().map(|c| (c.agent_id.as_str(), c.title.as_str(), c.can_delete)).collect();
+        assert_eq!(shown, [("second", "sleep and memory", true), ("second", "Lost chat", true)]);
+
+        // Deleting visits that assistant, and the chat of this one stays connected.
+        ctrl.handle_event(make_env(ChatSidebarEvent::DeletePastChat {
+            agent_id: "second".to_owned(),
+            id: "gone".to_owned(),
+        }));
+        wait_for(&mut ctrl, Duration::from_secs(10), |c| c.past_list.len() == 1);
+        assert_eq!(ctrl.selected_agent(), Some("fixture"));
+
+        ctrl.open_past_chat("second".to_owned(), "sess-stdio-1".to_owned(), "sleep".to_owned());
+        wait_for(&mut ctrl, Duration::from_secs(5), |c| c.messages.len() == 4);
+        assert_eq!(ctrl.selected_agent(), Some("second"));
         ctrl.shutdown();
         let _ = std::fs::remove_dir_all(&ws);
     }

@@ -2,13 +2,22 @@
 //! host's tools, has every permission request refused, answers once and ends.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use agent_client_protocol::{ByteStreams, Client};
+use futures::FutureExt as _;
+use futures::channel::oneshot;
+use futures::executor::block_on;
+
+use crate::client::AcpClient;
+use crate::error::AcpError;
+use crate::runner::AcpProcess;
 use crate::{
     AcpCommandSpec, ClientConfig, ConfigOptionKindSummary, ConfigOptionSummary, PermissionPolicy,
     PromptPart, SessionConfigValue, SessionEvent, SessionLaunchConfig, SessionWorkerHandle,
-    spawn_session_worker,
+    StoredSession, spawn_session_worker,
 };
 
 const POLL_EVERY: Duration = Duration::from_millis(20);
@@ -62,6 +71,70 @@ pub fn options(helper: &Helper, stop: &AtomicBool) -> Result<Vec<ConfigOptionSum
 /// Sends `parts` and returns the text of the answer. Blocks: call it off the UI thread.
 pub fn ask(helper: &Helper, parts: Vec<PromptPart>, stop: &AtomicBool) -> Result<String, HelperError> {
     run(helper, Some(parts), stop).map(|(_, answer)| answer)
+}
+
+/// The chats an assistant kept in the folder it is started in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptChats {
+    pub chats: Vec<StoredSession>,
+    pub can_delete: bool,
+}
+
+/// Starts the assistant only to ask for its chats, without a conversation; first deletes the chat
+/// `delete`. `None` when it cannot list its chats and open them again. Blocks: call it off the UI
+/// thread.
+pub fn kept_chats(helper: &Helper, delete: Option<String>) -> Result<Option<KeptChats>, HelperError> {
+    let failed = |e: AcpError| HelperError::Failed(e.to_string());
+    let (process, stdout, stdin) = AcpProcess::spawn(&helper.command).map_err(failed)?;
+    let cwd = helper.command.cwd.clone();
+    let mut found = None;
+    let visit = async {
+        let _ = Client
+            .v1()
+            .name("zinc")
+            .connect_with(ByteStreams::new(stdin, stdout), async |cx| {
+                let list = async {
+                    let client =
+                        AcpClient::init_on_with_auth_terminal(cx, ClientConfig::default(), true).await?;
+                    let caps = client.capabilities().clone();
+                    if !(caps.load_session && caps.session_capabilities.list) {
+                        return Ok(None);
+                    }
+                    if let Some(id) = delete {
+                        AcpClient::delete_session(client.connection().clone(), id).await?;
+                    }
+                    let chats = AcpClient::list_sessions(client.connection().clone(), cwd).await?;
+                    Ok(Some(KeptChats { chats, can_delete: caps.session_capabilities.delete }))
+                };
+                found = Some(list.await);
+                Ok(())
+            })
+            .await;
+    };
+    // Dropped at the end, which wakes the timer early.
+    let (_over, over) = mpsc::channel::<()>();
+    let (ring, rung) = oneshot::channel::<()>();
+    let timeout = helper.timeout;
+    thread::spawn(move || {
+        if over.recv_timeout(timeout) == Err(mpsc::RecvTimeoutError::Timeout) {
+            let _ = ring.send(());
+        }
+    });
+    let in_time = block_on(async {
+        let mut visit = std::pin::pin!(visit.fuse());
+        // Waits for the ring alone: a timer that ended early does not count as one.
+        let mut alarm = std::pin::pin!(rung.fuse());
+        futures::select! {
+            _ = visit => true,
+            _ = alarm => false,
+        }
+    });
+    process.shutdown(Duration::from_secs(2));
+    match found {
+        Some(listed) => listed.map_err(failed),
+        None if in_time => Err(HelperError::Failed("it ended early.".to_owned())),
+        None => Err(HelperError::TimedOut),
+    }
 }
 
 /// The careful mode to choose among the offered ones, unless one is chosen already.

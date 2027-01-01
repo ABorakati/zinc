@@ -573,6 +573,8 @@ pub struct ChatSidebarView {
     /// The titles in small letters, and which of them the search finds.
     past_titles: Vec<String>,
     past_found: Vec<usize>,
+    /// They come from several assistants.
+    past_mixed: bool,
     /// The chat whose delete button was pressed once.
     past_deleting: Option<String>,
     context_chips: Vec<ContextChipView>,
@@ -780,6 +782,7 @@ impl ChatSidebarView {
             past_scroll: gpui::UniformListScrollHandle::new(),
             past_titles: Vec::new(),
             past_found: Vec::new(),
+            past_mixed: false,
             past_deleting: None,
             context_chips: Vec::new(),
             prompt_papers: PromptPapers::default(),
@@ -4838,7 +4841,7 @@ impl ChatSidebarView {
             )
             .child(
                 div()
-                    .text_size(text_xs)
+                    .text_size(text_sm)
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(colors.fg)
                     .child(zn_ui_theme::tr(zn_i18n::MsgId::ChatAddAssistant)),
@@ -5428,7 +5431,7 @@ impl ChatSidebarView {
             )
             .child(
                 div()
-                    .text_size(theme.text_size(TextSize::Xs))
+                    .text_size(theme.text_size(TextSize::Sm))
                     .text_color(colors.fg_muted)
                     .child(zn_ui_theme::tr(zn_i18n::MsgId::ChatProposedEdits)),
             );
@@ -5805,7 +5808,7 @@ impl ChatSidebarView {
             )
             .child(
                 div()
-                    .text_size(theme.text_size(TextSize::Xs))
+                    .text_size(theme.text_size(TextSize::Sm))
                     .text_color(colors.fg_muted)
                     .child(zn_ui_theme::tr(zn_i18n::MsgId::ChatSettings)),
             );

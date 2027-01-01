@@ -58,6 +58,19 @@ impl Start {
             timeout,
         }
     }
+
+    pub(crate) fn in_folder(mut self, dir: std::path::PathBuf) -> Self {
+        self.dir = dir;
+        self
+    }
+
+    /// The chats the assistant kept in the folder, after deleting one. Blocks.
+    pub(crate) fn kept_chats(
+        &self,
+        delete: Option<String>,
+    ) -> Result<Option<helper::KeptChats>, helper::HelperError> {
+        helper::kept_chats(&self.helper(LIST_TIMEOUT), delete)
+    }
 }
 
 /// What an assistant offers as models.

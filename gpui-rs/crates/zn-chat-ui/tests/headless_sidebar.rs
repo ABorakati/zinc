@@ -4014,15 +4014,19 @@ fn previous_chats_are_searched_opened_and_deleted_only_after_a_question(cx: &mut
         id: id.into(),
         title: title.into(),
         when: "3 h ago".into(),
+        agent_id: "claude-code".into(),
+        at_ms: 0,
+        can_delete: true,
     };
-    snap.past_chats = zn_chat_ui::PastChatsView::Ready {
+    snap.past_chats = zn_chat_ui::PastChatsView {
         chats: std::sync::Arc::new(
             [chat("a", "Sleep and memory"), chat("b", "Naps in children")]
                 .into_iter()
                 .chain((0..500).map(|n| chat(&format!("more-{n}"), &format!("Older chat {n}"))))
                 .collect(),
         ),
-        can_delete: true,
+        own: zn_chat_ui::OwnPastChats::Listed,
+        others: zn_chat_ui::OtherPastChats::Offered,
     };
     let (cx, view, _) = open_hosted(cx, snap);
     let press = |cx: &mut VisualTestContext, selector: &'static str| {
@@ -4040,10 +4044,12 @@ fn previous_chats_are_searched_opened_and_deleted_only_after_a_question(cx: &mut
     assert!(cx.debug_bounds("past-chat-more-3").is_some());
     assert!(cx.debug_bounds("past-chat-more-400").is_none(), "only rows on screen are made");
 
+    press(cx, "past-chats-all");
+    assert_eq!(events(cx), [ChatSidebarEvent::ListAllPastChats]);
     press(cx, "past-delete-b");
     assert_eq!(events(cx), [], "it asks first");
     press(cx, "past-delete-b");
-    assert_eq!(events(cx), [ChatSidebarEvent::DeletePastChat { id: "b".into() }]);
+    assert_eq!(events(cx), [ChatSidebarEvent::DeletePastChat { agent_id: "claude-code".into(), id: "b".into() }]);
 
     // The search has the keyboard, and takes the words in any order.
     cx.simulate_input("MEMORY sle");
@@ -4052,7 +4058,11 @@ fn previous_chats_are_searched_opened_and_deleted_only_after_a_question(cx: &mut
     press(cx, "past-chat-a");
     assert_eq!(
         events(cx),
-        [ChatSidebarEvent::OpenPastChat { id: "a".into(), title: "Sleep and memory".into() }]
+        [ChatSidebarEvent::OpenPastChat {
+            agent_id: "claude-code".into(),
+            id: "a".into(),
+            title: "Sleep and memory".into(),
+        }]
     );
     assert!(cx.debug_bounds("past-chats").is_none(), "the page closes");
 }

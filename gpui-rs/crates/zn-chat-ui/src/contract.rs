@@ -1633,29 +1633,51 @@ pub struct PromptPapers {
     pub count: usize,
 }
 
-/// A chat that the assistant kept.
+/// A chat that an assistant kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PastChatView {
     pub id: String,
+    pub agent_id: String,
     pub title: String,
-    /// "3 h ago", or empty when the assistant does not say.
+    /// When something was last said in it, or 0 when the assistant does not say.
+    pub at_ms: i64,
+    /// The same as "3 h ago", or empty.
     pub when: String,
+    pub can_delete: bool,
 }
 
-/// What the page with the previous chats shows.
+/// How far the chats of the connected assistant are.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum PastChatsView {
+pub enum OwnPastChats {
     #[default]
     NotConnected,
     /// The assistant cannot list its chats, or not open them again.
     Unsupported,
     Loading,
     Failed(String),
-    Ready {
-        /// Shared, because a snapshot is made for every piece of an answer.
-        chats: std::sync::Arc<Vec<PastChatView>>,
-        can_delete: bool,
-    },
+    Listed,
+}
+
+/// Whether the chats of the other assistants are in the list.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum OtherPastChats {
+    /// There is no other assistant that the user accepted.
+    #[default]
+    None,
+    /// They are asked only when the user wants it: each one has to be started for it.
+    Offered,
+    Loading,
+    /// With the names of those that could not show theirs.
+    Listed { silent: Vec<String> },
+}
+
+/// The page with the previous chats.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PastChatsView {
+    /// The latest first. Shared, because a snapshot is made for every piece of an answer.
+    pub chats: std::sync::Arc<Vec<PastChatView>>,
+    pub own: OwnPastChats,
+    pub others: OtherPastChats,
 }
 
 /// A chat in the header of the sidebar.
@@ -1965,12 +1987,16 @@ pub enum ChatSidebarEvent {
     MoveChat,
     /// Open a chat the assistant kept. For the host: it gets a place of its own.
     OpenPastChat {
+        agent_id: String,
         id: String,
         title: String,
     },
     /// Ask the assistant for the chats it kept.
     ListPastChats,
+    /// Ask the other assistants too.
+    ListAllPastChats,
     DeletePastChat {
+        agent_id: String,
         id: String,
     },
     /// Stop the running answer, if any, and send this waiting question.

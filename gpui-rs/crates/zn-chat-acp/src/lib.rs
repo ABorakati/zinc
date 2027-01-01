@@ -27,7 +27,7 @@ pub use client::{
     AcpCancelHandle, AcpClient, AcpSessionHandle, PermissionHandler, connect_with_byte_streams,
 };
 pub use error::{AcpError, AcpResult};
-pub use helper::{Helper, HelperError};
+pub use helper::{Helper, HelperError, KeptChats};
 pub use policy::{
     AuthGuidance, AuthKind, ClientCapabilityGrants, McpCompatibility, McpUnsupportedEntry,
     PermissionPolicy, RedactedSecret, assess_mcp_compatibility, build_auth_guidance,
