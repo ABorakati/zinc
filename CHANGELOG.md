@@ -12,6 +12,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Assistants can keep notes in a file (#121, @alberti42):** an assistant that uses Zinc's tools can now create a file, `AGENTS.md`, in a collection or on a paper. It writes down there what it learned, and finds it again in the next conversation. Zinc shows the file as **AI notes**. In a group library, AI Chat asks you, because everyone in the group gets the file. See [AI notes](https://aborakati.github.io/zinc/user-guide/mcp/#ai-notes).
 - **A section for AI notes (#122, @alberti42):** the item pane shows the files in which assistants keep their notes in a section of their own, **AI notes**, below the attachments. To see them among the other attachments, turn off **Settings > AI > Show AI notes in their own section**.
 - **Reopen your tabs at the start (#115, @MDrueke):** switch on **Reopen tabs at the start** in **Settings > General**, and the papers, notes and library tabs of last time are open again. It is off by default.
+- **Ask while the assistant is still working:** press **Enter** during an answer, and your question waits above the message box until the answer is finished. **Send now** gives it to the assistant at once: Claude Code and Codex take it into the running answer, other assistants are stopped first.
 
 ### Changed
 
@@ -33,6 +34,8 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Very long chats keep working:** after about 250 questions the sidebar stopped updating. Now it shows the newest 500 messages.
 - **A PDF when the browser finds none (#114, @MDrueke):** if you save a paper with the Zotero Connector and the browser cannot download its PDF, the Connector asks Zinc for an open-access copy. Zinc never looked for one. Now it searches the sources chosen under **Settings > Find Full Text** and attaches the PDF. It does this only for papers with a DOI, so that you do not get the PDF of another paper.
 - **The Zinc Connector finds more PDFs and keeps Zinc free:** if the page has no PDF that can be downloaded, it now looks in the sources you chose under **Settings > Find Full Text**, like the rest of Zinc. Before, it had a short list of its own. While it searches, you can go on changing your library. The same goes for papers an assistant adds.
+- **Enter sends while the assistant is still connecting:** after you open AI Chat, Zinc connects to the assistant for a few seconds, and until then Enter and the send button did nothing. Now your question is sent as soon as it is connected.
+- **Scrollbars in the menus of AI Chat:** long lists, such as the modes and models, show a scrollbar while the pointer is over them.
 
 ## [0.10.0] - 2026-12-31
 

@@ -1505,6 +1505,8 @@
     "chat.attach.this_collection": "当前分类",
     "chat.limited_to_mode": "仅限：{mode}",
     "chat.add_to_message": "添加到消息",
+    "chat.queued": "等待发送",
+    "chat.send_now": "立即发送",
     "chat.remove_quote": "移除引用",
     "chat.diagram.drawing": "正在绘制图表…",
     "chat.diagram.timeout": "图表绘制超时，改为显示源码。",

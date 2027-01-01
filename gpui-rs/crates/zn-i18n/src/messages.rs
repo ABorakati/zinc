@@ -1734,6 +1734,8 @@ define_messages! {
     ChatLimitedToMode => { key: "chat.limited_to_mode", en: "Limited to: {mode}", args: ["mode"] },
     ChatAddToMessage => { key: "chat.add_to_message", en: "Add to message" },
     ChatRemoveQuote => { key: "chat.remove_quote", en: "Remove quote" },
+    ChatQueued => { key: "chat.queued", en: "Waiting to be sent" },
+    ChatSendNow => { key: "chat.send_now", en: "Send now" },
     ChatDiagramDrawing => { key: "chat.diagram.drawing", en: "Drawing diagram..." },
     ChatDiagramTimeout => { key: "chat.diagram.timeout", en: "Diagram took too long to draw. Showing source instead." },
     ChatWriteOwnAnswer => { key: "chat.question.write_own", en: "Write your own answer" },

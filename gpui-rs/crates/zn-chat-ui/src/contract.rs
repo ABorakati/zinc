@@ -106,9 +106,6 @@ pub enum ChatPolicyError {
     },
     ComposerDisabled,
     TrustNotAcknowledged,
-    TurnAlreadyActive {
-        turn_id: String,
-    },
     InvalidItemKey {
         field: &'static str,
     },
@@ -158,9 +155,6 @@ impl fmt::Display for ChatPolicyError {
             Self::ComposerDisabled => f.write_str("chat composer is disabled"),
             Self::TrustNotAcknowledged => {
                 f.write_str("external CLI trust warning must be acknowledged before sending")
-            }
-            Self::TurnAlreadyActive { turn_id } => {
-                write!(f, "cannot send while turn `{turn_id}` is active")
             }
             Self::InvalidItemKey { field } => {
                 write!(f, "invalid Zinc item key for field `{field}`")
@@ -1639,6 +1633,13 @@ pub struct PromptPapers {
     pub count: usize,
 }
 
+/// A question sent while the assistant was busy. It goes out when the answer is finished.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedQuestionView {
+    pub id: String,
+    pub text: String,
+}
+
 /// Complete authoritative state snapshot pushed from the chat controller into
 /// [`ChatSidebarView`](crate::ChatSidebarView).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1669,6 +1670,8 @@ pub struct ChatSidebarSnapshot {
     /// Oldest first.
     #[serde(default)]
     pub pending_questions: Vec<PendingQuestionView>,
+    #[serde(default)]
+    pub queued: Vec<QueuedQuestionView>,
     #[serde(default)]
     pub context_chips: Vec<ContextChipView>,
     #[serde(default)]
@@ -1737,6 +1740,7 @@ impl Default for ChatSidebarSnapshot {
             pending_permissions: Vec::new(),
             pending_changes: Vec::new(),
             pending_questions: Vec::new(),
+            queued: Vec::new(),
             context_chips: Vec::new(),
             prompt_papers: PromptPapers::default(),
             catalog: None,
@@ -1912,6 +1916,13 @@ impl ChatSidebarSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "kebab-case")]
 pub enum ChatSidebarEvent {
+    /// Stop the running answer, if any, and send this waiting question.
+    SendQueued {
+        id: String,
+    },
+    RemoveQueued {
+        id: String,
+    },
     ToggleSettings {
         open: bool,
     },

@@ -24,6 +24,7 @@ use crate::contract::{
     AgentProviderKind, ChatSidebarEvent, DynamicConfigKindView, DynamicConfigOptionView,
 };
 use crate::prompts::PluginPrompt;
+use crate::scrollbar::{ScrollTarget, render_list_scrollbar};
 use crate::security::sanitize_display_text;
 use crate::sidebar::ChatSidebarView;
 
@@ -625,9 +626,15 @@ fn menu(
         }
     }
 
+    let scrollbar = render_list_scrollbar(
+        ElementId::from((ElementId::from(id.clone()), "scrollbar")),
+        ScrollTarget::from(&scroll),
+        window,
+        cx,
+    );
     let (down, up) = (cursor.clone(), cursor);
     let (down_picks, scrolled) = (picks.clone(), scroll.clone());
-    div()
+    let list = div()
         .id(ElementId::from((ElementId::from(id), "menu")))
         .debug_selector(|| "option-menu".into())
         .role(gpui::Role::Menu)
@@ -683,5 +690,6 @@ fn menu(
                 send(pick, window, cx);
             }
         })
-        .children(children)
+        .children(children);
+    div().relative().group(crate::scrollbar::LIST_GROUP).child(list).child(scrollbar)
 }

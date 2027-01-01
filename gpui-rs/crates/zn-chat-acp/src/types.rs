@@ -111,6 +111,8 @@ pub struct AgentCapabilitiesSummary {
     pub session_capabilities: SessionCapabilitiesSummary,
     pub auth_methods: Vec<AuthMethodSummary>,
     pub raw_meta_keys: Vec<String>,
+    /// Takes a prompt into the running turn (`_session/steering`).
+    pub steering: bool,
 }
 
 impl AgentCapabilitiesSummary {
@@ -160,6 +162,11 @@ impl AgentCapabilitiesSummary {
             },
             auth_methods: summarize_auth_methods(&resp.auth_methods),
             raw_meta_keys,
+            steering: resp
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.get("steering")?.get("supported")?.as_bool())
+                .unwrap_or(false),
         }
     }
 }
@@ -611,6 +618,12 @@ pub enum SessionEvent {
     SettingChanged {
         config_id: Option<String>,
         value: SessionConfigValue,
+    },
+    /// The answer to [`SessionCommand::Steer`](crate::worker::SessionCommand::Steer): whether the
+    /// prompt joined the running turn. If not, it was not used.
+    Steered {
+        id: String,
+        joined: bool,
     },
     /// How much of the assistant's context window is in use, when it says.
     Usage {

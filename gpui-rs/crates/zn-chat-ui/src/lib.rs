@@ -39,7 +39,7 @@ pub use contract::{
     DynamicConfigChoiceView, DynamicConfigKindView, DynamicConfigOptionView,
     PendingQuestionView, PermissionChoiceKind, PermissionChoiceView, QuestionFieldKindView,
     QuestionFieldView, QuestionOptionView, QuestionReply, QuestionTextFormat,
-    CatalogEntryState, CatalogEntryView, CatalogView, ContextChipKind, ContextChipView, PendingChangeView, PendingPermissionRequest, SignInMethodView, SignInView, PermissionPosture, ProposalActionView, ProposalReviewItem, PromptPapers,
+    CatalogEntryState, CatalogEntryView, CatalogView, ContextChipKind, ContextChipView, PendingChangeView, PendingPermissionRequest, SignInMethodView, SignInView, PermissionPosture, ProposalActionView, ProposalReviewItem, PromptPapers, QueuedQuestionView,
     ProposalReviewStatus, ReaderContextRef, SafeCitationTarget, SelectionItemRef, SidebarLimits,
     ToolCallView, TrustWarningState, TrustedCitations, TurnPhase,
     default_external_cli_trust_notice, format_quotes_for_prompt, is_valid_citation_locator,

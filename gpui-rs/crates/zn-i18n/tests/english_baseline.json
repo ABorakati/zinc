@@ -405,6 +405,8 @@
     "chat.question.range_to": "{min} to {max}",
     "chat.question.write_answer_first": "Write your answer first.",
     "chat.question.write_own": "Write your own answer",
+    "chat.queued": "Waiting to be sent",
+    "chat.send_now": "Send now",
     "chat.remove_quote": "Remove quote",
     "chat.runs_addon_hint": "runs the add-on; used only by Zinc",
     "chat.scope.limited_desc": "It cannot look at any other papers.",

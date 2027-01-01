@@ -178,6 +178,28 @@ struct BarState {
     last_track_bounds: Option<Bounds<Pixels>>,
 }
 
+/// The group of a short list whose scrollbar shows only while the pointer is over the list.
+pub(crate) const LIST_GROUP: &str = "chat-list";
+
+/// A scrollbar for a short list, such as a menu. Its parent has the group [`LIST_GROUP`].
+pub(crate) fn render_list_scrollbar(
+    id: impl Into<ElementId>,
+    target: ScrollTarget,
+    window: &mut Window,
+    cx: &mut App,
+) -> gpui::AnyElement {
+    div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .right_0()
+        .w(px(STRIP_W))
+        .opacity(0.)
+        .group_hover(LIST_GROUP, |style| style.opacity(1.))
+        .child(render_chat_scrollbar(id, target, window, cx))
+        .into_any_element()
+}
+
 /// Renders a right-edge overlay scrollbar for `target` when its content overflows.
 /// Returns a lightweight observer even when currently hidden so the bar appears as
 /// soon as layout measures overflow or the user scrolls.

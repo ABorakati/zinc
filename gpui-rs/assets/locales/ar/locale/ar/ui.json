@@ -1660,6 +1660,8 @@
     "chat.attach.this_collection": "هذه المجموعة",
     "chat.limited_to_mode": "محدود بـ: {mode}",
     "chat.add_to_message": "إضافة إلى الرسالة",
+    "chat.queued": "في انتظار الإرسال",
+    "chat.send_now": "إرسال الآن",
     "chat.remove_quote": "إزالة الاقتباس",
     "chat.diagram.drawing": "جارٍ رسم المخطط...",
     "chat.diagram.timeout": "استغرق رسم المخطط وقتاً طويلاً. يتم عرض المصدر بدلاً من ذلك.",

@@ -177,7 +177,8 @@ fn main() {
                                     "promptCapabilities": { "image": image_cap, "audio": false, "embeddedContext": false },
                                     "sessionCapabilities": { "close": {} }
                                 },
-                                "authMethods": auth_methods
+                                "authMethods": auth_methods,
+                                "_meta": { "steering": { "supported": std::env::var("ZN_TEST_STEERS").is_ok() } }
                             }
                         }),
                     );
@@ -718,6 +719,25 @@ fn main() {
                         while let Some(Ok(inner_line)) = lines.next() {
                             if inner_line.contains("session/cancel") {
                                 cancelled_seen = true;
+                                break;
+                            }
+                            // Joins this turn and ends it with the words it got.
+                            if inner_line.contains("_session/steering") {
+                                let steer: Value = serde_json::from_str(&inner_line).unwrap();
+                                write_json(&mut out, &json!({
+                                    "jsonrpc": "2.0", "id": steer["id"],
+                                    "result": { "outcome": "injected" }
+                                }));
+                                write_json(&mut out, &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": { "sessionId": "sess-stdio-1", "update": {
+                                        "sessionUpdate": "agent_message_chunk",
+                                        "content": { "type": "text", "text": format!(
+                                            "steered to {}", steer["params"]["prompt"][0]["text"]
+                                        ) }
+                                    } }
+                                }));
                                 break;
                             }
                         }

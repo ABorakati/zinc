@@ -32,7 +32,7 @@ use zn_chat_ui::{
     CatalogView, ChatContextSnapshot, ChatMessageSpec, ChatPolicyError, ChatQuoteItem, ChatRole,
     ChatScopeMode, ChatSidebarConfig, ChatSidebarEvent, ChatSidebarSnapshot, ChatSidebarView,
     ChatSourceSpec, ChatStreamStatus, CitationKind, CitationPreview, ContextChipKind,
-    ContextChipView, DynamicConfigChoiceView, DynamicConfigKindView, DynamicConfigOptionView,
+    ContextChipView, QueuedQuestionView, DynamicConfigChoiceView, DynamicConfigKindView, DynamicConfigOptionView,
     InlineMessageSegment, PendingChangeView,
     PendingPermissionRequest, PendingQuestionView, PermissionChoiceKind, PermissionChoiceView,
     PermissionPosture, PluginPrompt, PluginPrompts, PromptPapers, ProposalActionView,
@@ -1201,7 +1201,7 @@ fn suggestions_and_runtime_input_selection_and_scrolling_work(cx: &mut TestAppCo
                 assert_eq!(input.selection(), 0..9);
             });
 
-            // Active turn blocks concurrent send.
+            // A question during an answer is sent too: it waits in the controller's queue.
             v.set_active_turn(
                 Some(ActiveTurnState {
                     turn_id: "turn-1".into(),
@@ -1211,10 +1211,7 @@ fn suggestions_and_runtime_input_selection_and_scrolling_work(cx: &mut TestAppCo
                 }),
                 cx,
             );
-            assert!(matches!(
-                v.submit_composer(window, cx),
-                Err(ChatPolicyError::TurnAlreadyActive { .. })
-            ));
+            assert!(v.can_submit_now());
             v.set_active_turn(None, cx);
 
             // Runtime scrolling smoke test with 40 messages + tool calls in Ely MessageList.
@@ -2085,6 +2082,56 @@ fn turn_timer_ticks_keeps_start_and_stops_when_turn_ends(cx: &mut TestAppContext
         );
     })
     .unwrap();
+}
+
+#[gpui::test]
+fn enter_sends_while_the_assistant_is_still_connecting(cx: &mut TestAppContext) {
+    let mut connecting = connected_snapshot(Some("claude-code"));
+    connecting.connection = AgentConnectionState::Connecting;
+    let (cx, view, _) = open_hosted(cx, connecting);
+    cx.update(|window, cx| view.update(cx, |v, cx| v.focus_composer(window, cx)));
+    cx.simulate_input("Which papers are about sleep?");
+    keys(cx, "enter");
+    let sent = view.update(cx, |v, _| v.drain_events());
+    assert!(
+        sent.iter().any(|e| matches!(&e.event, ChatSidebarEvent::SubmitPrompt { text, .. }
+            if text == "Which papers are about sleep?")),
+        "{sent:?}"
+    );
+    assert_eq!(composer_text(cx, &view), "");
+}
+
+#[gpui::test]
+fn questions_sent_during_an_answer_are_shown_and_can_go_first(cx: &mut TestAppContext) {
+    let mut busy = connected_snapshot(Some("claude-code"));
+    busy.active_turn = Some(ActiveTurnState {
+        turn_id: "turn-1".into(),
+        streaming_message_id: None,
+        phase: TurnPhase::Streaming,
+        cancellable: true,
+    });
+    let (cx, view, _) = open_hosted(cx, busy.clone());
+    cx.update(|window, cx| view.update(cx, |v, cx| v.focus_composer(window, cx)));
+    cx.simulate_input("And in children?");
+    keys(cx, "enter");
+    let sent = view.update(cx, |v, _| v.drain_events());
+    assert!(matches!(&sent[0].event, ChatSidebarEvent::SubmitPrompt { text, .. } if text == "And in children?"));
+    assert_eq!(composer_text(cx, &view), "");
+
+    busy.rev += 1;
+    busy.queued = vec![QueuedQuestionView { id: "q-7".into(), text: "And in children?".into() }];
+    cx.update(|window, cx| view.update(cx, |v, cx| v.apply_snapshot(busy, window, cx).unwrap()));
+    cx.run_until_parked();
+    for (button, event) in [
+        ("queued-send-0", ChatSidebarEvent::SendQueued { id: "q-7".into() }),
+        ("queued-rm-0", ChatSidebarEvent::RemoveQueued { id: "q-7".into() }),
+    ] {
+        let bounds = cx.debug_bounds(button).expect(button);
+        cx.simulate_click(bounds.center(), Modifiers::default());
+        cx.run_until_parked();
+        let events = view.update(cx, |v, _| v.drain_events());
+        assert_eq!(events.iter().map(|e| &e.event).collect::<Vec<_>>(), [&event]);
+    }
 }
 
 /// Waits until an approval on screen can be given.

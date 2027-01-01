@@ -11,7 +11,8 @@ use agent_client_protocol::v1::schema::{
     SetSessionModeRequest, StopReason, ToolCallContent, ToolCallUpdate, ToolCallUpdateFields,
 };
 use agent_client_protocol::v1::{ActiveSession, ConnectionTo, SessionMessage, SessionSetup};
-use agent_client_protocol::{Agent, ByteStreams, Client};
+use agent_client_protocol::{Agent, ByteStreams, Client, UntypedMessage,
+};
 use futures::io::{AsyncRead, AsyncWrite};
 use serde_json::Map;
 
@@ -277,6 +278,24 @@ impl AcpSessionHandle {
             ));
         }
         self.inner.send_prompt_blocks(blocks).map_err(AcpError::from)
+    }
+
+    /// The request that puts a prompt into the running turn. An assistant without a running turn
+    /// gives the prompt back instead of starting one.
+    pub(crate) fn steering_request(
+        &self,
+        parts: &[PromptPart],
+        supports_image: bool,
+    ) -> AcpResult<UntypedMessage> {
+        UntypedMessage::new(
+            "_session/steering",
+            serde_json::json!({
+                "sessionId": self.inner.session_id(),
+                "prompt": prompt_parts_to_blocks(parts, supports_image),
+                "_meta": { "steering": { "idleBehavior": "promptRequired" } },
+            }),
+        )
+        .map_err(AcpError::from)
     }
 
     /// Cancel the current prompt turn (`session/cancel`).

@@ -59,6 +59,10 @@ pub enum SessionCommand {
     Prompt(String),
     /// Start a multi-part prompt turn (`text`, `image`, `resource_link`).
     PromptParts(Vec<PromptPart>),
+    /// Put a prompt into the running turn, for an assistant that can
+    /// ([`AgentCapabilitiesSummary::steering`](crate::types::AgentCapabilitiesSummary::steering)).
+    /// Answered by [`SessionEvent::Steered`] with the same `id`.
+    Steer { id: String, parts: Vec<PromptPart> },
     /// Immediately send `session/cancel` and cancel any pending permissions.
     Cancel,
     /// Set a dynamic session configuration option (including model selection).
@@ -143,6 +147,11 @@ impl SessionWorkerHandle {
     /// Queue a multi-part prompt turn (text, images, and file links) without blocking.
     pub fn prompt_parts(&self, parts: Vec<PromptPart>) -> AcpResult<()> {
         self.send(SessionCommand::PromptParts(parts))
+    }
+
+    /// Put a prompt into the running turn without blocking.
+    pub fn steer(&self, id: impl Into<String>, parts: Vec<PromptPart>) -> AcpResult<()> {
+        self.send(SessionCommand::Steer { id: id.into(), parts })
     }
 
     /// Request immediate cancellation of the active turn and any pending
@@ -355,6 +364,7 @@ enum InternalEvent {
     },
     AuthResult { attempt_id: u64, result: AcpResult<()> },
     AuthTimeout { attempt_id: u64 },
+    Steered { id: String, joined: bool },
     CloseAck,
     PermissionTimeout(u64),
 }
@@ -876,6 +886,33 @@ where
                                 prompt_in_flight = true;
                             }
                         }
+                        SessionCommand::Steer { id, parts } => {
+                            let tx = internal_tx.clone();
+                            let asked = id.clone();
+                            let sent = session
+                                .steering_request(&parts, caps.prompt_capabilities.image)
+                                .and_then(|req| {
+                                    session
+                                        .inner
+                                        .connection()
+                                        .send_request(req)
+                                        .on_receiving_result(async move |res| {
+                                            let joined = res.is_ok_and(|r| {
+                                                matches!(r["outcome"].as_str(), Some("injected" | "startedNewTurn"))
+                                            });
+                                            let _ = tx.unbounded_send(InternalEvent::Steered {
+                                                id: asked,
+                                                joined,
+                                            });
+                                            Ok(())
+                                        })
+                                        .map_err(AcpError::from)
+                                });
+                            if sent.is_err() {
+                                let _ = event_tx
+                                    .unbounded_send(SessionEvent::Steered { id, joined: false });
+                            }
+                        }
                         SessionCommand::Cancel => {
                             cancel_all_pending(&mut pending_permissions, &event_tx);
                             cancel_all_questions(&mut pending_questions, &event_tx);
@@ -1105,6 +1142,9 @@ where
                                 });
                             }
                         }
+                    }
+                    LoopEvent::Internal(Some(InternalEvent::Steered { id, joined })) => {
+                        let _ = event_tx.unbounded_send(SessionEvent::Steered { id, joined });
                     }
                     LoopEvent::Internal(Some(InternalEvent::ModeResult { mode_id, result })) => match result
                     {

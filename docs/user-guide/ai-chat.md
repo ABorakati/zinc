@@ -98,6 +98,14 @@ The message box shows what goes along with your question. Click the **x** on an 
 - **Papers**: drag them from the list onto the chat, or right-click them and choose **Add to AI Chat**.
 - **Files and images**: use the paperclip, drop them on the chat, or paste an image.
 
+### Asking while the assistant works
+
+Press **Enter** while the assistant connects or answers, and your question waits above the message box. It is sent when the answer is finished. Several questions are sent one after another.
+
+- **Send now** gives a waiting question to the assistant at once. Claude Code and Codex take it into the running answer, so you can change its direction. Other assistants are stopped first and get the question next.
+- **×** removes a waiting question.
+- **Stop** ends the answer, and the waiting questions stay. They go on after the next question you send.
+
 ### Ready-made prompts
 
 [Plugins](plugins.md) can bring ready-made prompts, such as "Summary in five points". When you have such a plugin, a button with a puzzle piece appears under the message box; in a narrow chat, the prompts are in the paperclip's menu. The menu shows which plugin each prompt is from.

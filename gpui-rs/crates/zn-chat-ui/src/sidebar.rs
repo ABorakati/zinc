@@ -74,7 +74,7 @@ use crate::contract::{
     ContextChipKind, ContextChipView, DynamicConfigKindView, DynamicConfigOptionView,
     PendingChangeView, PendingPermissionRequest, PendingQuestionView, PermissionChoiceKind,
     PermissionPosture, ProposalActionView, PromptPapers, ProposalReviewItem,
-    ProposalReviewStatus, SidebarLimits,
+    ProposalReviewStatus, QueuedQuestionView, SidebarLimits,
     SignInView, ToolCallView, TrustWarningState, TrustedCitations, TurnPhase, contains_nul,
 };
 use crate::prompts::{PluginPrompt, PluginPrompts};
@@ -84,7 +84,7 @@ use crate::rich_markdown::{
     render_safe_markdown_ast,
 };
 use crate::selection::{self, Piece, Selection, Spot};
-use crate::scrollbar::{ScrollTarget, render_chat_scrollbar};
+use crate::scrollbar::{LIST_GROUP, ScrollTarget, render_chat_scrollbar, render_list_scrollbar};
 use crate::security::{
     BlockedImageLog, parse_trusted_citation_uri, sanitize_display_text,
     sanitize_untrusted_markdown, validate_trusted_source,
@@ -554,12 +554,14 @@ pub struct ChatSidebarView {
     arming: Arming,
     expanded_change_details: BTreeSet<(String, usize)>,
     change_details_scroll: ScrollHandle,
+    queued: Vec<QueuedQuestionView>,
     context_chips: Vec<ContextChipView>,
     prompt_papers: PromptPapers,
     plugin_prompts: Vec<PluginPrompts>,
     /// The prompts went away, maybe with their menu open.
     prompts_gone: bool,
     chips_scroll: ScrollHandle,
+    queue_scroll: ScrollHandle,
     composer_scroll: ScrollHandle,
     paste_dir: Option<PathBuf>,
     next_paste_seq: u64,
@@ -736,11 +738,13 @@ impl ChatSidebarView {
             arming: Arming::default(),
             expanded_change_details: BTreeSet::new(),
             change_details_scroll: ScrollHandle::new(),
+            queued: Vec::new(),
             context_chips: Vec::new(),
             prompt_papers: PromptPapers::default(),
             plugin_prompts: Vec::new(),
             prompts_gone: false,
             chips_scroll: ScrollHandle::new(),
+            queue_scroll: ScrollHandle::new(),
             composer_scroll: ScrollHandle::new(),
             paste_dir: config.paste_dir,
             next_paste_seq: 1,
@@ -1082,8 +1086,6 @@ impl ChatSidebarView {
             && self.ai_chat_enabled
             && self.selected_agent_id.is_some()
             && !self.is_trust_gate_blocking()
-            && self.active_turn.is_none()
-            && !matches!(self.connection, AgentConnectionState::Connecting)
     }
 
     pub fn active_turn(&self) -> Option<&ActiveTurnState> {
@@ -2045,6 +2047,7 @@ impl ChatSidebarView {
         self.pending_permissions = snapshot.pending_permissions;
         self.pending_changes = snapshot.pending_changes;
         let pending_questions = snapshot.pending_questions;
+        self.queued = snapshot.queued;
         self.context_chips = snapshot.context_chips;
         self.prompt_papers = snapshot.prompt_papers;
         self.catalog = snapshot.catalog;
@@ -2329,7 +2332,8 @@ impl ChatSidebarView {
     }
 
     /// Validates and emits `SubmitPrompt` without fabricating a user message.
-    /// When disconnected, the controller auto-connects and sends the prompt.
+    /// The controller connects first when needed, and sends the prompt once it is connected.
+    /// While the assistant answers, the prompt waits in a queue.
     pub fn submit_composer(
         &mut self,
         _window: &mut Window,
@@ -2338,17 +2342,11 @@ impl ChatSidebarView {
         if !self.controller_attached
             || !self.ai_chat_enabled
             || self.selected_agent_id.is_none()
-            || matches!(self.connection, AgentConnectionState::Connecting)
         {
             return Err(ChatPolicyError::ComposerDisabled);
         }
         if self.is_trust_gate_blocking() {
             return Err(ChatPolicyError::TrustNotAcknowledged);
-        }
-        if let Some(turn) = &self.active_turn {
-            return Err(ChatPolicyError::TurnAlreadyActive {
-                turn_id: turn.turn_id.clone(),
-            });
         }
         let raw = self.composer.read(cx).text().to_owned();
         if contains_nul(&raw) {
@@ -2378,6 +2376,74 @@ impl ChatSidebarView {
         });
         cx.notify();
         Ok(Some(env))
+    }
+
+    /// The questions that wait for the assistant, each with a button to send it now.
+    fn render_queue(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        if self.queued.is_empty() {
+            return None;
+        }
+        let theme = cx.theme();
+        let (colors, text_xs) = (theme.colors.clone(), theme.text_size(TextSize::Xs));
+        let waiting = zn_ui_theme::tr(zn_i18n::MsgId::ChatQueued);
+        let rows = self.queued.iter().enumerate().map(|(ix, question)| {
+            let on = |event: ChatSidebarEvent| {
+                let view = cx.entity().downgrade();
+                move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut gpui::App| {
+                    let _ = view.update(cx, |this, _| this.emit_event(event.clone()));
+                }
+            };
+            let text = sanitize_display_text(&question.text, 400, true);
+            div()
+                .id(SharedString::from(format!("queued-{ix}")))
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .child(Icon::new(IconName::Clock).size(IconSize::Xs).color(colors.fg_muted))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("queued-text-{ix}")))
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(text_xs)
+                        .text_color(colors.fg_muted)
+                        .tooltip(Tooltip::text(format!("{waiting}: {text}")))
+                        .child(text.replace('\n', " ")),
+                )
+                .child(div().flex_none().debug_selector(move || format!("queued-send-{ix}")).child(
+                    Button::new(
+                        SharedString::from(format!("queued-send-{ix}")),
+                        zn_ui_theme::tr(zn_i18n::MsgId::ChatSendNow),
+                    )
+                    .variant(ButtonVariant::Link)
+                    .size(ControlSize::Sm)
+                    .on_click(on(ChatSidebarEvent::SendQueued { id: question.id.clone() })),
+                ))
+                .child(div().flex_none().debug_selector(move || format!("queued-rm-{ix}")).child(
+                    IconButton::new(SharedString::from(format!("queued-rm-{ix}")), IconName::X)
+                        .variant(ButtonVariant::Ghost)
+                        .size(ControlSize::Sm)
+                        .tooltip(zn_ui_theme::tr(zn_i18n::MsgId::CommonRemove))
+                        .on_click(on(ChatSidebarEvent::RemoveQueued { id: question.id.clone() })),
+                ))
+        });
+        let list = div()
+            .id("sidebar-queue")
+            .w_full()
+            .max_h(px(84.))
+            .track_scroll(&self.queue_scroll)
+            .overflow_y_scroll()
+            .pr(px(10.))
+            .children(rows.collect::<Vec<_>>());
+        let scrollbar = render_list_scrollbar(
+            "sidebar-queue-sb",
+            ScrollTarget::from(&self.queue_scroll),
+            window,
+            cx,
+        );
+        Some(div().relative().w_full().group(LIST_GROUP).child(list).child(scrollbar))
     }
 
     /// Requests cancellation of the active turn, if one is cancellable.
@@ -2545,9 +2611,9 @@ impl ChatSidebarView {
     /// What fits under the message box beside the icons: the room of each button's value, the
     /// assistant's name, and the words of "Asks first". Values go before icons, and the mode's
     /// value stays.
-    fn fit_row(&self, menus: &[Vec<DynamicConfigOptionView>], prompt_button: bool) -> RowFit {
+    fn fit_row(&self, menus: &[Vec<DynamicConfigOptionView>], more_buttons: usize) -> RowFit {
         let text = letters_width;
-        let buttons = 4 + menus.len() + usize::from(prompt_button);
+        let buttons = 4 + menus.len() + more_buttons;
         let mut spare = self.spare_width(buttons);
         let mut labels = vec![None; menus.len()];
         let mut take = |category: &str, spare: &mut f32| {
@@ -7273,7 +7339,10 @@ impl ChatSidebarView {
             .any(|menu| menu[0].category.as_deref() == Some("model"));
         let prompts = enabled && !self.plugin_prompts.is_empty();
         let prompt_button = prompts && self.prompt_button_fits(&menus, has_model);
-        let fit = (!menus.is_empty()).then(|| self.fit_row(&menus, prompt_button));
+        let typed = !self.composer.read(cx).text().trim().is_empty();
+        // While the assistant answers there is a button to stop it and one to send.
+        let queue_button = self.active_turn.is_some() && typed;
+        let fit = (!menus.is_empty()).then(|| self.fit_row(&menus, usize::from(prompt_button) + usize::from(queue_button)));
         let assistant_label = match &fit {
             Some(fit) => fit.assistant.clone(),
             None => Some(self.compact_assistant_label()),
@@ -7382,7 +7451,7 @@ impl ChatSidebarView {
                 theme.text_size(TextSize::Sm),
             )
         };
-        let can_send = self.can_submit_now() && !self.composer.read(cx).text().trim().is_empty();
+        let can_send = self.can_submit_now() && typed;
         let allows_edits = self.permission_posture.allows_proposals();
         let perm_icon = if allows_edits {
             IconName::Pencil
@@ -7402,7 +7471,7 @@ impl ChatSidebarView {
         let weak_stop = cx.entity().downgrade();
         let busy = self.active_turn.is_some();
 
-        let send_btn = if busy {
+        let stop_btn = busy.then(|| {
             let turn = self.active_turn.as_ref();
             let can_cancel = turn.is_some_and(|t| {
                 t.cancellable && !matches!(t.phase, TurnPhase::Cancelling)
@@ -7414,7 +7483,7 @@ impl ChatSidebarView {
                     zn_i18n::MsgId::CommonStop
                 },
             );
-            IconButton::new("sidebar-send", IconName::Square)
+            IconButton::new("sidebar-stop", IconName::Square)
                 .variant(ButtonVariant::Danger)
                 .size(ControlSize::Sm)
                 .tooltip(stop_tip)
@@ -7424,15 +7493,14 @@ impl ChatSidebarView {
                         this.request_cancel_turn(cx);
                     });
                 })
-                .into_any_element()
-        } else {
+        });
+        let send_btn = (!busy || queue_button).then(|| {
             SendButton::new("sidebar-send", can_send, move |window, cx| {
                 let _ = weak_send.update(cx, |this, cx| {
                     let _ = this.submit_composer(window, cx);
                 });
             })
-            .into_any_element()
-        };
+        });
 
         // Icon-only permission toggle with tooltip to leave room for both pickers.
         let perm_control = IconButton::new("sidebar-composer-perm", perm_icon)
@@ -7508,7 +7576,7 @@ impl ChatSidebarView {
             )
             .child({
                 let weak_send_m = cx.entity().downgrade();
-                div().flex_none().relative().child(send_btn).child(
+                div().flex_none().flex().gap(px(2.)).relative().children(stop_btn).children(send_btn).child(
                     canvas(
                         move |bounds, _, cx| {
                             let _ = weak_send_m.update(cx, |this, _| {
@@ -7803,6 +7871,7 @@ impl ChatSidebarView {
                         .absolute()
                         .inset_0(),
                     )
+                    .children(self.render_queue(window, cx))
                     .when_some(chips_el, |el, chips| el.child(chips))
                     .child(
                         div()
