@@ -789,6 +789,9 @@ fn scroll_smoothness_invariants_across_lists_pdf_and_reading_view(cx: &mut TestA
         app.card_fetch_site_icons = false;
         app.group_by = GroupBy::None;
         app.reload_all_sync();
+        // The list follows the selected paper to the other view.
+        app.primary_selected = None;
+        app.selected_keys.clear();
         assert!(
             app.items.len() >= 120,
             "expected >= 120 items for list scroll smoothness check, got {}",

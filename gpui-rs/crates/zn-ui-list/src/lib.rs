@@ -443,6 +443,8 @@ pub struct ItemsPaneView {
     pub(crate) card_list_count: usize,
     /// Where the two views are scrolled to, by [`ViewMode`].
     places: [place::Place; 2],
+    /// The view that was drawn last.
+    drawn_mode: Option<ViewMode>,
     pub(crate) card_rows: Vec<CardListRow>,
     pub(crate) card_rows_key: Option<RowCacheKey>,
     pub(crate) card_pane_width: std::rc::Rc<std::cell::Cell<f32>>,
@@ -642,6 +644,7 @@ impl ItemsPaneView {
             card_list_state,
             card_list_count: 0,
             places: Default::default(),
+            drawn_mode: None,
             card_rows: Vec::new(),
             card_rows_key: None,
             card_pane_width: std::rc::Rc::new(std::cell::Cell::new(0.0)),

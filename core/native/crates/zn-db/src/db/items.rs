@@ -204,6 +204,15 @@ fn resolve_sort(sort: &str) -> Option<SortSpec> {
             expr: "i.date_modified".into(),
             nulls_last: false,
         }),
+        // Groups by date are months: another order within them needs the month alone.
+        "dateAddedMonth" => Some(SortSpec {
+            expr: "substr(i.date_added, 1, 7)".into(),
+            nulls_last: false,
+        }),
+        "dateModifiedMonth" => Some(SortSpec {
+            expr: "substr(i.date_modified, 1, 7)".into(),
+            nulls_last: false,
+        }),
         "publication" => Some(SortSpec {
             expr: "i.publication COLLATE NOCASE".into(),
             nulls_last: true,

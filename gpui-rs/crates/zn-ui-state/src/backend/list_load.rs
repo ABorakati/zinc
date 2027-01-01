@@ -143,8 +143,6 @@ impl ListLoadState {
 pub(super) struct ShownList {
     pub(super) library: i64,
     pub(super) view: LibraryView,
-    /// They are the results of a search.
-    pub(super) searched: bool,
     /// The fields that were read besides the usual ones.
     fields: Vec<&'static str>,
 }
@@ -783,7 +781,6 @@ impl AppState {
                     self.list_load.shown = Some(ShownList {
                         library: self.library_id,
                         view: self.view.clone(),
-                        searched: !self.filter_query.trim().is_empty(),
                         fields: self.chosen_fields().collect(),
                     });
                 }
@@ -1565,6 +1562,20 @@ impl AppState {
         self.build_list_options_for(self.library_id, &self.view, limit, offset)
     }
 
+    /// The sort levels as the database applies them. It cannot sort by the columns of plugins (see `plugin_columns`).
+    pub(super) fn db_sort_levels(&self) -> Vec<SortLevel> {
+        let mut levels: Vec<SortLevel> =
+            self.sort_levels.iter().filter(|level| !is_plugin_column_id(&level.key)).cloned().collect();
+        // Hardly two items have the same time, so behind it no other level would change anything.
+        if let [first, _, ..] = &mut levels[..]
+            && matches!(self.group_by, GroupBy::DateAdded | GroupBy::DateModified)
+            && self.group_by.api_key() == Some(first.key.as_str())
+        {
+            first.key.push_str("Month");
+        }
+        levels
+    }
+
     pub(super) fn build_list_options_for(
         &self,
         library_id: i64,
@@ -1645,11 +1656,8 @@ impl AppState {
                 opts.qmode = self.qmode.db_qmode().map(str::to_owned);
             }
         }
-        // The database cannot sort by the columns of plugins (see `plugin_columns`).
-        let mut levels = self
-            .sort_levels
-            .iter()
-            .filter(|l| !is_plugin_column_id(&l.key));
+        let levels = self.db_sort_levels();
+        let mut levels = levels.iter();
         if let Some(first) = levels.next() {
             opts.sort = Some(first.key.clone());
             opts.dir = Some(first.dir.as_str().to_owned());

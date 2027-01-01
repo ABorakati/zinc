@@ -19,7 +19,6 @@ pub(crate) struct Place {
     shown: Option<(i64, LibraryView)>,
     /// What is searched, and how the list is sorted and grouped.
     order: u64,
-    searching: bool,
     top: usize,
     /// How much of the top row is above the edge.
     above: f32,
@@ -45,6 +44,9 @@ impl ItemsPaneView {
         let (shown, order) = ((st.library_id, st.view.clone()), card_base_query_sig(st));
         let searching = !st.filter_query.trim().is_empty();
         let selected = st.primary_selected.clone();
+        let switched = self.drawn_mode.replace(mode).is_some_and(|drawn| drawn != mode);
+        let some_above = if mode == ViewMode::Table { 6 } else { 1 };
+        let row_of = |this: &Self, key: &str| (0..this.row_count(mode)).find(|row| this.row_key(mode, *row, cx) == Some(key));
         let old = &self.places[mode as usize];
         if old.rows.is_some_and(|known| known != rows) && old.shown.as_ref() == Some(&shown) {
             let at_top = old.top == 0 && old.above <= 0.;
@@ -63,10 +65,17 @@ impl ItemsPaneView {
             } else {
                 // Sorted or grouped in another way, or a search was cleared: the selected paper stays in sight. New
                 // results start with the best one.
-                let wanted = selected.filter(|_| !searching && (!at_top || old.searching));
-                let row = wanted.and_then(|key| (0..self.row_count(mode)).find(|row| self.row_key(mode, *row, cx) == Some(&key)));
-                let some_above = if mode == ViewMode::Table { 6 } else { 1 };
+                let wanted = selected.clone().filter(|_| !searching);
+                let row = wanted.and_then(|key| row_of(self, &key));
                 self.scroll_row_to_top(mode, row.unwrap_or(0).saturating_sub(some_above), 0., cx);
+            }
+        }
+        // The other view may have been left somewhere else.
+        if switched && let Some(row) = selected.and_then(|key| row_of(self, &key)) {
+            let top = self.top_row(mode, cx).0;
+            let surely_fit = if mode == ViewMode::Table { 15 } else { 4 };
+            if !(top..top + surely_fit).contains(&row) {
+                self.scroll_row_to_top(mode, row.saturating_sub(some_above), 0., cx);
             }
         }
         let (top, above) = self.top_row(mode, cx);
@@ -89,7 +98,7 @@ impl ItemsPaneView {
         self.state.read(cx).list_rows_used.set(used);
         let keys = (top..count.min(top + ROWS)).map(|row| self.row_key(mode, row, cx).unwrap_or_default().to_owned());
         let keys = keys.collect();
-        self.places[mode as usize] = Place { rows: Some(rows), shown: Some(shown), order, searching, top, above, keys, used };
+        self.places[mode as usize] = Place { rows: Some(rows), shown: Some(shown), order, top, above, keys, used };
     }
 
     fn row_count(&self, mode: ViewMode) -> usize {

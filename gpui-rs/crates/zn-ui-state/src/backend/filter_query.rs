@@ -256,6 +256,8 @@ pub(super) fn cmp_item_by_key(a: &ItemSummary, b: &ItemSummary, key: &str) -> st
         "year" => a.year.cmp(&b.year),
         "attachmentCount" => a.attachment_count.cmp(&b.attachment_count),
         "noteCount" => a.note_count.cmp(&b.note_count),
+        "dateAddedMonth" => a.date_added.get(..7).cmp(&b.date_added.get(..7)),
+        "dateModifiedMonth" => item_field_str(a, "dateModified").get(..7).cmp(&item_field_str(b, "dateModified").get(..7)),
         other => item_field_str(a, other)
             .to_lowercase()
             .cmp(&item_field_str(b, other).to_lowercase()),
@@ -324,7 +326,7 @@ impl AppState {
                 .collect();
             return ItemsQuery::MultiView {
                 views,
-                sort_levels: self.sort_levels.clone(),
+                sort_levels: self.db_sort_levels(),
                 fetch_first_detail: self.list_load.select_first_after_query,
             };
         }
@@ -367,11 +369,9 @@ impl AppState {
     fn reordered_items_query(&self) -> ItemsQuery {
         let mut query = self.items_query();
         if let ItemsQuery::List { load_everything, .. } = &mut query {
-            let searched = self.list_load.shown.as_ref().is_some_and(|shown| shown.searched);
             *load_everything |= self.shows_list_of_this_view()
                 && self.filter_query.trim().is_empty()
-                && self.primary_selected.is_some()
-                && (searched || self.list_rows_used.get() > 0);
+                && self.primary_selected.is_some();
         }
         query
     }

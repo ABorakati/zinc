@@ -530,6 +530,55 @@ fn a_copy_far_down_is_selected_and_in_sight(cx: &mut TestAppContext) {
     assert!(in_sight(&r, &copy));
 }
 
+#[gpui::test]
+fn the_selected_paper_is_in_sight_in_the_other_view(cx: &mut TestAppContext) {
+    use zn_ui_state::ViewMode;
+    let mut r = app_rig(1500, cx);
+    for (mode, at) in [(ViewMode::Table, 300), (ViewMode::Cards, 1100), (ViewMode::Table, 5), (ViewMode::Cards, 700)] {
+        let key = r.cx.read(|cx| r.state.read(cx).items[at].key.clone());
+        r.state.update(r.cx, |st, cx| {
+            st.reveal_item(&key, cx);
+        });
+        calm(&mut r);
+        r.state.update(r.cx, |st, cx| st.set_view_mode(mode, cx));
+        calm(&mut r);
+        assert!(in_sight(&r, &key), "{mode:?}, {at}");
+    }
+}
+
+/// In groups, too, a click on another column sorts the papers.
+#[gpui::test]
+fn every_kind_of_group_is_sorted_by_another_column(cx: &mut TestAppContext) {
+    use zn_ui_state::{MenuAction, SortDir};
+    let mut r = app_rig(300, cx);
+    r.state.update(r.cx, |st, cx| {
+        // Many papers in each month, added and changed at different times.
+        let time = "'2026-0' || (1 + rowid % 3) || '-' || printf('%02d', 1 + rowid * 7 % 28) || 'T10:00:' || printf('%02d', rowid * 13 % 60) || 'Z'";
+        st.db().execute(&format!("UPDATE items SET date_added = {time}, date_modified = {time}"), &[]).unwrap();
+        st.reload_all_async(cx);
+    });
+    calm(&mut r);
+    for group in GroupBy::ALL {
+        r.state.update(r.cx, |st, cx| st.set_group_by(*group, cx));
+        for dir in [SortDir::Asc, SortDir::Desc] {
+            let sort = MenuAction::SetSortLevel { index: usize::from(*group != GroupBy::None), key: "title".into(), dir };
+            r.state.update(r.cx, |st, cx| st.run_menu_action(sort, cx));
+            calm(&mut r);
+            let titles: Vec<String> = r.cx.read(|cx| r.state.read(cx).items.iter().map(|item| item.title.to_lowercase()).collect());
+            let groups = r.cx.read(|cx| zn_ui_list::displayed_groups(r.state.read(cx)));
+            let mut rest = &titles[..];
+            for (name, count) in groups {
+                let (here, others) = rest.split_at(count as usize);
+                let sorted = here.is_sorted_by(|a, b| if dir == SortDir::Asc { a <= b } else { a >= b });
+                assert!(sorted, "{group:?}, {name:?}, {dir:?}: {here:#?}");
+                rest = others;
+            }
+            assert!(rest.is_empty() || *group == GroupBy::None);
+            assert!(rest.is_sorted_by(|a, b| if dir == SortDir::Asc { a <= b } else { a >= b }));
+        }
+    }
+}
+
 /// New results start with the best one. After the search, and in another order, the selected paper is in sight.
 #[gpui::test]
 fn the_selected_paper_stays_in_sight_after_a_search_and_in_another_order(cx: &mut TestAppContext) {
@@ -541,6 +590,16 @@ fn the_selected_paper_stays_in_sight_after_a_search_and_in_another_order(cx: &mu
             st.set_sort_levels(vec![SortLevel { key: "year".into(), dir: SortDir::Desc }], cx);
             st.set_group_by(GroupBy::Year, cx);
         });
+        calm(&mut r);
+        // A paper near the top of the list that is at its top.
+        let near = r.cx.read(|cx| r.state.read(cx).items[2].key.clone());
+        r.state.update(r.cx, |st, cx| st.select_item(near.clone(), 2, false, false, cx));
+        for dir in [SortDir::Asc, SortDir::Desc] {
+            r.state.update(r.cx, |st, cx| st.set_sort_levels(vec![SortLevel { key: "title".into(), dir }], cx));
+            calm(&mut r);
+            assert!(in_sight(&r, &near), "{mode:?}: from the top, {dir:?}");
+        }
+        r.state.update(r.cx, |st, cx| st.set_group_by(GroupBy::Year, cx));
         calm(&mut r);
         select_in_the_middle(&mut r);
         r.state.update(r.cx, |st, cx| st.set_filter_query("calibration".into(), cx));
@@ -609,9 +668,10 @@ fn first_paper(r: &Rig) -> Option<(String, f32)> {
 fn in_sight(r: &Rig, key: &str) -> bool {
     let first = first_paper(r).expect("a paper").0;
     r.cx.read(|cx| {
-        let items = &r.state.read(cx).items;
-        let at = |key: &str| items.iter().position(|item| item.key == key).expect("listed");
-        (at(&first)..at(&first) + 34).contains(&at(key))
+        let st = r.state.read(cx);
+        let at = |key: &str| st.items.iter().position(|item| item.key == key).expect("listed");
+        let fit = if st.view_mode == zn_ui_state::ViewMode::Cards { 9 } else { 32 };
+        (at(&first)..at(&first) + fit).contains(&at(key))
     })
 }
 
