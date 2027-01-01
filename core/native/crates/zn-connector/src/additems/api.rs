@@ -2,18 +2,15 @@
 //!
 //! Mirrors `core/src/additems/{api,files}.ts` over `SqlBackend`, `HttpBackend`, and `FsBackend`.
 
-use std::collections::HashSet;
 
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use crate::additems::identifiers::find_arxiv_id;
 use crate::additems::sources::{
     add_by_identifier, add_by_url, create_parent, inspect_pdf_attachment, inspect_pdf_bytes_hints,
     retrieve_metadata, validate_fetch_url, AddByUrlRequest, AddByUrlResult, CreateParentRequest,
     RetrieveOptions,
 };
-use crate::references::ids::item_doi;
 use zn_db::db::attachments::insert_attachment_row;
 use zn_db::db::collections::collection_exists;
 use zn_db::db::items::{
@@ -48,7 +45,7 @@ use zn_db::files::storage::{
 };
 use zn_base::http::{error_response, header, json_response};
 use crate::references::sources::{
-    crossref_work, encode_uri_component, get_json, http_get_bytes, mailto_for, NetOptions,
+    http_get_bytes, mailto_for, NetOptions,
 };
 use zn_search::search::fts::index_item;
 use zn_base::traits::{FsBackend, HttpBackend, SqlBackend, SqlValue};
@@ -855,7 +852,7 @@ fn core_error_message(e: CoreError) -> String {
 }
 
 /// File name for a downloaded PDF: the URL's last path segment when it names a `.pdf`, else `document.pdf`.
-fn pdf_name_from_url(url: &str) -> String {
+pub fn pdf_name_from_url(url: &str) -> String {
     let path = url.split(['?', '#']).next().unwrap_or(url);
     let seg = path.rsplit('/').next().unwrap_or("");
     if seg.to_ascii_lowercase().ends_with(".pdf") && seg.len() > 4 {
@@ -907,365 +904,19 @@ fn store_pdf_bytes(
         .map_err(|e| format!("Could not store the PDF: {}", core_error_message(e)))
 }
 
-#[cfg(test)]
-struct PdfAttempts<'a> {
-    db: &'a dyn SqlBackend,
-    http: &'a dyn HttpBackend,
-    fs: &'a dyn FsBackend,
-    env: &'a AddFileEnv,
-    parent_key: &'a str,
-}
-
-#[cfg(test)]
-impl<'a> PdfAttempts<'a> {
-    fn new(
-        db: &'a dyn SqlBackend,
-        http: &'a dyn HttpBackend,
-        fs: &'a dyn FsBackend,
-        env: &'a AddFileEnv,
-        parent_key: &'a str,
-    ) -> Self {
-        Self { db, http, fs, env, parent_key }
-    }
-
-    fn attach(
-        self,
-        net_opts: &NetOptions,
-        email: Option<&str>,
-        direct_url: Option<&str>,
-        ids: &OaIdentifiers,
-    ) -> Result<ItemDetail, Option<String>> {
-        fetch_pdf_bytes_with_ids(self.http, net_opts, email, direct_url, ids)
-            .and_then(|(name, bytes)| {
-                store_pdf_bytes(self.db, self.fs, self.env, self.parent_key, name, &bytes)
-                    .map_err(Some)
-            })
-    }
-}
-
-// -----------------------------------------------------------------------------
-// Open-access PDF fallback for `POST /api/add/url`
-// -----------------------------------------------------------------------------
-
-/// Most PDF downloads one capture may try across the page's own link and the open-access sources.
-const MAX_PDF_ATTEMPTS: usize = 6;
-
-const NO_OPEN_ACCESS_PDF: &str = "No open-access PDF was found for this item";
-
-/// Scholarly identifiers the open-access sources can search by.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct OaIdentifiers {
-    doi: Option<String>,
-    pmid: Option<String>,
-    pmcid: Option<String>,
-    arxiv: Option<String>,
-}
-
-impl OaIdentifiers {
-    fn is_empty(&self) -> bool {
-        self.doi.is_none() && self.pmid.is_none() && self.pmcid.is_none() && self.arxiv.is_none()
-    }
-}
-
-fn leading_digits(s: &str) -> Option<String> {
-    let digits: String = s.chars().take_while(char::is_ascii_digit).collect();
-    (!digits.is_empty()).then_some(digits)
-}
-
-/// Value of the first `Label: value` line of an Extra field (label matched case-insensitively).
-fn extra_line_value<'a>(extra: &'a str, label: &str) -> Option<&'a str> {
-    extra.lines().find_map(|line| {
-        let line = line.trim();
-        let head = line.get(..label.len())?;
-        if !head.eq_ignore_ascii_case(label) {
-            return None;
-        }
-        let value = line[label.len()..].strip_prefix(':')?.trim();
-        (!value.is_empty()).then_some(value)
-    })
-}
-
-/// Read DOI, PMID, PMCID, and arXiv ID from a saved item (fields, Extra lines, and page URL).
-fn oa_identifiers(data: &Map<String, Value>) -> OaIdentifiers {
-    let field = |name: &str| data.get(name).and_then(Value::as_str).unwrap_or("");
-    let extra = field("extra");
-    let url = field("url");
-    let url_lower = url.to_ascii_lowercase();
-    let doi = item_doi(data);
-
-    let pmid = extra_line_value(extra, "PMID").and_then(leading_digits).or_else(|| {
-        url_lower
-            .split_once("pubmed.ncbi.nlm.nih.gov/")
-            .and_then(|(_, rest)| leading_digits(rest))
-    });
-    let pmcid = extra_line_value(extra, "PMCID")
-        .and_then(|v| {
-            let prefix = v.get(..3)?;
-            if !prefix.eq_ignore_ascii_case("pmc") {
-                return None;
-            }
-            leading_digits(&v[3..])
-        })
-        .or_else(|| {
-            url_lower
-                .split_once("/articles/pmc")
-                .and_then(|(_, rest)| leading_digits(rest))
-        })
-        .map(|digits| format!("PMC{digits}"));
-    let arxiv = find_arxiv_id(&format!("{}\n{extra}\n{url}", field("archiveID"))).or_else(|| {
-        doi.as_deref()
-            .and_then(|d| d.strip_prefix("10.48550/arxiv."))
-            .map(str::to_owned)
-    });
-    OaIdentifiers {
-        doi,
-        pmid,
-        pmcid,
-        arxiv,
-    }
-}
-
-fn arxiv_pdf_url(id: &str) -> String {
-    format!("https://arxiv.org/pdf/{id}.pdf")
-}
-
-fn pmc_render_url(pmcid: &str) -> String {
-    format!("https://europepmc.org/backend/ptpmcrender.fcgi?accid={pmcid}&blobtype=pdf")
-}
-
-/// Europe PMC full-text PDFs for a DOI or PMID: the PMC render link and open-access PDF links.
-fn europe_pmc_pdf_urls(
-    http: &dyn HttpBackend,
-    net: &NetOptions,
-    ids: &OaIdentifiers,
-) -> CoreResult<Vec<String>> {
-    let query = if let Some(doi) = &ids.doi {
-        format!("DOI:\"{doi}\"")
-    } else if let Some(pmid) = &ids.pmid {
-        format!("EXT_ID:{pmid} AND SRC:MED")
-    } else {
-        return Ok(Vec::new());
-    };
-    let url = format!(
-        "https://www.ebi.ac.uk/europepmc/webservices/rest/search?query={}&format=json&resultType=core&pageSize=1",
-        encode_uri_component(&query)
-    );
-    let Some(res) = get_json(http, &url, net)? else {
-        return Ok(Vec::new());
-    };
-    let Some(hit) = res
-        .get("resultList")
-        .and_then(|l| l.get("result"))
-        .and_then(Value::as_array)
-        .and_then(|a| a.first())
-    else {
-        return Ok(Vec::new());
-    };
-    let mut urls = Vec::new();
-    if let Some(pmcid) = hit
-        .get("pmcid")
-        .and_then(Value::as_str)
-        .filter(|p| !p.is_empty())
-    {
-        urls.push(pmc_render_url(pmcid));
-    }
-    let listed = hit
-        .get("fullTextUrlList")
-        .and_then(|l| l.get("fullTextUrl"))
-        .and_then(Value::as_array);
-    for entry in listed.into_iter().flatten() {
-        let text = |k: &str| entry.get(k).and_then(Value::as_str).unwrap_or("");
-        if text("documentStyle").eq_ignore_ascii_case("pdf")
-            && text("availabilityCode").eq_ignore_ascii_case("OA")
-            && !text("url").is_empty()
-        {
-            urls.push(text("url").to_owned());
-        }
-    }
-    Ok(urls)
-}
-
-/// Unpaywall's best open-access PDF location first, then the other open-access locations.
-fn unpaywall_pdf_urls(
-    http: &dyn HttpBackend,
-    net: &NetOptions,
-    doi: &str,
-    email: &str,
-) -> CoreResult<Vec<String>> {
-    let url = format!(
-        "https://api.unpaywall.org/v2/{}?email={}",
-        encode_uri_component(doi).replace("%2F", "/"),
-        encode_uri_component(email)
-    );
-    let Some(res) = get_json(http, &url, net)? else {
-        return Ok(Vec::new());
-    };
-    let others = res
-        .get("oa_locations")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten();
-    Ok(res
-        .get("best_oa_location")
-        .into_iter()
-        .chain(others)
-        .filter_map(|loc| loc.get("url_for_pdf").and_then(Value::as_str))
-        .filter(|u| !u.is_empty())
-        .map(str::to_owned)
-        .collect())
-}
-
-/// Crossref: a registered arXiv preprint of the work, then the publisher's PDF links.
-fn crossref_pdf_urls(
-    http: &dyn HttpBackend,
-    net: &NetOptions,
-    mailto: Option<&str>,
-    doi: &str,
-) -> CoreResult<Vec<String>> {
-    let Some(work) = crossref_work(http, doi, mailto, net)? else {
-        return Ok(Vec::new());
-    };
-    let mut urls = Vec::new();
-    let preprints = work
-        .get("relation")
-        .and_then(|r| r.get("has-preprint"))
-        .and_then(Value::as_array);
-    for rel in preprints.into_iter().flatten() {
-        let id = rel
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let is_doi = rel.get("id-type").and_then(Value::as_str) == Some("doi");
-        if is_doi && let Some(arxiv) = id.strip_prefix("10.48550/arxiv.") {
-            urls.push(arxiv_pdf_url(arxiv));
-        }
-    }
-    let links = work.get("link").and_then(Value::as_array);
-    for link in links.into_iter().flatten() {
-        let is_pdf = link
-            .get("content-type")
-            .and_then(Value::as_str)
-            .is_some_and(|c| c.eq_ignore_ascii_case("application/pdf"));
-        if is_pdf && let Some(url) = link.get("URL").and_then(Value::as_str) {
-            urls.push(url.to_owned());
-        }
-    }
-    Ok(urls)
-}
-
-#[derive(Clone, Copy)]
-enum OaLookup {
-    EuropePmc,
-    Unpaywall,
-    Crossref,
-}
-
-/// Download the page's own PDF link, else an open-access copy found by identifier, without
-/// touching SQLite.
-///
-/// Sources, in order: arXiv, the PMC render link, Europe PMC, Unpaywall (needs `email`), and
-/// Crossref. Every PDF must start with `%PDF-`. `Err` carries the page-link failure when there
-/// was one, else a notice that no open-access copy exists, else `None` when nothing was tried.
-fn fetch_pdf_bytes_with_ids(
-    http: &dyn HttpBackend,
-    net_opts: &NetOptions,
-    email: Option<&str>,
-    direct_url: Option<&str>,
-    ids: &OaIdentifiers,
-) -> Result<(String, Vec<u8>), Option<String>> {
-    let mut tried = HashSet::new();
-    let mut direct_error = None;
-    if let Some(url) = direct_url {
-        tried.insert(url.to_owned());
-        match download_pdf_bytes(http, net_opts, url) {
-            Ok(pdf) => return Ok(pdf),
-            Err(msg) => direct_error = Some(msg),
-        }
-    }
-    if ids.is_empty() {
-        return Err(direct_error);
-    }
-
-    // Best-effort sources fail fast: no retries or back-off sleeps.
-    let oa_net = NetOptions {
-        retries: 0,
-        ..net_opts.clone()
-    };
-    let mut try_urls = |urls: Vec<String>| -> Option<(String, Vec<u8>)> {
-        for url in urls {
-            if tried.len() >= MAX_PDF_ATTEMPTS {
-                return None;
-            }
-            if !tried.insert(url.clone()) {
-                continue;
-            }
-            if let Ok(pdf) = download_pdf_bytes(http, &oa_net, &url) {
-                return Some(pdf);
-            }
-        }
-        None
-    };
-    if let Some(id) = &ids.arxiv
-        && let Some(pdf) = try_urls(vec![arxiv_pdf_url(id)])
-    {
-        return Ok(pdf);
-    }
-    if let Some(pmcid) = &ids.pmcid
-        && let Some(pdf) = try_urls(vec![pmc_render_url(pmcid)])
-    {
-        return Ok(pdf);
-    }
-    for lookup in [OaLookup::EuropePmc, OaLookup::Unpaywall, OaLookup::Crossref] {
-        let found = match (lookup, ids.doi.as_deref(), email) {
-            (OaLookup::EuropePmc, _, _) => europe_pmc_pdf_urls(http, &oa_net, ids),
-            (OaLookup::Unpaywall, Some(doi), Some(email)) => {
-                unpaywall_pdf_urls(http, &oa_net, doi, email)
-            }
-            (OaLookup::Crossref, Some(doi), _) => crossref_pdf_urls(http, &oa_net, email, doi),
-            _ => Ok(Vec::new()),
-        };
-        match found {
-            Ok(urls) => {
-                if let Some(pdf) = try_urls(urls) {
-                    return Ok(pdf);
-                }
-            }
-            // No outbound network: the remaining sources cannot answer either.
-            Err(CoreError::Unsupported(_)) => break,
-            Err(_) => {}
-        }
-    }
-    Err(Some(direct_error.unwrap_or_else(|| NO_OPEN_ACCESS_PDF.to_owned())))
-}
-
-/// Find and download a PDF for `data` without touching SQLite, reusing the same source order
-/// as `POST /api/add/url` (direct URL, arXiv, PMC render, Europe PMC, Unpaywall, Crossref).
-pub fn fetch_pdf_bytes_for_item(
-    http: &dyn HttpBackend,
-    net_opts: &NetOptions,
-    email: Option<&str>,
-    direct_url: Option<&str>,
-    data: &Map<String, Value>,
-) -> Result<(String, Vec<u8>), String> {
-    let ids = oa_identifiers(data);
-    fetch_pdf_bytes_with_ids(http, net_opts, email, direct_url, &ids)
-        .map_err(|opt| opt.unwrap_or_else(|| NO_OPEN_ACCESS_PDF.to_owned()))
-}
-
-/// The item a requested PDF belongs to, with its identifiers: the new item, or the existing
+/// The item a requested PDF belongs to: the new item, or the existing
 /// duplicate when it has no stored PDF yet. `None` when there is nothing to attach to.
 fn pdf_attach_target(
     db: &dyn SqlBackend,
     fs: &dyn FsBackend,
     env: &AddFileEnv,
     r: &AddByUrlResult,
-) -> CoreResult<Option<(String, OaIdentifiers)>> {
+) -> CoreResult<Option<String>> {
     if let Some(item) = &r.item {
         let Some(key) = item.data.get("key").and_then(Value::as_str) else {
             return Ok(None);
         };
-        return Ok(Some((key.to_owned(), oa_identifiers(&item.data))));
+        return Ok(Some(key.to_owned()));
     }
     let Some(key) = r.existing_key.as_deref() else {
         return Ok(None);
@@ -1283,7 +934,7 @@ fn pdf_attach_target(
     if has_stored_pdf {
         return Ok(None);
     }
-    Ok(Some((key.to_owned(), oa_identifiers(&detail.data))))
+    Ok(Some(key.to_owned()))
 }
 
 pub fn handle_add_items_api(
@@ -1361,18 +1012,17 @@ pub fn handle_add_items_api(
                 }
                 let mut r = add_by_url(db, http, &parsed, mailto.as_deref(), net_opts)?;
                 if parsed.attach_pdf == Some(true)
-                    && let Some((parent_key, ids)) = pdf_attach_target(db, fs, env, &r)?
+                    && let Some(parent_key) = pdf_attach_target(db, fs, env, &r)?
                 {
-                    let attached = fetch_pdf_bytes_with_ids(
-                        http,
-                        net_opts,
-                        mailto.as_deref(),
-                        r.pdf_url.as_deref(),
-                        &ids,
-                    )
-                    .and_then(|(name, bytes)| {
-                        store_pdf_bytes(db, fs, env, &parent_key, name, &bytes).map_err(Some)
-                    });
+                    // Only the page's own PDF. The desktop app looks further by itself.
+                    let attached = match r.pdf_url.as_deref() {
+                        Some(url) => download_pdf_bytes(http, net_opts, url)
+                            .and_then(|(name, bytes)| {
+                                store_pdf_bytes(db, fs, env, &parent_key, name, &bytes)
+                            })
+                            .map_err(Some),
+                        None => Err(None),
+                    };
                     match attached {
                         Ok(att) => {
                             r.pdf_attached = Some(true);
@@ -2164,10 +1814,6 @@ mod tests {
         }
     }
 
-    fn json_body(v: Value) -> Vec<u8> {
-        v.to_string().into_bytes()
-    }
-
     fn test_env() -> AddFileEnv {
         AddFileEnv {
             own_storage_dir: Some("/mem/storage".into()),
@@ -2211,131 +1857,6 @@ mod tests {
     );
 
     #[test]
-    fn add_url_attach_pdf_falls_back_to_open_access_when_the_page_link_is_a_paywall() {
-        let db = RusqliteBackend::open_library(":memory:").unwrap();
-        let fs = MemFs::new();
-        let http = RouteHttp::new(vec![
-            (
-                "journal.example/files/paper.pdf",
-                200,
-                b"<html>Buy this article</html>".to_vec(),
-            ),
-            (
-                "europepmc/webservices/rest/search",
-                200,
-                json_body(json!({ "resultList": { "result": [{ "pmcid": "PMC7654321" }] } })),
-            ),
-            ("accid=PMC7654321&blobtype=pdf", 200, OA_PDF.to_vec()),
-        ]);
-        let (status, j) = post_add_url_via(
-            &db,
-            &fs,
-            &http,
-            json!({
-                "url": "https://journal.example/paper",
-                "html": OA_PAYWALL_PAGE,
-                "enrich": false,
-                "attachPdf": true
-            }),
-        );
-        assert_eq!(status, 201, "{j}");
-        assert_eq!(j["pdfAttached"], true);
-        assert!(j.get("pdfError").is_none(), "{j}");
-        let seen = http.seen();
-        assert_eq!(seen.len(), 3, "{seen:?}");
-        assert_eq!(seen[0], "https://journal.example/files/paper.pdf");
-        assert!(seen[1].contains("DOI%3A%2210.1000%2Foa.paywall%22"), "{}", seen[1]);
-        assert!(
-            seen[2].starts_with("https://europepmc.org/backend/ptpmcrender.fcgi?")
-                && seen[2].contains("accid=PMC7654321"),
-            "{}",
-            seen[2]
-        );
-        let parent = j["item"]["data"]["key"].as_str().unwrap();
-        let kids = child_keys(&db, parent);
-        assert_eq!(kids, vec![j["pdfAttachmentKey"].as_str().unwrap().to_owned()]);
-        assert_eq!(
-            fs.read_bytes(&format!("/mem/storage/{}/document.pdf", kids[0])).unwrap(),
-            OA_PDF
-        );
-    }
-
-    #[test]
-    fn add_url_attach_pdf_uses_the_arxiv_id_of_an_abstract_page_without_a_pdf_link() {
-        let db = RusqliteBackend::open_library(":memory:").unwrap();
-        let fs = MemFs::new();
-        let http = RouteHttp::new(vec![("arxiv.org/pdf/2301.00001.pdf", 200, OA_PDF.to_vec())]);
-        let (status, j) = post_add_url_via(
-            &db,
-            &fs,
-            &http,
-            json!({
-                "url": "https://journal.example/abstract",
-                "html": concat!(
-                    "<meta name=\"citation_title\" content=\"Abstract Only\">",
-                    "<meta name=\"citation_author\" content=\"Ada Lovelace\">",
-                    "<meta name=\"citation_doi\" content=\"10.1000/abstract.1\">",
-                    "<meta name=\"citation_arxiv_id\" content=\"2301.00001v2\">"
-                ),
-                "enrich": false,
-                "attachPdf": true
-            }),
-        );
-        assert_eq!(status, 201, "{j}");
-        assert!(j.get("pdfUrl").is_none(), "{j}");
-        assert_eq!(j["pdfAttached"], true);
-        assert_eq!(http.seen(), vec!["https://arxiv.org/pdf/2301.00001.pdf"]);
-        let parent = j["item"]["data"]["key"].as_str().unwrap();
-        let kids = child_keys(&db, parent);
-        assert_eq!(kids.len(), 1);
-        assert_eq!(
-            fs.read_bytes(&format!("/mem/storage/{}/2301.00001.pdf", kids[0])).unwrap(),
-            OA_PDF
-        );
-    }
-
-    #[test]
-    fn add_url_attach_pdf_resolves_a_pubmed_page_through_europe_pmc_open_access_links() {
-        let db = RusqliteBackend::open_library(":memory:").unwrap();
-        let fs = MemFs::new();
-        let listed = json!({ "resultList": { "result": [{
-            "pmcid": "PMC1234567",
-            "fullTextUrlList": { "fullTextUrl": [
-                { "documentStyle": "html", "availabilityCode": "OA", "url": "https://europepmc.org/articles/PMC1234567" },
-                { "documentStyle": "pdf", "availabilityCode": "S", "url": "https://publisher.example/subscription.pdf" },
-                { "documentStyle": "pdf", "availabilityCode": "OA", "url": "https://europepmc.org/articles/PMC1234567?pdf=render" }
-            ] }
-        }] } });
-        let http = RouteHttp::new(vec![
-            ("europepmc/webservices/rest/search", 200, json_body(listed)),
-            ("ptpmcrender.fcgi", 404, Vec::new()),
-            ("PMC1234567?pdf=render", 200, OA_PDF.to_vec()),
-        ]);
-        let (status, j) = post_add_url_via(
-            &db,
-            &fs,
-            &http,
-            json!({
-                "url": "https://pubmed.example/31452104",
-                "html": concat!(
-                    "<meta name=\"citation_title\" content=\"PubMed Only\">",
-                    "<meta name=\"citation_author\" content=\"Ada Lovelace\">",
-                    "<meta name=\"citation_pmid\" content=\"31452104\">"
-                ),
-                "enrich": false,
-                "attachPdf": true
-            }),
-        );
-        assert_eq!(status, 201, "{j}");
-        assert_eq!(j["pdfAttached"], true, "{j}");
-        let seen = http.seen();
-        assert_eq!(seen.len(), 3, "{seen:?}");
-        assert!(seen[0].contains("EXT_ID%3A31452104"), "{}", seen[0]);
-        assert!(seen[1].contains("ptpmcrender.fcgi"), "{}", seen[1]);
-        assert_eq!(seen[2], "https://europepmc.org/articles/PMC1234567?pdf=render");
-    }
-
-    #[test]
     fn add_url_attach_pdf_adds_the_pdf_to_an_existing_item_that_has_none() {
         let db = RusqliteBackend::open_library(":memory:").unwrap();
         let fs = MemFs::new();
@@ -2373,180 +1894,5 @@ mod tests {
         assert!(third.get("pdfAttached").is_none(), "{third}");
         assert_eq!(http.seen().len(), downloads);
         assert_eq!(child_keys(&db, &key).len(), 1);
-    }
-
-    fn oa_attach(
-        db: &RusqliteBackend,
-        http: &dyn HttpBackend,
-        fs: &MemFs,
-        email: Option<&str>,
-        direct_url: Option<&str>,
-        ids: &OaIdentifiers,
-    ) -> Result<ItemDetail, Option<String>> {
-        PdfAttempts::new(db, http, fs, &test_env(), "PARENT01").attach(
-            &test_net(),
-            email,
-            direct_url,
-            ids,
-        )
-    }
-
-    fn parent_item(db: &RusqliteBackend) {
-        create_item(
-            db,
-            json!({ "itemType": "journalArticle", "title": "Parent" })
-                .as_object()
-                .unwrap(),
-            None,
-            CreateItemOptions {
-                key: Some("PARENT01".into()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn open_access_fallback_tries_unpaywall_when_an_email_is_configured() {
-        let db = RusqliteBackend::open_library(":memory:").unwrap();
-        parent_item(&db);
-        let fs = MemFs::new();
-        let http = RouteHttp::new(vec![
-            (
-                "europepmc/webservices/rest/search",
-                200,
-                json_body(json!({ "resultList": { "result": [] } })),
-            ),
-            (
-                "api.unpaywall.org/v2/10.1000/up.1?email=me%40example.edu",
-                200,
-                json_body(json!({
-                    "best_oa_location": { "url_for_pdf": null },
-                    "oa_locations": [
-                        { "url_for_pdf": null },
-                        { "url_for_pdf": "https://repo.example.org/up/paper.pdf" }
-                    ]
-                })),
-            ),
-            ("repo.example.org/up/paper.pdf", 200, OA_PDF.to_vec()),
-        ]);
-        let ids = OaIdentifiers {
-            doi: Some("10.1000/up.1".into()),
-            ..Default::default()
-        };
-        let att = oa_attach(&db, &http, &fs, Some("me@example.edu"), None, &ids).unwrap();
-        assert_eq!(att.data["parentItem"], "PARENT01");
-        assert_eq!(att.data["contentType"], "application/pdf");
-        assert_eq!(http.seen().len(), 3, "{:?}", http.seen());
-
-        // Without an email Unpaywall is never asked.
-        let http = RouteHttp::new(Vec::new());
-        let failed = oa_attach(&db, &http, &fs, None, None, &ids);
-        assert_eq!(failed.unwrap_err().as_deref(), Some(NO_OPEN_ACCESS_PDF));
-        assert!(http.seen().iter().all(|u| !u.contains("unpaywall")), "{:?}", http.seen());
-    }
-
-    #[test]
-    fn open_access_fallback_uses_crossref_preprint_and_pdf_links() {
-        let db = RusqliteBackend::open_library(":memory:").unwrap();
-        parent_item(&db);
-        let fs = MemFs::new();
-        let http = RouteHttp::new(vec![
-            (
-                "api.crossref.org/works/10.1000/cr.1",
-                200,
-                json_body(json!({ "message": {
-                    "relation": { "has-preprint": [{ "id-type": "doi", "id": "10.48550/arXiv.2402.00007" }] },
-                    "link": [
-                        { "URL": "https://publisher.example/cr.xml", "content-type": "text/xml" },
-                        { "URL": "https://publisher.example/cr.pdf", "content-type": "application/pdf" }
-                    ]
-                } })),
-            ),
-            ("publisher.example/cr.pdf", 200, OA_PDF.to_vec()),
-        ]);
-        let ids = OaIdentifiers {
-            doi: Some("10.1000/cr.1".into()),
-            ..Default::default()
-        };
-        oa_attach(&db, &http, &fs, None, None, &ids).unwrap();
-        let seen = http.seen();
-        assert_eq!(seen.len(), 4, "{seen:?}");
-        assert!(seen[1].contains("api.crossref.org/works/10.1000/cr.1"), "{}", seen[1]);
-        assert_eq!(seen[2], "https://arxiv.org/pdf/2402.00007.pdf");
-        assert_eq!(seen[3], "https://publisher.example/cr.pdf");
-    }
-
-    #[test]
-    fn open_access_fallback_reports_what_failed() {
-        let db = RusqliteBackend::open_library(":memory:").unwrap();
-        parent_item(&db);
-        let fs = MemFs::new();
-        let doi = OaIdentifiers {
-            doi: Some("10.1000/none.1".into()),
-            ..Default::default()
-        };
-        let run = |http: &RouteHttp, direct: Option<&str>, ids: &OaIdentifiers| {
-            oa_attach(&db, http, &fs, None, direct, ids).unwrap_err()
-        };
-
-        // Nothing to try.
-        let http = RouteHttp::new(Vec::new());
-        assert_eq!(run(&http, None, &OaIdentifiers::default()), None);
-        assert!(http.seen().is_empty());
-
-        // Identifiers but no open-access copy anywhere.
-        assert_eq!(run(&http, None, &doi).as_deref(), Some(NO_OPEN_ACCESS_PDF));
-
-        // The page link's own failure wins over the generic notice.
-        let paywall = RouteHttp::new(vec![("journal.example/p.pdf", 200, b"<html></html>".to_vec())]);
-        let err = run(&paywall, Some("https://journal.example/p.pdf"), &doi).unwrap();
-        assert!(err.contains("did not return a PDF"), "{err}");
-
-        // A non-PDF body from an open-access source is never stored.
-        let html_copy = RouteHttp::new(vec![
-            ("api.crossref.org", 200, json_body(json!({ "message": { "link": [
-                { "URL": "https://publisher.example/x.pdf", "content-type": "application/pdf" }
-            ] } }))),
-            ("publisher.example/x.pdf", 200, b"<html>login</html>".to_vec()),
-        ]);
-        assert_eq!(run(&html_copy, None, &doi).as_deref(), Some(NO_OPEN_ACCESS_PDF));
-        assert!(child_keys(&db, "PARENT01").is_empty());
-    }
-
-    #[test]
-    fn open_access_identifiers_are_read_from_fields_extra_and_urls() {
-        let ids = |v: Value| oa_identifiers(v.as_object().unwrap());
-        assert_eq!(
-            ids(json!({
-                "DOI": "https://doi.org/10.1000/ABC",
-                "extra": "PMID: 31452104\nPMCID: pmc7654321\narXiv:2301.00001 [cs.CL]"
-            })),
-            OaIdentifiers {
-                doi: Some("10.1000/abc".into()),
-                pmid: Some("31452104".into()),
-                pmcid: Some("PMC7654321".into()),
-                arxiv: Some("2301.00001".into()),
-            }
-        );
-        assert_eq!(
-            ids(json!({ "url": "https://pubmed.ncbi.nlm.nih.gov/31452104/" })).pmid.as_deref(),
-            Some("31452104")
-        );
-        assert_eq!(
-            ids(json!({ "url": "https://www.ncbi.nlm.nih.gov/pmc/articles/PMC555/" }))
-                .pmcid
-                .as_deref(),
-            Some("PMC555")
-        );
-        assert_eq!(
-            ids(json!({ "url": "https://arxiv.org/abs/2301.00001v3" })).arxiv.as_deref(),
-            Some("2301.00001")
-        );
-        assert_eq!(
-            ids(json!({ "DOI": "10.48550/arXiv.2301.00001" })).arxiv.as_deref(),
-            Some("2301.00001")
-        );
-        assert!(ids(json!({ "title": "A web page", "url": "https://example.com/a" })).is_empty());
     }
 }

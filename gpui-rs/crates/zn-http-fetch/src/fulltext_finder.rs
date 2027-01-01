@@ -1,16 +1,10 @@
 //! Ordered open-access PDF lookup and landing-page scraping.
 
 use std::collections::BTreeMap;
-#[cfg(not(target_arch = "wasm32"))]
-use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-#[cfg(not(target_arch = "wasm32"))]
-use zn_base::error::{CoreError, CoreResult};
-#[cfg(not(target_arch = "wasm32"))]
-use zn_base::traits::HttpResponse;
 use zn_base::traits::{HttpBackend, HttpRequest};
 use zn_base::util::netguard::{ParsedUrl, is_private_host};
 use zn_connector::fulltext::scrape::{SniffKind, extract_pdf_candidates, sniff_pdf_or_html};
@@ -199,12 +193,28 @@ pub fn find_open_access_pdf_with(
     title: &str,
     url: Option<&str>,
 ) -> Result<FullTextMatch> {
-    Ok(resolve_open_access(http, &FullTextSettings::default(), PageLinks::All, doi, title, url, |_| true))
+    Ok(resolve_open_access(http, &FullTextSettings::default(), PageLinks::All, &Paper::new(doi, title, url), |_| true))
+}
+
+/// What a PDF is searched by.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Paper<'a> {
+    pub(crate) doi: Option<&'a str>,
+    pub(crate) title: &'a str,
+    pub(crate) url: Option<&'a str>,
+    /// Its page at arXiv, PubMed or a similar archive, which stands for its number there.
+    pub(crate) id_url: Option<&'a str>,
+}
+
+impl<'a> Paper<'a> {
+    fn new(doi: Option<&'a str>, title: &'a str, url: Option<&'a str>) -> Self {
+        Self { doi, title, url, id_url: url }
+    }
 }
 
 /// Which PDF links of a paper's web page are followed.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum PageLinks {
+pub(crate) enum PageLinks {
     /// Every likely link, best first. Some may lead to a supplement or to another paper.
     All,
     /// Only the PDF that the page names as its own, or the page itself when it is a PDF.
@@ -215,11 +225,10 @@ fn resolve_open_access(
     http: &dyn HttpBackend,
     settings: &FullTextSettings,
     links: PageLinks,
-    doi: Option<&str>,
-    title: &str,
-    url: Option<&str>,
+    paper: &Paper<'_>,
     mut accept: impl FnMut(&str) -> bool,
 ) -> FullTextMatch {
+    let Paper { doi, title, url, id_url } = *paper;
     let norm_doi = doi.and_then(normalize_doi);
     let doi_landing = norm_doi.as_deref()
         .map(|doi| format!("https://doi.org/{}", fulltext_sources::doi_path(doi)));
@@ -244,7 +253,7 @@ fn resolve_open_access(
                     PageLinks::All => Some(page),
                     PageLinks::OwnPdf => own_pdf(page),
                 }),
-            _ => fulltext_sources::query(source, http, settings, norm_doi.as_deref(), title, url),
+            _ => fulltext_sources::query(source, http, settings, norm_doi.as_deref(), title, id_url),
         };
         let Some(mut matched) = matched else { continue };
         if landing.is_none() {
@@ -302,39 +311,7 @@ pub fn download_open_access_pdf_with(
     title: &str,
     url: Option<&str>,
 ) -> (FullTextMatch, Option<Vec<u8>>) {
-    download(http, settings, PageLinks::All, doi, title, url)
-}
-
-/// Looks for the PDF of a DOI without a person watching, so only where it cannot be another
-/// paper's: nothing is searched by title, and a web page counts only for the PDF it names as its
-/// own. Starts no further request `limit` after the first.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn download_pdf_unattended(
-    http: &dyn HttpBackend,
-    settings: &FullTextSettings,
-    doi: &str,
-    url: Option<&str>,
-    limit: Duration,
-) -> (FullTextMatch, Option<Vec<u8>>) {
-    let http = Until { http, end: Instant::now() + limit };
-    download(&http, settings, PageLinks::OwnPdf, normalize_doi(doi).as_deref(), "", url)
-}
-
-/// Refuses requests after `end`.
-#[cfg(not(target_arch = "wasm32"))]
-struct Until<'a> {
-    http: &'a dyn HttpBackend,
-    end: Instant,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl HttpBackend for Until<'_> {
-    fn send(&self, request: HttpRequest) -> CoreResult<HttpResponse> {
-        if Instant::now() >= self.end {
-            return Err(CoreError::Io("the search for a PDF took too long".to_owned()));
-        }
-        self.http.send(request)
-    }
+    download(http, settings, PageLinks::All, &Paper::new(doi, title, url))
 }
 
 fn own_pdf(page: FullTextMatch) -> Option<FullTextMatch> {
@@ -346,16 +323,14 @@ fn own_pdf(page: FullTextMatch) -> Option<FullTextMatch> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn download(
+pub(crate) fn download(
     http: &dyn HttpBackend,
     settings: &FullTextSettings,
     links: PageLinks,
-    doi: Option<&str>,
-    title: &str,
-    url: Option<&str>,
+    paper: &Paper<'_>,
 ) -> (FullTextMatch, Option<Vec<u8>>) {
     let mut bytes = None;
-    let matched = resolve_open_access(http, settings, links, doi, title, url, |candidate| {
+    let matched = resolve_open_access(http, settings, links, paper, |candidate| {
         let response = http.send(HttpRequest {
             method: "GET".to_owned(),
             url: candidate.to_owned(),
@@ -1439,55 +1414,5 @@ mod tests {
             Some("https://journal.example.org/articles/sample-2026.pdf")
         );
         assert_eq!(matched.source, "citation_pdf_url");
-    }
-
-    /// Answers with the page or PDF at an address, and 404 elsewhere.
-    #[cfg(not(target_arch = "wasm32"))]
-    struct Site(&'static [(&'static str, &'static str)]);
-
-    #[cfg(not(target_arch = "wasm32"))]
-    impl HttpBackend for Site {
-        fn send(&self, request: HttpRequest) -> CoreResult<HttpResponse> {
-            assert!(!request.url.contains("search="), "searched by title: {}", request.url);
-            let body = self.0.iter().find(|(url, _)| *url == request.url).map(|(_, body)| *body);
-            Ok(HttpResponse {
-                status: if body.is_some() { 200 } else { 404 },
-                headers: BTreeMap::new(),
-                body: body.unwrap_or("").as_bytes().to_vec(),
-            })
-        }
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn unattended(site: &Site, limit: Duration) -> Option<Vec<u8>> {
-        let page = Some("https://journal.example/a");
-        download_pdf_unattended(site, &FullTextSettings::default(), "10.1234/a", page, limit).1
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn a_search_nobody_watches_takes_only_the_pdf_the_page_names_as_its_own() {
-        const MINUTE: Duration = Duration::from_secs(60);
-        let linked = Site(&[
-            ("https://journal.example/a", r#"<a href="/other.pdf">Download PDF</a>"#),
-            ("https://journal.example/other.pdf", "%PDF-other"),
-        ]);
-        let page = Some("https://journal.example/a");
-        let asked = download_open_access_pdf_with(
-            &linked, &FullTextSettings::default(), Some("10.1234/a"), "", page,
-        );
-        assert_eq!(asked.1.as_deref(), Some(b"%PDF-other".as_slice()));
-        assert_eq!(unattended(&linked, MINUTE), None);
-
-        let named = Site(&[
-            (
-                "https://journal.example/a",
-                r#"<meta name="citation_pdf_url" content="/a.pdf"><a href="/other.pdf">Download PDF</a>"#,
-            ),
-            ("https://journal.example/a.pdf", "%PDF-a"),
-            ("https://journal.example/other.pdf", "%PDF-other"),
-        ]);
-        assert_eq!(unattended(&named, MINUTE).as_deref(), Some(b"%PDF-a".as_slice()));
-        assert_eq!(unattended(&named, Duration::ZERO), None, "asked after the time limit");
     }
 }

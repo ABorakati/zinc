@@ -47,6 +47,8 @@ If a page needs an extra click before showing its PDF link, click **Try again** 
 
 ## Open-access sources
 
+Zinc uses these sources when you click **Find Full Text**, when you save a paper from the browser with the Zinc or the Zotero Connector and the page has no PDF that can be downloaded, and when an assistant adds papers with their PDFs. In the last two cases nobody watches, so Zinc does not search by title and takes from a web page only the PDF that the page names as its own.
+
 Configure open-access lookup order and optional API credentials under **Settings > Find Full Text > Open-Access Sources**:
 
 | Setting | Notes |

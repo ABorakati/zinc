@@ -264,13 +264,23 @@ fn article_id(url: Option<&ParsedUrl>, host: &str, prefix: &str) -> Option<Strin
     (!id.is_empty()).then(|| id.to_owned())
 }
 
-fn europe_pmc(http: &dyn HttpBackend, doi: Option<&str>, title: &str) -> Option<Vec<String>> {
-    let (field, value) = match doi {
-        Some(doi) => ("DOI", doi),
-        None if !title.trim().is_empty() => ("TITLE", title.trim()),
-        None => return None,
+fn europe_pmc(
+    http: &dyn HttpBackend,
+    doi: Option<&str>,
+    title: &str,
+    page: Option<&ParsedUrl>,
+) -> Option<Vec<String>> {
+    let pmid = article_id(page, "pubmed.ncbi.nlm.nih.gov", "/")
+        .filter(|id| id.bytes().all(|b| b.is_ascii_digit()));
+    let query = match (doi, &pmid) {
+        (Some(doi), _) => format!(r#"DOI:"{}""#, doi.replace('"', " ")),
+        (None, Some(pmid)) => format!("EXT_ID:{pmid} AND SRC:MED"),
+        (None, None) if !title.trim().is_empty() => {
+            format!(r#"TITLE:"{}""#, title.trim().replace('"', " "))
+        }
+        (None, None) => return None,
     };
-    let query = percent_encode(&format!(r#"{field}:"{}""#, value.replace('"', " ")));
+    let query = percent_encode(&query);
     let data = json(
         http,
         format!(
@@ -280,9 +290,10 @@ fn europe_pmc(http: &dyn HttpBackend, doi: Option<&str>, title: &str) -> Option<
     )?;
     let mut urls = Vec::new();
     for record in data.pointer("/resultList/result")?.as_array()? {
-        let matches = match doi {
-            Some(doi) => record["doi"].as_str().and_then(normalize_doi).as_deref() == Some(doi),
-            None => equal_titles(record["title"].as_str().unwrap_or(""), title),
+        let matches = match (doi, &pmid) {
+            (Some(doi), _) => record["doi"].as_str().and_then(normalize_doi).as_deref() == Some(doi),
+            (None, Some(pmid)) => record["pmid"].as_str() == Some(pmid),
+            (None, None) => equal_titles(record["title"].as_str().unwrap_or(""), title),
         };
         if !matches {
             continue;
@@ -300,7 +311,9 @@ fn europe_pmc(http: &dyn HttpBackend, doi: Option<&str>, title: &str) -> Option<
                 .flatten()
             }));
         }
-        if record["isOpenAccess"].as_str() == Some("Y")
+        // Author manuscripts are free to read there without an open licence.
+        let yes = |field: &str| record[field].as_str() == Some("Y");
+        if (yes("isOpenAccess") || yes("inEPMC") && yes("hasPDF"))
             && let Some(id) = record["pmcid"].as_str().and_then(pmcid)
         {
             urls.push(format!("https://europepmc.org/articles/{id}?pdf=render"));
@@ -527,7 +540,7 @@ pub(crate) fn query(
     use FullTextSource::*;
     let page = item_url.and_then(|url| ParsedUrl::parse(url).ok());
     let candidates = match source {
-        EuropePmc => europe_pmc(http, doi, title),
+        EuropePmc => europe_pmc(http, doi, title, page.as_ref()),
         BioRxiv => preprint(http, doi, page.as_ref()),
         PubMedCentral => pubmed_central(http, doi, page.as_ref()),
         Arxiv => arxiv(doi, page.as_ref()),

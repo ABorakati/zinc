@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 use zn_base::traits::HttpBackend;
 use zn_base::util::netguard::{ParsedUrl, is_private_host};
 use zn_connector::additems::api::{
-    AddFileEnv, AddFileRequest, add_file_with, fetch_pdf_bytes_for_item,
+    AddFileEnv, AddFileRequest, add_file_with, pdf_name_from_url,
 };
 use zn_connector::additems::identifiers::{IdKind, ParsedId, parse_identifiers};
 use zn_connector::additems::sources::{
@@ -20,7 +20,9 @@ use zn_connector::additems::sources::{
 };
 use zn_connector::references::sources::{NetOptions, mailto_for};
 use zn_db::files::storage::NativeFs;
+use zn_http_fetch::fulltext_sources::FullTextSettings;
 use zn_http_fetch::http_client::UreqHttpBackend;
+use zn_http_fetch::item_pdf::download_item_pdf;
 pub use zn_mcp::mcp::tools::AddChoice;
 use zn_mcp::mcp::tools::{AddLookupResult, ItemAdder, MAX_ADD_PDF_CONCURRENT, NOT_TRIED_MESSAGE};
 
@@ -28,6 +30,9 @@ use zn_mcp::mcp::tools::{AddLookupResult, ItemAdder, MAX_ADD_PDF_CONCURRENT, NOT
 pub const MAX_CONCURRENT_LOOKUPS: usize = 8;
 /// Largest batch sent in one PubMed `efetch` or arXiv `id_list` request.
 const MAX_BATCH_IDS: usize = 50;
+
+/// For the PDF of a single paper.
+const PDF_LIMIT: Duration = Duration::from_secs(45);
 
 const NCBI_HOST: &str = "eutils.ncbi.nlm.nih.gov";
 const ARXIV_HOST: &str = "export.arxiv.org";
@@ -306,6 +311,8 @@ pub trait PageResolver: Send + Sync {
 pub struct ServiceItemAdder {
     http: Arc<dyn HttpBackend + Send + Sync>,
     page_resolver: Option<Arc<dyn PageResolver>>,
+    /// Where to look for PDFs.
+    fulltext: FullTextSettings,
     offline: bool,
     mailto: Option<String>,
     db_path: Option<String>,
@@ -323,6 +330,7 @@ impl ServiceItemAdder {
         Self {
             http: Arc::new(UreqHttpBackend::public_web()),
             page_resolver: None,
+            fulltext: FullTextSettings::default(),
             offline,
             mailto,
             db_path,
@@ -342,6 +350,23 @@ impl ServiceItemAdder {
         self
     }
 
+    /// Look for PDFs in the sources chosen in Settings.
+    pub fn with_fulltext_settings(mut self, settings: FullTextSettings) -> Self {
+        self.fulltext = settings;
+        self
+    }
+
+    fn download_pdf(
+        &self,
+        item: &Map<String, Value>,
+        link: Option<&str>,
+        limit: Duration,
+    ) -> Result<(String, Vec<u8>), String> {
+        download_item_pdf(&*self.http, &self.fulltext, item, link, limit)
+            .map(|pdf| (pdf_name_from_url(&pdf.url), pdf.bytes))
+            .map_err(|error| error.unwrap_or_else(|| "No PDF was found for this item".to_owned()))
+    }
+
     /// Construct with a custom HTTP backend (used by offline unit tests).
     pub fn with_http(
         http: Arc<dyn HttpBackend + Send + Sync>,
@@ -351,6 +376,7 @@ impl ServiceItemAdder {
         Self {
             http,
             page_resolver: None,
+            fulltext: FullTextSettings::default(),
             offline,
             mailto: None,
             db_path,
@@ -613,13 +639,7 @@ impl ItemAdder for ServiceItemAdder {
         if self.offline {
             return Err("offline mode is enabled (ZN_OFFLINE=1); cannot download PDF".to_owned());
         }
-        fetch_pdf_bytes_for_item(
-            &*self.http,
-            &self.net_opts,
-            self.mailto.as_deref(),
-            pdf_url,
-            item,
-        )
+        self.download_pdf(item, pdf_url, PDF_LIMIT)
     }
 
     fn fetch_pdfs_batch(
@@ -653,16 +673,11 @@ impl ItemAdder for ServiceItemAdder {
             self.host_overrides.clone(),
             deadline,
             &|(item, pdf_url), dl| {
-                let Some(opts) = net_opts_until(&self.net_opts, dl) else {
+                let left = dl.saturating_duration_since(Instant::now());
+                if left.is_zero() {
                     return Err(NOT_TRIED_MESSAGE.to_owned());
-                };
-                fetch_pdf_bytes_for_item(
-                    &*self.http,
-                    &opts,
-                    self.mailto.as_deref(),
-                    pdf_url.as_deref(),
-                    &item,
-                )
+                }
+                self.download_pdf(&item, pdf_url.as_deref(), left)
             },
         );
         results
@@ -678,25 +693,36 @@ impl ItemAdder for ServiceItemAdder {
         name: &str,
         bytes: &[u8],
     ) -> Result<String, String> {
-        let env = AddFileEnv::native(self.db_path.as_deref());
-        let req = AddFileRequest {
-            mode: Some("imported_file".into()),
-            name: Some(name.to_owned()),
-            content_type: Some("application/pdf".into()),
-            parent_key: Some(parent_key.to_owned()),
-            ..Default::default()
-        };
-        add_file_with(db, &NativeFs, &req, Some(bytes), &env)
-            .map_err(|e| format!("Could not store the PDF: {e}"))
-            .and_then(|detail| {
-                detail
-                    .data
-                    .get("key")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .ok_or_else(|| "Could not store the PDF: missing attachment key".to_owned())
-            })
+        store_pdf(db, self.db_path.as_deref(), parent_key, name, bytes)
     }
+}
+
+/// Stores a downloaded PDF as a file of `parent_key` and returns the key of the attachment.
+pub(crate) fn store_pdf(
+    db: &dyn zn_base::traits::SqlBackend,
+    db_path: Option<&str>,
+    parent_key: &str,
+    name: &str,
+    bytes: &[u8],
+) -> Result<String, String> {
+    let env = AddFileEnv::native(db_path);
+    let req = AddFileRequest {
+        mode: Some("imported_file".into()),
+        name: Some(name.to_owned()),
+        content_type: Some("application/pdf".into()),
+        parent_key: Some(parent_key.to_owned()),
+        ..Default::default()
+    };
+    add_file_with(db, &NativeFs, &req, Some(bytes), &env)
+        .map_err(|e| format!("Could not store the PDF: {e}"))
+        .and_then(|detail| {
+            detail
+                .data
+                .get("key")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| "Could not store the PDF: missing attachment key".to_owned())
+        })
 }
 
 #[cfg(test)]

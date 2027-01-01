@@ -103,6 +103,15 @@ impl Response {
         }
     }
 
+    pub fn body(&self) -> &[u8] {
+        &self.body
+    }
+
+    pub fn with_body(mut self, body: impl Into<Vec<u8>>) -> Self {
+        self.body = body.into();
+        self
+    }
+
     /// Leaves out a header that is not valid, such as one with a line break, and those that say
     /// how the answer is sent, which this server decides.
     pub fn with_header(mut self, name: &str, value: &str) -> Self {

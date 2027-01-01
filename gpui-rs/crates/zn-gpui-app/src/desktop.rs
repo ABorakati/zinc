@@ -3147,7 +3147,10 @@ pub fn run(first_picture_drawn: Option<extern "C" fn()>) {
             // stdout carries the protocol, so nothing else may print there.
             let formatter = crate::mcp_cite::CiteBibliographyFormatter::new();
             let adder = zn_services::mcp_add::ServiceItemAdder::public_web(Some(path.clone()))
-                .with_page_resolver(Some(mcp_page_resolver()));
+                .with_page_resolver(Some(mcp_page_resolver()))
+                .with_fulltext_settings(
+                    zn_ui_state::backend::saved_fulltext_settings().unwrap_or_default(),
+                );
             let ref_updates = zn_services::mcp_ref_updates::ServiceReferenceUpdater::public_web_stdio(
                 Some(path.clone()),
                 platform::app_data_dir().join(zn_services::mcp_ref_updates::PROPOSALS_FILENAME),

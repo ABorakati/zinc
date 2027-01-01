@@ -2505,12 +2505,13 @@ impl Front {
     }
 
     /// Hands the request to its lane and waits, or answers `503` when the lane is full.
-    fn enqueue(&self, api: ApiRequest, raw_query: Option<String>) -> Response {
+    fn enqueue(&self, mut api: ApiRequest, raw_query: Option<String>) -> Response {
         // `add_items` runs phase 1 network lookups (and phase 3 PDF downloads) off the writer
         // lane so a slow lookup never stalls browser saves, Word calls, or app writes.
         if let Some(mcp_add_call) = parse_mcp_add_items_call(&api) {
             let adder = crate::mcp_add::ServiceItemAdder::public_web(self.shared.db_path.clone())
-                .with_page_resolver(self.shared.ui_selection.page_resolver());
+                .with_page_resolver(self.shared.ui_selection.page_resolver())
+                .with_fulltext_settings(self.shared.ui_selection.fulltext_settings());
             return serve_mcp_add(&self.shared, &api, mcp_add_call, &adder);
         }
         // `find_reference_updates` also runs network lookups off the writer lane with no DB lock held.
@@ -2540,6 +2541,15 @@ impl Front {
             let res = pdf_resolver::serve(&self.shared, &api, &pdf_resolver::find_on_the_web);
             return http_response(&api, res);
         }
+        // The Zinc Connector saves the paper in the lane and its PDF from here.
+        if pdf_resolver::take_attach_pdf(&mut api) {
+            let saved = self.run_in_lane(api, raw_query);
+            return pdf_resolver::attach_to_saved(&self.shared, saved, &pdf_resolver::find_on_the_web);
+        }
+        self.run_in_lane(api, raw_query)
+    }
+
+    fn run_in_lane(&self, api: ApiRequest, raw_query: Option<String>) -> Response {
         let lane = classify_lane(&api.method, &api.path);
         let queue = match lane {
             Lane::Write => &self.queues.write,
@@ -3671,7 +3681,8 @@ fn route_request(
             default_style,
         );
         let adder = crate::mcp_add::ServiceItemAdder::public_web(db_path.map(str::to_owned))
-            .with_page_resolver(ui_selection.page_resolver());
+            .with_page_resolver(ui_selection.page_resolver())
+            .with_fulltext_settings(ui_selection.fulltext_settings());
         let base_dir_resolver = || crate::mcp_effective_base_dir(db_path, None);
         let forbidden_dirs = || crate::mcp_forbidden_output_dirs(db_path, None);
         let adapter = ui_selection

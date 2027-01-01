@@ -1,29 +1,29 @@
-//! `POST /connector/saveAttachmentFromResolver`: the Zotero Connector asks for an open-access PDF
-//! when the page it saved had none, or when the browser could not download it.
+//! The PDF of a paper that a browser extension saved. The search asks several websites, so it runs
+//! on the connection's own thread and takes the writer only to store what was found.
+//!
+//! - `POST /connector/saveAttachmentFromResolver`: the Zotero Connector asks when the page had no
+//!   PDF, or when the browser could not download it.
+//! - `POST /api/add/url` with `attachPdf`: the Zinc Connector asks with every save.
 
 use std::sync::Condvar;
 use std::time::Duration;
 
 use super::*;
+use zn_connector::additems::api::pdf_name_from_url;
 use zn_connector::connector::attachments::{StoreOpts, store_web_attachment_with};
 use zn_connector::references::ids::item_doi;
-use zn_http_fetch::fulltext_finder::download_pdf_unattended;
-use zn_http_fetch::fulltext_sources::PublicFullTextHttp;
+use zn_http_fetch::item_pdf::{ItemPdf, download_item_pdf};
 
 pub(super) const PATH: &str = "/connector/saveAttachmentFromResolver";
 
-pub(super) struct FoundPdf {
-    url: String,
-    bytes: Vec<u8>,
-}
-
-/// Looks for the PDF of a DOI and page address.
-type Find<'a> = dyn Fn(&FullTextSettings, &str, Option<&str>) -> Option<FoundPdf> + 'a;
+/// Looks for the PDF of an item, first at the link its page offered.
+type Find<'a> = dyn Fn(&FullTextSettings, &Map<String, Value>, Option<&str>) -> Result<ItemPdf, Option<String>>
+    + 'a;
 
 /// Searches at the same time. Saving a page of results asks for every paper at once; the others
 /// wait on their own connections.
 const MAX_SEARCHES: usize = 3;
-/// After this, a search starts no further request.
+/// A search gives up after this.
 const SEARCH_LIMIT: Duration = Duration::from_secs(30);
 
 static SEARCHES: Mutex<usize> = Mutex::new(0);
@@ -51,31 +51,87 @@ impl Drop for SearchSlot {
 
 pub(super) fn find_on_the_web(
     settings: &FullTextSettings,
-    doi: &str,
-    url: Option<&str>,
-) -> Option<FoundPdf> {
+    item: &Map<String, Value>,
+    link: Option<&str>,
+) -> Result<ItemPdf, Option<String>> {
     if is_offline_env() {
-        return None;
+        return Err(None);
     }
-    let (found, bytes) = 
-        download_pdf_unattended(&PublicFullTextHttp::new(), settings, doi, url, SEARCH_LIMIT);
-    Some(FoundPdf {
-        url: found.pdf_url?,
-        bytes: bytes?,
-    })
+    // The server's own tests serve their fixtures from this computer.
+    let http = if cfg!(test) { UreqHttpBackend::web() } else { UreqHttpBackend::public_web() };
+    download_item_pdf(&http, settings, item, link, SEARCH_LIMIT)
+}
+
+/// Takes `attachPdf` out of a save by the Zinc Connector, and says whether it was asked for.
+pub(super) fn take_attach_pdf(req: &mut ApiRequest) -> bool {
+    if req.method != "POST" || req.path.trim_end_matches('/') != "/api/add/url" {
+        return false;
+    }
+    let Some(body) = req.body.as_deref() else { return false };
+    let Ok(Value::Object(mut body)) = serde_json::from_slice::<Value>(body) else { return false };
+    if body.get("attachPdf") != Some(&Value::Bool(true)) {
+        return false;
+    }
+    body.remove("attachPdf");
+    req.body = Some(Value::Object(body).to_string().into_bytes());
+    true
+}
+
+/// Adds the PDF to the paper that `POST /api/add/url` has `saved`, or that was there before and
+/// has none, and completes the answer with what came of it.
+pub(super) fn attach_to_saved(shared: &ServerShared, saved: Response, find: &Find<'_>) -> Response {
+    if !(200..300).contains(&saved.status) {
+        return saved;
+    }
+    let Ok(Value::Object(mut answer)) = serde_json::from_slice::<Value>(saved.body()) else {
+        return saved;
+    };
+    let key = answer
+        .get("item")
+        .and_then(|item| item["data"]["key"].as_str())
+        .or_else(|| answer.get("existingKey")?.as_str());
+    let Some((key, item)) = key.and_then(|key| Some((key.to_owned(), item_without_pdf(shared, key)?)))
+    else {
+        return saved;
+    };
+    let found = {
+        let _slot = SearchSlot::wait();
+        let link = answer.get("pdfUrl").and_then(Value::as_str);
+        find(&shared.ui_selection.fulltext_settings(), &item, link)
+    };
+    let stored = found.and_then(|pdf| {
+        let db = lock_ignoring_poison(&shared.writer);
+        let _self_write = shared.ui_selection.begin_self_write();
+        if !takes_pdf(&*db, &key) {
+            return Err(None);
+        }
+        let name = pdf_name_from_url(&pdf.url);
+        let attachment =
+            crate::mcp_add::store_pdf(&*db, shared.db_path.as_deref(), &key, &name, &pdf.bytes)
+                .map_err(Some)?;
+        shared.ui_selection.bump_rev();
+        if let Ok(mut queue) = shared.events.lock() {
+            queue.push(ConnectorEvent::SavedItemsUpdated);
+            queue.push(ConnectorEvent::PdfThumbPrewarm { att_keys: vec![attachment.clone()] });
+        }
+        Ok(attachment)
+    });
+    answer.insert("pdfAttached".to_owned(), stored.is_ok().into());
+    match stored {
+        Ok(attachment) => answer.insert("pdfAttachmentKey".to_owned(), attachment.into()),
+        Err(Some(error)) => answer.insert("pdfError".to_owned(), error.into()),
+        Err(None) => None,
+    };
+    saved.with_body(Value::Object(answer).to_string())
 }
 
 /// Searches without a database lock, and takes the writer only to store what was found.
 pub(super) fn serve(shared: &ServerShared, req: &ApiRequest, find: &Find<'_>) -> ApiResponse {
     let found = saved_item(shared, req).and_then(|item| {
         // Without a DOI the PDF could be another paper's. `hasAttachmentResolvers` says so too.
-        let doi = item_doi(&item)?;
+        item_doi(&item)?;
         let _slot = SearchSlot::wait();
-        find(
-            &shared.ui_selection.fulltext_settings(),
-            &doi,
-            item.get("url").and_then(Value::as_str),
-        )
+        find(&shared.ui_selection.fulltext_settings(), &item, None).ok()
     });
     let store = |db: &dyn SqlBackend, parent_key: &str| -> CoreResult<Option<String>> {
         let Some(pdf) = found.as_ref().filter(|_| takes_pdf(db, parent_key)) else {
@@ -144,11 +200,15 @@ fn saved_item(shared: &ServerShared, req: &ApiRequest) -> Option<Map<String, Val
     let key = lock_ignoring_poison(&session)
         .get_item(body.get("itemID")?.as_str()?)?
         .to_owned();
+    item_without_pdf(shared, &key)
+}
+
+fn item_without_pdf(shared: &ServerShared, key: &str) -> Option<Map<String, Value>> {
     let db = lock_ignoring_poison(shared.selection_reader.as_ref().unwrap_or(&shared.writer));
-    if !takes_pdf(&*db, &key) {
+    if !takes_pdf(&*db, key) {
         return None;
     }
-    get_item_detail(&*db, &key).ok()?.map(|item| item.data)
+    get_item_detail(&*db, key).ok()?.map(|item| item.data)
 }
 
 /// Whether the item is still in the library and has no PDF. Asked again after the search, which
@@ -248,8 +308,8 @@ mod tests {
         serve(shared, &post(PATH, json!({ "sessionID": session, "itemID": "c1" })), find)
     }
 
-    fn found() -> Option<FoundPdf> {
-        Some(FoundPdf {
+    fn found() -> Result<ItemPdf, Option<String>> {
+        Ok(ItemPdf {
             url: "https://repository.example/plateaus.pdf".to_owned(),
             bytes: PDF.to_vec(),
         })
@@ -286,11 +346,11 @@ mod tests {
             ..FullTextSettings::default()
         });
         let key = save_paper(&shared, "s1");
-        let res = resolve(&shared, "s1", &|settings, doi, url| {
+        let res = resolve(&shared, "s1", &|settings, item, link| {
             assert!(shared.writer.try_lock().is_ok(), "the search keeps the library locked");
             assert_eq!(settings.unpaywall_email, "me@example.org");
-            assert_eq!(doi, "10.1234/plateaus");
-            assert_eq!(url, Some("https://example.org/a"));
+            assert_eq!(item["DOI"], "10.1234/plateaus");
+            assert_eq!(link, None);
             found()
         });
         assert_eq!((res.status, res.body.as_slice()), (201, b"Full Text PDF".as_slice()));
@@ -313,7 +373,7 @@ mod tests {
         let dir = TempDir::new("none");
         let shared = shared(&dir.0);
         let key = save_paper(&shared, "s1");
-        assert_eq!(resolve(&shared, "s1", &|_, _, _| None).status, 500);
+        assert_eq!(resolve(&shared, "s1", &|_, _, _| Err(None)).status, 500);
         assert_eq!(resolve(&shared, "unknown", &|_, _, _| found()).status, 400);
         // Removed while the search was running.
         let res = resolve(&shared, "s1", &|_, _, _| {
@@ -372,5 +432,50 @@ mod tests {
         });
         assert_eq!(most.load(Ordering::SeqCst), MAX_SEARCHES);
         assert!(keys.iter().all(|key| pdf_paths(&shared, key).len() == 1));
+    }
+
+    fn zinc_save(shared: &ServerShared, page: &str) -> Response {
+        let mut req = post(
+            "/api/add/url",
+            json!({ "url": page, "html": "<meta name=\"citation_title\" content=\"Plateaus\">\
+                <meta name=\"citation_doi\" content=\"10.1234/plateaus\">\
+                <meta name=\"citation_pdf_url\" content=\"/own.pdf\">",
+                "enrich": false, "attachPdf": true }),
+        );
+        assert!(take_attach_pdf(&mut req));
+        assert!(!take_attach_pdf(&mut req), "the lane would look for the PDF as well");
+        let job = Job { lane: Lane::Write, api: req, raw_query: None, answer: mpsc::sync_channel(1).0 };
+        dispatch_on_writer(shared, &UreqHttpBackend::web(), &job)
+    }
+
+    #[test]
+    fn a_zinc_connector_save_gets_its_pdf_while_the_library_stays_free() {
+        let dir = TempDir::new("zinc");
+        let shared = shared(&dir.0);
+        let answer = |res: Response| serde_json::from_slice::<Value>(res.body()).unwrap();
+
+        // Nothing found: the paper is saved and the reason is told.
+        let saved = zinc_save(&shared, "https://example.org/a");
+        let first = answer(attach_to_saved(&shared, saved, &|_, _, _| Err(Some("404".to_owned()))));
+        let key = first["item"]["data"]["key"].as_str().unwrap().to_owned();
+        assert_eq!((&first["pdfAttached"], &first["pdfError"]), (&json!(false), &json!("404")));
+
+        // Saved again: the same paper gets its PDF.
+        let saved = zinc_save(&shared, "https://example.org/a");
+        let second = answer(attach_to_saved(&shared, saved, &|_, item, link| {
+            assert!(shared.writer.try_lock().is_ok(), "the search keeps the library locked");
+            assert_eq!(item["DOI"], "10.1234/plateaus");
+            assert_eq!(link, Some("https://example.org/own.pdf"));
+            found()
+        }));
+        assert_eq!(second["existingKey"], key.as_str());
+        assert_eq!(second["pdfAttached"], true, "{second}");
+        assert!(second["pdfAttachmentKey"].is_string());
+        assert_eq!(pdf_paths(&shared, &key).len(), 1);
+
+        // It has one now: nothing is searched.
+        let saved = zinc_save(&shared, "https://example.org/a");
+        attach_to_saved(&shared, saved, &|_, _, _| panic!("searched again"));
+        assert_eq!(pdf_paths(&shared, &key).len(), 1);
     }
 }

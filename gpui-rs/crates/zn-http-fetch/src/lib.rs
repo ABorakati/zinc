@@ -5,6 +5,8 @@ pub mod favicon_cache;
 pub mod fulltext_finder;
 pub mod fulltext_sources;
 pub mod http_client;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod item_pdf;
 pub mod proxies;
 
 pub use fulltext_finder::{
