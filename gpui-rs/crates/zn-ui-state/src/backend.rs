@@ -5459,7 +5459,8 @@ impl AppState {
             && (self.library_read_only
                 || action
                     .item_keys()
-                    .any(|key| self.is_library_readonly(self.owning_library(key))));
+                    .any(|key| self.is_library_readonly(self.owning_library(key)))
+                || action.collection_libraries(&*self.db).into_iter().any(|library| self.is_library_readonly(library)));
         if refused {
             let message = self.read_only_message();
             self.toast(message, None, ToastKind::Error, cx);
@@ -5510,6 +5511,7 @@ impl AppState {
         #[cfg(not(target_arch = "wasm32"))]
         if let crate::undo::UndoAction::FileRename { db_file, .. } = &entry.action {
             self.undo_running = true;
+            let recorded = self.undo_stack.recorded();
             let (db_file, action) = (db_file.clone(), entry.action.clone());
             let db_guard = self.services.begin_db_self_write();
             let job = cx.background_executor().spawn(async move {
@@ -5521,20 +5523,23 @@ impl AppState {
                 let result = job.await;
                 let _ = this.update(cx, |state, cx| {
                     state.undo_running = false;
-                    state.finish_undo(entry, is_redo, result, cx)
+                    let newer = state.undo_stack.recorded() - recorded;
+                    state.finish_undo(entry, is_redo, newer, result, cx)
                 });
             })
             .detach();
             return true;
         }
         let result = crate::undo::apply_undo_action(&*self.db, &entry.action, is_redo);
-        self.finish_undo(entry, is_redo, result, cx)
+        self.finish_undo(entry, is_redo, 0, result, cx)
     }
 
+    /// `newer`: how many changes the user made since the undo or redo started.
     fn finish_undo(
         &mut self,
         entry: crate::undo::UndoEntry,
         is_redo: bool,
+        newer: usize,
         result: Result<Vec<String>, String>,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -5552,8 +5557,9 @@ impl AppState {
                 }
                 self.refresh_after_undo(&entry.action);
                 if is_redo {
-                    self.undo_stack.restore_undo(entry);
-                } else {
+                    self.undo_stack.restore_undo_below(entry, newer);
+                } else if newer == 0 {
+                    // A newer change ends what can be redone, as always.
                     self.undo_stack.push_redo(entry);
                 }
                 if !touched.is_empty() {
@@ -5565,7 +5571,9 @@ impl AppState {
                 true
             }
             Err(err) if is_redo => {
-                self.undo_stack.push_redo(entry);
+                if newer == 0 {
+                    self.undo_stack.push_redo(entry);
+                }
                 self.toast(zn_i18n::t(zn_i18n::MsgId::ToastRedoErr).to_string(), Some(err), ToastKind::Error, cx);
                 false
             }

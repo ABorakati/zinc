@@ -22,7 +22,7 @@ use zn_db::db::items::{
     CreateItemOptions, ListOptions, create_item, find_existing_by_identifiers,
     get_item_detail_with, list_items, patch_item,
 };
-use zn_db::db::keys::in_tx;
+use zn_db::db::keys::{NoTxDb, in_tx};
 use zn_db::db::libraries::{
     USER_LIBRARY, assert_writable, library_of_collection, list_libraries, resolve_library,
 };
@@ -34,7 +34,7 @@ use crate::mcp::plugin_tools::{
 };
 use zn_search::search::fts::{SearchOpts, index_item, index_items, search_items};
 use zn_search::search::query::strip_html;
-use zn_base::traits::{FsBackend, SqlBackend, SqlRow, SqlValue};
+use zn_base::traits::{FsBackend, SqlBackend, SqlValue};
 
 pub const MAX_LIMIT: i64 = 100;
 pub const DEFAULT_LIMIT: i64 = 20;
@@ -2124,35 +2124,6 @@ fn build_collection_tree(
     })
 }
 
-/// Delegates every `SqlBackend` call except transaction boundaries, which are owned by the
-/// outer `in_tx` call in [`save_add_items`] so existing `create_item` / `add_items_to_collection`
-/// helpers run inside one transaction without modifying `zn-db`.
-struct NoTxDb<'a>(&'a dyn SqlBackend);
-
-impl SqlBackend for NoTxDb<'_> {
-    fn query_rows(&self, sql: &str, params: &[SqlValue]) -> CoreResult<Vec<SqlRow>> {
-        self.0.query_rows(sql, params)
-    }
-    fn execute(&self, sql: &str, params: &[SqlValue]) -> CoreResult<usize> {
-        self.0.execute(sql, params)
-    }
-    fn execute_batch(&self, sql: &str) -> CoreResult<()> {
-        self.0.execute_batch(sql)
-    }
-    fn last_insert_rowid(&self) -> CoreResult<i64> {
-        self.0.last_insert_rowid()
-    }
-    fn begin_transaction(&self) -> CoreResult<()> {
-        Ok(())
-    }
-    fn commit(&self) -> CoreResult<()> {
-        Ok(())
-    }
-    fn rollback(&self) -> CoreResult<()> {
-        Ok(())
-    }
-}
-
 /// Parse and validate `add_items` arguments before touching the database or network.
 pub fn parse_add_items_args(obj: &Map<String, Value>) -> CoreResult<AddItemsParsed> {
     let identifiers = match obj.get("identifiers") {
@@ -3364,7 +3335,7 @@ mod tests {
     use zn_db::db::libraries::{GroupInfo, upsert_group_library};
     use zn_db::db::rusqlite_backend::RusqliteBackend;
     use zn_search::search::fts::rebuild_search_index;
-    use zn_base::traits::FsBackend;
+    use zn_base::traits::{FsBackend, SqlRow};
     use std::collections::BTreeMap;
 
     mod parity;

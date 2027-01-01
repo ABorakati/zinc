@@ -12,7 +12,8 @@ use zn_db::db::collections::{
     remove_items_from_collection, update_collection,
 };
 use zn_db::db::items::{apply_related_pairs, patch_item_in_tx, set_items_deleted};
-use zn_db::db::keys::{in_tx, resolve_now_iso};
+use zn_db::db::keys::{NoTxDb, in_tx, resolve_now_iso};
+use zn_db::db::libraries::{library_of_collection, library_of_item};
 use zn_db::db::tags::{add_tag_to_items, remove_tag_from_items};
 use zn_search::searches::store::{
     create_saved_search, delete_saved_search, get_saved_search, update_saved_search,
@@ -148,6 +149,18 @@ impl UndoAction {
                 _ => Vec::new(),
             }))
     }
+
+    /// The libraries of the collections this action writes to.
+    pub(crate) fn collection_libraries(&self, db: &dyn SqlBackend) -> Vec<i64> {
+        match self {
+            Self::DeleteCollection { collections } => collections.iter().map(|c| c.library_id).collect(),
+            Self::CollectionEdit { key, .. } | Self::CollectionMembership { collection_key: key, .. } => {
+                library_of_collection(db, key).ok().flatten().into_iter().collect()
+            }
+            Self::Group(actions) => actions.iter().flat_map(|action| action.collection_libraries(db)).collect(),
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// A labeled reversible action in the global undo/redo stack.
@@ -163,6 +176,8 @@ pub struct UndoStack {
     undo_entries: Vec<UndoEntry>,
     redo_entries: Vec<UndoEntry>,
     max_entries: usize,
+    /// How many changes were recorded, to see whether there are new ones since an undo started.
+    recorded: usize,
 }
 
 impl Default for UndoStack {
@@ -181,6 +196,7 @@ impl UndoStack {
             undo_entries: Vec::new(),
             redo_entries: Vec::new(),
             max_entries: max_entries.max(1),
+            recorded: 0,
         }
     }
 
@@ -188,6 +204,7 @@ impl UndoStack {
     /// The same change that cannot be undone, several times in a row, stays one entry.
     pub fn push(&mut self, label: impl Into<String>, action: UndoAction) {
         self.redo_entries.clear();
+        self.recorded += 1;
         let label = label.into();
         if let (UndoAction::CannotUndo { item_keys: new }, Some(last)) = (&action, self.undo_entries.last_mut())
             && let UndoAction::CannotUndo { item_keys } = &mut last.action
@@ -251,6 +268,19 @@ impl UndoStack {
         self.undo_entries.push(entry);
     }
 
+    pub(crate) fn recorded(&self) -> usize {
+        self.recorded
+    }
+
+    /// Put an entry back below the `newer` changes that the user made while it was redone in the background.
+    pub(crate) fn restore_undo_below(&mut self, entry: UndoEntry, newer: usize) {
+        let at = self.undo_entries.len().saturating_sub(newer);
+        self.undo_entries.insert(at, entry);
+        if self.undo_entries.len() > self.max_entries {
+            self.undo_entries.remove(0);
+        }
+    }
+
     pub(crate) fn push_redo(&mut self, entry: UndoEntry) {
         if self.redo_entries.len() >= self.max_entries {
             let overflow = self.redo_entries.len() + 1 - self.max_entries;
@@ -273,6 +303,21 @@ pub fn apply_undo_action(
     action: &UndoAction,
     is_redo: bool,
 ) -> Result<Vec<String>, String> {
+    if !matches!(action, UndoAction::Group(_) | UndoAction::DeleteCollection { .. }) {
+        return apply_step(db, action, is_redo);
+    }
+    // These take several steps: all of them or none.
+    db.begin_transaction().map_err(|e| e.to_string())?;
+    match apply_step(&NoTxDb(db), action, is_redo) {
+        Ok(touched) => db.commit().map(|()| touched).map_err(|e| e.to_string()),
+        Err(err) => {
+            let _ = db.rollback();
+            Err(err)
+        }
+    }
+}
+
+fn apply_step(db: &dyn SqlBackend, action: &UndoAction, is_redo: bool) -> Result<Vec<String>, String> {
     let mut touched = Vec::new();
     match action {
         UndoAction::ItemFieldEdits { changes } => {
@@ -397,9 +442,15 @@ pub fn apply_undo_action(
                         },
                     )
                     .map_err(|e| e.to_string())?;
-                    if !col.item_keys.is_empty() {
-                        add_items_to_collection(db, &col.key, &col.item_keys)
-                            .map_err(|e| e.to_string())?;
+                    // An item that was erased since then cannot come back, but the collection and the others can.
+                    let mut left = Vec::with_capacity(col.item_keys.len());
+                    for key in &col.item_keys {
+                        if library_of_item(db, key).map_err(|e| e.to_string())? == Some(col.library_id) {
+                            left.push(key.clone());
+                        }
+                    }
+                    if !left.is_empty() {
+                        add_items_to_collection(db, &col.key, &left).map_err(|e| e.to_string())?;
                     }
                 }
             }
@@ -452,7 +503,7 @@ pub fn apply_undo_action(
                 steps.reverse();
             }
             for step in steps {
-                touched.extend(apply_undo_action(db, step, is_redo)?);
+                touched.extend(apply_step(db, step, is_redo)?);
             }
         }
         UndoAction::CannotUndo { .. } => {}
@@ -485,6 +536,66 @@ mod tests {
             .and_then(Value::as_str)
             .unwrap()
             .to_owned()
+    }
+
+    /// A collection with two papers that was deleted together with them.
+    fn deleted_with_its_papers(db: &dyn SqlBackend) -> (UndoAction, String, String, String) {
+        let (ka, kb) = (make_article(db, "First"), make_article(db, "Second"));
+        let coll = create_collection(db, "Reading", None, Some(USER_LIBRARY), CreateCollectionOptions::default()).unwrap().key;
+        add_items_to_collection(db, &coll, &[ka.clone(), kb.clone()]).unwrap();
+        let action = UndoAction::Group(vec![
+            UndoAction::TrashToggle { item_keys: vec![ka.clone(), kb.clone()], trashed: true },
+            UndoAction::DeleteCollection {
+                collections: vec![DeletedCollectionSnapshot {
+                    key: coll.clone(),
+                    name: "Reading".into(),
+                    parent_key: None,
+                    library_id: USER_LIBRARY,
+                    item_keys: vec![ka.clone(), kb.clone()],
+                }],
+            },
+        ]);
+        apply_undo_action(db, &action, true).unwrap();
+        (action, coll, ka, kb)
+    }
+
+    fn count(db: &dyn SqlBackend, sql: &str) -> i64 {
+        db.query_rows(sql, &[]).unwrap()[0].get_i64("n").unwrap()
+    }
+
+    #[test]
+    fn a_deleted_collection_comes_back_without_a_paper_that_was_erased() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let (action, coll, ka, kb) = deleted_with_its_papers(&db);
+        db.execute("DELETE FROM items WHERE key = ?", &[zn_base::traits::SqlValue::Text(ka)]).unwrap();
+        apply_undo_action(&db, &action, false).unwrap();
+        let inside = db.query_rows("SELECT collection_key, item_key FROM collection_items", &[]).unwrap();
+        assert_eq!(inside.len(), 1);
+        assert_eq!((inside[0].get_str("collection_key"), inside[0].get_str("item_key")), (Some(coll.as_str()), Some(kb.as_str())));
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM items WHERE deleted = 0 AND item_type = 'journalArticle'"), 1);
+    }
+
+    #[test]
+    fn an_undo_of_several_steps_that_fails_changes_nothing() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let (action, ..) = deleted_with_its_papers(&db);
+        // The papers are restored after the collection, and that fails.
+        db.execute_batch("CREATE TRIGGER no_restore BEFORE UPDATE OF deleted ON items BEGIN SELECT RAISE(ABORT, 'no'); END").unwrap();
+        assert!(apply_undo_action(&db, &action, false).is_err());
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM collections"), 0);
+        db.execute_batch("DROP TRIGGER no_restore").unwrap();
+        apply_undo_action(&db, &action, false).unwrap();
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM collection_items"), 2);
+    }
+
+    #[test]
+    fn a_change_made_during_a_redo_in_the_background_stays_the_last_one() {
+        let step = || UndoAction::CannotUndo { item_keys: Vec::new() };
+        let mut stack = UndoStack::with_capacity(3);
+        stack.push("Old", step());
+        stack.push("Newer", step());
+        stack.restore_undo_below(UndoEntry { label: "Renamed".into(), action: step() }, 1);
+        assert_eq!(stack.undo_entries.iter().map(|e| e.label.as_str()).collect::<Vec<_>>(), ["Old", "Renamed", "Newer"]);
     }
 
     #[test]

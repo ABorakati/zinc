@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use zn_base::error::CoreResult;
-use zn_base::traits::SqlBackend;
+use zn_base::traits::{SqlBackend, SqlRow, SqlValue};
 use zn_base::types::Creator;
 use zn_base::util::venue::venue_of;
 
@@ -112,6 +112,34 @@ pub fn in_tx<T>(db: &dyn SqlBackend, f: impl FnOnce() -> CoreResult<T>) -> CoreR
             let _ = db.rollback();
             Err(e)
         }
+    }
+}
+
+/// Passes every call on except the start and the end of a transaction. Inside an [`in_tx`] of the caller, functions
+/// that open their own transaction can then run as parts of that one.
+pub struct NoTxDb<'a>(pub &'a dyn SqlBackend);
+
+impl SqlBackend for NoTxDb<'_> {
+    fn query_rows(&self, sql: &str, params: &[SqlValue]) -> CoreResult<Vec<SqlRow>> {
+        self.0.query_rows(sql, params)
+    }
+    fn execute(&self, sql: &str, params: &[SqlValue]) -> CoreResult<usize> {
+        self.0.execute(sql, params)
+    }
+    fn execute_batch(&self, sql: &str) -> CoreResult<()> {
+        self.0.execute_batch(sql)
+    }
+    fn last_insert_rowid(&self) -> CoreResult<i64> {
+        self.0.last_insert_rowid()
+    }
+    fn begin_transaction(&self) -> CoreResult<()> {
+        Ok(())
+    }
+    fn commit(&self) -> CoreResult<()> {
+        Ok(())
+    }
+    fn rollback(&self) -> CoreResult<()> {
+        Ok(())
     }
 }
 
