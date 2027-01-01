@@ -63,6 +63,10 @@ fn main() {
     let mut held: Option<String> = None;
     let mut queued: Option<String> = None;
 
+    // `start`: answers nothing at all. `session`: says hello, but opens no session. `stop`: does
+    // not end a turn when asked to.
+    let ignores = env::var("ZN_TEST_IGNORES").unwrap_or_default();
+
     let mut lines = stdin.lock().lines();
     loop {
         let line = match queued.take() {
@@ -73,6 +77,14 @@ fn main() {
             },
         };
         let mut trimmed = line.trim().to_owned();
+        if match ignores.as_str() {
+            "start" => true,
+            "session" => trimmed.contains("session/new"),
+            "stop" => trimmed.contains("session/cancel") || trimmed.contains("session/prompt"),
+            _ => false,
+        } {
+            continue;
+        }
         if !setting.is_empty()
             && (trimmed.contains("session/set_config_option")
                 || trimmed.contains("session/set_mode"))

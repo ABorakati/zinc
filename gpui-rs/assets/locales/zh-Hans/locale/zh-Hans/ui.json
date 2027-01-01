@@ -3605,6 +3605,8 @@
     "app.chat.question_own_words": "您选择自行回答。",
     "app.chat.question_not_answered": "未回答。",
     "app.chat.question_not_sent": "未发送：{text}",
+    "app.chat.did_not_stop": "助手没有停止，因此 Zinc 结束了与它的对话。您的下一条消息将开始新的对话。",
+    "app.chat.other_library": "这是另一个文库，因此助手会开始新的对话。",
     "app.chat.connect_timeout": "连接助手超时。请检查是否已安装并登录，然后重试。",
     "app.chat.scope_changed": "聊天可访问的范围已更改。您的下一条消息将开始新会话。",
     "app.chat.session_expired": "您的聊天会话已过期，请重新连接以继续。",

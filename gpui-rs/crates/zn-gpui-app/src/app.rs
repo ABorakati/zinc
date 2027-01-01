@@ -639,6 +639,8 @@ pub struct ZincApp {
     /// The open paper's "authors year", by item key.
     #[cfg(not(target_arch = "wasm32"))]
     chat_byline: Option<(String, Option<String>)>,
+    /// The library of the open paper, by its key.
+    chat_paper_library: Option<(String, i64)>,
 }
 
 /// Open a standalone compact OS window hosting `IntegrationDialogView` (Add Citation, Document
@@ -1785,6 +1787,7 @@ impl ZincApp {
             chat_snapshot_dirty: false,
             #[cfg(not(target_arch = "wasm32"))]
             chat_byline: None,
+            chat_paper_library: None,
         };
         app.sync_reader_views(&state, cx);
         app.sync_section_state(cx);
@@ -6709,7 +6712,36 @@ impl ZincApp {
             }
             _ => (None, None),
         };
+        // An open paper may belong to another library than the list.
+        let open_paper = match &st.active_tab {
+            ActiveTab::Reader(tab) => st.reader_tabs.iter().find(|t| t.id == *tab).map(|t| t.item_key.as_str()),
+            _ => None,
+        };
+        let library = match open_paper {
+            Some(key) if self.chat_paper_library.as_ref().is_some_and(|(k, _)| k == key) => {
+                self.chat_paper_library.as_ref().map_or(st.library_id, |(_, library)| *library)
+            }
+            Some(key) => {
+                let library = st
+                    .db()
+                    .query_rows(
+                        "SELECT library_id FROM items WHERE key = ?",
+                        &[zn_base::traits::SqlValue::Text(key.to_owned())],
+                    )
+                    .ok()
+                    .and_then(|rows| rows.first().and_then(|r| r.get_i64("library_id")))
+                    .unwrap_or(st.library_id);
+                self.chat_paper_library = Some((key.to_owned(), library));
+                library
+            }
+            None => st.library_id,
+        };
+        let group = (library != zn_chat_broker::USER_LIBRARY)
+            .then(|| st.libraries.iter().find(|l| l.id == library))
+            .flatten()
+            .map(|l| l.name.as_str());
         if let Some(ctrl) = self.chat_controller.as_mut() {
+            ctrl.set_library(library as u64, group);
             ctrl.set_context(to_ui_chat_context(&host_ctx));
             ctrl.set_active_collection(col_key, col_name);
             self.chat_snapshot_dirty = true;

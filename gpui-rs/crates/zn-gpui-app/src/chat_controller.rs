@@ -715,6 +715,7 @@ struct PendingPermissionInternal {
 
 struct FixedScope {
     session_id: SessionId,
+    library_id: u64,
     item_keys: BTreeSet<String>,
     /// Read-only note keys (child notes of scoped papers + standalone notes in scope).
     note_keys: BTreeSet<String>,
@@ -1847,6 +1848,21 @@ fn resolve_scope_from_db(
     .map_err(|e| format!("{e:?}"))
 }
 
+/// The messages as the sidebar takes them: the newest ones, and the beginning of a very long one.
+fn shown_messages(messages: &[ChatMessageSpec]) -> Vec<ChatMessageSpec> {
+    let limits = zn_chat_ui::ChatLimits::default();
+    let first = messages.len().saturating_sub(limits.max_messages);
+    let mut shown = messages[first..].to_vec();
+    for message in &mut shown {
+        if message.markdown.len() > limits.max_message_bytes {
+            let end = message.markdown.floor_char_boundary(limits.max_message_bytes - '…'.len_utf8());
+            message.markdown.truncate(end);
+            message.markdown.push('…');
+        }
+    }
+    shown
+}
+
 /// A title short enough for a citation link in a reply.
 fn citation_title_label(title: &str) -> String {
     if title.chars().count() <= 36 {
@@ -2536,6 +2552,12 @@ pub struct ChatController {
     connect_timeout: Duration,
     /// Connect the assistant that was used last as soon as it is found.
     resume: bool,
+    /// When the user asked the running turn to stop.
+    stop_asked_at: Option<std::time::Instant>,
+    /// How long an assistant may take to stop.
+    stop_timeout: std::time::Duration,
+    /// The name of the library, when it is a group's.
+    group_name: Option<String>,
     connect_started_at: Option<std::time::Instant>,
     executor: Arc<dyn LibraryExecutor>,
     adapter_config: ZincAdapterConfig,
@@ -2686,6 +2708,9 @@ impl ChatController {
                 .unwrap_or(DEFAULT_CONNECT_TIMEOUT),
             resume: false,
             connect_started_at: None,
+            stop_asked_at: None,
+            stop_timeout: std::time::Duration::from_secs(15),
+            group_name: None,
             executor: config.executor,
             adapter_config,
             library_db_path: config.library_db_path,
@@ -3447,17 +3472,23 @@ impl ChatController {
         self.restoring = None;
         self.preamble_sent_for_session = None;
         self.connection = AgentConnectionState::Disconnected;
-        if let Some(scope) = self.active_scope.take() {
-            self.sources.clear();
-            if let Some(ref tx) = self.broker_tx {
-                let _ = tx.send(BrokerOp::RevokeSession {
-                    session_id: scope.session_id,
-                    reason: revoke_reason.to_owned(),
-                });
-            }
-        }
+        self.revoke_scope(revoke_reason);
         self.sync_bridge_flags();
         self.dirty = true;
+    }
+
+    /// Ends the access that the running conversation has to the library.
+    fn revoke_scope(&mut self, reason: &str) {
+        let Some(scope) = self.active_scope.take() else {
+            return;
+        };
+        self.sources.clear();
+        if let Some(ref tx) = self.broker_tx {
+            let _ = tx.send(BrokerOp::RevokeSession {
+                session_id: scope.session_id,
+                reason: reason.to_owned(),
+            });
+        }
     }
 
     fn disconnect_and_shutdown_broker(&mut self) {
@@ -3782,6 +3813,7 @@ impl ChatController {
                     if let Some(turn) = self.active_turn.as_mut() {
                         turn.phase = TurnPhase::Cancelling;
                         turn.cancellable = false;
+                        self.stop_asked_at = Some(std::time::Instant::now());
                     }
                 }
                 self.sync_bridge_flags();
@@ -3929,6 +3961,11 @@ impl ChatController {
         if self.worker.is_some() && self.check_session_expiry() {
             return;
         }
+        // A conversation stays in one library: in another one it starts anew.
+        let moved = self.active_scope.as_ref().is_some_and(|s| s.library_id != self.library_id);
+        if moved {
+            self.change_scope();
+        }
         let connected = self.worker.is_some()
             && matches!(self.connection, AgentConnectionState::Connected { .. });
         if !connected && !matches!(self.connection, AgentConnectionState::Connecting) {
@@ -3940,6 +3977,9 @@ impl ChatController {
             };
             if !self.start_connect(agent_id) {
                 return;
+            }
+            if moved {
+                self.status_banner = Some(zn_i18n::t(zn_i18n::MsgId::AppChatOtherLibrary).to_string());
             }
         }
         let carried = {
@@ -4039,6 +4079,12 @@ impl ChatController {
                 PreambleScope::Papers(&scope.items)
             };
             wire = build_grounding_preamble(shown, self.permission_posture.allows_proposals());
+            if let Some(name) = self.group_name.as_deref() {
+                let (id, name) = (scope.library_id, name.replace(['\r', '\n'], " "));
+                wire.insert_str(0, &format!(
+                    "This conversation is about the group library \"{name}\", not the user's own. Pass \"library\": {id} to every tool that takes a library.\n"
+                ));
+            }
             self.preamble_sent_for_session = Some(scope.session_id.clone());
         }
         let mut extra = format_quotes_for_prompt(&quotes);
@@ -4343,6 +4389,29 @@ impl ChatController {
         }
     }
 
+    /// An assistant that does not stop when asked would keep the chat busy for ever.
+    fn check_stop_timeout(&mut self) {
+        let Some(asked) = self.stop_asked_at else {
+            return;
+        };
+        if !matches!(self.active_turn.as_ref().map(|t| &t.phase), Some(TurnPhase::Cancelling)) {
+            self.stop_asked_at = None;
+        } else if asked.elapsed() >= self.stop_timeout {
+            self.stop_asked_at = None;
+            self.disconnect_agent_only("assistant did not stop");
+            self.status_banner = Some(zn_i18n::t(zn_i18n::MsgId::AppChatDidNotStop).to_string());
+            self.dirty = true;
+        }
+    }
+
+    /// The library that new conversations are about, and its name when it is a group's.
+    pub fn set_library(&mut self, id: u64, group: Option<&str>) {
+        self.library_id = id;
+        if self.group_name.as_deref() != group {
+            self.group_name = group.map(str::to_owned);
+        }
+    }
+
     /// The user changed what the chat may open: ends the session, so the old access is gone.
     pub fn change_scope(&mut self) {
         self.disconnect_agent_only("source scope changed by user");
@@ -4486,6 +4555,7 @@ impl ChatController {
 
         self.check_session_expiry();
         self.check_connect_timeout();
+        self.check_stop_timeout();
         self.check_restore_timeout();
         self.poll_addon();
         self.poll_catalog();
@@ -4652,7 +4722,7 @@ impl ChatController {
                 .take(limits.max_proposals)
                 .cloned()
                 .collect(),
-            messages: self.messages.clone(),
+            messages: shown_messages(&self.messages),
             status_banner,
         }
     }
@@ -4804,6 +4874,7 @@ impl ChatController {
                             .collect();
                         self.active_scope = Some(FixedScope {
                             session_id: active.session_id,
+                            library_id: self.library_id,
                             item_keys,
                             note_keys,
                             items: scope_items,
@@ -5328,6 +5399,7 @@ impl ChatController {
                 self.finish_active_turn_error(message.clone());
                 if transport_died {
                     self.refuse_changes();
+                    self.revoke_scope("assistant stopped");
                     self.worker = None;
                     self.worker_events = None;
                     self.pending_permissions.clear();
@@ -5370,6 +5442,7 @@ impl ChatController {
             }
             SessionEvent::Closed(report) => {
                 self.refuse_changes();
+                self.revoke_scope("assistant stopped");
                 self.restoring = None;
                 self.sign_in = None;
                 self.pending = None;
@@ -6356,6 +6429,77 @@ mod tests {
         wait_for(ctrl, Duration::from_secs(5), |c| {
             matches!(c.connection, AgentConnectionState::Connected { .. })
         });
+    }
+
+    #[test]
+    fn an_assistant_that_does_not_stop_is_let_go() {
+        let ws = temp_workspace("does-not-stop");
+        let mut ctrl = make_ctrl(true, seed_db(), &ws);
+        let command = ctrl.commands.get_mut("fixture").unwrap();
+        command.env.insert("ZN_TEST_IGNORES".to_owned(), "stop".to_owned());
+        connect_and_ack(&mut ctrl);
+        submit(&mut ctrl, "a question");
+        let turn_id = ctrl.active_turn.as_ref().unwrap().turn_id.clone();
+        ctrl.handle_event(make_env(ChatSidebarEvent::CancelTurn { turn_id }));
+        ctrl.poll();
+        assert!(ctrl.active_turn.is_some(), "it gets some time");
+
+        ctrl.stop_timeout = Duration::ZERO;
+        ctrl.poll();
+        assert!(ctrl.active_turn.is_none());
+        assert!(!ctrl.has_active_worker());
+        assert!(ctrl.active_scope.is_none());
+        assert!(ctrl.status_banner.as_deref().unwrap().contains("did not stop"));
+        ctrl.shutdown();
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn in_another_library_the_conversation_starts_anew() {
+        let db = seed_db();
+        db.with_conn(|conn| {
+            conn.execute("INSERT INTO libraries(id, type, name, group_id) VALUES(2, 'group', 'The Lab', 77)", &[])
+                .and_then(|_| conn.execute(
+                    "INSERT INTO items(key, item_type, title, data, date_added, date_modified, library_id)
+                     VALUES('GRPPAPR1', 'journalArticle', 'Group Paper', '{}', '2026-01-01', '2026-01-01', 2)",
+                    &[],
+                ))
+                .map_err(|e| HostError::Internal(e.to_string()))
+        })
+        .unwrap();
+        let ws = temp_workspace("other-library");
+        let mut ctrl = make_ctrl(true, db, &ws);
+        connect_and_ack(&mut ctrl);
+        let first = ctrl.active_session_id().unwrap();
+
+        ctrl.set_library(2, Some("The Lab"));
+        assert_eq!(ctrl.active_session_id(), Some(first.clone()), "looking around ends nothing");
+        ctrl.scope_mode = ChatScopeMode::WholeLibrary;
+        submit(&mut ctrl, "echo-prompt");
+        wait_for(&mut ctrl, Duration::from_secs(5), |c| {
+            c.active_turn.is_none() && c.active_session_id().is_some_and(|s| s != first)
+        });
+        assert_eq!(ctrl.active_scope.as_ref().unwrap().library_id, 2);
+        let answer = &ctrl.messages.last().unwrap().markdown;
+        assert!(answer.contains("group library \"The Lab\"") && answer.contains("\"library\": 2"), "{answer}");
+        let paper = call_tool("get_item", serde_json::json!({ "key": "GRPPAPR1" }));
+        assert!(paper[0]["text"].as_str().unwrap().contains("\"libraryId\": 2"), "{paper:?}");
+        ctrl.shutdown();
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn a_very_long_chat_keeps_showing_its_newest_messages() {
+        let ws = temp_workspace("long-chat");
+        let mut ctrl = make_ctrl(true, seed_db(), &ws);
+        ctrl.messages = (0..700)
+            .map(|i| ChatMessageSpec::new(format!("m{i}"), ChatRole::User, "You", "é".repeat(100_000)))
+            .collect();
+        let snapshot = ctrl.snapshot();
+        snapshot.validate(&Default::default(), &Default::default()).unwrap();
+        assert_eq!(snapshot.messages.last().unwrap().id, "m699");
+        assert!(snapshot.messages[0].markdown.ends_with('…'));
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     /// Calls a tool of the conversation's own server, as the assistant does.

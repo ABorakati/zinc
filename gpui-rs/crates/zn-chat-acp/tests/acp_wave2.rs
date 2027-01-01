@@ -1730,3 +1730,24 @@ fn a_helper_session_answers_one_question_and_takes_pictures_only_if_it_can_see()
         "{offered:?}"
     );
 }
+
+#[test]
+fn an_agent_that_never_answers_can_still_be_closed() {
+    for ignores in ["start", "session"] {
+        let cwd = std::env::current_dir().unwrap();
+        let mut spec = AcpCommandSpec::new(fixture_exe_path(), &cwd);
+        spec.argv = vec!["--serve-acp".to_string()];
+        spec.env_overrides.insert("ZN_TEST_IGNORES".to_string(), ignores.to_string());
+        let handle = spawn_session_worker(SessionLaunchConfig {
+            command: spec,
+            client: ClientConfig::default(),
+            mcp_servers: vec![],
+        })
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let (done, closed) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(handle.join()));
+        let report = closed.recv_timeout(Duration::from_secs(20)).expect(ignores).unwrap();
+        assert!(report.error.is_none(), "{ignores}: {report:?}");
+    }
+}

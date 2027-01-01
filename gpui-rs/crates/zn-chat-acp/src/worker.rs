@@ -116,6 +116,8 @@ pub struct SessionWorkerHandle {
     cmd_tx: mpsc::UnboundedSender<SessionCommand>,
     events: Option<SessionEventReceiver>,
     join_handle: Option<JoinHandle<ShutdownReport>>,
+    /// Ends a start that the agent does not answer, when commands are not read yet.
+    stop_tx: mpsc::UnboundedSender<()>,
 }
 
 impl SessionWorkerHandle {
@@ -189,6 +191,7 @@ impl SessionWorkerHandle {
     /// Request graceful shutdown of the session and agent subprocess without
     /// blocking.
     pub fn shutdown(&self) -> AcpResult<()> {
+        let _ = self.stop_tx.unbounded_send(());
         self.send(SessionCommand::Shutdown)
     }
 
@@ -207,7 +210,7 @@ impl SessionWorkerHandle {
     /// Signal shutdown and wait for the background worker thread to exit.
     /// Intended for teardown paths or tests, not the UI thread.
     pub fn join(mut self) -> AcpResult<ShutdownReport> {
-        let _ = self.cmd_tx.unbounded_send(SessionCommand::Shutdown);
+        let _ = self.shutdown();
         let Some(handle) = self.join_handle.take() else {
             return Err(AcpError::WorkerClosed);
         };
@@ -219,7 +222,7 @@ impl SessionWorkerHandle {
 
 impl Drop for SessionWorkerHandle {
     fn drop(&mut self) {
-        let _ = self.cmd_tx.unbounded_send(SessionCommand::Shutdown);
+        let _ = self.shutdown();
         // Intentionally do not join on Drop so dropping a handle on the UI
         // thread never blocks; the worker thread tears down the subprocess.
     }
@@ -237,6 +240,7 @@ pub fn spawn_session_worker(launch: SessionLaunchConfig) -> AcpResult<SessionWor
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded();
     let (event_tx, event_rx) = mpsc::unbounded();
+    let (stop_tx, stop_rx) = mpsc::unbounded();
 
     let join_handle = thread::Builder::new()
         .name("zn-acp-worker".to_string())
@@ -249,6 +253,7 @@ pub fn spawn_session_worker(launch: SessionLaunchConfig) -> AcpResult<SessionWor
                 launch.mcp_servers,
                 Some(command_spec),
                 cmd_rx,
+                stop_rx,
                 event_tx.clone(),
             ));
 
@@ -271,6 +276,7 @@ pub fn spawn_session_worker(launch: SessionLaunchConfig) -> AcpResult<SessionWor
         cmd_tx,
         events: Some(SessionEventReceiver { rx: event_rx }),
         join_handle: Some(join_handle),
+        stop_tx,
     })
 }
 
@@ -289,6 +295,7 @@ where
 {
     let (cmd_tx, cmd_rx) = mpsc::unbounded();
     let (event_tx, event_rx) = mpsc::unbounded();
+    let (stop_tx, stop_rx) = mpsc::unbounded();
 
     let join_handle = thread::Builder::new()
         .name("zn-acp-worker-stream".to_string())
@@ -301,6 +308,7 @@ where
                 mcp_servers,
                 None,
                 cmd_rx,
+                stop_rx,
                 event_tx.clone(),
             ));
 
@@ -319,6 +327,19 @@ where
         cmd_tx,
         events: Some(SessionEventReceiver { rx: event_rx }),
         join_handle: Some(join_handle),
+        stop_tx,
+    }
+}
+
+/// The result of `work`, or `None` once the handle asks to stop.
+async fn unless_stopped<T>(
+    work: impl Future<Output = T>,
+    stop: &mut mpsc::UnboundedReceiver<()>,
+) -> Option<T> {
+    let mut work = std::pin::pin!(work.fuse());
+    futures::select! {
+        done = work => Some(done),
+        _ = stop.next().fuse() => None,
     }
 }
 
@@ -395,6 +416,7 @@ async fn drive_worker<R, W>(
     mcp_servers: Vec<McpServerSpec>,
     command_spec: Option<AcpCommandSpec>,
     cmd_rx: mpsc::UnboundedReceiver<SessionCommand>,
+    mut stop_rx: mpsc::UnboundedReceiver<()>,
     event_tx: mpsc::UnboundedSender<SessionEvent>,
 ) -> AcpResult<()>
 where
@@ -449,15 +471,11 @@ where
             on_receive_dispatch!(),
         )
         .connect_with(transport, async |cx| {
-            let client = match AcpClient::init_on_with_auth_terminal(
-                cx,
-                config,
-                allow_auth_terminal,
-            )
-            .await
-            {
-                Ok(c) => c,
-                Err(e) => {
+            let started = AcpClient::init_on_with_auth_terminal(cx, config, allow_auth_terminal);
+            let client = match unless_stopped(started, &mut stop_rx).await {
+                None => return Ok(()),
+                Some(Ok(c)) => c,
+                Some(Err(e)) => {
                     inner_err = Some(e);
                     return Err(agent_client_protocol::Error::internal_error());
                 }
@@ -477,9 +495,11 @@ where
             let mut active_auth: Option<ActiveAuth> = None;
 
             let mut session = loop {
-                match client.start_session(&cwd, &mcp_servers).await {
-                    Ok(s) => break s,
-                    Err(AcpError::AuthRequired { message, .. }) => {
+                let started = client.start_session(&cwd, &mcp_servers);
+                match unless_stopped(started, &mut stop_rx).await {
+                    None => return Ok(()),
+                    Some(Ok(s)) => break s,
+                    Some(Err(AcpError::AuthRequired { message, .. })) => {
                         emit_auth_required(&event_tx, message, &caps.auth_methods);
                         let retry = loop {
                             let event = {
@@ -572,7 +592,7 @@ where
                             return Ok(());
                         }
                     }
-                    Err(e) => {
+                    Some(Err(e)) => {
                         inner_err = Some(e);
                         return Err(agent_client_protocol::Error::internal_error());
                     }
@@ -1001,8 +1021,14 @@ where
                         if active_auth.as_ref().is_some_and(|a| a.attempt_id == attempt_id) {
                             cancel_active_auth(&mut active_auth);
                             match result {
-                                Ok(()) => match client.start_session(&cwd, &mcp_servers).await {
-                                    Ok(new_session) => {
+                                Ok(()) => match unless_stopped(
+                                    client.start_session(&cwd, &mcp_servers),
+                                    &mut stop_rx,
+                                )
+                                .await
+                                {
+                                    None => return Ok(()),
+                                    Some(Ok(new_session)) => {
                                         prompt_in_flight = false;
                                         cancel_all_questions(&mut pending_questions, &event_tx);
                                         session = new_session;
@@ -1016,10 +1042,10 @@ where
                                             },
                                         );
                                     }
-                                    Err(AcpError::AuthRequired { message, .. }) => {
+                                    Some(Err(AcpError::AuthRequired { message, .. })) => {
                                         emit_auth_required(&event_tx, message, &caps.auth_methods);
                                     }
-                                    Err(err) => {
+                                    Some(Err(err)) => {
                                         let (code, message) = error_code_and_message(&err);
                                         let _ =
                                             event_tx.unbounded_send(SessionEvent::ControlError {
