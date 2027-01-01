@@ -530,6 +530,50 @@ fn a_copy_far_down_is_selected_and_in_sight(cx: &mut TestAppContext) {
     assert!(in_sight(&r, &copy));
 }
 
+/// A full-text or semantic search finds papers outside the Trash also while the Trash is open.
+#[gpui::test]
+fn a_search_in_the_trash_never_erases_a_paper_that_is_not_in_it(cx: &mut TestAppContext) {
+    use zn_ui_state::{LibraryView, MenuAction, QuickSearchMode};
+    let mut r = app_rig(120, cx);
+    let deleted = |r: &Rig, key: &str| -> Option<i64> {
+        r.cx.read(|cx| {
+            let sql = "SELECT deleted FROM items WHERE key = ?";
+            let rows = r.state.read(cx).db().query_rows(sql, &[zn_base::traits::SqlValue::Text(key.to_owned())]).unwrap();
+            rows.first().and_then(|row| row.get_i64("deleted"))
+        })
+    };
+    for (mode, from_menu) in [(QuickSearchMode::Fulltext, false), (QuickSearchMode::Fulltext, true), (QuickSearchMode::Semantic, false)] {
+        r.state.update(r.cx, |st, cx| {
+            st.set_view(LibraryView::Trash, cx);
+            st.set_qmode(mode, cx);
+            st.set_filter_query("calibration".into(), cx);
+        });
+        calm(&mut r);
+        let key = r.cx.read(|cx| {
+            let st = r.state.read(cx);
+            if mode == QuickSearchMode::Fulltext { st.fulltext_hits[0].key.clone() } else { st.hybrid_search_hits[0].key.clone() }
+        });
+        assert_eq!(deleted(&r, &key), Some(0), "{mode:?} finds a paper that is not in the Trash");
+        r.state.update(r.cx, |st, cx| st.select_item(key.clone(), 0, false, false, cx));
+        if from_menu {
+            r.state.update(r.cx, |st, cx| st.run_menu_action(MenuAction::ConfirmDeletePermanently(vec![key.clone()]), cx));
+        } else {
+            let list = r.cx.read(|cx| gpui::Focusable::focus_handle(r.view.read(cx), cx));
+            r.cx.update(|window, cx| list.focus(window, cx));
+            r.cx.simulate_keystrokes("delete");
+        }
+        r.state.update(r.cx, |st, cx| {
+            if let Some(zn_ui_state::ActiveDialog::TrashConfirm(action)) = st.open_dialog.take() {
+                st.confirm_trash_action(&action, cx);
+            }
+            st.delete_permanently(&["STR00050".into()], cx);
+        });
+        calm(&mut r);
+        assert_eq!(deleted(&r, &key), Some(1), "{mode:?}: it is in the Trash now");
+        assert_eq!(deleted(&r, "STR00050"), Some(0), "only what is in the Trash can be erased");
+    }
+}
+
 /// Whatever kind of search is on, its results lose a deleted paper and get it back with undo, at the same place.
 #[gpui::test]
 fn delete_and_undo_work_in_each_kind_of_search(cx: &mut TestAppContext) {
@@ -654,6 +698,16 @@ fn the_selected_paper_stays_in_sight_after_a_search_and_in_another_order(cx: &mu
         r.state.update(r.cx, |st, cx| st.set_filter_query(String::new(), cx));
         calm(&mut r);
         assert!(in_sight(&r, &last), "{mode:?}: after the search");
+
+        // Another order of the same results goes to the selected one.
+        r.state.update(r.cx, |st, cx| st.set_filter_query("calibration".into(), cx));
+        calm(&mut r);
+        for dir in [SortDir::Desc, SortDir::Asc] {
+            r.state.update(r.cx, |st, cx| st.set_sort_levels(vec![SortLevel { key: "title".into(), dir }], cx));
+            calm(&mut r);
+            assert!(in_sight(&r, &last), "{mode:?}: sorted in a search, {dir:?}");
+        }
+        r.state.update(r.cx, |st, cx| st.set_filter_query(String::new(), cx));
         r.state.update(r.cx, |st, cx| st.set_group_by(GroupBy::None, cx));
         calm(&mut r);
         assert!(in_sight(&r, &last), "{mode:?}: without groups");

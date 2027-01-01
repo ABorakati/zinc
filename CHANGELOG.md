@@ -12,6 +12,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **A search in the Trash no longer erases other papers:** full-text and semantic search also find papers that are not in the Trash. Deleting one of them there erased it for good after the usual question. Now it moves to the Trash, and only papers in the Trash can be deleted permanently.
 - **Undo in a semantic search:** a paper that you deleted from the results comes back into them.
 - **Sort within months:** with the list grouped by **Date Added** or **Date Modified**, sorting by another column, such as the title, changed nothing. Now it sorts the papers of each month.
 - **The selected paper stays in sight:** when you sort or group the list, or switch between **List** and **Classic**, the list goes to the selected paper. Before, it often went to the top or stayed somewhere else.

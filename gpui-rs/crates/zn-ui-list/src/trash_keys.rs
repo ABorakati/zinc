@@ -54,8 +54,9 @@ impl ItemsPaneView {
                 return None;
             }
             st.extra.next_after_removal = item_after_removal(st, &keys).map(|next| (keys.clone(), next));
-            // The Trash only ever deletes for good, and always asks first.
-            if st.view == LibraryView::Trash {
+            // The Trash only ever deletes for good, and always asks first. These two kinds of search also find
+            // papers that are not in it.
+            if st.view == LibraryView::Trash && !st.is_semantic_results_mode() && !st.fulltext_results_shown() {
                 st.confirm_delete_permanently(&keys, cx);
                 return None;
             }

@@ -370,8 +370,8 @@ impl AppState {
         let mut query = self.items_query();
         if let ItemsQuery::List { load_everything, .. } = &mut query {
             *load_everything |= self.shows_list_of_this_view()
-                && self.filter_query.trim().is_empty()
-                && self.primary_selected.is_some();
+                && self.primary_selected.is_some()
+                && matches!(self.filter_query.trim(), search if search.is_empty() || self.list_load.shown.as_ref().is_some_and(|shown| shown.search == search));
         }
         query
     }

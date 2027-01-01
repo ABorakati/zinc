@@ -367,6 +367,12 @@ impl crate::AppState {
         if keys.is_empty() || !self.guard_writable(cx) {
             return;
         }
+        let trashed = self.in_trash(keys);
+        if trashed.is_empty() {
+            self.confirm_move_to_trash(keys.to_vec(), cx);
+            return;
+        }
+        let keys = &trashed[..];
         let items = keys.len();
         let total = descendants_count(&*self.db, keys).max(items);
         self.open_dialog = Some(ActiveDialog::TrashConfirm(
@@ -456,8 +462,18 @@ impl crate::AppState {
         }
     }
 
+    /// Those of `keys` that are in the Trash, or belong to an item that is. Nothing else may be erased.
+    fn in_trash(&self, keys: &[String]) -> Vec<String> {
+        let sql = "SELECT i.key FROM json_each(?) j CROSS JOIN items i ON i.key = j.value
+                   LEFT JOIN items p ON p.key = i.parent_key WHERE i.deleted = 1 OR p.deleted = 1";
+        let asked = serde_json::to_string(keys).unwrap_or_default();
+        let rows = self.db.query_rows(sql, &[SqlValue::Text(asked)]).unwrap_or_default();
+        rows.iter().filter_map(|row| row.get_str("key").map(str::to_owned)).collect()
+    }
+
     /// Delete trashed items for good, with the files they own (already confirmed).
     pub fn delete_permanently(&mut self, keys: &[String], cx: &mut Context<Self>) {
+        let keys = &self.in_trash(keys)[..];
         if keys.is_empty() || !self.guard_writable(cx) {
             return;
         }

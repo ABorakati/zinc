@@ -143,6 +143,7 @@ impl ListLoadState {
 pub(super) struct ShownList {
     pub(super) library: i64,
     pub(super) view: LibraryView,
+    pub(super) search: String,
     /// The fields that were read besides the usual ones.
     fields: Vec<&'static str>,
 }
@@ -781,6 +782,7 @@ impl AppState {
                     self.list_load.shown = Some(ShownList {
                         library: self.library_id,
                         view: self.view.clone(),
+                        search: self.filter_query.trim().to_owned(),
                         fields: self.chosen_fields().collect(),
                     });
                 }
