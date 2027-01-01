@@ -1757,6 +1757,10 @@ mod tests {
             via_quick(&db, "year:2018", QuickSearchMode::TitleCreatorYear),
             vec!["QSITEM03"]
         );
+        for query in [r#"by:"Jones, A""#, r#"creator beginswith "jones, a""#] {
+            assert_eq!(via_quick(&db, query, QuickSearchMode::TitleCreatorYear), vec!["QSITEM03"], "{query}");
+        }
+        assert!(via_quick(&db, r#"by:"Jones, B""#, QuickSearchMode::TitleCreatorYear).is_empty());
 
         // Accent-insensitive folded query matches ASCII stored title
         assert_eq!(

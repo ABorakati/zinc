@@ -1065,7 +1065,8 @@ fn creator_pred_inner(
     let fl = format!("trim(COALESCE({F}, '') || ' ' || COALESCE({L}, ''))");
     let lf = format!("trim(COALESCE({L}, '') || ', ' || COALESCE({F}, ''))");
     let mut exprs: Vec<&str> = vec![L, F, N, &fl];
-    if op == Operator::Is {
+    // "Smith, J" finds Smith, J., Smith, J. K. and Smith, John.
+    if v.contains(',') {
         exprs.push(&lf);
     }
     let pre = if with_prefilter {
@@ -2963,6 +2964,37 @@ mod tests {
             DEFAULT_OPTIONS
         )
         .contains(&"AAAAAAA1".to_owned()));
+    }
+
+    #[test]
+    fn a_last_name_and_an_initial_are_of_the_same_creator() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        for (key, names) in [
+            ("INITIAL1", vec![("Ann", "Lee"), ("J.", "Smith")]),
+            ("INITIALS", vec![("J. K.", "Smith")]),
+            ("FULLNAME", vec![("John", "Smith")]),
+            ("ALLUPPER", vec![("JOHN", "SMITH")]),
+            ("OTHERONE", vec![("Jane", "Miller"), ("Peter", "Smith")]),
+            ("SMITHERS", vec![("John", "Smithers")]),
+            ("BLACKSMI", vec![("John", "Blacksmith")]),
+            ("PARTICLE", vec![("Jan", "van der Berg")]),
+        ] {
+            let creators: Vec<Value> =
+                names.iter().map(|(first, last)| json!({ "creatorType": "author", "firstName": first, "lastName": last })).collect();
+            insert_item(&db, json!({ "key": key, "itemType": "journalArticle", "title": "A paper", "creators": creators }), None, 0);
+        }
+        let find = |op, name: &str| {
+            let mut found = run_eval(&db, vec![cond("creator", op, name)], DEFAULT_OPTIONS);
+            found.sort();
+            found
+        };
+        let smith = ["ALLUPPER", "FULLNAME", "INITIAL1", "INITIALS"];
+        assert_eq!(find(Operator::BeginsWith, "Smith, J"), smith);
+        assert_eq!(find(Operator::BeginsWith, "smith, john"), ["ALLUPPER", "FULLNAME"]);
+        assert_eq!(find(Operator::BeginsWith, "Smith, J. K"), ["INITIALS"]);
+        assert_eq!(find(Operator::BeginsWith, "van der Berg, J"), ["PARTICLE"]);
+        assert_eq!(find(Operator::Contains, "Smith, J"), ["ALLUPPER", "BLACKSMI", "FULLNAME", "INITIAL1", "INITIALS"]);
+        assert_eq!(find(Operator::DoesNotContain, "Smith, J"), ["OTHERONE", "PARTICLE", "SMITHERS"]);
     }
 
     #[test]

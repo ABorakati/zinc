@@ -6,6 +6,10 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Added
+
+- **Find an author by last name and initial (#159, @alberti42):** `Smith, J` finds the papers of J. Smith, J. K. Smith and John Smith. Use it in **Advanced Search** with **Creator** **begins with**, or as `by:"Smith, J"` in the search box. Both parts belong to the same author, so a paper by Jane Miller and Peter Smith is not found.
+
 ### Changed
 
 - **Large libraries react faster:** after a change, Zinc reads only the papers that changed instead of the whole list. Undoing, duplicating, attaching a file, adding a note or a tag, sorting and grouping no longer get slow with thousands of papers.
