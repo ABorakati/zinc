@@ -185,6 +185,7 @@ pub struct OverlayHostView {
     plugin_install: Option<PluginInstallPrompt>,
     /// The popup menu's scroll position (a long menu scrolls inside the window).
     menu_scroll: gpui::ScrollHandle,
+    plugins_scroll: gpui::ScrollHandle,
     /// The entries pinned below the scrolling part of a long menu, and the index of the first.
     menu_footer: gpui::ScrollHandle,
     menu_pinned_from: std::cell::Cell<usize>,
@@ -203,6 +204,36 @@ pub struct OverlayHostView {
     submenu_revealed: Vec<Option<usize>>,
     /// Placed rectangles of the root menu and each open cascading submenu from the last render.
     menu_panel_placements: RefCell<Vec<zn_ui_state::MenuPlacement>>,
+}
+
+/// A scrollbar in the margin of a dialog, beside a list that is longer than its box. It stays visible, so that nobody
+/// takes the last visible row for the last one.
+fn scroll_hint(handle: &gpui::ScrollHandle, theme: &ThemeTokens) -> impl IntoElement + use<> {
+    let handle = handle.clone();
+    let (track_color, thumb_color) =
+        (with_alpha(theme.muted_foreground, 0.12), with_alpha(theme.muted_foreground, 0.7));
+    gpui::canvas(
+        |_, _, _| {},
+        move |bounds, (), window, _| {
+            let (view, more) = (f32::from(bounds.size.height), f32::from(handle.max_offset().y));
+            if more < 1.0 {
+                return;
+            }
+            let thumb = (view * view / (view + more)).clamp(24.0_f32.min(view), view);
+            let top = (view - thumb) * (-f32::from(handle.offset().y) / more).clamp(0.0, 1.0);
+            let bar = |top: f32, height: f32| {
+                let origin = gpui::point(bounds.left(), bounds.top() + px(top));
+                gpui::Bounds::new(origin, gpui::size(bounds.size.width, px(height)))
+            };
+            window.paint_quad(gpui::fill(bar(0.0, view), track_color).corner_radii(px(3.)));
+            window.paint_quad(gpui::fill(bar(top, thumb), thumb_color).corner_radii(px(3.)));
+        },
+    )
+    .absolute()
+    .top_0()
+    .bottom_0()
+    .right(px(-13.))
+    .w(px(6.))
 }
 
 impl OverlayHostView {
@@ -650,6 +681,7 @@ impl OverlayHostView {
             #[cfg(not(target_arch = "wasm32"))]
             plugin_install: None,
             menu_scroll: gpui::ScrollHandle::new(),
+            plugins_scroll: gpui::ScrollHandle::new(),
             menu_footer: gpui::ScrollHandle::new(),
             menu_pinned_from: std::cell::Cell::new(usize::MAX),
             menu_identity: std::cell::Cell::new(0),
@@ -1515,6 +1547,11 @@ impl OverlayHostView {
     /// (`[1..]`) from the last rendered frame.
     pub fn menu_panel_placements(&self) -> Vec<zn_ui_state::MenuPlacement> {
         self.menu_panel_placements.borrow().clone()
+    }
+
+    /// How far the list of the Plugins dialog can scroll.
+    pub fn plugins_scroll_range(&self) -> f32 {
+        f32::from(self.plugins_scroll.max_offset().y)
     }
 
     /// How far the popup menu is scrolled and how far it could scroll (pixels), as laid out in the
@@ -5810,12 +5847,14 @@ impl OverlayHostView {
 
         let mut list = div()
             .id("plugin-manager-scroll")
+            .debug_selector(|| "plugin-manager-scroll".into())
             .occlude()
             .flex()
             .flex_col()
             .gap(px(8.))
-            .max_h(px(340.))
-            .overflow_y_scroll();
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.plugins_scroll);
 
         let split_picker = !cx.can_select_mixed_files_and_dirs() || self.force_split_plugin_picker;
 
@@ -6104,6 +6143,7 @@ impl OverlayHostView {
             .flex_col()
             .gap(px(12.))
             .w_full()
+            .min_h_0()
             .child(
                 div()
                     .flex()
@@ -6126,7 +6166,15 @@ impl OverlayHostView {
             .child(dialog_description(zn_ui_theme::tr(zn_i18n::MsgId::ChromePluginsSandboxDesc),
                 theme,
             ))
-            .child(list)
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .min_h_0()
+                    .child(list)
+                    .child(scroll_hint(&self.plugins_scroll, theme)),
+            )
             .child(
                 div()
                     .mt(px(4.))

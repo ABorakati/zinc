@@ -420,3 +420,23 @@ fn install_plugin_dialog_renders_split_file_and_folder_browse_controls(cx: &mut 
         "mixed picker platform should render unified Install Plugin button"
     );
 }
+
+/// Nobody takes the last visible plugin for the last one: the dialog uses the height of the window, and scrolls only
+/// when that is not enough.
+#[gpui::test]
+fn the_plugins_dialog_uses_the_height_of_the_window(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("plugins-height").expect("fixture");
+    let (state, _env) = open_state_with_fixture(cx, &fixture);
+    let st = state.clone();
+    let (overlay, vcx) = cx.add_window_view(move |_, cx| OverlayHostView::new(st, cx));
+    state.update(vcx, |s, cx| s.run_menu_action(MenuAction::OpenPluginManager, cx));
+    // The plugins that come with Zinc are enough to fill a small window.
+    for (height, scrolls) in [(3000., false), (480., true)] {
+        vcx.simulate_resize(size(px(1024.), px(height)));
+        draw_view(vcx, &overlay, 1024., height);
+        let list = vcx.debug_bounds("plugin-manager-scroll").expect("the list");
+        assert_eq!(vcx.read(|cx| overlay.read(cx).plugins_scroll_range()) > 1., scrolls, "{height}: {list:?}");
+        assert!(f32::from(list.top()) > 0. && f32::from(list.bottom()) < height - 40., "{height}: {list:?}");
+        assert!(f32::from(list.size.height) > if scrolls { 150. } else { 400. }, "{height}: {list:?}");
+    }
+}
