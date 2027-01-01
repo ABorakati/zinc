@@ -236,9 +236,18 @@ impl<'a> Copier<'a> {
         if source.library_id == self.library_id {
             return Err(CoreError::http(400, "the item is in this library already"));
         }
+        let (existing, updated) = (self.report.existing.len(), self.report.updated);
         if let Some(copy) = self.copy_top_level(&source, update)? {
-            if let Some(collection) = collection {
+            let existed = self.report.existing.len() > existing;
+            // A copy that was there is filed only with the answer, so that "Cancel" changes nothing.
+            if let Some(collection) = collection
+                && (!existed || update.is_some())
+                && !existing::collections_of(self.db, &copy)?.iter().any(|key| key == collection)
+            {
                 add_items_to_collection(self.db, collection, std::slice::from_ref(&copy))?;
+                if existed && self.report.updated == updated {
+                    self.report.updated += 1;
+                }
             }
             self.report.keys.push(copy);
         }

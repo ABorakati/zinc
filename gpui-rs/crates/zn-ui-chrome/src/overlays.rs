@@ -145,6 +145,8 @@ pub struct OverlayHostView {
     needs_dialog_focus: bool,
     last_group_att_open: bool,
     pub(crate) last_dialog_tag: Option<String>,
+    /// The list of differences while a copy is merged, and the number and first item it was made for.
+    copy_differences: (usize, String, gpui::ListState),
     pub(crate) needs_input_focus: bool,
     new_item_type: String,
     import_format: String,
@@ -614,6 +616,7 @@ impl OverlayHostView {
             needs_dialog_focus,
             last_group_att_open: false,
             last_dialog_tag,
+            copy_differences: (0, String::new(), gpui::ListState::new(0, gpui::ListAlignment::Top, gpui::px(200.))),
             needs_input_focus,
             identifier_resolving: false,
             new_item_type: "journalArticle".into(),

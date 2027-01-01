@@ -84,7 +84,7 @@ fn copy_options(
 
 impl OverlayHostView {
     pub(crate) fn render_add_items_dialog(
-        &self,
+        &mut self,
         dialog: AddItemsDialog,
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
@@ -672,31 +672,56 @@ impl OverlayHostView {
         div().absolute().bottom(px(theme.fixed_height(40.))).left_0().right_0().flex().justify_center().child(bar).into_any_element()
     }
 
-    fn render_copy_differences(&self, p: &CopyExistsPrompt, theme: &ThemeTokens, cx: &mut Context<Self>) -> AnyElement {
-        let mut list = div()
-            .id("copy-differences")
-            .debug_selector(|| "copy-differences".into())
-            .occlude()
-            .flex()
-            .flex_col()
-            .gap(px(14.))
-            .max_h(px(380.))
-            .overflow_y_scroll();
-        let mut paper = &None;
-        for (index, difference) in p.differences.iter().enumerate() {
-            if difference.paper != *paper {
-                paper = &difference.paper;
-                list = list.children(paper.as_ref().map(|title| {
-                    div()
-                        .flex_none()
-                        .text_size(px(13. * theme.scale))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.popover_foreground)
-                        .child(auto_bidi(title))
-                }));
+    fn render_copy_differences(&mut self, p: &CopyExistsPrompt, theme: &ThemeTokens, cx: &mut Context<Self>) -> AnyElement {
+        let base = div().id("copy-differences").debug_selector(|| "copy-differences".into()).occlude();
+        let count = p.differences.len();
+        let starts = |rows: &[CopyDifference], index: usize| index == 0 || rows[index - 1].item != rows[index].item;
+        // A long list draws only what is in view, and needs a fixed height for that. A short one is as high as its rows.
+        let list = if count > 8 {
+            let first = p.differences[0].item.as_str();
+            let (old_count, old_first, state) = &mut self.copy_differences;
+            if (*old_count, old_first.as_str()) != (count, first) {
+                state.reset(count);
+                (*old_count, *old_first) = (count, first.to_owned());
             }
-            list = list.child(self.render_copy_difference(index, difference, p, theme, cx));
-        }
+            let state = state.clone();
+            let rows = cx.processor(move |this, index: usize, _, cx| {
+                let st = this.state.read(cx);
+                let Some(AddItemsPrompt::CopyExists(p)) = st.add_items_dialog().map(|dialog| &dialog.prompt) else {
+                    return div().into_any_element();
+                };
+                let Some(difference) = p.differences.get(index).cloned() else {
+                    return div().into_any_element();
+                };
+                let starts = starts(&p.differences, index);
+                let (library, source, theme) = (p.library.clone(), p.source.clone(), cx.global::<ThemeTokens>().clone());
+                this.render_copy_difference(index, &difference, starts, [&library, &source], &theme, cx)
+                    .w_full()
+                    .pb(px(14.))
+                    .into_any_element()
+            });
+            base.h(px(380.)).child(gpui::list(state, rows).size_full())
+        } else {
+            let mut list = base.flex().flex_col().gap(px(14.)).max_h(px(380.)).overflow_y_scroll();
+            for (index, difference) in p.differences.iter().enumerate() {
+                let starts = starts(&p.differences, index);
+                list = list.child(self.render_copy_difference(index, difference, starts, [&p.library, &p.source], theme, cx));
+            }
+            list
+        };
+        let keep_all = (count > 1).then(|| {
+            let all = |name: &'static str, library: &str, keep: Keep| {
+                let text = zn_i18n::tf(MsgId::CopyKeepAll, &[("library", Arg::Text(library))]);
+                button(name, text, None, ButtonVariant::Outline, 26., theme)
+                    .debug_selector(move || name.into())
+                    .max_w_full()
+                    .overflow_hidden()
+                    .on_click(cx.listener(move |this, _, _, cx| this.state.update(cx, |st, cx| st.keep_all_copies(keep, cx))))
+            };
+            let existing = all("copy-keep-all-existing", &p.library, Keep::Existing);
+            let new = all("copy-take-all-new", &p.source, Keep::New);
+            div().flex().flex_row_dir(theme.dir).flex_wrap().gap(px(8.)).child(existing).child(new)
+        });
         div()
             .flex()
             .flex_col()
@@ -704,6 +729,7 @@ impl OverlayHostView {
             .w_full()
             .child(dialog_title(tr(MsgId::CopyChooseTitle).as_ref(), theme))
             .child(dialog_description(tr(MsgId::CopyChooseDesc), theme))
+            .children(keep_all)
             .child(list)
             .child(self.copy_exists_buttons(theme, cx, None))
             .into_any_element()
@@ -713,10 +739,21 @@ impl OverlayHostView {
         &self,
         index: usize,
         difference: &CopyDifference,
-        p: &CopyExistsPrompt,
+        // The first difference of its paper shows the title, when there are several papers.
+        starts: bool,
+        [library, source]: [&str; 2],
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> Div {
+        let paper = difference.paper.as_ref().filter(|_| starts).map(|title| {
+            div()
+                .flex_none()
+                .pb(px(8.))
+                .text_size(px(13. * theme.scale))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.popover_foreground)
+                .child(auto_bidi(title))
+        });
         let (picture, label) = match difference.kind {
             PartKind::Field => ("info", difference.label.clone().into()),
             PartKind::File => ("paperclip", difference.label.clone().into()),
@@ -764,8 +801,8 @@ impl OverlayHostView {
         };
         let heading = |library: &str, date: &str| SharedString::from(format!("{library} · {date}"));
         let existing =
-            choice("copy-keep-existing", Keep::Existing, heading(&p.library, &difference.existing.changed), Some(&difference.existing));
-        let new = choice("copy-take-new", Keep::New, heading(&p.source, &difference.new.changed), Some(&difference.new));
+            choice("copy-keep-existing", Keep::Existing, heading(library, &difference.existing.changed), Some(&difference.existing));
+        let new = choice("copy-take-new", Keep::New, heading(source, &difference.new.changed), Some(&difference.new));
         let both = (difference.kind != PartKind::Field)
             .then(|| choice("copy-keep-both", Keep::Both, tr(MsgId::CopyKeepBoth), None));
         div()
@@ -773,6 +810,7 @@ impl OverlayHostView {
             .flex_col()
             .flex_none()
             .gap(px(4.))
+            .children(paper)
             .child(
                 div()
                     .flex()

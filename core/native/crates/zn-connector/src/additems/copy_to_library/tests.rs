@@ -93,6 +93,29 @@ fn path(item: &Source) -> &Path {
 }
 
 #[test]
+fn an_existing_copy_is_filed_only_when_it_is_updated() {
+    let rig = Rig::new();
+    let paper = rig.paper();
+    let mut group = rig.group(1, true, true);
+    let copy = rig.copy(&paper, &group, CopyOptions::default()).keys.remove(0);
+    let shelf = create_collection(&rig.db, "Shelf", None, Some(group.library_id), CreateCollectionOptions::default()).unwrap().key;
+    group.collection = Some(shelf.clone());
+    let filed = || get_item_detail(&rig.db, &copy).unwrap().unwrap().collections;
+
+    assert_eq!(rig.copy(&paper, &group, CopyOptions::default()).existing, [paper.clone()]);
+    assert!(filed().is_empty(), "the question is still open");
+
+    let merge = super::existing::Update::Merge(Vec::new());
+    let run = || {
+        let keys = std::slice::from_ref(&paper);
+        copy_items_with_fs(&rig.db, &NativeFs, keys, &group, CopyOptions::default(), Some(&merge), &rig.env).unwrap().updated
+    };
+    assert_eq!(run(), 1, "filing it is a change");
+    assert_eq!(filed(), [shelf]);
+    assert_eq!(run(), 0);
+}
+
+#[test]
 fn a_paper_goes_to_a_group_with_its_pdf_link_annotations_and_tags() {
     let rig = Rig::new();
     let paper = rig.paper();

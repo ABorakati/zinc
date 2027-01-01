@@ -154,6 +154,11 @@ impl AppState {
         }
     }
 
+    /// The same side for every difference in the panel.
+    pub fn keep_all_copies(&mut self, keep: Keep, cx: &mut Context<Self>) {
+        self.update_copy_exists_dialog(|prompt| prompt.differences.iter_mut().for_each(|row| row.keep = keep), cx);
+    }
+
     /// "Overwrite" and "Merge" in the dialog. "Merge" asks what to keep where the two differ.
     pub fn answer_copy_exists(&mut self, overwrite: bool, cx: &mut Context<Self>) {
         let Some(ActiveDialog::AddItems(AddItemsDialog { prompt: AddItemsPrompt::CopyExists(prompt), .. })) =
@@ -211,6 +216,7 @@ impl AppState {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod job {
+    use std::collections::HashMap;
     use std::sync::PoisonError;
 
     use gpui::{AsyncApp, Context, WeakEntity};
@@ -352,13 +358,15 @@ mod job {
                     }
                     match result {
                         Ok(mut found) => {
-                            let seen = &prompt.differences;
+                            let seen: HashMap<_, _> =
+                                prompt.differences.iter().map(|old| ((old.item.as_str(), old.part.as_str()), old)).collect();
                             let mut all_seen = true;
                             for row in &mut found {
-                                let same = |old: &&CopyDifference| CopyDifference { keep: Keep::Existing, ..(*old).clone() } == *row;
-                                match seen.iter().find(same) {
-                                    Some(old) => row.keep = old.keep,
-                                    None => all_seen = false,
+                                let old = seen.get(&(row.item.as_str(), row.part.as_str())).copied();
+                                row.keep = old.map_or(Keep::Existing, |old| old.keep);
+                                if old != Some(&*row) {
+                                    row.keep = Keep::Existing;
+                                    all_seen = false;
                                 }
                             }
                             if all_seen && !only_ask {

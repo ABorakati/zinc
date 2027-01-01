@@ -4920,7 +4920,8 @@
     "copy_to.ai_notes_left_out": "AI notes left out: {count}",
     "copy_to.files_not_allowed": "Files left out, because the group does not allow them: {count}",
     "copy_to.files_missing": "Files left out, because they are not on this computer: {count}",
-    "copy_to.notes_hint": "“Copy to…” in the right-click menu can include them.",
+    "copy_to.notes_hint": "To include notes, right-click the item and choose “Copy to…”.",
+    "copy_to.keep_all": "All from “{library}”",
     "copy_to.exists_title": {
       "one": "{count} item is already in “{library}”",
       "other": "{count} items are already in “{library}”"

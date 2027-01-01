@@ -396,7 +396,7 @@ impl Copier<'_> {
     }
 }
 
-fn collections_of(db: &dyn SqlBackend, key: &str) -> CoreResult<Vec<String>> {
+pub(super) fn collections_of(db: &dyn SqlBackend, key: &str) -> CoreResult<Vec<String>> {
     let rows = db.query_rows(
         "SELECT collection_key FROM collection_items WHERE item_key = ?",
         &[SqlValue::Text(key.to_owned())],

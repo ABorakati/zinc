@@ -5358,7 +5358,8 @@
     "copy_to.ai_notes_left_out": "ملاحظات الذكاء الاصطناعي التي لم تُنسخ: {count}",
     "copy_to.files_not_allowed": "ملفات لم تُنسخ لأن المجموعة لا تسمح بها: {count}",
     "copy_to.files_missing": "ملفات لم تُنسخ لأنها غير موجودة على هذا الكمبيوتر: {count}",
-    "copy_to.notes_hint": "يمكن لخيار «نسخ إلى…» في قائمة النقر بزر الفأرة الأيمن تضمينها.",
+    "copy_to.notes_hint": "لتضمين الملاحظات، انقر العنصر بزر الفأرة الأيمن واختر «نسخ إلى…».",
+    "copy_to.keep_all": "الكل من «{library}»",
     "copy_to.exists_title": {
       "zero": "{count} عنصر موجود بالفعل في «{library}»",
       "one": "عنصر واحد ({count}) موجود بالفعل في «{library}»",

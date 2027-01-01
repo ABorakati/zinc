@@ -162,7 +162,7 @@ fn a_paper_dropped_on_a_library_is_copied(cx: &mut TestAppContext) {
     assert_eq!(items(&fixture, 1), mine, "the originals stay");
     let (title, details, kind) = last_toast(&state, cx);
     assert_eq!((title.as_str(), kind), ("Copied 1 item to “Lab group”", ToastKind::Success));
-    assert_eq!(details, "Notes left out: 1\nAI notes left out: 1\n“Copy to…” in the right-click menu can include them.");
+    assert_eq!(details, "Notes left out: 1\nAI notes left out: 1\nTo include notes, right-click the item and choose “Copy to…”.");
 
     let toasts = cx.read(|cx| state.read(cx).toasts.len());
     drag_paper(cx, "group-lib-2");
@@ -349,6 +349,17 @@ fn a_copy_that_exists_is_merged_or_overwritten(cx: &mut TestAppContext) {
         other => panic!("{other:?}"),
     });
     assert_eq!(keeps, [Keep::New, Keep::Existing, Keep::Both]);
+
+    // One click for all of them, and back.
+    for (name, keep) in [("copy-take-all-new", Keep::New), ("copy-keep-all-existing", Keep::Existing)] {
+        click(cx, name);
+        cx.read(|cx| match &state.read(cx).add_items_dialog().unwrap().prompt {
+            AddItemsPrompt::CopyExists(p) => assert!(p.differences.iter().all(|d| d.keep == keep), "{name}"),
+            other => panic!("{other:?}"),
+        });
+    }
+    click(cx, named("copy-take-new", title));
+    click(cx, named("copy-keep-both", file));
 
     // A sync changes the title meanwhile: nothing is merged, and only the title must be chosen again.
     let before = items(&fixture, GROUP);
