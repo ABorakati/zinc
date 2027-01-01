@@ -432,7 +432,7 @@ impl<'a> Copier<'a> {
     fn erase(&self, key: &str) -> CoreResult<()> {
         for item in sources(self.db, "(i.key = ?1 OR i.parent_key = ?1)", key)? {
             let folder = path_dirname(item.path.as_deref().unwrap_or_default());
-            if item.link_mode == "imported_url" && path_basename(&folder) == item.key {
+            if path_basename(&folder) == item.key {
                 for name in self.fs.read_dir(&folder).unwrap_or_default() {
                     self.fs.remove_file(&format!("{folder}/{name}"))?;
                 }
@@ -488,6 +488,6 @@ pub fn copy_items_with_fs(
     Ok(copier.report)
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 #[path = "copy_to_library/tests.rs"]
 mod tests;

@@ -121,6 +121,7 @@ fn a_paper_goes_to_a_group_with_its_pdf_link_annotations_and_tags() {
     let paper = rig.paper();
     let pdf = rig.file(Some(&paper), "paper.pdf", "application/pdf", "imported_file");
     rig.patch(&pdf, json!({ "tags": [{ "tag": "scan" }] }));
+    std::fs::write(path(&rig.get(&pdf)).with_file_name("other.txt"), "not the attachment").unwrap();
     let mark = json!({ "id": "MARK2345", "key": "MARK2345", "version": 7, "type": "highlight", "text": "nice", "sortIndex": "1" });
     upsert_annotations(&rig.db, &pdf, &[mark]).unwrap();
     set_hidden_annotations(&rig.db, &pdf, &["GONE2345".to_owned()]).unwrap();
@@ -140,6 +141,7 @@ fn a_paper_goes_to_a_group_with_its_pdf_link_annotations_and_tags() {
     assert_eq!(detail.data["creators"][0]["lastName"], "Lovelace");
     assert_eq!(detail.data["tags"], rig.get(&paper).data["tags"]);
     assert!(!detail.data.contains_key("inPublications"), "My Publications is part of My Library only");
+    assert!(!detail.data.contains_key("linkMode"));
     assert_eq!(detail.collections, [collection]);
 
     let children = rig.children(copy);
@@ -159,6 +161,7 @@ fn a_paper_goes_to_a_group_with_its_pdf_link_annotations_and_tags() {
     // Two files: writing into one, as a PDF viewer does, leaves the other as it was.
     let original = rig.get(&pdf);
     assert_eq!(path(file).parent().unwrap(), rig.root.join("storage").join(&file.key));
+    assert_eq!(std::fs::read_dir(path(file).parent().unwrap()).unwrap().count(), 1);
     std::fs::write(path(&original), "annotated").unwrap();
     assert_eq!(std::fs::read_to_string(path(file)).unwrap(), "paper.pdf");
     assert_eq!(get_annotations(&rig.db, &pdf).unwrap()[0]["id"], "MARK2345");
@@ -184,6 +187,10 @@ fn notes_and_agent_files_come_along_only_when_asked() {
     assert_eq!(options(&[&with_note, &paper]), (false, true));
     rig.item(json!({ "itemType": "note", "note": "<p>private</p>", "parentItem": paper }));
     assert_eq!(options(&[&paper]), (true, true));
+    let (noted, described) = (rig.paper(), rig.paper());
+    rig.item(json!({ "itemType": "note", "note": "<p>private</p>", "parentItem": noted }));
+    rig.file(Some(&described), "AGENTS.md", "text/markdown", "imported_file");
+    assert_eq!(options(&[&noted, &described]), (true, true));
     let kinds = |report: &CopyReport| {
         let children = rig.children(&report.keys[0]);
         (children.iter().any(|c| c.item_type == "note"), children.iter().any(Source::is_agent_file), children.len())
@@ -229,11 +236,17 @@ fn copying_again_finds_the_copy_and_its_original() {
     let third = rig.copy(&copy, &other, ALL).keys.remove(0);
     assert_eq!(rig.copy(&copy, &other, ALL).keys, [third.as_str()]);
     assert_eq!(rig.copy(&third, &group, ALL).keys, [copy.as_str()]);
+    let fourth = rig.group(3, true, true);
+    let twice = copy_items_with_fs(&rig.db, &NativeFs, &[copy.clone(), copy.clone()], &fourth, ALL, None, &rig.env).unwrap();
+    assert_eq!((twice.copied, twice.existing), (1, vec![copy.clone()]));
     // A link to a group stays when another one is added, and a copy in the trash does not count.
     rig.patch(&copy, json!({ "deleted": 1 }));
     let fresh = rig.copy(&paper, &group, ALL);
     assert!(fresh.existing.is_empty() && fresh.keys[0] != copy);
     assert_eq!(same_as(&rig.get(&paper).data).len(), 2);
+    // Zotero writes a single link as text.
+    let single = json!({ "relations": { SAME_AS: "http://zotero.org/groups/1/items/AAAA2222" } });
+    assert_eq!(same_as(single.as_object().unwrap()), ["http://zotero.org/groups/1/items/AAAA2222"]);
 }
 
 #[test]
@@ -295,23 +308,34 @@ fn a_storage_folder_of_the_users_choice_is_for_my_library_only() {
     let view = rig.env.storage_view.as_mut().unwrap();
     view.dir = Some(rig.root.join("papers").to_string_lossy().into_owned());
     (view.auto, view.linked, view.allowed_ext) = (true, true, Vec::new());
+    view.rename = false;
     let own = |rig: &Rig, item: &Source| path(item).starts_with(rig.root.join("storage"));
     let paper = rig.paper();
     for (name, kind, mode) in [
         ("paper.pdf", "application/pdf", "imported_file"),
         ("page.html", "text/html", "imported_url"),
         ("AGENTS.md", "text/markdown", "imported_file"),
+        ("from-the-web.pdf", "application/pdf", "imported_url"),
+        ("manual.html", "text/html", "imported_file"),
     ] {
         rig.file(Some(&paper), name, kind, mode);
     }
+    // A copy keeps its name, also when new files are named after their paper.
+    rig.env.storage_view.as_mut().unwrap().rename = true;
     let in_group = rig.copy(&paper, &rig.group(1, true, true), ALL).keys.remove(0);
     assert!(rig.children(&in_group).iter().all(|file| own(&rig, file) && file.link_mode != "linked_file"));
 
     rig.patch(&paper, json!({ "relations": {} }));
     let back = rig.copy(&in_group, &CopyTarget { library_id: USER_LIBRARY, collection: None }, ALL).keys.remove(0);
+    let mut names = Vec::new();
     for file in rig.children(&back) {
-        assert_eq!(own(&rig, &file), path(&file).extension().unwrap() != "pdf", "{:?}", file.path);
+        // The original has the name in the folder already.
+        let name = path(&file).file_name().unwrap().to_str().unwrap().replace(" (2)", "");
+        assert_eq!(own(&rig, &file), ["page.html", "AGENTS.md"].contains(&name.as_str()), "{:?}", file.path);
+        names.push(name);
     }
+    names.sort();
+    assert_eq!(names, ["AGENTS.md", "from-the-web.pdf", "manual.html", "page.html", "paper.pdf"]);
 }
 
 #[test]
@@ -361,7 +385,7 @@ fn a_file_or_note_is_copied_only_with_its_item() {
     let group = rig.group(98, true, true);
     let paper = rig.paper();
     let pdf = rig.file(Some(&paper), "a.pdf", "application/pdf", "imported_file");
-    let loose = rig.file(None, "b.pdf", "application/pdf", "imported_file");
+    let loose = rig.file(None, "b.bin", "application/pdf", "imported_file");
     let before = rig.count();
     let copy = |keys: &[&String]| {
         let keys: Vec<String> = keys.iter().map(|key| (*key).clone()).collect();
@@ -374,6 +398,9 @@ fn a_file_or_note_is_copied_only_with_its_item() {
 
     let report = copy(&[&paper, &pdf, &loose]);
     assert_eq!((report.copied, report.parts_left_out, report.problems.len()), (2, 0, 0));
+    let copies: Vec<Source> = report.keys.iter().map(|key| rig.get(key)).collect();
+    assert!(copies.iter().all(|copy| copy.library_id == group.library_id));
+    assert_eq!(copies[1].content_type.as_deref(), Some("application/pdf"));
 }
 
 #[test]
@@ -475,7 +502,7 @@ mod existing_copies {
     fn merging_adds_what_is_missing() {
         let pair = Pair::new();
         let rig = &pair.rig;
-        rig.patch(&pair.copy, json!({ "tags": [{ "tag": "mine" }], "DOI": "" }));
+        rig.patch(&pair.copy, json!({ "tags": [{ "tag": "mine" }], "DOI": "", "creators": [] }));
         rig.item(json!({ "itemType": "note", "note": "<p>two</p>", "parentItem": pair.paper }));
         rig.item(json!({ "itemType": "note", "note": "<p>theirs</p>", "parentItem": pair.copy }));
         rig.item(json!({ "itemType": "attachment", "linkMode": "linked_url", "title": "Page", "url": "https://example.org", "parentItem": pair.paper }));
@@ -488,6 +515,7 @@ mod existing_copies {
         assert_eq!((report.updated, report.notes_left_out), (1, 1), "the note that is there already does not count");
         assert_eq!(pair.pieces(), ["<p>one</p>", "<p>theirs</p>", "AGENTS.md", "https://example.org", "paper.pdf"]);
         assert_eq!(rig.get(&pair.copy).data["DOI"], "10.1000/1");
+        assert_eq!(rig.get(&pair.copy).data["creators"][0]["lastName"], "Lovelace");
         let tags = rig.get(&pair.copy).data["tags"].as_array().unwrap().iter().map(|tag| tag["tag"].clone()).collect::<Vec<_>>();
         assert_eq!(tags, ["mine", "qubits", "auto"]);
         let mut marks: Vec<_> = get_annotations(&rig.db, &pair.twin(&pair.pdf)).unwrap().iter().map(|a| a["text"].clone()).collect();
@@ -620,6 +648,12 @@ mod existing_copies {
         assert_eq!(get_item_detail(&rig.db, &own).unwrap().unwrap().data["deleted"], 1);
         assert_eq!((pair.update(ALL, &Update::Overwrite).updated, pair.differences(ALL)), (0, Vec::new()));
 
+        // One change is enough, also when it is only a field that the original does not have.
+        for patch in [json!({ "title": "My title" }), json!({ "abstractNote": "only here" })] {
+            rig.patch(&pair.copy, patch);
+            assert_eq!(pair.update(ALL, &Update::Overwrite).updated, 1);
+        }
+
         // Another item type has other fields.
         rig.patch(&pair.paper, json!({ "itemType": "book", "publisher": "Press" }));
         pair.update(ALL, &Update::Overwrite);
@@ -628,12 +662,73 @@ mod existing_copies {
     }
 
     #[test]
+    fn ai_notes_that_are_not_asked_for_are_not_compared() {
+        let pair = Pair::new();
+        let agents = pair.rig.children(&pair.paper).into_iter().find(Source::is_agent_file).unwrap().key;
+        for key in [&pair.pdf, &agents] {
+            pair.write(key, "changed");
+        }
+        let parts = |options| pair.differences(options).into_iter().map(|d| d.part).collect::<Vec<_>>();
+        assert_eq!(parts(CopyOptions::default()), [pair.pdf.as_str()]);
+        assert_eq!(parts(ALL), [pair.pdf.as_str(), agents.as_str()]);
+    }
+
+    #[test]
+    fn links_are_compared_by_their_address() {
+        let pair = Pair::new();
+        let rig = &pair.rig;
+        let link = |parent: &str, url: &str| {
+            rig.item(json!({ "itemType": "attachment", "linkMode": "linked_url", "title": "Page", "url": url, "parentItem": parent }))
+        };
+        let changed = link(&pair.paper, "https://example.org/a");
+        pair.update(ALL, &MERGE);
+        rig.patch(&changed, json!({ "url": "https://example.org/b" }));
+        let found = pair.differences(ALL);
+        assert_eq!(found.len(), 1);
+        assert_eq!((&found[0].part, found[0].kind), (&changed, PartKind::File));
+        assert_eq!((&found[0].existing.value, &found[0].new.value), (&json!("https://example.org/a"), &json!("https://example.org/b")));
+
+        // A stored page is not the same as a link to it.
+        let page = rig.file(Some(&pair.copy), "page.html", "text/html", "imported_url");
+        rig.patch(&page, json!({ "url": "https://example.org/c" }));
+        link(&pair.paper, "https://example.org/c");
+        pair.update(ALL, &Update::Merge(vec![pair.choose(&changed, Keep::New)]));
+        assert_eq!(
+            pair.pieces(),
+            ["<p>one</p>", "AGENTS.md", "https://example.org/b", "https://example.org/c", "page.html", "paper.pdf"]
+        );
+    }
+
+    #[test]
     fn files_of_the_copy_stay_when_the_original_cannot_be_read() {
         let pair = Pair::new();
-        std::fs::remove_file(path(&pair.rig.get(&pair.pdf))).unwrap();
+        let rig = &pair.rig;
+        let own = |copy: &str| {
+            rig.file(Some(copy), "theirs.pdf", "application/pdf", "imported_file");
+            rig.item(json!({ "itemType": "note", "note": "<p>theirs</p>", "parentItem": copy }));
+        };
+        own(&pair.copy);
+        std::fs::remove_file(path(&rig.get(&pair.pdf))).unwrap();
         assert_eq!(pair.differences(ALL), []);
         let report = pair.update(ALL, &Update::Overwrite);
-        assert_eq!((report.files_missing, pair.pieces().len()), (1, 3), "{:?}", pair.pieces());
+        assert_eq!(report.files_missing, 1);
+        assert_eq!(pair.pieces(), ["<p>one</p>", "AGENTS.md", "paper.pdf", "theirs.pdf"], "only the note goes");
+
+        // That says nothing about the next paper: all of its files can be read.
+        let second = rig.paper();
+        let second_copy = rig.copy(&second, &pair.group, ALL).keys.remove(0);
+        own(&second_copy);
+        let keys = [pair.paper.clone(), second];
+        let run = || copy_items_with_fs(&rig.db, &NativeFs, &keys, &pair.group, ALL, Some(&Update::Overwrite), &rig.env).unwrap();
+        run();
+        assert!(rig.children(&second_copy).is_empty());
+
+        // The same when the group does not take files any more.
+        own(&second_copy);
+        rig.file(Some(&pair.paper), "new.pdf", "application/pdf", "imported_file");
+        rig.group(1, true, false);
+        assert!(run().files_not_allowed > 0);
+        assert!(rig.children(&second_copy).is_empty());
     }
 
     #[test]
@@ -642,6 +737,7 @@ mod existing_copies {
         let rig = &pair.rig;
         rig.patch(&pair.paper, json!({ "title": "New title" }));
         rig.item(json!({ "itemType": "note", "note": "<p>two</p>", "parentItem": pair.paper }));
+        rig.file(Some(&pair.paper), "new.pdf", "application/pdf", "imported_file");
         rig.db.execute(
             "INSERT INTO annotations(key, attachment_key, data, date_modified) VALUES('MARK2345', ?, 'broken', '')",
             &[SqlValue::Text(pair.pdf.clone())],
