@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gpui::{App, AppContext as _, IntoElement as _, TestAppContext, point, px, size};
+use gpui::{App, AppContext as _, Context, IntoElement as _, TestAppContext, point, px, size};
 use zn_base::traits::{SqlBackend, SqlValue};
 use zn_db::db::libraries::USER_LIBRARY;
 use zn_ui_state::{ActiveTab, AppState, GroupBy, ToastKind};
@@ -440,6 +440,13 @@ fn wait_for_full_load(h: &ZnTestHarness, cx: &mut App) {
     }
 }
 
+/// Groups the list while none is on screen, as at the start: only then does it come in parts.
+fn load_in_parts(st: &mut AppState, group_by: GroupBy, cx: &mut Context<AppState>) {
+    st.items.clear();
+    st.set_group_by(group_by, cx);
+    assert!(st.items.len() < BIG, "the rest is not in the list yet");
+}
+
 #[gpui::test]
 fn a_big_library_loads_its_first_rows_and_then_only_the_rest(cx: &mut TestAppContext) {
     let fixture = seed_large_library(BIG).expect("seed temp library");
@@ -448,7 +455,7 @@ fn a_big_library_loads_its_first_rows_and_then_only_the_rest(cx: &mut TestAppCon
         wait_for_full_load(&h, cx);
 
         // A new query shows its first rows and groups. The background load adds only the rest.
-        h.state.update(cx, |st, cx| st.set_group_by(GroupBy::ItemType, cx));
+        h.state.update(cx, |st, cx| load_in_parts(st, GroupBy::ItemType, cx));
         wait_for_full_load(&h, cx);
 
         let st = h.state.read(cx);
@@ -475,10 +482,9 @@ fn an_item_removed_while_the_rest_loads_does_not_lose_the_rest(cx: &mut TestAppC
         let h = ZnTestHarness::from_fixture(fx, cx).expect("mount harness");
         wait_for_full_load(&h, cx);
         h.state.update(cx, |st, cx| {
-            st.set_group_by(GroupBy::ItemType, cx);
+            load_in_parts(st, GroupBy::ItemType, cx);
             // Time for the rest to be read. It is only added to the list after this update.
             std::thread::sleep(Duration::from_millis(500));
-            assert!(st.items.len() < BIG, "the rest is not in the list yet");
             let gone = st.items.remove(3).key;
             st.total_items -= 1;
             let conn = zn_db::db::rusqlite_backend::RusqliteBackend::open_file(&st.db_path);
@@ -504,7 +510,7 @@ fn changing_the_grouping_mid_load_discards_the_stale_load(cx: &mut TestAppContex
         wait_for_full_load(&h, cx);
 
         // Start one load, wait deterministically for at least one streamed batch, then switch views.
-        h.state.update(cx, |st, cx| st.set_group_by(GroupBy::ItemType, cx));
+        h.state.update(cx, |st, cx| load_in_parts(st, GroupBy::ItemType, cx));
         let mid_deadline = Instant::now() + Duration::from_secs(10);
         loop {
             poll(&h, cx);
