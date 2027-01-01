@@ -2006,16 +2006,13 @@ fn cited_paper(db: &RusqliteBackend, key: &str) -> HostResult<Option<(String, Va
 
 /// The text of "Copy Reference", or of "Copy Citation" with `as-citations`.
 fn cite_quick_copy(ctx: &PluginHostContext, args: &[Value]) -> HostResult {
-    let keys = list(arg(args, 0), "items")?;
-    if keys.len() > MAX_KEYS {
-        return Err(invalid(format!("more than {MAX_KEYS} keys")));
-    }
-    let as_citations = arg(args, 1).as_bool().unwrap_or(false);
+    let keys = keys_arg(arg(args, 0))?;
+    let as_citations = boolean(arg(args, 1), "as-citations")?;
     let items = ctx.with_db(false, |db| {
         let mut seen = HashSet::new();
         let mut items = Vec::new();
-        for key in keys {
-            if let Some((paper, data)) = cited_paper(db, string(key, "items")?)?
+        for key in &keys {
+            if let Some((paper, data)) = cited_paper(db, key)?
                 && seen.insert(paper)
             {
                 items.push(data);
@@ -2025,11 +2022,12 @@ fn cite_quick_copy(ctx: &PluginHostContext, args: &[Value]) -> HostResult {
     })?;
     let runtime = &ctx.cite_runtime;
     let style = runtime.quick_copy_style();
-    let render = |format| -> HostResult<String> {
+    let render = |format| -> HostResult<Option<String>> {
         let made = runtime
             .format_references(runtime.document_engine(), &style, &items, format, as_citations)
             .map_err(|e| internal(format_args!("cite.quick-copy failed: {e:#}")))?;
-        Ok(if as_citations { made.citation } else { made.bibliography })
+        let text = if as_citations { made.citation } else { made.bibliography };
+        Ok((!text.trim().is_empty()).then_some(text))
     };
     Ok(json!({ "html": render(CiteOutputFormat::Html)?, "text": render(CiteOutputFormat::Text)? }))
 }
@@ -5297,6 +5295,7 @@ mod tests {
         assert_eq!(copy(json!(["QUIET001"]), true)["text"], "[1]");
         // A note stands for its paper, which is there once.
         assert_eq!(copy(json!(["NOTE0001", "QUIET001", "MISSING1"]), false), reference);
+        assert_eq!(copy(json!(["MISSING1"]), false), json!({ "html": null, "text": null }));
 
         // `cite.format` without a style uses the same one, and numbers the list.
         let request = json!({

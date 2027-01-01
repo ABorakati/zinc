@@ -870,8 +870,9 @@ interface cite {
     text: option<string>,
   }
 
-  /// What Quick Copy would put on the clipboard for these items with the user's settings: the Quick Copy format
-  /// (a bibliography, a citation, or an export translator). Zotero.QuickCopy.getContentFromItems.
+  /// What "Copy Reference" puts on the clipboard for these items, in the style that the user chose, or with
+  /// `as-citations` what "Copy Citation" does. Nothing when the style has no such text, or none of the items exists.
+  /// Zotero.QuickCopy.getContentFromItems. Needs `library.cite`.
   quick-copy: func(items: list<item-key>, as-citations: bool) -> result<quick-copy-result, error>;
 
   record quick-copy-settings {
