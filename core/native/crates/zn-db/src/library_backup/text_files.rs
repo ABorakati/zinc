@@ -444,8 +444,11 @@ mod tests {
         assert!(other.len() <= 6, "{other:?}");
 
         db.execute_batch("DELETE FROM items WHERE key > 'PAPER255'").unwrap();
-        folder.back_up().unwrap();
+        let removed = folder.back_up().unwrap();
         assert!(!folder.at("backup/2-records/items/00000002.sql").exists(), "its records are gone");
+        let last = folder.files();
+        let names: std::collections::BTreeSet<&String> = after.keys().chain(last.keys()).collect();
+        assert_eq!(removed.changed, names.into_iter().filter(|name| after.get(*name) != last.get(*name)).count());
     }
 
     #[test]
@@ -510,12 +513,85 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_list_cannot_remove_another_file() {
+        let folder = Folder::new("list");
+        let _db = library(&folder);
+        folder.back_up().unwrap();
+        let list = std::fs::read_to_string(folder.at("backup/files.txt")).unwrap();
+        for name in ["../mine.sql", "mine.sql", "2-records/mine.sql", "2-records/../mine.sql", "2-records/items/mine.txt"] {
+            let mine = folder.at("backup").join(name);
+            std::fs::write(&mine, "mine").unwrap();
+            std::fs::write(folder.at("backup/files.txt"), format!("{list}{}  {name}\n", sha256_hex(b"mine"))).unwrap();
+            assert!(library_from_text_files(&folder.at("backup"), &folder.at("again.sqlite")).is_err(), "{name}");
+            folder.back_up().unwrap();
+            assert_eq!(std::fs::read(&mine).unwrap(), b"mine", "{name}");
+            assert_eq!(std::fs::read_to_string(folder.at("backup/files.txt")).unwrap(), list, "{name}");
+        }
+    }
+
+    #[test]
+    fn only_files_with_records_have_the_name_of_one() {
+        for name in ["2-records/items/00000000.sql", "2-records/item_tags/-0000001.sql"] {
+            assert!(is_record_file(name), "{name}");
+        }
+        for name in [
+            "",
+            "2-records",
+            "2-records/items",
+            "2-records//00000000.sql",
+            "2-records/../00000000.sql",
+            "2-records/items/.sql",
+            "2-records/items/00000000.txt",
+            "2-records/items/0.0.sql",
+            "2-records/items/00000000.sql/more",
+            "other/items/00000000.sql",
+            "/2-records/items/00000000.sql",
+        ] {
+            assert!(!is_record_file(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_file_in_the_place_of_the_folder_is_an_error_and_stays() {
+        let folder = Folder::new("file");
+        let _db = library(&folder);
+        let file = folder.at("backup");
+        std::fs::write(&file, "mine").unwrap();
+        assert!(is_empty(&file).is_err() && remove_folder(&file).is_err() && folder.back_up().is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"mine");
+        assert!(is_empty(&folder.at("none")).unwrap());
+        remove_folder(&folder.at("none")).unwrap();
+    }
+
+    #[test]
+    fn the_error_names_five_damaged_files_and_counts_the_others() {
+        let folder = Folder::new("five");
+        let _db = library(&folder);
+        folder.back_up().unwrap();
+        let names: Vec<String> = folder.files().into_keys().filter(|name| is_record_file(name)).collect();
+        let error = || library_from_text_files(&folder.at("backup"), &folder.at("again.sqlite")).unwrap_err().to_string();
+        for (removed, name) in names.iter().take(7).enumerate() {
+            std::fs::remove_file(folder.at("backup").join(name)).unwrap();
+            let error = error();
+            assert_eq!(names.iter().filter(|name| error.contains(*name)).count(), (removed + 1).min(5), "{error}");
+            let more = ["", "", "", "", "", " and 1 more", " and 2 more"][removed];
+            assert!(error.ends_with(more) && error.contains(" more") != more.is_empty(), "{error}");
+        }
+    }
+
+    #[test]
     fn the_check_finds_every_difference() {
         let folder = Folder::new("check");
         let db = library(&folder);
         db.execute_batch("INSERT INTO meta(name, value) VALUES('some', 'text')").unwrap();
         let copy = folder.at("copy.sqlite");
         copy_without_cache_data(&folder.library(), &copy).unwrap();
+        // Without the triggers, each line below changes nothing but what it names.
+        let plain = RusqliteBackend::open_file(&copy.to_string_lossy()).unwrap();
+        for trigger in plain.query_rows("SELECT name FROM sqlite_master WHERE type = 'trigger'", &[]).unwrap() {
+            plain.execute_batch(&format!("DROP TRIGGER \"{}\"", trigger.get_str("name").unwrap())).unwrap();
+        }
+        drop(plain);
         check_same(&copy, &copy).unwrap();
         for sql in [
             "DELETE FROM items WHERE key = 'PAPER007'",
