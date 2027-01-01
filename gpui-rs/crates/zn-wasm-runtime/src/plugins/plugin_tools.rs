@@ -556,10 +556,12 @@ mod tests {
         let spin = offered("spin").expect("offered");
         std::thread::scope(|scope| {
             let running = scope.spawn(|| call(&spin));
-            for _ in 0..20 {
+            // The call itself takes it for a moment, at the start and at the end.
+            let free = (0..20).filter(|_| {
                 std::thread::sleep(Duration::from_millis(20));
-                assert!(host.try_lock().is_ok(), "the app would wait for the plugin");
-            }
+                host.try_lock().is_ok()
+            });
+            assert!(free.count() >= 15, "the app would wait for the plugin");
             assert!(running.join().unwrap().is_err());
         });
         assert_eq!(offered("say.it"), None, "the plugin was turned off");
