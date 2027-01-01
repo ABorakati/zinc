@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 use zn_base::traits::SqlBackend;
 use zn_db::db::rusqlite_backend::RusqliteBackend;
 use zn_db::files::storage::NativeFs;
-use zn_db::library_backup::{Content, files_are_read, has_files_to_read, write_backup};
+use zn_db::library_backup::{
+    Content, files_are_read, has_files_to_read, library_from_text_files, write_backup, write_backup_as_text_files,
+};
 use zn_search::extract::service::{ExtractOptions, extract_fulltext_with};
 use zn_search::search::fts::{SearchOpts, rebuild_search_index, search_items};
 use zn_search::search::repair::{Repair, repair};
@@ -230,9 +232,14 @@ fn a_restored_library_holds_and_finds_the_same() {
         assert!(!before[table].is_empty(), "the made-up library has no {table}");
     }
 
-    for content in [Content::Everything, Content::WithoutCacheData] {
+    for (content, text_files) in [(Content::Everything, false), (Content::WithoutCacheData, false), (Content::WithoutCacheData, true)] {
         let out = home.path("backup.sqlite");
-        write_backup(&library, Path::new(&out), content).unwrap();
+        if text_files {
+            write_backup_as_text_files(&library, &home.0.join("text")).unwrap();
+            library_from_text_files(&home.0.join("text"), Path::new(&out)).unwrap();
+        } else {
+            write_backup(&library, Path::new(&out), content).unwrap();
+        }
         if content == Content::WithoutCacheData {
             let copy = RusqliteBackend::open_readonly(&out).unwrap();
             let kept = rows(&copy, "SELECT attachment_key AS v FROM fulltext ORDER BY 1");

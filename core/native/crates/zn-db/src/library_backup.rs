@@ -3,6 +3,10 @@
 //! A backup is a library file with a mark in its `meta` table. When Zinc opens it as the library,
 //! it makes the missing data again and removes the mark.
 
+mod text_files;
+
+pub use text_files::{TextFiles, library_from_text_files, write_backup_as_text_files};
+
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -47,12 +51,7 @@ pub fn write_backup(library: &str, out: &Path, content: Content) -> CoreResult<W
     if !Path::new(library).is_file() {
         return Err(CoreError::InvalidInput(format!("there is no library at {library}")));
     }
-    if std::fs::symlink_metadata(out).is_ok() && !is_backup(out) {
-        return Err(CoreError::InvalidInput(format!(
-            "{} is not a backup made by Zinc, so it was not replaced",
-            out.display()
-        )));
-    }
+    check_target(out)?;
     let partial = beside(out, ".partial");
     // What a stopped backup left. SQLite would undo its journal in the new file.
     remove_partial(&partial)?;
@@ -64,6 +63,17 @@ pub fn write_backup(library: &str, out: &Path, content: Content) -> CoreResult<W
         }
     }
     written
+}
+
+/// Only a backup is replaced, never another file.
+fn check_target(out: &Path) -> CoreResult<()> {
+    if std::fs::symlink_metadata(out).is_ok() && !is_backup(out) {
+        return Err(CoreError::InvalidInput(format!(
+            "{} is not a backup made by Zinc, so it was not replaced",
+            out.display()
+        )));
+    }
+    Ok(())
 }
 
 fn remove_partial(partial: &Path) -> CoreResult<()> {

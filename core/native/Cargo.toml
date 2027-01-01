@@ -59,7 +59,7 @@ encoding_rs = "0.8.44"
 hayro-interpret = "0.10"
 hayro-syntax = "0.10"
 kurbo = "0.13"
-rusqlite = { version = "0.44", features = ["bundled", "modern_sqlite"] }
+rusqlite = { version = "0.44", features = ["bundled", "limits", "modern_sqlite"] }
 napi = { version = "3.12", default-features = false, features = ["napi8"] }
 napi-derive = "3.6"
 napi-build = "2.4"

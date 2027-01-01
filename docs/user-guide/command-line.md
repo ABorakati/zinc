@@ -132,6 +132,27 @@ This writes the whole library, with your group libraries, into one file. It work
 
 To go back to such a backup, close Zinc and every program that uses the library. In the folder of your library, move `library.sqlite`, and `library.sqlite-wal` and `library.sqlite-shm` if they are there, to another folder. Copy the backup to that place, name it `library.sqlite`, and start Zinc. Syncing is then turned off, because a sync would bring back what you went back from. Turn it on again when you are ready.
 
+#### As small text files
+
+Many backup programs store only what changed. With one large library file they store a good part of it again after each small change. This command writes many small text files into a folder instead:
+
+```powershell
+zinc backup-library D:\backups\library --as-text-files --exclude-cache-data
+```
+
+- **Only the files that changed are written.** After you change one paper, that is a handful of small files.
+- **Cache data cannot be in it:** the search index and the text extracted from your PDFs are only in a backup in one file. Without `--exclude-cache-data`, the command stops with an error and writes nothing.
+- **The folder** must be new, empty or an earlier backup of this kind, and outside the folder of your library. Files that you add to it stay. Do not change or remove the others, because they belong together.
+- **Zinc checks the backup before it writes:** it puts the library together from the new files and compares everything in it with your library. `files.txt` has the checksum of each file, so you can check later that none is damaged.
+
+Zinc cannot open this folder as a library. To restore the backup, make one library file from it first:
+
+```powershell
+zinc join-backup-files --backup-folder D:\backups\library --output-path D:\backups\library.sqlite
+```
+
+It tells you which files are missing or damaged, if any. Then put the new file in the place of your library, as described above. The text is SQL, so the `sqlite3` program can also do this without Zinc: `README.txt` in the folder has the command for macOS and Linux.
+
 ### Save a PDF page as a picture
 
 ```powershell
