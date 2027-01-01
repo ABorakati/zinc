@@ -9953,6 +9953,10 @@ impl ReadingViewCache {
         self.tier_b_gen = self.tier_b_gen.wrapping_add(1);
     }
 
+    pub(crate) fn reset_translation_layout(&mut self) {
+        self.layout_key = None;
+    }
+
     fn ensure_layout(
         &mut self,
         options: &ReadingViewOptions,
@@ -10049,6 +10053,8 @@ pub fn render_reading_view(
         &mut local_cache,
         false,
         overlay,
+        None,
+        None,
         None,
         on_action,
     )
@@ -11003,6 +11009,7 @@ fn render_inline_table_block(
 }
 
 fn render_typography_bar(
+    translation_controls: Option<Div>,
     options: &ReadingViewOptions,
     current_page: usize,
     palette: ReadingPalette,
@@ -11266,7 +11273,8 @@ fn render_typography_bar(
                 .gap(px(10.))
                 .child(font_group)
                 .child(size_group)
-                .child(measure_group),
+                .child(measure_group)
+                .children(translation_controls),
         )
         .child(back_btn)
 }

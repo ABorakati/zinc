@@ -241,6 +241,7 @@ impl ReaderView {
                             }],
                             text: String::new(),
                             is_placeholder: false,
+                            translation: None,
                         });
                         self.reading_selection = None;
                         self.reading_floating_anchor = Some((x, y));
@@ -334,6 +335,7 @@ impl ReaderView {
             return;
         };
         sel.dragging = false;
+        let selected_text = !sel.is_empty();
         if sel.is_empty()
             && matches!(
                 self.active_tool,
@@ -392,9 +394,13 @@ impl ReaderView {
             rects,
             text,
             is_placeholder: false,
+            translation: None,
         });
         self.reading_selection = Some(sel);
         self.reading_floating_anchor = Some((x, y));
+        if selected_text {
+            self.auto_translate_finished_selection(cx);
+        }
         cx.notify();
     }
 
@@ -424,6 +430,11 @@ impl ReaderView {
             READING_BAR_BOX_H_WITH_COMMENT
         } else {
             READING_BAR_BOX_H
+        };
+        let box_h = if self.selection.as_ref().is_some_and(|s| s.translation.is_some()) {
+            box_h + 236.
+        } else {
+            box_h
         };
         let bar = self.render_floating_annotation_bar(
             theme,

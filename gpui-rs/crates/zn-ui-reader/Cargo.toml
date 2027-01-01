@@ -33,6 +33,9 @@ unicode-normalization = "0.1.26"
 zn-gpui-workspace-hack = { version = "0.1", path = "../zn-gpui-workspace-hack" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+zn-base.workspace = true
+rusqlite = { version = "0.44", features = ["bundled", "modern_sqlite"] }
+sha2 = "0.10"
 ureq.workspace = true
 memmap2.workspace = true
 hayro-syntax = { workspace = true, features = ["unsafe"] }
@@ -50,6 +53,7 @@ wgpu = { version = "30", default-features = false, features = ["metal"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
+zn-test-fixtures = { path = "../zn-test-fixtures" }
 zn-updater = { path = "../zn-updater", features = ["velopack"] }
 zn-wasm-runtime = { path = "../zn-wasm-runtime", features = ["test-support"] }
 

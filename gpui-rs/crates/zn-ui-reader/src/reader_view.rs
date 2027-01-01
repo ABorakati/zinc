@@ -76,6 +76,8 @@ mod read_aloud;
 mod reading_hover;
 #[cfg(not(target_arch = "wasm32"))]
 mod plugin_popup;
+mod translation;
+mod translation_controls;
 #[cfg_attr(target_arch = "wasm32", path = "reader_view/recognise_text_web.rs")]
 mod recognise_text;
 #[path = "reader_view/tool_keys.rs"]
@@ -933,6 +935,7 @@ struct TextSelection {
     text: String,
     /// `text` only names the place ("Selected region"); the page has no text there.
     is_placeholder: bool,
+    translation: Option<translation::Panel>,
 }
 
 /// Invisible full-size overlay element that records a PDF page sheet's painted window bounds.
@@ -1513,6 +1516,7 @@ pub struct ReaderView {
     #[cfg(not(target_arch = "wasm32"))]
     plugin_popup_views: RefCell<Vec<plugin_popup::MountedPopup>>,
     selection: Option<TextSelection>,
+    translations: translation_controls::Translations,
     selection_comment_open: bool,
     selection_comment_input: Entity<ZnTextInput>,
 
@@ -1929,6 +1933,7 @@ impl ReaderView {
         state: Entity<AppState>,
         cx: &mut Context<Self>,
     ) -> Self {
+        translation_controls::restore_language(cx);
     cx.on_release(|view, cx| hot_call(|| {
             if view.tile_doc_id != 0 {
                 crate::pdf_engine::unregister_tile_doc(view.tile_doc_id);
@@ -2407,6 +2412,7 @@ impl ReaderView {
             #[cfg(not(target_arch = "wasm32"))]
             plugin_popup_views: RefCell::new(Vec::new()),
             selection: None,
+            translations: Default::default(),
             selection_comment_open: false,
             selection_comment_input,
             selected_annotation_id: None,
@@ -5654,6 +5660,7 @@ impl ReaderView {
                 rects: vec![note_rect],
                 text: String::new(),
                 is_placeholder: false,
+                translation: None,
             });
             self.selection_comment_open = true;
             self.selection_comment_input
@@ -5676,6 +5683,7 @@ impl ReaderView {
             rects: Vec::new(),
             text: String::new(),
             is_placeholder: false,
+            translation: None,
         });
         cx.notify();
     }
@@ -5889,6 +5897,9 @@ impl ReaderView {
             self.clear_plugin_pdf_selection(cx);
         } else {
             self.publish_plugin_pdf_selection(cx);
+            if dist >= CLICK_DISTANCE || self.active_tool.is_none() {
+                self.auto_translate_finished_selection(cx);
+            }
         }
         cx.notify();
     }
@@ -9574,7 +9585,6 @@ impl ReaderView {
                 format!("“{}”", safe_truncate_chars(trimmed, 34))
             }
         };
-        let snippet_chars = snippet.chars().count();
 
         let mut swatch_row = div()
             .flex()
@@ -9621,24 +9631,46 @@ impl ReaderView {
         let cite_quote = sel.text.trim().to_owned();
         let cite_page_idx = sel.page_index;
         let cite_hover_bg = theme.primary_soft;
-        let top_row = div()
-            .id("reader-float-native-toolbar")
-            .debug_selector(|| "reader-float-native-toolbar".into())
+        let translate = cfg!(not(target_arch = "wasm32")) && has_sel_text && !sel.is_placeholder;
+        let max_bar_w = (pane_w - 16.).max(180.);
+        let scale = theme.scale.max(1.);
+        let ask_ai = has_sel_text && ai_chat_enabled;
+        let controls = if has_sel_text {
+            516. + if translate { 94. } else { 0. } + if ask_ai { 84. } else { 0. }
+        } else {
+            310.
+        };
+        let bar_w = (controls * scale + if translate { 164. } else { 192. }).min(max_bar_w);
+        // The preview gets only the space left by real font metrics, padding and
+        // gaps. Never use an estimated text width as its flex basis.
+        let spare = bar_w / scale - controls;
+        let compact = spare < 54.;
+        let icons_only = spare < -116.;
+        let fit_reading = self.reading_view && !comment_open && sel.translation.is_none();
+        let actions = div()
+            .debug_selector(|| "reader-float-actions".into())
             .flex()
             .flex_row()
+            .flex_wrap()
+            .when(!self.reading_view, |d| d.flex_1())
+            .when(self.reading_view, |d| d.flex_initial())
+            .min_w_0()
             .items_center()
             .gap(px(6.))
-            .child(
-                div()
-                    .max_w(px(176.))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_size(px(11. * theme.scale))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.secondary_foreground)
-                    .child(snippet),
-            )
-            .child(v_divider(16., theme))
+            .when(!self.reading_view && spare >= 108., |row| {
+                row.child(
+                    div()
+                        .debug_selector(|| "reader-float-preview".into())
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(11. * theme.scale))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.secondary_foreground)
+                        .child(snippet),
+                )
+                .child(v_divider(16., theme))
+            })
             .child(swatch_row)
             .child(v_divider(16., theme))
             .when(has_sel_text, |row| {
@@ -9652,6 +9684,9 @@ impl ReaderView {
                         .gap(px(4.))
                         .px(px(7.))
                         .rounded(px(theme.radius_sm))
+                        .when(icons_only, |d| {
+                            d.tooltip(toolbar_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::CommonCopy)))
+                        })
                         .cursor_pointer()
                         .hover(move |s| s.bg(hover_bg))
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -9664,6 +9699,7 @@ impl ReaderView {
                                 .text_size(px(11. * theme.scale))
                                 .text_color(theme.foreground)
                                 .whitespace_nowrap()
+                                .when(icons_only, |d| d.hidden())
                                 .child(zn_ui_theme::tr(zn_i18n::MsgId::CommonCopy)),
                         ),
                 )
@@ -9680,6 +9716,9 @@ impl ReaderView {
                         .gap(px(4.))
                         .px(px(7.))
                         .rounded(px(theme.radius_sm))
+                        .when(icons_only, |d| {
+                            d.tooltip(toolbar_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::SettingsSecCite)))
+                        })
                         .cursor_pointer()
                         .hover(move |s| s.bg(cite_hover_bg))
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -9693,10 +9732,12 @@ impl ReaderView {
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.primary_deep)
                                 .whitespace_nowrap()
+                                .when(icons_only, |d| d.hidden())
                                 .child(zn_ui_theme::tr(zn_i18n::MsgId::SettingsSecCite)),
                         ),
                 )
             })
+            .when(translate, |row| row.child(self.translation_button(theme, cx)))
             .when(has_sel_text && ai_chat_enabled, |row| {
                 row.child(
                     div()
@@ -9709,6 +9750,9 @@ impl ReaderView {
                         .gap(px(4.))
                         .px(px(7.))
                         .rounded(px(theme.radius_sm))
+                        .when(icons_only, |d| {
+                            d.tooltip(toolbar_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ReaderAskAi)))
+                        })
                         .cursor_pointer()
                         .hover(move |s| s.bg(cite_hover_bg))
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -9723,6 +9767,7 @@ impl ReaderView {
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.primary_deep)
                                 .whitespace_nowrap()
+                                .when(icons_only, |d| d.hidden())
                                 .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderAskAi)),
                         ),
                 )
@@ -9740,6 +9785,9 @@ impl ReaderView {
                             .gap(px(4.))
                             .px(px(7.))
                             .rounded(px(theme.radius_sm))
+                            .when(compact, |d| {
+                                d.tooltip(toolbar_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ReaderRead)))
+                            })
                             .cursor_pointer()
                             .hover(move |s| s.bg(hover_bg))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -9755,6 +9803,7 @@ impl ReaderView {
                                     .text_size(px(11. * theme.scale))
                                     .text_color(theme.foreground)
                                     .whitespace_nowrap()
+                                    .when(compact, |d| d.hidden())
                                     .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderRead)),
                             ),
                     )
@@ -9769,6 +9818,9 @@ impl ReaderView {
                             .gap(px(4.))
                             .px(px(7.))
                             .rounded(px(theme.radius_sm))
+                            .when(compact, |d| {
+                                d.tooltip(toolbar_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ReaderReadFromHere)))
+                            })
                             .cursor_pointer()
                             .hover(move |s| s.bg(hover_bg))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -9781,6 +9833,7 @@ impl ReaderView {
                                     .text_size(px(11. * theme.scale))
                                     .text_color(theme.foreground)
                                     .whitespace_nowrap()
+                                    .when(compact, |d| d.hidden())
                                     .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderReadFromHere)),
                             ),
                     )
@@ -9797,6 +9850,9 @@ impl ReaderView {
                     .gap(px(4.))
                     .px(px(7.))
                     .rounded(px(theme.radius_sm))
+                    .when(compact, |d| {
+                        d.tooltip(toolbar_tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ReaderAddComment)))
+                    })
                     .cursor_pointer()
                     .when(comment_open, |d| d.bg(theme.primary_soft))
                     .hover(move |s| s.bg(hover_bg))
@@ -9827,19 +9883,37 @@ impl ReaderView {
                                 theme.foreground
                             })
                             .whitespace_nowrap()
+                            .when(compact, |d| d.hidden())
                             .child(zn_ui_theme::tr(zn_i18n::MsgId::ReaderAddComment)),
                     ),
-            )
+            );
+        // Keep Close outside the wrapping group. Even if a very narrow pane
+        // requires a second line of tools, Close stays at the top right.
+        let top_row = div()
+            .id("reader-float-native-toolbar")
+            .debug_selector(|| "reader-float-native-toolbar".into())
+            .flex()
+            .flex_row()
+            .flex_nowrap()
+            .flex_none()
+            .when(!fit_reading, |d| d.w_full())
+            .items_start()
+            .gap(px(6.))
+            .child(actions)
             .child(
-                icon_button("reader-float-close", "x", 22., 12., false, false, theme).on_click(
-                    cx.listener(|this, _, _, cx| {
+                icon_button("reader-float-close", "x", 22., 12., false, false, theme)
+                    .debug_selector(|| "reader-float-close".into())
+                    .mt(px(1.))
+                    .on_click(cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
                         this.clear_selection(cx);
-                    }),
-                ),
+                    })),
             );
 
         let mut bar = div()
+            .when(!fit_reading, |d| d.w(px(bar_w)))
+            .max_w(px(bar_w))
+            .occlude()
             .flex()
             .flex_col()
             .gap(px(6.))
@@ -9869,6 +9943,29 @@ impl ReaderView {
         } else { false };
         #[cfg(target_arch = "wasm32")]
         let plugin_actions_shown = false;
+
+        let hidden_labels = if icons_only {
+            220.
+        } else if compact {
+            155.
+        } else {
+            0.
+        };
+        let rows = ((controls - hidden_labels) * scale / bar_w).ceil().max(1.);
+        let mut est_bar_h = if comment_open { 86. } else { 44. } + (rows - 1.) * 30.;
+        if plugin_actions_shown {
+            est_bar_h += 34.;
+        }
+        if let Some(panel) = &sel.translation {
+            let above = anchor_y_px - 18.;
+            let below = pane_h - anchor_y_px - anchor_h_px - 18.;
+            let line = 21. * theme.scale;
+            let body_h = (above.max(below) - est_bar_h - 44.)
+                .min(210. * theme.scale)
+                .max(line * 2.);
+            est_bar_h += 44. + ((panel.lines(bar_w, theme.scale) + 1.) * line).min(body_h);
+            bar = bar.child(self.translation_panel(panel, body_h, bar_w, theme, cx));
+        }
 
         if comment_open {
             let color_idx = self.tool_color_idx;
@@ -9914,25 +10011,21 @@ impl ReaderView {
             );
         }
 
-        let max_bar_w = (pane_w - 16.0).max(200.0);
-        let est_bar_w = (474.0 + (snippet_chars.min(36) as f32) * 6.0)
-            .clamp(504.0, 644.0)
-            .min(max_bar_w);
-        let est_bar_h = if comment_open { 86.0 } else { 44.0 }
-            + if plugin_actions_shown { 34.0 } else { 0.0 };
-        let placement = place_floating_card(norm_in_pane, pane_w, pane_h, est_bar_w, est_bar_h);
-
+        let placement = place_floating_card(norm_in_pane, pane_w, pane_h, bar_w, est_bar_h);
+        let placed_above = placement.placed_above
+            || (anchor_y_px + anchor_h_px + est_bar_h + 16. > pane_h
+                && anchor_y_px > pane_h - anchor_y_px - anchor_h_px);
         let mut host = div()
             .absolute()
             .left(px(placement.left))
             .max_w(px((pane_w - placement.left - 8.0).max(200.0)));
-        if placement.placed_above {
+        if placed_above {
             let bottom_offset =
-                (pane_h - (anchor_y_px - 8.0)).clamp(8.0, (pane_h - 40.0).max(8.0));
+                (pane_h - (anchor_y_px - 8.0)).clamp(8.0, (pane_h - est_bar_h - 8.).max(8.));
             host = host.bottom(px(bottom_offset));
         } else {
             let top_offset =
-                (anchor_y_px + anchor_h_px + 8.0).clamp(8.0, (pane_h - 40.0).max(8.0));
+                (anchor_y_px + anchor_h_px + 8.0).clamp(8.0, (pane_h - est_bar_h - 8.).max(8.));
             host = host.top(px(top_offset));
         }
 
@@ -10060,6 +10153,10 @@ impl ReaderView {
             self.needs_popup_comment_focus = false;
         }
 
+        if !self.reading_view && self.translations.bilingual {
+            self.translations.stop();
+            self.reading_cache.borrow_mut().reset_translation_layout();
+        }
         let theme = cx.global::<ThemeTokens>().clone();
         let vp = window.viewport_size();
         let raw_vp_w = f32::from(vp.width);
@@ -10242,6 +10339,15 @@ impl ReaderView {
                 } else {
                     ""
                 };
+                let controls = (!cfg!(target_arch = "wasm32"))
+                    .then(|| self.reading_translation_controls(&theme, cx));
+                let mut mounted = Vec::new();
+                let mut paragraph = |text: &SharedString, row, ink, accent| {
+                    if self.collect_mounted_paragraph() {
+                        mounted.push(text.clone());
+                    }
+                    self.paragraph_translation(text, row, &theme, ink, accent, cx)
+                };
                 let reading_view_el = {
                     let mut reading_cache = self.reading_cache.borrow_mut();
                     render_reading_view_cached(
@@ -10261,11 +10367,19 @@ impl ReaderView {
                         self.reading_tier_a_loading,
                         reading_overlay,
                         Some((&self.reading_elastic, reading_stretch)),
+                        controls,
+                        if self.translations.bilingual {
+                            Some(&mut paragraph)
+                        } else {
+                            None
+                        },
                         move |act, _win, cx| {
                             entity.update(cx, |this, cx| this.handle_reading_view_action(act, cx));
                         },
                     )
                 };
+                #[cfg(not(target_arch = "wasm32"))]
+                self.load_paragraphs(mounted, cx);
                 let mut rv_pane = div()
                     .relative()
                     .debug_selector(|| "reader-reading-pane".into())
@@ -11595,6 +11709,7 @@ mod tests {
             ],
             text: "transplant".into(),
             is_placeholder: false,
+            translation: None,
         };
         let bounds = selection_anchor_rect(&sel);
         assert!((bounds.x - 0.2).abs() < 1e-4);
@@ -11611,6 +11726,7 @@ mod tests {
             rects: Vec::new(),
             text: String::new(),
             is_placeholder: false,
+            translation: None,
         };
         let pin_bounds = selection_anchor_rect(&pin);
         assert!((pin_bounds.x - 0.35).abs() < 1e-4);
@@ -12177,6 +12293,454 @@ mod evidence_jump_tests {
             }
             cx.executor().advance_clock(std::time::Duration::from_millis(50));
         }
+    }
+
+    #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
+    fn click_selector(vcx: &mut gpui::VisualTestContext, selector: &'static str) {
+        let bounds = vcx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("not visible: {selector}"));
+        vcx.simulate_click(bounds.center(), Default::default());
+        vcx.run_until_parked();
+    }
+
+    #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
+    #[gpui::test]
+    fn auto_selection_end_to_end(cx: &mut TestAppContext) {
+        translation_controls::FIXTURE_REQUESTS.set(0);
+        let path = "mem://automatic.pdf".to_owned();
+        register_memory_pdf(&path, synthetic_text_pdf(2));
+        cx.executor().allow_parking();
+        let app = AppState::open(Some(":memory:".to_owned()), false).unwrap();
+        cx.update(|cx| cx.set_global(app.build_theme_tokens()));
+        let state = cx.update(|cx| cx.new(|_| app));
+        let (reader, vcx) = cx.add_window_view(move |_, cx| {
+            ReaderView::new("ATT_AUTO".into(), "Test".into(), Some(path), state, cx)
+        });
+        vcx.simulate_resize(size(px(1280.), px(860.)));
+        wait_for_ready(vcx, &reader);
+        wait_for_analysis(vcx, &reader);
+        // The previous process may have saved Reading View as its last mode.
+        vcx.update(|_, cx| {
+            reader.update(cx, |v, cx| {
+                v.set_reading_view_for_test(false);
+                cx.notify();
+            })
+        });
+        vcx.run_until_parked();
+        let restored = std::env::var_os("ZN_AUTO_RESTART_TEST").is_some();
+        assert_eq!(vcx.read(ReaderView::auto_enabled), restored);
+        let drag = |vcx: &mut gpui::VisualTestContext, first: usize, last: usize| {
+            let (from, to) = vcx.read(|cx| {
+                let v = reader.read(cx);
+                let b = v.page_bounds_for_test(0).unwrap();
+                let words = &v.doc.as_ref().unwrap().page_words[0];
+                let pt = |i: usize| {
+                    let w = &words[i];
+                    point(
+                        b.left() + b.size.width * (w.x + w.w * 0.5),
+                        b.top() + b.size.height * (w.y + w.h * 0.5),
+                    )
+                };
+                (pt(first), pt(last))
+            });
+            vcx.simulate_mouse_down(from, MouseButton::Left, Default::default());
+            vcx.simulate_mouse_move(to, Some(MouseButton::Left), Default::default());
+            vcx.run_until_parked();
+            assert!(
+                vcx.debug_bounds("reader-translation-panel").is_none(),
+                "drag in progress"
+            );
+            vcx.simulate_mouse_up(to, MouseButton::Left, Default::default());
+            vcx.run_until_parked();
+            assert!(
+                vcx.debug_bounds("reader-float-translate").is_some(),
+                "PDF drag"
+            );
+        };
+        let settle = |vcx: &mut gpui::VisualTestContext| {
+            vcx.executor()
+                .advance_clock(std::time::Duration::from_millis(250));
+            vcx.run_until_parked();
+            assert!(
+                vcx.debug_bounds("reader-translation-copy").is_some(),
+                "expected translation"
+            );
+        };
+        drag(vcx, 0, 1);
+        if !restored {
+            assert!(vcx.debug_bounds("reader-translation-panel").is_none());
+            click_selector(vcx, "reader-float-translate");
+            let toggle = vcx.debug_bounds("selection-auto").unwrap();
+            let lang = vcx.debug_bounds("selection-target").unwrap();
+            assert!(
+                toggle.right() < lang.left()
+                    && (f32::from(toggle.center().y - lang.center().y)).abs() <= 1.
+            );
+            click_selector(vcx, "selection-auto");
+            assert!(vcx.read(ReaderView::auto_enabled));
+            click_selector(vcx, "reader-float-translate");
+            assert!(vcx.debug_bounds("reader-translation-panel").is_none());
+            drag(vcx, 0, 1);
+            assert!(
+                vcx.debug_bounds("reader-translation-copy").is_some(),
+                "instant cache hit"
+            );
+            click_selector(vcx, "reader-float-close");
+            drag(vcx, 2, 3);
+            assert!(vcx.debug_bounds("reader-translation-panel").is_some());
+            click_selector(vcx, "reader-float-translate");
+            vcx.executor()
+                .advance_clock(std::time::Duration::from_millis(250));
+            vcx.run_until_parked();
+            assert!(
+                vcx.debug_bounds("reader-translation-panel").is_none(),
+                "canceled request"
+            );
+            drag(vcx, 4, 5);
+        }
+        assert!(vcx.debug_bounds("reader-translation-panel").is_some());
+        settle(vcx);
+        click_selector(vcx, "reader-float-close");
+        vcx.update(|_, cx| {
+            reader.update(cx, |v, cx| {
+                v.set_reading_view_for_test(true);
+                cx.notify();
+            })
+        });
+        vcx.run_until_parked();
+        let select = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|_, cx| {
+                reader.update(cx, |v, cx| {
+                    assert!(v.select_reading_text_for_test(0, "phrase", cx))
+                })
+            });
+            vcx.run_until_parked();
+        };
+        select(vcx);
+        settle(vcx);
+        click_selector(vcx, "selection-auto");
+        assert!(!vcx.read(ReaderView::auto_enabled));
+        click_selector(vcx, "reader-float-close");
+        select(vcx);
+        assert!(
+            vcx.debug_bounds("reader-translation-panel").is_none(),
+            "manual mode"
+        );
+        click_selector(vcx, "reader-float-translate");
+        assert!(vcx.debug_bounds("reader-translation-copy").is_some());
+        if !restored && std::env::var_os("ZN_TRANSLATION_UI_TEST").is_some() {
+            click_selector(vcx, "selection-auto");
+        }
+        {
+            assert_eq!(
+                translation_controls::FIXTURE_REQUESTS.get(),
+                if restored { 2 } else { 3 }
+            );
+        }
+        eprintln!(
+            "PDF and Reading View Auto: restored={restored}, final={}",
+            vcx.read(ReaderView::auto_enabled)
+        );
+    }
+
+    #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
+    #[gpui::test]
+    fn reading_bilingual_and_close(cx: &mut TestAppContext) {
+        let path = "mem://bilingual.pdf".to_owned();
+        register_memory_pdf(&path, synthetic_text_pdf(2));
+        cx.executor().allow_parking();
+        let app = AppState::open(Some(":memory:".to_owned()), false).unwrap();
+        cx.update(|cx| cx.set_global(app.build_theme_tokens()));
+        let state = cx.update(|cx| cx.new(|_| app));
+        let (reader, vcx) = cx.add_window_view(move |_, cx| {
+            ReaderView::new("ATT_BIL".into(), "Test".into(), Some(path), state, cx)
+        });
+        vcx.simulate_resize(size(px(1280.), px(860.)));
+        wait_for_ready(vcx, &reader);
+        wait_for_analysis(vcx, &reader);
+        vcx.update(|_, cx| {
+            reader.update(cx, |v, cx| {
+                v.set_reading_view_for_test(true);
+                cx.notify();
+            })
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("reading-bilingual").is_some());
+        assert!(vcx.debug_bounds("reading-translation-ready").is_none());
+        vcx.update(|_, cx| {
+            reader.update(cx, |v, cx| {
+                assert!(v.select_reading_text_for_test(0, "phrase", cx));
+            })
+        });
+        vcx.run_until_parked();
+        let close = vcx
+            .debug_bounds("reader-float-close")
+            .expect("reading close");
+        let comment = vcx.debug_bounds("reader-add-comment").unwrap();
+
+        assert!((f32::from(close.left() - comment.right()) - 6.).abs() < 1.);
+        assert!((f32::from(close.center().y - comment.center().y)).abs() < 1.);
+        let offline = std::env::var_os("ZN_TRANSLATION_CACHE_ONLY_TEST").is_some();
+
+        if offline {
+            vcx.update(|_, cx| {
+                reader.update(cx, |v, cx| {
+                    let labels = v.preferred_language(cx);
+                    assert_eq!(labels.name, "Français");
+                    assert!(labels.enable.contains("paragraphe"));
+                })
+            });
+        }
+        if !offline {
+            click_selector(vcx, "reader-float-translate");
+            click_selector(vcx, "selection-target");
+            click_selector(vcx, "language-en");
+            vcx.update(|_, cx| {
+                reader.update(cx, |v, cx| {
+                    let labels = v.preferred_language(cx);
+                    assert_eq!(labels.name, "English");
+                    assert!(labels.enable.contains("Google Translate"));
+                    assert!(labels.disable.contains("Turn off"));
+                })
+            });
+            assert!(vcx.debug_bounds("reader-translation-copy").is_some());
+        }
+        click_selector(vcx, "reader-float-close");
+        assert!(vcx.debug_bounds("reader-float-native-toolbar").is_none());
+        click_selector(vcx, "reading-target");
+        click_selector(vcx, "language-zh-CN");
+        assert!(vcx.debug_bounds("translate-languages").is_none());
+        {
+            click_selector(vcx, "reading-bilingual");
+            assert!(vcx.debug_bounds("reading-translation-ready").is_some());
+            vcx.read(|cx| reader.read(cx).assert_bilingual_result(true));
+            click_selector(vcx, "reading-target");
+            click_selector(vcx, "language-fr");
+            vcx.read(|cx| reader.read(cx).assert_bilingual_result(false));
+            click_selector(vcx, "reading-bilingual");
+            assert!(vcx.debug_bounds("reading-translation-ready").is_none());
+        }
+    }
+
+    #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
+    fn assert_close_position(vcx: &mut gpui::VisualTestContext) -> Bounds<Pixels> {
+        let row = vcx.debug_bounds("reader-float-native-toolbar").unwrap();
+        let close = vcx.debug_bounds("reader-float-close").unwrap();
+        let actions = vcx.debug_bounds("reader-float-actions").unwrap();
+        assert!(
+            (f32::from(row.right() - close.right())).abs() <= 1.,
+            "{row:?} {close:?}"
+        );
+        assert!(
+            (f32::from(close.top() - row.top()) - 1.).abs() <= 1.,
+            "{row:?} {close:?}"
+        );
+        assert!(actions.right() < close.left());
+        if row.size.width >= px(540.) {
+            assert!(row.size.height <= px(25.), "unexpected second row: {row:?}");
+            for id in [
+                "reader-float-cite-quote",
+                "reader-float-translate",
+                "reader-add-comment",
+            ] {
+                let button = vcx.debug_bounds(id).unwrap();
+                assert!(
+                    (f32::from(close.center().y - button.center().y)).abs() <= 1.,
+                    "{id}"
+                );
+                assert!(button.right() < close.left(), "{id}");
+            }
+        }
+        close
+    }
+
+    #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
+    #[gpui::test]
+    fn selection_close_stays_top_right(cx: &mut TestAppContext) {
+        let path = "mem://selection-close.pdf".to_owned();
+        register_memory_pdf(&path, synthetic_text_pdf(2));
+        cx.executor().allow_parking();
+        let app_state = AppState::open(Some(":memory:".to_owned()), false).unwrap();
+        cx.update(|cx| cx.set_global(app_state.build_theme_tokens()));
+        let state = cx.update(|cx| cx.new(|_| app_state));
+        let (reader, vcx) = cx.add_window_view(move |_, cx| {
+            ReaderView::new("ATT_CLOSE".into(), "Test".into(), Some(path), state, cx)
+        });
+        vcx.simulate_resize(size(px(1200.), px(800.)));
+        wait_for_ready(vcx, &reader);
+        for (width, scale, ai) in [
+            (1200., 1., false),
+            (795., 1., false),
+            (720., 1., false),
+            (620., 1., false),
+            (520., 1., false),
+            (380., 1., false),
+            (300., 1., false),
+            (1200., 1.25, true),
+            (810., 1.25, true),
+            (620., 1.25, true),
+        ] {
+            vcx.simulate_resize(size(px(width), px(700.)));
+            vcx.run_until_parked();
+            vcx.update(|_, cx| {
+                let mut theme = cx.global::<ThemeTokens>().clone();
+                theme.scale = scale;
+                cx.set_global(theme);
+                reader.update(cx, |view, cx| {
+                    view.state.update(cx, |st, _| st.ai_chat.enabled = ai);
+                    // A resize can change both PDF zoom and scroll offset.
+                    // Place the synthetic selection within the visible page.
+                    let page = view.page_bounds_for_test(0).unwrap();
+                    let pane = view.pane_bounds.borrow().unwrap();
+                    let top = page.top().max(pane.top());
+                    let bottom = page.bottom().min(pane.bottom());
+                    let y = f32::from(top - page.top() + (bottom - top) * 0.5)
+                        / f32::from(page.size.height);
+                    view.selection = Some(TextSelection {
+                        page_index: 0,
+                        anchor: (0.1, y),
+                        focus: (0.6, y + 0.02),
+                        dragging: false,
+                        is_note_pin: false,
+                        rects: vec![NormalizedRect {
+                            x: 0.1,
+                            y,
+                            w: 0.5,
+                            h: 0.02,
+                        }],
+                        text: if ai {
+                            "W".repeat(48)
+                        } else {
+                            "contrastive".into()
+                        },
+                        is_placeholder: false,
+                        translation: None,
+                    });
+                    cx.notify();
+                });
+            });
+            vcx.run_until_parked();
+            let close = assert_close_position(vcx);
+            assert!(close.right() < px(width), "width={width}, close={close:?}");
+            if width == 1200. && scale == 1. {
+                let preview = vcx.debug_bounds("reader-float-preview").unwrap();
+                assert!(preview.size.width > px(50.), "{preview:?}");
+            }
+            vcx.simulate_click(close.center(), Default::default());
+            vcx.run_until_parked();
+            assert!(vcx.debug_bounds("reader-float-native-toolbar").is_none());
+        }
+    }
+
+    #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
+    #[gpui::test]
+    fn selection_translation_stays_in_card(cx: &mut TestAppContext) {
+        use translation::Panel;
+        let path = "mem://selection-translation.pdf".to_owned();
+        register_memory_pdf(&path, synthetic_text_pdf(2));
+        cx.executor().allow_parking();
+        let app_state = AppState::open(Some(":memory:".to_owned()), false).unwrap();
+        cx.update(|cx| cx.set_global(app_state.build_theme_tokens()));
+        let state = cx.update(|cx| cx.new(|_| app_state));
+        let (reader, vcx) = cx.add_window_view(move |_, cx| {
+            ReaderView::new("ATT_TRANSLATE".into(), "Test".into(), Some(path), state, cx)
+        });
+        vcx.simulate_resize(size(px(1200.), px(800.)));
+        wait_for_ready(vcx, &reader);
+
+        vcx.update(|_, cx| {
+            reader.update(cx, |view, cx| {
+                view.selection = Some(TextSelection {
+                    page_index: 0,
+                    anchor: (0.1, 0.15),
+                    focus: (0.6, 0.17),
+                    dragging: false,
+                    is_note_pin: false,
+                    rects: vec![NormalizedRect {
+                        x: 0.1,
+                        y: 0.15,
+                        w: 0.5,
+                        h: 0.02,
+                    }],
+                    text: "Optical properties".into(),
+                    is_placeholder: false,
+                    translation: None,
+                });
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("reader-translation-panel").is_none());
+        let button = vcx.debug_bounds("reader-float-translate").unwrap();
+        vcx.simulate_click(button.center(), Default::default());
+        vcx.run_until_parked();
+        assert_close_position(vcx);
+        let panel = vcx
+            .debug_bounds("reader-translation-panel")
+            .expect("inline translation");
+        assert!(panel.size.height > px(30.));
+        assert!(panel.top() >= vcx.debug_bounds("reader-float-translate").unwrap().bottom());
+        {
+            let target = vcx.debug_bounds("selection-target").unwrap();
+            assert!(target.right() < vcx.debug_bounds("reader-translation-copy").unwrap().left());
+            click_selector(vcx, "selection-target");
+            click_selector(vcx, "language-fr");
+            vcx.read(|cx| {
+                let sel = reader.read(cx).selection.as_ref().unwrap();
+                assert!(
+                    matches!(&sel.translation, Some(Panel::Ready { text, .. })
+                    if text.to_lowercase().contains("opti")),
+                    "{:?}",
+                    sel.translation
+                );
+            });
+            click_selector(vcx, "selection-target");
+            click_selector(vcx, "language-zh-CN");
+        }
+        vcx.update(|_, cx| {
+            reader.update(cx, |view, cx| {
+                let s = view
+                    .selection
+                    .as_mut()
+                    .expect("selection survives clicking toolbar");
+                assert!(
+                    matches!(&s.translation, Some(Panel::Ready { text, .. })
+                        if text.contains("光学")),
+                    "{:?}",
+                    s.translation
+                );
+                s.translation = Some(Panel::Ready {
+                    text: "光学性质。".repeat(160).into(),
+                    copied: false,
+                });
+                cx.notify();
+            });
+        });
+        vcx.simulate_resize(size(px(620.), px(530.)));
+        vcx.run_until_parked();
+        assert_close_position(vcx);
+        let panel = vcx.debug_bounds("reader-translation-panel").unwrap();
+        assert!(
+            panel.left() >= px(0.) && panel.right() <= px(620.),
+            "{panel:?}"
+        );
+        assert!(
+            panel.top() >= px(0.) && panel.bottom() <= px(530.),
+            "{panel:?}"
+        );
+        let copy = vcx.debug_bounds("reader-translation-copy").unwrap();
+        vcx.simulate_click(copy.center(), Default::default());
+        vcx.run_until_parked();
+        assert_eq!(
+            vcx.read(|cx| cx.read_from_clipboard().unwrap().text().unwrap()),
+            "光学性质。".repeat(160)
+        );
+        let button = vcx.debug_bounds("reader-float-translate").unwrap();
+        vcx.simulate_click(button.center(), Default::default());
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("reader-translation-panel").is_none());
+        assert!(vcx.debug_bounds("reader-float-translate").is_some());
     }
 
     #[gpui::test]

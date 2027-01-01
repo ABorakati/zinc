@@ -175,6 +175,17 @@ The same options, and **Open PDFs in the reading view by default**, are in **Set
 
 ![Reader settings](../screenshots/settings-reader-dark.png)
 
+## Translate text on desktop
+
+Select text in a PDF or Reading View and choose **Translate** to send the selection to Google Translate. Choose a language next to **Copy translation** to translate the same text again. You can select up to 4,500 characters at once.
+
+- **Auto** opens the translation panel and sends each new selection automatically. It starts off. Zinc remembers your choice across papers and restarts. To turn it off, use the switch in the panel.
+- **Bilingual** in Reading View shows translations below the original paragraphs. Zinc sends uncached paragraphs in and near the visible area to Google Translate as you scroll. Choose **Bilingual** again to stop. It also stops when you leave Reading View.
+
+Only use these controls for text you are comfortable sharing with Google. Changing the language while either view is active can send the text again. The service may limit requests.
+
+Zinc keeps recent selections and their translations in memory while the reader is open. It saves paragraph translations as plain text in the local `reading-translations-v1` cache so you can reopen a paper without translating those paragraphs again. Translations can contain parts of the original text. They do not change the PDF or sync with your library. Removing this folder while Zinc is closed clears the translations and resets the language and Auto preferences.
+
 ## Read Aloud
 
 Press `Ctrl+Shift+Space` or click **Read aloud** in the toolbar to listen to a paper in **either PDF view or Reading view**:

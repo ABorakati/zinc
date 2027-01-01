@@ -46,6 +46,8 @@ pub(crate) fn render_reading_view_cached(
     tier_a_loading: bool,
     overlay: ReadingOverlay<'_>,
     elastic: Option<(&ElasticScroll, f32)>,
+    translation_controls: Option<Div>,
+    mut translate: Option<&mut dyn FnMut(&SharedString, usize, Hsla, Hsla) -> Div>,
     on_action: impl Fn(ReadingViewAction, &mut Window, &mut App) + 'static,
 ) -> Div {
     let dispatch: Rc<dyn Fn(ReadingViewAction, &mut Window, &mut App)> = Rc::new(on_action);
@@ -59,7 +61,7 @@ pub(crate) fn render_reading_view_cached(
 
     let max_width = options.clamped_max_width();
     let full_width = options.is_full_width();
-    let typography_bar = render_typography_bar(options, current_page, palette, theme, &dispatch);
+    let typography_bar = render_typography_bar(translation_controls, options, current_page, palette, theme, &dispatch);
 
     if tier_a_loading && !cache.has_ready_model_for(title, doc, figures, page_links) {
         return render_reading_view_skeleton_surface(
@@ -186,14 +188,21 @@ pub(crate) fn render_reading_view_cached(
             &item_ctx,
             &mut mounted_refs,
         );
-        article = article.child(
-            div()
-                .flex()
-                .flex_col()
-                .w_full()
-                .when(gap_below > 0.0, |d| d.pb(px(gap_below)))
-                .child(child_el),
-        );
+        // Keep the translation inside the measured row so navigation, virtual
+        // scrolling and the original selectable text all retain their block IDs.
+        let mut row = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .when(gap_below > 0.0, |d| d.pb(px(gap_below)))
+            .child(child_el);
+        if let (Some(render), CachedReadingItem::Paragraph { text, .. }) =
+            (translate.as_mut(), &model.items[vec_idx])
+            && !text.trim().is_empty()
+        {
+            row = row.child(render(text, vec_idx, ink, accent));
+        }
+        article = article.child(row);
     }
 
     if has_bottom_spacer {
