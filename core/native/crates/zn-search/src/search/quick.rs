@@ -1298,6 +1298,8 @@ mod tests {
             .map(|(first, last)| serde_json::json!({ "creatorType": "author", "firstName": first, "lastName": last }));
         let data = serde_json::json!({ "title": "Many hands", "creators": creators }).to_string();
         db.execute("UPDATE items SET data = ? WHERE key = 'MANY0001'", &[SqlValue::Text(data)]).unwrap();
+        let about = "UPDATE items SET data = json_set(data, '$.abstractNote', 'The Miller indices') WHERE key = 'OTHER001'";
+        db.execute(about, &[]).unwrap();
 
         let find = |q: &str| via_quick(&db, q, QuickSearchMode::TitleCreatorYear);
         for q in ["miller", "miller after:2019", "\"carl miller\"", "\"carl miller\" after:2019", "miller or nothing"] {

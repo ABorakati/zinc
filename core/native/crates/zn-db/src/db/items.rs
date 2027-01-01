@@ -4088,7 +4088,7 @@ mod tests {
     #[test]
     fn the_title_creator_year_search_finds_every_author() {
         let db = build_fixture();
-        let names = [("Ann", "Smith"), ("Bob", "Jones"), ("Carl", "Miller"), ("Jan", "Özel"), ("Xin", "Li"), ("Jean-Éric", "MÜLLER")];
+        let names = [("Ann", "Smith"), ("Bob", "Jones"), ("Carl", "Miller"), ("Jan", "Özel"), ("Ece", "Özgür"), ("Xin", "Li"), ("Jean-Éric", "MÜLLER")];
         let creators: Vec<Value> = names
             .iter()
             .map(|(first, last)| json!({ "creatorType": "author", "firstName": first, "lastName": last }))
@@ -4102,11 +4102,22 @@ mod tests {
         create_with_key(&db, json!({ "itemType": "book", "title": "Damaged" }), "DAMAGED1");
         db.execute("UPDATE items SET data = '{' WHERE key = 'DAMAGED1'", &[]).unwrap();
 
-        let spelled = ["özel", "ÖZEL", "\"jan özel\"", "jean-éric", "müller"];
-        for q in ["miller", "li ann hands", "carl atlas", "ller"].into_iter().chain(spelled) {
+        let spelled = ["özel", "ÖZEL", "\"jan özel\"", "özgür", "jean-éric", "müller"];
+        for q in ["miller", "li ann hands", "ds ann", "carl atlas", "ller"].into_iter().chain(spelled) {
             assert_eq!(quick_keys(&db, q, "titleCreatorYear"), ["MANY0001"], "{q}");
         }
         assert!(quick_keys(&db, "miller radiology", "titleCreatorYear").is_empty());
+
+        // A library without the index of all fields: the search reads every paper.
+        let miller = ListOptions { q: Some("miller".into()), qmode: Some("titleCreatorYear".into()), ..Default::default() };
+        assert!(build_filter(&db, &miller).unwrap().expensive);
+        db.execute_batch(
+            "DROP TRIGGER quick_all_items_ai; DROP TRIGGER quick_all_items_ad; DROP TRIGGER quick_all_items_au;
+             DROP TABLE quick_all;",
+        )
+        .unwrap();
+        assert!(!build_filter(&db, &miller).unwrap().expensive);
+        assert_eq!(quick_keys(&db, "miller", "titleCreatorYear"), ["MANY0001"]);
 
         db.execute("UPDATE items SET deleted = 1 WHERE key = 'MANY0001'", &[]).unwrap();
         let trash = ListOptions {
