@@ -1031,6 +1031,16 @@ fn similar_item_from_detail(detail: &ItemDetail, key: &str, score: f32) -> Simil
     }
 }
 
+/// The index covers all libraries, and for a while also what is in the Trash.
+fn in_library(db: &dyn SqlBackend, hits: &[SemanticHit], library_id: i64) -> Vec<SemanticHit> {
+    let keys: Vec<&str> = hits.iter().map(|hit| hit.item_key.as_str()).collect();
+    let keys = SqlValue::Text(serde_json::to_string(&keys).unwrap_or_default());
+    let sql = "SELECT i.key FROM json_each(?) j CROSS JOIN items i ON i.key = j.value WHERE i.deleted = 0 AND i.library_id = ?";
+    let rows = db.query_rows(sql, &[keys, SqlValue::Integer(library_id)]).unwrap_or_default();
+    let found: std::collections::HashSet<&str> = rows.iter().filter_map(|row| row.get_str("key")).collect();
+    hits.iter().filter(|hit| found.contains(hit.item_key.as_str())).cloned().collect()
+}
+
 fn run_hybrid_lexical_and_enrich(
     db: &dyn SqlBackend,
     query: &str,
@@ -1050,6 +1060,7 @@ fn run_hybrid_lexical_and_enrich(
     .map(|r| r.hits)
     .unwrap_or_default();
     let query_term_count = query.split_whitespace().count();
+    let sem_hits = &in_library(db, sem_hits, library_id);
     let mut fused = fuse_rrf(
         &lex_hits,
         sem_hits,
@@ -1581,6 +1592,11 @@ impl AppState {
 
     /// Runs hybrid semantic + BM25 search, fuses results with Reciprocal Rank Fusion (RRF),
     /// enriches metadata from SQLite, stores hits in `self.hybrid_search_hits`, and notifies.
+    /// Results that are still on their way are for an earlier text or an earlier state of the library.
+    pub(super) fn outdate_semantic_search(&mut self) {
+        self.semantic.query_gen = self.semantic.query_gen.wrapping_add(1);
+    }
+
     pub fn run_hybrid_semantic_search(&mut self, query: &str, cx: &mut Context<Self>) {
         if !self.semantic.enabled {
             if !self.hybrid_search_hits.is_empty() || self.search_pending {

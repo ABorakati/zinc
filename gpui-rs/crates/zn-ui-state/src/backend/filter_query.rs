@@ -77,14 +77,20 @@ impl LoadedRows {
     }
 }
 
+/// The items that files and notes with these keys belong to.
+pub(super) fn parents_of(db: &dyn SqlBackend, keys: &[String]) -> Vec<String> {
+    let sql = "SELECT i.parent_key AS key FROM json_each(?) j CROSS JOIN items i ON i.key = j.value WHERE i.parent_key IS NOT NULL";
+    let keys = zn_base::traits::SqlValue::Text(serde_json::to_string(keys).unwrap_or_default());
+    let rows = db.query_rows(sql, &[keys]).unwrap_or_default();
+    rows.iter().filter_map(|row| row.get_str("key").map(str::to_owned)).collect()
+}
+
 /// Reads the order of the view and only the items that are not `known`. `None` when so many are missing that a first
 /// page shows sooner.
 fn read_what_changed(db: &dyn SqlBackend, opts: &ListOptions, known: list_load::KnownRows, all: bool) -> Option<LoadedRows> {
     let list_load::KnownRows { mut keys, changed } = known;
     // The row of an item shows its files and notes as well.
-    let sql = "SELECT i.parent_key AS key FROM json_each(?) j CROSS JOIN items i ON i.key = j.value WHERE i.parent_key IS NOT NULL";
-    let parents = db.query_rows(sql, &[zn_base::traits::SqlValue::Text(serde_json::to_string(&changed).ok()?)]).ok()?;
-    for key in changed.iter().map(String::as_str).chain(parents.iter().filter_map(|row| row.get_str("key"))) {
+    for key in parents_of(db, &changed).iter().chain(&changed) {
         keys.remove(key);
     }
     let order = list_item_keys(db, opts).ok()?;
@@ -359,6 +365,7 @@ impl AppState {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn shows_list_of_this_view(&self) -> bool {
         self.list_load.shown.as_ref().is_some_and(|shown| (shown.library, &shown.view) == (self.library_id, &self.view))
     }
@@ -577,6 +584,7 @@ impl AppState {
     /// Wait `delay`, then run the query for `generation` (unless a newer one replaced it) and
     /// apply its result (unless one replaced it meanwhile).
     fn spawn_filter_query(&mut self, generation: u64, delay: Duration, cx: &mut Context<Self>) {
+        self.outdate_semantic_search();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             if !delay.is_zero() {
                 cx.background_executor().timer(delay).await;
@@ -607,7 +615,7 @@ impl AppState {
             return None;
         }
         self.filter_query_runs += 1;
-        if self.qmode == QuickSearchMode::Semantic {
+        if self.is_semantic_results_mode() {
             let text = self.filter_query.clone();
             self.run_hybrid_semantic_search(&text, cx);
             return None;
@@ -617,7 +625,7 @@ impl AppState {
             cx.notify();
             return None;
         }
-        let req = self.build_list_load_request(generation, self.reordered_items_query(), None, false, true);
+        let req = self.build_list_load_request(generation, self.reordered_items_query(), false, true);
         let db_path = req.db_path.clone();
         Some(cx.background_spawn(async move {
             let db = RusqliteBackend::open_readonly(&db_path).ok()?;
@@ -635,7 +643,7 @@ impl AppState {
             return None;
         }
         self.filter_query_runs += 1;
-        if self.qmode == QuickSearchMode::Semantic {
+        if self.is_semantic_results_mode() {
             let text = self.filter_query.clone();
             self.run_hybrid_semantic_search(&text, cx);
             return None;

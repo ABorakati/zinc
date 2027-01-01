@@ -574,6 +574,151 @@ fn a_search_in_the_trash_never_erases_a_paper_that_is_not_in_it(cx: &mut TestApp
     }
 }
 
+/// A refresh reads the library on another thread. A change that is made meanwhile, at whatever moment, is not undone
+/// on screen by what was read before it.
+#[gpui::test]
+fn what_was_read_before_a_change_never_replaces_it(cx: &mut TestAppContext) {
+    use zn_ui_state::{SortDir, SortLevel};
+    let mut r = app_rig(700, cx);
+    r.state.update(r.cx, |st, cx| {
+        st.db().execute("DELETE FROM item_tags", &[]).unwrap();
+        st.set_group_by(GroupBy::None, cx);
+        st.reload_all_async(cx);
+    });
+    calm(&mut r);
+    r.state.update(r.cx, |st, cx| st.set_sort_levels(vec![SortLevel { key: "title".into(), dir: SortDir::Asc }], cx));
+    calm(&mut r);
+    for steps in 0..14 {
+        let (gone, edited) = r.cx.read(|cx| {
+            let items = &r.state.read(cx).items;
+            (items[3].key.clone(), items[6].key.clone())
+        });
+        r.state.update(r.cx, |st, cx| st.reload_all_async(cx));
+        for _ in 0..steps {
+            r.cx.executor().tick();
+        }
+        r.state.update(r.cx, |st, cx| st.set_items_deleted(std::slice::from_ref(&gone), true, cx));
+        calm(&mut r);
+        assert!(!r.cx.read(|cx| r.state.read(cx).items.iter().any(|item| item.key == gone)), "{steps}: the paper is back");
+
+        // The first edit sorts the list again, the second one comes while that runs.
+        r.state.update(r.cx, |st, cx| st.patch_item_field(&edited, "title", format!("Edited {steps}").into(), cx));
+        for _ in 0..steps {
+            r.cx.executor().tick();
+        }
+        let doi = format!("10.1/{steps}");
+        r.state.update(r.cx, |st, cx| st.patch_item_field(&edited, "DOI", doi.clone().into(), cx));
+        calm(&mut r);
+        r.cx.read(|cx| {
+            let item = r.state.read(cx).items.iter().find(|item| item.key == edited).unwrap();
+            assert_eq!(item.fields.as_ref().unwrap()["DOI"], doi.as_str(), "{steps}");
+        });
+    }
+}
+
+/// A search also finds the words of notes. When they go, so does the paper.
+#[gpui::test]
+fn an_edited_note_leaves_the_results_of_a_search(cx: &mut TestAppContext) {
+    use zn_ui_state::QuickSearchMode;
+    let mut r = app_rig(120, cx);
+    let paper = r.cx.read(|cx| r.state.read(cx).items[5].key.clone());
+    let note = r.state.update(r.cx, |st, cx| {
+        st.create_child_note(&paper, cx);
+        st.editing_note_key.clone().expect("the new note")
+    });
+    for mode in [QuickSearchMode::Everything, QuickSearchMode::Fulltext] {
+        let found = |r: &Rig| {
+            r.cx.read(|cx| {
+                let st = r.state.read(cx);
+                if st.fulltext_results_shown() { st.fulltext_hits.len() } else { st.items.len() }
+            })
+        };
+        r.state.update(r.cx, |st, cx| {
+            st.save_note_html(&note, "<p>quokka</p>".into(), cx).unwrap();
+            st.set_qmode(mode, cx);
+            st.set_filter_query("quokka".into(), cx);
+        });
+        calm(&mut r);
+        assert_eq!(found(&r), 1, "{mode:?}");
+        r.state.update(r.cx, |st, cx| st.save_note_html(&note, "<p>wombat</p>".into(), cx).unwrap());
+        calm(&mut r);
+        assert_eq!(found(&r), 0, "{mode:?}: the word is gone");
+    }
+}
+
+/// The number of notes is an order as well.
+#[gpui::test]
+fn deleting_a_note_sorts_by_the_number_of_notes_again(cx: &mut TestAppContext) {
+    use zn_ui_state::{SortDir, SortLevel};
+    let mut r = app_rig(60, cx);
+    let papers = r.cx.read(|cx| [0, 1].map(|at| r.state.read(cx).items[at].key.clone()));
+    let note = r.state.update(r.cx, |st, cx| {
+        st.set_group_by(GroupBy::None, cx);
+        st.set_sort_levels(vec![SortLevel { key: "noteCount".into(), dir: SortDir::Desc }, SortLevel { key: "title".into(), dir: SortDir::Asc }], cx);
+        st.create_child_note(&papers[1], cx);
+        st.create_child_note(&papers[1], cx);
+        st.create_child_note(&papers[0], cx);
+        st.create_child_note(&papers[0], cx);
+        st.create_child_note(&papers[0], cx);
+        st.editing_note_key.clone().unwrap()
+    });
+    calm(&mut r);
+    let first = |r: &Rig| r.cx.read(|cx| r.state.read(cx).items[0].key.clone());
+    assert_eq!(first(&r), papers[0]);
+    for _ in 0..2 {
+        let note = if r.cx.read(|cx| r.state.read(cx).items[0].note_count) == 3 { note.clone() } else {
+            r.cx.read(|cx| {
+                let sql = "SELECT key FROM items WHERE parent_key = ? AND item_type = 'note' AND deleted = 0";
+                let rows = r.state.read(cx).db().query_rows(sql, &[zn_base::traits::SqlValue::Text(papers[0].clone())]).unwrap();
+                rows[0].get_str("key").unwrap().to_owned()
+            })
+        };
+        r.state.update(r.cx, |st, cx| st.set_items_deleted(&[note], true, cx));
+        calm(&mut r);
+    }
+    assert_eq!(first(&r), papers[1], "it has two notes, the other one");
+}
+
+/// A paper in the Trash or in another library is not among the results, although the index still knows it.
+#[gpui::test]
+fn semantic_results_are_only_papers_of_this_library(cx: &mut TestAppContext) {
+    use zn_ui_state::QuickSearchMode;
+    let mut r = app_rig(120, cx);
+    r.state.update(r.cx, |st, cx| {
+        st.set_qmode(QuickSearchMode::Semantic, cx);
+        st.set_filter_query("calibration".into(), cx);
+    });
+    calm(&mut r);
+    let gone = r.cx.read(|cx| r.state.read(cx).hybrid_search_hits[1].key.clone());
+    r.state.update(r.cx, |st, cx| {
+        st.set_items_deleted(std::slice::from_ref(&gone), true, cx);
+        st.set_filter_query("calibration model".into(), cx);
+    });
+    calm(&mut r);
+    r.cx.read(|cx| {
+        let hits = &r.state.read(cx).hybrid_search_hits;
+        assert!(!hits.is_empty() && !hits.iter().any(|hit| hit.key == gone));
+    });
+}
+
+/// Without a text, the semantic search is off: another order or collection shows as usual.
+#[gpui::test]
+fn the_list_works_while_semantic_search_waits_for_a_text(cx: &mut TestAppContext) {
+    use zn_ui_state::{LibraryView, QuickSearchMode, SortDir, SortLevel};
+    let mut r = app_rig(120, cx);
+    r.state.update(r.cx, |st, cx| st.set_qmode(QuickSearchMode::Semantic, cx));
+    calm(&mut r);
+    r.state.update(r.cx, |st, cx| {
+        st.set_group_by(GroupBy::None, cx);
+        st.set_sort_levels(vec![SortLevel { key: "title".into(), dir: SortDir::Desc }], cx);
+    });
+    calm(&mut r);
+    r.cx.read(|cx| assert!(r.state.read(cx).items.is_sorted_by(|a, b| a.title.to_lowercase() >= b.title.to_lowercase())));
+    r.state.update(r.cx, |st, cx| st.set_view(LibraryView::Collection("LCOL0001".into()), cx));
+    calm(&mut r);
+    r.cx.read(|cx| assert!((1..119).contains(&r.state.read(cx).items.len())));
+}
+
 /// Whatever kind of search is on, its results lose a deleted paper and get it back with undo, at the same place.
 #[gpui::test]
 fn delete_and_undo_work_in_each_kind_of_search(cx: &mut TestAppContext) {
@@ -603,7 +748,12 @@ fn delete_and_undo_work_in_each_kind_of_search(cx: &mut TestAppContext) {
         r.state.update(r.cx, |st, cx| st.set_items_deleted(std::slice::from_ref(&gone), true, cx));
         calm(&mut r);
         let rest: Vec<String> = before.iter().filter(|key| **key != gone).cloned().collect();
-        assert_eq!(results(&r), rest, "{mode:?}: deleted");
+        let mut left = results(&r);
+        if *mode == QuickSearchMode::Semantic {
+            // Without the paper, the others are ranked anew.
+            left.sort_by_key(|key| rest.iter().position(|known| known == key));
+        }
+        assert_eq!(left, rest, "{mode:?}: deleted");
         r.state.update(r.cx, |st, cx| {
             st.undo(cx);
         });

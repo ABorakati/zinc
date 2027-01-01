@@ -177,9 +177,6 @@ pub(super) struct ListLoadRequest {
     pub(super) generation: u64,
     pub(super) db_path: String,
     pub(super) library_id: i64,
-    /// When `Some(rev)`, `apply_list_load` rejects the outcome if an in-place list edit bumped
-    /// `items_revision` while this background reload was running.
-    pub(super) expected_items_revision: Option<u64>,
     pub(super) query: filter_query::ItemsQuery,
     pub(super) select_first: bool,
     pub(super) primary_selected: Option<String>,
@@ -197,7 +194,6 @@ pub(super) struct ListLoadOutcome {
     pub(super) generation: u64,
     pub(super) db_path: String,
     pub(super) library_id: i64,
-    pub(super) expected_items_revision: Option<u64>,
     pub(super) result: filter_query::ItemsQueryResult,
     pub(super) select_first: bool,
     pub(super) primary_selected: Option<String>,
@@ -268,7 +264,6 @@ pub(super) fn execute_list_load(db: &dyn SqlBackend, request: ListLoadRequest) -
         generation: request.generation,
         db_path: request.db_path,
         library_id: request.library_id,
-        expected_items_revision: request.expected_items_revision,
         result,
         select_first: request.select_first,
         primary_selected: request.primary_selected,
@@ -655,7 +650,6 @@ impl AppState {
         &self,
         generation: u64,
         mut query: filter_query::ItemsQuery,
-        expected_items_revision: Option<u64>,
         fetch_selected_detail: bool,
         hydrate_remaining: bool,
     ) -> ListLoadRequest {
@@ -666,7 +660,6 @@ impl AppState {
             generation,
             db_path: self.db_path.clone(),
             library_id: self.library_id,
-            expected_items_revision,
             query,
             select_first: self.list_load.select_first_after_query,
             primary_selected: self.primary_selected.clone(),
@@ -717,7 +710,7 @@ impl AppState {
     /// Single apply point for every list load (sync, async, search, view switch, and fast boot).
     ///
     /// Returns `false` without mutating state when `outcome` belongs to a superseded generation,
-    /// a different database/library, or an outdated `items_revision`.
+    /// or to a different database/library.
     pub(super) fn apply_list_load(&mut self, outcome: ListLoadOutcome) -> bool {
         if !self.list_load.is_current(outcome.generation)
             || outcome.db_path != self.db_path
@@ -725,12 +718,6 @@ impl AppState {
         {
             return false;
         }
-        if let Some(expected_rev) = outcome.expected_items_revision
-            && self.items_revision != expected_rev
-        {
-            return false;
-        }
-
         let fulltext = matches!(outcome.result, filter_query::ItemsQueryResult::Fulltext(_));
         #[cfg(not(target_arch = "wasm32"))]
         self.list_load.cancel_hydration();
@@ -778,6 +765,14 @@ impl AppState {
                     None => {}
                 }
                 if rows_are_new {
+                    // Without files and notes there is nothing to open, unless they came after this was read.
+                    if !self.expanded_items.is_empty() {
+                        for item in self.items.iter().filter(|item| item.attachment_count + item.note_count == 0) {
+                            if !self.list_load.children_changed_at.contains_key(&item.key) {
+                                self.expanded_items.remove(&item.key);
+                            }
+                        }
+                    }
                     self.list_load.changed = ChangedItems::None;
                     self.list_load.shown = Some(ShownList {
                         library: self.library_id,
@@ -941,7 +936,7 @@ impl AppState {
         };
         // `build_from_backend` explicitly spawns `spawn_background_hydration` right after this
         // so collection counts and exact group buckets always hydrate even on small libraries.
-        let req = self.build_list_load_request(generation, query, None, false, false);
+        let req = self.build_list_load_request(generation, query, false, false);
         let outcome = execute_list_load(&*self.db, req);
         self.apply_list_load(outcome);
     }
@@ -984,6 +979,7 @@ impl AppState {
         {
             self.reload_all_changed_sync();
             self.load_selected_detail_sync();
+            self.search_semantically_again(cx);
             self.spawn_wasm_hydration_if_needed(cx);
             cx.notify();
         }
@@ -992,6 +988,7 @@ impl AppState {
             if !self.background_reads_ok() {
                 self.reload_all_changed_sync();
                 self.load_selected_detail_sync();
+                self.search_semantically_again(cx);
                 cx.notify();
                 return;
             }
@@ -1011,27 +1008,19 @@ impl AppState {
                 want_tags,
                 want_duplicates,
             };
-            let mut list_req = self.build_list_load_request(
-                list_gen,
-                self.items_query(),
-                Some(self.items_revision),
-                true,
-                true,
-            );
+            let mut list_req = self.build_list_load_request(list_gen, self.items_query(), true, true);
             list_req.children_to_read = ChildrenToRead::All(self.expanded_items.iter().cloned().collect());
+            self.search_semantically_again(cx);
 
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-                let loaded = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let ro_db = RusqliteBackend::open_readonly(&db_path).ok()?;
-                        let sidebar = load_sidebar_snapshot(&ro_db, &sidebar_opts);
-                        let list_outcome = execute_list_load(&ro_db, list_req);
-                        Some((db_path, library_id, sidebar, list_outcome))
-                    })
-                    .await;
-
-                let Some((db_path, library_id, sidebar, list_outcome)) = loaded else {
+                // The list first: that is where one looks.
+                let path = db_path.clone();
+                let read = cx.background_executor().spawn(async move {
+                    let db = RusqliteBackend::open_readonly(&path).ok()?;
+                    let list = execute_list_load(&db, list_req);
+                    Some((db, list))
+                });
+                let Some((db, list)) = read.await else {
                     let _ = this.update(cx, |st, cx| {
                         if st.list_load.sidebar_generation != sidebar_gen {
                             return;
@@ -1047,25 +1036,40 @@ impl AppState {
                     });
                     return;
                 };
-
+                let _ = this.update(cx, |st, cx| {
+                    // Otherwise a newer load is on its way, and it knows about this change too.
+                    if st.apply_list_load(list) {
+                        cx.notify();
+                    }
+                });
+                let sidebar = cx.background_executor().spawn(async move { load_sidebar_snapshot(&db, &sidebar_opts) }).await;
                 let _ = this.update(cx, |st, cx| {
                     if st.list_load.sidebar_generation != sidebar_gen || st.db_path != db_path {
                         return;
                     }
+                    let shown = st.shown_saved_search().cloned();
                     st.apply_sidebar_snapshot(sidebar);
-                    if st.library_id == library_id && !st.apply_list_load(list_outcome) {
-                        // A view switch, search, or in-place edit moved the list while this
-                        // reload was in flight. Keep the sidebar data and re-query the current
-                        // list against the refreshed database.
+                    if st.shown_saved_search() != shown.as_ref() {
                         st.reload_items_async_or_sync(cx);
-                        if !st.list_load.select_first_after_query {
-                            st.load_selected_detail_sync();
-                        }
                     }
                     cx.notify();
                 });
             })
             .detach();
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn shown_saved_search(&self) -> Option<&SavedSearchDef> {
+        let LibraryView::SavedSearch(key) = &self.view else { return None };
+        self.saved_search_defs.iter().find(|search| search.key == *key)
+    }
+
+    /// The results of a semantic search are not read with the list.
+    fn search_semantically_again(&mut self, cx: &mut Context<Self>) {
+        if self.is_semantic_results_mode() {
+            let query = self.filter_query.clone();
+            self.run_hybrid_semantic_search(&query, cx);
         }
     }
 
@@ -1087,6 +1091,7 @@ impl AppState {
         } else {
             self.reload_all_changed_sync();
             self.load_selected_detail_sync();
+            self.search_semantically_again(cx);
         }
         cx.notify();
     }
@@ -1541,7 +1546,7 @@ impl AppState {
     /// [`Self::reload_items_sync`] for another order or search, or after [`Self::items_changed`].
     pub(super) fn reload_changed_items_sync(&mut self) {
         let generation = self.list_load.begin_list_load();
-        let mut req = self.build_list_load_request(generation, self.items_query(), None, false, true);
+        let mut req = self.build_list_load_request(generation, self.items_query(), false, true);
         req.children_to_read = self.changed_children();
         let outcome = execute_list_load(&*self.db, req);
         self.apply_list_load(outcome);
@@ -2116,7 +2121,6 @@ mod tests {
             let req = st.build_list_load_request(
                 stale_gen,
                 st.items_query(),
-                Some(st.items_revision),
                 false,
                 false,
             );
@@ -2185,7 +2189,7 @@ mod tests {
             add_link(st, "LINK0001", "ITEM0001");
             add_link(st, "LINK0002", "ITEM0002");
             let generation = st.list_load.begin_list_load();
-            let mut req = st.build_list_load_request(generation, st.items_query(), None, false, false);
+            let mut req = st.build_list_load_request(generation, st.items_query(), false, false);
             req.children_to_read = ChildrenToRead::All(st.expanded_items.iter().cloned().collect());
             let outcome = execute_list_load(&*st.db, req);
 
@@ -2209,7 +2213,7 @@ mod tests {
         let state = two_open_items(cx);
         state.update(cx, |st, _| {
             let read = |st: &AppState, children_to_read| {
-                let mut req = st.build_list_load_request(1, st.items_query(), None, false, false);
+                let mut req = st.build_list_load_request(1, st.items_query(), false, false);
                 req.children_to_read = children_to_read;
                 let mut keys: Vec<String> =
                     execute_list_load(&*st.db, req).children?.into_keys().collect();

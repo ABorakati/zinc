@@ -3886,159 +3886,6 @@ impl AppState {
         }
     }
 
-    /// Patch a single top-level item row in `self.items` from a freshly written `ItemDetail`
-    /// without re-querying 500 rows, `COUNT(*)`, or group buckets.
-    fn update_item_summary_in_place(&mut self, key: &str, detail: &ItemDetail) -> bool {
-        let Some(item) = self.items.iter_mut().find(|it| it.key == key) else {
-            return false;
-        };
-        let cols = zn_db::db::keys::derive_columns(&detail.data);
-        item.item_type = detail
-            .data
-            .get("itemType")
-            .and_then(Value::as_str)
-            .unwrap_or(&item.item_type)
-            .to_owned();
-        item.title = cols.title;
-        item.creators_summary = cols.creators_summary;
-        item.year = cols.year;
-        item.publication = cols.publication;
-        item.tags = Some(detail.tags.clone());
-        if let Some(arr) = detail.data.get("creators").and_then(Value::as_array) {
-            let creators = arr
-                .iter()
-                .map(|v| {
-                    zn_db::db::items::format_creator_initials(
-                        v.get("firstName").and_then(Value::as_str),
-                        v.get("lastName").and_then(Value::as_str),
-                        v.get("name").and_then(Value::as_str),
-                    )
-                })
-                .filter(|s| !s.is_empty())
-                .collect();
-            item.creators = Some(creators);
-        } else if detail.data.contains_key("creators") {
-            item.creators = Some(Vec::new());
-        }
-        if let Some(fields) = item.fields.as_mut() {
-            for (field_name, slot) in fields.iter_mut() {
-                if field_name == "citationKey" {
-                    if let Some(ck) = detail
-                        .data
-                        .get("citationKey")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                    {
-                        *slot = Value::String(ck.to_owned());
-                    }
-                    continue;
-                }
-                *slot = match detail.data.get(field_name) {
-                    None | Some(Value::Null) => Value::Null,
-                    Some(Value::String(s)) if s.is_empty() => Value::Null,
-                    Some(Value::String(s)) => Value::String(s.clone()),
-                    Some(Value::Number(n)) => Value::String(n.to_string()),
-                    Some(other) => other.clone(),
-                };
-            }
-        }
-        self.bump_items_revision();
-        true
-    }
-
-    fn field_affects_sort_or_group(&self, field: &str) -> bool {
-        let field_matches_sort = |sort_key: &str| -> bool {
-            match field {
-                "title" | "note" => sort_key == "title",
-                "date" => sort_key == "year",
-                "creators" => matches!(sort_key, "creator" | "firstAuthor"),
-                "publicationTitle" | "bookTitle" | "proceedingsTitle" | "websiteTitle"
-                | "blogTitle" | "forumTitle" | "dictionaryTitle" | "encyclopediaTitle"
-                | "university" | "institution" | "publisher" => {
-                    matches!(sort_key, "publication" | "publisher") || sort_key == field
-                }
-                "itemType" => sort_key == "itemType",
-                _ => sort_key == field,
-            }
-        };
-        let affects_sort = self
-            .sort_levels
-            .iter()
-            .any(|l| l.key == "dateModified" || field_matches_sort(&l.key));
-        let affects_group = match self.group_by {
-            GroupBy::None => false,
-            GroupBy::Year => field == "date",
-            GroupBy::ItemType => field == "itemType",
-            GroupBy::Publication => matches!(
-                field,
-                "publicationTitle"
-                    | "bookTitle"
-                    | "proceedingsTitle"
-                    | "websiteTitle"
-                    | "blogTitle"
-                    | "forumTitle"
-                    | "dictionaryTitle"
-                    | "encyclopediaTitle"
-                    | "university"
-                    | "institution"
-                    | "publisher"
-            ),
-            GroupBy::FirstAuthor => field == "creators",
-            GroupBy::DateAdded => false,
-            GroupBy::DateModified => true,
-            GroupBy::HasPdf => false,
-            GroupBy::Language => field == "language",
-            GroupBy::Publisher => field == "publisher",
-        };
-        affects_sort || affects_group
-    }
-
-    /// Apply a freshly patched `ItemDetail` in place to `self.items`, `self.item_children`,
-    /// and `self.selected_detail`. Returns `true` only when the list order, grouping, or filter
-    /// membership may have changed and a list refresh is still needed.
-    fn apply_patched_item_in_place(&mut self, key: &str, field: &str, detail: ItemDetail) -> bool {
-        let parent_key = detail
-            .data
-            .get("parentItem")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        if let Some(parent_key) = parent_key {
-            // Child item (e.g. child note): not a top-level row in `self.items`.
-            let parent_selected = self.primary_selected.as_deref() == Some(parent_key.as_str());
-            let parent_cached = self.item_children.contains_key(&parent_key);
-            if parent_selected || parent_cached {
-                if let Ok(Some(parent_detail)) = get_item_detail(&*self.db, &parent_key) {
-                    if parent_cached {
-                        self.set_item_children(&parent_key, parent_detail.children.clone());
-                        self.bump_items_revision();
-                    }
-                    if parent_selected {
-                        let mut parent_detail = parent_detail;
-                        self.find_files(&mut parent_detail.children);
-                        self.selected_detail = Some(parent_detail);
-                    }
-                }
-            }
-            if self.primary_selected.as_deref() == Some(key) {
-                self.selected_detail = Some(detail);
-            }
-            return false;
-        }
-
-        self.update_item_summary_in_place(key, &detail);
-        if self.primary_selected.as_deref() == Some(key) {
-            let mut detail = detail;
-            self.find_files(&mut detail.children);
-            self.selected_detail = Some(detail);
-        }
-        let affects_membership =
-            matches!(field, "deleted" | "collections" | "inPublications" | "tags")
-                || matches!(self.view, LibraryView::SavedSearch(_))
-                || !self.filter_query.trim().is_empty();
-        affects_membership || self.field_affects_sort_or_group(field)
-    }
-
     pub fn patch_item_field(
         &mut self,
         key: &str,
@@ -4059,7 +3906,7 @@ impl AppState {
         let mut patch = Map::new();
         patch.insert(field.to_owned(), value);
         match patch_item(&*self.db, key, &patch) {
-            Ok(detail) => {
+            Ok(_) => {
                 if before.as_ref() != Some(&after) {
                     let label = bulk_edit::bulk_field_label(field);
                     self.undo_stack.push(
@@ -4079,11 +3926,8 @@ impl AppState {
                 self.item_pane_changed();
                 #[cfg(not(target_arch = "wasm32"))]
                 self.live_bib.mark_dirty();
-                if self.apply_patched_item_in_place(key, field, detail) {
-                    self.items_changed([key]);
-                    self.reload_items_async_or_sync(cx);
-                }
-                cx.notify();
+                self.items_changed([key]);
+                self.reload_changed(cx);
             }
             Err(e) => {
                 self.toast(
@@ -4109,15 +3953,12 @@ impl AppState {
         }
         let mut patch = Map::new();
         patch.insert("note".to_owned(), Value::String(html));
-        let detail = patch_item(&*self.db, note_key, &patch).map_err(|e| e.to_string())?;
+        patch_item(&*self.db, note_key, &patch).map_err(|e| e.to_string())?;
         self.reindex_item(note_key);
         self.services.acknowledge_db_self_write();
-        if self.apply_patched_item_in_place(note_key, "note", detail)
-            && !self.filter_query.trim().is_empty()
-        {
-            self.items_changed([note_key]);
-            self.reload_items_async_or_sync(cx);
-        }
+        self.items_changed([note_key]);
+        self.load_selected_detail_sync();
+        self.reload_all_changed_async(cx);
         cx.notify();
         Ok(())
     }
@@ -4661,229 +4502,43 @@ impl AppState {
         self.patch_item_field(note_key, "note", Value::String(html), cx);
     }
 
-    /// Apply the in-memory UI state updates for items whose `deleted` flag just flipped.
-    /// Returns `true` only when an asynchronous reload is still needed to reconcile state that
-    /// cannot be derived locally (items entering the active view, active search filter or saved
-    /// search, tags pane open on tagged items, partial grouped list, in-flight hydration, active
-    /// Duplicates view, or sorting by child counts).
-    fn apply_deleted_changes_in_memory(
-        &mut self,
-        changes: &[DeletedItemChange],
-        deleted: bool,
-    ) -> bool {
-        let mut key_set: HashSet<&str> = HashSet::with_capacity(changes.len());
-        let mut top_level_keys: HashSet<&str> = HashSet::new();
-        let mut parent_note_deltas: HashMap<&str, i64> = HashMap::new();
-        let mut parent_att_deltas: HashMap<&str, i64> = HashMap::new();
-        let mut touched_parents: HashSet<&str> = HashSet::new();
-        let mut col_deltas: HashMap<&str, i64> = HashMap::new();
-        let mut any_top_level = false;
-        let mut any_had_tags = false;
-
-        for c in changes {
-            key_set.insert(c.key.as_str());
-            if c.was_deleted == deleted {
-                continue;
+    /// Takes items that were just deleted out of the list at once, so that nothing acts on them until the next load is in.
+    pub(super) fn hide_items(&mut self, gone: &HashSet<&str>) {
+        let gone = |key: &str| gone.contains(key);
+        let (mut at, mut end, mut group) = (0i64, 0i64, 0usize);
+        let mut left = vec![0i64; self.groups.len()];
+        for item in &self.items {
+            while group < self.groups.len() && at >= end + self.groups[group].count {
+                end += self.groups[group].count;
+                group += 1;
             }
-            let delta: i64 = if deleted { -1 } else { 1 };
-            if c.had_tags {
-                any_had_tags = true;
-            }
-            if let Some(ref pk) = c.parent_key {
-                touched_parents.insert(pk.as_str());
-                if c.item_type == "note" {
-                    *parent_note_deltas.entry(pk.as_str()).or_insert(0) += delta;
-                } else if c.item_type == "attachment" {
-                    *parent_att_deltas.entry(pk.as_str()).or_insert(0) += delta;
-                }
-            } else {
-                any_top_level = true;
-                top_level_keys.insert(c.key.as_str());
-                for ck in &c.collections {
-                    *col_deltas.entry(ck.as_str()).or_insert(0) += delta;
+            if gone(&item.key) {
+                self.total_items -= 1;
+                if let Some(left) = left.get_mut(group) {
+                    *left += 1;
                 }
             }
+            at += 1;
         }
-
-        if deleted
-            && self
-                .editing_note_key
-                .as_deref()
-                .is_some_and(|k| key_set.contains(k))
-        {
+        for (group, left) in self.groups.iter_mut().zip(left) {
+            group.count -= left;
+        }
+        self.groups.retain(|group| group.count > 0);
+        self.items.retain(|item| !gone(&item.key));
+        let hits = self.fulltext_hits.len();
+        self.fulltext_hits.retain(|hit| !gone(&hit.key));
+        self.fulltext_total -= (hits - self.fulltext_hits.len()) as i64;
+        self.hybrid_search_hits.retain(|hit| !gone(&hit.key));
+        self.selected_keys.retain(|key| !gone(key));
+        if self.primary_selected.as_deref().is_some_and(gone) {
+            self.primary_selected = None;
+            self.selected_detail = None;
+        }
+        if self.editing_note_key.as_deref().is_some_and(gone) {
             self.editing_note_key = None;
         }
-
-        // 1. Update collection item counts in-place (only top-level items affect them).
-        if !col_deltas.is_empty() {
-            for col in &mut self.collections {
-                if let Some(&delta) = col_deltas.get(col.key.as_str()) {
-                    col.item_count = (col.item_count + delta).max(0);
-                }
-            }
-        }
-
-        // 2. Update parent note/attachment counts, expanded child cache, and expanded state.
-        let mut main_file_changed = false;
-        if !touched_parents.is_empty() {
-            let mut remaining = touched_parents.len();
-            for item in &mut self.items {
-                if !touched_parents.contains(item.key.as_str()) {
-                    continue;
-                }
-                if let Some(&d) = parent_note_deltas.get(item.key.as_str()) {
-                    item.note_count = (item.note_count + d).max(0);
-                }
-                if let Some(&d) = parent_att_deltas.get(item.key.as_str()) {
-                    item.attachment_count = (item.attachment_count + d).max(0);
-                    // The reload finds the file that takes its place.
-                    let removed = item
-                        .primary_attachment
-                        .as_ref()
-                        .is_some_and(|main| key_set.contains(main.key.as_str()));
-                    if removed {
-                        item.primary_attachment = None;
-                    }
-                    main_file_changed |= removed || d > 0;
-                }
-                if item.note_count == 0 && item.attachment_count == 0 {
-                    self.expanded_items.remove(&item.key);
-                }
-                remaining -= 1;
-                if remaining == 0 {
-                    break;
-                }
-            }
-            for &pk in &touched_parents {
-                if deleted {
-                    if let Some(children) = self.item_children.get_mut(pk) {
-                        children.retain(|ch| !key_set.contains(ch.key.as_str()));
-                        self.note_children_change(pk);
-                    }
-                } else if self.item_children.contains_key(pk) {
-                    if let Ok(Some(det)) = get_item_detail(&*self.db, pk) {
-                        self.set_item_children(pk, det.children);
-                    }
-                }
-            }
-        }
-
-        // 3. Remove top-level items leaving the current view immediately. The Trash also lists single
-        // attachments and notes.
-        let restored_from_view = !deleted && self.view == LibraryView::Trash;
-        let mut trashed_children_appear = false;
-        if restored_from_view {
-            // The Trash lists the attachments that were removed before their item was.
-            trashed_children_appear = top_level_keys.iter().any(|key| {
-                self.db
-                    .query_rows(
-                        "SELECT 1 FROM items WHERE parent_key = ? AND deleted = 1 LIMIT 1",
-                        &[zn_base::traits::SqlValue::Text((*key).to_owned())],
-                    )
-                    .is_ok_and(|rows| !rows.is_empty())
-            });
-            top_level_keys.extend(&key_set);
-        }
-        let leaving_view = (any_top_level && deleted && self.view != LibraryView::Trash)
-            || (restored_from_view && !top_level_keys.is_empty());
-        let entering_view = (deleted && self.view == LibraryView::Trash && !changes.is_empty())
-            || (any_top_level && !deleted && self.view != LibraryView::Trash);
-        let mut groups_partial = false;
-
-        if leaving_view {
-            let before = self.items.len();
-            self.items
-                .retain(|it| !top_level_keys.contains(it.key.as_str()));
-            let removed = before.saturating_sub(self.items.len()) as i64;
-            if removed > 0 {
-                self.total_items = (self.total_items - removed).max(0);
-            }
-            for &k in &top_level_keys {
-                self.expanded_items.remove(k);
-                self.item_children.remove(k);
-            }
-            if !self.fulltext_hits.is_empty() {
-                let before_ft = self.fulltext_hits.len();
-                self.fulltext_hits
-                    .retain(|h| !top_level_keys.contains(h.key.as_str()));
-                let removed_ft = before_ft.saturating_sub(self.fulltext_hits.len()) as i64;
-                if removed_ft > 0 {
-                    self.fulltext_total = (self.fulltext_total - removed_ft).max(0);
-                }
-            }
-            if !self.hybrid_search_hits.is_empty() {
-                self.hybrid_search_hits
-                    .retain(|h| !top_level_keys.contains(h.key.as_str()));
-            }
-            if !self.groups.is_empty() && removed > 0 {
-                if (self.items.len() as i64) >= self.total_items {
-                    self.groups.clear(); // the list groups the loaded items itself
-                } else {
-                    groups_partial = true;
-                }
-            }
-        }
-
-        // 4. Keep selected_detail consistent with minimal DB work.
-        let selected_action = match self.primary_selected.as_deref() {
-            Some(pk)
-                if deleted
-                    && touched_parents.contains(pk)
-                    && self
-                        .selected_detail
-                        .as_ref()
-                        .and_then(|d| d.data.get("key").and_then(Value::as_str))
-                        == Some(pk) =>
-            {
-                Some(true)
-            }
-            Some(pk) if key_set.contains(pk) || touched_parents.contains(pk) => Some(false),
-            _ => None,
-        };
-        match selected_action {
-            Some(true) => {
-                if let Some(detail) = self.selected_detail.as_mut() {
-                    detail
-                        .children
-                        .retain(|ch| !key_set.contains(ch.key.as_str()));
-                }
-            }
-            Some(false) => self.load_selected_detail_sync(),
-            None => {}
-        }
-
-        let duplicates_active = matches!(self.view, LibraryView::Duplicates)
-            || matches!(self.open_dialog, Some(ActiveDialog::DuplicateMerge));
-        if any_top_level && !duplicates_active {
-            self.list_load.duplicates_loaded = false;
-        }
-
-        #[cfg(not(target_arch = "wasm32"))]
-        let hydrating = self.list_load.is_hydrating();
-        #[cfg(target_arch = "wasm32")]
-        let hydrating = false;
-
-        let filter_active = !self.filter_query.trim().is_empty();
-        let tags_dirty = any_had_tags && (self.tags_section_open || self.tags_loaded);
-        let saved_search_view = matches!(self.view, LibraryView::SavedSearch(_));
-        let sorted_by_child_count = !touched_parents.is_empty()
-            && self.sort_levels.iter().any(|l| {
-                matches!(
-                    l.key.as_str(),
-                    "numNotes" | "numAttachments" | "hasAttachment"
-                )
-            });
-
-        entering_view
-            || trashed_children_appear
-            || main_file_changed
-            || filter_active
-            || tags_dirty
-            || groups_partial
-            || (leaving_view && hydrating)
-            || (any_top_level && duplicates_active)
-            || saved_search_view
-            || sorted_by_child_count
+        self.invalidate_selection_cache();
+        self.bump_items_revision();
     }
 
     /// Move `keys` to Trash (or restore them) in one transaction, record the undo step and
@@ -4973,10 +4628,14 @@ impl AppState {
                 return;
             }
         };
-        if self.apply_deleted_changes_in_memory(&changes, deleted) {
-            self.items_changed(keys);
-            self.reload_all_changed_async(cx);
+        if deleted != (self.view == LibraryView::Trash) {
+            self.hide_items(&changes.iter().map(|change| change.key.as_str()).collect());
         }
+        if changes.iter().any(|change| change.parent_key.is_none()) {
+            self.list_load.duplicates_loaded = false;
+        }
+        self.items_changed(keys);
+        self.reload_changed(cx);
         if deleted {
             self.select_next_after_removal(keys, cx);
         }
@@ -5579,11 +5238,6 @@ impl AppState {
                     self.reload_changed(cx);
                 } else {
                     self.reload_after_write(cx);
-                }
-                // Its results are not read with the list.
-                if self.is_semantic_results_mode() {
-                    let query = self.filter_query.clone();
-                    self.run_hybrid_semantic_search(&query, cx);
                 }
                 self.toast(message, detail, ToastKind::Info, cx);
                 true
@@ -11233,127 +10887,6 @@ mod tests {
             AppState::trigger_system_paste_and_reopen;
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn apply_deleted_changes_updates_child_and_standalone_notes_without_full_reload() {
-        let backend: Box<dyn SqlBackend> =
-            Box::new(RusqliteBackend::open_library(":memory:").expect("memory sqlite"));
-        let mut st = AppState::open_with_backend(backend, ":memory:".into(), true, true)
-            .expect("open_with_backend succeeds");
-
-        // 1. Create a child note on the first item, select the parent, and cache its children.
-        let parent_key = st.items[0].key.clone();
-        let mut note_map = Map::new();
-        note_map.insert("itemType".into(), json!("note"));
-        note_map.insert("parentItem".into(), json!(parent_key));
-        note_map.insert("note".into(), json!("<p>quick note</p>"));
-        let child_det = create_item(
-            &*st.db,
-            &note_map,
-            Some(st.library_id),
-            CreateItemOptions::default(),
-        )
-        .expect("create child note");
-        let child_key = child_det.data["key"].as_str().unwrap().to_owned();
-
-        st.reload_items_sync();
-        st.primary_selected = Some(parent_key.clone());
-        st.load_selected_detail_sync();
-        let initial_notes = st
-            .items
-            .iter()
-            .find(|i| i.key == parent_key)
-            .unwrap()
-            .note_count;
-        st.item_children.insert(
-            parent_key.clone(),
-            st.selected_detail.as_ref().unwrap().children.clone(),
-        );
-        st.editing_note_key = Some(child_key.clone());
-
-        // Trash the child note: in-memory patch handles everything with no reload needed.
-        let changes =
-            db_set_items_deleted(&*st.db, std::slice::from_ref(&child_key), true).unwrap();
-        let needs_reload = st.apply_deleted_changes_in_memory(&changes, true);
-        assert!(
-            !needs_reload,
-            "trashing an untagged child note in MyLibrary must not trigger a full reload"
-        );
-        assert_eq!(
-            st.items
-                .iter()
-                .find(|i| i.key == parent_key)
-                .unwrap()
-                .note_count,
-            initial_notes - 1
-        );
-        assert!(
-            !st.selected_detail
-                .as_ref()
-                .unwrap()
-                .children
-                .iter()
-                .any(|c| c.key == child_key)
-        );
-        assert!(
-            !st.item_children
-                .get(&parent_key)
-                .unwrap()
-                .iter()
-                .any(|c| c.key == child_key)
-        );
-        assert!(st.editing_note_key.is_none());
-
-        // 2. Create and trash a standalone note in a collection: also no reload needed.
-        let coll_key = st.collections[0].key.clone();
-        let mut standalone_map = Map::new();
-        standalone_map.insert("itemType".into(), json!("note"));
-        standalone_map.insert("note".into(), json!("<p>standalone</p>"));
-        standalone_map.insert("collections".into(), json!([coll_key]));
-        let standalone_det = create_item(
-            &*st.db,
-            &standalone_map,
-            Some(st.library_id),
-            CreateItemOptions::default(),
-        )
-        .expect("create standalone note");
-        let standalone_key = standalone_det.data["key"].as_str().unwrap().to_owned();
-        st.reload_all_sync();
-        let before_items = st.items.len();
-        let before_total = st.total_items;
-        let before_coll_count = st
-            .collections
-            .iter()
-            .find(|c| c.key == coll_key)
-            .unwrap()
-            .item_count;
-
-        let changes =
-            db_set_items_deleted(&*st.db, std::slice::from_ref(&standalone_key), true).unwrap();
-        let needs_reload = st.apply_deleted_changes_in_memory(&changes, true);
-        assert!(
-            !needs_reload,
-            "trashing an untagged standalone note in MyLibrary must not trigger a full reload"
-        );
-        assert_eq!(st.items.len(), before_items - 1);
-        assert_eq!(st.total_items, before_total - 1);
-        assert!(!st.items.iter().any(|i| i.key == standalone_key));
-        assert_eq!(
-            st.collections
-                .iter()
-                .find(|c| c.key == coll_key)
-                .unwrap()
-                .item_count,
-            before_coll_count - 1
-        );
-
-        // 3. When a search filter is active, an async reload IS requested.
-        st.filter_query = "standalone".to_owned();
-        let restored =
-            db_set_items_deleted(&*st.db, std::slice::from_ref(&standalone_key), false).unwrap();
-        assert!(st.apply_deleted_changes_in_memory(&restored, false));
-    }
-
     #[test]
     fn selection_cache_handles_large_selections_and_direct_mutations() {
         let mut st = AppState::open(None, true).expect("demo state");
@@ -11392,132 +10925,6 @@ mod tests {
         assert!(st.is_selected("ADDED32"));
         st.selected_keys.clear();
         assert!(!st.is_selected("ADDED32"));
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn single_row_note_and_field_updates_avoid_full_list_reload() {
-        let backend: Box<dyn SqlBackend> =
-            Box::new(RusqliteBackend::open_library(":memory:").expect("memory sqlite"));
-        let mut st = AppState::open_with_backend(backend, ":memory:".into(), true, true)
-            .expect("open_with_backend succeeds");
-        st.sort_levels = vec![SortLevel {
-            key: "dateAdded".to_owned(),
-            dir: SortDir::Desc,
-        }];
-        st.group_by = GroupBy::Year;
-        st.reload_items_sync();
-
-        let parent_key = st.items[0].key.clone();
-        st.primary_selected = Some(parent_key.clone());
-        st.load_selected_detail_sync();
-
-        // 1. Child note edit updates parent detail and cached children without re-querying list.
-        let mut child_map = Map::new();
-        child_map.insert("itemType".into(), json!("note"));
-        child_map.insert("parentItem".into(), json!(parent_key));
-        child_map.insert("note".into(), json!("<p>initial child note</p>"));
-        let child_created = create_item(
-            &*st.db,
-            &child_map,
-            Some(st.library_id),
-            CreateItemOptions::default(),
-        )
-        .expect("create child note");
-        let child_key = child_created.data["key"].as_str().unwrap().to_owned();
-        st.load_selected_detail_sync();
-        st.item_children.insert(
-            parent_key.clone(),
-            st.selected_detail.as_ref().unwrap().children.clone(),
-        );
-
-        let mut note_patch = Map::new();
-        note_patch.insert("note".into(), json!("<p>updated child note title</p>"));
-        let patched_child = patch_item(&*st.db, &child_key, &note_patch).expect("patch child note");
-        let needs_requery = st.apply_patched_item_in_place(&child_key, "note", patched_child);
-        assert!(
-            !needs_requery,
-            "child note save must not trigger a full list requery"
-        );
-        assert!(
-            st.selected_detail
-                .as_ref()
-                .unwrap()
-                .children
-                .iter()
-                .any(|c| c.key == child_key && c.title.contains("updated child note title"))
-        );
-        assert!(
-            st.item_children
-                .get(&parent_key)
-                .unwrap()
-                .iter()
-                .any(|c| c.key == child_key && c.title.contains("updated child note title"))
-        );
-
-        // 2. Standalone note edit updates ONLY that single row in `self.items` in place.
-        let mut standalone_map = Map::new();
-        standalone_map.insert("itemType".into(), json!("note"));
-        standalone_map.insert("note".into(), json!("<p>standalone v1</p>"));
-        let standalone_created = create_item(
-            &*st.db,
-            &standalone_map,
-            Some(st.library_id),
-            CreateItemOptions::default(),
-        )
-        .expect("create standalone note");
-        let standalone_key = standalone_created.data["key"].as_str().unwrap().to_owned();
-        st.reload_items_sync();
-        st.primary_selected = Some(standalone_key.clone());
-        st.load_selected_detail_sync();
-        let rev_before = st.items_revision;
-
-        let mut sn_patch = Map::new();
-        sn_patch.insert("note".into(), json!("<p>standalone v2 heading</p>"));
-        let patched_sn = patch_item(&*st.db, &standalone_key, &sn_patch).expect("patch standalone");
-        let needs_requery = st.apply_patched_item_in_place(&standalone_key, "note", patched_sn);
-        assert!(!needs_requery);
-        assert!(st.items_revision > rev_before);
-        let row = st.items.iter().find(|i| i.key == standalone_key).unwrap();
-        assert_eq!(row.title, "standalone v2 heading");
-        assert_eq!(
-            st.selected_detail
-                .as_ref()
-                .and_then(|d| d.data.get("note"))
-                .and_then(Value::as_str),
-            Some("<p>standalone v2 heading</p>")
-        );
-
-        // 3. Top-level field edit updates `ItemSummary` in place; only sort/group/filter fields request requery.
-        st.primary_selected = Some(parent_key.clone());
-        st.load_selected_detail_sync();
-        let mut doi_patch = Map::new();
-        doi_patch.insert("DOI".into(), json!("10.1000/in-place-test"));
-        let patched_doi = patch_item(&*st.db, &parent_key, &doi_patch).expect("patch DOI");
-        assert!(
-            !st.apply_patched_item_in_place(&parent_key, "DOI", patched_doi),
-            "editing DOI when sorted by dateAdded / grouped by year must not requery"
-        );
-        let parent_row = st.items.iter().find(|i| i.key == parent_key).unwrap();
-        assert_eq!(
-            parent_row
-                .fields
-                .as_ref()
-                .and_then(|f| f.get("DOI"))
-                .and_then(Value::as_str),
-            Some("10.1000/in-place-test")
-        );
-
-        // Editing `date` while grouped by Year updates year in place AND signals requery for group buckets.
-        let mut date_patch = Map::new();
-        date_patch.insert("date".into(), json!("2031-04-05"));
-        let patched_date = patch_item(&*st.db, &parent_key, &date_patch).expect("patch date");
-        assert!(
-            st.apply_patched_item_in_place(&parent_key, "date", patched_date),
-            "editing date while grouped by Year must request a list/group refresh"
-        );
-        let parent_row = st.items.iter().find(|i| i.key == parent_key).unwrap();
-        assert_eq!(parent_row.year, Some(2031));
     }
 
     #[cfg(not(target_arch = "wasm32"))]

@@ -12,6 +12,8 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **The list always shows your last change:** a paper that you deleted while the list was being refreshed could come back on screen, and an edit could show its old text.
+- **Results stay up to date while you search:** after you edit a note, papers that no longer match leave the results. Semantic search no longer finds papers that are in the Trash or in another library, and without a text it no longer blocks sorting and switching collections.
 - **A search in the Trash no longer erases other papers:** full-text and semantic search also find papers that are not in the Trash. Deleting one of them there erased it for good after the usual question. Now it moves to the Trash, and only papers in the Trash can be deleted permanently.
 - **Undo in a semantic search:** a paper that you deleted from the results comes back into them.
 - **Sort within months:** with the list grouped by **Date Added** or **Date Modified**, sorting by another column, such as the title, changed nothing. Now it sorts the papers of each month.

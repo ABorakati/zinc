@@ -10,7 +10,6 @@
 //! user turned "delete files with their items" on). A file outside the storage folder, or a
 //! linked file the user keeps, is never touched.
 
-use std::collections::HashSet;
 
 use gpui::Context;
 use zn_base::error::CoreResult;
@@ -21,7 +20,7 @@ use zn_ops::maintenance::{EraseReport, TagSnapshot, TrashCounts, erase_items_wit
 use zn_ops::maintenance::EraseStorageConfig;
 
 use crate::AppState;
-use crate::types::{ActiveDialog, LibraryView, ToastKind};
+use crate::types::{ActiveDialog, ToastKind};
 
 /// Rename a tag in this library, or merge it when the new name already exists. Every item
 /// goes, including child notes, attachments and trashed items, and the tag's colour moves
@@ -477,7 +476,10 @@ impl crate::AppState {
         if keys.is_empty() || !self.guard_writable(cx) {
             return;
         }
+        // The rows of their items show how many files they have. Afterwards nobody knows whose they were.
+        let parents = super::filter_query::parents_of(&*self.db, keys);
         let erased = erase_items_with_storage(&*self.db, keys, &self.db_path);
+        self.items_changed(parents);
         match erased {
             Ok(report) => self.after_erase(Some(keys), &report, cx),
             Err(e) => self.toast(
@@ -603,10 +605,7 @@ impl crate::AppState {
     }
 
     /// Report an erase: how many items and files went, warning about the files kept.
-    /// `erased_keys` is `None` for Empty Trash (all trashed items) and `Some(keys)` for
-    /// Delete Permanently. Because trashed items already have `deleted = 1`, erasing them
-    /// never changes active collection/tag/duplicate counts, so we update UI state in-memory
-    /// without a synchronous full-library reload.
+    /// `erased_keys` is `None` for Empty Trash.
     fn after_erase(
         &mut self,
         erased_keys: Option<&[String]>,
@@ -624,63 +623,12 @@ impl crate::AppState {
         );
         self.sync_services_selection();
 
-        let mut needs_async_reload = false;
-        match erased_keys {
-            None => {
-                if self.view == LibraryView::Trash {
-                    self.items.clear();
-                    self.total_items = 0;
-                    self.groups.clear();
-                    self.expanded_items.clear();
-                    self.item_children.clear();
-                    self.fulltext_hits.clear();
-                    self.fulltext_total = 0;
-                }
-            }
-            Some(keys) => {
-                let key_set: HashSet<&str> = keys.iter().map(String::as_str).collect();
-                let before = self.items.len();
-                self.items.retain(|it| !key_set.contains(it.key.as_str()));
-                let removed = before.saturating_sub(self.items.len()) as i64;
-                if removed > 0 {
-                    self.total_items = (self.total_items - removed).max(0);
-                }
-                for &k in &key_set {
-                    self.expanded_items.remove(k);
-                    self.item_children.remove(k);
-                }
-                for children in self.item_children.values_mut() {
-                    let before = children.len();
-                    children.retain(|c| !key_set.contains(c.key.as_str()));
-                    if children.len() < before {
-                        // The row of the item shows the number of its attachments and opens its main file.
-                        needs_async_reload = true;
-                    }
-                }
-                if !self.fulltext_hits.is_empty() {
-                    let before_ft = self.fulltext_hits.len();
-                    self.fulltext_hits
-                        .retain(|h| !key_set.contains(h.key.as_str()));
-                    let removed_ft = before_ft.saturating_sub(self.fulltext_hits.len()) as i64;
-                    if removed_ft > 0 {
-                        self.fulltext_total = (self.fulltext_total - removed_ft).max(0);
-                    }
-                }
-                if !self.groups.is_empty() && removed > 0 {
-                    if (self.items.len() as i64) >= self.total_items {
-                        self.groups.clear(); // the list groups the loaded items itself
-                    } else {
-                        needs_async_reload = true;
-                    }
-                }
-                if self.view != LibraryView::Trash {
-                    // Programmatic permanent erase outside Trash may have touched live counts.
-                    needs_async_reload = true;
-                }
-            }
-        }
-        if needs_async_reload {
-            self.reload_all_async(cx);
+        if let Some(keys) = erased_keys {
+            self.hide_items(&keys.iter().map(String::as_str).collect());
+            self.items_changed(keys);
+            self.reload_changed(cx);
+        } else {
+            self.reload_after_write(cx);
         }
         if let Some(keys) = erased_keys {
             self.select_next_after_removal(keys, cx);

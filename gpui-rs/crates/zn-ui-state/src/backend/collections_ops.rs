@@ -207,7 +207,6 @@ impl AppState {
                 return;
             }
         };
-        self.apply_deleted_changes_in_memory(&changes, true);
 
         if let Err(e) = delete_collection(&*self.db, key) {
             if let Some((label, action)) = trash {
