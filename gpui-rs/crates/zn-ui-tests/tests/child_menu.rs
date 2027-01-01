@@ -587,7 +587,7 @@ fn the_main_file_has_a_label_in_both_views(cx: &mut TestAppContext) {
         assert_eq!(r.selected().as_deref(), Some("ATTPDF01"), "{mode:?}");
 
         // A single file needs no label.
-        r.state.update(r.cx, |s, cx| s.delete_permanently(&["ATTGONE1".to_owned()], cx));
+        r.state.update(r.cx, |s, cx| s.set_items_deleted(&["ATTGONE1".to_owned()], true, cx));
         r.cx.run_until_parked();
         assert!(r.cx.debug_bounds("main-file-label").is_none(), "{mode:?}");
     }
