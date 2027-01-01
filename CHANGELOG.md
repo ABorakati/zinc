@@ -31,6 +31,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **AI Chat no longer gets stuck:** an assistant that never answers can be closed and no longer keeps Zinc from quitting. One that does not stop when you press Stop is let go after 15 seconds.
 - **Your question no longer gets lost:** if the session has expired, for example after the computer slept, the question you send starts a new one. While a plugin uses the assistant, your question waits until it is done.
 - **Very long chats keep working:** after about 250 questions the sidebar stopped updating. Now it shows the newest 500 messages.
+- **A PDF when the browser finds none (#114, @MDrueke):** if you save a paper with the Zotero Connector and the browser cannot download its PDF, the Connector asks Zinc for an open-access copy. Zinc never looked for one. Now it searches the sources chosen under **Settings > Find Full Text** and attaches the PDF. It does this only for papers with a DOI, so that you do not get the PDF of another paper.
 
 ## [0.10.0] - 2026-12-31
 

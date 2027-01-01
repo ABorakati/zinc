@@ -223,6 +223,9 @@ impl AppState {
     pub fn save_prefs_now(&self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            // Browser saves look for a PDF in the same places as the app.
+            self.services
+                .set_fulltext_settings(self.fulltext_settings.clone());
             if self.is_demo || self.persistence_rt.prefs_save_blocked {
                 return;
             }
@@ -498,6 +501,14 @@ pub fn saved_cite_watch_config() -> Option<zn_services::CiteWatchConfig> {
     let raw = std::fs::read(prefs_path()?).ok()?;
     let prefs: PersistedPrefs = serde_json::from_slice(&raw).ok()?;
     Some(prefs.cite_watch_config())
+}
+
+/// Where the saved preferences say to look for PDFs, `None` when they cannot be read or say nothing.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn saved_fulltext_settings() -> Option<zn_http_fetch::fulltext_sources::FullTextSettings> {
+    let raw = std::fs::read(prefs_path()?).ok()?;
+    let prefs: PersistedPrefs = serde_json::from_slice(&raw).ok()?;
+    prefs.fulltext_settings
 }
 
 /// Whether the saved preferences have a document or note folder to watch while Zinc is closed, so

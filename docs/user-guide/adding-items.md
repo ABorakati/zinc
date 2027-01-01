@@ -80,6 +80,8 @@ How this route behaves:
 
 - Only one app can hold port 23119 at a time. If Zotero is already open, Zotero answers while it runs, and Zinc automatically takes over within a second as soon as Zotero closes. Check **Settings > Integrations** to see live port status.
 - If a second copy of Zinc is already running, it owns the port and the first window shows the same library.
+- If the browser cannot download a paper's PDF, or the page has none, and the paper has a DOI, Zinc looks for an open-access copy in the sources chosen under **Settings > Find Full Text** ([Find Full Text](find-full-text.md#open-access-sources)). A slow search can finish after the extension's window has reported a failure; the PDF then still appears in the library.
+- The Connector saves a page once. To save the same paper again, for example after you removed it from Zinc, reload the web page first. Until then the extension only shows its window from the first save again.
 - To keep saving from the official Zotero Connector after you close the Zinc window, set **Settings > Integrations > When Zinc closes** to **Background daemon** or **System tray** (and optionally turn on **Start background service at login**). See [Existing Zotero plugins & tools](zotero-plugins.md) for details, including LibreOffice, WordCraft and the Zotero 10 Local Web API.
 
 The Zinc Word add-in on Windows does not use port 23119 — it talks to Zinc on port 23120 (see [Word](word.md)). LibreOffice and WordCraft use Zotero's word-processor port 23116. All of these format citations with the formatter chosen in **Settings > Cite** (see [Formatting mode](citations.md#formatting-mode)).
