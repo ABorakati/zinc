@@ -29,6 +29,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **The assistant knows why it cannot read a paper:** it is told whether the PDF is missing, not downloaded to this computer, or an e-book or a web page, instead of always "this item has no PDF". PDFs whose file type is missing or has extra details are found as well.
 - **AI Chat in group libraries:** the assistant can now read the papers of a group library, and a chat you start there is about that library. Before, it found them but could not open them.
 - **AI Chat no longer gets stuck:** an assistant that never answers can be closed and no longer keeps Zinc from quitting. One that does not stop when you press Stop is let go after 15 seconds.
+- **Your question no longer gets lost:** if the session has expired, for example after the computer slept, the question you send starts a new one. While a plugin uses the assistant, your question waits until it is done.
 - **Very long chats keep working:** after about 250 questions the sidebar stopped updating. Now it shows the newest 500 messages.
 
 ## [0.10.0] - 2026-12-31

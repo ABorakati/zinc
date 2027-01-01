@@ -84,7 +84,7 @@ The mode is the assistant's own. Whatever it is set to, Zinc still asks before t
 
 The assistant can search your **whole library**: papers, full text, figures, tables, highlights, details, collections, tags and notes.
 
-- **Hidden text** in a PDF, such as white letters on white paper, can be written to steer an assistant, for example to praise the paper. Zinc leaves it out of what the assistant reads and tells it on which pages it is.
+- **Hidden text** in a PDF, such as white letters on white paper, can be written to steer an assistant, for example to praise the paper. When the assistant reads a PDF, Zinc leaves it out and tells it on which pages it is. The search and the stored full text do not check this, for example in text taken over from Zotero, so be careful with papers you do not trust.
 - **Long documents** are read up to 2,000 pages. For a longer one, the assistant is told which pages are missing.
 - **Tables** are often read with their rows and columns, but not all. Where Zinc cannot read one with certainty, the assistant is told to look at its picture.
 

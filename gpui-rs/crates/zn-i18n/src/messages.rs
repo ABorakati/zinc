@@ -3844,6 +3844,7 @@ define_messages! {
     AppChatQuestionNotAnswered => { key: "app.chat.question_not_answered", en: "Not answered." },
     AppChatQuestionNotSent => { key: "app.chat.question_not_sent", en: "Not sent: {text}", args: ["text"] },
     AppChatConnectTimeout => { key: "app.chat.connect_timeout", en: "Could not connect to the assistant in time. Check that it is installed and signed in, then try again." },
+    AppChatAfterResearch => { key: "app.chat.after_research", en: "A plugin is using the assistant. Your question is sent when it is done." },
     AppChatDidNotStop => { key: "app.chat.did_not_stop", en: "The assistant did not stop, so Zinc ended the conversation with it. Your next message starts a new one." },
     AppChatOtherLibrary => { key: "app.chat.other_library", en: "This is another library, so the assistant starts a new conversation." },
     AppChatScopeChanged => { key: "app.chat.scope_changed", en: "What the chat can open has changed. Your next message starts a new session." },

@@ -2552,6 +2552,8 @@ pub struct ChatController {
     connect_timeout: Duration,
     /// Connect the assistant that was used last as soon as it is found.
     resume: bool,
+    /// A question that waits until the plugin's research turn is over.
+    after_bridge_turn: Option<(String, Vec<ChatQuoteItem>)>,
     /// When the user asked the running turn to stop.
     stop_asked_at: Option<std::time::Instant>,
     /// How long an assistant may take to stop.
@@ -2708,6 +2710,7 @@ impl ChatController {
                 .unwrap_or(DEFAULT_CONNECT_TIMEOUT),
             resume: false,
             connect_started_at: None,
+            after_bridge_turn: None,
             stop_asked_at: None,
             stop_timeout: std::time::Duration::from_secs(15),
             group_name: None,
@@ -3950,7 +3953,6 @@ impl ChatController {
                 .trust_warning
                 .can_send_to_agent(self.selected_agent_id.as_deref())
             || self.active_turn.is_some()
-            || self.active_bridge_turn.is_some()
         {
             return;
         }
@@ -3958,9 +3960,15 @@ impl ChatController {
         if trimmed.is_empty() {
             return;
         }
-        if self.worker.is_some() && self.check_session_expiry() {
+        // The sidebar has cleared its text box, so the question must not get lost.
+        if self.active_bridge_turn.is_some() {
+            self.status_banner = Some(zn_i18n::t(zn_i18n::MsgId::AppChatAfterResearch).to_string());
+            self.after_bridge_turn = Some((trimmed.to_owned(), quotes));
+            self.dirty = true;
             return;
         }
+        // After an expired session, as after the computer slept, the question starts a new one.
+        self.check_session_expiry();
         // A conversation stays in one library: in another one it starts anew.
         let moved = self.active_scope.as_ref().is_some_and(|s| s.library_id != self.library_id);
         if moved {
@@ -4571,6 +4579,12 @@ impl ChatController {
             self.apply_worker_event(ev);
         }
 
+        if self.active_bridge_turn.is_none()
+            && let Some((text, quotes)) = self.after_bridge_turn.take()
+        {
+            self.status_banner = None;
+            self.submit(&text, quotes);
+        }
         self.drain_bridge_requests();
         self.poll_changes();
         self.poll_papers();
@@ -6429,6 +6443,48 @@ mod tests {
         wait_for(ctrl, Duration::from_secs(5), |c| {
             matches!(c.connection, AgentConnectionState::Connected { .. })
         });
+    }
+
+    #[test]
+    fn a_question_is_sent_even_if_the_session_expired_or_a_plugin_uses_the_assistant() {
+        let ws = temp_workspace("keep-question");
+        let mut ctrl = make_ctrl(true, seed_db(), &ws);
+        connect_and_ack(&mut ctrl);
+        let answered = |ctrl: &mut ChatController, text: &str| {
+            wait_for(ctrl, Duration::from_secs(5), |c| {
+                c.active_turn.is_none()
+                    && c.messages.last().is_some_and(|m| m.role == ChatRole::Assistant && m.markdown.contains(text))
+            });
+        };
+        let first = ctrl.active_session_id().unwrap();
+        ctrl.active_scope.as_mut().unwrap().expires_at_ms = 0;
+        submit(&mut ctrl, "echo-prompt after the sleep");
+        answered(&mut ctrl, "after the sleep");
+        assert_ne!(ctrl.active_session_id(), Some(first));
+
+        let (reply_tx, _reply) = std::sync::mpsc::sync_channel(1);
+        ctrl.active_bridge_turn = Some(ActiveBridgeTurn {
+            request: ResearchWorkflowRequest {
+                workflow: ResearchWorkflowKind::AskSources,
+                library: 1,
+                sources: Vec::new(),
+                prompt: String::new(),
+                criteria: Vec::new(),
+                propose_note: false,
+                target_item: None,
+                preferred_agent: None,
+            },
+            request_id: String::new(),
+            buffer: String::new(),
+            reply_tx,
+        });
+        submit(&mut ctrl, "echo-prompt after the research");
+        ctrl.poll();
+        assert!(ctrl.active_turn.is_none());
+        ctrl.active_bridge_turn = None;
+        answered(&mut ctrl, "after the research");
+        ctrl.shutdown();
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     #[test]

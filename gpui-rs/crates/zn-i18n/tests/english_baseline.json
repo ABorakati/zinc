@@ -127,6 +127,7 @@
     "app.bib.return_to_library": "Return to Library",
     "app.chat.addon_install_start_failed": "Could not start the install: {err}",
     "app.chat.addon_removed_failed": "The add-on did not start, so Zinc removed it again. ({reason})",
+    "app.chat.after_research": "A plugin is using the assistant. Your question is sent when it is done.",
     "app.chat.asked_line": "Asked: {question}\n{outcome}",
     "app.chat.assistant_list_failed": "Could not load the assistant list: {err}",
     "app.chat.bad_folder_char": "Zinc cannot use this folder, because of a character in its name.",
