@@ -1176,7 +1176,6 @@ fn everything_the_old_menu_offered_is_still_reachable(cx: &mut TestAppContext) {
             "Copy Citation Key",
             "Refresh Citation Key",
             "Duplicate Item",
-            "Rename File from Parent Metadata",
             "Show File",
             "Move Files to Folder…",
             "Copy Files to Folder…",
@@ -1240,15 +1239,22 @@ fn rename_file_renames_the_main_file_of_one_paper(cx: &mut TestAppContext) {
             open_menu_for(&h, cx, selected[0]);
             click(&h, cx, "More ›");
             let labels = menu_labels(&h, cx);
-            assert!(labels.contains(&"Rename File from Parent Metadata".to_owned()), "{labels:?}");
-            assert_eq!(labels.contains(&"Rename File…".to_owned()), file.is_some(), "{selected:?}: {labels:?}");
+            let renames: Vec<&str> = labels.iter().map(String::as_str).filter(|label| label.starts_with("Rename")).collect();
+            let expected: &[&str] = match file {
+                Some(_) => &["Rename Main File…", "Rename Main File from Metadata"],
+                None if selected.len() > 1 => &["Rename Main Files from Metadata"],
+                None => &[],
+            };
+            assert_eq!(renames, expected, "{selected:?}");
             let Some(file) = file else { continue };
-            let disabled = h.state.read(cx).open_menu.as_ref().expect("a menu is open").active_items().iter().any(
-                |entry| matches!(entry, PopupMenuItem::Action { label, disabled: true, .. } if label == "Rename File…"),
+            let menu = h.state.read(cx).open_menu.as_ref().expect("a menu is open");
+            let grey = menu.active_items().iter().filter(
+                |entry| matches!(entry, PopupMenuItem::Action { label, disabled: true, .. } if expected.contains(&label.as_str())),
             );
+            let disabled = grey.count() > 0;
             assert_eq!(disabled, file.starts_with("GONE"), "{file}");
             if !disabled {
-                click(&h, cx, "Rename File…");
+                click(&h, cx, "Rename Main File…");
                 match &h.state.read(cx).open_dialog {
                     Some(zn_ui_state::ActiveDialog::RenameAttachmentFile { keys, current_name }) => {
                         assert_eq!((keys.as_slice(), current_name), (&[file.to_owned()][..], &format!("{file}.bin")));

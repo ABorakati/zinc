@@ -203,7 +203,7 @@ fn each_kind_of_child_has_its_own_entries(cx: &mut TestAppContext) {
             ("Copy Link", true),
             ("Edit Title…", true),
             ("Rename File…", on_disk),
-            ("Rename from Metadata", on_disk),
+            ("Rename File from Metadata", on_disk),
             ("Move into Zinc", on_disk),
             ("Move to Trash", true),
         ]
@@ -509,7 +509,7 @@ pub(crate) fn change_library(r: &Rig<'_>, sql: &str) {
 #[gpui::test]
 fn a_file_that_zinc_leaves_alone_can_be_opened_but_not_renamed(cx: &mut TestAppContext) {
     let mut r = rig(cx, ViewMode::Table);
-    let names = ["Open", "Open in Default App", "Rename File…", "Rename from Metadata"];
+    let names = ["Open", "Open in Default App", "Rename File…", "Rename File from Metadata"];
     let entries = |menu: &[(String, bool, MenuAction)]| {
         names.map(|name| menu.iter().find(|e| e.0 == name).expect(name).1)
     };

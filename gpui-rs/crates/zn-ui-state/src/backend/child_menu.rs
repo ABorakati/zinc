@@ -224,13 +224,33 @@ impl AppState {
         }
     }
 
-    /// "Rename File…" of `item`, for its main file. An item without one, such as a paper with a Word file, needs to have
-    /// only one file.
-    pub fn rename_main_file_entry(&self, item: &ItemSummary) -> Option<PopupMenuItem> {
-        let file = self.main_file_to_open(item).or_else(|| self.only_file_of(&item.key))?;
+    /// The entries that rename the main file of `item`, or of all the papers in `keys` when several are selected. Only
+    /// their metadata can name several files. A file that is itself in the list is not called the main one.
+    pub fn rename_file_entries(&self, item: &ItemSummary, keys: &[String]) -> Vec<PopupMenuItem> {
+        if keys.len() > 1 {
+            let action = MenuAction::RenameAttachmentFromMetadata(keys.to_vec());
+            return vec![entry(tr(MsgId::ItemMenuRenameMainFilesFromMetadata), "file-pen", false, action)];
+        }
+        let (by_name, from_metadata) = if item.item_type == "attachment" {
+            (MsgId::ItemMenuRenameFile, MsgId::ItemMenuRenameFromMetadata)
+        } else {
+            (MsgId::ItemMenuRenameMainFile, MsgId::ItemMenuRenameMainFileFromMetadata)
+        };
+        let Some(file) = self.file_to_rename(&item.key) else {
+            return Vec::new();
+        };
         let on_disk = self.resolve_attachment_path(&file).is_some_and(|path| Path::new(&path).exists());
         let disabled = !on_disk || !self.can_change_file(&file);
-        Some(entry(tr(MsgId::ItemMenuRenameFile), "edit", disabled, MenuAction::RenameAttachmentFile(vec![file])))
+        vec![
+            entry(tr(by_name), "edit", disabled, MenuAction::RenameAttachmentFile(vec![file.clone()])),
+            entry(tr(from_metadata), "file-pen", disabled, MenuAction::RenameAttachmentFromMetadata(vec![file])),
+        ]
+    }
+
+    /// The main file of the item `key`. An item without one, such as a paper with a Word file, needs to have only one
+    /// file. An attachment is its own file.
+    pub(super) fn file_to_rename(&self, key: &str) -> Option<String> {
+        self.main_file_of(key).or_else(|| self.only_file_of(key))
     }
 
     fn only_file_of(&self, key: &str) -> Option<String> {

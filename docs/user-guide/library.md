@@ -78,7 +78,7 @@ On a child row:
   - **Copy Link** copies a [link](#links-to-papers) that opens this file. The link of a web link or a note shows it in the item pane.
   - **Edit Title…** changes the title that Zinc shows for the attachment. The file keeps its name. If you clear the title, the attachment gets the name of its file.
   - **Rename File…** shows the name of the file, so that you can change it. If the title was only the name of the file, it changes too.
-  - **Rename from Metadata** names the file after its item.
+  - **Rename File from Metadata** names the file after its item. The menu of the paper has **Rename Main File…** and **Rename Main File from Metadata** for its main file.
   - **Move into Zinc** is there for a linked file, and moves it into Zinc's own storage.
   - **Move to Trash** removes only this attachment or note. The item stays.
 
@@ -146,7 +146,7 @@ Right-click an item (or a selection) for the menu — nested entries such as **A
 - **Mark as Read** and **Mark as Unread**;
 - **Show in collection…**, **Add to collection** (prepends up to 5 **Recently Used** collections with full folder paths), **Relate Items** / **Unrelate Items** (with two or more items selected), **Copy DOI**, **Copy Link** (see [Links to papers](#links-to-papers));
 - **Show in My Publications** or **Remove from My Publications**;
-- entries for adding notes and attachments, **Duplicate Item**, [**Copy to…**](#copy-items-to-another-library), **Merge Items…** (with two or more items selected), **Copy Bibliography**, **Copy Citation**, **Retrieve Metadata for PDF**, **Create Parent Item…**, **Rename File from Parent Metadata**, **Rename File…** (for one paper: renames its main file, the one that **Open PDF** opens) and **Edit Title…** (for a file that lies directly in a collection) where they apply;
+- entries for adding notes and attachments, **Duplicate Item**, [**Copy to…**](#copy-items-to-another-library), **Merge Items…** (with two or more items selected), **Copy Bibliography**, **Copy Citation**, **Retrieve Metadata for PDF**, **Create Parent Item…**, **Rename Main File…** (for one paper), **Rename Main File from Metadata** (also for several papers: each main file gets the name of its own paper) and **Edit Title…** (for a file that lies directly in a collection) where they apply;
 - **Move to Trash**.
 
 ### Links to papers
