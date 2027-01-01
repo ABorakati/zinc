@@ -3,7 +3,7 @@
 use std::fs;
 use std::sync::Arc;
 
-use gpui::{AppContext as _, Entity, TestAppContext};
+use gpui::{AppContext as _, Entity, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput, TestAppContext, px, size};
 use serde_json::json;
 use zn_base::error::{CoreError, CoreResult};
 use zn_base::traits::{HttpBackend, HttpRequest, HttpResponse, SqlBackend, SqlValue};
@@ -299,4 +299,68 @@ fn indexing_missing_files_leaves_existing_text(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(everything_count(&db, "quokka"), 1);
     assert_eq!(everything_count(&db, "wombat"), 0);
+}
+
+#[gpui::test]
+fn stopping_the_index_keeps_the_text_of_the_files_not_read(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("stop-fts").unwrap();
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let state = open_state(cx, &fixture);
+    drop_pdf(cx, &state, &fixture);
+    let db = fixture.open_db().unwrap();
+    state.update(cx, |state, cx| {
+        state.set_fulltext_index_limits(1, 6, cx);
+        state.run_menu_action(MenuAction::RebuildSearchIndex, cx);
+        state.stop_search_index(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(everything_count(&db, "wombat"), 1, "the file was not read again");
+    state.update(cx, |state, cx| {
+        assert_eq!(state.fulltext_index_percent(), None);
+        assert_eq!(state.toasts.last().unwrap().title, "Indexing stopped");
+        state.run_menu_action(MenuAction::RebuildSearchIndex, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(everything_count(&db, "wombat"), 0, "it can be started again");
+}
+
+#[gpui::test]
+fn the_settings_show_the_state_of_the_index_and_stop_it(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("index-settings").unwrap();
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let state = open_state(cx, &fixture);
+    drop_pdf(cx, &state, &fixture);
+    state.update(cx, |state, cx| {
+        cx.set_global(state.build_theme_tokens());
+        state.open_settings(Some("files"), cx);
+        state.settings_query = "index maintenance".into();
+    });
+    let st = state.clone();
+    let (_, cx) = cx.add_window_view(move |_, cx| zn_ui_settings::SettingsView::new(st, cx));
+    cx.simulate_resize(size(px(900.), px(600.)));
+    cx.run_until_parked();
+    let buttons = ["index-missing", "rebuild-search"];
+    let before = buttons.map(|name| cx.debug_bounds(name).expect("the button"));
+    assert!(cx.debug_bounds("stop-search-index").is_none());
+
+    // Drawn while the index runs: run_until_parked would finish it.
+    let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    });
+    state.update(cx, |state, cx| state.run_menu_action(MenuAction::RebuildSearchIndex, cx));
+    draw(cx);
+    assert_eq!(buttons.map(|name| cx.debug_bounds(name).expect("the button")), before, "the buttons stay in their place");
+    let stop = cx.debug_bounds("stop-search-index").expect("the button to stop");
+    assert!(stop.right() < before[0].left());
+    let (position, button) = (stop.center(), MouseButton::Left);
+    cx.update(|window, cx| {
+        window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { position, button, click_count: 1, ..Default::default() }), cx);
+        window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { position, button, click_count: 1, ..Default::default() }), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(state.read_with(cx, |state, _| state.toasts.last().unwrap().title.clone()), "Indexing stopped");
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("stop-search-index").is_none());
 }

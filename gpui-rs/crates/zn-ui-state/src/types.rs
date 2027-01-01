@@ -795,6 +795,8 @@ pub enum PendingUpdateNotificationAction {
 pub enum ToastAction {
     /// Offer to download the updated local AI search model (~202 MB) or dismiss permanently.
     DownloadSemanticModel,
+    /// Stop rebuilding the search index, or indexing the missing files.
+    StopSearchIndex,
 }
 
 #[derive(Debug, Clone)]

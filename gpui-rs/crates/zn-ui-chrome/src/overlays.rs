@@ -6657,6 +6657,28 @@ impl OverlayHostView {
                 );
             }
 
+            // Beside the text, so that the message stays two lines high.
+            let stop = (toast.action == Some(zn_ui_state::ToastAction::StopSearchIndex)).then(|| {
+                button(
+                    ("toast-stop-search-index", toast_id as usize),
+                    zn_ui_theme::tr(zn_i18n::MsgId::CommonStop),
+                    None,
+                    ButtonVariant::Outline,
+                    24.,
+                    theme,
+                )
+                .debug_selector(|| "toast-stop-search-index".into())
+                .self_center()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.state.update(cx, |st, cx| {
+                        st.stop_search_index(cx);
+                        st.dismiss_toast(toast_id, cx);
+                    });
+                }))
+            });
+
             let toast_role = if toast.kind == ToastKind::Error {
                 Role::Alert
             } else {
@@ -6696,6 +6718,7 @@ impl OverlayHostView {
                     }))
                     .child(div().mt(px(1.)).flex_none().child(icon(ic_name, 16., ic_color)))
                     .child(text_col)
+                    .children(stop)
                     .child(
                         div()
                             .mt(px(2.))
