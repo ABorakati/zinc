@@ -789,9 +789,6 @@ fn scroll_smoothness_invariants_across_lists_pdf_and_reading_view(cx: &mut TestA
         app.card_fetch_site_icons = false;
         app.group_by = GroupBy::None;
         app.reload_all_sync();
-        // The list follows the selected paper to the other view.
-        app.primary_selected = None;
-        app.selected_keys.clear();
         assert!(
             app.items.len() >= 120,
             "expected >= 120 items for list scroll smoothness check, got {}",
@@ -809,7 +806,12 @@ fn scroll_smoothness_invariants_across_lists_pdf_and_reading_view(cx: &mut TestA
         vcx.simulate_resize(size(px(list_w), px(list_h)));
 
         for mode in [ViewMode::Cards, ViewMode::Table] {
-            state.update(vcx, |st, cx| st.set_view_mode(mode, cx));
+            state.update(vcx, |st, cx| {
+                // The list follows the selected paper to the other view.
+                st.primary_selected = None;
+                st.selected_keys.clear();
+                st.set_view_mode(mode, cx);
+            });
             draw_items_pane(vcx, &list, list_w, list_h, 2);
 
             assert!(
