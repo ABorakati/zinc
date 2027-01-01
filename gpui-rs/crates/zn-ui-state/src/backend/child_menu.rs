@@ -224,10 +224,13 @@ impl AppState {
         }
     }
 
-    /// The file that "Rename File…" renames for `item`: its main file. An item without one, such as a paper with a Word
-    /// file, needs to have only one file.
-    pub fn file_to_rename(&self, item: &ItemSummary) -> Option<String> {
-        self.main_file_to_open(item).or_else(|| self.only_file_of(&item.key))
+    /// "Rename File…" of `item`, for its main file. An item without one, such as a paper with a Word file, needs to have
+    /// only one file.
+    pub fn rename_main_file_entry(&self, item: &ItemSummary) -> Option<PopupMenuItem> {
+        let file = self.main_file_to_open(item).or_else(|| self.only_file_of(&item.key))?;
+        let on_disk = self.resolve_attachment_path(&file).is_some_and(|path| Path::new(&path).exists());
+        let disabled = !on_disk || !self.can_change_file(&file);
+        Some(entry(tr(MsgId::ItemMenuRenameFile), "edit", disabled, MenuAction::RenameAttachmentFile(vec![file])))
     }
 
     fn only_file_of(&self, key: &str) -> Option<String> {

@@ -115,12 +115,17 @@ fn seed_three(fixture: &TempLibraryFixture) {
     );
 }
 
+/// Files whose key starts with `GONE` are not on this computer.
 fn seed_attachment(fixture: &TempLibraryFixture, key: &str, parent: &str, link_mode: &str, content_type: &str) {
     let data = json!({"linkMode": link_mode, "contentType": content_type});
     seed_item(fixture, key, "attachment", key, data, OLD, 0, Some(parent));
+    let file = fixture.dir.join(format!("{key}.bin"));
+    if !key.starts_with("GONE") {
+        std::fs::write(&file, key).expect("write the file");
+    }
     let path = match link_mode {
         "linked_url" => SqlValue::Null,
-        _ => SqlValue::Text(format!("/tmp/{key}.bin")),
+        _ => SqlValue::Text(file.to_string_lossy().into_owned()),
     };
     let text = |s: &str| SqlValue::Text(s.to_owned());
     let db = fixture.open_db().expect("open fixture");
@@ -1200,15 +1205,19 @@ fn everything_the_old_menu_offered_is_still_reachable(cx: &mut TestAppContext) {
 fn rename_file_renames_the_main_file_of_one_paper(cx: &mut TestAppContext) {
     const WORD: &str = "application/msword";
     const MANY: &str = "MENUD004";
+    const GONE: &str = "MENUE005";
     let fixture = TempLibraryFixture::empty("menus-extra-rename-main").expect("fixture");
     seed_three(&fixture);
     seed_item(&fixture, MANY, "book", "Two Word files", json!({}), OLD, 0, None);
+    seed_item(&fixture, GONE, "book", "A file on another computer", json!({}), OLD, 0, None);
     for (key, parent, link_mode, content_type) in [
         ("FILEA001", ALPHA, "imported_file", WORD),
         ("LINKA002", ALPHA, "linked_url", "text/html"),
         ("FILEB001", BETA, "imported_file", WORD),
         ("FILEB002", BETA, "imported_file", "application/epub+zip"),
         ("FILEB003", BETA, "linked_file", "application/pdf"),
+        ("GONEB000", BETA, "imported_file", "application/pdf"),
+        ("GONEE001", GONE, "imported_file", "application/pdf"),
         ("FILED001", MANY, "imported_file", WORD),
         ("FILED002", MANY, "imported_file", WORD),
     ] {
@@ -1222,6 +1231,7 @@ fn rename_file_renames_the_main_file_of_one_paper(cx: &mut TestAppContext) {
             (vec![MANY], None),
             (vec![BARE], None),
             (vec![BETA, BARE], None),
+            (vec![GONE], Some("GONEE001")),
         ] {
             h.state.update(cx, |st, _| {
                 st.selected_keys = selected.iter().map(|key| (*key).to_owned()).collect();
@@ -1232,7 +1242,12 @@ fn rename_file_renames_the_main_file_of_one_paper(cx: &mut TestAppContext) {
             let labels = menu_labels(&h, cx);
             assert!(labels.contains(&"Rename File from Parent Metadata".to_owned()), "{labels:?}");
             assert_eq!(labels.contains(&"Rename File…".to_owned()), file.is_some(), "{selected:?}: {labels:?}");
-            if let Some(file) = file {
+            let Some(file) = file else { continue };
+            let disabled = h.state.read(cx).open_menu.as_ref().expect("a menu is open").active_items().iter().any(
+                |entry| matches!(entry, PopupMenuItem::Action { label, disabled: true, .. } if label == "Rename File…"),
+            );
+            assert_eq!(disabled, file.starts_with("GONE"), "{file}");
+            if !disabled {
                 click(&h, cx, "Rename File…");
                 match &h.state.read(cx).open_dialog {
                     Some(zn_ui_state::ActiveDialog::RenameAttachmentFile { keys, current_name }) => {
