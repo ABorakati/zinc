@@ -27,7 +27,7 @@ fn cut(xml: &str, out: &mut String) -> bool {
         rest = &rest[start..];
         let (tag, after) = rest.split_at(tag_len(rest));
         rest = after;
-        let name = tag[1..].split(|c: char| c.is_whitespace() || c == '/' || c == '>').next().unwrap_or_default();
+        let name = tag[1..].split_whitespace().next().unwrap_or_default();
         if matches!(name, "text" | "number" | "label") && extract_attr(tag, "variable") == Some("citation-number") {
             (found, after_number) = (true, true);
             // A group with nothing in it is an error for one of the formatters.
@@ -101,6 +101,20 @@ mod tests {
   <bibliography second-field-align="flush"><layout>{list}</layout></bibliography>
 </style>"#
         )
+    }
+
+    #[test]
+    fn only_the_number_is_cut_out() {
+        for (xml, without) in [
+            (r#"a<number variable="citation-number"/>b"#, r#"a<text value=""/>b"#),
+            (r#"<text variable="citation-number" suffix=">"></text>b"#, r#"<text value=""/>b"#),
+            // A comment can hold anything, also half a tag.
+            (r#"<!-- <' --><text variable="citation-number"/>b"#, r#"<!-- <' --><text value=""/>b"#),
+        ] {
+            let mut out = String::new();
+            assert!(cut(xml, &mut out), "{xml}");
+            assert_eq!(out, without);
+        }
     }
 
     #[test]
