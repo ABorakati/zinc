@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,7 +25,7 @@ use futures::io::{AsyncRead, AsyncWrite};
 use futures::stream::{FuturesUnordered, StreamExt as _};
 
 use crate::client::{
-    AcpClient, map_session_update, named_paths, resolve_permission_decision, tool_identity,
+    AcpClient, AcpSessionHandle, map_session_update, named_paths, resolve_permission_decision, tool_identity,
 };
 use crate::error::{AcpError, AcpResult, error_message};
 use crate::policy::{AuthKind, PermissionPolicy, build_auth_guidance, filter_auth_methods};
@@ -47,6 +47,8 @@ pub struct SessionLaunchConfig {
     pub command: AcpCommandSpec,
     pub client: ClientConfig,
     pub mcp_servers: Vec<McpServerSpec>,
+    /// A conversation the agent kept, to go on with instead of starting a new one.
+    pub restore: Option<String>,
 }
 
 /// Non-blocking commands sent from the UI/host to the background session
@@ -83,6 +85,10 @@ pub enum SessionCommand {
         request_id: u64,
         answer: QuestionAnswer,
     },
+    /// Ask for the conversations the agent kept in this folder.
+    ListSessions,
+    /// Delete one of them.
+    DeleteSession { session_id: String },
     /// Gracefully cancel, close session if supported, and terminate the worker.
     Shutdown,
 }
@@ -260,6 +266,7 @@ pub fn spawn_session_worker(launch: SessionLaunchConfig) -> AcpResult<SessionWor
                 launch.client,
                 cwd,
                 launch.mcp_servers,
+                launch.restore,
                 Some(command_spec),
                 cmd_rx,
                 stop_rx,
@@ -315,6 +322,7 @@ where
                 client,
                 cwd,
                 mcp_servers,
+                None,
                 None,
                 cmd_rx,
                 stop_rx,
@@ -424,6 +432,7 @@ async fn drive_worker<R, W>(
     config: ClientConfig,
     cwd: PathBuf,
     mcp_servers: Vec<McpServerSpec>,
+    mut restore: Option<String>,
     command_spec: Option<AcpCommandSpec>,
     cmd_rx: mpsc::UnboundedReceiver<SessionCommand>,
     mut stop_rx: mpsc::UnboundedReceiver<()>,
@@ -504,8 +513,8 @@ where
             let mut next_auth_id: u64 = 1;
             let mut active_auth: Option<ActiveAuth> = None;
 
-            let mut session = loop {
-                let started = client.start_session(&cwd, &mcp_servers);
+            let (mut session, opened) = loop {
+                let started = open_session(&client, &cwd, &mcp_servers, &mut restore);
                 match unless_stopped(started, &mut stop_rx).await {
                     None => return Ok(()),
                     Some(Ok(s)) => break s,
@@ -619,6 +628,11 @@ where
                 config_options: session.config_options().to_vec(),
                 model_options: session.model_options().to_vec(),
             });
+            for event in opened {
+                let _ = event_tx.unbounded_send(event);
+            }
+            // Answers that nothing else has to wait for.
+            let mut asides: FuturesUnordered<BoxFuture<'static, SessionEvent>> = FuturesUnordered::new();
 
             let mut pending_questions: BTreeMap<u64, PendingQuestion> = BTreeMap::new();
             let mut next_question_id: u64 = 1;
@@ -641,6 +655,7 @@ where
                         cmd = cmd_fut => LoopEvent::Command(cmd),
                         msg = read_fut => LoopEvent::Session(msg),
                         id = withdrawals.select_next_some() => LoopEvent::Withdrawn(id),
+                        event = asides.select_next_some() => LoopEvent::Aside(event),
                     }
                 };
 
@@ -1013,6 +1028,31 @@ where
                         SessionCommand::AnswerQuestion { request_id, answer } => {
                             close_question(&mut pending_questions, request_id, answer, &event_tx);
                         }
+                        SessionCommand::ListSessions => {
+                            let listed =
+                                AcpClient::list_sessions(client.connection().clone(), cwd.clone());
+                            asides.push(
+                                async move {
+                                    SessionEvent::SessionsListed(listed.await.map_err(|e| e.to_string()))
+                                }
+                                .boxed(),
+                            );
+                        }
+                        SessionCommand::DeleteSession { session_id } => {
+                            let deleted = AcpClient::delete_session(
+                                client.connection().clone(),
+                                session_id.clone(),
+                            );
+                            asides.push(
+                                async move {
+                                    SessionEvent::SessionDeleted {
+                                        session_id,
+                                        result: deleted.await.map_err(|e| e.to_string()),
+                                    }
+                                }
+                                .boxed(),
+                            );
+                        }
                         SessionCommand::Shutdown => {
                             cancel_active_auth(&mut active_auth);
                             cancel_all_pending(&mut pending_permissions, &event_tx);
@@ -1197,6 +1237,9 @@ where
                         );
                     }
                     LoopEvent::Withdrawn(None) => {}
+                    LoopEvent::Aside(event) => {
+                        let _ = event_tx.unbounded_send(event);
+                    }
                 }
             }
         })
@@ -1206,6 +1249,40 @@ where
         Ok(()) => Ok(()),
         Err(sdk_err) => Err(inner_err.unwrap_or_else(|| AcpError::from(sdk_err))),
     }
+}
+
+/// Opens the conversation to go on with, or a new one when there is none or it is gone. Also
+/// returns what to tell the host once the session is ready.
+async fn open_session(
+    client: &AcpClient,
+    cwd: &Path,
+    mcp_servers: &[McpServerSpec],
+    restore: &mut Option<String>,
+) -> AcpResult<(AcpSessionHandle, Vec<SessionEvent>)> {
+    let mut events = Vec::new();
+    if let Some(id) = restore.as_deref() {
+        let loaded = if client.capabilities().load_session {
+            client.load_session(id, cwd, mcp_servers).await
+        } else {
+            Err(AcpError::InvalidConfig("the assistant cannot open earlier chats".to_owned()))
+        };
+        match loaded {
+            Ok(mut session) => {
+                *restore = None;
+                let (messages, news) = session.take_replay().await?;
+                events.push(SessionEvent::Replayed(messages));
+                events.extend(news);
+                return Ok((session, events));
+            }
+            // It is opened after signing in.
+            Err(err @ AcpError::AuthRequired { .. }) => return Err(err),
+            Err(err) => {
+                *restore = None;
+                events.push(SessionEvent::RestoreFailed(err.to_string()));
+            }
+        }
+    }
+    Ok((client.start_session(cwd, mcp_servers).await?, events))
 }
 
 enum AuthWaitEvent {
@@ -1218,6 +1295,7 @@ enum LoopEvent {
     Command(Option<SessionCommand>),
     Internal(Option<InternalEvent>),
     Withdrawn(Option<u64>),
+    Aside(SessionEvent),
 }
 
 fn emit_auth_required(

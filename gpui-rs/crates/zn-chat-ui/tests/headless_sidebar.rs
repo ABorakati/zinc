@@ -573,11 +573,14 @@ fn waiting_sign_in_offers_only_cancel(cx: &mut TestAppContext) {
     });
     let (cx, view, _) = open_hosted(cx, snap);
     view.update(cx, |v, _| v.drain_events());
-    click(cx, (5., 150.));
-    // Tab to each control in turn and press it.
+    // Tab to each control in turn and press it. Some open a page that takes the keyboard.
     let mut events = Vec::new();
-    for _ in 0..12 {
-        keys(cx, "tab");
+    for steps in 1..14 {
+        keys(cx, "escape");
+        click(cx, (5., 150.));
+        for _ in 0..steps {
+            keys(cx, "tab");
+        }
         let space = gpui::Keystroke::parse("space").unwrap();
         cx.simulate_event(gpui::KeyDownEvent {
             keystroke: space.clone(),
@@ -744,10 +747,13 @@ fn a_drag_goes_on_outside_the_message(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_copy_button_copies_readable_text_and_keeps_the_keyboard(cx: &mut TestAppContext) {
     let (cx, view, heard) = open_hosted(cx, cited_answer());
-    click(cx, (5., 150.));
     let mut copied = None;
-    for _ in 0..12 {
-        keys(cx, "tab");
+    for steps in 1..14 {
+        keys(cx, "escape");
+        click(cx, (5., 150.));
+        for _ in 0..steps {
+            keys(cx, "tab");
+        }
         press_space(cx);
         copied = view.read_with(cx, |v, _| v.copied_message_for_test().map(str::to_owned));
         if copied.is_some() {
@@ -3999,4 +4005,54 @@ fn the_option_buttons_stay_inside_a_narrow_message_box(cx: &mut TestAppContext) 
             }
         }
     }
+}
+
+#[gpui::test]
+fn previous_chats_are_searched_opened_and_deleted_only_after_a_question(cx: &mut TestAppContext) {
+    let mut snap = connected_snapshot(Some("claude-code"));
+    let chat = |id: &str, title: &str| zn_chat_ui::PastChatView {
+        id: id.into(),
+        title: title.into(),
+        when: "3 h ago".into(),
+    };
+    snap.past_chats = zn_chat_ui::PastChatsView::Ready {
+        chats: std::sync::Arc::new(
+            [chat("a", "Sleep and memory"), chat("b", "Naps in children")]
+                .into_iter()
+                .chain((0..500).map(|n| chat(&format!("more-{n}"), &format!("Older chat {n}"))))
+                .collect(),
+        ),
+        can_delete: true,
+    };
+    let (cx, view, _) = open_hosted(cx, snap);
+    let press = |cx: &mut VisualTestContext, selector: &'static str| {
+        let at = cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is drawn")).center();
+        cx.simulate_click(at, gpui::Modifiers::default());
+        cx.run_until_parked();
+    };
+    let events = |cx: &mut VisualTestContext| -> Vec<ChatSidebarEvent> {
+        view.update(cx, |v, _| v.drain_events()).into_iter().map(|e| e.event).collect()
+    };
+    events(cx);
+    press(cx, "chat-past");
+    assert!(events(cx).contains(&ChatSidebarEvent::ListPastChats));
+    assert!(cx.debug_bounds("past-chat-b").is_some());
+    assert!(cx.debug_bounds("past-chat-more-3").is_some());
+    assert!(cx.debug_bounds("past-chat-more-400").is_none(), "only rows on screen are made");
+
+    press(cx, "past-delete-b");
+    assert_eq!(events(cx), [], "it asks first");
+    press(cx, "past-delete-b");
+    assert_eq!(events(cx), [ChatSidebarEvent::DeletePastChat { id: "b".into() }]);
+
+    // The search has the keyboard, and takes the words in any order.
+    cx.simulate_input("MEMORY sle");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("past-chat-b").is_none());
+    press(cx, "past-chat-a");
+    assert_eq!(
+        events(cx),
+        [ChatSidebarEvent::OpenPastChat { id: "a".into(), title: "Sleep and memory".into() }]
+    );
+    assert!(cx.debug_bounds("past-chats").is_none(), "the page closes");
 }

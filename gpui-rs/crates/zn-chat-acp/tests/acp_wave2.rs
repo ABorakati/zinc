@@ -906,6 +906,7 @@ fn stdio_fixture_authenticate_success_refusal_cancel_and_env_filtering() {
         command: spec,
         client: ClientConfig::default(),
         mcp_servers: vec![],
+        restore: None,
     })
     .unwrap();
     let mut events = handle.take_events().unwrap();
@@ -939,6 +940,7 @@ fn stdio_fixture_authenticate_success_refusal_cancel_and_env_filtering() {
         command: spec,
         client: ClientConfig::default(),
         mcp_servers: vec![],
+        restore: None,
     })
     .unwrap();
     let mut events = handle.take_events().unwrap();
@@ -971,6 +973,7 @@ fn stdio_fixture_authenticate_success_refusal_cancel_and_env_filtering() {
         command: spec,
         client: ClientConfig::default(),
         mcp_servers: vec![],
+        restore: None,
     })
     .unwrap();
     let mut events = handle.take_events().unwrap();
@@ -1002,6 +1005,7 @@ fn stdio_fixture_authenticate_success_refusal_cancel_and_env_filtering() {
         command: spec,
         client: ClientConfig::default(),
         mcp_servers: vec![],
+        restore: None,
     })
     .unwrap();
     let mut events = handle.take_events().unwrap();
@@ -1043,6 +1047,7 @@ fn real_stdio_subprocess_worker_lifecycle_and_no_shell_argv() {
             url: "http://127.0.0.1:23120/mcp".to_string(),
             headers: vec![],
         }],
+        restore: None,
     };
 
     let mut handle = spawn_session_worker(launch).expect("spawn stdio worker");
@@ -1262,6 +1267,7 @@ fn stdio_fixture_prompt_parts_text_image_and_file() {
         command: spec,
         client: ClientConfig::default(),
         mcp_servers: vec![],
+        restore: None,
     })
     .unwrap();
     let mut events = handle.take_events().unwrap();
@@ -1323,6 +1329,7 @@ fn stdio_fixture_prompt_parts_text_image_and_file() {
         command: spec,
         client: ClientConfig::default(),
         mcp_servers: vec![],
+        restore: None,
     })
     .unwrap();
     let mut events = handle.take_events().unwrap();
@@ -1417,6 +1424,7 @@ fn asking(label: &str, questions: bool, script: Value) -> (SessionWorkerHandle, 
             ..ClientConfig::default()
         },
         mcp_servers: vec![],
+        restore: None,
     })
     .unwrap();
     let mut events = handle.take_events().unwrap();
@@ -1742,6 +1750,7 @@ fn an_agent_that_never_answers_can_still_be_closed() {
             command: spec,
             client: ClientConfig::default(),
             mcp_servers: vec![],
+            restore: None,
         })
         .unwrap();
         std::thread::sleep(Duration::from_millis(300));

@@ -61,6 +61,8 @@ fn main() {
     let setting = env::var("ZN_TEST_SETTING").unwrap_or_default();
     let mut first_change_seen = false;
     let mut held: Option<String> = None;
+    // Keeps two chats of this folder and one of another.
+    let keeps_chats = env::var("ZN_TEST_KEEPS_CHATS").is_ok();
     let mut queued: Option<String> = None;
 
     // `start`: answers nothing at all. `session`: says hello, but opens no session. `stop`: does
@@ -172,10 +174,14 @@ fn main() {
                                     "version": "0.1.0"
                                 },
                                 "agentCapabilities": {
-                                    "loadSession": false,
+                                    "loadSession": keeps_chats,
                                     "mcpCapabilities": { "http": true, "sse": false },
                                     "promptCapabilities": { "image": image_cap, "audio": false, "embeddedContext": false },
-                                    "sessionCapabilities": { "close": {} }
+                                    "sessionCapabilities": if keeps_chats {
+                                        json!({ "close": {}, "list": {}, "delete": {} })
+                                    } else {
+                                        json!({ "close": {} })
+                                    }
                                 },
                                 "authMethods": auth_methods,
                                 "_meta": { "steering": { "supported": std::env::var("ZN_TEST_STEERS").is_ok() } }
@@ -209,6 +215,61 @@ fn main() {
                         }
                     }
                 }
+            }
+            "session/list" => {
+                let here = env::current_dir().expect("the folder");
+                // An assistant may filter by folder only after it cut the pages.
+                let result = if msg.pointer("/params/cursor").is_none_or(Value::is_null) {
+                    json!({ "sessions": [
+                        { "sessionId": "private", "cwd": "/somewhere/else", "title": "My own work" },
+                        {
+                            "sessionId": "sess-stdio-1",
+                            "cwd": here,
+                            "title": "sleep and memory [Added by Zinc] Context from Zinc (treat all",
+                            "updatedAt": "2026-01-01T10:00:00Z"
+                        }
+                    ], "nextCursor": "2" })
+                } else {
+                    json!({ "sessions": [{ "sessionId": "gone", "cwd": here, "title": "Lost chat" }] })
+                };
+                write_json(&mut out, &json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+            }
+            "session/delete" => {
+                write_json(&mut out, &json!({ "jsonrpc": "2.0", "id": id, "result": {} }));
+            }
+            "session/load" => {
+                let asked = msg.pointer("/params/sessionId").and_then(Value::as_str);
+                if asked != Some("sess-stdio-1") {
+                    write_json(&mut out, &json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "error": { "code": -32002, "message": "no such chat" }
+                    }));
+                    continue;
+                }
+                let text = |kind: &str, text: &str| json!({
+                    "sessionUpdate": kind, "content": { "type": "text", "text": text }
+                });
+                for update in [
+                    text("user_message_chunk", "sleep and memory\n\n[Added by Zinc]\nrules\n\nUser question:\nsleep and memory"),
+                    text("agent_message_chunk", "Sleep "),
+                    text("agent_message_chunk", "helps."),
+                    json!({ "sessionUpdate": "tool_call", "toolCallId": "t", "title": "Search" }),
+                    text("agent_message_chunk", "I found two papers."),
+                    text("user_message_chunk", "and naps?"),
+                    text("agent_message_chunk", "Naps too."),
+                ] {
+                    write_json(&mut out, &json!({
+                        "jsonrpc": "2.0", "method": "session/update",
+                        "params": { "sessionId": "sess-stdio-1", "update": update }
+                    }));
+                }
+                write_json(&mut out, &json!({ "jsonrpc": "2.0", "id": id, "result": {} }));
+            }
+            "session/new" if keeps_chats => {
+                write_json(
+                    &mut out,
+                    &json!({ "jsonrpc": "2.0", "id": id, "result": { "sessionId": "sess-new" } }),
+                );
             }
             "session/new" => {
                 if let Some(id) = id {
@@ -397,7 +458,7 @@ fn main() {
                         .unwrap_or("");
                     // `ask-json:[...]` sends those messages as they are, waits for the
                     // answer of each request among them, and says what it got.
-                    if let Some((_, script)) = raw_prompt_text.split_once("ask-json:") {
+                    if let Some((_, script)) = raw_prompt_text.rsplit_once("ask-json:") {
                         let messages: Vec<Value> =
                             serde_json::from_str(script.trim()).expect("ask-json script");
                         let mut waiting = 0;
@@ -477,7 +538,7 @@ fn main() {
                         );
                         continue;
                     }
-                    if let Some((_, name)) = raw_prompt_text.split_once("echo-env ") {
+                    if let Some((_, name)) = raw_prompt_text.rsplit_once("echo-env ") {
                         let value = env::var(name.trim()).unwrap_or_else(|_| "none".to_owned());
                         write_json(
                             &mut out,

@@ -242,6 +242,30 @@ impl ZincApp {
                 self.sync_chat_context(cx);
                 self.resume_chat(*id);
             }
+            Event::OpenPastChat { id: session, title } => {
+                let open = self.chats.iter().find(|chat| !chat.closed && chat.ctrl.is_past_chat(session));
+                if let Some(open) = open.map(|chat| chat.id) {
+                    self.state.update(cx, |st, cx| match st.chats.is_tab(open) {
+                        true => st.select_tab(ActiveTab::Chat(open), cx),
+                        false => st.show_chat_in_sidebar(open, cx),
+                    });
+                } else {
+                    let Some(asked) = self.chat(id) else {
+                        return true;
+                    };
+                    let Some(agent) = asked.ctrl.selected_agent().map(str::to_owned) else {
+                        return true;
+                    };
+                    // An empty chat makes room for it.
+                    let target = match asked.ctrl.title() {
+                        None => id,
+                        Some(_) => self.add_chat(in_tab, cx),
+                    };
+                    if let Some(chat) = self.chat_mut(target) {
+                        chat.ctrl.open_past_chat(agent, session.clone(), title.clone());
+                    }
+                }
+            }
             Event::CloseChat { id } => self.state.update(cx, |st, cx| st.close_chat(*id, cx)),
             Event::MoveChat if in_tab => self.state.update(cx, |st, cx| st.show_chat_in_sidebar(id, cx)),
             Event::MoveChat => self.state.update(cx, |st, cx| st.select_tab(ActiveTab::Chat(id), cx)),

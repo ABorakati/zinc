@@ -1633,6 +1633,31 @@ pub struct PromptPapers {
     pub count: usize,
 }
 
+/// A chat that the assistant kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PastChatView {
+    pub id: String,
+    pub title: String,
+    /// "3 h ago", or empty when the assistant does not say.
+    pub when: String,
+}
+
+/// What the page with the previous chats shows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum PastChatsView {
+    #[default]
+    NotConnected,
+    /// The assistant cannot list its chats, or not open them again.
+    Unsupported,
+    Loading,
+    Failed(String),
+    Ready {
+        /// Shared, because a snapshot is made for every piece of an answer.
+        chats: std::sync::Arc<Vec<PastChatView>>,
+        can_delete: bool,
+    },
+}
+
 /// A chat in the header of the sidebar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatTabView {
@@ -1682,6 +1707,8 @@ pub struct ChatSidebarSnapshot {
     pub pending_questions: Vec<PendingQuestionView>,
     #[serde(default)]
     pub queued: Vec<QueuedQuestionView>,
+    #[serde(skip)]
+    pub past_chats: PastChatsView,
     #[serde(default)]
     pub context_chips: Vec<ContextChipView>,
     #[serde(default)]
@@ -1751,6 +1778,7 @@ impl Default for ChatSidebarSnapshot {
             pending_changes: Vec::new(),
             pending_questions: Vec::new(),
             queued: Vec::new(),
+            past_chats: PastChatsView::default(),
             context_chips: Vec::new(),
             prompt_papers: PromptPapers::default(),
             catalog: None,
@@ -1935,6 +1963,16 @@ pub enum ChatSidebarEvent {
     },
     /// From the sidebar to a tab of its own, or back.
     MoveChat,
+    /// Open a chat the assistant kept. For the host: it gets a place of its own.
+    OpenPastChat {
+        id: String,
+        title: String,
+    },
+    /// Ask the assistant for the chats it kept.
+    ListPastChats,
+    DeletePastChat {
+        id: String,
+    },
     /// Stop the running answer, if any, and send this waiting question.
     SendQueued {
         id: String,

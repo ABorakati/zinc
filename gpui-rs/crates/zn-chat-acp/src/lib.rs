@@ -44,7 +44,7 @@ pub use types::{
     AgentCapabilitiesSummary, AuthMethodSummary, ClientConfig, ConfigChoiceSummary,
     ConfigOptionKindSummary, ConfigOptionSummary, McpCapabilitiesSummary, McpEnforcement,
     McpServerSpec, ModelOptionSummary, PermissionDecision, PermissionOptionKindSummary,
-    PermissionOptionSummary, PromptCapabilitiesSummary, PromptPart, SessionCapabilitiesSummary,
+    PermissionOptionSummary, PromptCapabilitiesSummary, PromptPart, ReplayedMessage, StoredSession, SessionCapabilitiesSummary,
     SessionConfigValue, SessionEvent, SessionModeSummary, SessionModesSummary, ShutdownReport,
     extract_model_options, path_to_file_uri,
 };

@@ -573,6 +573,22 @@ pub struct ShutdownReport {
     pub error: Option<String>,
 }
 
+/// A conversation that the agent kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredSession {
+    pub id: String,
+    pub title: Option<String>,
+    /// When something was last said in it, as ISO 8601.
+    pub updated_at: Option<String>,
+}
+
+/// A message of a conversation that was opened again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayedMessage {
+    pub from_user: bool,
+    pub text: String,
+}
+
 /// Normalized streaming event emitted by `AcpSessionHandle` and the
 /// background session worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -586,6 +602,17 @@ pub enum SessionEvent {
         modes: Option<SessionModesSummary>,
         config_options: Vec<ConfigOptionSummary>,
         model_options: Vec<ModelOptionSummary>,
+    },
+    /// What was said in the conversation that was opened again. Follows `SessionReady`.
+    Replayed(Vec<ReplayedMessage>),
+    /// The conversation to open again is gone, so a new one was started. Follows `SessionReady`.
+    RestoreFailed(String),
+    /// The answer to `SessionCommand::ListSessions`.
+    SessionsListed(Result<Vec<StoredSession>, String>),
+    /// The answer to `SessionCommand::DeleteSession`.
+    SessionDeleted {
+        session_id: String,
+        result: Result<(), String>,
     },
     AuthRequired {
         message: String,

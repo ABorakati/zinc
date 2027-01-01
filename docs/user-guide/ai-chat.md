@@ -74,9 +74,22 @@ Click **+** at the top of the sidebar to open another chat. Each chat has its ow
 
 - **A chat as a tab of the window:** drag it from the sidebar to the tabs at the top, or click **Open as a tab**. Like any other tab, you can drag it to the side of the window to have it beside a paper.
 - **Back to the sidebar:** drag the tab onto the sidebar or onto **AI Chat** in the status bar, or click **Move to the sidebar**.
-- **Closing a chat** ends its assistant. Until you close Zinc, you can bring back the last few chats like closed tabs, with **Ctrl+Shift+T** (**Cmd+Shift+T** on a Mac). You see again what was said, but the assistant starts anew and does not remember it.
+- **Closing a chat** ends its assistant. Until you close Zinc, you can bring back the last few chats like closed tabs, with **Ctrl+Shift+T** (**Cmd+Shift+T** on a Mac). Later you find them under [Previous chats](#previous-chats).
 
-Every open chat runs a program of its own on your computer, which takes memory. Close the chats you no longer need. Chats are not kept when you close Zinc.
+Every open chat runs a program of its own on your computer, which takes memory. Close the chats you no longer need.
+
+## Previous chats
+
+Click **Previous chats** (the clock) at the top of AI Chat to see your earlier chats with the connected assistant. Type in the field at the top to search their titles; what was said in them is not searched. Click a chat to open it again. You see what was said, and the assistant remembers it, so you can go on. Attachments and the steps in between are not shown again.
+
+The assistant keeps these chats on your computer, not Zinc. That means:
+
+- You see only the chats you started in Zinc with this assistant. To see those of another one, pick it in the message box first.
+- How long they are kept is up to the assistant. Claude Code deletes chats after 30 days unless you change that in its settings.
+- It works with assistants that can list and open their chats, such as Claude Code and Codex. For others, Zinc says that it is not possible.
+- To delete a chat, point at it, click the bin and then **Delete this chat?**. The assistant then deletes it for good.
+
+An old chat that you open again can use your library as it is now, and as far as you allow it now.
 
 ## Mode, model and other settings
 

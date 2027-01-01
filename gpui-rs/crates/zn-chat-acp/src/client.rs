@@ -8,11 +8,13 @@ use agent_client_protocol::v1::schema::{
     ImageContent, Implementation, InitializeRequest, NewSessionRequest, RequestPermissionOutcome,
     RequestPermissionRequest, RequestPermissionResponse, ResourceLink, SelectedPermissionOutcome,
     SessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
-    SetSessionModeRequest, StopReason, ToolCallContent, ToolCallUpdate, ToolCallUpdateFields,
+    SetSessionModeRequest, DeleteSessionRequest, ListSessionsRequest, LoadSessionRequest,
+    SessionConfigOption, SessionModeState, StopReason, ToolCallContent, ToolCallUpdate, ToolCallUpdateFields,
 };
 use agent_client_protocol::v1::{ActiveSession, ConnectionTo, SessionMessage, SessionSetup};
 use agent_client_protocol::{Agent, ByteStreams, Client, UntypedMessage,
 };
+use futures::FutureExt as _;
 use futures::io::{AsyncRead, AsyncWrite};
 use serde_json::Map;
 
@@ -22,7 +24,8 @@ use crate::policy::{
 };
 use crate::types::{
     AgentCapabilitiesSummary, ClientConfig, ConfigOptionSummary, McpEnforcement, McpServerSpec,
-    ModelOptionSummary, PermissionDecision, PermissionOptionSummary, PromptPart,
+    ModelOptionSummary, PermissionDecision, PermissionOptionSummary, PromptPart, ReplayedMessage,
+    StoredSession,
     SessionConfigValue, SessionEvent, SessionModesSummary, extract_model_options, path_to_file_uri,
 };
 
@@ -149,6 +152,100 @@ impl AcpClient {
         cwd: impl AsRef<Path>,
         mcp_servers: &[McpServerSpec],
     ) -> AcpResult<AcpSessionHandle> {
+        self.require_mcp(mcp_servers)?;
+        let req = NewSessionRequest::new(cwd.as_ref())
+            .mcp_servers(mcp_servers.iter().map(McpServerSpec::to_acp_mcp_server).collect())
+            .meta(self.config.session_meta.clone());
+        let SessionSetup {
+            session, response, ..
+        } = self
+            .connection
+            .build_session_from(req)
+            .block_task()
+            .start_session()
+            .await
+            .map_err(|err| self.session_error(err))?;
+        Ok(AcpSessionHandle::new(session, response.modes, response.config_options))
+    }
+
+    /// Opens a conversation the agent kept (`session/load`). The agent first repeats what was
+    /// said, which [`AcpSessionHandle::take_replay`] returns. Only call when
+    /// `capabilities.load_session` is `true`.
+    pub async fn load_session(
+        &self,
+        session_id: &str,
+        cwd: impl AsRef<Path>,
+        mcp_servers: &[McpServerSpec],
+    ) -> AcpResult<AcpSessionHandle> {
+        self.require_mcp(mcp_servers)?;
+        let req = LoadSessionRequest::new(SessionId::new(session_id.to_owned()), cwd.as_ref())
+            .mcp_servers(mcp_servers.iter().map(McpServerSpec::to_acp_mcp_server).collect())
+            .meta(self.config.session_meta.clone());
+        let SessionSetup {
+            session, response, ..
+        } = self
+            .connection
+            .load_session_from(req)
+            .block_task()
+            .start_session()
+            .await
+            .map_err(|err| self.session_error(err))?;
+        Ok(AcpSessionHandle::new(session, response.modes, response.config_options))
+    }
+
+    /// Conversations the agent kept for `cwd`, the latest first, without those of other folders:
+    /// an agent may ignore the filter.
+    pub async fn list_sessions(
+        connection: ConnectionTo<Agent>,
+        cwd: PathBuf,
+    ) -> AcpResult<Vec<StoredSession>> {
+        // An agent may filter after it cut the pages, so that many of them are empty.
+        const MAX_PAGES: usize = 40;
+        const MAX_SESSIONS: usize = 500;
+        let same = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
+        let wanted = same(&cwd);
+        let mut found = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_PAGES {
+            let mut req = ListSessionsRequest::new().cwd(cwd.clone());
+            if let Some(cursor) = cursor.take() {
+                req = req.cursor(cursor);
+            }
+            let page = connection.send_request(req).block_task().await.map_err(AcpError::from)?;
+            found.extend(page.sessions.into_iter().filter(|s| same(&s.cwd) == wanted).map(|s| {
+                StoredSession {
+                    id: s.session_id.0.to_string(),
+                    title: s.title.filter(|title| !title.trim().is_empty()),
+                    updated_at: s.updated_at,
+                }
+            }));
+            cursor = page.next_cursor;
+            if cursor.is_none() || found.len() >= MAX_SESSIONS {
+                break;
+            }
+        }
+        Ok(found)
+    }
+
+    /// Deletes a conversation the agent kept. Only call when
+    /// `capabilities.session_capabilities.delete` is `true`.
+    pub async fn delete_session(connection: ConnectionTo<Agent>, session_id: String) -> AcpResult<()> {
+        let req = DeleteSessionRequest::new(SessionId::new(session_id));
+        connection.send_request(req).block_task().await.map_err(AcpError::from)?;
+        Ok(())
+    }
+
+    fn session_error(&self, err: agent_client_protocol::Error) -> AcpError {
+        match AcpError::from(err) {
+            AcpError::AuthRequired { message, .. } => AcpError::AuthRequired {
+                method_count: self.capabilities.auth_methods.len(),
+                message,
+            },
+            other => other,
+        }
+    }
+
+    fn require_mcp(&self, mcp_servers: &[McpServerSpec]) -> AcpResult<()> {
         let compat = self.check_mcp_compatibility(mcp_servers);
         if self.config.mcp_enforcement == McpEnforcement::Strict && !compat.is_fully_supported() {
             let details = compat
@@ -159,49 +256,7 @@ impl AcpClient {
                 .join("; ");
             return Err(AcpError::UnsupportedMcpTransport { details });
         }
-
-        let acp_servers = mcp_servers
-            .iter()
-            .map(McpServerSpec::to_acp_mcp_server)
-            .collect();
-        let req = NewSessionRequest::new(cwd.as_ref())
-            .mcp_servers(acp_servers)
-            .meta(self.config.session_meta.clone());
-        let SessionSetup {
-            session, response, ..
-        } = self
-            .connection
-            .build_session_from(req)
-            .block_task()
-            .start_session()
-            .await
-            .map_err(|err| {
-                let mapped = AcpError::from(err);
-                match mapped {
-                    AcpError::AuthRequired { message, .. } => AcpError::AuthRequired {
-                        method_count: self.capabilities.auth_methods.len(),
-                        message,
-                    },
-                    other => other,
-                }
-            })?;
-
-        let modes = response.modes.as_ref().map(SessionModesSummary::from_acp);
-        let config_options = response
-            .config_options
-            .as_deref()
-            .map(ConfigOptionSummary::from_acp_slice)
-            .unwrap_or_default();
-        let model_options = extract_model_options(&config_options);
-
-        Ok(AcpSessionHandle {
-            inner: session,
-            permission_handler: default_deny_permission_handler(),
-            modes,
-            config_options,
-            model_options,
-            next_permission_id: 1,
-        })
+        Ok(())
     }
 
     /// Access the raw SDK v1 connection handle for advanced protocol requests.
@@ -223,6 +278,47 @@ pub struct AcpSessionHandle {
 }
 
 impl AcpSessionHandle {
+    fn new(
+        inner: ActiveSession<'static, Agent>,
+        modes: Option<SessionModeState>,
+        config_options: Option<Vec<SessionConfigOption>>,
+    ) -> Self {
+        let config_options =
+            config_options.as_deref().map(ConfigOptionSummary::from_acp_slice).unwrap_or_default();
+        Self {
+            inner,
+            permission_handler: default_deny_permission_handler(),
+            modes: modes.as_ref().map(SessionModesSummary::from_acp),
+            model_options: extract_model_options(&config_options),
+            config_options,
+            next_permission_id: 1,
+        }
+    }
+
+    /// What a loaded session repeated of its conversation, and its other news. The agent sends all
+    /// of it before it answers `session/load`, so it is here already.
+    pub(crate) async fn take_replay(&mut self) -> AcpResult<(Vec<ReplayedMessage>, Vec<SessionEvent>)> {
+        let mut replay = Replay::default();
+        let mut news = Vec::new();
+        while let Some(message) = self.inner.read_update().now_or_never() {
+            let SessionMessage::Message(dispatch) = message.map_err(AcpError::from)? else {
+                continue;
+            };
+            MatchDispatch::new(dispatch.into_raw())
+                .if_notification(async |notif: SessionNotification| {
+                    if let Some(event) = replay.take(notif.update) {
+                        self.apply_event_state(&event);
+                        news.push(event);
+                    }
+                    Ok(())
+                })
+                .await
+                .otherwise_ignore()
+                .map_err(AcpError::from)?;
+        }
+        Ok((replay.messages, news))
+    }
+
     /// Install a custom host permission handler for
     /// `session/request_permission` requests.
     pub fn set_permission_handler(&mut self, handler: PermissionHandler) {
@@ -629,6 +725,51 @@ pub(crate) fn prompt_parts_to_blocks(
         }
     }
     blocks
+}
+
+/// Puts the pieces of a repeated conversation together.
+#[derive(Default)]
+struct Replay {
+    messages: Vec<ReplayedMessage>,
+    message_id: Option<String>,
+    /// Something else came in between, so the next piece starts a new paragraph.
+    interrupted: bool,
+}
+
+impl Replay {
+    /// Gives back what is not part of the conversation.
+    fn take(&mut self, update: SessionUpdate) -> Option<SessionEvent> {
+        let (from_user, chunk) = match update {
+            SessionUpdate::UserMessageChunk(chunk) => (true, chunk),
+            SessionUpdate::AgentMessageChunk(chunk) => (false, chunk),
+            SessionUpdate::AgentThoughtChunk(_)
+            | SessionUpdate::ToolCall(_)
+            | SessionUpdate::ToolCallUpdate(_)
+            | SessionUpdate::Plan(_) => {
+                self.interrupted = true;
+                return None;
+            }
+            other => return Some(map_session_update(other)),
+        };
+        let ContentBlock::Text(text) = chunk.content else {
+            return None;
+        };
+        let id = chunk.message_id.map(|id| id.0.to_string());
+        let other_message = id != self.message_id;
+        self.message_id = id;
+        match self.messages.last_mut() {
+            // Two questions in a row are two messages; the parts of an answer are one.
+            Some(last) if last.from_user == from_user && !(from_user && other_message) => {
+                if (self.interrupted || other_message) && !last.text.is_empty() {
+                    last.text.push_str("\n\n");
+                }
+                last.text.push_str(&text.text);
+            }
+            _ => self.messages.push(ReplayedMessage { from_user, text: text.text }),
+        }
+        self.interrupted = false;
+        None
+    }
 }
 
 pub(crate) fn map_session_update(update: SessionUpdate) -> SessionEvent {

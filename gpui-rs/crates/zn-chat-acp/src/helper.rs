@@ -100,6 +100,7 @@ fn run(
             ..ClientConfig::default()
         },
         mcp_servers: Vec::new(),
+        restore: None,
     };
     let mut session = Session(Some(spawn_session_worker(launch).map_err(|e| failed(&e))?));
     let handle = session.0.as_mut().expect("just made");

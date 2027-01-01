@@ -74,7 +74,7 @@ use crate::contract::{
     ContextChipKind, ContextChipView, DynamicConfigKindView, DynamicConfigOptionView,
     PendingChangeView, PendingPermissionRequest, PendingQuestionView, PermissionChoiceKind,
     PermissionPosture, ProposalActionView, PromptPapers, ProposalReviewItem,
-    ProposalReviewStatus, QueuedQuestionView, ChatTabView, SidebarLimits,
+    ProposalReviewStatus, QueuedQuestionView, ChatTabView, PastChatsView, SidebarLimits,
     SignInView, ToolCallView, TrustWarningState, TrustedCitations, TurnPhase, contains_nul,
 };
 use crate::prompts::{PluginPrompt, PluginPrompts};
@@ -524,6 +524,9 @@ impl TurnTimestamp {
     }
 }
 
+#[path = "past_chats.rs"]
+mod past_chats;
+
 /// Lets the user drag an element as the chat with this id. The host knows where it can go.
 pub type DragChat = std::rc::Rc<dyn Fn(Stateful<Div>, u64) -> Stateful<Div>>;
 
@@ -563,6 +566,15 @@ pub struct ChatSidebarView {
     /// This chat is in a tab of the window and not in the sidebar.
     in_tab: bool,
     drag_chat: Option<DragChat>,
+    past_open: bool,
+    past_chats: PastChatsView,
+    past_search: Entity<TextInput>,
+    past_scroll: gpui::UniformListScrollHandle,
+    /// The titles in small letters, and which of them the search finds.
+    past_titles: Vec<String>,
+    past_found: Vec<usize>,
+    /// The chat whose delete button was pressed once.
+    past_deleting: Option<String>,
     context_chips: Vec<ContextChipView>,
     prompt_papers: PromptPapers,
     plugin_prompts: Vec<PluginPrompts>,
@@ -685,6 +697,18 @@ impl ChatSidebarView {
                 .placeholder(zn_ui_theme::tr(zn_i18n::MsgId::ChatSearchAssistantsPh))
         });
 
+        let past_search = cx.new(|cx| {
+            TextInput::new(window, cx)
+                .placeholder(zn_ui_theme::tr(zn_i18n::MsgId::ChatPastSearchPh))
+        });
+        cx.subscribe(&past_search, |this, _, ev: &InputEvent, cx| {
+            if *ev == InputEvent::Changed {
+                this.find_past_chats(cx);
+                cx.notify();
+            }
+        })
+        .detach();
+
         let search_folder_input = cx.new(|cx| {
             TextInput::new(window, cx)
                 .placeholder(zn_ui_theme::tr(zn_i18n::MsgId::ChatSearchFolderPh))
@@ -750,6 +774,13 @@ impl ChatSidebarView {
             tabs: Vec::new(),
             in_tab: false,
             drag_chat: None,
+            past_open: false,
+            past_chats: PastChatsView::default(),
+            past_search,
+            past_scroll: gpui::UniformListScrollHandle::new(),
+            past_titles: Vec::new(),
+            past_found: Vec::new(),
+            past_deleting: None,
             context_chips: Vec::new(),
             prompt_papers: PromptPapers::default(),
             plugin_prompts: Vec::new(),
@@ -1056,6 +1087,7 @@ impl ChatSidebarView {
         self.settings_elastic.reset();
         self.scope_menu_open = false;
         self.proposals_open = false;
+        self.past_open = false;
         self.settings_open = open;
         self.emit_event(ChatSidebarEvent::ToggleSettings { open });
         cx.notify();
@@ -1071,6 +1103,7 @@ impl ChatSidebarView {
     pub fn set_proposals_open(&mut self, open: bool, cx: &mut Context<Self>) {
         self.settings_open = false;
         self.scope_menu_open = false;
+        self.past_open = false;
         self.proposals_open = open;
         cx.notify();
     }
@@ -1451,6 +1484,7 @@ impl ChatSidebarView {
         [
             &self.composer,
             &self.catalog_search_input,
+            &self.past_search,
             &self.custom_name_input,
             &self.custom_exe_input,
             &self.custom_args_input,
@@ -1484,19 +1518,21 @@ impl ChatSidebarView {
     }
 
     /// The page open over the conversation, or in its place.
-    fn open_page(&self) -> Option<&ScrollHandle> {
+    fn open_page(&self) -> Option<ScrollHandle> {
         let choosing = self.controller_attached
             && self.ai_chat_enabled
             && self.choosing_assistant()
             && !self.should_show_working_row();
         if self.catalog.is_some() {
-            Some(&self.catalog_scroll)
+            Some(self.catalog_scroll.clone())
+        } else if self.past_open {
+            Some(self.past_scroll.0.borrow().base_handle.clone())
         } else if self.settings_open {
-            Some(&self.settings_scroll)
+            Some(self.settings_scroll.clone())
         } else if self.proposals_open {
-            Some(&self.proposals_scroll)
+            Some(self.proposals_scroll.clone())
         } else {
-            choosing.then_some(&self.choose_scroll)
+            choosing.then(|| self.choose_scroll.clone())
         }
     }
 
@@ -1505,6 +1541,9 @@ impl ChatSidebarView {
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let closed = if self.catalog.is_some() {
             self.emit_event(ChatSidebarEvent::CloseCatalog);
+            true
+        } else if self.past_open {
+            self.set_past_open(false, window, cx);
             true
         } else if self.scope_menu_open {
             self.set_scope_menu_open(false, cx);
@@ -1564,7 +1603,7 @@ impl ChatSidebarView {
                 _ => false,
             };
             if scrolls {
-                scroll_page(page, key, mods.shift);
+                scroll_page(&page, key, mods.shift);
                 cx.stop_propagation();
                 cx.notify();
                 return;
@@ -1575,7 +1614,7 @@ impl ChatSidebarView {
             return;
         }
         cx.stop_propagation();
-        if self.catalog.is_some() || self.settings_open || self.proposals_open {
+        if self.catalog.is_some() || self.past_open || self.settings_open || self.proposals_open {
             return;
         }
         let page = self.transcript_list.viewport_bounds().size.height * 0.9;
@@ -2059,6 +2098,7 @@ impl ChatSidebarView {
         self.pending_changes = snapshot.pending_changes;
         let pending_questions = snapshot.pending_questions;
         self.queued = snapshot.queued;
+        self.take_past_chats(snapshot.past_chats, cx);
         self.context_chips = snapshot.context_chips;
         self.prompt_papers = snapshot.prompt_papers;
         self.catalog = snapshot.catalog;
@@ -3844,7 +3884,8 @@ impl ChatSidebarView {
                 _ => title.into_any_element(),
             };
         }
-        // Drawn like the tabs of the window.
+        // Drawn like the tabs of the window. In a narrow sidebar the names get the room.
+        let roomy = self.sidebar_width > px(480.);
         let app = cx.try_global::<zn_ui_theme::ThemeTokens>().cloned().unwrap_or_default();
         let hover_bg = zn_ui_theme::with_alpha(app.foreground, 0.08);
         let close_hover_bg = zn_ui_theme::with_alpha(app.foreground, 0.12);
@@ -3885,7 +3926,9 @@ impl ChatSidebarView {
                 .on_click(move |_, _, cx| {
                     let _ = show.update(cx, |this, _| this.emit_event(ChatSidebarEvent::ShowChat { id }));
                 })
-                .child(zn_ui_theme::icon(icon, 14., icon_color).flex_none())
+                .when(roomy || tab.asks, |el| {
+                    el.child(zn_ui_theme::icon(icon, 14., icon_color).flex_none())
+                })
                 .child(
                     div()
                         .flex_1()
@@ -3991,7 +4034,11 @@ impl ChatSidebarView {
                 dot.into_any_element()
             }
         };
+        let quiet_dot = self.tabs.len() > 1
+            && self.sidebar_width <= px(480.)
+            && matches!(self.connection, AgentConnectionState::Connected { .. });
         let weak_move = cx.entity().downgrade();
+        let weak_past = cx.entity().downgrade();
         let (move_icon, move_tip) = if self.in_tab {
             (IconName::PanelRight, zn_i18n::MsgId::ChatToSidebar)
         } else {
@@ -4031,7 +4078,7 @@ impl ChatSidebarView {
                     .gap(px(7.))
                     .min_w_0()
                     .child(chat_tabs)
-                    .child(div().flex_none().child(status_dot)),
+                    .when(!quiet_dot, |el| el.child(div().flex_none().child(status_dot))),
             )
             .child(
                 div()
@@ -4050,8 +4097,22 @@ impl ChatSidebarView {
                                     this.settings_open = false;
                                     this.scope_menu_open = false;
                                     this.proposals_open = false;
+                                    this.past_open = false;
                                     this.emit_event(ChatSidebarEvent::NewChat);
                                     cx.notify();
+                                });
+                            }),
+                    ))
+                    .child(div().debug_selector(|| "chat-past".into()).child(
+                        IconButton::new("chat-past", IconName::History)
+                            .variant(ButtonVariant::Ghost)
+                            .size(ControlSize::Sm)
+                            .tooltip(zn_ui_theme::tr(zn_i18n::MsgId::ChatPast))
+                            .disabled(!self.controller_attached || !self.ai_chat_enabled)
+                            .on_click(move |_, window, cx| {
+                                let _ = weak_past.update(cx, |this, cx| {
+                                    let open = !this.past_open;
+                                    this.set_past_open(open, window, cx);
                                 });
                             }),
                     ))
@@ -8085,6 +8146,9 @@ impl Render for ChatSidebarView {
             self.catalog_search_input.update(cx, |inp, cx| {
                 inp.set_placeholder(zn_ui_theme::tr(zn_i18n::MsgId::ChatSearchAssistantsPh), cx);
             });
+            self.past_search.update(cx, |inp, cx| {
+                inp.set_placeholder(zn_ui_theme::tr(zn_i18n::MsgId::ChatPastSearchPh), cx);
+            });
             self.search_folder_input.update(cx, |inp, cx| {
                 inp.set_placeholder(zn_ui_theme::tr(zn_i18n::MsgId::ChatSearchFolderPh), cx);
             });
@@ -8114,6 +8178,7 @@ impl Render for ChatSidebarView {
 
         let weak_drop = cx.entity().downgrade();
         let drop_highlight = self.drop_highlight;
+        let covered = self.past_open && self.catalog.is_none();
         let main_body = div()
             .id("sidebar-main-body")
             .flex_1()
@@ -8135,16 +8200,19 @@ impl Render for ChatSidebarView {
                     msg,
                 )))
             })
-            .child(self.render_transcript_area(window, cx))
-            .child(self.render_approvals(window, cx))
-            .child(self.render_question())
-            .child(self.render_pending_edits_chip(cx))
-            .child(self.render_privacy_notice(cx))
-            .child(self.render_above_composer_bar(cx))
-            .child(if let Some(sign_in) = self.sign_in.clone() {
-                self.render_sign_in_card(&sign_in, cx).into_any_element()
-            } else {
-                self.render_composer(window, cx).into_any_element()
+            // The page with the previous chats covers all of it.
+            .when(!covered, |el| {
+                el.child(self.render_transcript_area(window, cx))
+                    .child(self.render_approvals(window, cx))
+                    .child(self.render_question())
+                    .child(self.render_pending_edits_chip(cx))
+                    .child(self.render_privacy_notice(cx))
+                    .child(self.render_above_composer_bar(cx))
+                    .child(if let Some(sign_in) = self.sign_in.clone() {
+                        self.render_sign_in_card(&sign_in, cx).into_any_element()
+                    } else {
+                        self.render_composer(window, cx).into_any_element()
+                    })
             })
             .when(
                 self.proposals_open && !self.settings_open && self.catalog.is_none(),
@@ -8152,6 +8220,9 @@ impl Render for ChatSidebarView {
             )
             .when(self.settings_open && self.catalog.is_none(), |el| {
                 el.child(self.render_settings_overlay(window, cx))
+            })
+            .when(self.past_open && self.catalog.is_none(), |el| {
+                el.child(self.render_past_chats(window, cx))
             })
             .when_some(self.catalog.clone(), |el, catalog| {
                 el.child(self.render_catalog_overlay(&catalog, window, cx))
