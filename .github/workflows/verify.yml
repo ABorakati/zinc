@@ -274,6 +274,12 @@ jobs:
       - name: Run diff-scoped cargo-mutants
         if: steps.diff.outputs.has_diff == 'true'
         run: |
+          # cargo-mutants copies core/native/ into $TMPDIR/cargo-mutants-native-*.tmp, so zn-plugin-sup
+          # looks for plugin-api/ next to $TMPDIR.
+          mutants_tmp="$RUNNER_TEMP/mutants-core/core"
+          mkdir -p "$mutants_tmp"
+          ln -sfn "$GITHUB_WORKSPACE/plugin-api" "$RUNNER_TEMP/mutants-core/plugin-api"
+          export TMPDIR="$mutants_tmp"
           cargo mutants \
             --manifest-path core/native/Cargo.toml \
             --workspace \
@@ -341,6 +347,7 @@ jobs:
           ln -sfn "$GITHUB_WORKSPACE/plugin-api" "$mutants_tmp/plugin-api"
           ln -sfn "$GITHUB_WORKSPACE/CHANGELOG.md" "$mutants_tmp/CHANGELOG.md"
           export TMPDIR="$mutants_tmp"
+          mkdir -p /tmp/mutants-pr-cite
           status=0
           cargo mutants \
             --manifest-path gpui-rs/Cargo.toml \
