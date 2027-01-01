@@ -6,6 +6,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
+    use std::collections::HashMap;
     use std::path::Path;
 
     use gpui::SharedString;
@@ -15,6 +16,7 @@ mod native {
     use gpui::{AsyncApp, Context, WeakEntity};
     use serde_json::{Map, Value};
     use zn_base::error::CoreResult;
+    use zn_base::traits::{SqlBackend, SqlValue};
     use zn_db::db::items::patch_item;
     use zn_db::db::libraries::USER_LIBRARY;
     use zn_db::db::rusqlite_backend::RusqliteBackend;
@@ -24,7 +26,7 @@ mod native {
         zotero_base_pref,
     };
     use zn_db::files::zotmoov::{
-        AttachNewestRequest, OrganizeAction, OrganizeRequest, attach_newest, plan_organize,
+        AttachNewestRequest, OrganizeAction, OrganizeRequest, RenamedFile, attach_newest, plan_organize,
         run_organize, run_rename,
     };
 
@@ -42,6 +44,7 @@ mod native {
         left_behind: Vec<String>,
         online_only: usize,
         locked: usize,
+        renamed: Vec<RenamedFile>,
     }
 
     impl FilesSummary {
@@ -55,6 +58,7 @@ mod native {
                 left_behind: report.left_behind.iter().map(|l| l.error.clone()).collect(),
                 online_only: report.online_only,
                 locked: report.locked,
+                renamed: Vec::new(),
             }
         }
 
@@ -169,6 +173,13 @@ mod native {
         new_name: Option<String>,
     ) -> CoreResult<FilesSummary> {
         let db = RusqliteBackend::open_existing(&db_path)?;
+        let titles: HashMap<String, String> = attachment_keys(&db, &keys)
+            .into_iter()
+            .filter_map(|key| {
+                let rows = db.query_rows("SELECT title FROM items WHERE key = ?", &[SqlValue::Text(key.clone())]).ok()?;
+                Some((key, rows.first()?.get_str("title")?.to_owned()))
+            })
+            .collect();
         let (plan, report) = rename_and_index(&db, &db_path, &keys, new_name.as_deref())?;
         let mut summary = FilesSummary::from_report(&report, false);
         let extra: Vec<String> = plan
@@ -178,6 +189,19 @@ mod native {
             .filter(|reason| !summary.skipped.contains(reason))
             .collect();
         summary.skipped.extend(extra);
+        let name = zn_db::files::storage::path_basename;
+        summary.renamed = plan
+            .items
+            .iter()
+            .filter(|item| {
+                !report.failed.iter().any(|f| f.key == item.key) && !report.skipped.iter().any(|s| s.key == item.key)
+            })
+            .map(|item| RenamedFile {
+                key: item.key.clone(),
+                name: (name(&item.from).to_owned(), name(&item.to).to_owned()),
+                title: titles.get(&item.key).cloned().zip(item.title.clone()),
+            })
+            .collect();
         Ok(summary)
     }
 
@@ -435,6 +459,8 @@ mod native {
         fn run_attachment_job(
             &mut self,
             title: String,
+            // For a change that cannot be undone. A copy leaves the library as it is; a rename is recorded below.
+            cannot_undo: Option<(zn_i18n::MsgId, Vec<String>)>,
             job: impl FnOnce() -> CoreResult<FilesSummary> + Send + 'static,
             cx: &mut Context<Self>,
         ) {
@@ -446,6 +472,10 @@ mod native {
                         Ok(summary) => {
                             if summary.done > 0 {
                                 state.attachment_files_revision += 1;
+                                if let Some((label, keys)) = cannot_undo {
+                                    state.record_cannot_undo(label, &keys);
+                                }
+                                state.record_file_renames(&summary.renamed);
                                 state.services.acknowledge_db_self_write();
                                 state.reload_all_sync();
                                 state.load_selected_detail_sync();
@@ -476,6 +506,21 @@ mod native {
                 });
             })
             .detach();
+        }
+
+        /// Undo gives the files their old names back.
+        fn record_file_renames(&mut self, files: &[RenamedFile]) {
+            let (Some(db_file), Some(RenamedFile { name: (before, after), .. })) =
+                (self.attachment_db_file().map(str::to_owned), files.first())
+            else {
+                return;
+            };
+            let label = if files.len() == 1 {
+                format!("Rename \"{before}\" to \"{after}\"")
+            } else {
+                format!("Rename {} files", files.len())
+            };
+            self.undo_stack.push(label, crate::undo::UndoAction::FileRename { db_file, files: files.to_vec() });
         }
 
         /// Ask for the linked files folder, then use it for new linked files.
@@ -559,6 +604,7 @@ mod native {
             };
             self.run_attachment_job(
                 "Renamed files".to_owned(),
+                None,
                 move || job_rename(db_path, keys, None),
                 cx,
             );
@@ -600,6 +646,7 @@ mod native {
             };
             self.run_attachment_job(
                 "Renamed files".to_owned(),
+                None,
                 move || job_rename(db_path, keys, Some(trimmed)),
                 cx,
             );
@@ -747,6 +794,7 @@ mod native {
                 } else {
                     "Moved files".into()
                 },
+                (!is_copy).then(|| (zn_i18n::MsgId::DialogA11yMoveFiles, request.keys.clone())),
                 move || job_organize(db_path, request),
                 cx,
             );
@@ -825,6 +873,7 @@ mod native {
             };
             self.run_attachment_job(
                 "Converted files".to_owned(),
+                Some((zn_i18n::MsgId::ItemMenuConvertLinkedToStored, request.keys.clone())),
                 move || job_organize(db_path, request),
                 cx,
             );
@@ -841,6 +890,7 @@ mod native {
             };
             self.run_attachment_job(
                 "Attached files".to_owned(),
+                Some((zn_i18n::MsgId::ItemPaneBtnAttachFile, parent_keys.clone())),
                 move || job_attach_newest(db_path, parent_keys),
                 cx,
             );

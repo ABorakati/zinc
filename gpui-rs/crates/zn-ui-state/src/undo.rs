@@ -8,12 +8,17 @@ use serde_json::{Map, Value};
 use zn_base::traits::SqlBackend;
 use zn_db::db::annotations::{delete_annotations, upsert_annotations};
 use zn_db::db::collections::{
-    CreateCollectionOptions, add_items_to_collection, create_collection, delete_collection,
-    remove_items_from_collection,
+    CreateCollectionOptions, UpdateCollectionPatch, add_items_to_collection, create_collection, delete_collection,
+    remove_items_from_collection, update_collection,
 };
 use zn_db::db::items::{apply_related_pairs, patch_item_in_tx, set_items_deleted};
 use zn_db::db::keys::{in_tx, resolve_now_iso};
 use zn_db::db::tags::{add_tag_to_items, remove_tag_from_items};
+use zn_search::searches::store::{
+    create_saved_search, delete_saved_search, get_saved_search, update_saved_search,
+};
+
+use crate::backend::SystemClock;
 
 /// Maximum number of undo entries retained in [`UndoStack`] before the oldest is dropped.
 pub const MAX_UNDO_ENTRIES: usize = 100;
@@ -48,6 +53,20 @@ pub enum UndoAction {
         item_keys: Vec<String>,
         added: bool,
     },
+    /// Renaming a collection or moving it below another one: the name and the parent before and after.
+    CollectionEdit {
+        key: String,
+        before: (String, Option<String>),
+        after: (String, Option<String>),
+    },
+    /// Creating, changing or deleting a saved search.
+    SavedSearch { key: String, before: Option<Value>, after: Option<Value> },
+    /// Renaming, merging or deleting tags, and changing their colours.
+    Tags(zn_ops::maintenance::TagChange),
+    /// Renaming files.
+    FileRename { db_file: String, files: Vec<zn_db::files::zotmoov::RenamedFile> },
+    /// Several changes that the user made in one step.
+    Group(Vec<UndoAction>),
     /// Adding or removing a tag across one or more items.
     TagMembership {
         tag: String,
@@ -74,6 +93,8 @@ pub enum UndoAction {
     DeleteCollection {
         collections: Vec<DeletedCollectionSnapshot>,
     },
+    /// A change that Zinc cannot undo. It is recorded so that Undo says so, instead of taking back an older change.
+    CannotUndo { item_keys: Vec<String> },
     /// Opt-in plugin-provided reversible action.
     PluginCustom {
         plugin_id: String,
@@ -84,7 +105,7 @@ pub enum UndoAction {
 
 impl UndoAction {
     /// The keys of the items or attachments this action writes to.
-    pub(crate) fn item_keys(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn item_keys(&self) -> Box<dyn Iterator<Item = &str> + '_> {
         let (changes, keys, pairs, attachment): (
             &[ItemFieldSnapshot],
             &[String],
@@ -94,14 +115,20 @@ impl UndoAction {
             Self::ItemFieldEdits { changes } => (changes, &[], &[], None),
             Self::CollectionMembership { item_keys, .. }
             | Self::TagMembership { item_keys, .. }
-            | Self::TrashToggle { item_keys, .. } => (&[], item_keys, &[], None),
+            | Self::TrashToggle { item_keys, .. }
+            | Self::CannotUndo { item_keys } => (&[], item_keys, &[], None),
             Self::RelatedPairs { pairs, .. } => (&[], &[], pairs, None),
             Self::ReaderAnnotation { att_key, .. } => (&[], &[], &[], Some(att_key)),
-            Self::DeleteCollection { .. } | Self::PluginCustom { .. } => (&[], &[], &[], None),
+            Self::DeleteCollection { .. }
+            | Self::CollectionEdit { .. }
+            | Self::SavedSearch { .. }
+            | Self::Tags(_)
+            | Self::FileRename { .. }
+            | Self::Group(_)
+            | Self::PluginCustom { .. } => (&[], &[], &[], None),
         };
-        changes
-            .iter()
-            .map(|change| change.item_key.as_str())
+        let fields = changes.iter().map(|change| change.item_key.as_str());
+        Box::new(fields
             .chain(keys.iter().map(String::as_str))
             .chain(pairs.iter().flat_map(|(a, b)| [a.as_str(), b.as_str()]))
             .chain(attachment.map(String::as_str))
@@ -110,8 +137,16 @@ impl UndoAction {
                     .iter()
                     .flat_map(|c| c.item_keys.iter().map(String::as_str))
                     .collect::<Vec<_>>(),
+                Self::Tags(change) => {
+                    change.removed.iter().chain(&change.added).map(|row| row.item_key.as_str()).collect()
+                }
+                Self::FileRename { files, .. } => files.iter().map(|file| file.key.as_str()).collect(),
+                Self::Group(actions) => actions
+                    .iter()
+                    .flat_map(|action| -> Box<dyn Iterator<Item = &str>> { Box::new(action.item_keys()) })
+                    .collect(),
                 _ => Vec::new(),
-            })
+            }))
     }
 }
 
@@ -150,20 +185,31 @@ impl UndoStack {
     }
 
     /// Record a new reversible action. Clears the redo stack and evicts the oldest entry if full.
+    /// The same change that cannot be undone, several times in a row, stays one entry.
     pub fn push(&mut self, label: impl Into<String>, action: UndoAction) {
         self.redo_entries.clear();
+        let label = label.into();
+        if let (UndoAction::CannotUndo { item_keys: new }, Some(last)) = (&action, self.undo_entries.last_mut())
+            && let UndoAction::CannotUndo { item_keys } = &mut last.action
+            && last.label == label
+        {
+            item_keys.extend(new.iter().filter(|key| !item_keys.contains(key)).cloned().collect::<Vec<_>>());
+            return;
+        }
         if self.undo_entries.len() >= self.max_entries {
             let overflow = self.undo_entries.len() + 1 - self.max_entries;
             self.undo_entries.drain(0..overflow);
         }
-        self.undo_entries.push(UndoEntry {
-            label: label.into(),
-            action,
-        });
+        self.undo_entries.push(UndoEntry { label, action });
     }
 
     pub fn undo_label(&self) -> Option<&str> {
         self.undo_entries.last().map(|e| e.label.as_str())
+    }
+
+    /// Whether the last change is one that Zinc cannot undo.
+    pub fn last_cannot_be_undone(&self) -> bool {
+        self.undo_entries.last().is_some_and(|e| matches!(e.action, UndoAction::CannotUndo { .. }))
     }
 
     pub fn redo_label(&self) -> Option<&str> {
@@ -365,6 +411,51 @@ pub fn apply_undo_action(
                 }
             }
         }
+        UndoAction::CollectionEdit { key, before, after } => {
+            let (name, parent) = if is_redo { after } else { before };
+            // Only what the change was: the other part may have a newer value from a sync.
+            let patch = UpdateCollectionPatch {
+                name: (before.0 != after.0).then(|| name.clone()),
+                parent_key: (before.1 != after.1).then(|| parent.clone()),
+            };
+            update_collection(db, key, patch).map_err(|e| e.to_string())?;
+        }
+        UndoAction::SavedSearch { key, before, after } => {
+            let exists = get_saved_search(db, key).map_err(|e| e.to_string())?.is_some();
+            match (if is_redo { after } else { before }, exists) {
+                (Some(search), true) => update_saved_search(db, key, search, &SystemClock).map(drop),
+                (Some(search), false) => create_saved_search(db, search, &SystemClock).map(drop),
+                (None, true) => delete_saved_search(db, key),
+                (None, false) => Ok(()),
+            }
+            .map_err(|e| e.to_string())?;
+        }
+        UndoAction::Tags(change) => {
+            touched = zn_ops::maintenance::apply_tag_change(db, change, !is_redo).map_err(|e| e.to_string())?;
+        }
+        #[cfg(target_arch = "wasm32")]
+        UndoAction::FileRename { .. } => return Err("Files can be renamed only in the desktop app.".to_owned()),
+        #[cfg(not(target_arch = "wasm32"))]
+        UndoAction::FileRename { db_file, files } => {
+            let (plan, report) = zn_db::files::zotmoov::run_rename_back(db, Some(db_file), files, !is_redo)
+                .map_err(|e| e.to_string())?;
+            let failed: Vec<_> = report.failed.iter().map(|f| (&f.key, &f.error)).collect();
+            let problems = || failed.iter().copied().chain(report.skipped.iter().map(|s| (&s.key, &s.reason)));
+            touched.extend(plan.items.iter().filter(|i| problems().all(|(key, _)| *key != i.key)).map(|i| i.key.clone()));
+            if touched.is_empty() {
+                return Err(problems().next().map(|(_, why)| why.clone()).unwrap_or_default());
+            }
+        }
+        UndoAction::Group(actions) => {
+            let mut steps: Vec<&UndoAction> = actions.iter().collect();
+            if !is_redo {
+                steps.reverse();
+            }
+            for step in steps {
+                touched.extend(apply_undo_action(db, step, is_redo)?);
+            }
+        }
+        UndoAction::CannotUndo { .. } => {}
         UndoAction::PluginCustom { .. } => {
             // Plugin custom undo/redo hooks are dispatched by the caller / plugin host.
         }

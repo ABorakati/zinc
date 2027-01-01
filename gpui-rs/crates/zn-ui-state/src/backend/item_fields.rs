@@ -361,6 +361,14 @@ impl AppState {
         }
         match add_items_to_collection(&*self.db, collection_key, &[item_key.to_owned()]) {
             Ok(()) => {
+                self.undo_stack.push(
+                    "Add 1 item(s) to collection",
+                    crate::undo::UndoAction::CollectionMembership {
+                        collection_key: collection_key.to_owned(),
+                        item_keys: vec![item_key.to_owned()],
+                        added: true,
+                    },
+                );
                 self.after_collection_membership_change(cx);
                 true
             }
@@ -389,6 +397,7 @@ impl AppState {
         }
         match remove_items_from_collection(&*self.db, collection_key, &[item_key.to_owned()]) {
             Ok(()) => {
+                self.record_removal_from_collection(collection_key, vec![item_key.to_owned()]);
                 self.after_collection_membership_change(cx);
                 true
             }
@@ -402,6 +411,21 @@ impl AppState {
                 false
             }
         }
+    }
+
+    /// Undo puts the items back into the collection.
+    pub(super) fn record_removal_from_collection(&mut self, collection_key: &str, item_keys: Vec<String>) {
+        if item_keys.is_empty() {
+            return;
+        }
+        self.undo_stack.push(
+            format!("Remove {} item(s) from collection", item_keys.len()),
+            crate::undo::UndoAction::CollectionMembership {
+                collection_key: collection_key.to_owned(),
+                item_keys,
+                added: false,
+            },
+        );
     }
 
     fn after_collection_membership_change(&mut self, cx: &mut Context<Self>) {

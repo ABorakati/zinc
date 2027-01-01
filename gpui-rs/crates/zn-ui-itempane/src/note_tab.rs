@@ -378,7 +378,8 @@ impl NoteTabView {
             .flush(&self.state, Some(&self.source_input), closing, cx);
         let outcome = flush.outcome();
         match flush {
-            NoteFlush::Saved { after_html, .. } => {
+            NoteFlush::Saved { key, after_html, .. } => {
+                self.state.update(cx, |s, _| s.record_cannot_undo(zn_i18n::MsgId::NoteBtnEditNote, &[key]));
                 self.title = first_note_title(&after_html);
                 self.word_count = count_note_words(&after_html);
                 self.sync_tab_title(cx);
@@ -1724,6 +1725,7 @@ mod tests {
             assert!(stored(&original).contains("changed elsewhere"));
             let tabs: Vec<&str> = st.note_tabs.iter().map(|t| t.id.as_str()).collect();
             assert_eq!(tabs, [first.as_str()]);
+            assert!(st.undo_stack.last_cannot_be_undone(), "Undo does not take back an older change");
         });
     }
 

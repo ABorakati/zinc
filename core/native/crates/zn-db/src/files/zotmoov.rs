@@ -1119,6 +1119,24 @@ pub fn title_after_rename(title: &str, old_name: &str, new_name: &str) -> Option
     (!title.is_empty() && (title == old_name || Some(title) == stem)).then(|| new_name.to_owned())
 }
 
+/// A file that was renamed: the attachment, the file name before and after, and the same for the title when it changed
+/// too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenamedFile {
+    pub key: String,
+    pub name: (String, String),
+    pub title: Option<(String, String)>,
+}
+
+enum NewName<'a> {
+    /// From the configured pattern.
+    Pattern,
+    /// Typed by the user.
+    Typed(&'a str),
+    /// The name and the title that each file had before the rename (`back`), or after it.
+    Renamed { files: &'a [RenamedFile], back: bool },
+}
+
 /// `new_name`: a name typed by the user (`None` = from the configured pattern).
 #[allow(clippy::too_many_arguments)]
 pub fn plan_rename_with(
@@ -1128,6 +1146,21 @@ pub fn plan_rename_with(
     zotero_base: Option<&str>,
     keys: &[String],
     new_name: Option<&str>,
+    exists: &dyn Fn(&str) -> bool,
+    file_size: &dyn Fn(&str) -> u64,
+) -> CoreResult<MovePlan> {
+    let new_name = new_name.map_or(NewName::Pattern, NewName::Typed);
+    plan_names(db, cfg, own_dir, zotero_base, keys, &new_name, exists, file_size)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_names(
+    db: &dyn SqlBackend,
+    cfg: &FilesConfig,
+    own_dir: Option<&str>,
+    zotero_base: Option<&str>,
+    keys: &[String],
+    new_name: &NewName<'_>,
     exists: &dyn Fn(&str) -> bool,
     file_size: &dyn Fn(&str) -> u64,
 ) -> CoreResult<MovePlan> {
@@ -1235,9 +1268,19 @@ pub fn plan_rename_with(
         let dir = crate::files::storage::path_dirname(&from);
         let current = crate::files::storage::path_basename(&from).to_owned();
         let ext = crate::files::storage::path_extname(&from);
+        let mut title = None;
         let name = match new_name {
-            Some(typed) => requested_file_name(typed, ext)?,
-            None => {
+            NewName::Typed(typed) => requested_file_name(typed, ext)?,
+            // The file had this name on this disk, so it stays as it was.
+            NewName::Renamed { files, back } => {
+                let Some(file) = files.iter().find(|file| file.key == key) else { continue };
+                let turn = |(before, after): &(String, String)| {
+                    if *back { (after.clone(), before.clone()) } else { (before.clone(), after.clone()) }
+                };
+                title = file.title.as_ref().map(turn).filter(|(now, _)| r.get_str("title") == Some(now)).map(|(_, then)| then);
+                turn(&file.name).1
+            }
+            NewName::Pattern => {
                 let pattern_base = if s.file_pattern.is_empty() {
                     None
                 } else {
@@ -1303,7 +1346,10 @@ pub fn plan_rename_with(
             becomes_linked: false,
             copy_only: false,
             to_own: false,
-            title: title_after_rename(r.get_str("title").unwrap_or(""), &current, &unique),
+            title: match new_name {
+                NewName::Renamed { .. } => title,
+                _ => title_after_rename(r.get_str("title").unwrap_or(""), &current, &unique),
+            },
             tag: None,
         });
         plan.total_bytes += size;
@@ -1331,10 +1377,21 @@ pub fn plan_rename(
     keys: &[String],
     new_name: Option<&str>,
 ) -> CoreResult<MovePlan> {
+    plan_names_here(db, db_file, profiles_dir, keys, &new_name.map_or(NewName::Pattern, NewName::Typed))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn plan_names_here(
+    db: &dyn SqlBackend,
+    db_file: Option<&str>,
+    profiles_dir: Option<&str>,
+    keys: &[String],
+    new_name: &NewName<'_>,
+) -> CoreResult<MovePlan> {
     let cfg = crate::files::storage::read_config(db_file);
     let own = own_storage_dir(db_file);
     let z_base = crate::files::storage::zotero_base_pref(profiles_dir);
-    plan_rename_with(
+    plan_names(
         db,
         &cfg,
         own.as_deref(),
@@ -1354,7 +1411,28 @@ pub fn run_rename(
     keys: &[String],
     new_name: Option<&str>,
 ) -> CoreResult<(MovePlan, MoveReport)> {
-    let plan = plan_rename(db, db_file, profiles_dir, keys, new_name)?;
+    run_names(db, db_file, profiles_dir, plan_rename(db, db_file, profiles_dir, keys, new_name)?)
+}
+
+/// Gives renamed files the names and titles back that they had before (`back`), or the new ones again.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn run_rename_back(
+    db: &dyn SqlBackend,
+    db_file: Option<&str>,
+    files: &[RenamedFile],
+    back: bool,
+) -> CoreResult<(MovePlan, MoveReport)> {
+    let keys: Vec<String> = files.iter().map(|file| file.key.clone()).collect();
+    run_names(db, db_file, None, plan_names_here(db, db_file, None, &keys, &NewName::Renamed { files, back })?)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_names(
+    db: &dyn SqlBackend,
+    db_file: Option<&str>,
+    profiles_dir: Option<&str>,
+    plan: MovePlan,
+) -> CoreResult<(MovePlan, MoveReport)> {
     if plan.items.is_empty() {
         // Nothing to rename: keep the reasons, so the caller can say why.
         return Ok((
@@ -2181,6 +2259,57 @@ mod tests {
             assert_eq!(after(own), None, "{own}");
         }
         assert_eq!(title_after_rename("README", "README", "NOTES").as_deref(), Some("NOTES"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn renamed_files_get_their_old_names_and_titles_back() {
+        let dir = std::env::temp_dir().join(format!("zn-rename-back-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_file = dir.join("lib.sqlite").to_string_lossy().into_owned();
+        let db = RusqliteBackend::open_library(&db_file).unwrap();
+        // The title of the first file changed with its name; the user gave the second a title since.
+        for (key, name, title) in [("ATT00001", "new.pdf", "new.pdf"), ("ATT00002", "second.pdf", "My own title")] {
+            let path = dir.join(name).to_string_lossy().into_owned();
+            std::fs::write(&path, key).unwrap();
+            db.execute(
+                "INSERT INTO items(key, item_type, title, data, date_added, date_modified) VALUES(?, 'attachment', ?, '{}', '', '')",
+                &[SqlValue::Text(key.to_owned()), SqlValue::Text(title.to_owned())],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO attachments(item_key, link_mode, content_type, path) VALUES(?, 'linked_file', 'application/pdf', ?)",
+                &[SqlValue::Text(key.to_owned()), SqlValue::Text(path)],
+            )
+            .unwrap();
+        }
+        let pair = |before: &str, after: &str| (before.to_owned(), after.to_owned());
+        let files = [
+            RenamedFile { key: "ATT00001".to_owned(), name: pair("old.pdf", "new.pdf"), title: Some(pair("Main PDF", "new.pdf")) },
+            RenamedFile { key: "ATT00002".to_owned(), name: pair("2.pdf", "second.pdf"), title: Some(pair("2.pdf", "second.pdf")) },
+        ];
+        let now = || -> Vec<(String, String)> {
+            let sql = "SELECT i.title, a.path FROM items i JOIN attachments a ON a.item_key = i.key ORDER BY i.key";
+            let rows = db.query_rows(sql, &[]).unwrap();
+            rows.iter()
+                .map(|r| {
+                    let path = r.get_str("path").unwrap();
+                    assert!(std::path::Path::new(path).exists(), "{path}");
+                    let name = crate::files::storage::path_basename(path).to_owned();
+                    (name, r.get_str("title").unwrap().to_owned())
+                })
+                .collect()
+        };
+        for (back, first, second) in
+            [(true, pair("old.pdf", "Main PDF"), "2.pdf"), (false, pair("new.pdf", "new.pdf"), "second.pdf")]
+        {
+            let (_, report) = run_rename_back(&db, Some(&db_file), &files, back).unwrap();
+            assert_eq!(report.moved, 2);
+            assert_eq!(now(), [first, pair(second, "My own title")]);
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

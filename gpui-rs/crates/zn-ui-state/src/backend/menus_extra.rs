@@ -1079,6 +1079,10 @@ impl AppState {
             let _ = patch_item(&*self.db, key, &patch);
         }
         self.services.acknowledge_db_self_write();
+        self.record_cannot_undo(
+            if publish { zn_i18n::MsgId::ItemMenuShowInMyPublications } else { zn_i18n::MsgId::ItemMenuRemoveFromMyPublications },
+            keys,
+        );
         self.reload_after_write(cx);
     }
 

@@ -730,8 +730,9 @@ impl AppState {
         }
     }
 
-    fn bbt_after_key_edit(&mut self, cx: &mut Context<Self>) {
+    fn bbt_after_key_edit(&mut self, label: zn_i18n::MsgId, cx: &mut Context<Self>) {
         self.services.acknowledge_db_self_write();
+        self.record_cannot_undo(label, &[]);
         self.reload_items_sync();
         self.load_selected_detail_sync();
         cx.notify();
@@ -748,7 +749,7 @@ impl AppState {
         }
         match bbt_service::pin_key(&*self.db, item_key, value) {
             Ok(_) => {
-                self.bbt_after_key_edit(cx);
+                self.bbt_after_key_edit(zn_i18n::MsgId::ItemMenuPinCitekey, cx);
                 cx.notify();
             }
             Err(e) => self.bbt_report("Could not pin the citation key", &e, cx),
@@ -762,7 +763,7 @@ impl AppState {
         }
         match bbt_service::unpin_key(&*self.db, item_key) {
             Ok(_) => {
-                self.bbt_after_key_edit(cx);
+                self.bbt_after_key_edit(zn_i18n::MsgId::ItemMenuPinCitekey, cx);
                 cx.notify();
             }
             Err(e) => self.bbt_report("Could not unpin the citation key", &e, cx),
@@ -808,7 +809,7 @@ impl AppState {
         }
         match bbt_service::refresh_citation_keys(&*self.db, item_keys.as_deref()) {
             Ok(n) => {
-                self.bbt_after_key_edit(cx);
+                self.bbt_after_key_edit(zn_i18n::MsgId::ItemMenuRefreshCitekey, cx);
                 self.toast(
                     if item_keys.is_some() {
                         zn_i18n::t(zn_i18n::MsgId::ToastRefreshedCitekey).to_string().to_owned()
@@ -982,7 +983,7 @@ impl AppState {
         match result {
             Ok(n) => {
                 if same_library {
-                    self.bbt_after_key_edit(cx);
+                    self.bbt_after_key_edit(zn_i18n::MsgId::ItemMenuRefreshCitekey, cx);
                 }
                 self.toast(
                     if n == 0 {

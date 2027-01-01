@@ -455,6 +455,7 @@ mod job {
                         state.toast(title, (!details.is_empty()).then(|| details.join("\n")), kind, cx);
                     }
                     if !report.keys.is_empty() {
+                        state.record_cannot_undo(MsgId::CopyToTitle, &report.keys);
                         state.services.acknowledge_db_self_write();
                         state.reload_after_write(cx);
                     }

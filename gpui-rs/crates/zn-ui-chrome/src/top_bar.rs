@@ -531,6 +531,10 @@ impl TopBarView {
             "edit" => {
                 let selected = st.primary_selected.clone();
                 let (undo_text, undo_disabled) = match st.undo_label() {
+                    Some(lbl) if st.undo_stack.last_cannot_be_undone() => (
+                        tf(MsgId::ToastCannotUndoLabel, &[("label", Arg::Text(&lbl))]).to_string(),
+                        false,
+                    ),
                     Some(lbl) => (
                         tf(MsgId::MenuUndoAction, &[("action", Arg::Text(&lbl))]).to_string(),
                         false,

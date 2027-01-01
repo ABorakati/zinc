@@ -160,6 +160,7 @@ fn a_paper_dropped_on_a_library_is_copied(cx: &mut TestAppContext) {
     assert_eq!(drag_paper(cx, "group-lib-2"), Some(CursorStyle::DragCopy));
     assert_eq!(items(&fixture, GROUP), ["journalArticle A paper", "attachment data.txt"]);
     assert_eq!(items(&fixture, 1), mine, "the originals stay");
+    assert!(cx.read(|cx| state.read(cx).undo_stack.last_cannot_be_undone()), "Undo does not take back an older change");
     let (title, details, kind) = last_toast(&state, cx);
     assert_eq!((title.as_str(), kind), ("Copied 1 item to “Lab group”", ToastKind::Success));
     assert_eq!(details, "Notes left out: 1\nAI notes left out: 1\nTo include notes, right-click the item and choose “Copy to…”.");

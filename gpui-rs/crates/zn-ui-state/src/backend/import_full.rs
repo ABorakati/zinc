@@ -520,6 +520,7 @@ impl AppState {
         let report = zn_sync::import::mendeley::import_mendeley(&*self.db, db_file, None, &opts)
             .map_err(|e| e.to_string())?;
         self.services.acknowledge_db_self_write();
+        self.record_cannot_undo(zn_i18n::MsgId::DialogImportTitle, &[]);
         self.reload_all_sync();
         self.load_selected_detail_sync();
         Ok(report)
@@ -659,6 +660,7 @@ impl AppState {
         };
         let report = import_endnote(&*self.db, path, &opts).map_err(|e| e.to_string())?;
         self.services.acknowledge_db_self_write();
+        self.record_cannot_undo(zn_i18n::MsgId::DialogImportTitle, &[]);
         self.reload_all_sync();
         self.load_selected_detail_sync();
         self.queue_missing_file_index(cx);
@@ -702,6 +704,7 @@ impl AppState {
         };
         let report = import_citavi(&*self.db, path, &opts).map_err(|e| e.to_string())?;
         self.services.acknowledge_db_self_write();
+        self.record_cannot_undo(zn_i18n::MsgId::DialogImportTitle, &[]);
         self.reload_all_sync();
         self.load_selected_detail_sync();
         self.queue_missing_file_index(cx);
@@ -745,6 +748,7 @@ impl AppState {
         };
         let report = import_papers3(&*self.db, path, &opts).map_err(|e| e.to_string())?;
         self.services.acknowledge_db_self_write();
+        self.record_cannot_undo(zn_i18n::MsgId::DialogImportTitle, &[]);
         self.reload_all_sync();
         self.load_selected_detail_sync();
         self.queue_missing_file_index(cx);
@@ -810,6 +814,7 @@ impl AppState {
             Ok(summary) => {
                 self.queue_missing_file_index(cx);
                 self.services.acknowledge_db_self_write();
+                self.record_cannot_undo(zn_i18n::MsgId::DialogImportTitle, &[]);
                 self.reload_all_sync();
                 self.load_selected_detail_sync();
                 self.toast(
@@ -857,6 +862,7 @@ impl AppState {
             collection_name,
         )?;
         self.services.acknowledge_db_self_write();
+        self.record_cannot_undo(zn_i18n::MsgId::DialogImportTitle, &[]);
         self.reload_all_sync();
         self.load_selected_detail_sync();
         Ok(outcome)
