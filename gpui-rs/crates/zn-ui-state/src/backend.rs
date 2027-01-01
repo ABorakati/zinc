@@ -3804,16 +3804,36 @@ impl AppState {
                 .flatten()
                 .is_some_and(|d| d.tags.iter().any(|t| t.tag == tag_name))
         });
+        let mut changed = Vec::new();
         for k in item_keys {
-            if all_have {
-                let _ = remove_tags(&*self.db, k, &[tag_name.clone()]);
+            let had = get_item_detail(&*self.db, k)
+                .ok()
+                .flatten()
+                .is_some_and(|d| d.tags.iter().any(|t| t.tag == tag_name));
+            let written = if all_have {
+                remove_tags(&*self.db, k, &[tag_name.clone()])
             } else {
-                let _ = add_tags(&*self.db, k, &[tag_name.clone()]);
+                add_tags(&*self.db, k, &[tag_name.clone()])
+            };
+            if written.is_ok() && had == all_have {
+                changed.push(k.clone());
             }
         }
+        self.record_tag_undo(&tag_name, changed, !all_have);
         self.reindex_items(item_keys);
         self.services.acknowledge_db_self_write();
         self.reload_after_write(cx);
+    }
+
+    fn record_tag_undo(&mut self, tag: &str, item_keys: Vec<String>, added: bool) {
+        if item_keys.is_empty() {
+            return;
+        }
+        let verb = if added { "Add" } else { "Remove" };
+        self.undo_stack.push(
+            format!("{verb} tag \"{tag}\""),
+            crate::undo::UndoAction::TagMembership { tag: tag.to_owned(), item_keys, added },
+        );
     }
 
     pub fn toggle_star(&mut self, key: &str, cx: &mut Context<Self>) {
@@ -3834,6 +3854,7 @@ impl AppState {
         };
         match res {
             Ok(_) => {
+                self.record_tag_undo("Starred", vec![key.to_owned()], !is_starred);
                 self.reindex_item(key);
                 self.services.acknowledge_db_self_write();
                 self.reload_after_write(cx);
@@ -11615,6 +11636,73 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn undo_state(cx: &mut gpui::TestAppContext) -> (gpui::Entity<AppState>, String, String) {
+        use gpui::AppContext as _;
+
+        let state = cx.update(|cx| cx.new(|_| AppState::open(None, true).expect("demo state")));
+        let (key, col) = state.update(cx, |st, _| {
+            let mut map = Map::new();
+            map.insert("itemType".into(), json!("journalArticle"));
+            map.insert("title".into(), json!("A paper"));
+            let detail = create_item(&*st.db, &map, Some(USER_LIBRARY), CreateItemOptions::default()).unwrap();
+            let col = create_collection(
+                &*st.db,
+                "To read",
+                None,
+                Some(USER_LIBRARY),
+                CreateCollectionOptions::default(),
+            )
+            .unwrap();
+            st.reload_all_sync();
+            (detail.data["key"].as_str().unwrap().to_owned(), col.key)
+        });
+        (state, key, col)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[gpui::test]
+    fn undo_puts_papers_back_into_their_collection_and_takes_back_a_star(cx: &mut gpui::TestAppContext) {
+        let (state, key, col) = undo_state(cx);
+        state.update(cx, |st, cx| {
+            let inside = |st: &AppState| {
+                get_item_detail(&*st.db, &key).unwrap().unwrap().collections.contains(&col)
+            };
+            let starred = |st: &AppState| {
+                get_item_detail(&*st.db, &key).unwrap().unwrap().tags.iter().any(|t| t.tag == "Starred")
+            };
+            let other = st.items.iter().map(|i| i.key.clone()).find(|k| *k != key).unwrap();
+            st.add_items_to_collection(std::slice::from_ref(&key), &col, cx);
+            st.remove_items_from_collection(&col, &[key.clone(), other.clone()], cx);
+            assert!(!inside(st));
+            assert!(st.undo(cx));
+            assert!(inside(st));
+            let others = get_item_detail(&*st.db, &other).unwrap().unwrap().collections;
+            assert!(!others.contains(&col), "it was not in the collection before");
+            assert!(st.redo(cx));
+            assert!(!inside(st));
+
+            assert!(st.add_item_to_collection(&key, &col, cx));
+            assert!(st.undo(cx));
+            assert!(!inside(st));
+            assert!(st.redo(cx));
+            assert!(st.remove_item_from_collection(&key, &col, cx));
+            assert!(st.undo(cx));
+            assert!(inside(st));
+
+            st.toggle_star(&key, cx);
+            assert!(starred(st));
+            assert!(st.undo(cx));
+            assert!(!starred(st));
+
+            st.set_tag_color_at_slot("Starred", Some("#ff0000"), Some(1), cx);
+            st.assign_color_tag_by_slot(1, std::slice::from_ref(&key), cx);
+            assert!(starred(st));
+            assert!(st.undo(cx));
+            assert!(!starred(st));
+        });
     }
 
     #[cfg(not(target_arch = "wasm32"))]

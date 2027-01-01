@@ -14,7 +14,7 @@ use std::collections::HashSet;
 
 use gpui::Context;
 use zn_base::error::CoreResult;
-use zn_base::traits::SqlBackend;
+use zn_base::traits::{SqlBackend, SqlValue};
 use zn_ops::maintenance::{EraseReport, TrashCounts, erase_items_with_fs};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -477,10 +477,24 @@ impl crate::AppState {
         if keys.is_empty() || !self.guard_writable(cx) {
             return;
         }
+        // The list of a collection can also show items that are only in its subcollections.
+        let members: Vec<String> = keys
+            .iter()
+            .filter(|key| {
+                self.db
+                    .query_rows(
+                        "SELECT 1 FROM collection_items WHERE collection_key = ? AND item_key = ?",
+                        &[SqlValue::Text(collection_key.to_owned()), SqlValue::Text((*key).clone())],
+                    )
+                    .is_ok_and(|rows| !rows.is_empty())
+            })
+            .cloned()
+            .collect();
         let removed =
             zn_db::db::collections::remove_items_from_collection(&*self.db, collection_key, keys);
         match removed {
             Ok(()) => {
+                self.record_removal_from_collection(collection_key, members);
                 self.clear_selection_after_delete(cx);
                 self.toast(
                     zn_i18n::tf(zn_i18n::MsgId::ToastRemovedFromCollection, &[("items", zn_i18n::Arg::Text(&items_text(keys.len())))]),
