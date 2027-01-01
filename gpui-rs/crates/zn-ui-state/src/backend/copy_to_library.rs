@@ -302,6 +302,7 @@ mod job {
     /// What the message says besides the number of copies.
     fn details(report: &CopyReport, options: CopyOptions) -> Vec<String> {
         let mut lines: Vec<String> = [
+            (MsgId::CopyPartsLeftOut, report.parts_left_out),
             (MsgId::CopyNotesLeftOut, report.notes_left_out),
             (MsgId::CopyAiNotesLeftOut, report.agent_files_left_out),
             (MsgId::CopyFilesNotAllowed, report.files_not_allowed),

@@ -4928,6 +4928,7 @@
     "copy_to.exists_desc": "Merge adds what is missing there. Where the two differ, you choose what to keep. Overwrite makes the copy like the original, and its other files and notes go to the Trash.",
     "copy_to.merge": "Merge",
     "copy_to.overwrite": "Overwrite",
+    "copy_to.parts_left_out": "A file or note is copied only together with its item. Left out: {count}",
     "copy_to.choose_title": "Choose what to keep",
     "copy_to.choose_desc": "These are not the same in the copy and in the original.",
     "copy_to.note": "Note",

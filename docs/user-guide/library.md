@@ -258,7 +258,7 @@ The **Duplicate Items** merge works inside one library; items are never merged a
 
 Drag items from the list onto a group or onto **My Library** in the sidebar. Zinc copies them there, and the originals stay where they are. To put them into a collection of the other library, right-click them, choose **Copy to…** and pick the collection.
 
-- **What is copied:** the item with its tags, files, links and annotations. Each copy has its own file, so a later change in one library does not appear in the other.
+- **What is copied:** the item with its tags, files, links and annotations. Each copy has its own file, so a later change in one library does not appear in the other. A file or note that belongs to an item is copied only together with the item.
 - **Notes** and [AI notes](mcp.md#ai-notes) are left out, because everyone in a group can read them. When an item has some, **Copy to…** has a box to include them. Pictures in notes are not copied.
 - **Copying an item again** makes no second copy. Zinc finds the one that is there, also when Zotero made it, puts it into the collection that you picked, and asks what to do with it:
   - **Merge** adds the files, links, notes, annotations and tags that the copy does not have, and fills in empty fields. Where a field, note or file differs, Zinc shows both sides, and you choose which one to keep. You can also keep both files or notes. An annotation with another comment or color stays as it is in the copy. **Show** opens one side in its library, and a bar at the bottom brings you back to your choices with **Back to Merge**.

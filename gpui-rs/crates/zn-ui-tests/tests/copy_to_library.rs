@@ -196,6 +196,19 @@ fn a_paper_dropped_on_a_library_is_copied(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_file_dropped_without_its_paper_is_explained(cx: &mut TestAppContext) {
+    let fixture = library("copy-only-a-file");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let (state, cx) = open(&fixture, cx);
+    let target = CopyTarget { library_id: GROUP, collection: None };
+    state.update(cx, |st, cx| st.copy_items_to_library(vec!["FILE0001".into()], target, CopyOptions::default(), cx));
+    redraw(cx);
+    let (title, details, kind) = last_toast(&state, cx);
+    assert_eq!((title.as_str(), kind), ("Nothing was copied", ToastKind::Info));
+    assert_eq!(details, "A file or note is copied only together with its item. Left out: 1");
+}
+
+#[gpui::test]
 fn copy_to_asks_for_the_place_and_for_the_notes(cx: &mut TestAppContext) {
     let fixture = library("copy-dialog");
     let _env = EnvIsolationGuard::enter(Some(&fixture));

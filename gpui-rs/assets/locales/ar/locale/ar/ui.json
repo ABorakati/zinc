@@ -5354,6 +5354,7 @@
     "copy_to.nothing": "لم يُنسخ أي شيء",
     "copy_to.failed": "تعذّر نسخ كل شيء إلى «{library}»",
     "copy_to.notes_left_out": "ملاحظات لم تُنسخ: {count}",
+    "copy_to.parts_left_out": "لا يُنسخ الملف أو الملاحظة إلا مع العنصر التابع له. لم يُنسخ: {count}",
     "copy_to.ai_notes_left_out": "ملاحظات الذكاء الاصطناعي التي لم تُنسخ: {count}",
     "copy_to.files_not_allowed": "ملفات لم تُنسخ لأن المجموعة لا تسمح بها: {count}",
     "copy_to.files_missing": "ملفات لم تُنسخ لأنها غير موجودة على هذا الكمبيوتر: {count}",

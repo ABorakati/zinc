@@ -351,6 +351,7 @@ define_messages! {
     CopyAllThere => { key: "copy_to.all_there", en: "Already in “{library}”", args: ["library"] },
     CopyNothing => { key: "copy_to.nothing", en: "Nothing was copied" },
     CopyFailed => { key: "copy_to.failed", en: "Could not copy everything to “{library}”", args: ["library"] },
+    CopyPartsLeftOut => { key: "copy_to.parts_left_out", en: "A file or note is copied only together with its item. Left out: {count}", args: ["count"] },
     CopyNotesLeftOut => { key: "copy_to.notes_left_out", en: "Notes left out: {count}", args: ["count"] },
     CopyAiNotesLeftOut => { key: "copy_to.ai_notes_left_out", en: "AI notes left out: {count}", args: ["count"] },
     CopyFilesNotAllowed => { key: "copy_to.files_not_allowed", en: "Files left out, because the group does not allow them: {count}", args: ["count"] },

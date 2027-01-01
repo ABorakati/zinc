@@ -333,6 +333,27 @@ fn a_failed_copy_leaves_nothing_behind_and_the_others_are_copied() {
 }
 
 #[test]
+fn a_file_or_note_is_copied_only_with_its_item() {
+    let rig = Rig::new();
+    let group = rig.group(98, true, true);
+    let paper = rig.paper();
+    let pdf = rig.file(Some(&paper), "a.pdf", "application/pdf", "imported_file");
+    let loose = rig.file(None, "b.pdf", "application/pdf", "imported_file");
+    let before = rig.count();
+    let copy = |keys: &[&String]| {
+        let keys: Vec<String> = keys.iter().map(|key| (*key).clone()).collect();
+        copy_items_with_fs(&rig.db, &NativeFs, &keys, &group, CopyOptions::default(), None, &rig.env).unwrap()
+    };
+
+    let report = copy(&[&pdf]);
+    assert_eq!(report, CopyReport { parts_left_out: 1, ..Default::default() });
+    assert_eq!(rig.count(), before);
+
+    let report = copy(&[&paper, &pdf, &loose]);
+    assert_eq!((report.copied, report.parts_left_out, report.problems.len()), (2, 0, 0));
+}
+
+#[test]
 fn refused_targets_change_nothing() {
     let rig = Rig::new();
     let paper = rig.paper();

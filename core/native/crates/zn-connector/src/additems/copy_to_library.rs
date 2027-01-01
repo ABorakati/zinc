@@ -61,6 +61,8 @@ pub struct CopyReport {
     pub files_not_allowed: usize,
     /// Files left out because they are not on this computer.
     pub files_missing: usize,
+    /// Files and notes that were chosen without the item they belong to.
+    pub parts_left_out: usize,
     /// Why items could not be copied, one message each. The others were copied.
     pub problems: Vec<String>,
 }
@@ -458,6 +460,15 @@ pub fn copy_items_with_fs(
     }
     let mut copier = Copier::new(db, fs, target.library_id, options, env)?;
     for key in keys {
+        let parent = db.query_rows(
+            "SELECT parent_key FROM items WHERE key = ? AND parent_key IS NOT NULL",
+            &[SqlValue::Text(key.clone())],
+        )?;
+        if let Some(parent) = parent.first().and_then(|row| row.get_str("parent_key")) {
+            // It comes along with its item, when that is chosen too.
+            copier.report.parts_left_out += usize::from(!keys.iter().any(|key| key == parent));
+            continue;
+        }
         if let Err(error) = copier.copy_into(key, target.collection.as_deref(), update) {
             copier.report.problems.push(match error {
                 CoreError::Http { message, .. } => message,

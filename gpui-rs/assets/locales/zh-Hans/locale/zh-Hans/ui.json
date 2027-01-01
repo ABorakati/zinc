@@ -4671,6 +4671,7 @@
     "copy_to.nothing": "未复制任何内容",
     "copy_to.failed": "无法将全部内容复制到“{library}”",
     "copy_to.notes_left_out": "未复制的笔记：{count}",
+    "copy_to.parts_left_out": "文件或笔记只能与其所属条目一起复制。未复制：{count}",
     "copy_to.ai_notes_left_out": "未复制的 AI 笔记：{count}",
     "copy_to.files_not_allowed": "因群组不允许而未复制的文件：{count}",
     "copy_to.files_missing": "因不在此计算机上而未复制的文件：{count}",
