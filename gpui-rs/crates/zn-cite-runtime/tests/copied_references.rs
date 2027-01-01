@@ -27,11 +27,14 @@ fn check(runtime: &CiteRuntime, engine: CiteRuntimeEngine, style: &str) -> Resul
     for item in items() {
         let run = |numbers| {
             let item = std::slice::from_ref(&item);
-            runtime.format_references(engine, style, item, CiteOutputFormat::Text, numbers).map(|made| made.bibliography)
+            let made = runtime.format_references(engine, style, item, CiteOutputFormat::Text, numbers)?;
+            // Another formatter takes over when the chosen one cannot read the style.
+            anyhow::ensure!(made.engine_used == engine, "made by {:?}", made.engine_used);
+            Ok(made.bibliography)
         };
         // Some styles have no reference list, or this formatter cannot read them.
         let Ok(with) = run(true) else { return Ok(false) };
-        let without = run(false).map_err(|err| format!("{err:#}"))?;
+        let without = run(false).map_err(|err: anyhow::Error| format!("{err:#}"))?;
         // Some styles have a mark such as "[Quar20]" instead of a number. It belongs to the reference and stays.
         if with == without && !letters(&with).starts_with(['1', '¹']) {
             continue;
@@ -47,12 +50,12 @@ fn check(runtime: &CiteRuntime, engine: CiteRuntimeEngine, style: &str) -> Resul
     Ok(numbered)
 }
 
-/// Checks the styles with both built-in formatters. Returns how many have numbers, and the names of those that went wrong.
+/// Checks the styles with all formatters. Returns how many have numbers, and the names of those that went wrong.
 fn check_all(styles: &[(String, String)]) -> (usize, Vec<&str>) {
     let runtime = CiteRuntime::new();
     let (mut numbered, mut wrong) = (0, Vec::new());
     for (name, style) in styles {
-        for engine in [CiteRuntimeEngine::CiteprocRs, CiteRuntimeEngine::Hayagriva] {
+        for engine in [CiteRuntimeEngine::CiteprocRs, CiteRuntimeEngine::Hayagriva, CiteRuntimeEngine::CiteprocJs] {
             match check(&runtime, engine, style) {
                 Ok(has_numbers) => numbered += usize::from(has_numbers),
                 Err(what) => {

@@ -478,6 +478,8 @@ fn format_copy_payload(
     numbers: bool,
     want_html: bool,
 ) -> Result<CopiedText, String> {
+    // A citation can consist of the number only.
+    let numbers = numbers || !bibliography;
     let run = |engine, output| {
         runtime
             .format_references(engine, style, items, output, numbers)
@@ -704,7 +706,7 @@ impl AppState {
                 bibliography,
                 numbers: false,
                 toast_title: if bibliography {
-                    "Copied bibliography"
+                    "Copied reference"
                 } else {
                     "Copied citation"
                 }
@@ -1342,6 +1344,24 @@ mod tests {
             (chosen_js.plain, chosen_js.html),
             (built_in.plain, built_in.html)
         );
+    }
+
+    #[test]
+    fn a_copied_citation_keeps_its_number_and_a_copied_reference_does_not() {
+        let runtime = CiteRuntime::new();
+        // The number of both comes from one macro.
+        let style = r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0">
+  <info><title>Test</title><id>http://example.org/test</id><updated>2020-01-01T00:00:00+00:00</updated></info>
+  <macro name="number"><text variable="citation-number"/></macro>
+  <citation><layout prefix="[" suffix="]"><text macro="number"/></layout></citation>
+  <bibliography><layout><text macro="number" suffix=". "/><text variable="title"/></layout></bibliography>
+</style>"#;
+        let copy = |bibliography| {
+            format_copy_payload(&runtime, CiteRuntimeEngine::CiteprocRs, style, &[item()], bibliography, false, true).unwrap()
+        };
+        let (citation, reference) = (copy(false), copy(true));
+        assert_eq!((citation.plain.as_str(), citation.html.contains('1')), ("[1]", true));
+        assert!(reference.plain.starts_with(|c: char| c.is_alphabetic()), "{}", reference.plain);
     }
 
     #[test]

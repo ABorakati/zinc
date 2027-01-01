@@ -1139,7 +1139,7 @@ pub fn card_count_chip_width(label: &str, is_notes: bool, compact: bool, scale: 
 pub struct CardActionFit {
     /// Keep text label on the primary button (`Open PDF` / `Find PDF`).
     pub primary_labeled: bool,
-    /// Keep text labels on secondary buttons (`Web`, `Cite`, `Quick Copy`).
+    /// Keep text labels on secondary buttons (`Web`, `Copy Reference`, `Quick Copy`).
     pub secondary_labeled: bool,
     /// How many items in the action row fit whole inside `available_width`.
     pub visible_count: usize,
