@@ -1488,7 +1488,7 @@ impl CardListSyncState {
     }
 }
 
-fn card_base_query_sig(st: &AppState) -> u64 {
+pub(crate) fn card_base_query_sig(st: &AppState) -> u64 {
     let mut hasher = DefaultHasher::new();
     match &st.view {
         LibraryView::MyLibrary => 0u8.hash(&mut hasher),

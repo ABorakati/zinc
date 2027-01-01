@@ -285,8 +285,11 @@ impl AppState {
         #[cfg(target_arch = "wasm32")]
         let (load_everything, first_limit) = (false, WASM_FIRST_PAGE_ITEMS);
         #[cfg(not(target_arch = "wasm32"))]
+        // Only the first list of a session comes in pages. A later one replaces what is on screen as a whole (12,000
+        // items take about 15 ms): with the first page alone, whoever is further down would lose the place.
         let (load_everything, first_limit) = if !self.background_reads_ok()
             || self.sorts_by_plugin_column()
+            || !self.items.is_empty()
         {
             (true, ITEM_PAGE_SIZE)
         } else {

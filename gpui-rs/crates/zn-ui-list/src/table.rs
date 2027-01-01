@@ -42,7 +42,7 @@ const HEADER_H: f32 = 32.0;
 /// Row height up to a 15 px text size; larger text gets taller rows.
 const ROW_H: f32 = 30.0;
 
-fn row_height(theme: &ThemeTokens) -> f32 {
+pub(crate) fn row_height(theme: &ThemeTokens) -> f32 {
     theme.fixed_height(ROW_H)
 }
 const CHECKBOX_COL_W: f32 = 32.0;

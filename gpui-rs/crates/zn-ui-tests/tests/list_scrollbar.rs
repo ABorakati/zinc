@@ -29,7 +29,11 @@ struct Rig<'a> {
 }
 
 fn rig<'a>(cx: &'a mut TestAppContext) -> Rig<'a> {
-    let fixture = seed_large_library(ITEMS).expect("seed temp library");
+    rig_of(ITEMS, cx)
+}
+
+fn rig_of<'a>(items: usize, cx: &'a mut TestAppContext) -> Rig<'a> {
+    let fixture = seed_large_library(items).expect("seed temp library");
     let env = EnvIsolationGuard::enter(Some(&fixture));
     let app_state =
         AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false).expect("open");
@@ -239,4 +243,270 @@ fn in_the_classic_view_dragging_the_thumb_to_the_bottom_reaches_the_last_row(cx:
     assert!(r.fraction() > 0.995, "thumb at the bottom, got {}", r.fraction());
     r.cx.simulate_mouse_up(point(grab.x, px(bottom)), MouseButton::Left, Modifiers::default());
     r.settle();
+}
+
+/// The keyboard deletes one card after the other, so the next one has to stay under the eyes.
+#[gpui::test]
+fn the_list_stays_where_it_is_when_a_card_is_deleted(cx: &mut TestAppContext) {
+    delete_cards_in_the_middle(&mut rig(cx));
+}
+
+#[gpui::test]
+fn the_list_stays_where_it_is_when_a_deleted_card_comes_back(cx: &mut TestAppContext) {
+    let mut r = rig_of(400, cx);
+    let (row, place, group) = delete_cards_in_the_middle(&mut r);
+    assert!(r.state.update(r.cx, |st, cx| st.undo(cx)));
+    r.wait_for_full_load();
+    r.settle();
+    assert_eq!((card(&mut r, row), r.top_group()), (Some(place), group));
+
+    // Another list starts at the top.
+    r.state.update(r.cx, |st, cx| st.set_view(zn_ui_state::LibraryView::Collection("LCOL0001".into()), cx));
+    r.wait_for_full_load();
+    r.settle();
+    r.state.update(r.cx, |st, cx| st.set_view(zn_ui_state::LibraryView::MyLibrary, cx));
+    r.wait_for_full_load();
+    r.settle();
+    assert_eq!(r.fraction(), 0.0);
+}
+
+fn card(r: &mut Rig, row: usize) -> Option<gpui::Bounds<gpui::Pixels>> {
+    r.cx.debug_bounds(Box::leak(format!("card-surface-{row}").into_boxed_str()))
+}
+
+/// Scrolls to the middle, deletes three cards there, and returns the row, its place and the group at the top.
+fn delete_cards_in_the_middle(r: &mut Rig) -> (usize, gpui::Bounds<gpui::Pixels>, Option<String>) {
+    let g = r.geometry();
+    let grab = g.thumb.center();
+    r.mouse_move(grab, false);
+    r.cx.simulate_mouse_down(grab, MouseButton::Left, Modifiers::default());
+    r.settle();
+    r.mouse_move(point(grab.x, g.track.center().y), true);
+    r.cx.simulate_mouse_up(point(grab.x, g.track.center().y), MouseButton::Left, Modifiers::default());
+    r.settle();
+
+    let row = (0..ITEMS + YEARS)
+        .find(|row| card(r, *row).is_some_and(|b| b.top() > px(300.)) && card(r, row + 1).is_some())
+        .expect("two cards on screen");
+    let (place, below) = (card(r, row).unwrap(), card(r, row + 1).unwrap());
+    let group = r.top_group();
+    assert!(r.fraction() > 0.3);
+    let selected = |r: &Rig| r.cx.read(|cx| r.state.read(cx).primary_selected.clone()).expect("selected");
+    r.cx.simulate_click(place.center(), Modifiers::default());
+    r.settle();
+    let mut gone = vec![selected(r)];
+
+    for _ in 0..3 {
+        r.cx.simulate_keystrokes("delete");
+        r.wait_for_full_load();
+        r.settle();
+        assert!(!gone.contains(&selected(r)), "the next one is selected");
+        assert_eq!(card(r, row), Some(place), "the next card takes the place of the deleted one");
+        assert_eq!(card(r, row + 1), Some(below));
+        assert_eq!(r.top_group(), group);
+        gone.push(selected(r));
+    }
+    (row, place, group)
+}
+
+/// Each action, with the keyboard or from a menu, leaves the paper at the top where it is, in both views.
+#[gpui::test]
+fn no_action_moves_the_list(cx: &mut TestAppContext) {
+    use zn_ui_state::{CardDensity, ChildOrder, MenuAction, SortDir, SortLevel, ViewMode};
+    type Act = Box<dyn Fn(&mut Rig, &str)>;
+    let keys = |k: &'static str| -> Act { Box::new(move |r, _| r.cx.simulate_keystrokes(k)) };
+    let menu = |f: fn(&str) -> MenuAction| -> Act {
+        Box::new(move |r, key| {
+            let action = f(key);
+            r.state.update(r.cx, |st, cx| st.run_menu_action(action, cx));
+        })
+    };
+    let act = |f: fn(&mut AppState, &str, &mut gpui::Context<AppState>)| -> Act {
+        Box::new(move |r, key| r.state.update(r.cx, |st, cx| f(st, key, cx)))
+    };
+    let actions: Vec<(&str, Act)> = vec![
+        ("space", keys("space")),
+        ("m", keys("m")),
+        ("1 (colour tag)", keys("1")),
+        ("1 again", keys("1")),
+        ("right (open)", keys("right")),
+        ("left (close)", keys("left")),
+        ("ctrl-a", keys("ctrl-a")),
+        ("escape", keys("escape")),
+        ("escape again", keys("escape")),
+        ("plus (open all)", keys("+")),
+        ("minus (close all)", keys("-")),
+        ("ctrl-shift-a", keys("ctrl-shift-a")),
+        ("ctrl-shift-c", keys("ctrl-shift-c")),
+        ("menu key", keys("shift-f10")),
+        ("escape menu", act(|st, _, cx| { st.open_menu = None; cx.notify(); })),
+        ("star", menu(|k| MenuAction::ToggleStar(k.into()))),
+        ("unstar", menu(|k| MenuAction::ToggleStar(k.into()))),
+        ("delete", keys("delete")),
+        ("undo delete", act(|st, _, cx| { st.undo(cx); })),
+        ("redo delete", act(|st, _, cx| { st.redo(cx); })),
+        ("undo delete 2", act(|st, _, cx| { st.undo(cx); })),
+        ("add note", act(|st, k, cx| st.create_child_note(k, cx))),
+        ("add tag", act(|st, k, cx| st.add_tag_to_item(k, "fresh", cx))),
+        ("undo tag", act(|st, _, cx| { st.undo(cx); })),
+        ("edit title", act(|st, k, cx| { st.patch_item_field(k, "title", "AAA other".into(), cx); })),
+        ("edit year", act(|st, k, cx| { st.patch_item_field(k, "date", "2001".into(), cx); })),
+        ("add to collection", act(|st, k, cx| { st.add_item_to_collection(k, "LCOL0006", cx); })),
+        ("tag colour", act(|st, _, cx| st.set_tag_color("Review", Some("#ff0000"), cx))),
+        ("reload", act(|st, _, cx| st.reload_all_async(cx))),
+        ("new paper from sync", act(|st, _, cx| {
+            st.db().execute("INSERT INTO items(key,item_type,title,year,data,date_added,date_modified) SELECT 'SYNCNEW1',item_type,'AAAA',2100,data,date_added,date_modified FROM items LIMIT 1", &[]).unwrap();
+            st.reload_all_async(cx);
+        })),
+        ("paper gone by sync", act(|st, _, cx| {
+            st.db().execute("DELETE FROM items WHERE key='SYNCNEW1'", &[]).unwrap();
+            st.reload_all_async(cx);
+        })),
+        ("checkboxes off", menu(|_| MenuAction::ToggleListCheckboxes)),
+        ("checkboxes on", menu(|_| MenuAction::ToggleListCheckboxes)),
+        ("child order", menu(|_| MenuAction::SetChildOrder(ChildOrder::ByTitle))),
+        ("compact", menu(|_| MenuAction::SetCardDensity(CardDensity::Compact))),
+        ("comfortable", menu(|_| MenuAction::SetCardDensity(CardDensity::Comfortable))),
+        ("card field", menu(|_| MenuAction::ToggleCardField("volume".into()))),
+        ("card field off", menu(|_| MenuAction::ToggleCardField("volume".into()))),
+        ("item pane off", menu(|_| MenuAction::ToggleRightPane)),
+        ("sidebar off", menu(|_| MenuAction::ToggleLeftSidebar)),
+        ("other view and back", act(|st, _, cx| {
+            let (now, other) = if st.view_mode == ViewMode::Cards { (ViewMode::Cards, ViewMode::Table) } else { (ViewMode::Table, ViewMode::Cards) };
+            st.set_view_mode(other, cx);
+            st.set_view_mode(now, cx);
+        })),
+    ];
+    // More than the first page, as in most libraries.
+    let mut r = app_rig(700, cx);
+    let mut moved = Vec::new();
+    for mode in [ViewMode::Cards, ViewMode::Table] {
+        r.state.update(r.cx, |st, cx| {
+            st.set_view_mode(mode, cx);
+            st.set_sort_levels(vec![SortLevel { key: "year".into(), dir: SortDir::Desc }], cx);
+            st.set_group_by(GroupBy::Year, cx);
+        });
+        calm(&mut r);
+        for (name, run) in &actions {
+            let key = select_in_the_middle(&mut r);
+            let before = first_paper(&r);
+            assert!(before.is_some());
+            run(&mut r, &key);
+            r.settle();
+            let at_once = first_paper(&r);
+            calm(&mut r);
+            if at_once != before || first_paper(&r) != before {
+                moved.push(format!("{mode:?}, {name}: {before:?}, then {at_once:?}, then {:?}", first_paper(&r)));
+            }
+        }
+    }
+    assert!(moved.is_empty(), "{moved:#?}");
+}
+
+/// New results start with the best one. After the search, and in another order, the selected paper is in sight.
+#[gpui::test]
+fn the_selected_paper_stays_in_sight_after_a_search_and_in_another_order(cx: &mut TestAppContext) {
+    use zn_ui_state::{SortDir, SortLevel, ViewMode};
+    let mut r = app_rig(700, cx);
+    for mode in [ViewMode::Cards, ViewMode::Table] {
+        r.state.update(r.cx, |st, cx| {
+            st.set_view_mode(mode, cx);
+            st.set_sort_levels(vec![SortLevel { key: "year".into(), dir: SortDir::Desc }], cx);
+            st.set_group_by(GroupBy::Year, cx);
+        });
+        calm(&mut r);
+        select_in_the_middle(&mut r);
+        r.state.update(r.cx, |st, cx| st.set_filter_query("calibration".into(), cx));
+        calm(&mut r);
+        let (found, last) = r.cx.read(|cx| {
+            let st = r.state.read(cx);
+            (st.items.len(), st.items.last().unwrap().key.clone())
+        });
+        assert!((10..600).contains(&found), "{found}");
+        let first = r.cx.read(|cx| r.state.read(cx).items[0].key.clone());
+        assert_eq!(first_paper(&r), Some((first, 0.)), "{mode:?}: the results start at the top");
+
+        r.state.update(r.cx, |st, cx| st.select_item(last.clone(), found - 1, false, false, cx));
+        r.state.update(r.cx, |st, cx| st.set_filter_query(String::new(), cx));
+        calm(&mut r);
+        assert!(in_sight(&r, &last), "{mode:?}: after the search");
+        r.state.update(r.cx, |st, cx| st.set_group_by(GroupBy::None, cx));
+        calm(&mut r);
+        assert!(in_sight(&r, &last), "{mode:?}: without groups");
+        r.state.update(r.cx, |st, cx| st.set_sort_levels(vec![SortLevel { key: "title".into(), dir: SortDir::Asc }], cx));
+        calm(&mut r);
+        assert!(in_sight(&r, &last), "{mode:?}: sorted by title");
+    }
+}
+
+/// The list as the app opens it: with the first page at once and the rest in the background.
+fn app_rig<'a>(items: usize, cx: &'a mut TestAppContext) -> Rig<'a> {
+    let fixture = seed_large_library(items).expect("seed temp library");
+    let env = EnvIsolationGuard::enter(Some(&fixture));
+    let app_state = AppState::open_fast(Some(fixture.db_path_str().unwrap().to_owned()), false).expect("open");
+    cx.executor().allow_parking();
+    cx.update(|cx| cx.set_global(app_state.build_theme_tokens()));
+    let state = cx.update(|cx| cx.new(|_| app_state));
+    let st = state.clone();
+    let (view, vcx) = cx.add_window_view(move |_, cx| ItemsPaneView::new(st, cx));
+    let mut r = Rig { cx: vcx, view, state, _fixture: fixture, _env: env };
+    r.wait_for_full_load();
+    r
+}
+
+/// Selects the paper in the middle and scrolls a little, so that the list is between two rows.
+fn select_in_the_middle(r: &mut Rig) -> String {
+    let key = r.cx.read(|cx| {
+        let st = r.state.read(cx);
+        st.items[st.items.len() / 2].key.clone()
+    });
+    r.state.update(r.cx, |st, cx| {
+        st.reveal_item(&key, cx);
+    });
+    calm(r);
+    r.cx.simulate_event(gpui::ScrollWheelEvent {
+        position: point(px(300.), px(400.)),
+        delta: ScrollDelta::Pixels(point(px(0.), px(250.))),
+        ..Default::default()
+    });
+    calm(r);
+    let list = r.cx.read(|cx| gpui::Focusable::focus_handle(r.view.read(cx), cx));
+    r.cx.update(|window, cx| list.focus(window, cx));
+    key
+}
+
+fn first_paper(r: &Rig) -> Option<(String, f32)> {
+    r.cx.read(|cx| r.view.read(cx).first_paper_shown(cx))
+}
+
+fn in_sight(r: &Rig, key: &str) -> bool {
+    let first = first_paper(r).expect("a paper").0;
+    r.cx.read(|cx| {
+        let items = &r.state.read(cx).items;
+        let at = |key: &str| items.iter().position(|item| item.key == key).expect("listed");
+        (at(&first)..at(&first) + 34).contains(&at(key))
+    })
+}
+
+fn calm(r: &mut Rig) {
+    for _ in 0..3 {
+        r.state.update(r.cx, |st, cx| st.poll_service_events(cx));
+        r.settle();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    r.wait_for_full_load_quietly();
+    r.settle();
+}
+
+impl Rig<'_> {
+    fn wait_for_full_load_quietly(&mut self) {
+        for _ in 0..200 {
+            self.state.update(self.cx, |st, cx| st.poll_service_events(cx));
+            self.cx.run_until_parked();
+            if self.cx.read(|cx| { let st = self.state.read(cx); !st.search_pending && st.items.len() as i64 == st.total_items }) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 }

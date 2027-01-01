@@ -9,6 +9,7 @@ mod groups;
 mod customise;
 mod menus;
 mod new_tab;
+mod place;
 mod scrollbar;
 mod table;
 mod trash_keys;
@@ -440,6 +441,8 @@ pub struct ItemsPaneView {
     pub(crate) focus_handle: FocusHandle,
     pub(crate) card_list_state: ListState,
     pub(crate) card_list_count: usize,
+    /// Where the two views are scrolled to, by [`ViewMode`].
+    places: [place::Place; 2],
     pub(crate) card_rows: Vec<CardListRow>,
     pub(crate) card_rows_key: Option<RowCacheKey>,
     pub(crate) card_pane_width: std::rc::Rc<std::cell::Cell<f32>>,
@@ -638,6 +641,7 @@ impl ItemsPaneView {
             focus_handle,
             card_list_state,
             card_list_count: 0,
+            places: Default::default(),
             card_rows: Vec::new(),
             card_rows_key: None,
             card_pane_width: std::rc::Rc::new(std::cell::Cell::new(0.0)),
@@ -1963,6 +1967,9 @@ impl ItemsPaneView {
         };
         if self.card_thumbs.has_pending_dropped_images() {
             window.request_animation_frame();
+        }
+        if !in_special_results {
+            self.keep_place(view_mode, cx);
         }
         self.apply_pending_reveal_scroll(in_special_results, view_mode, window, cx);
 
