@@ -1548,6 +1548,7 @@ fn pick_field(
     cx.notify();
 }
 
+/// Choose an operator for a row. The value stays: the user may only have picked the wrong operator first.
 fn pick_operator(
     this: &mut OverlayHostView,
     row_id: u64,
@@ -1568,10 +1569,7 @@ fn pick_operator(
         .unwrap_or(fallback_ph);
     if let Some(row) = this.advanced_search.root_group.find_row_mut(row_id) {
         row.operator = operator.as_str().to_owned();
-        row.input.update(cx, |input, cx| {
-            input.set_placeholder(hint.to_string(), cx);
-            input.set_text("", cx);
-        });
+        row.input.update(cx, |input, cx| input.set_placeholder(hint.to_string(), cx));
     }
     this.advanced_search.expanded_picker = None;
     this.advanced_search.refresh_preview(&this.state, cx);
@@ -3429,6 +3427,46 @@ pub fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{TestAppContext, point, size};
+
+    /// Opens Advanced Search with one condition on the title.
+    fn with_one_condition(
+        cx: &mut TestAppContext,
+        test: impl FnOnce(&mut OverlayHostView, u64, Entity<ZnTextInput>, &mut Context<OverlayHostView>),
+    ) {
+        cx.update(|cx| cx.set_global(ThemeTokens::default()));
+        let state = cx.new(|_| AppState::open(None, true).expect("demo library"));
+        let (overlay, vcx) = cx.add_window_view(|_, cx| OverlayHostView::new(state.clone(), cx));
+        state.update(vcx, |st, cx| {
+            st.open_dialog = Some(zn_ui_state::ActiveDialog::SavedSearchBuilder);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        let view = overlay.clone();
+        vcx.draw(point(px(0.), px(0.)), size(px(1200.), px(860.)), move |_, _| view.into_element());
+        overlay.update(vcx, |this, cx| {
+            let row = this.advanced_search.root_group.first_row().expect("the first condition");
+            let (id, input) = (row.id, row.input.clone());
+            test(this, id, input, cx);
+        });
+    }
+
+    #[gpui::test]
+    fn another_operator_keeps_the_value(cx: &mut TestAppContext) {
+        with_one_condition(cx, |this, id, input, cx| {
+            input.update(cx, |input, cx| input.set_text("quiet rooms", cx));
+            for (operator, searched) in [
+                (saved_search_full::Operator::Is, "quiet rooms"),
+                (saved_search_full::Operator::IsNot, "quiet rooms"),
+                (saved_search_full::Operator::IsEmpty, ""),
+                (saved_search_full::Operator::Contains, "quiet rooms"),
+            ] {
+                pick_operator(this, id, operator, cx);
+                let expected = leaf("title", operator.as_str(), searched);
+                assert_eq!(this.advanced_search.draft_tree(cx).children, [expected]);
+            }
+        });
+    }
 
     fn leaf(field: &str, operator: &str, value: &str) -> DraftNode {
         DraftNode::Leaf(DraftCondition {
