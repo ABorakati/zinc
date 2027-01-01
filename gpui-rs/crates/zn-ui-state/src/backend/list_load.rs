@@ -74,6 +74,8 @@ pub(super) struct ListLoadState {
     pub(super) shown: Option<ShownList>,
     /// What has changed in the library since the rows in memory were read.
     changed: ChangedItems,
+    /// Rows that a search took out of the list, so that they need not be read again without it.
+    hidden_rows: Vec<ItemSummary>,
     /// When `true`, the next finished list query selects the first returned row (view/library switch).
     pub(super) select_first_after_query: bool,
     #[cfg(target_arch = "wasm32")]
@@ -210,16 +212,23 @@ pub(super) struct ListLoadOutcome {
 }
 
 /// Run one [`ListLoadRequest`] against `db`. Pure with respect to `AppState`.
-/// The items in the order of `keys`: from `read`, or else from `known`.
-pub(super) fn in_order(keys: &[String], known: Vec<ItemSummary>, read: Vec<ItemSummary>) -> Vec<ItemSummary> {
+/// The items in the order of `keys`: from `read`, or else from `known`. Then the known ones that are not in `keys`.
+pub(super) fn in_order(
+    keys: &[String],
+    known: impl IntoIterator<Item = ItemSummary>,
+    read: Vec<ItemSummary>,
+) -> (Vec<ItemSummary>, Vec<ItemSummary>) {
+    let mut others = Vec::new();
     let places: HashMap<&str, usize> = keys.iter().enumerate().map(|(at, key)| (key.as_str(), at)).collect();
     let mut items: Vec<Option<ItemSummary>> = keys.iter().map(|_| None).collect();
     for item in known.into_iter().chain(read) {
         if let Some(&at) = places.get(item.key.as_str()) {
             items[at] = Some(item);
+        } else {
+            others.push(item);
         }
     }
-    items.into_iter().flatten().collect()
+    (items.into_iter().flatten().collect(), others)
 }
 
 pub(super) fn execute_list_load(db: &dyn SqlBackend, request: ListLoadRequest) -> ListLoadOutcome {
@@ -684,7 +693,10 @@ impl AppState {
     }
 
     fn rows_were_read(&mut self) {
-        self.list_load.changed = ChangedItems::None;
+        // The hidden rows may still be as they were before.
+        if self.list_load.hidden_rows.is_empty() {
+            self.list_load.changed = ChangedItems::None;
+        }
         self.list_load.shown = Some(ShownList {
             library: self.library_id,
             view: self.view.clone(),
@@ -695,7 +707,12 @@ impl AppState {
 
     fn show_ranked_rows(&mut self, rows: Vec<ItemSummary>) {
         self.total_items = rows.len() as i64;
-        self.items = rows;
+        let before = std::mem::replace(&mut self.items, rows);
+        if !self.known_rows_are_of_use() {
+            self.list_load.hidden_rows = Vec::new();
+        } else if self.list_load.hidden_rows.is_empty() {
+            self.list_load.hidden_rows = before;
+        }
         self.groups.clear();
         self.rows_were_read();
     }
@@ -712,17 +729,24 @@ impl AppState {
         self.bump_items_revision();
     }
 
+    /// Are the rows in memory from this library, with the fields that the list shows, and is it known what changed?
+    fn known_rows_are_of_use(&self) -> bool {
+        !matches!(self.list_load.changed, ChangedItems::Any)
+            && self.list_load.shown.as_ref().is_some_and(|shown| {
+                shown.library == self.library_id && shown.fields.iter().copied().eq(self.chosen_fields())
+            })
+    }
+
     /// The rows in memory, unless some are still missing or any of them may have changed.
     fn known_rows(&self) -> Option<KnownRows> {
-        let shown = self.list_load.shown.as_ref()?;
         let changed = match &self.list_load.changed {
             ChangedItems::None => Vec::new(),
             ChangedItems::These(keys) => keys.iter().cloned().collect(),
             ChangedItems::Any => return None,
         };
         let complete = !self.library_still_loading() && self.items.len() as i64 == self.total_items;
-        (complete && shown.library == self.library_id && shown.fields.iter().copied().eq(self.chosen_fields())).then(|| KnownRows {
-            keys: self.items.iter().map(|item| item.key.clone()).collect(),
+        (complete && self.known_rows_are_of_use()).then(|| KnownRows {
+            keys: self.items.iter().chain(&self.list_load.hidden_rows).map(|item| item.key.clone()).collect(),
             changed,
         })
     }
@@ -803,9 +827,16 @@ impl AppState {
                     Some(filter_query::LoadedRows::First(items, total)) => {
                         self.total_items = total;
                         self.items = items;
+                        self.list_load.hidden_rows = Vec::new();
                     }
                     Some(filter_query::LoadedRows::Order { keys, read }) => {
-                        self.items = in_order(&keys, std::mem::take(&mut self.items), read);
+                        let hidden = std::mem::take(&mut self.list_load.hidden_rows);
+                        let known = hidden.into_iter().chain(std::mem::take(&mut self.items));
+                        let (items, others) = in_order(&keys, known, read);
+                        if !self.filter_query.trim().is_empty() {
+                            self.list_load.hidden_rows = others;
+                        }
+                        self.items = items;
                         self.total_items = self.items.len() as i64;
                     }
                     None => {}

@@ -79,7 +79,7 @@ impl SearchScope {
         let keys: Vec<&str> = hits.iter().map(&key).collect();
         let read = list_items_with_keys(db, &keys, &self.rows).unwrap_or_default();
         let keys: Vec<String> = keys.into_iter().map(str::to_owned).collect();
-        let rows = list_load::in_order(&keys, Vec::new(), read);
+        let (rows, _) = list_load::in_order(&keys, [], read);
         let listed: HashSet<&str> = rows.iter().map(|item| item.key.as_str()).collect();
         hits.retain(|hit| listed.contains(key(hit)));
         rows
