@@ -42,6 +42,7 @@ impl Renderer<'_> {
         opacity: f32,
         mask: Option<SoftMask<'_>>,
         blend_mode: BlendMode,
+        isolated: bool,
     ) {
         let settings = *self.ctx.render_settings();
         let global = self.global;
@@ -54,6 +55,14 @@ impl Renderer<'_> {
         let blend = convert_blend_mode(blend_mode, self.theme);
         if self.highlight_depth != 0 || blend.mix == Mix::Screen {
             self.highlight_depth += 1;
+        }
+        // A layer starts empty, so a highlight that multiplies its colour with the page would cover the text.
+        // A group that changes nothing as a whole is drawn straight on the page.
+        let layer =
+            isolated || opacity < 1.0 || mask.is_some() || blend != convert_blend_mode(BlendMode::Normal, self.theme);
+        self.group_layers.push(layer);
+        if !layer {
+            return;
         }
         self.ctx.push_layer(
             None,
@@ -74,7 +83,9 @@ impl Renderer<'_> {
 
     pub(super) fn pop_transparency_group(&mut self) {
         self.highlight_depth = self.highlight_depth.saturating_sub(1);
-        self.ctx.pop_layer();
+        if self.group_layers.pop().unwrap_or(false) {
+            self.ctx.pop_layer();
+        }
     }
 }
 

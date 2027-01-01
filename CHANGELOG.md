@@ -15,6 +15,10 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **A small panel to customise both views (#130, suggested by @alberti42):** the **Customise** icon now opens the same kind of panel in the List and the Classic view. It lies beside the list and stays open, so you can try several options and see each change at once. Click outside or press Esc to close it.
 - **More fields in both views:** under **More fields** you can now show volume, issue, pages, series, place, ISBN, call number and more, as columns in the Classic view and in a line of their own on the cards of the List view. Fields that plugins add, such as a rating, can now be shown in the List view too. You can sort by every field that you have chosen, and volumes, issues and pages are sorted as numbers.
 
+### Fixed
+
+- **Text under highlights stays readable (#134, reported by @tuoyuangui):** highlights that some other programs save in a PDF covered the text with solid yellow. Now the text shows through, as in other PDF readers.
+
 ## [0.10.1] - 2027-01-01
 
 ### Added

@@ -190,6 +190,8 @@ pub(crate) struct Renderer<'a> {
     page_extent: (f64, f64),
     // Depth from the outermost highlight group, including any nested normal groups.
     highlight_depth: usize,
+    /// For each open transparency group, whether it is drawn in a layer of its own.
+    group_layers: Vec<bool>,
     in_glyph_run: bool,
     global: &'a GlobalState,
     pub(crate) ctx: &'a mut dyn Canvas,
@@ -206,6 +208,7 @@ impl<'r> Renderer<'r> {
             page_area: f64::INFINITY,
             page_extent: (f64::INFINITY, f64::INFINITY),
             highlight_depth: 0,
+            group_layers: Vec::new(),
             in_glyph_run: false,
             ctx,
             inside_pattern: false,
@@ -272,10 +275,10 @@ impl<'a, 'r> Device<'a> for Renderer<'r> {
         opacity: f32,
         mask: Option<SoftMask<'a>>,
         blend_mode: BlendMode,
-        _isolated: bool,
+        isolated: bool,
         _knockout: bool,
     ) {
-        Self::push_transparency_group(self, opacity, mask, blend_mode);
+        Self::push_transparency_group(self, opacity, mask, blend_mode, isolated);
     }
 
     fn pop_clip(&mut self) {
@@ -593,6 +596,43 @@ mod tests {
     use super::*;
     use hayro::hayro_syntax::Pdf;
 
+    /// A black square, and a yellow highlight over it whose appearance is a transparency group, as Acrobat writes it.
+    fn build_highlight_pdf(group: &str) -> Vec<u8> {
+        let stream = |dict: &str, data: &str| format!("<< {dict} /Length {} >>\nstream\n{data}\nendstream", data.len()).into_bytes();
+        build_pdf(vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> /Contents 4 0 R /Annots [5 0 R] >>".to_vec(),
+            stream("", "0 0 0 rg 20 80 40 40 re f"),
+            b"<< /Type /Annot /Subtype /Highlight /F 4 /Rect [10 70 110 130] /C [1 1 0] /QuadPoints [10 130 110 130 10 70 110 70] /BM /Multiply /AP << /N 6 0 R >> >>".to_vec(),
+            stream(
+                &format!("/Type /XObject /Subtype /Form /BBox [10 70 110 130] /Matrix [1 0 0 1 -10 -70] /Group << /S /Transparency {group} >> /Resources << /ExtGState << /R0 << /Type /ExtGState /BM /Multiply >> >> >>"),
+                "q 1 1 0 rg /R0 gs 10 70 100 60 re f Q",
+            ),
+        ])
+    }
+
+    #[test]
+    fn text_stays_readable_under_a_highlight_in_a_transparency_group() {
+        let (w, h) = (200u16, 200u16);
+        let (interp, render, theme) = (InterpreterSettings::default(), RenderSettings::default(), RenderTheme::Normal);
+        for (group, under) in [("", [0, 0, 0, 255]), ("/I false", [0, 0, 0, 255]), ("/I true", [0, 255, 255, 255])] {
+            let pdf = Pdf::new(Arc::new(build_highlight_pdf(group))).expect("valid synthetic PDF");
+            let page = &pdf.pages()[0];
+            let cache = RenderCache::new();
+            let transform = page.initial_transform(true).to_kurbo();
+            let direct = render_page_into_bgra(page, &cache, &interp, &render, w, h, transform, theme);
+            let list = record_page_display_list(page, &cache, &interp, &render, w, h, transform, theme);
+            let (tile, _) = list.render_tile_bgra(1.0, 1.0, 0, 0, w, h, theme);
+            for (way, pixels) in [("direct", &direct), ("tile", &tile)] {
+                let at = |x: usize, y: usize| &pixels[(y * 200 + x) * 4..][..4];
+                assert_eq!(at(40, 100), under, "{way}, {group}: the square under the highlight");
+                assert_eq!(at(90, 100), [0, 255, 255, 255], "{way}, {group}: the paper is yellow");
+                assert_eq!(at(150, 100), [255; 4], "{way}, {group}: the paper beside it");
+            }
+        }
+    }
+
     fn build_minimal_pdf_with_text_and_photo() -> Vec<u8> {
         let (img_w, img_h) = (16usize, 16usize);
         let mut raw_rgb = Vec::with_capacity(img_w * img_h * 3);
@@ -628,7 +668,10 @@ mod tests {
             img_obj,
             content_obj,
         ];
+        build_pdf(objects)
+    }
 
+    fn build_pdf(objects: Vec<Vec<u8>>) -> Vec<u8> {
         let mut pdf = b"%PDF-1.4\n".to_vec();
         let mut offsets = Vec::with_capacity(objects.len() + 1);
         offsets.push(0usize);
