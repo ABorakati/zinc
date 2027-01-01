@@ -27,7 +27,7 @@ use zn_ui_list::{ItemsPaneView, NewTabView};
 use zn_ui_reader::ReaderView;
 use zn_ui_settings::SettingsView;
 use zn_ui_state::{
-    ActiveDialog, ActiveTab, AppState, DragItemsPayload, DragSectionPayload, GlobalKey,
+    ActiveDialog, ActiveTab, AppState, DragSectionPayload, GlobalKey,
     ItemSection, MenuAction, SectionDestination, ShortcutRegistry, SplitTabOrientation,
     SplitTabPane, StandaloneBibStatus, SyncState, TabSplitState, ToastKind,
 };
@@ -392,6 +392,10 @@ fn tab_icon_and_title(tab: &ActiveTab, st: &AppState) -> (&'static str, SharedSt
         }
         ActiveTab::NewTab(_) => ("sparkles", zn_ui_theme::tr(zn_i18n::MsgId::TabNewTab)),
         ActiveTab::Settings => ("settings", zn_ui_theme::tr(zn_i18n::MsgId::SettingsTitle)),
+        ActiveTab::Chat(id) => match st.chats.get(*id) {
+            Some(chat) => (chat.icon(), chat.label()),
+            None => ("message-square-sparkle", zn_ui_theme::tr(zn_i18n::MsgId::ChatTitle)),
+        },
     }
 }
 
@@ -600,16 +604,17 @@ pub struct ZincApp {
     /// Optional desktop resizable AI Chat sidebar host slot (shared across Library and Reader).
     #[cfg(not(target_arch = "wasm32"))]
     chat_sidebar: chat_sidebar::ChatSidebarHost,
-    /// Desktop-only AI Research Chat controller (lazy: starts nothing while disabled).
+    /// The conversations. They start nothing while AI Chat is off.
     #[cfg(not(target_arch = "wasm32"))]
-    chat_controller: Option<crate::chat_controller::ChatController>,
+    chats: Vec<chat_sidebar::Chat>,
+    /// The chat that plugins ask.
     #[cfg(not(target_arch = "wasm32"))]
-    chat_sidebar_view: Option<Entity<zn_chat_ui::ChatSidebarView>>,
+    research_chat: Option<u64>,
+    #[cfg(not(target_arch = "wasm32"))]
+    last_focused_chat: Option<u64>,
     /// Reads AI Chat's answers aloud. Made when first asked.
     #[cfg(not(target_arch = "wasm32"))]
     answer_reader: Option<Entity<crate::answer_reader::AnswerReader>>,
-    #[cfg(not(target_arch = "wasm32"))]
-    chat_prompts_shown: crate::chat_context::OfferedPrompts,
     #[cfg(not(target_arch = "wasm32"))]
     queued_chat_quotes: Vec<zn_ui_state::ChatQuote>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -634,8 +639,6 @@ pub struct ZincApp {
     chat_db_task: Option<Task<()>>,
     #[cfg(not(target_arch = "wasm32"))]
     ely_initialized: bool,
-    #[cfg(not(target_arch = "wasm32"))]
-    chat_snapshot_dirty: bool,
     /// The open paper's "authors year", by item key.
     #[cfg(not(target_arch = "wasm32"))]
     chat_byline: Option<(String, Option<String>)>,
@@ -1526,26 +1529,17 @@ impl ZincApp {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     let enabled = state.read(cx).ai_chat.enabled;
-                    let needs_sync = this
-                        .chat_controller
-                        .as_ref()
-                        .is_some_and(|c| c.is_enabled() != enabled)
-                        || (enabled && this.chat_controller.is_none());
-                    if needs_sync {
-                        if let Some(ctrl) = this.chat_controller.as_mut() {
-                            ctrl.set_enabled(enabled);
-                        } else if enabled {
-                            this.ensure_chat_controller(cx);
-                        }
-                        if enabled {
-                            this.ensure_chat_db_task(cx);
-                            this.ensure_chat_pump(cx);
-                        } else {
-                            this.chat_db_task = None;
-                        }
-                        this.chat_snapshot_dirty = true;
+                    if enabled && this.chats.is_empty() {
+                        this.ensure_chat_runtime(cx);
+                        this.add_chat(false, cx);
+                        this.ensure_chat_db_task(cx);
+                    } else if !enabled && !this.chats.is_empty() {
+                        this.chats.clear();
+                        state.update(cx, |st, cx| st.close_all_chats(cx));
+                        this.chat_db_task = None;
                         cx.notify();
                     }
+                    this.follow_chat_places(cx);
                     // Off means gone: also the sidebar, and what it was reading aloud.
                     if !enabled {
                         this.stop_answer_reading(cx);
@@ -1556,8 +1550,8 @@ impl ZincApp {
                         this.queued_chat_quotes.clear();
                         cx.notify();
                     }
-                    if let Some(view) = this.chat_sidebar_view.clone() {
-                        let elastic = state.read(cx).elastic_scrolling;
+                    let elastic = state.read(cx).elastic_scrolling;
+                    for view in this.chats.iter().filter_map(|chat| chat.view.clone()) {
                         view.update(cx, |v, cx| v.set_elastic_scrolling(elastic, cx));
                     }
                     this.sync_chat_prompts(cx);
@@ -1576,7 +1570,7 @@ impl ZincApp {
                         if let Ok(mut g) = this.chat_semantic_snap.lock() {
                             *g = sem_snap;
                         }
-                        if let Some(ctrl) = this.chat_controller.as_ref() {
+                        for ctrl in this.chats.iter().map(|chat| &chat.ctrl) {
                             let st = state.read(cx);
                             ctrl.set_attachments_base_dir(st.attachments_base_dir.as_deref());
                             ctrl.set_plugin_host(st.plugin_host());
@@ -1584,19 +1578,19 @@ impl ZincApp {
                         }
                         let items = state.update(cx, |st, _| st.take_pending_chat_items());
                         if !items.is_empty() {
-                            this.attach_to_chat(&items, cx);
+                            this.attach_to_chat(&items, None, cx);
                         }
                         let incoming = state.update(cx, |st, _| st.take_pending_chat_quotes());
                         if !incoming.is_empty() {
                             this.queued_chat_quotes.extend(incoming);
-                            this.set_chat_sidebar_open(true, cx);
-                            this.chat_snapshot_dirty = true;
+                            if this.front_chat(cx).is_none() {
+                                this.set_chat_sidebar_open(true, cx);
+                            }
+                            this.redraw_chats();
                             cx.notify();
                         }
                     }
-                    if this.chat_sidebar.open {
-                        this.sync_chat_context(cx);
-                    }
+                    this.sync_chat_context(cx);
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 if state.update(cx, |st, _| st.take_pending_open_bib_picker()) {
@@ -1762,11 +1756,11 @@ impl ZincApp {
             #[cfg(not(target_arch = "wasm32"))]
             chat_sidebar: chat_sidebar::ChatSidebarHost::default(),
             #[cfg(not(target_arch = "wasm32"))]
-            chat_controller: None,
+            chats: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
-            chat_sidebar_view: None,
+            research_chat: None,
             #[cfg(not(target_arch = "wasm32"))]
-            chat_prompts_shown: Default::default(),
+            last_focused_chat: None,
             #[cfg(not(target_arch = "wasm32"))]
             answer_reader: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1783,8 +1777,6 @@ impl ZincApp {
             chat_db_task: None,
             #[cfg(not(target_arch = "wasm32"))]
             ely_initialized: false,
-            #[cfg(not(target_arch = "wasm32"))]
-            chat_snapshot_dirty: false,
             #[cfg(not(target_arch = "wasm32"))]
             chat_byline: None,
             chat_paper_library: None,
@@ -1815,7 +1807,7 @@ impl ZincApp {
                     .update(cx, |st, _| st.flush_standalone_bib_on_quit());
                 this.close_edge_cite_windows(cx);
                 this.close_integration_dialog_window(cx);
-                this.shutdown_chat_controller();
+                this.shutdown_chats();
                 this.stop_global_hotkey();
                 this.stop_tray();
             });
@@ -2189,11 +2181,10 @@ impl ZincApp {
     fn chat_has_keys(&self, window: &Window, cx: &App) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.chat_sidebar.open
-                && self
-                    .chat_sidebar_view
-                    .as_ref()
-                    .is_some_and(|view| view.read(cx).pane_focus().contains_focused(window, cx))
+            self.visible_chats(cx).into_iter().any(|id| {
+                let view = self.chat(id).and_then(|chat| chat.view.as_ref());
+                view.is_some_and(|view| view.read(cx).pane_focus().contains_focused(window, cx))
+            })
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -4078,6 +4069,9 @@ impl ZincApp {
                 .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
                     this.toggle_chat_sidebar(cx);
                 }))
+                .on_drop::<DragTabPayload>(cx.listener(|this, payload: &DragTabPayload, _w, cx| {
+                    this.drop_chat_in_sidebar(payload, cx);
+                }))
                 .child(icon(
                     "message-square-sparkle",
                     11.,
@@ -5497,6 +5491,25 @@ impl ZincApp {
 
         let tab_drag_possible = cx.has_active_drag() && dragging_pane.is_none();
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut chat_tabs: HashMap<u64, AnyElement> = {
+            self.draw_chats(window, cx);
+            self.focus_new_chat_tab(window, cx);
+            // What plugins show waits as long as a chat asks something.
+            let asks = self.visible_chats(cx).into_iter().any(|id| {
+                let view = self.chat(id).and_then(|chat| chat.view.as_ref());
+                view.is_some_and(|view| view.read(cx).waits_for_answer())
+            });
+            self.state.update(cx, |st, cx| st.set_chat_question_shown(asks, cx));
+            let ids: Vec<u64> = visible_tabs
+                .iter()
+                .filter_map(|tab| match tab {
+                    ActiveTab::Chat(id) => Some(*id),
+                    _ => None,
+                })
+                .collect();
+            ids.into_iter().map(|id| (id, self.render_chat_tab(id, &theme, cx))).collect()
+        };
         let main_content: AnyElement = {
             let mut build_tab_body = |tab: &ActiveTab| -> AnyElement {
                 match tab {
@@ -5549,6 +5562,12 @@ impl ZincApp {
                         }
                         d.into_any_element()
                     }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    ActiveTab::Chat(id) => {
+                        chat_tabs.remove(id).unwrap_or_else(|| div().flex_1().into_any_element())
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    ActiveTab::Chat(_) => div().flex_1().into_any_element(),
                     ActiveTab::Settings => div()
                         .flex()
                         .flex_col()
@@ -5583,6 +5602,29 @@ impl ZincApp {
             }
         };
 
+        // Over the tab alone: a tab dropped on the chat sidebar is for the sidebar.
+        let main_content = match tab_drag_possible && tab_split.is_none() {
+            true => div()
+                .debug_selector(|| "zinc-tab-area".into())
+                .relative()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .w_full()
+                .child(main_content)
+                // A chat dropped between the zones opens as a tab.
+                .on_drop::<DragTabPayload>(cx.listener(|this, payload: &DragTabPayload, _, cx| {
+                    if matches!(payload.tab, ActiveTab::Chat(_)) {
+                        this.state.update(cx, |st, cx| st.select_tab(payload.tab.clone(), cx));
+                    }
+                }))
+                .child(self.render_unsplit_tab_drop_zones(&active_tab, &theme, cx))
+                .into_any_element(),
+            false => main_content,
+        };
+
         // Choosing a library replaces the in-memory state, and the notice goes with it.
         if self.startup_error.is_some() && self.state.read(cx).db_path != ":memory:" {
             self.startup_error = None;
@@ -5598,36 +5640,8 @@ impl ZincApp {
         });
 
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.sync_chat_sidebar_snapshot(window, cx);
-            // What plugins show waits as long as the chat asks something.
-            let asks = self.chat_sidebar.open
-                && self
-                    .chat_sidebar_view
-                    .as_ref()
-                    .is_some_and(|view| view.read(cx).waits_for_answer());
-            self.state.update(cx, |st, cx| st.set_chat_question_shown(asks, cx));
-        }
-        #[cfg(not(target_arch = "wasm32"))]
         let main_content: AnyElement = if self.chat_sidebar.open {
-            let drop_color = theme.primary;
-            // Papers dragged from the list or the cards are attached to the next question.
-            let chat_panel = div()
-                .id("zinc-chat-drop")
-                .debug_selector(|| "zinc-chat-drop".into())
-                .flex()
-                .flex_none()
-                .h_full()
-                .min_h_0()
-                .border_1()
-                .border_color(gpui::transparent_black())
-                .drag_over::<DragItemsPayload>(move |style, _, _, _| style.border_color(drop_color))
-                .on_drop::<DragItemsPayload>(cx.listener(
-                    |this, payload: &DragItemsPayload, _window, cx| {
-                        this.attach_to_chat(&payload.keys, cx);
-                    },
-                ))
-                .children(self.chat_sidebar.render_panel(&theme));
+            let chat_panel = self.render_chat_sidebar(&theme, cx);
             let chat_drag_sign = theme.dir.drag_delta_x(-1.0);
             let resize_handle = div()
                 .id("chat-sidebar-resize-handle")
@@ -5687,9 +5701,6 @@ impl ZincApp {
             .w_full()
             .overflow_hidden()
             .child(main_content)
-            .when(tab_drag_possible && tab_split.is_none(), |area| {
-                area.child(self.render_unsplit_tab_drop_zones(&active_tab, &theme, cx))
-            })
             .when_some(startup_notice, |area, notice| area.child(notice))
             .children(work_strip);
 
@@ -6466,13 +6477,6 @@ impl ZincApp {
         chat_sidebar::clamp_chat_sidebar_width(self.chat_sidebar.width)
     }
 
-    /// Connects the assistant that was used last. Only on opening, so that nothing starts before.
-    fn resume_chat(&mut self) {
-        if let Some(ctrl) = self.chat_controller.as_mut() {
-            ctrl.resume_last_assistant();
-        }
-    }
-
     /// Toggles visibility of the optional desktop AI Chat sidebar across Library and Reader.
     pub fn toggle_chat_sidebar(&mut self, cx: &mut Context<Self>) {
         self.set_chat_sidebar_open(!self.chat_sidebar.open, cx);
@@ -6487,9 +6491,13 @@ impl ZincApp {
         if self.chat_sidebar.open != open {
             self.chat_sidebar.open = open;
             if open {
-                self.ensure_chat_sidebar_mounted(cx);
+                self.ensure_chat_runtime(cx);
+                let shown = self.state.read(cx).chats.shown;
+                let id = shown.unwrap_or_else(|| self.add_chat(false, cx));
+                self.redraw_chats();
+                self.ensure_chat_pump(cx);
                 self.sync_chat_context(cx);
-                self.resume_chat();
+                self.resume_chat(id);
             } else {
                 // Its Stop button goes with it.
                 self.stop_answer_reading(cx);
@@ -6501,9 +6509,9 @@ impl ZincApp {
     /// Test hook: puts an answer into the chat.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn push_chat_answer_for_test(&mut self, id: &str, markdown: &str, cx: &mut Context<Self>) {
-        if let Some(ctrl) = self.chat_controller.as_mut() {
-            ctrl.push_answer_for_test(id, markdown);
-            self.chat_snapshot_dirty = true;
+        if let Some(chat) = self.chats.first_mut() {
+            chat.ctrl.push_answer_for_test(id, markdown);
+            chat.dirty = true;
             cx.notify();
         }
     }
@@ -6511,13 +6519,13 @@ impl ZincApp {
     /// Test hook: the chat's view, once it has been opened.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn chat_view_for_test(&self) -> Option<Entity<zn_chat_ui::ChatSidebarView>> {
-        self.chat_sidebar_view.clone()
+        self.chats.first().and_then(|chat| chat.view.clone())
     }
 
     fn stop_answer_reading(&mut self, cx: &mut Context<Self>) {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(ctrl) = self.chat_controller.as_mut() {
-            ctrl.stop_explaining();
+        for chat in &mut self.chats {
+            chat.ctrl.stop_explaining();
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(reader) = &self.answer_reader {
@@ -6535,7 +6543,7 @@ impl ZincApp {
         let state = self.state.clone();
         let reader = cx.new(|_| crate::answer_reader::AnswerReader::new(state));
         cx.observe(&reader, |app, reader, cx| {
-            if let Some(view) = app.chat_sidebar_view.clone() {
+            for view in app.chats.iter().filter_map(|chat| chat.view.clone()) {
                 let status = reader
                     .read(cx)
                     .status()
@@ -6556,6 +6564,7 @@ impl ZincApp {
     #[cfg(not(target_arch = "wasm32"))]
     fn take_reading_event(
         &mut self,
+        chat: u64,
         event: &zn_chat_ui::ChatSidebarEvent,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -6565,8 +6574,8 @@ impl ZincApp {
                 let options = self.state.read(cx).read_aloud.speech_options();
                 let choice = self.answer_voice(cx);
                 let pieces = self
-                    .chat_sidebar_view
-                    .as_ref()
+                    .chat(chat)
+                    .and_then(|chat| chat.view.as_ref())
                     .and_then(|v| v.read(cx).spoken_answer(message_id, &options));
                 if let Some(pieces) = pieces {
                     let id = message_id.clone();
@@ -6576,15 +6585,15 @@ impl ZincApp {
             }
             Event::ExplainAnswer { message_id } => {
                 let answer = self
-                    .chat_sidebar_view
-                    .as_ref()
+                    .chat(chat)
+                    .and_then(|chat| chat.view.as_ref())
                     .and_then(|v| v.read(cx).answer_markdown(message_id).map(str::to_owned));
                 if let Some(answer) = answer {
                     self.stop_answer_reading(cx);
                     let id = message_id.clone();
                     self.answer_reader(cx).update(cx, |r, cx| r.prepare(id, cx));
-                    if let Some(ctrl) = self.chat_controller.as_mut() {
-                        ctrl.explain_answer(message_id.clone(), &answer);
+                    if let Some(chat) = self.chat_mut(chat) {
+                        chat.ctrl.explain_answer(message_id.clone(), &answer);
                     }
                 }
             }
@@ -6629,8 +6638,8 @@ impl ZincApp {
             (Some(_), Some(name)) => zn_chat_broker::ReadingVoice::Paid(name),
             (Some(_), None) => zn_chat_broker::ReadingVoice::Free,
         };
-        if let Some(ctrl) = self.chat_controller.as_mut() {
-            ctrl.set_reading_voice(voice);
+        for chat in &mut self.chats {
+            chat.ctrl.set_reading_voice(voice.clone());
         }
     }
 
@@ -6692,13 +6701,17 @@ impl ZincApp {
             .providers
             .ready()
             .contains(&zn_ui_state::read_aloud::ProviderKind::Compatible);
-        if let Some(view) = self.chat_sidebar_view.clone() {
+        for view in self.chats.iter().filter_map(|chat| chat.view.clone()) {
             view.update(cx, |v, cx| v.set_answer_voice(voice, server_ready, cx));
         }
     }
 
-    /// Tells the chat what is selected and open.
+    /// Tells the chats on screen what is selected and open.
     fn sync_chat_context(&mut self, cx: &App) {
+        let visible = self.visible_chats(cx);
+        if visible.is_empty() {
+            return;
+        }
         let host_ctx = self.chat_context_snapshot(cx);
         let st = self.state.read(cx);
         let (col_key, col_name) = match &st.view {
@@ -6713,10 +6726,9 @@ impl ZincApp {
             _ => (None, None),
         };
         // An open paper may belong to another library than the list.
-        let open_paper = match &st.active_tab {
-            ActiveTab::Reader(tab) => st.reader_tabs.iter().find(|t| t.id == *tab).map(|t| t.item_key.as_str()),
-            _ => None,
-        };
+        let open_paper = chat_sidebar::reading_tab(st)
+            .and_then(|tab| st.reader_tabs.iter().find(|t| t.id == tab))
+            .map(|t| t.item_key.as_str());
         let library = match open_paper {
             Some(key) if self.chat_paper_library.as_ref().is_some_and(|(k, _)| k == key) => {
                 self.chat_paper_library.as_ref().map_or(st.library_id, |(_, library)| *library)
@@ -6740,27 +6752,25 @@ impl ZincApp {
             .then(|| st.libraries.iter().find(|l| l.id == library))
             .flatten()
             .map(|l| l.name.as_str());
-        if let Some(ctrl) = self.chat_controller.as_mut() {
-            ctrl.set_library(library as u64, group);
-            ctrl.set_context(to_ui_chat_context(&host_ctx));
-            ctrl.set_active_collection(col_key, col_name);
-            self.chat_snapshot_dirty = true;
+        for chat in self.chats.iter_mut().filter(|chat| visible.contains(&chat.id)) {
+            chat.ctrl.set_library(library as u64, group);
+            chat.ctrl.set_context(to_ui_chat_context(&host_ctx));
+            chat.ctrl.set_active_collection(col_key.clone(), col_name.clone());
+            chat.dirty = true;
         }
     }
 
     /// Tells the chat the reader's page and highlighted text. The reader does not announce
     /// these, so the chat's timer asks.
     fn sync_chat_reading(&mut self, cx: &App) {
-        let Some(ctrl) = self.chat_controller.as_mut() else {
-            return;
-        };
+        let visible = self.visible_chats(cx);
         let st = self.state.read(cx);
-        let ActiveTab::Reader(tab_id) = &st.active_tab else {
+        let Some(tab_id) = chat_sidebar::reading_tab(st) else {
             return;
         };
         let (Some(reader), Some(tab)) = (
             self.reader_views.get(tab_id),
-            st.reader_tabs.iter().find(|t| t.id == *tab_id),
+            st.reader_tabs.iter().find(|t| t.id == tab_id),
         ) else {
             return;
         };
@@ -6773,19 +6783,25 @@ impl ZincApp {
             self.chat_byline = Some((tab.item_key.clone(), byline));
         }
         let (page, highlight) = reader.read(cx).looking_at();
-        ctrl.set_looking_at(
-            Some(page),
-            self.chat_byline.as_ref().and_then(|(_, b)| b.as_deref()),
-            highlight.as_ref().map(|(page, text)| (*page, &**text)),
-        );
+        for chat in self.chats.iter_mut().filter(|chat| visible.contains(&chat.id)) {
+            chat.ctrl.set_looking_at(
+                Some(page),
+                self.chat_byline.as_ref().and_then(|(_, b)| b.as_deref()),
+                highlight.as_ref().map(|(page, text)| (*page, &**text)),
+            );
+        }
     }
 
-    /// Opens the chat and attaches these items to the next question.
-    fn attach_to_chat(&mut self, keys: &[String], cx: &mut Context<Self>) {
-        self.set_chat_sidebar_open(true, cx);
-        if !self.chat_sidebar.open {
-            return;
+    /// Attaches these items to the next question of a chat: this one, or the one in front. Opens
+    /// the sidebar when there is none.
+    fn attach_to_chat(&mut self, keys: &[String], chat: Option<u64>, cx: &mut Context<Self>) {
+        let front = chat.or_else(|| self.front_chat(cx));
+        if front.is_none() {
+            self.set_chat_sidebar_open(true, cx);
         }
+        let Some(id) = front.or_else(|| self.front_chat(cx)) else {
+            return;
+        };
         let st = self.state.read(cx);
         let mut papers = paper_refs(st, keys);
         if papers.len() < keys.len() {
@@ -6803,13 +6819,13 @@ impl ZincApp {
                 .collect();
             papers.extend(missing);
         }
-        if let Some(ctrl) = self.chat_controller.as_mut() {
-            ctrl.attach_papers(papers);
+        if let Some(chat) = self.chat_mut(id) {
+            chat.ctrl.attach_papers(papers);
         }
         cx.notify();
     }
 
-    fn pick_chat_files(&mut self, cx: &mut Context<Self>) {
+    fn pick_chat_files(&mut self, chat: u64, cx: &mut Context<Self>) {
         let chosen = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -6821,20 +6837,43 @@ impl ZincApp {
                 return;
             };
             let _ = this.update(cx, |app, _| {
-                if let Some(ctrl) = app.chat_controller.as_mut() {
-                    ctrl.attach_paths(paths);
+                if let Some(chat) = app.chat_mut(chat) {
+                    chat.ctrl.attach_paths(paths);
                 }
             });
         })
         .detach();
     }
 
-    /// Lazily creates the `ChatController` and connects `ResearchWorkflowBridge`.
-    /// When `ai_chat.enabled` is `false`, starts zero discovery, threads, processes, or sockets.
-    fn ensure_chat_controller(&mut self, cx: &mut Context<Self>) {
-        if self.chat_controller.is_some() {
+    /// What all chats use: the way to the library, and the state of semantic search.
+    fn ensure_chat_runtime(&mut self, cx: &mut Context<Self>) {
+        if self.chat_db_tx.is_some() {
             return;
         }
+        // One live DB executor forwarding closures to the foreground GPUI task.
+        // The foreground polling task itself is only spawned once AI Chat is enabled.
+        let (db_tx, db_rx) = std::sync::mpsc::channel();
+        self.chat_db_tx = Some(db_tx);
+        self.chat_db_rx = Some(std::sync::Arc::new(std::sync::Mutex::new(db_rx)));
+        let st = self.state.read(cx);
+        let initial = if st.semantic.enabled && !st.semantic.arena.is_empty() {
+            Some((st.semantic.endpoint_url.clone(), st.active_embedder_model_version()))
+        } else {
+            None
+        };
+        if let Ok(mut g) = self.chat_semantic_snap.lock() {
+            *g = initial;
+        }
+    }
+
+    /// The controller of a new chat.
+    /// When `ai_chat.enabled` is `false`, starts zero discovery, threads, processes, or sockets.
+    fn new_chat_controller(
+        &mut self,
+        id: u64,
+        cx: &mut Context<Self>,
+    ) -> crate::chat_controller::ChatController {
+        self.ensure_chat_runtime(cx);
         let (
             enabled,
             selected_agent_id,
@@ -6877,11 +6916,6 @@ impl ZincApp {
         let workspace_dir = zn_ui_theme::platform::app_data_dir().join("ai-chat-workspace");
         let addons_dir = zn_ui_theme::platform::app_data_dir().join("ai-chat-addons");
 
-        // Single live DB executor forwarding closures to the foreground GPUI task.
-        // The foreground polling task itself is only spawned once AI Chat is enabled.
-        let (db_tx, db_rx) = std::sync::mpsc::channel::<
-            Box<dyn FnOnce(&dyn zn_base::traits::SqlBackend) + Send + 'static>,
-        >();
         struct AppStateDbExecutor {
             tx: std::sync::Mutex<
                 std::sync::mpsc::Sender<
@@ -6899,8 +6933,9 @@ impl ZincApp {
                 }
             }
         }
+        let db_tx = self.chat_db_tx.clone().expect("made by ensure_chat_runtime");
         let executor = std::sync::Arc::new(AppStateDbExecutor {
-            tx: std::sync::Mutex::new(db_tx.clone()),
+            tx: std::sync::Mutex::new(db_tx),
         });
         struct AppQueryEmbedder {
             snap: std::sync::Arc<std::sync::Mutex<Option<(String, String)>>>,
@@ -6918,28 +6953,14 @@ impl ZincApp {
                 )
             }
         }
-        // Seed semantic snapshot before starting controller.
-        {
-            let st = self.state.read(cx);
-            let initial = if st.semantic.enabled && !st.semantic.arena.is_empty() {
-                Some((
-                    st.semantic.endpoint_url.clone(),
-                    st.active_embedder_model_version(),
-                ))
-            } else {
-                None
-            };
-            if let Ok(mut g) = self.chat_semantic_snap.lock() {
-                *g = initial;
-            }
-        }
         let query_embedder: std::sync::Arc<dyn zn_chat_broker::QueryEmbedder> =
             std::sync::Arc::new(AppQueryEmbedder {
                 snap: std::sync::Arc::clone(&self.chat_semantic_snap),
             });
         let mut ctrl = crate::chat_controller::ChatController::new(
             crate::chat_controller::ChatControllerConfig {
-                enabled,
+                // A further chat does not look for the assistants again.
+                enabled: enabled && self.chats.is_empty(),
                 selected_agent_id,
                 custom_agent,
                 acknowledged_agents,
@@ -6964,17 +6985,11 @@ impl ZincApp {
         ctrl.set_helper_model(st.ai_chat.helper_model.clone());
         ctrl.set_plugin_host(st.plugin_host());
         ctrl.set_local_server(st.local_server_access(), st.services_starting());
-        let bridge = ctrl.research_bridge();
-        self.state.update(cx, |st, _| {
-            st.set_research_workflow_bridge(Some(bridge));
-        });
-        self.chat_db_tx = Some(db_tx);
-        self.chat_db_rx = Some(std::sync::Arc::new(std::sync::Mutex::new(db_rx)));
-        self.chat_controller = Some(ctrl);
-        self.chat_snapshot_dirty = true;
-        if enabled {
-            self.ensure_chat_db_task(cx);
+        ctrl.set_chat_id(id);
+        if let Some(first) = self.chats.first() {
+            ctrl.start_beside(&first.ctrl);
         }
+        ctrl
     }
 
     fn ensure_chat_db_task(&mut self, cx: &mut Context<Self>) {
@@ -7008,12 +7023,6 @@ impl ZincApp {
         self.chat_db_task = Some(db_task);
     }
 
-    fn ensure_chat_sidebar_mounted(&mut self, cx: &mut Context<Self>) {
-        self.ensure_chat_controller(cx);
-        self.chat_snapshot_dirty = true;
-        self.ensure_chat_pump(cx);
-    }
-
     fn ensure_chat_pump(&mut self, cx: &mut Context<Self>) {
         if self.chat_pump_task.is_some() {
             return;
@@ -7026,8 +7035,7 @@ impl ZincApp {
                 let keep_running = this
                     .update(cx, |app, cx| {
                         app.pump_chat_once(cx);
-                        app.chat_sidebar.open
-                            || app.chat_controller.as_ref().is_some_and(|c| c.is_enabled())
+                        !app.chats.is_empty()
                     })
                     .unwrap_or(false);
                 if !keep_running {
@@ -7042,12 +7050,20 @@ impl ZincApp {
     }
 
     fn pump_chat_once(&mut self, cx: &mut Context<Self>) {
-        let mut events = self
-            .chat_sidebar_view
-            .as_ref()
-            .map(|v| v.read(cx).drain_events())
-            .unwrap_or_default();
-        events.retain(|ev| !self.take_reading_event(&ev.event, cx));
+        self.sync_chat_reading(cx);
+        for id in self.chats.iter().map(|chat| chat.id).collect::<Vec<_>>() {
+            self.pump_chat(id, cx);
+        }
+    }
+
+    fn pump_chat(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(chat) = self.chat(id) else {
+            return;
+        };
+        let mut events = chat.view.as_ref().map(|v| v.read(cx).drain_events()).unwrap_or_default();
+        events.retain(|ev| {
+            !self.take_chats_event(id, &ev.event, cx) && !self.take_reading_event(id, &ev.event, cx)
+        });
         // Said with each question what reading aloud would cost.
         if events
             .iter()
@@ -7055,19 +7071,21 @@ impl ZincApp {
         {
             self.tell_chat_the_reading_voice(cx);
         }
-        if self.chat_sidebar.open {
-            self.sync_chat_reading(cx);
-        }
-        let (changed, actions) = if let Some(ctrl) = self.chat_controller.as_mut() {
-            for ev in events {
-                ctrl.handle_event(ev);
-            }
-            let changed = ctrl.poll();
-            let actions = ctrl.drain_host_actions();
-            (changed, actions)
-        } else {
-            (false, Vec::new())
+        // It may have been closed by one of them.
+        let Some(chat) = self.chat_mut(id) else {
+            return;
         };
+        for ev in events {
+            chat.ctrl.handle_event(ev);
+        }
+        let changed = chat.ctrl.poll();
+        let actions = chat.ctrl.drain_host_actions();
+        if changed {
+            chat.dirty = true;
+            let (title, asks) = (chat.ctrl.title(), chat.ctrl.waits_for_user());
+            self.state.update(cx, |st, cx| st.set_chat_state(id, title, asks, cx));
+            cx.notify();
+        }
         for action in actions {
             match action {
                 crate::chat_controller::HostAction::OpenCitation(target) => {
@@ -7080,7 +7098,7 @@ impl ZincApp {
                 crate::chat_controller::HostAction::CloseSidebar => {
                     self.set_chat_sidebar_open(false, cx);
                 }
-                crate::chat_controller::HostAction::PickFiles => self.pick_chat_files(cx),
+                crate::chat_controller::HostAction::PickFiles => self.pick_chat_files(id, cx),
                 crate::chat_controller::HostAction::ReadExplanation { message_id, result } => {
                     let options = self.state.read(cx).read_aloud.speech_options();
                     let pieces =
@@ -7105,6 +7123,16 @@ impl ZincApp {
                     chosen_options,
                     helper_model,
                 } => {
+                    let shared = crate::chat_controller::SharedSettings {
+                        acknowledged_agents: acknowledged_agents.clone(),
+                        search_folders: search_folders.clone(),
+                        custom_agent: custom_agent.clone(),
+                        chosen_options: chosen_options.clone(),
+                        helper_model: helper_model.clone(),
+                    };
+                    for other in self.chats.iter_mut().filter(|chat| chat.id != id) {
+                        other.ctrl.take_shared_settings(&shared);
+                    }
                     self.state.update(cx, |st, cx| {
                         st.ai_chat.enabled = enabled;
                         st.ai_chat.selected_agent_id = selected_agent_id;
@@ -7132,29 +7160,19 @@ impl ZincApp {
                 }
             }
         }
-        // Keep the foreground DB task aligned with controller enabled state regardless
-        // of whether AI Chat was toggled from Settings or from the sidebar.
-        let ctrl_enabled = self
-            .chat_controller
-            .as_ref()
-            .is_some_and(|c| c.is_enabled());
-        if ctrl_enabled {
+        // Keep the foreground DB task aligned with the enabled state regardless of whether AI
+        // Chat was toggled from Settings or from the sidebar.
+        if self.chats.iter().any(|chat| chat.ctrl.is_enabled()) {
             self.ensure_chat_db_task(cx);
-            self.ensure_chat_pump(cx);
-        } else if self.chat_db_task.is_some() {
+        } else {
             self.chat_db_task = None;
-        }
-        if changed {
-            self.chat_snapshot_dirty = true;
-            cx.notify();
         }
     }
 
-    fn ensure_chat_sidebar_entity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.chat_sidebar_view.is_some() {
+    fn ensure_chat_view(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chat(id).is_none_or(|chat| chat.view.is_some()) {
             return;
         }
-        self.ensure_chat_controller(cx);
         if !self.ely_initialized {
             self.ely_initialized = true;
             if let Err(err) = ely_core::init(cx) {
@@ -7165,11 +7183,10 @@ impl ZincApp {
         }
         let host_ctx = self.chat_context_snapshot(cx);
         let initial_snapshot = self
-            .chat_controller
-            .as_mut()
-            .map(|c| {
-                c.set_context(to_ui_chat_context(&host_ctx));
-                c.snapshot()
+            .chat_mut(id)
+            .map(|chat| {
+                chat.ctrl.set_context(to_ui_chat_context(&host_ctx));
+                chat.ctrl.snapshot()
             })
             .unwrap_or_default();
         let paste_dir = zn_ui_theme::platform::app_data_dir().join("ai-chat-pasted");
@@ -7186,46 +7203,66 @@ impl ZincApp {
             )
         });
         let elastic = self.state.read(cx).elastic_scrolling;
-        view.update(cx, |v, cx| v.set_elastic_scrolling(elastic, cx));
-        self.chat_sidebar.mounted_view = Some(view.clone().into());
-        self.chat_sidebar_view = Some(view);
-        self.chat_prompts_shown.clear();
+        let drag = self.chat_dragging();
+        view.update(cx, |v, cx| {
+            v.set_elastic_scrolling(elastic, cx);
+            v.set_drag_chat(drag);
+        });
+        if let Some(chat) = self.chat_mut(id) {
+            chat.view = Some(view);
+        }
         self.sync_chat_prompts(cx);
-        self.chat_snapshot_dirty = false;
         self.ensure_chat_pump(cx);
     }
 
     /// Gives AI Chat the prompts plugins offer now.
     #[cfg(not(target_arch = "wasm32"))]
     fn sync_chat_prompts(&mut self, cx: &mut Context<Self>) {
-        let Some(view) = self.chat_sidebar_view.clone() else {
-            return;
-        };
         let offered = self.state.read(cx).plugin_chat_prompts();
-        if offered == self.chat_prompts_shown {
-            return;
+        for chat in &mut self.chats {
+            if let Some(view) = &chat.view
+                && offered != chat.prompts
+            {
+                let shown = crate::chat_context::prompts_for_chat(&offered);
+                view.update(cx, |v, cx| v.set_plugin_prompts(shown, cx));
+                chat.prompts = offered.clone();
+            }
         }
-        let shown = crate::chat_context::prompts_for_chat(&offered);
-        self.chat_prompts_shown = offered;
-        view.update(cx, |v, cx| v.set_plugin_prompts(shown, cx));
     }
 
-    fn sync_chat_sidebar_snapshot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.chat_sidebar.open {
-            return;
+    /// Brings the chats on screen up to date.
+    fn draw_chats(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for id in self.visible_chats(cx) {
+            self.ensure_chat_view(id, window, cx);
+            self.draw_chat(id, window, cx);
         }
-        self.ensure_chat_sidebar_entity(window, cx);
-        if !self.chat_snapshot_dirty {
-            return;
+        self.show_chat_tabs(cx);
+        // An answer that left its chat is not read on.
+        let gone = self.answer_reader.as_ref().is_some_and(|r| {
+            r.read(cx).status().is_some_and(|(id, _)| {
+                let views = self.chats.iter().filter_map(|chat| chat.view.as_ref());
+                !views.into_iter().any(|view| view.read(cx).has_message(id))
+            })
+        });
+        if gone {
+            self.stop_answer_reading(cx);
         }
-        self.chat_snapshot_dirty = false;
-        let (Some(view), Some(ctrl)) = (
-            self.chat_sidebar_view.clone(),
-            self.chat_controller.as_mut(),
-        ) else {
+    }
+
+    fn draw_chat(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let is_front = self.front_chat(cx) == Some(id);
+        let Some(chat) = self.chats.iter_mut().find(|chat| chat.id == id && chat.dirty) else {
             return;
         };
-        let pending_quotes = std::mem::take(&mut self.queued_chat_quotes);
+        let Some(view) = chat.view.clone() else {
+            return;
+        };
+        chat.dirty = false;
+        let ctrl = &mut chat.ctrl;
+        let pending_quotes = match is_front {
+            true => std::mem::take(&mut self.queued_chat_quotes),
+            false => Vec::new(),
+        };
         let snap = ctrl.snapshot();
         let mut quote_items = Vec::new();
         if !pending_quotes.is_empty() {
@@ -7300,26 +7337,17 @@ impl ZincApp {
             v.set_composer_quote_scope_membership(true, |key| ctrl.limit_allows(key), cx);
         });
         self.show_answer_voice(cx);
-        // An answer that left the chat is not read on.
-        let gone = self.answer_reader.as_ref().is_some_and(|r| {
-            r.read(cx)
-                .status()
-                .is_some_and(|(id, _)| !view.read(cx).has_message(id))
-        });
-        if gone {
-            self.stop_answer_reading(cx);
-        }
     }
 
-    fn shutdown_chat_controller(&mut self) {
+    fn shutdown_chats(&mut self) {
         self.chat_pump_task = None;
         // Before the chat's threads are joined: one of them may wait for the library, which only
         // this thread could give it. Without a receiver its request fails at once.
         self.chat_db_task = None;
         self.chat_db_rx = None;
         self.chat_db_tx = None;
-        if let Some(mut ctrl) = self.chat_controller.take() {
-            ctrl.shutdown();
+        for mut chat in self.chats.drain(..) {
+            chat.ctrl.shutdown();
         }
     }
 
@@ -7343,7 +7371,7 @@ impl ZincApp {
     /// Test hook: the message box of the chat sidebar.
     #[doc(hidden)]
     pub fn focus_chat_composer_for_test(&self, window: &mut Window, cx: &mut App) -> bool {
-        let Some(view) = &self.chat_sidebar_view else {
+        let Some(view) = self.chats.first().and_then(|chat| chat.view.as_ref()) else {
             return false;
         };
         view.update(cx, |view, cx| view.focus_composer(window, cx));
@@ -7359,9 +7387,9 @@ impl ZincApp {
     /// Test hook: lets the chat ask whether a change is allowed, or takes the question away.
     #[doc(hidden)]
     pub fn ask_in_chat_for_test(&mut self, asks: bool, cx: &mut Context<Self>) {
-        if let Some(ctrl) = &mut self.chat_controller {
-            ctrl.ask_for_test(asks);
-            self.chat_snapshot_dirty = true;
+        if let Some(chat) = self.chats.first_mut() {
+            chat.ctrl.ask_for_test(asks);
+            chat.dirty = true;
             cx.notify();
         }
     }
@@ -7369,7 +7397,7 @@ impl ZincApp {
     /// Test hook: what the message box of the chat sidebar holds.
     #[doc(hidden)]
     pub fn chat_composer_text_for_test(&self, cx: &App) -> Option<String> {
-        let view = self.chat_sidebar_view.as_ref()?;
+        let view = self.chats.first()?.view.as_ref()?;
         Some(view.read(cx).composer().read(cx).text().to_string())
     }
 
@@ -7385,19 +7413,13 @@ impl ZincApp {
                 year: p.year,
             })
             .collect();
-        let active_reader = match &st.active_tab {
-            ActiveTab::Reader(tab_id) => {
-                st.reader_tabs
-                    .iter()
-                    .find(|tab| tab.id == *tab_id)
-                    .map(|tab| chat_sidebar::HostReaderContext {
-                        item_key: tab.item_key.clone(),
-                        tab_id: tab.id.clone(),
-                        title: tab.title.clone(),
-                    })
-            }
-            _ => None,
-        };
+        let active_reader = chat_sidebar::reading_tab(st)
+            .and_then(|id| st.reader_tabs.iter().find(|tab| tab.id == id))
+            .map(|tab| chat_sidebar::HostReaderContext {
+                item_key: tab.item_key.clone(),
+                tab_id: tab.id.clone(),
+                title: tab.title.clone(),
+            });
         chat_sidebar::HostChatContext {
             selected_items,
             active_reader,

@@ -89,6 +89,8 @@ use crate::item_sections::{ItemSection, SectionDestination, merge_section_order}
 use crate::shortcuts::{Chord, CommandDef, ShortcutError, ShortcutRegistry};
 use crate::types::*;
 
+pub mod chats;
+pub use chats::{ChatInfo, ChatPlace, Chats};
 mod cite_jobs;
 mod collections_ops;
 mod filter_query;
@@ -355,6 +357,7 @@ pub struct AppState {
     pub active_tab: ActiveTab,
     pub reader_tabs: Vec<ReaderTabInfo>,
     pub note_tabs: Vec<NoteTabInfo>,
+    pub chats: Chats,
     pub new_tabs: Vec<String>,
     tabs_rt: tabs::TabsRuntimeState,
     pub tab_strip_order: Vec<ActiveTab>,
@@ -1692,6 +1695,7 @@ impl AppState {
             active_tab: ActiveTab::Library,
             reader_tabs: Vec::new(),
             note_tabs: Vec::new(),
+            chats: Chats::default(),
             new_tabs: Vec::new(),
             tabs_rt: tabs::TabsRuntimeState::default(),
             tab_strip_order: vec![ActiveTab::Library],
@@ -7460,12 +7464,14 @@ impl AppState {
             MenuAction::CloseTabSplit => {
                 self.close_tab_split(cx);
             }
+            MenuAction::MoveChatToSidebar(id) => self.show_chat_in_sidebar(id, cx),
             MenuAction::CloseTab(tab) => match tab {
                 ActiveTab::Library => {}
                 ActiveTab::Reader(id) => self.close_reader_tab(&id, cx),
                 ActiveTab::Note(id) => self.close_note_tab(&id, cx),
                 ActiveTab::NewTab(id) => self.close_new_tab(&id, cx),
                 ActiveTab::Settings => self.close_settings(cx),
+                ActiveTab::Chat(id) => self.close_chat(id, cx),
             },
             MenuAction::RelateSelectedItems => self.relate_selected_items(cx),
             MenuAction::UnrelateSelectedItems => self.unrelate_selected_items(cx),

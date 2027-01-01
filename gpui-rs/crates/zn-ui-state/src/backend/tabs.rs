@@ -322,6 +322,7 @@ impl AppState {
                 ActiveTab::Note(id) => self.note_tabs.iter().any(|t| t.id == *id),
                 ActiveTab::NewTab(id) => self.new_tabs.iter().any(|t| t == id),
                 ActiveTab::Settings => self.settings_open,
+                ActiveTab::Chat(id) => self.chats.is_tab(*id),
             };
             if exists && !live.contains(tab) {
                 live.push(tab.clone());
@@ -345,6 +346,12 @@ impl AppState {
         for id in &self.new_tabs {
             let tab = ActiveTab::NewTab(id.clone());
             if !live.contains(&tab) {
+                live.push(tab);
+            }
+        }
+        for chat in &self.chats.list {
+            let tab = ActiveTab::Chat(chat.id);
+            if chat.place == ChatPlace::Tab && !live.contains(&tab) {
                 live.push(tab);
             }
         }
@@ -381,6 +388,8 @@ impl AppState {
         if dragged == target {
             return;
         }
+        let from_sidebar = matches!(dragged, ActiveTab::Chat(id) if !self.chats.is_tab(*id));
+        self.take_chat_as_tab(dragged);
         self.sync_tab_strip_order();
         let Some(from_idx) = self.tab_strip_order.iter().position(|t| t == dragged) else {
             return;
@@ -424,6 +433,10 @@ impl AppState {
         self.note_tabs = new_notes;
 
         cx.notify();
+        // A chat that left the sidebar stays on screen.
+        if from_sidebar {
+            self.select_tab(dragged.clone(), cx);
+        }
     }
 
     /// True if `tab` is currently visible (either the active tab or one of the two split panes).
@@ -437,6 +450,7 @@ impl AppState {
 
     /// Activate `tab`, updating split pane focus or replacing the focused pane when split is active.
     pub fn select_tab(&mut self, tab: ActiveTab, cx: &mut Context<Self>) {
+        self.take_chat_as_tab(&tab);
         self.route_activated_tab_in_split(&tab);
         cx.notify();
     }
@@ -461,6 +475,7 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         if let Some(comp) = companion {
+            self.take_chat_as_tab(&comp);
             let primary = self.active_tab.clone();
             if comp == primary {
                 self.toggle_or_set_split(orientation, None, cx);
@@ -563,7 +578,7 @@ impl AppState {
         }
     }
 
-    fn reconcile_tab_split_after_close(&mut self, closed: &ActiveTab) -> bool {
+    pub(super) fn reconcile_tab_split_after_close(&mut self, closed: &ActiveTab) -> bool {
         let Some(split) = self.tab_split.take() else {
             return false;
         };
@@ -1032,7 +1047,7 @@ impl AppState {
         cx.notify();
     }
 
-    fn push_closed_tab(&mut self, entry: ClosedTabEntry) {
+    pub(super) fn push_closed_tab(&mut self, entry: ClosedTabEntry) {
         const MAX_CLOSED_TAB_HISTORY: usize = 25;
         if self.closed_tab_history.len() >= MAX_CLOSED_TAB_HISTORY {
             let overflow = self.closed_tab_history.len() + 1 - MAX_CLOSED_TAB_HISTORY;
@@ -1116,6 +1131,7 @@ impl AppState {
                 self.open_settings(None, cx);
                 true
             }
+            ActiveTab::Chat(id) => self.reopen_chat(id, cx),
             ActiveTab::Library => {
                 if let Some(info) = entry.library_info {
                     let id = info.id.clone();

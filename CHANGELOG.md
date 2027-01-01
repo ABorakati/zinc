@@ -13,6 +13,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **A section for AI notes (#122, @alberti42):** the item pane shows the files in which assistants keep their notes in a section of their own, **AI notes**, below the attachments. To see them among the other attachments, turn off **Settings > AI > Show AI notes in their own section**.
 - **Reopen your tabs at the start (#115, @MDrueke):** switch on **Reopen tabs at the start** in **Settings > General**, and the papers, notes and library tabs of last time are open again. It is off by default.
 - **Ask while the assistant is still working:** press **Enter** during an answer, and your question waits above the message box until the answer is finished. **Send now** gives it to the assistant at once: Claude Code and Codex take it into the running answer, other assistants are stopped first.
+- **Several chats at once:** **+** in AI Chat now opens another chat beside the first, each with its own assistant, and the chats are tabs at the top of the sidebar. Drag a chat to the tabs of the window to give it the whole width or to have it beside a paper, and drag it back when you like.
 
 ### Changed
 

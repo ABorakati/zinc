@@ -1633,6 +1633,16 @@ pub struct PromptPapers {
     pub count: usize,
 }
 
+/// A chat in the header of the sidebar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatTabView {
+    pub id: u64,
+    pub title: gpui::SharedString,
+    pub shown: bool,
+    /// Its assistant waits for an answer of the user.
+    pub asks: bool,
+}
+
 /// A question sent while the assistant was busy. It goes out when the answer is finished.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueuedQuestionView {
@@ -1916,6 +1926,15 @@ impl ChatSidebarSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "kebab-case")]
 pub enum ChatSidebarEvent {
+    /// Show another chat of the sidebar. For the host, like the next two.
+    ShowChat {
+        id: u64,
+    },
+    CloseChat {
+        id: u64,
+    },
+    /// From the sidebar to a tab of its own, or back.
+    MoveChat,
     /// Stop the running answer, if any, and send this waiting question.
     SendQueued {
         id: String,

@@ -12,7 +12,8 @@ use super::*;
 
 const OPEN_TABS_FILE: &str = "open-tabs.json";
 
-/// A tab that can be opened again. New Tab pages and Settings hold nothing to come back to.
+/// A tab that can be opened again. New Tab pages and Settings hold nothing to come back to, and
+/// chats are not kept.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind")]
 enum SavedTab {
@@ -98,7 +99,7 @@ impl AppState {
                     let info = self.note_tabs.iter().find(|t| t.id == *id)?;
                     Some(SavedTab::Note { key: id.clone(), title: info.title.clone() })
                 }
-                ActiveTab::NewTab(_) | ActiveTab::Settings => None,
+                ActiveTab::NewTab(_) | ActiveTab::Settings | ActiveTab::Chat(_) => None,
             })
             .collect();
         let place = |tab: &ActiveTab| tabs.iter().position(|saved| saved.tab() == *tab);

@@ -68,6 +68,16 @@ Zinc gives OpenCode these rules in the `OPENCODE_CONFIG_CONTENT` environment var
 - The checksum catches a damaged or altered download. It does not tell you whether a new version published by the add-on's makers can be trusted.
 - To remove the add-on of Claude Code or Codex, close Zinc and delete its folder inside `ai-chat-addons`.
 
+## Several chats
+
+Click **+** at the top of the sidebar to open another chat. Each chat has its own conversation and its own assistant, so one can work while you ask in another. With two or more chats, they are shown as tabs at the top of the sidebar, named after your first question. A question mark on a tab means that its assistant waits for your answer.
+
+- **A chat as a tab of the window:** drag it from the sidebar to the tabs at the top, or click **Open as a tab**. Like any other tab, you can drag it to the side of the window to have it beside a paper.
+- **Back to the sidebar:** drag the tab onto the sidebar or onto **AI Chat** in the status bar, or click **Move to the sidebar**.
+- **Closing a chat** ends its assistant. Until you close Zinc, you can bring back the last few chats like closed tabs, with **Ctrl+Shift+T** (**Cmd+Shift+T** on a Mac). You see again what was said, but the assistant starts anew and does not remember it.
+
+Every open chat runs a program of its own on your computer, which takes memory. Close the chats you no longer need. Chats are not kept when you close Zinc.
+
 ## Mode, model and other settings
 
 The assistant decides which settings it offers, such as its **mode** (how much it asks before it acts), its **model** and how long it **thinks**. Zinc shows them as small buttons under the message box, each with an icon and the current value. The assistant's button shows its logo, and the model's button shows the logo of the model's maker when Zinc knows it. Click a button to see the choices, with what each one does, and pick one. In a narrow sidebar some buttons show only their icon; hold the pointer over it to read the value. Speed and other settings of the model are in the model's menu.

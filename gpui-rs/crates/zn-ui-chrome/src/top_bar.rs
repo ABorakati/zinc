@@ -6,7 +6,7 @@ use gpui::{
     Pixels, Point, Render, Role, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use zn_ui_state::{
-    ActiveDialog, ActiveTab, AppState, LibraryTabInfo, MenuAction, NoteTabInfo, PopupMenuItem, ReaderTabInfo,
+    ActiveDialog, ActiveTab, AppState, ChatInfo, Chats, LibraryTabInfo, MenuAction, NoteTabInfo, PopupMenuItem, ReaderTabInfo,
     SplitTabOrientation, TabSplitState, ViewMode,
 };
 use zn_i18n::{Arg, MsgId};
@@ -120,6 +120,7 @@ impl TopBarView {
             library_visible,
             reader_tabs,
             note_tabs,
+            chats,
             left_open,
             right_open,
             active_custom_titlebar,
@@ -138,6 +139,7 @@ impl TopBarView {
                 st.is_tab_visible(&ActiveTab::Library),
                 st.reader_tabs.clone(),
                 st.note_tabs.clone(),
+                st.chats.clone(),
                 st.left_open,
                 st.right_open,
                 st.active_custom_titlebar,
@@ -257,6 +259,7 @@ impl TopBarView {
                     tab_split.as_ref(),
                     &reader_tabs,
                     &note_tabs,
+                    &chats,
                     eff_w,
                     draws_title_bar,
                     &theme,
@@ -948,6 +951,7 @@ impl TopBarView {
         tab_split: Option<&TabSplitState>,
         reader_tabs: &[ReaderTabInfo],
         note_tabs: &[NoteTabInfo],
+        chats: &Chats,
         eff_w: f32,
         draws_title_bar: bool,
         theme: &ThemeTokens,
@@ -1053,6 +1057,18 @@ impl TopBarView {
                     false,
                     true,
                 ),
+                ActiveTab::Chat(id) => {
+                    let chat = chats.get(*id);
+                    (
+                        SharedString::from(format!("topbar-tab-chat-{id}")),
+                        SharedString::from(format!("topbar-chat-tab-{id}")),
+                        Some(SharedString::from(format!("topbar-chat-close-{id}"))),
+                        chat.map_or("message-square-sparkle", ChatInfo::icon),
+                        chat.map_or_else(|| tr(MsgId::ChatNewChat), ChatInfo::label),
+                        false,
+                        false,
+                    )
+                }
             };
 
             let is_pinned = pinned_tabs.contains(tab);
@@ -1074,6 +1090,7 @@ impl TopBarView {
                 with_alpha(theme.muted_foreground, 0.75)
             };
             let chip_group = chip_id.clone();
+            let chip_name = chip_id.to_string();
             let tab_a11y_label = title.clone();
             let tab_for_select = tab.clone();
             let tab_for_mid = tab.clone();
@@ -1181,6 +1198,7 @@ impl TopBarView {
                 })
                 .when(!is_library, |d| {
                     d.min_w(px(56.))
+                        .debug_selector(move || chip_name)
                         .max_w(px(tab_max_w))
                         .flex_shrink(1.0)
                         .overflow_hidden()
@@ -1507,6 +1525,16 @@ impl TopBarView {
                 icon("plus", 14., theme.muted_foreground)
                     .group_hover("topbar-new-tab", move |s| s.text_color(hover_fg)),
             );
+        if let Some(last_tab) = last_tab.clone() {
+            // So does the space after the tabs.
+            strip = strip.on_drop::<DragTabPayload>(cx.listener(
+                move |this, payload: &DragTabPayload, _window, cx| {
+                    this.state.update(cx, |st, cx| {
+                        st.reorder_tab(&payload.tab, &last_tab, true, cx);
+                    });
+                },
+            ));
+        }
         if let Some(last_tab) = last_tab {
             let last_for_over = last_tab.clone();
             new_tab_btn = new_tab_btn
@@ -1704,6 +1732,7 @@ struct TopBarObserveSnapshot {
     library_visible: bool,
     reader_tabs: Vec<ReaderTabInfo>,
     note_tabs: Vec<NoteTabInfo>,
+    chats: Chats,
     left_open: bool,
     right_open: bool,
     active_custom_titlebar: bool,
@@ -1730,6 +1759,7 @@ impl TopBarObserveSnapshot {
             library_visible: st.is_tab_visible(&ActiveTab::Library),
             reader_tabs: st.reader_tabs.clone(),
             note_tabs: st.note_tabs.clone(),
+            chats: st.chats.clone(),
             left_open: st.left_open,
             right_open: st.right_open,
             active_custom_titlebar: st.active_custom_titlebar,
@@ -1749,6 +1779,7 @@ fn close_tab(st: &mut AppState, tab: &ActiveTab, cx: &mut Context<AppState>) {
         ActiveTab::Note(id) => st.close_note_tab(id, cx),
         ActiveTab::NewTab(id) => st.close_new_tab(id, cx),
         ActiveTab::Settings => st.close_settings(cx),
+        ActiveTab::Chat(id) => st.close_chat(*id, cx),
     }
 }
 
@@ -1897,6 +1928,18 @@ fn build_tab_context_menu(st: &AppState, tab: &ActiveTab) -> Vec<PopupMenuItem> 
             false,
             false,
             MenuAction::CloseTabSplit,
+        ));
+    }
+    if let ActiveTab::Chat(id) = tab {
+        items.push(PopupMenuItem::Separator);
+        items.push(menu_action(
+            tr(MsgId::ChatToSidebar),
+            Some("panel-right"),
+            None,
+            false,
+            false,
+            false,
+            MenuAction::MoveChatToSidebar(*id),
         ));
     }
     if !st.closed_tab_history.is_empty() {

@@ -74,7 +74,7 @@ use crate::contract::{
     ContextChipKind, ContextChipView, DynamicConfigKindView, DynamicConfigOptionView,
     PendingChangeView, PendingPermissionRequest, PendingQuestionView, PermissionChoiceKind,
     PermissionPosture, ProposalActionView, PromptPapers, ProposalReviewItem,
-    ProposalReviewStatus, QueuedQuestionView, SidebarLimits,
+    ProposalReviewStatus, QueuedQuestionView, ChatTabView, SidebarLimits,
     SignInView, ToolCallView, TrustWarningState, TrustedCitations, TurnPhase, contains_nul,
 };
 use crate::prompts::{PluginPrompt, PluginPrompts};
@@ -524,6 +524,9 @@ impl TurnTimestamp {
     }
 }
 
+/// Lets the user drag an element as the chat with this id. The host knows where it can go.
+pub type DragChat = std::rc::Rc<dyn Fn(Stateful<Div>, u64) -> Stateful<Div>>;
+
 /// Optional desktop Ely GPUI sidebar widget for Zinc's ACP chat integration.
 pub struct ChatSidebarView {
     rev: u64,
@@ -555,6 +558,11 @@ pub struct ChatSidebarView {
     expanded_change_details: BTreeSet<(String, usize)>,
     change_details_scroll: ScrollHandle,
     queued: Vec<QueuedQuestionView>,
+    /// The chats of the sidebar, this one among them.
+    tabs: Vec<ChatTabView>,
+    /// This chat is in a tab of the window and not in the sidebar.
+    in_tab: bool,
+    drag_chat: Option<DragChat>,
     context_chips: Vec<ContextChipView>,
     prompt_papers: PromptPapers,
     plugin_prompts: Vec<PluginPrompts>,
@@ -739,6 +747,9 @@ impl ChatSidebarView {
             expanded_change_details: BTreeSet::new(),
             change_details_scroll: ScrollHandle::new(),
             queued: Vec::new(),
+            tabs: Vec::new(),
+            in_tab: false,
+            drag_chat: None,
             context_chips: Vec::new(),
             prompt_papers: PromptPapers::default(),
             plugin_prompts: Vec::new(),
@@ -3799,7 +3810,129 @@ impl ChatSidebarView {
         list
     }
 
+    /// Which chats the header shows, and where this one is.
+    pub fn set_chat_tabs(&mut self, tabs: Vec<ChatTabView>, in_tab: bool, cx: &mut Context<Self>) {
+        if self.tabs != tabs || self.in_tab != in_tab {
+            (self.tabs, self.in_tab) = (tabs, in_tab);
+            cx.notify();
+        }
+    }
+
+    pub fn set_drag_chat(&mut self, drag: DragChat) {
+        self.drag_chat = Some(drag);
+    }
+
+    /// The name of the one chat, or a tab for each.
+    fn render_chat_tabs(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = cx.theme();
+        let (fg, text) = (theme.colors.fg, theme.text_size(TextSize::Sm));
+        let draggable = |el: Stateful<Div>, id: u64| match &self.drag_chat {
+            Some(drag) => drag(el, id),
+            None => el,
+        };
+        if self.in_tab || self.tabs.len() < 2 {
+            let title = div()
+                .id("chat-title")
+                .debug_selector(|| "chat-title".into())
+                .min_w_0()
+                .truncate()
+                .text_size(text)
+                .text_color(fg)
+                .child(zn_ui_theme::tr(zn_i18n::MsgId::ChatTitle));
+            return match self.tabs.first() {
+                Some(tab) if !self.in_tab => draggable(title, tab.id).into_any_element(),
+                _ => title.into_any_element(),
+            };
+        }
+        // Drawn like the tabs of the window.
+        let app = cx.try_global::<zn_ui_theme::ThemeTokens>().cloned().unwrap_or_default();
+        let hover_bg = zn_ui_theme::with_alpha(app.foreground, 0.08);
+        let close_hover_bg = zn_ui_theme::with_alpha(app.foreground, 0.12);
+        let tabs = self.tabs.iter().map(|tab| {
+            let id = tab.id;
+            let (show, close) = (cx.entity().downgrade(), cx.entity().downgrade());
+            let (icon, icon_color) = match tab.asks {
+                true => ("circle-help", app.warning),
+                false if tab.shown => ("message-square-sparkle", app.foreground),
+                false => ("message-square-sparkle", app.muted_foreground),
+            };
+            let el = div()
+                .id(("chat-tab", id))
+                .debug_selector(move || format!("chat-tab-{id}"))
+                .role(gpui::Role::Tab)
+                .aria_label(tab.title.clone())
+                .aria_selected(tab.shown)
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .h(px(28. * app.scale.max(1.)))
+                .min_w(px(56.))
+                .max_w(px(168.))
+                .flex_shrink(1.)
+                .overflow_hidden()
+                .pl(px(8.))
+                .pr(px(3.))
+                .rounded(px(app.radius_md))
+                .border_1()
+                .cursor_pointer()
+                .map(|el| match tab.shown {
+                    true => el.bg(app.background).border_color(app.border).shadow(app.sm_shadow()),
+                    false => el
+                        .border_color(gpui::transparent_black())
+                        .hover(move |style| style.bg(hover_bg)),
+                })
+                .tooltip(Tooltip::text(tab.title.clone()))
+                .on_click(move |_, _, cx| {
+                    let _ = show.update(cx, |this, _| this.emit_event(ChatSidebarEvent::ShowChat { id }));
+                })
+                .child(zn_ui_theme::icon(icon, 14., icon_color).flex_none())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(13. * app.scale))
+                        .font_weight(if tab.shown { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                        .text_color(if tab.shown { app.foreground } else { app.muted_foreground })
+                        .child(tab.title.clone()),
+                )
+                .child(
+                    div()
+                        .id(("chat-tab-close", id))
+                        .debug_selector(move || format!("chat-tab-close-{id}"))
+                        .role(gpui::Role::Button)
+                        .aria_label(zn_ui_theme::tr(zn_i18n::MsgId::ChatCloseChat))
+                        .flex()
+                        .flex_none()
+                        .size(px(20.))
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(app.radius_sm))
+                        .hover(move |style| style.bg(close_hover_bg))
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            let _ = close.update(cx, |this, _| {
+                                this.emit_event(ChatSidebarEvent::CloseChat { id })
+                            });
+                        })
+                        .child(zn_ui_theme::icon("x", 12., app.muted_foreground)),
+                );
+            draggable(el, id)
+        });
+        div()
+            .id("chat-tabs")
+            .role(gpui::Role::TabList)
+            .flex()
+            .gap(px(2.))
+            .min_w_0()
+            .overflow_hidden()
+            .children(tabs.collect::<Vec<_>>())
+            .into_any_element()
+    }
+
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let chat_tabs = self.render_chat_tabs(cx);
         let theme = cx.theme();
         let colors = theme.colors.clone();
         let waiting = self.waiting_for_user();
@@ -3858,6 +3991,12 @@ impl ChatSidebarView {
                 dot.into_any_element()
             }
         };
+        let weak_move = cx.entity().downgrade();
+        let (move_icon, move_tip) = if self.in_tab {
+            (IconName::PanelRight, zn_i18n::MsgId::ChatToSidebar)
+        } else {
+            (IconName::ExternalLink, zn_i18n::MsgId::ChatOpenAsTab)
+        };
         let weak_new = cx.entity().downgrade();
         let weak_settings = cx.entity().downgrade();
         let weak_close = cx.entity().downgrade();
@@ -3891,20 +4030,16 @@ impl ChatSidebarView {
                     .items_center()
                     .gap(px(7.))
                     .min_w_0()
-                    .child(
-                        div()
-                            .text_size(theme.text_size(TextSize::Sm))
-                            .text_color(colors.fg)
-                            .child(zn_ui_theme::tr(zn_i18n::MsgId::ChatTitle)),
-                    )
-                    .child(status_dot),
+                    .child(chat_tabs)
+                    .child(div().flex_none().child(status_dot)),
             )
             .child(
                 div()
                     .flex_row_dir(ui_dir)
+                    .flex_none()
                     .items_center()
                     .gap(px(2.))
-                    .child(
+                    .child(div().debug_selector(|| "chat-new".into()).child(
                         IconButton::new("sidebar-new-chat", IconName::Plus)
                             .variant(ButtonVariant::Ghost)
                             .size(ControlSize::Sm)
@@ -3919,7 +4054,18 @@ impl ChatSidebarView {
                                     cx.notify();
                                 });
                             }),
-                    )
+                    ))
+                    .child(div().debug_selector(|| "chat-move".into()).child(
+                        IconButton::new("chat-move", move_icon)
+                            .variant(ButtonVariant::Ghost)
+                            .size(ControlSize::Sm)
+                            .tooltip(zn_ui_theme::tr(move_tip))
+                            .disabled(self.tabs.is_empty())
+                            .on_click(move |_, _, cx| {
+                                let _ = weak_move
+                                    .update(cx, |this, _| this.emit_event(ChatSidebarEvent::MoveChat));
+                            }),
+                    ))
                     .child(
                         IconButton::new("sidebar-settings-toggle", IconName::Settings)
                             .variant(ButtonVariant::Ghost)
@@ -3932,7 +4078,7 @@ impl ChatSidebarView {
                                 });
                             }),
                     )
-                    .child(
+                    .when(!self.in_tab, |row| row.child(
                         IconButton::new("sidebar-close", IconName::X)
                             .variant(ButtonVariant::Ghost)
                             .size(ControlSize::Sm)
@@ -3943,7 +4089,7 @@ impl ChatSidebarView {
                                     cx.notify();
                                 });
                             }),
-                    ),
+                    )),
             )
             .when(working_live, |el| {
                 el.child(

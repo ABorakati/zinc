@@ -7910,6 +7910,7 @@ fn collect_tabs_switcher_entries(
     let kind_note = tr(MsgId::ListChildNote);
     let kind_new_tab = tr(MsgId::ChromeSwitcherNewTab);
     let kind_settings = tr(MsgId::TabSettings);
+    let kind_chat = tr(MsgId::ChatTitle);
     for tab in st.all_tabs_in_order() {
         let (title, tab_icon, kind, is_active, is_pinned, is_split) = match &tab {
             ActiveTab::Library => (
@@ -7965,6 +7966,16 @@ fn collect_tabs_switcher_entries(
                 kind_new_tab.to_string(),
                 "sparkles",
                 kind_new_tab.clone(),
+                st.active_tab == tab,
+                st.pinned_tabs.contains(&tab),
+                st.tab_split
+                    .as_ref()
+                    .is_some_and(|s| s.primary == tab || s.secondary == tab),
+            ),
+            ActiveTab::Chat(id) => (
+                st.chats.get(*id).map_or_else(|| kind_chat.clone(), |chat| chat.label()).to_string(),
+                "message-square-sparkle",
+                kind_chat.clone(),
                 st.active_tab == tab,
                 st.pinned_tabs.contains(&tab),
                 st.tab_split
@@ -8033,6 +8044,7 @@ fn collect_tabs_switcher_entries(
             ActiveTab::Note(_) => ("file-pen", kind_note.clone()),
             ActiveTab::NewTab(_) => ("sparkles", kind_new_tab.clone()),
             ActiveTab::Settings => ("settings", kind_settings.clone()),
+            ActiveTab::Chat(_) => ("message-square-sparkle", kind_chat.clone()),
         };
         let title = if entry.title.trim().is_empty() {
             kind.to_string()

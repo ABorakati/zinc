@@ -1521,6 +1521,10 @@ impl AppState {
                 self.close_new_tab(&id, cx);
                 true
             }
+            ActiveTab::Chat(id) => {
+                self.close_chat(id, cx);
+                true
+            }
             ActiveTab::Settings => {
                 self.close_settings(cx);
                 true

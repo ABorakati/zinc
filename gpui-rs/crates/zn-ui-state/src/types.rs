@@ -20,6 +20,8 @@ pub enum ActiveTab {
     Note(String),
     NewTab(String),
     Settings,
+    /// A chat with an assistant, by [`ChatInfo::id`](crate::ChatInfo::id).
+    Chat(u64),
 }
 
 /// Split direction for a 2-pane split tab view.
@@ -1111,6 +1113,7 @@ pub enum MenuAction {
     CloseTabSplit,
     /// Close the specified tab (ignores `ActiveTab::Library`).
     CloseTab(ActiveTab),
+    MoveChatToSidebar(u64),
     /// Relate every pair of currently selected items to each other.
     RelateSelectedItems,
     /// Remove relations between every pair of currently selected items.

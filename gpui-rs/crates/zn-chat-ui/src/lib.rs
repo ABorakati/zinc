@@ -39,7 +39,7 @@ pub use contract::{
     DynamicConfigChoiceView, DynamicConfigKindView, DynamicConfigOptionView,
     PendingQuestionView, PermissionChoiceKind, PermissionChoiceView, QuestionFieldKindView,
     QuestionFieldView, QuestionOptionView, QuestionReply, QuestionTextFormat,
-    CatalogEntryState, CatalogEntryView, CatalogView, ContextChipKind, ContextChipView, PendingChangeView, PendingPermissionRequest, SignInMethodView, SignInView, PermissionPosture, ProposalActionView, ProposalReviewItem, PromptPapers, QueuedQuestionView,
+    CatalogEntryState, CatalogEntryView, CatalogView, ContextChipKind, ContextChipView, PendingChangeView, PendingPermissionRequest, SignInMethodView, SignInView, PermissionPosture, ProposalActionView, ProposalReviewItem, PromptPapers, QueuedQuestionView, ChatTabView,
     ProposalReviewStatus, ReaderContextRef, SafeCitationTarget, SelectionItemRef, SidebarLimits,
     ToolCallView, TrustWarningState, TrustedCitations, TurnPhase,
     default_external_cli_trust_notice, format_quotes_for_prompt, is_valid_citation_locator,
@@ -51,5 +51,5 @@ pub use security::{
     parse_trusted_citation_uri, sanitize_display_text, sanitize_untrusted_markdown,
     split_inline_citations, validate_trusted_source,
 };
-pub use sidebar::{ChatSidebarConfig, ChatSidebarView, SidebarEventSink};
+pub use sidebar::{DragChat, ChatSidebarConfig, ChatSidebarView, SidebarEventSink};
 pub use widget::{ChatMessageItem, EventSink, PluginChatConfig, PluginChatView};

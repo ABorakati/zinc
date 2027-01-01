@@ -563,7 +563,7 @@ impl AppState {
             }
             ActiveTab::Note(id) => (id.as_str(), "note", None),
             ActiveTab::Settings => ("settings", "settings", None),
-            ActiveTab::Library | ActiveTab::NewTab(_) => ("library", "library", None),
+            ActiveTab::Library | ActiveTab::NewTab(_) | ActiveTab::Chat(_) => ("library", "library", None),
         };
         TabRef {
             id: id.to_owned(),

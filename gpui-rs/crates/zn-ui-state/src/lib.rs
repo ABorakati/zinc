@@ -23,6 +23,7 @@ pub use zn_services::{WatchedFileAction, WatchedFolderConfig, WatchedFoldersSett
 pub use zn_engine_ctl::zotero_compat::ZoteroPortState;
 #[cfg(not(target_arch = "wasm32"))]
 pub use backend::LibraryCopyRow;
+pub use backend::{ChatInfo, ChatPlace, Chats};
 #[cfg(target_arch = "wasm32")]
 pub use backend::register_web_add_by_identifier_hook;
 #[cfg(target_arch = "wasm32")]

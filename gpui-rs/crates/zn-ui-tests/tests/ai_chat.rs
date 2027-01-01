@@ -200,6 +200,109 @@ fn open_app<'a>(
 }
 
 #[gpui::test]
+fn several_chats_move_between_the_sidebar_and_the_tabs(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("chat-tabs").expect("temp library");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let (app, state, vcx) = open_app(cx, &fixture, true);
+    app.update(vcx, |app, cx| app.set_chat_sidebar_open(true, cx));
+    draw(vcx);
+    let at = |vcx: &mut VisualTestContext, selector: &'static str| {
+        vcx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} should be drawn")).center()
+    };
+    let click = |vcx: &mut VisualTestContext, selector: &'static str| {
+        let at = at(vcx, selector);
+        vcx.simulate_click(at, Modifiers::default());
+        draw(vcx);
+    };
+    let drag = |vcx: &mut VisualTestContext, from: &'static str, to: &'static str| {
+        let from = at(vcx, from);
+        vcx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+        vcx.simulate_mouse_move(from + point(px(9.), px(3.)), MouseButton::Left, Modifiers::default());
+        draw(vcx);
+        // Places to drop a tab are only there during a drag.
+        let to = at(vcx, to);
+        for _ in 0..2 {
+            vcx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+            draw(vcx);
+        }
+        vcx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        draw(vcx);
+    };
+    // (the sidebar's chats, the one shown, the active tab)
+    let places = |vcx: &mut VisualTestContext| {
+        state.read_with(vcx, |st, _| {
+            let side: Vec<u64> = st.chats.in_sidebar().map(|chat| chat.id).collect();
+            (side, st.chats.shown, st.active_tab.clone())
+        })
+    };
+    let ask = |vcx: &mut VisualTestContext, text: &str| {
+        vcx.update(|window, cx| {
+            app.update(cx, |app, cx| app.focus_chat_composer_for_test(window, cx));
+        });
+        vcx.simulate_input(text);
+        vcx.simulate_keystrokes("enter");
+        draw(vcx);
+    };
+
+    // An empty chat only starts again.
+    click(vcx, "chat-new");
+    assert_eq!(places(vcx), (vec![1], Some(1), ActiveTab::Library));
+    ask(vcx, "sleep and memory");
+    app.update(vcx, |app, cx| app.push_chat_answer_for_test("first", "Sleep helps.", cx));
+    draw(vcx);
+    assert_eq!(state.read_with(vcx, |st, _| st.chats.list[0].title.clone()), "sleep and memory");
+    click(vcx, "chat-new");
+    assert_eq!(places(vcx), (vec![1, 2], Some(2), ActiveTab::Library));
+    assert!(vcx.debug_bounds("answer-read-first").is_none(), "the new chat is empty");
+    click(vcx, "chat-tab-1");
+    assert!(vcx.debug_bounds("answer-read-first").is_some());
+
+    // Dragged behind the tabs, and back.
+    drag(vcx, "chat-tab-1", "topbar-new-tab");
+    assert_eq!(places(vcx), (vec![2], Some(2), ActiveTab::Chat(1)));
+    assert!(vcx.debug_bounds("answer-read-first").is_some(), "it is shown in its tab");
+    drag(vcx, "topbar-tab-chat-1", "zinc-chat-sidebar-mounted");
+    assert_eq!(places(vcx), (vec![1, 2], Some(1), ActiveTab::Library));
+
+    // Dropped beside the library, or in the middle of the window.
+    drag(vcx, "chat-tab-1", "split-drop-right");
+    let split = state.read_with(vcx, |st, _| st.tab_split.clone()).expect("two tabs side by side");
+    assert_eq!((split.primary, split.secondary), (ActiveTab::Library, ActiveTab::Chat(1)));
+    assert!(vcx.debug_bounds("answer-read-first").is_some());
+    drag(vcx, "topbar-tab-chat-1", "zinc-chat-sidebar-mounted");
+    assert_eq!(places(vcx), (vec![1, 2], Some(1), ActiveTab::Library));
+    assert!(state.read_with(vcx, |st, _| st.tab_split.is_none()));
+    drag(vcx, "chat-tab-1", "zinc-tab-area");
+    assert_eq!(places(vcx), (vec![2], Some(2), ActiveTab::Chat(1)));
+    drag(vcx, "topbar-tab-chat-1", "zinc-chat-sidebar-mounted");
+
+    // The sidebar closes with its last chat, and opens for one that comes back.
+    click(vcx, "chat-tab-close-2");
+    assert_eq!(places(vcx), (vec![1], Some(1), ActiveTab::Library));
+    click(vcx, "chat-move");
+    assert_eq!(places(vcx), (vec![], None, ActiveTab::Chat(1)));
+    assert!(!app.read_with(vcx, |app, _| app.is_chat_sidebar_open()));
+    click(vcx, "chat-move");
+    assert_eq!(places(vcx), (vec![1], Some(1), ActiveTab::Library));
+    assert!(app.read_with(vcx, |app, _| app.is_chat_sidebar_open()));
+
+    // Closed like a tab, and opened again with what was said.
+    click(vcx, "chat-move");
+    state.update(vcx, |st, cx| st.close_active_tab(cx));
+    draw(vcx);
+    assert!(vcx.debug_bounds("answer-read-first").is_none());
+    state.update(vcx, |st, cx| st.reopen_closed_tab(cx));
+    draw(vcx);
+    assert_eq!(places(vcx).2, ActiveTab::Chat(1));
+    assert!(vcx.debug_bounds("answer-read-first").is_some());
+
+    // Off closes them all.
+    state.update(vcx, |st, cx| st.set_ai_chat_enabled(false, cx));
+    draw(vcx);
+    assert_eq!(places(vcx), (vec![], None, ActiveTab::Library));
+}
+
+#[gpui::test]
 fn ai_chat_is_gone_while_it_is_off(cx: &mut TestAppContext) {
     let fixture = TempLibraryFixture::empty("chat-off").expect("temp library");
     let _env = EnvIsolationGuard::enter(Some(&fixture));

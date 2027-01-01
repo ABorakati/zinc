@@ -642,6 +642,16 @@ pub struct CustomAgentSetting {
     pub env: BTreeMap<String, String>,
 }
 
+/// What the chats save together.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SharedSettings {
+    pub acknowledged_agents: Vec<String>,
+    pub search_folders: Vec<String>,
+    pub custom_agent: Option<CustomAgentSetting>,
+    pub chosen_options: ChosenOptions,
+    pub helper_model: Option<HelperModel>,
+}
+
 /// Host callbacks invoked outside controller locks.
 pub enum HostAction {
     OpenCitation(SafeCitationTarget),
@@ -2651,6 +2661,8 @@ pub struct ChatController {
     status_banner: Option<String>,
     next_turn_seq: u64,
     next_msg_seq: u64,
+    /// Before the ids of messages, which reading aloud finds among all chats.
+    id_prefix: String,
 
     // Lazy runtime handles: ALL `None` when disabled!
     discovery_rx: Option<mpsc::Receiver<Vec<AgentStatus>>>,
@@ -2794,6 +2806,7 @@ impl ChatController {
             status_banner: None,
             next_turn_seq: 1,
             next_msg_seq: 1,
+            id_prefix: String::new(),
             discovery_rx: None,
             worker: None,
             worker_events: None,
@@ -2810,6 +2823,59 @@ impl ChatController {
             ctrl.refresh_agents();
         }
         ctrl
+    }
+
+    /// Starts a further chat with the assistants that `other` has found already. Made with
+    /// `enabled: false`, so that it did not look for them itself.
+    pub fn start_beside(&mut self, other: &ChatController) {
+        self.enabled = other.enabled;
+        self.agents = other.agents.clone();
+        self.commands = other.commands.clone();
+        self.sync_bridge_flags();
+        self.dirty = true;
+    }
+
+    /// Ends the assistant. What was said stays.
+    pub fn close(&mut self) {
+        self.resume = false;
+        self.disconnect_agent_only("chat closed");
+    }
+
+    /// Keeps the ids of this chat's messages apart from those of other chats.
+    pub fn set_chat_id(&mut self, id: u64) {
+        self.id_prefix = format!("c{id}-");
+    }
+
+    /// Takes over what another chat changed in the settings all chats share.
+    pub fn take_shared_settings(&mut self, other: &SharedSettings) {
+        self.acknowledged_agents = other.acknowledged_agents.iter().cloned().collect();
+        self.chosen_options = other.chosen_options.clone();
+        self.helpers.chosen = other.helper_model.clone();
+        self.sync_trust_for_selected_agent();
+        if self.search_folders != other.search_folders || self.custom_agent != other.custom_agent {
+            self.search_folders = other.search_folders.clone();
+            self.custom_agent = other.custom_agent.clone();
+            self.refresh_agents();
+        }
+        self.dirty = true;
+    }
+
+    /// The first question, as the name of the chat.
+    pub fn title(&self) -> Option<String> {
+        let first = self.messages.iter().find(|m| m.role == ChatRole::User)?;
+        let line = first.markdown.lines().next().unwrap_or_default().trim();
+        let mut title: String = line.chars().take(60).collect();
+        if title.len() < line.len() {
+            title.push('\u{2026}');
+        }
+        Some(title)
+    }
+
+    /// Whether the assistant can only go on after an answer of the user.
+    pub fn waits_for_user(&self) -> bool {
+        !self.waiting.is_empty()
+            || !self.pending_questions.is_empty()
+            || self.shown_permissions().next().is_some()
     }
 
     /// Creates a `ResearchWorkflowBridge` backed by this controller.
@@ -3868,6 +3934,9 @@ impl ChatController {
             }
             // Reading answers aloud is the app's: it has the voices.
             ChatSidebarEvent::ReadAnswer { .. }
+            | ChatSidebarEvent::ShowChat { .. }
+            | ChatSidebarEvent::CloseChat { .. }
+            | ChatSidebarEvent::MoveChat
             | ChatSidebarEvent::PauseAnswer
             | ChatSidebarEvent::ResumeAnswer
             | ChatSidebarEvent::StopAnswer
@@ -5848,7 +5917,7 @@ impl ChatController {
     }
 
     fn alloc_msg_id(&mut self, prefix: &str) -> String {
-        let id = format!("{prefix}-{}", self.next_msg_seq);
+        let id = format!("{}{prefix}-{}", self.id_prefix, self.next_msg_seq);
         self.next_msg_seq = self.next_msg_seq.saturating_add(1);
         id
     }
