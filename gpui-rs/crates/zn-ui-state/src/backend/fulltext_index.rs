@@ -169,8 +169,7 @@ mod native {
         let mut report = IndexReport::default();
         for row in rows {
             if progress.stopped() {
-                report.stopped = true;
-                return Ok(report);
+                break;
             }
             let key = row.get_str("item_key").ok_or_else(|| CoreError::Sql("Missing attachment key".into()))?;
             let _lock = INDEX_WRITES.lock().unwrap_or_else(|error| error.into_inner());
@@ -188,7 +187,9 @@ mod native {
             }
             progress.processed.fetch_add(1, Ordering::Relaxed);
         }
-        if rebuild {
+        // Also when the stop came during the last file.
+        report.stopped = progress.stopped();
+        if rebuild && !report.stopped {
             let _lock = INDEX_WRITES.lock().unwrap_or_else(|error| error.into_inner());
             rebuild_search_index(db)?;
         }
@@ -304,6 +305,9 @@ mod native {
                 ToastKind::Info,
                 cx,
             );
+            if let Some(shown) = self.toasts.iter_mut().find(|shown| shown.id == toast) {
+                shown.action = Some(ToastAction::StopSearchIndex);
+            }
             self.run_index_job(rebuild, Some((toast, title)), cx);
         }
 
@@ -407,6 +411,16 @@ mod native {
             state.update(cx, |st, cx| {
                 st.queue_missing_file_index(cx);
                 assert!(st.fulltext_index_progress.is_none(), "the user stopped it");
+                st.start_index_maintenance(true, cx);
+                assert!(st.toasts.iter().any(|shown| shown.action == Some(ToastAction::StopSearchIndex)), "at once");
+                // No file is left to read: a stop still counts.
+                st.stop_search_index(cx);
+            });
+            cx.run_until_parked();
+            state.update(cx, |st, cx| {
+                let shown: Vec<_> = st.toasts.iter().map(|shown| shown.title.to_string()).collect();
+                assert!(shown.contains(&zn_i18n::t(zn_i18n::MsgId::ToastSearchIndexStopped).to_string()), "{shown:?}");
+                assert!(!shown.contains(&zn_i18n::t(zn_i18n::MsgId::ToastSearchIndexRebuilt).to_string()));
                 st.start_index_maintenance(false, cx);
             });
             cx.run_until_parked();
