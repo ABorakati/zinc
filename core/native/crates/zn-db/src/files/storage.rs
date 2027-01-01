@@ -2972,7 +2972,7 @@ impl<'a> AgentFolders<'a> {
         let name = path_basename(from);
         let files = self.files.get(paper).map(Vec::as_slice).unwrap_or_default();
         let mut dir = first.clone();
-        for i in 2.. {
+        for i in 2..1000 {
             let key = normalized_path_cmp_key(&dir);
             let given = self.given.get(&key);
             let to = join_path(&dir, &[name]);

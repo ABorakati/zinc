@@ -2052,6 +2052,45 @@ mod tests {
     }
 
     #[test]
+    fn a_moved_file_takes_its_new_name_as_title_only_when_the_settings_say_so() {
+        use crate::files::storage::{StoragePatch, set_storage};
+
+        let dir = std::env::temp_dir().join(format!("zn-move-title-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_file = dir.join("lib.sqlite").to_string_lossy().into_owned();
+        let db = RusqliteBackend::open_library(&db_file).unwrap();
+        let file = dir.join("scan.pdf");
+        std::fs::write(&file, "pdf").unwrap();
+        db.execute_batch(&format!(
+            "INSERT INTO items(key, item_type, title, creators_summary, year, data, date_added, date_modified)
+               VALUES('PAPERAA2', 'journalArticle', 'Quiet rooms', 'Quarles', 2020, '{{}}', '', '');
+             INSERT INTO items(key, item_type, parent_key, title, data, date_added, date_modified)
+               VALUES('SCANAAA2', 'attachment', 'PAPERAA2', 'PDF', '{{}}', '', '');
+             INSERT INTO attachments(item_key, link_mode, content_type, path)
+               VALUES('SCANAAA2', 'linked_file', 'application/pdf', '{}');",
+            file.to_string_lossy()
+        ))
+        .unwrap();
+        for (action, rename, rename_title, follows) in [
+            (OrganizeAction::Move, true, true, true),
+            (OrganizeAction::Move, true, false, false),
+            (OrganizeAction::Move, false, true, false),
+            (OrganizeAction::Copy, true, true, false),
+        ] {
+            let patch = StoragePatch { rename: Some(rename), rename_title: Some(rename_title), ..Default::default() };
+            set_storage(Some(&db_file), &patch).unwrap();
+            let to = Some(dir.join("papers").to_string_lossy().into_owned());
+            let request = OrganizeRequest { action, keys: vec!["SCANAAA2".to_owned()], dir: to, collection_key: None };
+            let plan = plan_organize(&db, Some(&db_file), None, &request).unwrap();
+            let name = if rename { "Quarles - 2020 - Quiet rooms.pdf" } else { "scan.pdf" };
+            assert_eq!(crate::files::storage::path_basename(&plan.items[0].to), name);
+            assert_eq!(plan.items[0].title.as_deref(), follows.then_some(name), "{rename} {rename_title}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_requested_name_fits_into_a_file_name() {
         let long = "\u{6f22}".repeat(150);
         let name = requested_file_name(&long, ".pdf").unwrap();
