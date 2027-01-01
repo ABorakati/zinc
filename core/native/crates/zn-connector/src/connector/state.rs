@@ -34,6 +34,9 @@ pub struct UiSelection {
     pub kind: SelectionKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    /// The library that is open. `None`: My Library, or the library of the collection.
+    #[serde(rename = "libraryId", default, skip_serializing_if = "Option::is_none")]
+    pub library_id: Option<i64>,
 }
 
 impl Default for UiSelection {
@@ -41,6 +44,7 @@ impl Default for UiSelection {
         Self {
             kind: SelectionKind::Library,
             key: None,
+            library_id: None,
         }
     }
 }
@@ -150,6 +154,7 @@ impl ConnectorState {
         let Some(kind) = SelectionKind::from_str(kind_str) else {
             return false;
         };
+        let library_id = obj.get("libraryId").and_then(Value::as_i64);
         let next = if matches!(kind, SelectionKind::Collection | SelectionKind::Search) {
             let Some(key) = obj.get("key").and_then(Value::as_str) else {
                 return false;
@@ -160,9 +165,10 @@ impl ConnectorState {
             UiSelection {
                 kind,
                 key: Some(key.to_owned()),
+                library_id,
             }
         } else {
-            UiSelection { kind, key: None }
+            UiSelection { kind, key: None, library_id }
         };
         self.inner
             .lock()
@@ -184,6 +190,7 @@ impl ConnectorState {
             UiSelection {
                 kind: sel.kind,
                 key: None,
+                library_id: sel.library_id,
             }
         };
         self.inner
@@ -349,6 +356,7 @@ mod tests {
             UiSelection {
                 kind: SelectionKind::Collection,
                 key: Some("COLLAAA2".into()),
+                library_id: None,
             }
         );
 
@@ -366,8 +374,12 @@ mod tests {
             UiSelection {
                 kind: SelectionKind::Trash,
                 key: None,
+                library_id: None,
             }
         );
+
+        assert!(st.set_selection(&json!({ "kind": "library", "libraryId": 2 })));
+        assert_eq!(st.get_selection().library_id, Some(2));
     }
 
     #[test]

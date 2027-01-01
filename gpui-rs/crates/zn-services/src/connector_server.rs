@@ -1443,7 +1443,12 @@ impl UiSelectionState {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
 
-        let connector_sel = to_connector_selection(normalized_kind, clean_key.as_deref(), clean_col.as_deref());
+        let connector_sel = to_connector_selection(
+            normalized_kind,
+            clean_key.as_deref(),
+            clean_col.as_deref(),
+            library_id.max(1),
+        );
         let _ = self.connector_state.set_selection_typed(connector_sel);
 
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1517,10 +1522,15 @@ impl UiSelectionState {
             .and_then(Value::as_i64)
             .filter(|&n| n >= 1);
 
-        let connector_sel = to_connector_selection(kind, key.as_deref(), collection_key.as_deref());
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let connector_sel = to_connector_selection(
+            kind,
+            key.as_deref(),
+            collection_key.as_deref(),
+            next_lib.unwrap_or(guard.library_id),
+        );
         let _ = self.connector_state.set_selection_typed(connector_sel);
 
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.kind = kind.to_owned();
         guard.key = key;
         guard.collection_key = collection_key;
@@ -1690,34 +1700,21 @@ fn to_connector_selection(
     kind: &str,
     key: Option<&str>,
     collection_key: Option<&str>,
+    library_id: i64,
 ) -> UiSelection {
-    match kind {
-        "collection" => match collection_key.or(key).filter(|k| is_valid_key_token(k)) {
-            Some(col) => UiSelection {
-                kind: SelectionKind::Collection,
-                key: Some(col.to_owned()),
-            },
-            None => UiSelection::default(),
-        },
-        "search" => match key.filter(|k| is_valid_key_token(k)) {
-            Some(k) => UiSelection {
-                kind: SelectionKind::Search,
-                key: Some(k.to_owned()),
-            },
-            None => UiSelection::default(),
-        },
-        "unfiled" => UiSelection {
-            kind: SelectionKind::Unfiled,
-            key: None,
-        },
-        "trash" => UiSelection {
-            kind: SelectionKind::Trash,
-            key: None,
-        },
-        _ => UiSelection {
-            kind: SelectionKind::Library,
-            key: None,
-        },
+    let (kind, key) = match kind {
+        "collection" => (SelectionKind::Collection, collection_key.or(key)),
+        "search" => (SelectionKind::Search, key),
+        "unfiled" => (SelectionKind::Unfiled, None),
+        "trash" => (SelectionKind::Trash, None),
+        _ => (SelectionKind::Library, None),
+    };
+    let key = key.filter(|k| is_valid_key_token(k)).map(str::to_owned);
+    let needs_key = matches!(kind, SelectionKind::Collection | SelectionKind::Search);
+    UiSelection {
+        kind: if needs_key && key.is_none() { SelectionKind::Library } else { kind },
+        key,
+        library_id: Some(library_id),
     }
 }
 
@@ -8270,6 +8267,57 @@ mod reader_tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{db_path_str}{suffix}"));
         }
+    }
+
+    #[test]
+    fn a_pdf_from_the_zotero_connector_is_stored() {
+        let dir = std::env::temp_dir().join(format!("zn-connector-save-pdf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("library.sqlite").to_string_lossy().into_owned();
+        drop(RusqliteBackend::open_library(&db_path).expect("init temp sqlite"));
+        let server = ConnectorServerHandle::start(ConnectorServerConfig {
+            port: 0,
+            fallback_ephemeral: true,
+            retry_preferred: false,
+            db_path: Some(db_path.clone()),
+        })
+        .expect("start connector server");
+        let agent = ureq::Agent::config_builder().http_status_as_error(false).build().new_agent();
+        // The requests of the Zotero Connector 5.0.218 in Firefox, in its order.
+        let send = |path: &str, content_type: &str, metadata: Option<&str>, body: &[u8]| {
+            let mut request = agent
+                .post(format!("{}/connector/{path}", server.base_url()))
+                .header("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:150.0) Gecko/20100101 Firefox/150.0")
+                .header("Origin", "moz-extension://11111111-2222-3333-4444-555555555555")
+                .header("X-Zotero-Version", "5.0.218")
+                .header("X-Zotero-Connector-API-Version", "3")
+                .header("Content-Type", content_type);
+            if let Some(metadata) = metadata {
+                request = request.header("X-Metadata", metadata);
+            }
+            let answer = request.send(body).expect(path);
+            let status = answer.status().as_u16();
+            (status, answer.into_body().read_to_string().expect(path))
+        };
+        let json = "application/json";
+        let paper = json!({ "id": "a1", "itemType": "journalArticle", "title": "Quiet rooms", "attachments": [], "tags": [], "notes": [] });
+        let saved = send("saveItems", json, None, json!({ "sessionID": "S1", "uri": "https://example.org/", "items": [paper] }).to_string().as_bytes());
+        assert_eq!(saved.0, 201, "{saved:?}");
+        let (_, target) = send("getSelectedCollection", json, None, b"{}");
+        assert_eq!(serde_json::from_str::<Value>(&target).expect("json")["filesEditable"], true);
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        pdf.resize(3_000_000, b' ');
+        let metadata = r#"{"id":"b1","url":"https://example.org/paper.pdf","contentType":"application/pdf","parentItemID":"a1","title":"Full Text PDF"}"#;
+        let stored = send("saveAttachment?sessionID=S1", "application/pdf", Some(metadata), &pdf);
+        assert_eq!(stored.0, 201, "{stored:?}");
+        let db = RusqliteBackend::open_existing(&db_path).expect("open");
+        let files = db.query_rows("SELECT path FROM attachments WHERE content_type = 'application/pdf'", &[]).expect("rows");
+        assert_eq!(files.len(), 1);
+        let path = files[0].get_str("path").expect("path").replace("storage:", "");
+        assert_eq!(std::fs::read(&path).expect("the file").len(), pdf.len());
+        drop((db, server));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

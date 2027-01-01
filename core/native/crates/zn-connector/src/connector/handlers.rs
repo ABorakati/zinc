@@ -5,14 +5,14 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use crate::connector::attachments::{store_web_attachment_with, StoreOpts};
+use crate::additems::api::AddFileEnv;
+use crate::connector::attachments::{resolve_storage_context, store_web_attachment_with, StoreOpts};
 use crate::connector::items::{convert_tags, resolve_iso_now, save_translated_item_at, val_to_str};
 use crate::connector::proxy::{proxy_from, to_proper};
 use crate::connector::session::{SaveSession, SessionAction, SessionManager};
 use crate::connector::state::{current_epoch_ms, ConnectorState};
 use crate::connector::targets::{
-    resolve_target, selected_collection, selected_collection_response, target_id_for,
-    ResolvedTarget,
+    resolve_target, save_target, selected_collection_response, ResolvedTarget, SaveTarget,
 };
 use crate::references::ids::item_doi;
 use crate::references::sources::decode_page;
@@ -24,7 +24,8 @@ use zn_base::util::netguard::ParsedUrl;
 use zn_base::util::platform_dirs::join_path;
 use zn_db::db::items::{create_item, get_item_detail, CreateItemOptions};
 use zn_db::files::replace::decode_base64;
-use zn_db::files::storage::{path_dirname, FilesConfig, StorageView};
+use zn_db::db::libraries::{get_library, library_of_item};
+use zn_db::files::storage::{effective_base_dir, own_storage_dir, path_dirname, FilesConfig, StorageView};
 use zn_io::bibtex::parse_bibtex_json;
 use zn_io::csljson::parse_csl_json;
 use zn_io::csv::parse_csv_json;
@@ -458,8 +459,31 @@ fn new_session(
         .map_err(|_| error_reply(409, "SESSION_EXISTS"))
 }
 
-fn current_collection(ctx: &ConnectorCtx<'_>) -> CoreResult<Option<String>> {
-    Ok(selected_collection(ctx.db, ctx.state)?.map(|c| c.key))
+/// What the additems functions need to know about the folders of this library file.
+fn add_file_env(ctx: &ConnectorCtx<'_>, now_iso: &str) -> AddFileEnv {
+    let (files, storage) = resolve_storage_context(ctx.db_file, ctx.files_cfg, ctx.storage_cfg);
+    AddFileEnv {
+        db_file: ctx.db_file.map(str::to_owned),
+        base_dir: effective_base_dir(&files, ctx.zotero_base),
+        own_storage_dir: own_storage_dir(ctx.db_file),
+        managed_dir: storage.dir.clone(),
+        storage_view: Some(storage),
+        files_config: Some(files),
+        zotero_base: ctx.zotero_base.map(str::to_owned),
+        now_iso: Some(now_iso.to_owned()),
+    }
+}
+
+/// The answer when the library of a saved item takes no files. The Connector then marks the file as not saved, and
+/// sends it again when the user picks a library that takes files.
+fn no_files_allowed(ctx: &ConnectorCtx<'_>, parent_key: &str) -> CoreResult<Option<ApiResponse>> {
+    let library = library_of_item(ctx.db, parent_key)?.map(|id| get_library(ctx.db, id)).transpose()?.flatten();
+    let refused = library.is_some_and(|library| !library.files_editable);
+    Ok(refused.then(|| reply(200, Some("text/plain"), Some("Library files are not editable."))))
+}
+
+fn current_target(ctx: &ConnectorCtx<'_>, with_file: bool) -> CoreResult<SaveTarget> {
+    save_target(ctx.db, ctx.state, with_file)
 }
 
 fn find_session(
@@ -676,7 +700,7 @@ pub fn save_items(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> ApiResponse {
         .clone();
 
     let res = (|| -> CoreResult<()> {
-        let collection_key = current_collection(ctx)?;
+        let target = current_target(ctx, false)?;
         let now = resolve_iso_now(ctx.db, ctx.clock);
         let proxy = proxy_from(data.get("proxy"));
         {
@@ -684,7 +708,7 @@ pub fn save_items(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> ApiResponse {
             s.update_at(
                 ctx.db,
                 ctx.state,
-                &target_id_for(collection_key.as_deref()),
+                &target.id(),
                 None,
                 None,
                 &now,
@@ -698,7 +722,8 @@ pub fn save_items(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> ApiResponse {
             let saved = save_translated_item_at(
                 ctx.db,
                 raw_obj,
-                collection_key.as_deref(),
+                Some(target.library.id),
+                target.collection_key(),
                 &[],
                 proxy.as_ref(),
                 &now,
@@ -750,14 +775,14 @@ pub fn save_snapshot(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> ApiResponse {
         .clone();
 
     let res = (|| -> CoreResult<()> {
-        let collection_key = current_collection(ctx)?;
+        let target = current_target(ctx, false)?;
         let now = resolve_iso_now(ctx.db, ctx.clock);
         {
             let mut s = session_arc.lock().unwrap_or_else(|e| e.into_inner());
             s.update_at(
                 ctx.db,
                 ctx.state,
-                &target_id_for(collection_key.as_deref()),
+                &target.id(),
                 None,
                 None,
                 &now,
@@ -779,8 +804,8 @@ pub fn save_snapshot(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> ApiResponse {
         item_data.insert(
             "collections".into(),
             Value::Array(
-                collection_key
-                    .as_deref()
+                target
+                    .collection_key()
                     .map(|c| vec![Value::String(c.to_owned())])
                     .unwrap_or_default(),
             ),
@@ -788,7 +813,7 @@ pub fn save_snapshot(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> ApiResponse {
         let detail = create_item(
             ctx.db,
             &item_data,
-            None,
+            Some(target.library.id),
             CreateItemOptions {
                 key: None,
                 now_iso: Some(now),
@@ -834,9 +859,8 @@ pub fn save_single_file(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> ApiResponse
         Err(r) => return r,
     };
 
-    let (action, proxy, parent_key) = {
-        let s = s_arc.lock().unwrap_or_else(|e| e.into_inner());
-        let pk = match s.action {
+    let parent_of = |s: &SaveSession| {
+        match s.action {
             SessionAction::SaveSnapshot => {
                 let u = data.get("url").map(val_to_str).unwrap_or_default();
                 s.get_item(&u)
@@ -854,8 +878,11 @@ pub fn save_single_file(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> ApiResponse
                 first_id.and_then(|id| s.get_item(&id).map(str::to_owned))
             }
             _ => None,
-        };
-        (s.action, s.proxy.clone(), pk)
+        }
+    };
+    let (action, proxy, parent_key) = {
+        let s = s_arc.lock().unwrap_or_else(|e| e.into_inner());
+        (s.action, s.proxy.clone(), parent_of(&s))
     };
 
     let Some(parent_key) = parent_key else {
@@ -910,6 +937,14 @@ pub fn save_single_file(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> ApiResponse
         title_raw
     };
     let now = resolve_iso_now(ctx.db, ctx.clock);
+    // Another target may have moved the item while the page was fetched. It stays there until the file is stored.
+    let session = s_arc.lock().unwrap_or_else(|e| e.into_inner());
+    let parent_key = parent_of(&session).unwrap_or(parent_key);
+    match no_files_allowed(ctx, &parent_key) {
+        Ok(None) => {}
+        Ok(Some(refused)) => return refused,
+        Err(e) => return failure(&e),
+    }
 
     match store_web_attachment_with(
         ctx.db,
@@ -920,6 +955,7 @@ pub fn save_single_file(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> ApiResponse
         ctx.zotero_base,
         &StoreOpts {
             parent_key: Some(&parent_key),
+            library_id: None,
             collection_key: None,
             bytes: html.as_bytes(),
             url: &proper_url,
@@ -952,16 +988,17 @@ pub fn save_attachment(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> ApiResponse 
     };
 
     let parent_item_id = meta.get("parentItemID").map(val_to_str).unwrap_or_default();
-    let (parent_key, proxy) = {
-        let s = s_arc.lock().unwrap_or_else(|e| e.into_inner());
-        (
-            s.get_item(&parent_item_id).map(str::to_owned),
-            s.proxy.clone(),
-        )
-    };
-    let Some(parent_key) = parent_key else {
+    // Held until the file is stored: another target must not move the item meanwhile.
+    let mut session = s_arc.lock().unwrap_or_else(|e| e.into_inner());
+    let proxy = session.proxy.clone();
+    let Some(parent_key) = session.get_item(&parent_item_id).map(str::to_owned) else {
         return error_reply(400, "PARENT_ITEM_NOT_FOUND");
     };
+    match no_files_allowed(ctx, &parent_key) {
+        Ok(None) => {}
+        Ok(Some(refused)) => return refused,
+        Err(e) => return failure(&e),
+    }
 
     let bytes = req.body.as_deref().unwrap_or(&[]);
     if bytes.is_empty() {
@@ -988,6 +1025,7 @@ pub fn save_attachment(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> ApiResponse 
         ctx.zotero_base,
         &StoreOpts {
             parent_key: Some(&parent_key),
+            library_id: None,
             collection_key: None,
             bytes,
             url: &proper_url,
@@ -1001,10 +1039,7 @@ pub fn save_attachment(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> ApiResponse 
             if let Some(id_val) = meta.get("id") {
                 let id_str = val_to_str(id_val);
                 if !id_str.is_empty() {
-                    s_arc
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .set_item(&id_str, &key);
+                    session.set_item(&id_str, &key);
                 }
             }
             ctx.state.bump_rev();
@@ -1037,7 +1072,7 @@ pub fn save_standalone_attachment(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> A
         Err(r) => return r,
     };
 
-    let collection_key = match current_collection(ctx) {
+    let target = match current_target(ctx, true) {
         Ok(c) => c,
         Err(e) => {
             ctx.sessions.remove(&session_id);
@@ -1051,7 +1086,7 @@ pub fn save_standalone_attachment(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> A
         .update_at(
             ctx.db,
             ctx.state,
-            &target_id_for(collection_key.as_deref()),
+            &target.id(),
             None,
             None,
             &now,
@@ -1088,7 +1123,8 @@ pub fn save_standalone_attachment(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> A
         ctx.zotero_base,
         &StoreOpts {
             parent_key: None,
-            collection_key: collection_key.as_deref(),
+            library_id: Some(target.library.id),
+            collection_key: target.collection_key(),
             bytes,
             url: &url,
             title,
@@ -1266,11 +1302,11 @@ pub fn update_session(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> ApiResponse {
         return error_reply(400, "SESSION_NOT_FOUND");
     };
     let target_str = data.get("target").and_then(Value::as_str);
-    match resolve_target(ctx.db, target_str) {
-        Ok(ResolvedTarget::Ok { .. }) => {}
+    let library_id = match resolve_target(ctx.db, target_str) {
+        Ok(ResolvedTarget::Ok { library_id, .. }) => library_id,
         Ok(ResolvedTarget::Err(e)) => return error_reply(400, e.as_str()),
         Err(e) => return failure(&e),
-    }
+    };
 
     let tags: Vec<String> = match data.get("tags") {
         Some(Value::String(s)) => s.split(',').map(str::to_owned).collect(),
@@ -1280,14 +1316,12 @@ pub fn update_session(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> ApiResponse {
     let note = data.get("note").and_then(Value::as_str).unwrap_or("");
     let now = resolve_iso_now(ctx.db, ctx.clock);
 
-    match s_arc.lock().unwrap_or_else(|e| e.into_inner()).update_at(
-        ctx.db,
-        ctx.state,
-        target_str.unwrap_or(""),
-        Some(&tags),
-        Some(note),
-        &now,
-    ) {
+    let mut session = s_arc.lock().unwrap_or_else(|e| e.into_inner());
+    let moved = session.move_to_library(ctx.db, ctx.fs, &add_file_env(ctx, &now), library_id);
+    // What could not move, such as a PDF alone into a group without files, still gets the tags and the note.
+    let target = if moved.is_ok() { target_str.unwrap_or("").to_owned() } else { session.target_id.clone() };
+    let updated = session.update_at(ctx.db, ctx.state, &target, Some(&tags), Some(note), &now);
+    match moved.and(updated) {
         Ok(()) => json_reply(200, &json!({})),
         Err(e) => failure(&e),
     }
@@ -1341,7 +1375,7 @@ pub fn import_handler(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> ApiResponse {
         .clone();
 
     let res = (|| -> CoreResult<Vec<Value>> {
-        let collection_key = current_collection(ctx)?;
+        let target = current_target(ctx, false)?;
         let now = resolve_iso_now(ctx.db, ctx.clock);
         session_arc
             .lock()
@@ -1349,7 +1383,7 @@ pub fn import_handler(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> ApiResponse {
             .update_at(
                 ctx.db,
                 ctx.state,
-                &target_id_for(collection_key.as_deref()),
+                &target.id(),
                 None,
                 None,
                 &now,
@@ -1364,8 +1398,8 @@ pub fn import_handler(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> ApiResponse {
             data.insert(
                 "collections".into(),
                 Value::Array(
-                    collection_key
-                        .as_deref()
+                    target
+                        .collection_key()
                         .map(|c| vec![Value::String(c.to_owned())])
                         .unwrap_or_default(),
                 ),
@@ -1373,7 +1407,7 @@ pub fn import_handler(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> ApiResponse {
             let d = create_item(
                 ctx.db,
                 &data,
-                None,
+                Some(target.library.id),
                 CreateItemOptions {
                     key: None,
                     now_iso: Some(now.clone()),
@@ -2266,6 +2300,7 @@ mod tests {
                 None,
                 &StoreOpts {
                     parent_key: Some(item_key),
+                    library_id: None,
                     collection_key: None,
                     bytes: &[1, 2, 3],
                     url: "https://oa.example/paper.pdf",

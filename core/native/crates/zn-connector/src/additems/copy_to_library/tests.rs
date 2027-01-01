@@ -319,6 +319,54 @@ fn a_storage_folder_of_the_users_choice_is_for_my_library_only() {
 }
 
 #[test]
+fn a_move_takes_every_file_or_leaves_the_item_where_it_is() {
+    let mut rig = Rig::new();
+    let folder = rig.root.join("papers");
+    let view = rig.env.storage_view.as_mut().unwrap();
+    view.dir = Some(folder.to_string_lossy().into_owned());
+    (view.auto, view.linked, view.allowed_ext) = (true, true, Vec::new());
+    (view.delete_files, view.prune_empty_dirs) = (true, true);
+    let group = rig.group(1, true, true).library_id;
+    let move_it = |rig: &Rig, paper: &str| move_item_with_fs(&rig.db, &NativeFs, paper, group, &rig.env);
+    let files_in = |folder: &Path| std::fs::read_dir(folder).map_or(0, |files| files.count());
+
+    // Zinc saved the file in the folder that the user chose. It does not stay behind there.
+    let add = |rig: &Rig, paper: &str| {
+        let source = rig.root.join("new.pdf");
+        std::fs::write(&source, "pdf").unwrap();
+        let request = AddFileRequest {
+            path: Some(source.to_string_lossy().into_owned()),
+            content_type: Some("application/pdf".to_owned()),
+            parent_key: Some(paper.to_owned()),
+            ..AddFileRequest::default()
+        };
+        key_of(&add_file_with(&rig.db, &NativeFs, &request, None, &rig.env).unwrap()).unwrap()
+    };
+    let paper = rig.paper();
+    let file = add(&rig, &paper);
+    assert!(path(&rig.get(&file)).starts_with(&folder));
+    let moved = move_it(&rig, &paper).unwrap();
+    assert_eq!((moved.len(), files_in(&folder)), (2, 0));
+    assert!(path(&rig.get(&moved[1].1)).exists());
+
+    // Nothing links to an original that is gone, in neither direction.
+    let back = move_item_with_fs(&rig.db, &NativeFs, &moved[0].1, USER_LIBRARY, &rig.env).unwrap();
+    assert_eq!(back.len(), 2);
+    for (_, copy) in &back {
+        assert!(same_as(&rig.get(copy).data).is_empty());
+    }
+
+    let paper = rig.paper();
+    let file = add(&rig, &paper);
+    std::fs::remove_file(path(&rig.get(&file))).unwrap();
+    assert!(move_it(&rig, &paper).is_err());
+    assert_eq!(rig.children(&paper).len(), 1);
+    assert!(same_as(&rig.get(&paper).data).is_empty());
+    let papers = rig.db.query_rows("SELECT key FROM items WHERE parent_key IS NULL", &[]).unwrap();
+    assert_eq!(papers.len(), 2, "no half copy stays");
+}
+
+#[test]
 fn a_snapshot_keeps_its_pictures() {
     let rig = Rig::new();
     let paper = rig.paper();

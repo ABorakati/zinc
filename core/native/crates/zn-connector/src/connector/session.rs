@@ -12,9 +12,12 @@ use crate::connector::proxy::ProxyInfo;
 use crate::connector::state::{current_epoch_ms, ConnectorState};
 use crate::connector::targets::{resolve_target, ResolvedTarget};
 use zn_db::db::items::{create_item, get_item_detail, patch_item_at, CreateItemOptions};
+use crate::additems::api::AddFileEnv;
+use crate::additems::copy_to_library::move_item_with_fs;
 use zn_base::error::CoreResult;
 use zn_search::search::fts::index_item;
-use zn_base::traits::{SqlBackend, SqlValue};
+use zn_base::traits::{FsBackend, SqlBackend, SqlValue};
+use zn_db::db::libraries::library_of_item;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -152,6 +155,29 @@ impl SaveSession {
         let keys: Vec<String> = self.items.iter().map(|(_, v)| v.clone()).collect();
         self.apply_to(db, state, &keys, now_iso)?;
         state.update_recents(target_id, &self.id);
+        Ok(())
+    }
+
+    /// Moves what was saved so far into another library. Later files of these items then go there too.
+    pub fn move_to_library(
+        &mut self,
+        db: &dyn SqlBackend,
+        fs: &dyn FsBackend,
+        env: &AddFileEnv,
+        library_id: i64,
+    ) -> CoreResult<()> {
+        for key in self.top_level_keys(db)? {
+            if library_of_item(db, &key)? == Some(library_id) {
+                continue;
+            }
+            let moved: HashMap<String, String> = move_item_with_fs(db, fs, &key, library_id, env)?.into_iter().collect();
+            let known = self.items.iter_mut().map(|(_, key)| key);
+            for key in known.chain(self.user_notes.iter_mut().flat_map(|(item, note)| [item, note])) {
+                if let Some(copy) = moved.get(key) {
+                    key.clone_from(copy);
+                }
+            }
+        }
         Ok(())
     }
 

@@ -146,6 +146,7 @@ pub(super) fn serve(shared: &ServerShared, req: &ApiRequest, find: &Find<'_>) ->
             None,
             &StoreOpts {
                 parent_key: Some(parent_key),
+                library_id: None,
                 collection_key: None,
                 bytes: &pdf.bytes,
                 url: &pdf.url,
@@ -383,6 +384,34 @@ mod tests {
         assert_eq!(res.status, 500);
         assert!(pdf_paths(&shared, &key).is_empty());
         assert!(lock_ignoring_poison(&shared.events).is_empty());
+    }
+
+    #[test]
+    fn the_pdf_goes_to_the_group_of_its_paper_if_the_group_takes_files() {
+        let dir = TempDir::new("group");
+        let shared = shared(&dir.0);
+        lock_ignoring_poison(&shared.writer)
+            .execute(
+                "INSERT INTO libraries(id, type, group_id, name, editable, files_editable)
+                 VALUES(2, 'group', 98, 'With files', 1, 1), (3, 'group', 99, 'Without files', 1, 0)",
+                &[],
+            )
+            .unwrap();
+        for (library, status, files) in [(2, 201, 1), (3, 500, 0)] {
+            let open = json!({ "kind": "library", "libraryId": library });
+            assert!(shared.ui_selection.connector_state().set_selection(&open));
+            let session = format!("s{library}");
+            let key = save_paper(&shared, &session);
+            assert_eq!(resolve(&shared, &session, &|_, _, _| found()).status, status);
+            assert_eq!(pdf_paths(&shared, &key).len(), files);
+            let rows = lock_ignoring_poison(&shared.writer)
+                .query_rows(
+                    "SELECT 1 FROM items WHERE library_id = ? AND (key = ? OR parent_key = ?)",
+                    &[SqlValue::Integer(library), SqlValue::Text(key.clone()), SqlValue::Text(key)],
+                )
+                .unwrap();
+            assert_eq!(rows.len(), 1 + files, "all of it is in library {library}");
+        }
     }
 
     #[test]

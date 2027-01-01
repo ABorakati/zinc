@@ -19,7 +19,7 @@ use zn_core::connector::handlers::{
 };
 use zn_core::connector::session::global_sessions;
 use zn_core::connector::state::global_state;
-use zn_core::connector::targets::{resolve_target, ResolvedTarget};
+use zn_core::connector::targets::{leave_group_selection, resolve_target, ResolvedTarget};
 use zn_core::db::rusqlite_backend::RusqliteBackend;
 use zn_core::error::{CoreError, CoreResult};
 use zn_core::extract::service::{extract_fulltext, ExtractOptions};
@@ -949,6 +949,7 @@ pub fn handle_request(
         }
         if is_selection_method(method) {
             refresh_selection(db, env.db_path, env.app_port);
+            leave_group_selection(db, global_state());
         }
         let before_rowid = if is_attachment_creating_method(method) {
             max_item_rowid(db)
@@ -1185,6 +1186,30 @@ mod tests {
         assert_eq!(hosts.body, b"[]");
         assert!(!pdb.0);
         assert!(!db_path.exists());
+    }
+
+    #[test]
+    fn a_save_stays_in_my_library_when_the_last_target_is_in_a_group() {
+        let dir = TempDir::new("group");
+        let db_str = dir.0.join("lib.sqlite").to_string_lossy().into_owned();
+        let db = RusqliteBackend::open_library(&db_str).unwrap();
+        db.execute_batch(
+            "INSERT INTO libraries(id, type, group_id, name, editable, files_editable) VALUES(2, 'group', 98, 'Lab', 1, 1);
+             INSERT INTO collections(key, name, library_id) VALUES('GROUPCO1', 'Papers', 2);",
+        )
+        .unwrap();
+        write_state(&db_str, |mut state| {
+            state.last_target = Some("CGROUPCO1".into());
+            state
+        });
+        let mut source = &db;
+        let mut env = HostEnv { db: &mut source, db_path: Some(&db_str), app_port: 0, extractions: None };
+        let mut save = req("saveItems");
+        let item = json!({ "id": "i1", "itemType": "book", "title": "Kept private" });
+        save.body = Some(WireBody::Text { text: json!({ "sessionID": "S_GROUP", "items": [item] }).to_string() });
+        assert_eq!(handle_request(&mut env, &save, &mut HashMap::new()).status, 201);
+        let rows = db.query_rows("SELECT library_id FROM items WHERE title = 'Kept private'", &[]).unwrap();
+        assert_eq!(rows[0].get_i64("library_id"), Some(1));
     }
 
     #[test]

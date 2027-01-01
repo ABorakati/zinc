@@ -328,10 +328,11 @@ pub struct SavedItem {
     pub attachments: BTreeMap<String, String>,
 }
 
-/// Create one translated item (with its notes and link attachments) in `collection_key`.
+/// Create one translated item (with its notes and link attachments) in a library, or in a collection of it.
 pub fn save_translated_item_at(
     db: &dyn SqlBackend,
     raw: &Map<String, Value>,
+    library_id: Option<i64>,
     collection_key: Option<&str>,
     tags: &[Tag],
     proxy: Option<&ProxyInfo>,
@@ -381,7 +382,7 @@ pub fn save_translated_item_at(
     let detail = create_item(
         db,
         &data,
-        None,
+        library_id,
         CreateItemOptions {
             key: None,
             now_iso: Some(now_iso.to_owned()),
@@ -491,7 +492,7 @@ pub fn save_translated_item(
     proxy: Option<&ProxyInfo>,
 ) -> CoreResult<SavedItem> {
     let now = resolve_iso_now(db, None);
-    save_translated_item_at(db, raw, collection_key, tags, proxy, &now)
+    save_translated_item_at(db, raw, None, collection_key, tags, proxy, &now)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -598,6 +599,7 @@ mod tests {
         let saved = save_translated_item_at(
             &db,
             &raw,
+            None,
             Some("COLLAAA1"),
             &[],
             Some(&proxy),

@@ -74,7 +74,7 @@ To save from a web page with the browser's own button, install a connector exten
 
 ### Route 1: the Zotero port (23119)
 
-Zinc answers on `127.0.0.1:23119`, the port the Zotero desktop client uses, so the official **Zotero Connector** extension works with it unchanged on Windows, Linux and macOS. Items, PDFs and snapshots saved from the extension appear in the library, and the extension's progress window offers your collections as targets. The collection you have selected in the app is used as the default.
+Zinc answers on `127.0.0.1:23119`, the port the Zotero desktop client uses, so the official **Zotero Connector** extension works with it unchanged on Windows, Linux and macOS. Items, PDFs and snapshots saved from the extension appear in the library, and the extension's progress window offers your collections as targets, those of your groups too. The library or collection you have open in the app is used as the default. A group that you may not edit is not offered: while it is open, items go into **My Library**. If a group does not allow files, the item is saved without them, and a PDF alone goes into **My Library**.
 
 How this route behaves:
 
