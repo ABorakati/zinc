@@ -352,6 +352,7 @@ impl AppState {
         .map_err(|error| error.to_string())?;
         self.reindex_item(parent_item_key);
         self.services.acknowledge_db_self_write();
+        self.record_cannot_undo(zn_i18n::MsgId::ReaderAddNoteFromAnnotations, std::slice::from_ref(&parent_item_key.to_owned()));
         self.reload_items_sync();
         self.load_selected_detail_sync();
         cx.notify();

@@ -619,6 +619,7 @@ impl AppState {
             Ok(report) => {
                 if report.applied {
                     self.services.acknowledge_db_self_write();
+                    self.record_cannot_undo(zn_i18n::MsgId::SettingsRelinkFiles, &[]);
                     self.reload_all_sync();
                     self.load_selected_detail_sync();
                 }
@@ -701,6 +702,7 @@ impl AppState {
                     Ok((found, added)) => {
                         if added > 0 {
                             self.services.acknowledge_db_self_write();
+                            self.record_cannot_undo(zn_i18n::MsgId::SettingsImportTagColours, &[]);
                             self.reload_all_sync();
                         }
                         let (title, detail) = match (found, added) {
@@ -735,6 +737,7 @@ impl AppState {
                     Ok(report) => {
                         if report.added > 0 {
                             self.services.acknowledge_db_self_write();
+                            self.record_cannot_undo(zn_i18n::MsgId::SettingsImportSavedSearches, &[]);
                             self.reload_all_sync();
                         }
                         let (title, detail) = saved_search_message(&report);

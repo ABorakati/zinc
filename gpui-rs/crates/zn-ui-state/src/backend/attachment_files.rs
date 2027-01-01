@@ -435,6 +435,8 @@ mod native {
         fn run_attachment_job(
             &mut self,
             title: String,
+            // What Undo says about it: nothing for a copy, which leaves the library as it is.
+            cannot_undo: Option<(zn_i18n::MsgId, Vec<String>)>,
             job: impl FnOnce() -> CoreResult<FilesSummary> + Send + 'static,
             cx: &mut Context<Self>,
         ) {
@@ -446,6 +448,9 @@ mod native {
                         Ok(summary) => {
                             if summary.done > 0 {
                                 state.attachment_files_revision += 1;
+                                if let Some((label, keys)) = cannot_undo {
+                                    state.record_cannot_undo(label, &keys);
+                                }
                                 state.services.acknowledge_db_self_write();
                                 state.reload_all_sync();
                                 state.load_selected_detail_sync();
@@ -559,6 +564,7 @@ mod native {
             };
             self.run_attachment_job(
                 "Renamed files".to_owned(),
+                Some((zn_i18n::MsgId::ItemMenuRenameFile, keys.clone())),
                 move || job_rename(db_path, keys, None),
                 cx,
             );
@@ -600,6 +606,7 @@ mod native {
             };
             self.run_attachment_job(
                 "Renamed files".to_owned(),
+                Some((zn_i18n::MsgId::ItemMenuRenameFile, keys.clone())),
                 move || job_rename(db_path, keys, Some(trimmed)),
                 cx,
             );
@@ -747,6 +754,7 @@ mod native {
                 } else {
                     "Moved files".into()
                 },
+                (!is_copy).then(|| (zn_i18n::MsgId::DialogA11yMoveFiles, request.keys.clone())),
                 move || job_organize(db_path, request),
                 cx,
             );
@@ -825,6 +833,7 @@ mod native {
             };
             self.run_attachment_job(
                 "Converted files".to_owned(),
+                Some((zn_i18n::MsgId::ItemMenuConvertLinkedToStored, request.keys.clone())),
                 move || job_organize(db_path, request),
                 cx,
             );
@@ -841,6 +850,7 @@ mod native {
             };
             self.run_attachment_job(
                 "Attached files".to_owned(),
+                Some((zn_i18n::MsgId::ItemPaneBtnAttachFile, parent_keys.clone())),
                 move || job_attach_newest(db_path, parent_keys),
                 cx,
             );

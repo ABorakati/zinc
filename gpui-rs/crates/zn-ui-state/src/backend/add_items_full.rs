@@ -772,6 +772,7 @@ impl AppState {
         }
         if !added.is_empty() {
             self.services.acknowledge_db_self_write();
+            self.record_cannot_undo(zn_i18n::MsgId::ToolbarAddItem, &added);
             self.reload_all_sync();
         }
         let title = match added.len() {
@@ -969,6 +970,7 @@ impl AppState {
         }
         if !copies.is_empty() {
             self.services.acknowledge_db_self_write();
+            self.record_cannot_undo(zn_i18n::MsgId::ItemMenuDuplicateItem, &copies);
             self.reload_all_sync();
             self.reveal_item_sync(&copies[0]);
             if copies.len() > 1 {
@@ -1242,6 +1244,7 @@ impl AppState {
             .map_err(|e| super::core_error_message(&e))?;
         let _ = index_item(&*self.db, &parent_key);
         self.services.acknowledge_db_self_write();
+        self.record_cannot_undo(zn_i18n::MsgId::ItemMenuMetaCreateParent, std::slice::from_ref(&parent_key));
         self.reload_all_sync();
         self.reveal_item_sync(&parent_key);
         if created {
@@ -1281,6 +1284,7 @@ impl AppState {
         }
         let _ = index_item(&*self.db, &found.key);
         self.services.acknowledge_db_self_write();
+        self.record_cannot_undo(zn_i18n::MsgId::ItemMenuRetrieveMetadata, std::slice::from_ref(&found.key));
         Some((found.key, found.title))
     }
 }

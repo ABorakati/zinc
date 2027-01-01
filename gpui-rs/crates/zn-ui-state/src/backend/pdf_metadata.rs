@@ -522,6 +522,7 @@ impl AppState {
                             Ok(_) => {
                                 st.reindex_item(&parent_key);
                                 st.services.acknowledge_db_self_write();
+                                st.record_cannot_undo(zn_i18n::MsgId::ItemMenuRetrieveMetadataFromPdf, std::slice::from_ref(&parent_key));
                                 st.reload_all_sync();
                                 st.upsert_toast(
                                     Some(progress_toast_id),
@@ -739,6 +740,7 @@ impl AppState {
         }
         self.reindex_item(&input.key);
         self.services.acknowledge_db_self_write();
+        self.record_cannot_undo(zn_i18n::MsgId::ItemMenuRetrieveMetadata, std::slice::from_ref(&parent_key));
         Ok((parent_key, parent_title))
     }
 

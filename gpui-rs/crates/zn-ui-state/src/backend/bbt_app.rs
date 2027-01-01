@@ -736,6 +736,7 @@ impl AppState {
 
     fn bbt_after_key_edit(&mut self, cx: &mut Context<Self>) {
         self.services.acknowledge_db_self_write();
+        self.record_cannot_undo(zn_i18n::MsgId::ItemMenuRefreshCitekey, &[]);
         self.reload_items_sync();
         self.load_selected_detail_sync();
         cx.notify();

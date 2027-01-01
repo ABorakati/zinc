@@ -36,6 +36,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
+- **Undo no longer takes back the wrong change (#139, @alberti42):** Zinc cannot undo every change, for example a renamed file or collection. `Ctrl+Z` then took back an older change without saying so. Now it changes nothing, says which change it cannot undo, and names the change that the next `Ctrl+Z` takes back. The message after an undo also names the paper.
 - **Undo for more changes (#139, @alberti42):** you can now undo taking papers out of a collection, a star, and the number keys for coloured tags.
 - **AI Chat no longer freezes Zinc while it searches a large library:** the assistant now reads the library away from the window, and its passage searches are much faster. Closing Zinc while the assistant works no longer waits for its searches either.
 - **Find Full Text no longer takes the PDF of another paper:** for a paper without a DOI, OpenAlex is searched by the title, and Zinc took the first result, even if it was another paper with a similar title. Now the title has to match.

@@ -51,6 +51,7 @@ pub(crate) fn rename_tag_in_app(
                 }
             }
             st.tag_filter = updated;
+            st.record_cannot_undo(zn_i18n::MsgId::DialogA11yRenameTag, &[]);
             st.after_tag_change(cx);
             st.toast(
                 if report.merged {
@@ -91,6 +92,7 @@ pub(crate) fn merge_tag_in_app(
             if had_source && !st.tag_filter.iter().any(|t| t == clean) {
                 st.tag_filter.push(clean.to_owned());
             }
+            st.record_cannot_undo(zn_i18n::MsgId::DialogA11yMergeTag, &[]);
             st.after_tag_change(cx);
             st.toast(
                 zn_i18n::tf(zn_i18n::MsgId::ToastMergedTagInto, &[("old", zn_i18n::Arg::Text(source)), ("new", zn_i18n::Arg::Text(clean))]),
@@ -117,6 +119,7 @@ pub(crate) fn delete_tag_in_app(st: &mut AppState, tag: &str, cx: &mut Context<A
     match deleted {
         Ok(report) => {
             st.tag_filter.retain(|t| t != tag);
+            st.record_cannot_undo(zn_i18n::MsgId::DialogDeleteTagConfirm, &[]);
             st.after_tag_change(cx);
             st.toast(
                 zn_i18n::tf(zn_i18n::MsgId::ToastDeletedTagNamed, &[("tag", zn_i18n::Arg::Text(tag))]),
@@ -520,6 +523,7 @@ impl crate::AppState {
         let deleted = zn_ops::maintenance::delete_automatic_tags(&*self.db, self.library_id);
         match deleted {
             Ok(report) => {
+                self.record_cannot_undo(zn_i18n::MsgId::TrashConfirmDeleteAutoTagsBtn, &[]);
                 self.after_tag_change(cx);
                 let gone = if report.tags == 1 {
                     "1 automatic tag".to_owned()
@@ -573,6 +577,10 @@ impl crate::AppState {
         self.selected_detail = None;
         self.editing_note_key = None;
         self.services.acknowledge_db_self_write();
+        self.record_cannot_undo(
+            if erased_keys.is_some() { zn_i18n::MsgId::TrashConfirmDeletePermBtn } else { zn_i18n::MsgId::DialogEmptyTrashConfirm },
+            &[],
+        );
         self.sync_services_selection();
 
         let mut needs_async_reload = false;

@@ -74,6 +74,8 @@ pub enum UndoAction {
     DeleteCollection {
         collections: Vec<DeletedCollectionSnapshot>,
     },
+    /// A change that Zinc cannot undo. It is recorded so that Undo says so, instead of taking back an older change.
+    CannotUndo { item_keys: Vec<String> },
     /// Opt-in plugin-provided reversible action.
     PluginCustom {
         plugin_id: String,
@@ -94,7 +96,8 @@ impl UndoAction {
             Self::ItemFieldEdits { changes } => (changes, &[], &[], None),
             Self::CollectionMembership { item_keys, .. }
             | Self::TagMembership { item_keys, .. }
-            | Self::TrashToggle { item_keys, .. } => (&[], item_keys, &[], None),
+            | Self::TrashToggle { item_keys, .. }
+            | Self::CannotUndo { item_keys } => (&[], item_keys, &[], None),
             Self::RelatedPairs { pairs, .. } => (&[], &[], pairs, None),
             Self::ReaderAnnotation { att_key, .. } => (&[], &[], &[], Some(att_key)),
             Self::DeleteCollection { .. } | Self::PluginCustom { .. } => (&[], &[], &[], None),
@@ -164,6 +167,11 @@ impl UndoStack {
 
     pub fn undo_label(&self) -> Option<&str> {
         self.undo_entries.last().map(|e| e.label.as_str())
+    }
+
+    /// Whether the last change is one that Zinc cannot undo.
+    pub fn last_cannot_be_undone(&self) -> bool {
+        self.undo_entries.last().is_some_and(|e| matches!(e.action, UndoAction::CannotUndo { .. }))
     }
 
     pub fn redo_label(&self) -> Option<&str> {
@@ -365,6 +373,7 @@ pub fn apply_undo_action(
                 }
             }
         }
+        UndoAction::CannotUndo { .. } => {}
         UndoAction::PluginCustom { .. } => {
             // Plugin custom undo/redo hooks are dispatched by the caller / plugin host.
         }

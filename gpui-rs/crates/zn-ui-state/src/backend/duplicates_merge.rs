@@ -529,6 +529,7 @@ impl AppState {
         match zn_services::mark_set_not_duplicates(&*self.db, &keys) {
             Ok(()) => {
                 self.services.acknowledge_db_self_write();
+                self.record_cannot_undo(zn_i18n::MsgId::ChromeNotDuplicates, &keys);
                 let marked: std::collections::HashSet<&str> =
                     keys.iter().map(String::as_str).collect();
                 self.duplicate_groups
@@ -571,6 +572,7 @@ impl AppState {
         match zn_services::merge_duplicate_set(&*self.db, master_key, other_keys, field_choices) {
             Ok(detail) => {
                 self.services.acknowledge_db_self_write();
+                self.record_cannot_undo(zn_i18n::MsgId::ChromeMergeDuplicatesTitle, &trashed_keys);
                 self.duplicate_merge = None;
                 let trashed: std::collections::HashSet<&str> =
                     trashed_keys.iter().map(String::as_str).collect();

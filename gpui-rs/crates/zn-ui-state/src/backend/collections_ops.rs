@@ -21,6 +21,7 @@ impl AppState {
         ) {
             Ok(_) => {
                 self.services.acknowledge_db_self_write();
+                self.record_cannot_undo(zn_i18n::MsgId::A11yNewCollection, &[]);
                 if let Some(pk) = parent_key {
                     self.expanded_collections.insert(pk.to_owned());
                 }
@@ -48,6 +49,7 @@ impl AppState {
         match update_collection(&*self.db, key, patch) {
             Ok(_) => {
                 self.services.acknowledge_db_self_write();
+                self.record_cannot_undo(zn_i18n::MsgId::DialogRenameCollectionTitle, &[]);
                 self.reload_after_write(cx);
             }
             Err(e) => self.toast(
@@ -193,6 +195,7 @@ impl AppState {
             return;
         }
         self.services.acknowledge_db_self_write();
+        self.record_cannot_undo(zn_i18n::MsgId::DialogDeleteCollectionAndItemsConfirm, &[]);
         for ck in &target_cols {
             self.collection_styles.forget(ck);
         }
@@ -246,6 +249,7 @@ impl AppState {
         match update_collection(&*self.db, key, patch) {
             Ok(_) => {
                 self.services.acknowledge_db_self_write();
+                self.record_cannot_undo(zn_i18n::MsgId::AskUpdateCollection, &[]);
                 if let Some(pk) = new_parent_key {
                     self.expanded_collections.insert(pk.to_owned());
                 }

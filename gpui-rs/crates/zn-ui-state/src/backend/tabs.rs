@@ -798,6 +798,7 @@ impl AppState {
             .map(str::to_owned)?;
         self.reindex_item(&key);
         self.services.acknowledge_db_self_write();
+        self.record_cannot_undo(zn_i18n::MsgId::MenuNewNote, std::slice::from_ref(&key));
         self.reload_items_sync();
         let tab_title = heading.unwrap_or("Untitled Note");
         self.open_note_tab(&key, tab_title, None, replace_new_tab, cx);

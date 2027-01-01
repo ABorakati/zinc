@@ -445,6 +445,7 @@ impl AppState {
 
         self.reindex_item(&item_key);
         self.services.acknowledge_db_self_write();
+        self.record_cannot_undo(zn_i18n::MsgId::AskUpdateItem, std::slice::from_ref(&item_key));
         self.reload_after_write(cx);
 
         let field_count = selected.len();
@@ -559,6 +560,7 @@ impl AppState {
 
         if applied_now > 0 {
             self.services.acknowledge_db_self_write();
+            self.record_cannot_undo(zn_i18n::MsgId::AskUpdateItem, &[]);
             self.reload_after_write(cx);
         }
         self.finish_reference_updates_session(cx);

@@ -532,6 +532,10 @@ impl AppState {
         };
 
         self.services.acknowledge_db_self_write();
+        self.record_cannot_undo(
+            if edit_key.is_some() { zn_i18n::MsgId::DialogA11yEditSavedSearch } else { zn_i18n::MsgId::SidebarNewSavedSearchTip },
+            &[],
+        );
         self.active_advanced_search = None;
         self.active_advanced_search_tree = None;
         self.active_advanced_search_level = SearchResultLevel::TopLevelItems;

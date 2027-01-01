@@ -219,6 +219,7 @@ impl AppState {
                 };
                 if result.added > 0 {
                     state.services.acknowledge_db_self_write();
+                    state.record_cannot_undo(zn_i18n::MsgId::ToolbarAddItem, &[]);
                     state.reload_all_sync();
                 }
                 state.toast(title, description, kind, cx);
@@ -267,6 +268,7 @@ impl AppState {
                 };
                 if result.added > 0 {
                     state.services.acknowledge_db_self_write();
+                    state.record_cannot_undo(zn_i18n::MsgId::ItemPaneBtnAttachFile, &[]);
                     state.reload_after_write(cx);
                 }
                 match result.failed {

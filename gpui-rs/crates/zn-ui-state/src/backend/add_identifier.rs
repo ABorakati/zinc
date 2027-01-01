@@ -1169,6 +1169,7 @@ impl AppState {
                 st.add_identifier_progress = None;
                 let count = added.len();
                 if count > 0 {
+                    st.record_cannot_undo(zn_i18n::MsgId::ToolbarAddItem, &added);
                     st.reload_all_sync();
                     if st.auto_attach_pdfs {
                         for key in added {
