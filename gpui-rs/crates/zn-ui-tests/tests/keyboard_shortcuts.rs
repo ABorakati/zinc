@@ -80,6 +80,7 @@ fn rig(cx: &mut TestAppContext) -> Rig<'_> {
     app_state.cite_style = "apa".into();
     app_state.native_note_editor = true;
     app_state.auto_attach_pdfs = false;
+    app_state.ask_before_trash = false;
     // A voice whose server is not running: nothing is played.
     let voice = &mut app_state.read_aloud.providers.kokoro;
     voice.enabled = true;
@@ -862,6 +863,20 @@ const LIBRARY: &[Case] = &[
         r.select(seed_keys::ITEM_NEJM);
         r.press("backspace");
         assert!(!r.listed(seed_keys::ITEM_NEJM));
+        r.main("ctrl-z");
+        // With the question on, Enter answers it. Held a little longer, it does not open the next item.
+        r.update(|s, _| s.ask_before_trash = true);
+        r.select(seed_keys::ITEM_NEJM);
+        r.press("delete");
+        assert!(r.listed(seed_keys::ITEM_NEJM), "nothing happens before the answer");
+        let tabs = r.read(|s| s.reader_tabs.len());
+        r.press("enter");
+        assert!(!r.listed(seed_keys::ITEM_NEJM) && r.dialog().is_none());
+        assert_eq!(r.selected().len(), 1, "the next item");
+        let keystroke = gpui::Keystroke::parse("enter").unwrap();
+        r.cx.simulate_event(gpui::KeyDownEvent { keystroke, is_held: true, prefer_character_input: false });
+        r.cx.run_until_parked();
+        assert_eq!(r.read(|s| s.reader_tabs.len()), tabs);
         r.main("ctrl-z");
         // In the sidebar it asks before it deletes a collection.
         r.focus_sidebar();

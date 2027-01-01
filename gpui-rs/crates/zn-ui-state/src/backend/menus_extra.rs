@@ -984,10 +984,7 @@ impl AppState {
                 self.open_attachment_tab(&key, &title, &parent_key, cx);
             }
             ExtraAction::OpenInDefaultApp(key) => self.open_attachment_in_default_app(&key, cx),
-            ExtraAction::TrashChild(key) => {
-                self.extra.trashed_child = Some(key.clone());
-                self.confirm_move_to_trash(vec![key], cx);
-            }
+            ExtraAction::TrashChild(key) => self.confirm_move_row_to_trash(key, cx),
             ExtraAction::AddToCollection { keys, collection } => {
                 self.add_items_to_collection(&keys, &collection, cx);
             }

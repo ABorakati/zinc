@@ -10,6 +10,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 - **Large libraries react faster:** after a change, Zinc reads only the papers that changed instead of the whole list. Undoing, duplicating, attaching a file, adding a note or a tag, sorting and grouping no longer get slow with thousands of papers. Long lists of full-text and semantic results no longer make it pause either.
 - **Full-text and semantic search look where you are:** in a collection, with a tag or in the Trash, they find only the papers there, like the other kinds of search. Before, they always searched the whole library.
+- **Zinc asks before a single paper goes to the Trash (#154, @alberti42):** also before an attachment or a note. Until now it asked only for several papers in the list, so one wrong key was enough. Press `Enter` to confirm. **Settings > General > Ask before moving to the Trash** turns this off, and `Shift+Delete` never asks.
 
 ### Fixed
 

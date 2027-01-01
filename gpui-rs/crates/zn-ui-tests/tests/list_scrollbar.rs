@@ -35,8 +35,9 @@ fn rig<'a>(cx: &'a mut TestAppContext) -> Rig<'a> {
 fn rig_of<'a>(items: usize, cx: &'a mut TestAppContext) -> Rig<'a> {
     let fixture = seed_large_library(items).expect("seed temp library");
     let env = EnvIsolationGuard::enter(Some(&fixture));
-    let app_state =
+    let mut app_state =
         AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false).expect("open");
+    app_state.ask_before_trash = false;
     cx.update(|cx| cx.set_global(app_state.build_theme_tokens()));
     let state = cx.update(|cx| cx.new(|_| app_state));
     let st = state.clone();
@@ -963,7 +964,8 @@ fn the_selected_paper_stays_in_sight_after_a_search_and_in_another_order(cx: &mu
 fn app_rig<'a>(items: usize, cx: &'a mut TestAppContext) -> Rig<'a> {
     let fixture = seed_large_library(items).expect("seed temp library");
     let env = EnvIsolationGuard::enter(Some(&fixture));
-    let app_state = AppState::open_fast(Some(fixture.db_path_str().unwrap().to_owned()), false).expect("open");
+    let mut app_state = AppState::open_fast(Some(fixture.db_path_str().unwrap().to_owned()), false).expect("open");
+    app_state.ask_before_trash = false;
     cx.executor().allow_parking();
     cx.update(|cx| cx.set_global(app_state.build_theme_tokens()));
     let state = cx.update(|cx| cx.new(|_| app_state));

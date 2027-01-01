@@ -1130,7 +1130,10 @@ impl ItemsPaneView {
             }
             "enter" if !mods.shift => {
                 cx.stop_propagation();
-                self.activate_selected(cx);
+                // Enter may have answered a question. Held a little longer, it must not open the next item.
+                if !ev.is_held {
+                    self.activate_selected(cx);
+                }
             }
             "delete" | "backspace" => {
                 cx.stop_propagation();

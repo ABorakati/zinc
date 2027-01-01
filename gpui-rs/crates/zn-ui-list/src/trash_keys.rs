@@ -33,11 +33,15 @@ impl ItemsPaneView {
                 if !keys.contains(&parent_key) {
                     return None;
                 }
-                let next = row_after_removal(st, &parent_key, &child_key);
                 if st.view == LibraryView::Trash {
                     st.confirm_delete_permanently(&[child_key], cx);
                     return None;
                 }
+                if !shift && st.ask_before_trash {
+                    st.confirm_move_row_to_trash(child_key, cx);
+                    return None;
+                }
+                let next = row_after_removal(st, &parent_key, &child_key);
                 st.set_items_deleted(std::slice::from_ref(&child_key), true, cx);
                 let removed = st
                     .item_children
@@ -123,6 +127,7 @@ mod tests {
         app.reload_items_sync();
         app.group_by = GroupBy::None;
         app.view_mode = ViewMode::Table;
+        app.ask_before_trash = false;
         cx.update(|cx| cx.set_global(app.build_theme_tokens()));
         let state = cx.update(|cx| cx.new(|_| app));
         state.update(cx, |st, cx| {
@@ -318,6 +323,35 @@ mod tests {
         }
         assert_eq!(vcx.read(|cx| listed(state.read(cx)).len()), 4);
         assert_eq!(selected(&state, vcx), ["ARTICLE3"]);
+    }
+
+    #[gpui::test]
+    fn delete_asks_before_a_single_row_goes_to_the_trash(cx: &mut TestAppContext) {
+        let (state, list, vcx) = list_of_one_article(cx);
+        let question = |vcx: &mut gpui::VisualTestContext| {
+            vcx.read(|cx| match &state.read(cx).open_dialog {
+                Some(zn_ui_state::ActiveDialog::TrashConfirm(action)) => Some(action.title()),
+                _ => None,
+            })
+        };
+        state.update(vcx, |st, _| st.ask_before_trash = true);
+        *vcx.read(|cx| list.read(cx).selected_child.clone()).borrow_mut() = Some(("ARTICLE1".into(), "ATTACHM1".into()));
+        vcx.simulate_keystrokes("delete");
+        assert_eq!(question(vcx).as_deref(), Some("Move \"One\" to the Trash?"));
+        assert_eq!(vcx.read(|cx| below_the_article(state.read(cx)).len()), 3, "nothing happens before the answer");
+        vcx.run_until_parked();
+        accept(&state, vcx);
+        assert_eq!(vcx.read(|cx| below_the_article(state.read(cx)).join(" ")), "ATTACHM2 NOTE0001");
+        assert_eq!(vcx.read(|cx| list.read(cx).selected_child_key()).as_deref(), Some("ATTACHM2"));
+        // The next row goes the same way, and Shift+Delete does not ask.
+        vcx.simulate_keystrokes("shift-delete");
+        assert_eq!((question(vcx), vcx.read(|cx| below_the_article(state.read(cx)).len())), (None, 1));
+
+        *vcx.read(|cx| list.read(cx).selected_child.clone()).borrow_mut() = None;
+        vcx.simulate_keystrokes("delete");
+        assert_eq!(question(vcx).as_deref(), Some("Move \"An article\" to the Trash?"));
+        accept(&state, vcx);
+        assert!(vcx.read(|cx| state.read(cx).items.is_empty()));
     }
 
     #[gpui::test]

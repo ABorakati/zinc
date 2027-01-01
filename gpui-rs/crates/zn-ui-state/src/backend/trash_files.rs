@@ -225,8 +225,9 @@ pub enum TrashConfirm {
         items: usize,
         total: usize,
     },
-    /// Move several items to the Trash (the old app asked first when more than one).
-    MoveToTrash(Vec<String>),
+    /// Move items, attachments or notes to the Trash. `title` is there for a single one. `row`: it was picked in its own
+    /// row of the list, where its neighbour is selected afterwards.
+    MoveToTrash { keys: Vec<String>, title: Option<String>, row: bool },
     /// Take items out of a collection; they stay in the library and in other collections.
     RemoveFromCollection {
         collection_key: String,
@@ -245,7 +246,11 @@ impl TrashConfirm {
                 *items as i64,
                 &[("count", zn_i18n::Arg::Int(*items as i64))],
             ),
-            Self::MoveToTrash(keys) => zn_i18n::tp(
+            Self::MoveToTrash { title: Some(title), .. } => zn_i18n::tf(
+                zn_i18n::MsgId::TrashConfirmMoveOneTitle,
+                &[("title", zn_i18n::Arg::Text(title))],
+            ),
+            Self::MoveToTrash { keys, .. } => zn_i18n::tp(
                 zn_i18n::MsgId::TrashConfirmMoveTitle,
                 keys.len() as i64,
                 &[("count", zn_i18n::Arg::Int(keys.len() as i64))],
@@ -291,7 +296,10 @@ impl TrashConfirm {
                     )
                 }
             }
-            Self::MoveToTrash(_) => zn_i18n::t(zn_i18n::MsgId::TrashConfirmMoveBody).to_string(),
+            Self::MoveToTrash { keys, .. } if keys.len() == 1 => {
+                zn_i18n::t(zn_i18n::MsgId::TrashConfirmMoveOneBody).to_string()
+            }
+            Self::MoveToTrash { .. } => zn_i18n::t(zn_i18n::MsgId::TrashConfirmMoveBody).to_string(),
             Self::RemoveFromCollection { .. } => {
                 zn_i18n::t(zn_i18n::MsgId::TrashConfirmRemoveColBody).to_string()
             }
@@ -306,7 +314,7 @@ impl TrashConfirm {
     pub fn confirm_label(&self) -> gpui::SharedString {
         let id = match self {
             Self::DeletePermanently { .. } => zn_i18n::MsgId::TrashConfirmDeletePermBtn,
-            Self::MoveToTrash(_) => zn_i18n::MsgId::ItemMenuMoveToTrash,
+            Self::MoveToTrash { .. } => zn_i18n::MsgId::ItemMenuMoveToTrash,
             Self::RemoveFromCollection { .. } => zn_i18n::MsgId::SecurityRemove,
             Self::DeleteAutomaticTags(_) => zn_i18n::MsgId::TrashConfirmDeleteAutoTagsBtn,
         };
@@ -325,7 +333,7 @@ impl TrashConfirm {
     pub fn identity(&self) -> String {
         match self {
             Self::DeletePermanently { total, .. } => format!("delete-permanently:{total}"),
-            Self::MoveToTrash(keys) => format!("move-to-trash:{}", keys.len()),
+            Self::MoveToTrash { keys, .. } => format!("move-to-trash:{}", keys.len()),
             Self::RemoveFromCollection {
                 collection_key,
                 keys,
@@ -384,16 +392,36 @@ impl crate::AppState {
         cx.notify();
     }
 
-    /// Move several selected items to the Trash, asking first when more than one is picked.
+    /// Move items, attachments or notes to the Trash. Asks first, unless it is a single one and the user turned that off.
     pub fn confirm_move_to_trash(&mut self, keys: Vec<String>, cx: &mut Context<Self>) {
-        if keys.is_empty() {
+        self.ask_to_move_to_trash(keys, false, cx);
+    }
+
+    /// The same for the attachment or note of one row in the list, where its neighbour is selected afterwards.
+    pub fn confirm_move_row_to_trash(&mut self, key: String, cx: &mut Context<Self>) {
+        self.ask_to_move_to_trash(vec![key], true, cx);
+    }
+
+    fn ask_to_move_to_trash(&mut self, keys: Vec<String>, row: bool, cx: &mut Context<Self>) {
+        if keys.is_empty() || !self.guard_writable(cx) {
             return;
         }
-        if keys.len() == 1 {
-            self.set_items_deleted(&keys, true, cx);
+        let asks = keys.len() > 1 || self.ask_before_trash;
+        let title = match keys.as_slice() {
+            [key] if asks => self
+                .db
+                .query_rows("SELECT title FROM items WHERE key = ?", &[SqlValue::Text(key.clone())])
+                .ok()
+                .and_then(|rows| rows.first()?.get_str("title").map(str::to_owned))
+                .filter(|title| !title.trim().is_empty()),
+            _ => None,
+        };
+        let action = TrashConfirm::MoveToTrash { keys, title, row };
+        if !asks {
+            self.confirm_trash_action(&action, cx);
             return;
         }
-        self.open_dialog = Some(ActiveDialog::TrashConfirm(TrashConfirm::MoveToTrash(keys)));
+        self.open_dialog = Some(ActiveDialog::TrashConfirm(action));
         cx.notify();
     }
 
@@ -451,7 +479,12 @@ impl crate::AppState {
     pub fn confirm_trash_action(&mut self, action: &TrashConfirm, cx: &mut Context<Self>) {
         match action {
             TrashConfirm::DeletePermanently { keys, .. } => self.delete_permanently(keys, cx),
-            TrashConfirm::MoveToTrash(keys) => self.set_items_deleted(keys, true, cx),
+            TrashConfirm::MoveToTrash { keys, row, .. } => {
+                if *row {
+                    self.extra.trashed_child = keys.first().cloned();
+                }
+                self.set_items_deleted(keys, true, cx);
+            }
             TrashConfirm::RemoveFromCollection {
                 collection_key,
                 keys,
