@@ -683,7 +683,7 @@ fn autofit_column_width(
                 text_w + 62.0
             }
             "attachmentCount" => {
-                if item.attachment_count > 1 {
+                if item.attachment_count > 0 {
                     let count_str = item.attachment_count.to_string();
                     if !seen_texts.insert(count_str.clone()) {
                         continue;
@@ -699,8 +699,6 @@ fn autofit_column_width(
                     // The icon is in the middle: on each side half of it (7), a gap (3) and room for
                     // the number, plus slack (6).
                     26.0 + 2.0 * num_w
-                } else if item.attachment_count == 1 {
-                    34.0
                 } else {
                     0.0
                 }
@@ -2403,7 +2401,7 @@ fn render_table_row(
                     let key_att = key.clone();
                     let title_att = title_str.clone();
                     let hover_att = with_alpha(theme.foreground, 0.12);
-                    let mut btn = div()
+                    let btn = div()
                         .id(("table-att-btn", row_idx))
                         .debug_selector(move || format!("table-att-btn-{row_idx}"))
                         .flex()
@@ -2430,11 +2428,10 @@ fn render_table_row(
                                 .debug_selector(move || format!("table-att-icon-{row_idx}"))
                                 .flex_none()
                                 .child(icon(att_ic, 14., theme.muted_foreground)),
-                        );
-
-                    // The number hangs beside the icon, so the icons of all rows are in one line.
-                    if item.attachment_count > 1 {
-                        btn = btn.relative().child(
+                        )
+                        // The number hangs beside the icon, so the icons of all rows are in one line.
+                        .relative()
+                        .child(
                             div()
                                 .absolute()
                                 .top_0()
@@ -2451,7 +2448,6 @@ fn render_table_row(
                                         .child(item.attachment_count.to_string()),
                                 ),
                         );
-                    }
                     att_cell = att_cell.child(btn);
                 }
                 att_cell

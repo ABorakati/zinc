@@ -862,12 +862,12 @@ fn attachment_icons_are_in_one_line_whatever_their_number(cx: &mut TestAppContex
     for name in ["table-att-btn-1", "table-att-btn-2"] {
         assert_eq!(at(&mut r, name).size.width, button.size.width, "a click beside the icon selects the paper");
     }
-    for (icon, count) in [("table-att-icon-1", "table-att-count-1"), ("table-att-icon-2", "table-att-count-2")] {
+    let icons = [("table-att-icon-0", "table-att-count-0"), ("table-att-icon-1", "table-att-count-1"), ("table-att-icon-2", "table-att-count-2")];
+    for (icon, count) in icons {
         let (icon, count) = (at(&mut r, icon), at(&mut r, count));
         assert_eq!(icon.left(), first.left());
         assert!(count.left() >= icon.right());
         // The narrowest column still has room for two digits.
         assert!(count.right() <= icon.center().x + px(NARROW / 2.), "{count:?}");
     }
-    assert!(r.cx.debug_bounds("table-att-count-0").is_none(), "one attachment has no number");
 }

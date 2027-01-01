@@ -12,7 +12,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 
-- **Attachment icons in one line (#137, @alberti42):** in the **Classic** view, the number beside an attachment icon moved the icon to the left. Now all icons are in one line.
+- **Attachment icons in one line (#137, @alberti42):** in the **Classic** view, the number beside an attachment icon moved the icon to the left. Now all icons are in one line. A single attachment shows its number too, as in the item pane.
 
 ## [0.10.1] - 2027-01-01
 
