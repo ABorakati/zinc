@@ -68,13 +68,37 @@ pub struct PrimaryAttachment {
     pub path: Option<String>,
 }
 
+/// Which files open in the reader, the best first. Parameters such as `; charset=...` do not count.
 pub fn content_rank(ct: Option<&str>) -> u8 {
-    match ct {
-        Some("application/pdf") => 0,
-        Some("application/epub+zip") => 1,
-        Some("text/html") | Some("application/xhtml+xml") => 2,
-        _ => 99,
+    let base = ct.unwrap_or("").split(';').next().unwrap_or("").trim();
+    let is = |t: &str| base.eq_ignore_ascii_case(t);
+    if is("application/pdf") {
+        0
+    } else if is("application/epub+zip") {
+        1
+    } else if is("text/html") || is("application/xhtml+xml") {
+        2
+    } else {
+        99
     }
+}
+
+/// The main file of a paper, which opens with it: a PDF first, and of two files of one type the one
+/// that is on this computer.
+pub fn main_file(db: &dyn SqlBackend, item_key: &str) -> CoreResult<Option<String>> {
+    let rows = db.query_rows(
+        "SELECT i.key, a.content_type, a.path FROM items i JOIN attachments a ON a.item_key = i.key
+         WHERE i.parent_key = ? AND i.deleted = 0 AND i.item_type = 'attachment'
+           AND a.link_mode IS NOT 'linked_url'
+         ORDER BY i.date_added, i.key",
+        &[SqlValue::Text(item_key.to_owned())],
+    )?;
+    let ranked = rows.iter().filter_map(|r| {
+        let rank = content_rank(r.get_str("content_type"));
+        let missing = r.get_str("path").is_none_or(str::is_empty);
+        (rank < 99).then_some(((rank, missing), r.get_str("key")?))
+    });
+    Ok(ranked.min_by_key(|(rank, _)| *rank).map(|(_, key)| key.to_owned()))
 }
 
 pub fn pick_primary(children: &[(&str, Option<&str>)]) -> Option<PrimaryAttachment> {

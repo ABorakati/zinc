@@ -182,6 +182,7 @@ impl HostReadPort for MockHost {
             }
             ScopedReadRequest::GetFulltext {
                 target,
+                files: _,
                 max_chars,
                 offset,
             } => {
@@ -868,7 +869,7 @@ fn unknown_fields_are_rejected_across_mcp_and_typed_schemas() {
         json!({ "key": "ITEM0001", "includePath": true }),
         1_015,
     );
-    assert_eq!(bad_read["error"]["code"], -32602);
+    assert_eq!(bad_read["result"]["isError"], true);
 
     let bad_prop = call_tool(
         &broker,
@@ -881,7 +882,7 @@ fn unknown_fields_are_rejected_across_mcp_and_typed_schemas() {
         }),
         1_020,
     );
-    assert_eq!(bad_prop["error"]["code"], -32602);
+    assert_eq!(bad_prop["result"]["isError"], true);
 
     // Unknown field inside expectedVersion
     let bad_ver = call_tool(
@@ -895,7 +896,7 @@ fn unknown_fields_are_rejected_across_mcp_and_typed_schemas() {
         }),
         1_025,
     );
-    assert_eq!(bad_ver["error"]["code"], -32602);
+    assert_eq!(bad_ver["result"]["isError"], true);
 
     // #[serde(deny_unknown_fields)] on typed config/action/projection structs
     assert!(
@@ -942,6 +943,11 @@ fn unknown_fields_are_rejected_across_mcp_and_typed_schemas() {
         }))
         .is_err()
     );
+}
+
+/// Turned away, by the protocol or by the tool.
+fn refused(answer: &Value) -> bool {
+    answer.get("error").is_some() || answer["result"]["isError"] == true
 }
 
 #[test]
@@ -1021,32 +1027,24 @@ fn denies_unknown_write_admin_path_plugin_and_method_requests() {
         json!({ "key": "../data/library.sqlite" }),
     ] {
         let resp = call_tool(&broker, &session.token, "get_item", bad_args, 1_040);
-        assert!(resp.get("error").is_some());
+        assert_eq!(resp["result"]["isError"], true, "{resp}");
     }
 
     // Target-kind mismatch
-    assert!(
-        call_tool(
+    assert!(refused(&call_tool(
             &broker,
             &session.token,
             "propose_create_annotation",
             json!({ "key": "ITEM0001", "page": 1, "annotationType": "highlight" }),
             1_050,
-        )
-        .get("error")
-        .is_some()
-    );
-    assert!(
-        call_tool(
+        )));
+    assert!(refused(&call_tool(
             &broker,
             &session.token,
             "propose_add_note",
             json!({ "key": "ATT00001", "body": "hello" }),
             1_055,
-        )
-        .get("error")
-        .is_some()
-    );
+        )));
 
     // Attachment parent pivot attack
     host.reparent_attachment("ATT00001", "ITEM0002");
@@ -1060,17 +1058,13 @@ fn denies_unknown_write_admin_path_plugin_and_method_requests() {
     assert_eq!(pivot["error"]["code"], -32003);
 
     // Secret in proposal input rejected
-    assert!(
-        call_tool(
+    assert!(refused(&call_tool(
             &broker,
             &session.token,
             "propose_add_note",
             json!({ "key": "ITEM0001", "body": format!("token {CONNECTOR_TOKEN}") }),
             1_070,
-        )
-        .get("error")
-        .is_some()
-    );
+        )));
 }
 
 #[test]

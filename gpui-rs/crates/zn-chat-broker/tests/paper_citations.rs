@@ -372,7 +372,7 @@ fn read_paper_overview_and_paging_and_scope_refusal() {
         "read_paper",
         json!({ "key": "ATTOK111", "from_line": 5, "to_line": 2 }),
     );
-    assert!(bad_range.get("error").is_some(), "expected bad range refusal: {bad_range}");
+    assert!(bad_range["result"]["isError"] == true, "expected bad range refusal: {bad_range}");
 }
 
 #[test]

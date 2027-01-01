@@ -344,7 +344,8 @@ fn what_nobody_can_check_or_must_not_leave_zinc_is_refused_without_a_question() 
     assert_eq!(too_long["result"]["isError"], true, "{too_long}");
     assert!(too_long.to_string().contains("too long"));
     for bad in [json!([1]), json!("text"), json!({ "key": chat.session.token.expose_secret() })] {
-        assert!(!chat.call(TOOL, bad)["error"].is_null());
+        let refused = chat.call(TOOL, bad);
+        assert!(!refused["error"].is_null() || refused["result"]["isError"] == true, "{refused}");
     }
     assert!(chat.questions().is_empty());
     assert!(chat.ran().is_empty());

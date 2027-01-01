@@ -24,6 +24,9 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 - **AI Chat no longer freezes Zinc while it searches a large library:** the assistant now reads the library away from the window, and its passage searches are much faster. Closing Zinc while the assistant works no longer waits for its searches either.
 - **Find Full Text no longer takes the PDF of another paper:** for a paper without a DOI, OpenAlex is searched by the title, and Zinc took the first result, even if it was another paper with a similar title. Now the title has to match.
+- **AI Chat quotes the right PDF:** if a paper has several files, such as an article and a supplement, the assistant now quotes the one that matched, and a click on the citation opens that file.
+- **AI Chat keeps to the files you gave it:** in a chat about selected papers, the assistant can no longer read a file that you add to one of them later. Start a new chat to include it.
+- **The assistant knows why it cannot read a paper:** it is told whether the PDF is missing, not downloaded to this computer, or an e-book or a web page, instead of always "this item has no PDF". PDFs whose file type is missing or has extra details are found as well.
 
 ## [0.10.0] - 2026-12-31
 

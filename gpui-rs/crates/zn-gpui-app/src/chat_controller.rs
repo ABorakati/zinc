@@ -60,7 +60,7 @@ use zn_chat_broker::{
     PdfPageImageProjection, ProposalAction, ProposalDigest, ProposalId, ProposalKind,
     ProposalSnapshot, ProposalStatus, QueryEmbedder, ReadPaperRequest, ReadTool, ResourceTarget,
     SessionId, SessionScope, SingleConnDb, WAIT_TOOL, WaitingChange, ZincAdapterConfig,
-    ZincChatBrokerService, exec_on,
+    ZincChatBrokerService, exec_on, get_attachment_with_base, main_file,
 };
 use zn_chat_discovery::{
     AddonHttp, AddonRequest, AgentAvailability, AgentCommand, AgentId, AgentStatus,
@@ -1888,7 +1888,8 @@ fn resolve_citations_on_bg(
             let item_rows = db
                 .query_rows(
                     "SELECT i.item_type, i.data, i.title, i.creators_summary, i.year,
-                            p.title AS parent_title
+                            p.title AS parent_title, p.creators_summary AS parent_creators,
+                            p.year AS parent_year
                      FROM items i
                      LEFT JOIN items p ON p.key = i.parent_key AND p.deleted = 0
                      WHERE i.key = ? AND i.library_id = ? AND i.deleted = 0",
@@ -1915,41 +1916,38 @@ fn resolve_citations_on_bg(
                 notes_map.insert(k, (title, parent_title, preview));
                 continue;
             }
-            if let Some(ir) = item_rows.first() {
-                let year = ir.get_i64("year").map(|y| y.to_string());
-                let byline = [ir.get_str("creators_summary"), year.as_deref()]
-                    .into_iter()
-                    .flatten()
-                    .filter(|part| !part.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                papers.insert(
-                    k.clone(),
-                    (ir.get_str("title").unwrap_or("").to_owned(), byline),
-                );
-            }
-            let rows = db
-                .query_rows(
-                    "SELECT a.path FROM attachments a
-                     JOIN items i ON i.key = a.item_key
-                     WHERE i.parent_key = ? AND i.library_id = ? AND i.deleted = 0
-                       AND i.item_type = 'attachment' AND a.path IS NOT NULL
-                     ORDER BY CASE WHEN a.content_type = 'application/pdf' THEN 0 ELSE 1 END,
-                              i.date_added, i.key
-                     LIMIT 1",
-                    &[SqlValue::Text(k.clone()), SqlValue::Integer(lib_i64)],
-                )
-                .map_err(|e| HostError::Internal(e.to_string()))?;
-            if let Some(raw_path) = rows.first().and_then(|r| r.get_str("path")) {
-                let resolved = if let Some(rel) = raw_path.strip_prefix("attachments:") {
-                    base_owned
-                        .as_deref()
-                        .map(|b| PathBuf::from(b).join(rel))
-                        .unwrap_or_else(|| PathBuf::from(rel))
-                } else {
-                    PathBuf::from(raw_path)
-                };
-                map.insert(k, resolved);
+            let Some(ir) = item_rows.first() else {
+                continue;
+            };
+            let is_file = ir.get_str("item_type") == Some("attachment");
+            // A file is shown as its paper.
+            let (title, creators, year) = if is_file && ir.get_str("parent_title").is_some() {
+                ("parent_title", "parent_creators", "parent_year")
+            } else {
+                ("title", "creators_summary", "year")
+            };
+            let year = ir.get_i64(year).map(|y| y.to_string());
+            let byline = [ir.get_str(creators), year.as_deref()]
+                .into_iter()
+                .flatten()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ");
+            papers.insert(
+                k.clone(),
+                (ir.get_str(title).unwrap_or("").to_owned(), byline),
+            );
+            let file = if is_file {
+                Some(k.clone())
+            } else {
+                main_file(db, &k).map_err(|e| HostError::Internal(e.to_string()))?
+            };
+            if let Some(file) = file
+                && let Some(path) = get_attachment_with_base(db, &file, base_owned.as_deref())
+                    .map_err(|e| HostError::Internal(e.to_string()))?
+                    .and_then(|a| a.path)
+            {
+                map.insert(k, PathBuf::from(path));
             }
         }
         Ok((map, notes_map, papers))
@@ -8964,9 +8962,9 @@ mod tests {
                 .is_some()
         );
         assert!(
-            call(7, "get_item", serde_json::json!({ "key": "NOTETR01" }))
-                .get("error")
-                .is_some()
+            call(7, "get_item", serde_json::json!({ "key": "NOTETR01" }))["result"]["isError"]
+                .as_bool()
+                .unwrap()
         );
         assert!(
             call(8, "get_fulltext", serde_json::json!({ "key": "NOTEOU01" }))

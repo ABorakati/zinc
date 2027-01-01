@@ -441,7 +441,7 @@ fn real_db_reads_scoped_search_evidence_and_no_path_leak() {
         json!({ "key": "ATT00001", "page": 1 }),
     );
     assert!(
-        render_resp["error"]["message"]
+        render_resp["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
             .contains("PdfBackend")

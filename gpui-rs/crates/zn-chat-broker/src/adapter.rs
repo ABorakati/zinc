@@ -16,7 +16,7 @@
 //!   indexed and fails honestly with [`HostError::Unavailable`] otherwise;
 //!   `pdf_render_page` fails honestly with [`HostError::Unavailable`].
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::panic::catch_unwind;
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
@@ -30,15 +30,15 @@ use zn_base::traits::{SqlBackend, SqlValue};
 use zn_base::util::format_iso_utc;
 use zn_db::db::annotations::{get_annotations, new_annotation_key, upsert_annotations_at};
 use zn_db::db::attachments::{
-    FILE_NAME_COLUMN, is_agent_file, is_new_agent_file_in_group, row_file_name,
+    FILE_NAME_COLUMN, content_rank, is_agent_file, is_new_agent_file_in_group, main_file, row_file_name,
     get_attachment_with_base, pick_primary, resolve_stored_path_with_base,
 };
 use zn_db::db::items::get_item_detail_with;
 use zn_db::db::libraries::{assert_item_writable, assert_writable, library_of_item};
 use zn_db::db::rusqlite_backend::RusqliteBackend;
 use zn_ops::changes::{BatchChange, BatchError, BatchOptions, run_batch};
-use zn_search::search::fts::{SearchHit, index_item};
-use zn_search::search::query::{MatchedIn, SNIPPET_SQL, parse_query, term_to_fts};
+use zn_search::search::fts::{SearchHit, SearchOpts, SearchWithin, index_item, search_items_within};
+use zn_search::search::query::{MatchedIn, parse_query};
 use zn_search::semantic::simd::{ChunkMeta, VectorArena, quantize_i8_256};
 use zn_search::semantic::store::fuse_rrf;
 use zn_search::semantic::{EMBED_DIM, LEXICAL_HASH_MODEL};
@@ -517,6 +517,34 @@ impl HostReadPort for ZincHostAdapter {
         })
     }
 
+    fn why_no_pdf(&self, candidates: &[AttachmentKey]) -> Result<&'static str, HostError> {
+        let keys = keys_json(candidates)?;
+        exec_on(self.reader.as_ref(), move |db| {
+            let rows = db
+                .query_rows(
+                    "SELECT a.content_type FROM json_each(?) j
+                     JOIN items i ON i.key = j.value AND i.deleted = 0
+                     JOIN attachments a ON a.item_key = i.key
+                     WHERE a.link_mode IS NOT 'linked_url'",
+                    &[SqlValue::Text(keys)],
+                )
+                .map_err(core_err_to_host)?;
+            let ranks = rows.iter().map(|r| content_rank(r.get_str("content_type")));
+            Ok(match ranks.min() {
+                Some(0) => {
+                    "the PDF of this paper is not on this computer. Call get_fulltext, which may have its text, \
+                     or ask the user to download the file"
+                }
+                Some(1 | 2) => {
+                    "this paper has an e-book or a web page, but no PDF. Call get_fulltext to read its text"
+                }
+                _ => {
+                    "this paper has no PDF. Use its metadata and notes, and do not claim to have read it"
+                }
+            })
+        })
+    }
+
     fn library_keys(&self, library_id: LibraryId) -> Result<LibraryKeys, HostError> {
         let library = i64::try_from(library_id.get())
             .map_err(|_| HostError::Internal("library id overflow".to_owned()))?;
@@ -610,14 +638,16 @@ impl HostReadPort for ZincHostAdapter {
             }
             ScopedReadRequest::GetFulltext {
                 target,
+                files,
                 max_chars,
                 offset,
             } => {
                 let target = target.clone();
+                let files = files.clone();
                 let max_chars = *max_chars;
                 let offset = *offset;
                 exec_on(self.reader.as_ref(), move |db| {
-                    read_fulltext(db, &target, max_chars, offset)
+                    read_fulltext(db, &target, files.as_deref(), max_chars, offset)
                 })
             }
             ScopedReadRequest::GetAnnotations { target } => {
@@ -753,7 +783,8 @@ impl ZincHostAdapter {
                     HostError::Unavailable("attachment has no local PDF file".to_owned())
                 })
             })?;
-            let proj = pdf.inspect_pdf(target, &resolved_path, page, mode)?;
+            let mut proj = pdf.inspect_pdf(&self.target_to_cite(target)?, &resolved_path, page, mode)?;
+            proj.parent_item_key = parent_item_key.clone();
             return Ok(HostReadOutput::PdfInspect(proj));
         }
 
@@ -803,6 +834,32 @@ impl ZincHostAdapter {
         Ok((pdf, resolved_path))
     }
 
+    /// What a [`PdfBackend`] should cite: it names the paper, so a file that is not the paper's main
+    /// one goes without it.
+    fn target_to_cite(&self, target: &ResourceTarget) -> Result<ResourceTarget, HostError> {
+        let ResourceTarget::Attachment {
+            library_id,
+            attachment_key,
+            parent_item_key: Some(paper),
+        } = target
+        else {
+            return Ok(target.clone());
+        };
+        let (paper, file) = (paper.as_str().to_owned(), attachment_key.as_str().to_owned());
+        let is_main = exec_on(self.reader.as_ref(), move |db| {
+            Ok(cite_key(db, Some(&paper), &file)? == paper)
+        })?;
+        Ok(if is_main {
+            target.clone()
+        } else {
+            ResourceTarget::Attachment {
+                library_id: *library_id,
+                attachment_key: attachment_key.clone(),
+                parent_item_key: None,
+            }
+        })
+    }
+
     fn handle_pdf_render(
         &self,
         target: &ResourceTarget,
@@ -819,7 +876,8 @@ impl ZincHostAdapter {
         req: &ReadPaperRequest,
     ) -> Result<HostReadOutput, HostError> {
         let (pdf, resolved_path) = self.resolve_attachment_pdf_path(target, "read_paper")?;
-        let proj = pdf.read_paper(target, &resolved_path, req)?;
+        let mut proj = pdf.read_paper(&self.target_to_cite(target)?, &resolved_path, req)?;
+        proj.parent_item_key = paper_of(target);
         Ok(HostReadOutput::PaperRead(proj))
     }
 
@@ -830,17 +888,14 @@ impl ZincHostAdapter {
         limit: u32,
     ) -> Result<HostReadOutput, HostError> {
         let (pdf, resolved_path) = self.resolve_attachment_pdf_path(target, "find_in_paper")?;
-        let mut proj = pdf.find_in_paper(target, &resolved_path, query, limit)?;
+        let cited = self.target_to_cite(target)?;
+        let mut proj = pdf.find_in_paper(&cited, &resolved_path, query, limit)?;
+        proj.parent_item_key = paper_of(target);
         if proj.matches.is_empty() && !proj.needs_ocr {
             // Fall back to this paper's own stored fulltext chunks when word search finds nothing.
             let lib = target.library_id();
             let att_key = target.primary_key().to_owned();
-            let parent = match target {
-                ResourceTarget::Attachment {
-                    parent_item_key, ..
-                } => parent_item_key.clone(),
-                ResourceTarget::Item { item_key, .. } => Some(item_key.clone()),
-            };
+            let parent = paper_of(&cited);
             let q = query.to_owned();
             let fallback = exec_on(self.reader.as_ref(), move |db| {
                 fallback_find_in_paper_chunks(
@@ -887,66 +942,67 @@ impl ZincHostAdapter {
             }));
         }
 
-        // Phase 1: hold the single DB connection only to pull scoped FTS hits, scoped chunks,
-        // and candidate fulltext pages — release it BEFORE scoring/ranking/passage extraction.
-        let q_owned = query.to_owned();
-        let keys_for_db = scope_keys.clone();
-        let base_dir = self.config.base_dir.get();
-        let need_embeddings = self.embedder.is_some();
-        let snapshot = exec_on(self.reader.as_ref(), move |db| {
-            read_passage_search_snapshot(
-                db,
-                library_id,
-                &q_owned,
-                &keys_for_db,
-                limit,
-                need_embeddings,
-                base_dir.as_deref(),
-            )
-        })?;
+        let files = Arc::new(readable_files(allowed_attachments));
+        let question = self
+            .embedder
+            .as_deref()
+            .and_then(|e| e.embed_query(query))
+            .filter(|(vec, _)| vec.len() == EMBED_DIM);
+        let snapshot = {
+            let query = query.to_owned();
+            let keys = scope_keys.clone();
+            let files = Arc::clone(&files);
+            let model = question.as_ref().map(|(_, model)| model.clone());
+            exec_on(self.reader.as_ref(), move |db| {
+                read_passage_search_snapshot(
+                    db,
+                    library_id,
+                    &query,
+                    &keys,
+                    &files,
+                    limit,
+                    model.as_deref(),
+                )
+            })?
+        };
 
-        // Phase 2: pure CPU ranking (no DB lock held).
-        let (semantic_used, mut notice, fused_hits) = {
-            let query_term_count = parse_query(query).len().max(1);
-            let mut sem_used = false;
-            let mut sem_notice: Option<String> = None;
-            let mut sem_hits = Vec::new();
-
-            match self.embedder.as_deref() {
-                None => {
-                    sem_notice = Some(SEMANTIC_OFF_NOTICE.to_owned());
+        let terms = parse_query(query);
+        let semantic_used = !snapshot.chunks.is_empty();
+        let mut notice = (!semantic_used).then(|| SEMANTIC_OFF_NOTICE.to_owned());
+        let semantic_hits = match &question {
+            Some((vec, _)) if semantic_used => {
+                let mut arena = VectorArena::with_capacity(snapshot.chunks.len());
+                for (meta, emb) in &snapshot.chunks {
+                    arena.push(meta.clone(), emb);
                 }
-                Some(embedder) => {
-                    if snapshot.chunks.is_empty() || snapshot.stored_model_version.is_none() {
-                        sem_notice = Some(SEMANTIC_OFF_NOTICE.to_owned());
-                    } else if let Some((vec, model_ver)) = embedder.embed_query(query) {
-                        if vec.len() != EMBED_DIM
-                            || snapshot.stored_model_version.as_deref() != Some(model_ver.as_str())
-                        {
-                            sem_notice = Some(SEMANTIC_OFF_NOTICE.to_owned());
-                        } else {
-                            let q_i8 = quantize_i8_256(&vec, None);
-                            let mut arena = VectorArena::with_capacity(snapshot.chunks.len());
-                            for (meta, emb) in &snapshot.chunks {
-                                arena.push(meta.clone(), emb);
-                            }
-                            sem_hits = arena.score_query(&q_i8, 0.0, limit.max(20));
-                            sem_used = true;
-                        }
-                    } else {
-                        sem_notice = Some(SEMANTIC_OFF_NOTICE.to_owned());
-                    }
-                }
+                arena.score_query(&quantize_i8_256(vec, None), 0.0, limit.max(20))
             }
+            _ => Vec::new(),
+        };
+        let fused_hits = fuse_rrf(
+            &snapshot.lexical_hits,
+            &semantic_hits,
+            terms.len().max(1),
+            LEXICAL_HASH_MODEL,
+            limit,
+        );
 
-            let fused = fuse_rrf(
-                &snapshot.lexical_hits,
-                &sem_hits,
-                query_term_count,
-                LEXICAL_HASH_MODEL,
-                limit,
-            );
-            (sem_used, sem_notice, fused)
+        // The files behind the hits that are returned.
+        let passage_files = {
+            let wanted: Vec<(String, Option<String>)> = fused_hits
+                .iter()
+                .map(|h| (h.key.clone(), h.matched_attachment_key.clone()))
+                .collect();
+            let files = Arc::clone(&files);
+            let base_dir = self.config.base_dir.get();
+            exec_on(self.reader.as_ref(), move |db| {
+                wanted
+                    .iter()
+                    .map(|(key, file)| {
+                        read_passage_file(db, key, file.as_deref(), &files, base_dir.as_deref())
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })?
         };
 
         let lex_by_key: HashMap<&str, &SearchHit> = snapshot
@@ -954,79 +1010,73 @@ impl ZincHostAdapter {
             .iter()
             .map(|h| (h.key.as_str(), h))
             .collect();
-        let terms = parse_query(query);
+        let term_lowers: Vec<String> = terms.iter().map(|t| t.text.to_lowercase()).collect();
 
         let mut hits = Vec::with_capacity(fused_hits.len());
-        for (idx, fh) in fused_hits.iter().enumerate() {
-            let meta = snapshot.item_meta.get(&fh.key);
-            let title = meta
-                .and_then(|m| m.title.clone())
-                .or_else(|| (!fh.title.is_empty()).then(|| fh.title.clone()));
-            let att_key = fh
-                .matched_attachment_key
+        for (idx, (fh, file)) in fused_hits.iter().zip(passage_files).enumerate() {
+            let title = file
+                .title
                 .clone()
-                .or_else(|| meta.and_then(|m| m.primary_attachment_key.clone()));
-            let fulltext_pages = meta
-                .and_then(|m| m.fulltext.as_deref())
-                .map(split_fulltext_pages)
-                .unwrap_or_default();
-
+                .or_else(|| (!fh.title.is_empty()).then(|| fh.title.clone()));
             let lex_hit = lex_by_key.get(fh.key.as_str()).copied();
             let note_key = snapshot.note_keys.get(&fh.key).cloned();
-            let note_only_match = lex_hit.is_some_and(|h| {
-                h.matched_in.contains(&MatchedIn::Notes)
-                    && !h.matched_in.contains(&MatchedIn::Fulltext)
-            }) || note_key.as_deref() == Some(fh.key.as_str());
+            let found_in = |place| lex_hit.is_some_and(|h| h.matched_in.contains(&place));
+            let in_text = found_in(MatchedIn::Fulltext) || fh.semantic_score.is_some();
+            let note_only_match = (found_in(MatchedIn::Notes) && !found_in(MatchedIn::Fulltext))
+                || note_key.as_deref() == Some(fh.key.as_str());
 
-            let (mut page, mut passage) = if note_only_match {
-                let clean_snip = lex_hit
-                    .map(|h| {
-                        h.snippet
-                            .replace("<mark>", "")
-                            .replace("</mark>", "")
-                    })
-                    .unwrap_or_default();
-                (0, clean_snip)
+            let quoted = if in_text && !note_only_match {
+                let pages = file.text.as_deref().map(split_fulltext_pages).unwrap_or_default();
+                // The page of a hit by meaning is that of its file; words are looked up in the file.
+                let known = fh
+                    .matched_page
+                    .filter(|_| fh.semantic_score.is_some() && fh.matched_attachment_key == file.attachment_key);
+                best_passage(&pages, known, &term_lowers)
             } else {
-                choose_best_page_and_passage(
-                    &fulltext_pages,
-                    fh.matched_page,
-                    lex_hit.map(|h| h.snippet.as_str()),
-                    &terms,
-                )
+                None
             };
+            let (mut page, mut passage) = quoted.unwrap_or_else(|| {
+                let snippet = lex_hit.map_or("", |h| h.snippet.as_str());
+                (0, snippet.replace("<mark>", "").replace("</mark>", ""))
+            });
 
             let matched_by = match (fh.lexical_rank.is_some(), fh.semantic_score.is_some()) {
                 (true, true) => "hybrid",
-                (true, false) if note_only_match => "notes",
-                (true, false) => "fulltext",
                 (false, true) => "semantic",
-                (false, false) => "fulltext",
+                _ if note_only_match => "notes",
+                _ if in_text => "fulltext",
+                _ => "metadata",
             };
 
             let mut section: Option<String> = None;
             let mut citation = if note_only_match {
                 note_key.as_ref().map(|nk| format!("cite:{nk}"))
             } else {
-                EvidenceRef::from_raw(&fh.key, page)
+                EvidenceRef::from_raw(&file.cite_key, page)
                     .ok()
                     .map(|e| e.format_ref())
             };
-            let mut hint: Option<String> = if note_only_match {
-                Some("Call get_item or get_fulltext on noteKey to read the full note.".to_owned())
-            } else {
-                Some(
-                    "Call find_in_paper or read_paper around this page for exact line citations."
-                        .to_owned(),
-                )
-            };
+            let can_open = file.is_pdf && file.path.is_some();
+            let mut hint = Some(
+                if note_only_match {
+                    "Call get_item or get_fulltext on noteKey to read the full note."
+                } else if can_open {
+                    "Call find_in_paper or read_paper with attachmentKey for exact line citations."
+                } else if file.text.is_some() {
+                    "No PDF can be opened here. Call get_fulltext with attachmentKey to read the text."
+                } else {
+                    "Zinc has no file to read for this paper, only its metadata. Do not claim to have read it."
+                }
+                .to_owned(),
+            );
 
             // Map at most the top 3 hits to exact PaperMarkdown line numbers via PdfBackend.
-            if !note_only_match
+            if page > 0
+                && can_open
                 && idx < MAX_PASSAGE_LINE_MAPPINGS
                 && let Some(ref pdf) = self.pdf_backend
-                && let Some(ref ak) = att_key
-                && let Some(path) = meta.and_then(|m| m.resolved_path.as_deref())
+                && let Some(ref ak) = file.attachment_key
+                && let Some(path) = file.path.as_deref()
                 && let Ok(ak_valid) = AttachmentKey::new(ak)
             {
                 let target = ResourceTarget::Attachment {
@@ -1041,11 +1091,11 @@ impl ZincHostAdapter {
                     page = mapped.page;
                     section = mapped.section;
                     citation = Some(if mapped.start_line == mapped.end_line {
-                        format!("cite:{}#L{}", fh.key, mapped.start_line)
+                        format!("cite:{}#L{}", file.cite_key, mapped.start_line)
                     } else {
                         format!(
                             "cite:{}#L{}-L{}",
-                            fh.key, mapped.start_line, mapped.end_line
+                            file.cite_key, mapped.start_line, mapped.end_line
                         )
                     });
                     hint = None;
@@ -1055,7 +1105,7 @@ impl ZincHostAdapter {
             hits.push(PassageHitProjection {
                 library_id,
                 key: fh.key.clone(),
-                attachment_key: if note_only_match { None } else { att_key },
+                attachment_key: if note_only_match { None } else { file.attachment_key },
                 title,
                 page,
                 section,
@@ -1158,7 +1208,8 @@ impl ZincHostAdapter {
         label: &str,
     ) -> Result<HostReadOutput, HostError> {
         let (pdf, resolved_path) = self.resolve_attachment_pdf_path(target, "get_figure")?;
-        let proj = pdf.get_figure(target, &resolved_path, label)?;
+        let mut proj = pdf.get_figure(&self.target_to_cite(target)?, &resolved_path, label)?;
+        proj.parent_item_key = paper_of(target);
         Ok(HostReadOutput::PaperFigure(proj))
     }
 }
@@ -1684,6 +1735,7 @@ fn read_item_or_attachment(
 fn read_fulltext(
     db: &dyn SqlBackend,
     target: &ResourceTarget,
+    files: Option<&[AttachmentKey]>,
     max_chars: u64,
     offset: u64,
 ) -> Result<HostReadOutput, HostError> {
@@ -1723,6 +1775,9 @@ fn read_fulltext(
                     .iter()
                     // Agent files hold what assistants wrote, not the paper.
                     .filter(|r| !is_agent_file(row_file_name(r)))
+                    .filter(|r| {
+                        files.is_none_or(|files| files.iter().any(|f| r.get_str("key") == Some(f.as_str())))
+                    })
                     .filter_map(|r| Some((r.get_str("key")?, r.get_str("content_type"))))
                     .collect();
                 let att_key = pick_primary(&candidates)
@@ -1801,10 +1856,10 @@ fn read_annotations(
     let mut out = Vec::new();
     for (att_key, parent_item_key) in attachments {
         let anns = get_annotations(db, att_key.as_str()).map_err(core_err_to_host)?;
-        let evidence_key = parent_item_key
-            .as_ref()
-            .map(ItemKey::as_str)
-            .unwrap_or_else(|| att_key.as_str());
+        if anns.is_empty() {
+            continue;
+        }
+        let evidence_key = cite_key(db, parent_item_key.as_ref().map(ItemKey::as_str), att_key.as_str())?;
         for ann in anns {
             let Some(ann_id) = ann
                 .get("id")
@@ -1815,7 +1870,7 @@ fn read_annotations(
             };
             let page_num = annotation_page_number(&ann);
             let evidence = page_num
-                .and_then(|p| EvidenceRef::from_raw(evidence_key, p).ok())
+                .and_then(|p| EvidenceRef::from_raw(&evidence_key, p).ok())
                 .map(|e| e.format_ref());
             out.push(AnnotationProjection {
                 library_id,
@@ -1898,10 +1953,8 @@ fn read_pdf_inspect_from_fulltext(
         if p == 0 || p > page_count {
             return Err(HostError::NotFound);
         }
-        let ev_key = parent_item_key
-            .map(ItemKey::as_str)
-            .unwrap_or_else(|| attachment_key.as_str());
-        let ev = EvidenceRef::from_raw(ev_key, p)
+        let ev_key = cite_key(db, parent_item_key.map(ItemKey::as_str), attachment_key.as_str())?;
+        let ev = EvidenceRef::from_raw(&ev_key, p)
             .ok()
             .map(|e| e.format_ref());
         (Some(p), Some(pages[(p - 1) as usize].to_owned()), ev)
@@ -1941,9 +1994,9 @@ fn read_scoped_search(
         }));
     }
 
-    // Restrict inside the FTS SQL query via `json_each` (no post-filtering of a 200-hit cap!).
+    let files = readable_files(allowed_attachments);
     let (fts_hits, note_keys) =
-        query_scoped_fts_with_notes(db, library_id, query, &scope_keys, limit, offset)?;
+        search_in_scope(db, library_id, query, &scope_keys, &files, limit, offset)?;
     let mut page_hits = Vec::with_capacity(fts_hits.len());
     for hit in fts_hits {
         let is_att = allowed_attachments.iter().any(|k| k.as_str() == hit.key)
@@ -1965,10 +2018,13 @@ fn read_scoped_search(
                 })
                 .collect::<Vec<_>>()
         });
-        let evidence = hit
-            .matched_page
-            .and_then(|p| EvidenceRef::from_raw(&hit.key, p).ok())
-            .map(|e| e.format_ref());
+        let evidence = match (&hit.matched_attachment_key, hit.matched_page) {
+            (Some(file), Some(page)) => {
+                let key = cite_key(db, Some(&hit.key), file)?;
+                EvidenceRef::from_raw(&key, page).ok().map(|e| e.format_ref())
+            }
+            _ => None,
+        };
         let snippet = hit.snippet.replace("<mark>", "**").replace("</mark>", "**");
         page_hits.push(SearchHitProjection {
             library_id,
@@ -1989,19 +2045,22 @@ fn read_scoped_search(
     }))
 }
 
-struct PassageItemMeta {
+/// The file of a paper that a passage comes from.
+#[derive(Default)]
+struct PassageFile {
     title: Option<String>,
-    primary_attachment_key: Option<String>,
-    resolved_path: Option<String>,
-    fulltext: Option<String>,
+    attachment_key: Option<String>,
+    /// For citations of the file, see [`cite_key`].
+    cite_key: String,
+    path: Option<String>,
+    is_pdf: bool,
+    text: Option<String>,
 }
 
 struct PassageSearchSnapshot {
     lexical_hits: Vec<SearchHit>,
     note_keys: HashMap<String, String>,
-    stored_model_version: Option<String>,
     chunks: Vec<(ChunkMeta, [i8; EMBED_DIM])>,
-    item_meta: HashMap<String, PassageItemMeta>,
 }
 
 /// Every key the session may search, each once.
@@ -2083,12 +2142,27 @@ fn matching_standalone_notes(
     Ok(hits)
 }
 
-/// Drive FTS5 matching strictly over `scope_keys` using `json_each(?)` — no global 200-hit cap.
-fn query_scoped_fts_with_notes(
+/// The paper a target belongs to.
+fn paper_of(target: &ResourceTarget) -> Option<ItemKey> {
+    match target {
+        ResourceTarget::Attachment { parent_item_key, .. } => parent_item_key.clone(),
+        ResourceTarget::Item { item_key, .. } => Some(item_key.clone()),
+    }
+}
+
+/// The keys of the attachments whose text a search may use.
+fn readable_files(attachments: &BTreeSet<AttachmentKey>) -> HashSet<String> {
+    attachments.iter().map(|k| k.as_str().to_owned()).collect()
+}
+
+/// Zinc's own search, in the papers of the session and the text of its `files`, after the standalone
+/// notes that match. Also the note behind each hit that was found in one.
+fn search_in_scope(
     db: &dyn SqlBackend,
     library_id: LibraryId,
     query: &str,
     scope_keys: &[String],
+    files: &HashSet<String>,
     limit: usize,
     offset: usize,
 ) -> Result<(Vec<SearchHit>, HashMap<String, String>), HostError> {
@@ -2096,16 +2170,12 @@ fn query_scoped_fts_with_notes(
     if terms.is_empty() || scope_keys.is_empty() || limit == 0 {
         return Ok((Vec::new(), HashMap::new()));
     }
-    let match_expr = terms.iter().map(term_to_fts).collect::<Vec<_>>().join(" ");
-    let lib_i64 = i64::try_from(library_id.get())
+    let library = i64::try_from(library_id.get())
         .map_err(|_| HostError::Internal("library id overflow".to_owned()))?;
-    let keys_json = serde_json::to_string(scope_keys)
-        .map_err(|_| HostError::Internal("failed to encode scope keys".to_owned()))?;
-
     let term_lowers: Vec<String> = terms.iter().map(|t| t.text.to_lowercase()).collect();
 
     // The user's own standalone notes come first, then the index hits, as one paged list.
-    let notes = matching_standalone_notes(db, lib_i64, &keys_json, &term_lowers)?;
+    let notes = matching_standalone_notes(db, library, &keys_json(scope_keys)?, &term_lowers)?;
     let note_total = notes.len();
     let mut out: Vec<SearchHit> = notes.into_iter().skip(offset).take(limit).collect();
     let mut note_keys: HashMap<String, String> =
@@ -2114,92 +2184,40 @@ fn query_scoped_fts_with_notes(
     if limit == 0 {
         return Ok((out, note_keys));
     }
-
-    // Rank first and mark up only the page asked for: `snippet` and `highlight` read the whole
-    // indexed text, so doing them for every match takes seconds in a large library. The search
-    // table leads the join, because a MATCH per scope key is just as slow.
-    let sql = format!(
-        "SELECT i.key, i.title, i.creators_summary, i.year, {SNIPPET_SQL},
-                best.score AS rank,
-                highlight(search, 0, '\x01', '\x02') AS c0,
-                highlight(search, 1, '\x01', '\x02') AS c1,
-                highlight(search, 2, '\x01', '\x02') AS c2,
-                highlight(search, 3, '\x01', '\x02') AS c3,
-                highlight(search, 4, '\x01', '\x02') AS c4,
-                highlight(search, 5, '\x01', '\x02') AS c5,
-                highlight(search, 6, '\x01', '\x02') AS c6
-         FROM (SELECT s.rowid AS id,
-                      bm25(search, 10.0, 5.0, 3.0, 2.0, 2.0, 1.0, 1.0) AS score
-               FROM search s
-               CROSS JOIN items i ON i.rowid = s.rowid
-               WHERE search MATCH ?2
-                 AND i.deleted = 0
-                 AND i.library_id = ?3
-                 AND i.key IN (SELECT value FROM json_each(?1))
-               ORDER BY score, s.rowid
-               LIMIT ?4 OFFSET ?5) best
-         CROSS JOIN search ON search.rowid = best.id
-         JOIN items i ON i.rowid = best.id
-         WHERE search MATCH ?2
-         ORDER BY best.score, best.id"
-    );
-    let rows = db
-        .query_rows(
-            &sql,
-            &[
-                SqlValue::Text(keys_json),
-                SqlValue::Text(match_expr),
-                SqlValue::Integer(lib_i64),
-                SqlValue::Integer(limit as i64),
-                SqlValue::Integer(offset as i64),
-            ],
-        )
-        .map_err(core_err_to_host)?;
-
-    for r in rows {
-        let Some(key) = r.get_str("key").map(str::to_owned) else {
-            continue;
-        };
-        let title = r.get_str("title").unwrap_or("").to_owned();
-        let creators_summary = r.get_str("creators_summary").unwrap_or("").to_owned();
-        let year = r.get_i64("year");
-        let snippet = r.get_str("snippet").unwrap_or("").to_owned();
-        let rank = r.get_f64("rank").unwrap_or(0.0);
-        let has_col = |name: &str| r.get_str(name).is_some_and(|s| s.contains('\x01'));
-        let mut matched_in = Vec::with_capacity(3);
-        if ["c0", "c1", "c2", "c3", "c4"].into_iter().any(has_col) {
-            matched_in.push(MatchedIn::Metadata);
+    let found = search_items_within(
+        db,
+        query,
+        SearchOpts {
+            limit: Some(limit as i64),
+            offset: Some(offset as i64),
+            library: Some(library),
+        },
+        &SearchWithin {
+            keys: scope_keys,
+            may_read: &|key| files.contains(key),
+        },
+    )
+    .map_err(core_err_to_host)?;
+    for hit in &found.hits {
+        if hit.matched_in.contains(&MatchedIn::Notes)
+            && let Some(note) = resolve_matching_child_note_key(db, &hit.key, &term_lowers)?
+        {
+            note_keys.insert(hit.key.clone(), note);
         }
-        if has_col("c5") {
-            matched_in.push(MatchedIn::Notes);
-            if let Some(nk) = resolve_matching_child_note_key(db, &key, &term_lowers)? {
-                note_keys.insert(key.clone(), nk);
-            }
-        }
-        if has_col("c6") {
-            matched_in.push(MatchedIn::Fulltext);
-        }
-        if matched_in.is_empty() {
-            matched_in.push(MatchedIn::Fulltext);
-        }
-        let matched_page = if matched_in.contains(&MatchedIn::Fulltext) {
-            resolve_fts_matched_page(db, &key, &term_lowers)
-        } else {
-            None
-        };
-        out.push(SearchHit {
-            key,
-            title,
-            creators_summary,
-            year,
-            snippet,
-            matched_in,
-            rank,
-            matched_attachment_key: None,
-            matched_page,
-        });
     }
+    out.extend(found.hits);
     Ok((out, note_keys))
+}
+
+/// The key that stands for a file in a citation: its paper, which opens with its main file, or the
+/// file's own key when it is another file of the paper.
+fn cite_key(db: &dyn SqlBackend, paper: Option<&str>, file: &str) -> Result<String, HostError> {
+    if let Some(paper) = paper
+        && main_file(db, paper).map_err(core_err_to_host)?.as_deref() == Some(file)
+    {
+        return Ok(paper.to_owned());
+    }
+    Ok(file.to_owned())
 }
 
 fn resolve_matching_child_note_key(
@@ -2231,44 +2249,6 @@ fn resolve_matching_child_note_key(
         }
     }
     Ok(None)
-}
-
-fn resolve_fts_matched_page(
-    db: &dyn SqlBackend,
-    item_key: &str,
-    term_lowers: &[String],
-) -> Option<u32> {
-    if term_lowers.is_empty() {
-        return None;
-    }
-    let ft_rows = db
-        .query_rows(
-            "SELECT f.content FROM items i JOIN fulltext f ON f.attachment_key = i.key
-             WHERE (i.parent_key = ?1 OR i.key = ?1) AND i.deleted = 0 AND length(f.content) > 0",
-            &[SqlValue::Text(item_key.to_owned())],
-        )
-        .ok()?;
-    for row in ft_rows {
-        let Some(content) = row.get_str("content") else {
-            continue;
-        };
-        let pages = split_fulltext_pages(content);
-        let mut best: Option<(usize, usize)> = None;
-        for (idx, page_text) in pages.iter().enumerate() {
-            let lower = page_text.to_ascii_lowercase();
-            let hits = term_lowers
-                .iter()
-                .filter(|t| lower.contains(t.as_str()))
-                .count();
-            if hits > 0 && best.is_none_or(|(bh, _)| hits > bh) {
-                best = Some((hits, idx + 1));
-            }
-        }
-        if let Some((_, p)) = best {
-            return Some(p as u32);
-        }
-    }
-    None
 }
 
 /// A PDF inside the session scope.
@@ -2305,9 +2285,9 @@ fn read_scoped_pdfs(
              JOIN items i ON i.key = j.value AND i.deleted = 0
              JOIN attachments a ON a.item_key = i.key
              LEFT JOIN items p ON p.key = i.parent_key
-             WHERE a.path IS NOT NULL
-               AND (a.content_type = 'application/pdf'
-                    OR (a.content_type IS NULL AND a.path LIKE '%.pdf'))
+             WHERE a.path <> ''
+               AND (trim(a.content_type) LIKE 'application/pdf%'
+                    OR (coalesce(trim(a.content_type), '') = '' AND a.path LIKE '%.pdf'))
                AND (?2 IS NULL OR i.key IN (SELECT value FROM json_each(?2))
                     OR i.parent_key IN (SELECT value FROM json_each(?2)))
                AND (?3 OR NOT has_text)
@@ -2343,181 +2323,162 @@ fn read_passage_search_snapshot(
     library_id: LibraryId,
     query: &str,
     scope_keys: &[String],
+    files: &HashSet<String>,
     limit: usize,
-    need_embeddings: bool,
-    base_dir: Option<&str>,
+    model: Option<&str>,
 ) -> Result<PassageSearchSnapshot, HostError> {
-    let lex_limit = limit.clamp(20, 100);
     let (lexical_hits, note_keys) =
-        query_scoped_fts_with_notes(db, library_id, query, scope_keys, lex_limit, 0)?;
-
-    let mut stored_model_version = None;
+        search_in_scope(db, library_id, query, scope_keys, files, limit.clamp(20, 100), 0)?;
     let mut chunks: Vec<(ChunkMeta, [i8; EMBED_DIM])> = Vec::new();
-    if need_embeddings {
-        let has_emb = !db
+    // Only vectors of the model that embedded the question can be compared with it.
+    if let Some(model) = model
+        && stored_embedding_model(db)?.as_deref() == Some(model)
+    {
+        let emb_rows = db
             .query_rows(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'itemEmbeddings'",
-                &[],
-            )
-            .map_err(core_err_to_host)?
-            .is_empty();
-        if has_emb {
-            stored_model_version = db
-                .query_rows(
-                    "SELECT value FROM embeddingsMeta WHERE key = 'modelVersion'",
-                    &[],
-                )
-                .map_err(core_err_to_host)?
-                .into_iter()
-                .next()
-                .and_then(|r| r.get_str("value").map(str::to_owned));
-            let keys_json = serde_json::to_string(scope_keys)
-                .map_err(|_| HostError::Internal("failed to encode scope keys".to_owned()))?;
-            let emb_rows = db
-                .query_rows(
-                    "SELECT e.item_key, e.chunk_index, e.embedding, e.attachment_key, e.page_num
-                     FROM json_each(?1) j
-                     JOIN itemEmbeddings e ON e.item_key = j.value
-                     WHERE e.embedding IS NOT NULL
-                     ORDER BY e.item_key ASC, e.chunk_index ASC",
-                    &[SqlValue::Text(keys_json)],
-                )
-                .map_err(core_err_to_host)?;
-            for row in emb_rows {
-                let Some(item_key) = row.get_str("item_key") else {
-                    continue;
-                };
-                let Some(blob) = row.get_blob("embedding") else {
-                    continue;
-                };
-                if blob.len() != EMBED_DIM {
-                    continue;
-                }
-                let mut vec = [0i8; EMBED_DIM];
-                for (dst, &src) in vec.iter_mut().zip(blob.iter()) {
-                    *dst = src as i8;
-                }
-                chunks.push((
-                    ChunkMeta {
-                        item_key: item_key.to_owned(),
-                        chunk_index: row.get_i64("chunk_index").unwrap_or(0) as i32,
-                        attachment_key: row.get_str("attachment_key").map(str::to_owned),
-                        page_num: row.get_i64("page_num").and_then(|p| u32::try_from(p).ok()),
-                    },
-                    vec,
-                ));
-            }
-        }
-    }
-
-    // Load metadata & fulltext only for lexical hits and distinct chunk items (bounded).
-    let mut candidate_keys: BTreeSet<String> = lexical_hits.iter().map(|h| h.key.clone()).collect();
-    for (m, _) in &chunks {
-        candidate_keys.insert(m.item_key.clone());
-    }
-    let mut item_meta = HashMap::with_capacity(candidate_keys.len());
-    for key in candidate_keys.into_iter().take(64) {
-        let title = db
-            .query_rows(
-                "SELECT title FROM items WHERE key = ? AND deleted = 0",
-                &[SqlValue::Text(key.clone())],
-            )
-            .map_err(core_err_to_host)?
-            .first()
-            .and_then(|r| {
-                r.get_str("title")
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-            });
-        let att_rows = db
-            .query_rows(
-                "SELECT i.key, f.content
-                 FROM items i
-                 LEFT JOIN fulltext f ON f.attachment_key = i.key
-                 WHERE (i.parent_key = ?1 OR i.key = ?1)
-                   AND i.item_type = 'attachment'
-                   AND i.deleted = 0
-                 ORDER BY (CASE WHEN f.content IS NOT NULL AND length(f.content) > 0 THEN 0 ELSE 1 END), i.date_added, i.key
-                 LIMIT 1",
-                &[SqlValue::Text(key.clone())],
+                "SELECT e.item_key, e.chunk_index, e.embedding, e.attachment_key, e.page_num
+                 FROM json_each(?1) j
+                 JOIN itemEmbeddings e ON e.item_key = j.value
+                 WHERE e.embedding IS NOT NULL
+                 ORDER BY e.item_key ASC, e.chunk_index ASC",
+                &[SqlValue::Text(keys_json(scope_keys)?)],
             )
             .map_err(core_err_to_host)?;
-        let (primary_attachment_key, fulltext) = match att_rows.first() {
-            Some(r) => (
-                r.get_str("key").map(str::to_owned),
-                r.get_str("content")
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
-            ),
-            None => (None, None),
-        };
-        let resolved_path = match primary_attachment_key.as_deref() {
-            Some(ak) => get_attachment_with_base(db, ak, base_dir)
-                .ok()
-                .flatten()
-                .and_then(|a| a.path),
-            None => None,
-        };
-        item_meta.insert(
-            key,
-            PassageItemMeta {
-                title,
-                primary_attachment_key,
-                resolved_path,
-                fulltext,
-            },
-        );
+        for row in emb_rows {
+            let Some(item_key) = row.get_str("item_key") else {
+                continue;
+            };
+            let file = row.get_str("attachment_key");
+            if file.is_some_and(|f| !files.contains(f)) {
+                continue;
+            }
+            let Some(blob) = row.get_blob("embedding") else {
+                continue;
+            };
+            if blob.len() != EMBED_DIM {
+                continue;
+            }
+            let mut vec = [0i8; EMBED_DIM];
+            for (dst, &src) in vec.iter_mut().zip(blob.iter()) {
+                *dst = src as i8;
+            }
+            chunks.push((
+                ChunkMeta {
+                    item_key: item_key.to_owned(),
+                    chunk_index: row.get_i64("chunk_index").unwrap_or(0) as i32,
+                    attachment_key: file.map(str::to_owned),
+                    page_num: row.get_i64("page_num").and_then(|p| u32::try_from(p).ok()),
+                },
+                vec,
+            ));
+        }
     }
-
     Ok(PassageSearchSnapshot {
         lexical_hits,
         note_keys,
-        stored_model_version,
         chunks,
-        item_meta,
     })
 }
 
-fn choose_best_page_and_passage(
-    pages: &[&str],
-    preferred_page: Option<u32>,
-    fts_snippet: Option<&str>,
-    terms: &[zn_search::search::query::Term],
-) -> (u32, String) {
-    let term_lowers: Vec<String> = terms.iter().map(|t| t.text.to_ascii_lowercase()).collect();
-    let best_page_idx = if let Some(p) = preferred_page.filter(|&p| p >= 1) {
-        (p as usize)
-            .saturating_sub(1)
-            .min(pages.len().saturating_sub(1))
-    } else if !pages.is_empty() && !term_lowers.is_empty() {
-        let mut best = (0usize, 0usize);
-        for (idx, content) in pages.iter().enumerate() {
-            let lower = content.to_ascii_lowercase();
-            let score: usize = term_lowers
-                .iter()
-                .filter(|t| lower.contains(t.as_str()))
-                .count();
-            if score > best.0 {
-                best = (score, idx);
+fn stored_embedding_model(db: &dyn SqlBackend) -> Result<Option<String>, HostError> {
+    let tables = db
+        .query_rows(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'itemEmbeddings'",
+            &[],
+        )
+        .map_err(core_err_to_host)?;
+    if tables.is_empty() {
+        return Ok(None);
+    }
+    zn_search::semantic::store::get_meta(db, "modelVersion").map_err(core_err_to_host)
+}
+
+/// The file to quote for a hit on `key`: the one that matched, else the best of `files` that has text.
+fn read_passage_file(
+    db: &dyn SqlBackend,
+    key: &str,
+    matched: Option<&str>,
+    files: &HashSet<String>,
+    base_dir: Option<&str>,
+) -> Result<PassageFile, HostError> {
+    let title = db
+        .query_rows(
+            "SELECT title FROM items WHERE key = ? AND deleted = 0",
+            &[SqlValue::Text(key.to_owned())],
+        )
+        .map_err(core_err_to_host)?
+        .first()
+        .and_then(|r| r.get_str("title").filter(|t| !t.is_empty()).map(str::to_owned));
+    let rows = db
+        .query_rows(
+            "SELECT i.key, a.content_type,
+                    EXISTS (SELECT 1 FROM fulltext f
+                            WHERE f.attachment_key = i.key AND f.content <> '') AS has_text
+             FROM items i LEFT JOIN attachments a ON a.item_key = i.key
+             WHERE (i.parent_key = ?1 OR i.key = ?1)
+               AND i.item_type = 'attachment' AND i.deleted = 0
+             ORDER BY i.date_added, i.key",
+            &[SqlValue::Text(key.to_owned())],
+        )
+        .map_err(core_err_to_host)?;
+    let readable = || {
+        rows.iter().filter_map(|r| {
+            let file = r.get_str("key").filter(|k| files.contains(*k))?;
+            Some((file, content_rank(r.get_str("content_type")), r.get_i64("has_text") == Some(1)))
+        })
+    };
+    let Some((file, rank, has_text)) = readable()
+        .find(|(file, ..)| matched == Some(*file))
+        .or_else(|| readable().min_by_key(|(_, rank, has_text)| (!has_text, *rank)))
+    else {
+        return Ok(PassageFile {
+            title,
+            cite_key: key.to_owned(),
+            ..PassageFile::default()
+        });
+    };
+    let text = if has_text {
+        db.query_rows(
+            "SELECT content FROM fulltext WHERE attachment_key = ?",
+            &[SqlValue::Text(file.to_owned())],
+        )
+        .map_err(core_err_to_host)?
+        .first()
+        .and_then(|r| r.get_str("content").map(str::to_owned))
+    } else {
+        None
+    };
+    Ok(PassageFile {
+        title,
+        cite_key: cite_key(db, Some(key), file)?,
+        path: get_attachment_with_base(db, file, base_dir)
+            .map_err(core_err_to_host)?
+            .and_then(|a| a.path),
+        attachment_key: Some(file.to_owned()),
+        is_pdf: rank == 0,
+        text,
+    })
+}
+
+/// The page to quote and a passage of it: `known`, else the one with the most search words. `None`
+/// when no page is known to hold what was searched for.
+fn best_passage(pages: &[&str], known: Option<u32>, term_lowers: &[String]) -> Option<(u32, String)> {
+    let index = known.and_then(|p| (p as usize).checked_sub(1)).or_else(|| {
+        let found = |text: &str| {
+            let lower = text.to_lowercase();
+            term_lowers.iter().filter(|t| lower.contains(t.as_str())).count()
+        };
+        let mut best = (0, None);
+        for (index, text) in pages.iter().enumerate() {
+            let count = found(text);
+            if count > best.0 {
+                best = (count, Some(index));
             }
         }
         best.1
-    } else {
-        0
-    };
-
-    let page_num = (best_page_idx + 1) as u32;
-    if let Some(page_text) = pages.get(best_page_idx).filter(|s| !s.trim().is_empty()) {
-        let passage = extract_short_passage(page_text, &term_lowers, 320);
-        if !passage.is_empty() {
-            return (page_num, passage);
-        }
-    }
-    let clean_snip = fts_snippet
-        .unwrap_or("")
-        .replace("<mark>", "")
-        .replace("</mark>", "");
-    (page_num, clean_snip)
+    })?;
+    let passage = extract_short_passage(pages.get(index)?, term_lowers, 320);
+    (!passage.is_empty()).then_some((index as u32 + 1, passage))
 }
 
 fn extract_short_passage(page_text: &str, term_lowers: &[String], max_chars: usize) -> String {

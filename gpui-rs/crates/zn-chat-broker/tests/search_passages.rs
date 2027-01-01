@@ -355,7 +355,7 @@ fn search_passages_semantic_fusion_and_model_version_mismatch() {
     let (broker_mm, auth_mm) =
         ChatBroker::new(adapter_mm.clone(), adapter_mm, BrokerConfig::default()).unwrap();
     let h_mm = broker_mm
-        .create_session(&auth_mm, make_scope(&weak, &[]), 60_000, 1_000)
+        .create_session(&auth_mm, make_scope(&weak, &["ATTW0000", "ATTW0001", "ATTW0002"][..weak.len()]), 60_000, 1_000)
         .unwrap();
     let res_mm = call_mcp(
         &broker_mm,
@@ -383,7 +383,7 @@ fn search_passages_semantic_fusion_and_model_version_mismatch() {
     let (broker_ok, auth_ok) =
         ChatBroker::new(adapter_ok.clone(), adapter_ok, BrokerConfig::default()).unwrap();
     let h_ok = broker_ok
-        .create_session(&auth_ok, make_scope(&weak, &[]), 60_000, 1_000)
+        .create_session(&auth_ok, make_scope(&weak, &["ATTW0000", "ATTW0001", "ATTW0002"][..weak.len()]), 60_000, 1_000)
         .unwrap();
     let res_ok = call_mcp(
         &broker_ok,
@@ -412,7 +412,7 @@ fn search_passages_12k_items_timing() {
     let (broker, auth) =
         ChatBroker::new(adapter.clone(), adapter, BrokerConfig::default()).unwrap();
     let handle = broker
-        .create_session(&auth, make_scope(&weak, &[]), 60_000, 1_000)
+        .create_session(&auth, make_scope(&weak, &["ATTW0000", "ATTW0001", "ATTW0002"][..weak.len()]), 60_000, 1_000)
         .unwrap();
 
     let t0 = Instant::now();
@@ -435,4 +435,150 @@ fn search_passages_12k_items_timing() {
         "search_passages 12k items elapsed: {:.2} ms",
         elapsed.as_secs_f64() * 1000.0
     );
+}
+
+/// A paper with an article and a supplement, and one with each kind of file that is not a PDF here.
+fn seed_papers_with_several_files(db: &SingleConnDb) {
+    db.with_conn(|conn| {
+        let add = |key: &str, parent: Option<&str>, file: Option<(&str, Option<&str>, Option<&str>)>| {
+            let day = format!("2026-01-0{}T00:00:00Z", 1 + key.bytes().last().unwrap() % 8);
+            conn.execute(
+                "INSERT INTO items(key, library_id, item_type, parent_key, title, data, date_added, date_modified, deleted, version)
+                 VALUES(?, 1, ?, ?, ?, '{}', ?, ?, 0, 1)",
+                &[
+                    SqlValue::Text(key.to_owned()),
+                    SqlValue::Text(if parent.is_some() { "attachment" } else { "journalArticle" }.to_owned()),
+                    parent.map_or(SqlValue::Null, |p| SqlValue::Text(p.to_owned())),
+                    SqlValue::Text(format!("Title of {key}")),
+                    SqlValue::Text(day.clone()),
+                    SqlValue::Text(day),
+                ],
+            )?;
+            if let Some((kind, path, text)) = file {
+                conn.execute(
+                    "INSERT INTO attachments(item_key, link_mode, content_type, path) VALUES(?, 'imported_file', ?, ?)",
+                    &[
+                        SqlValue::Text(key.to_owned()),
+                        SqlValue::Text(kind.to_owned()),
+                        path.map_or(SqlValue::Null, |p| SqlValue::Text(p.to_owned())),
+                    ],
+                )?;
+                if let Some(text) = text {
+                    conn.execute(
+                        "INSERT INTO fulltext(attachment_key, content, source, indexed_at) VALUES(?, ?, 'pdf', '2026-01-01T00:00:00Z')",
+                        &[SqlValue::Text(key.to_owned()), SqlValue::Text(text.to_owned())],
+                    )?;
+                }
+            }
+            Ok::<_, zn_base::error::CoreError>(())
+        };
+        let pdf = "application/pdf";
+        (|| {
+            add("PAPERAA1", None, None)?;
+            add("ARTICLE1", Some("PAPERAA1"), Some((pdf, Some("mem://a.pdf"), Some("intro\x0cmethods\x0cclassical mechanics"))))?;
+            add("SUPPLEM2", Some("PAPERAA1"), Some((pdf, Some("mem://s.pdf"), Some("one\x0ctwo quantum\x0cquantum chromodynamics of gluons"))))?;
+            add("CLOUDED1", None, None)?;
+            add("CLOUDPDF", Some("CLOUDED1"), Some((pdf, None, Some("text from the cloud"))))?;
+            add("EBOOKED1", None, None)?;
+            add("EBOOKFIL", Some("EBOOKED1"), Some(("application/epub+zip", Some("mem://b.epub"), None)))?;
+            add("NOFILES1", None, None)?;
+            zn_search::search::fts::rebuild_search_index(conn)
+        })()
+        .map_err(|e| HostError::Internal(e.to_string()))
+    })
+    .unwrap();
+}
+
+/// A session on all papers of [`seed_papers_with_several_files`], with these files bound to them.
+fn chat_with_files(files: &[(&str, &str)]) -> (ChatBroker, zn_chat_broker::SessionToken) {
+    let db = Arc::new(SingleConnDb::open_in_memory().unwrap());
+    seed_papers_with_several_files(&db);
+    let keys: Vec<&str> = files.iter().map(|(file, _)| *file).collect();
+    let mut scope = make_scope(&["PAPERAA1", "CLOUDED1", "EBOOKED1", "NOFILES1"], &keys);
+    scope.allowed_read_tools.extend([ReadTool::GetFulltext, ReadTool::ReadPaper]);
+    scope.attachment_parents = files
+        .iter()
+        .map(|(file, paper)| (AttachmentKey::new(file).unwrap(), ItemKey::new(paper).unwrap()))
+        .collect();
+    let adapter = Arc::new(ZincHostAdapter::new(db, ZincAdapterConfig::default(), None));
+    let (broker, auth) = ChatBroker::new(adapter.clone(), adapter, BrokerConfig::default()).unwrap();
+    let handle = broker.create_session(&auth, scope, 60_000, 1_000).unwrap();
+    (broker, handle.token)
+}
+
+const ALL_FILES: [(&str, &str); 4] = [
+    ("ARTICLE1", "PAPERAA1"),
+    ("SUPPLEM2", "PAPERAA1"),
+    ("CLOUDPDF", "CLOUDED1"),
+    ("EBOOKFIL", "EBOOKED1"),
+];
+
+#[test]
+fn a_passage_and_its_citation_name_the_file_that_matched() {
+    let (broker, token) = chat_with_files(&ALL_FILES);
+    let first = |tool: &str, query: &str| {
+        let answer = call_mcp(&broker, &token, tool, json!({ "query": query }));
+        answer["result"]["structuredContent"]["hits"][0].clone()
+    };
+    let hit = first("search_passages", "quantum chromodynamics");
+    assert_eq!(hit["key"], "PAPERAA1");
+    assert_eq!(hit["attachmentKey"], "SUPPLEM2");
+    assert_eq!(hit["page"], 3);
+    assert_eq!(hit["passage"], "quantum chromodynamics of gluons");
+    assert_eq!(hit["citation"], "cite:SUPPLEM2#p=3");
+    assert_eq!(first("search_library", "quantum chromodynamics")["evidence"], "cite:SUPPLEM2#p=3");
+
+    // The main file opens with the paper.
+    let hit = first("search_passages", "classical mechanics");
+    assert_eq!(hit["attachmentKey"], "ARTICLE1");
+    assert_eq!(hit["citation"], "cite:PAPERAA1#p=3");
+
+    // The title is on no page.
+    let hit = first("search_passages", "\"Title of NOFILES1\"");
+    assert_eq!(hit["matchedBy"], "metadata");
+    assert_eq!(hit["page"], 0);
+    assert_eq!(hit["citation"], "cite:NOFILES1");
+    assert!(hit["hint"].as_str().unwrap().contains("no file to read"), "{hit}");
+}
+
+#[test]
+fn a_file_added_after_the_chat_began_stays_closed() {
+    let without_supplement = [ALL_FILES[0], ALL_FILES[2], ALL_FILES[3]];
+    let (broker, token) = chat_with_files(&without_supplement);
+    for tool in ["search_passages", "search_library"] {
+        let answer = call_mcp(&broker, &token, tool, json!({ "query": "chromodynamics" }));
+        assert_eq!(answer["result"]["structuredContent"]["hits"], json!([]), "{answer}");
+        let answer = call_mcp(&broker, &token, tool, json!({ "query": "classical" }));
+        assert!(answer.to_string().contains("PAPERAA1"), "{answer}");
+        assert!(!answer.to_string().contains("gluons"), "{answer}");
+    }
+
+    let (broker, token) = chat_with_files(&[ALL_FILES[1], ALL_FILES[2], ALL_FILES[3]]);
+    let text = call_mcp(&broker, &token, "get_fulltext", json!({ "key": "PAPERAA1" }));
+    assert!(text.to_string().contains("gluons"), "{text}");
+    assert!(!text.to_string().contains("classical"), "{text}");
+
+    let (broker, token) = chat_with_files(&[]);
+    let text = call_mcp(&broker, &token, "get_fulltext", json!({ "key": "PAPERAA1" }));
+    assert_eq!(text["result"]["isError"], true, "{text}");
+    let read = call_mcp(&broker, &token, "read_paper", json!({ "key": "PAPERAA1" }));
+    assert!(read.to_string().contains("start a new chat"), "{read}");
+}
+
+#[test]
+fn the_assistant_learns_why_it_cannot_read_a_paper() {
+    let (broker, token) = chat_with_files(&ALL_FILES);
+    for (key, why) in [
+        ("CLOUDED1", "not on this computer"),
+        ("EBOOKED1", "e-book or a web page"),
+        ("NOFILES1", "has no PDF"),
+    ] {
+        let answer = call_mcp(&broker, &token, "read_paper", json!({ "key": key }));
+        assert_eq!(answer["result"]["isError"], true, "{answer}");
+        let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(why), "{key}: {text}");
+    }
+    let empty = call_mcp(&broker, &token, "search_library", json!({ "query": "" }));
+    assert_eq!(empty["result"]["isError"], true);
+    assert!(empty.to_string().contains("query must not be empty"));
 }

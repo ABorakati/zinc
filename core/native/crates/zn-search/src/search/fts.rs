@@ -51,6 +51,14 @@ pub struct SearchOpts {
     pub library: Option<i64>,
 }
 
+/// Limits a search to some papers, and the text it finds to some of their files.
+pub struct SearchWithin<'a> {
+    /// Keys of the top-level items to search.
+    pub keys: &'a [String],
+    /// Whether the text of this attachment may be used.
+    pub may_read: &'a dyn Fn(&str) -> bool,
+}
+
 pub(crate) fn with_tx<T>(db: &dyn SqlBackend, f: impl FnOnce() -> CoreResult<T>) -> CoreResult<T> {
     db.begin_transaction()?;
     match f() {
@@ -411,11 +419,13 @@ fn resolve_fulltext_attachment_and_page(
         }
 
         let first_pos = earliest.unwrap_or(0);
-        let page = if memchr::memchr(b'\x0c', folded_bytes).is_some() {
-            let count = memchr::memchr_iter(b'\x0c', &folded_bytes[..first_pos]).count();
-            Some(u32::try_from(count).unwrap_or(u32::MAX - 1).saturating_add(1))
-        } else {
-            Some(1)
+        let page = match best_page(&folded, &folded_terms) {
+            Some(page) => Some(page),
+            // Only single words of a phrase were found.
+            None => {
+                let count = memchr::memchr_iter(b'\x0c', &folded_bytes[..first_pos]).count();
+                Some(u32::try_from(count).unwrap_or(u32::MAX - 1).saturating_add(1))
+            }
         };
 
         let is_better = match best {
@@ -441,8 +451,43 @@ struct DetailRow {
     matched_in: Vec<MatchedIn>,
 }
 
+/// The 1-based page that holds the most of `terms`, the first of several.
+fn best_page(folded: &str, terms: &[Cow<'_, str>]) -> Option<u32> {
+    let mut best = (0usize, None);
+    for (page, text) in (1u32..).zip(folded.split('\x0c')) {
+        let found = terms
+            .iter()
+            .filter(|t| memchr::memmem::find(text.as_bytes(), t.as_bytes()).is_some())
+            .count();
+        if found > best.0 {
+            best = (found, Some(page));
+        }
+    }
+    best.1
+}
+
 /// Full-text FTS5 search over top-level items (metadata, child notes, extracted full text).
 pub fn search_items(db: &dyn SqlBackend, q: &str, opts: SearchOpts) -> CoreResult<SearchResult> {
+    search(db, q, opts, None)
+}
+
+/// [`search_items`] in some papers only. Text of a file that may not be read is not returned, and a
+/// paper that matches only in such a file is left out.
+pub fn search_items_within(
+    db: &dyn SqlBackend,
+    q: &str,
+    opts: SearchOpts,
+    within: &SearchWithin<'_>,
+) -> CoreResult<SearchResult> {
+    search(db, q, opts, Some(within))
+}
+
+fn search(
+    db: &dyn SqlBackend,
+    q: &str,
+    opts: SearchOpts,
+    within: Option<&SearchWithin<'_>>,
+) -> CoreResult<SearchResult> {
     let terms = parse_query(q);
     if terms.is_empty() {
         return Ok(SearchResult {
@@ -462,23 +507,38 @@ pub fn search_items(db: &dyn SqlBackend, q: &str, opts: SearchOpts) -> CoreResul
     // `CROSS JOIN` forces SQLite to drive from the FTS5 virtual table `s` and probe `items` by
     // INTEGER PRIMARY KEY; otherwise SQLite's covering index `items_by_library` can invert Q1
     // into an O(N) loop of FTS5 probes (60 ms -> 0.35 ms on 2k items).
+    let keys = within
+        .map(|w| serde_json::to_string(w.keys))
+        .transpose()?
+        .map_or(SqlValue::Null, SqlValue::Text);
+    let in_keys = match within {
+        Some(_) => "AND i.key IN (SELECT value FROM json_each(?3))",
+        None => "AND ?3 IS NULL",
+    };
     let total_rows = db.query_rows(
-        "SELECT count(*) AS n FROM search s CROSS JOIN items i ON i.rowid = s.rowid WHERE search MATCH ? AND i.deleted = 0 AND i.library_id = ?",
+        &format!(
+            "SELECT count(*) AS n FROM search s CROSS JOIN items i ON i.rowid = s.rowid \
+             WHERE search MATCH ?1 AND i.deleted = 0 AND i.library_id = ?2 {in_keys}"
+        ),
         &[
             SqlValue::Text(match_expr.clone()),
             SqlValue::Integer(library),
+            keys.clone(),
         ],
     )?;
     let total = total_rows.first().and_then(|r| r.get_i64("n")).unwrap_or(0);
 
     let ranked_rows = db.query_rows(
-        "SELECT s.rowid AS rowid, bm25(search, 10.0, 5.0, 3.0, 2.0, 2.0, 1.0, 1.0) AS rank \
-         FROM search s CROSS JOIN items i ON i.rowid = s.rowid \
-         WHERE search MATCH ? AND i.deleted = 0 AND i.library_id = ? \
-         ORDER BY rank LIMIT ? OFFSET ?",
+        &format!(
+            "SELECT s.rowid AS rowid, bm25(search, 10.0, 5.0, 3.0, 2.0, 2.0, 1.0, 1.0) AS rank \
+             FROM search s CROSS JOIN items i ON i.rowid = s.rowid \
+             WHERE search MATCH ?1 AND i.deleted = 0 AND i.library_id = ?2 {in_keys} \
+             ORDER BY rank, s.rowid LIMIT ?4 OFFSET ?5"
+        ),
         &[
             SqlValue::Text(match_expr.clone()),
             SqlValue::Integer(library),
+            keys,
             SqlValue::Integer(limit),
             SqlValue::Integer(offset),
         ],
@@ -566,6 +626,8 @@ pub fn search_items(db: &dyn SqlBackend, q: &str, opts: SearchOpts) -> CoreResul
         .map(|d| d.key.clone())
         .collect();
     let mut ft_attachments_by_item: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    // Papers with text that may not be read: their snippet may come from it.
+    let mut partly_readable: HashSet<String> = HashSet::new();
     if !ft_keys.is_empty() {
         let ft_key_set: HashSet<&str> = ft_keys.iter().map(String::as_str).collect();
         let placeholders = (1..=ft_keys.len())
@@ -591,6 +653,10 @@ pub fn search_items(db: &dyn SqlBackend, q: &str, opts: SearchOpts) -> CoreResul
                 .filter(|pk| !pk.is_empty() && ft_key_set.contains(*pk))
                 .or_else(|| ft_key_set.contains(att_key).then_some(att_key));
             if let Some(owner_key) = owner {
+                if within.is_some_and(|w| !(w.may_read)(att_key)) {
+                    partly_readable.insert(owner_key.to_owned());
+                    continue;
+                }
                 ft_attachments_by_item
                     .entry(owner_key.to_owned())
                     .or_default()
@@ -601,7 +667,7 @@ pub fn search_items(db: &dyn SqlBackend, q: &str, opts: SearchOpts) -> CoreResul
 
     let mut hits = Vec::with_capacity(details.len());
     for (rowid, rank) in ranked {
-        let Some(d) = details.remove(&rowid) else {
+        let Some(mut d) = details.remove(&rowid) else {
             continue;
         };
         let (matched_attachment_key, matched_page) =
@@ -613,6 +679,15 @@ pub fn search_items(db: &dyn SqlBackend, q: &str, opts: SearchOpts) -> CoreResul
             } else {
                 (None, None)
             };
+        if partly_readable.contains(&d.key) {
+            d.snippet.clear();
+            if matched_attachment_key.is_none() {
+                d.matched_in.retain(|m| *m != MatchedIn::Fulltext);
+                if d.matched_in.is_empty() {
+                    continue;
+                }
+            }
+        }
         hits.push(SearchHit {
             key: d.key,
             title: d.title,

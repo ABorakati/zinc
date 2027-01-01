@@ -35,6 +35,7 @@ pub mod service;
 pub mod token;
 pub mod transport;
 
+pub use zn_db::db::attachments::{get_attachment_with_base, main_file};
 pub use adapter::{
     DEFAULT_BROKER_ORIGIN, LibraryExecutor, LinkedBaseDir, MAX_NOTE_SUMMARY_CHARS, MAX_PASSAGE_LINE_MAPPINGS,
     PdfBackend, QueryEmbedder, SEMANTIC_OFF_NOTICE, SingleConnDb, ZincAdapterConfig,

@@ -72,6 +72,8 @@ pub enum ScopedReadRequest {
     },
     GetFulltext {
         target: ResourceTarget,
+        /// For a paper: the files whose text may be read, or `None` for all.
+        files: Option<Vec<AttachmentKey>>,
         max_chars: u64,
         offset: u64,
     },
@@ -539,7 +541,7 @@ pub struct PassageHitProjection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section: Option<String>,
     pub passage: String,
-    /// Which index found this hit: `"hybrid"`, `"fulltext"`, or `"semantic"`.
+    /// Where it was found: `"hybrid"`, `"fulltext"`, `"semantic"`, `"notes"`, or `"metadata"`.
     pub matched_by: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub score: Option<f64>,
@@ -633,6 +635,11 @@ pub trait HostReadPort: Send + Sync {
         candidates: &[AttachmentKey],
     ) -> Result<Option<AttachmentKey>, HostError> {
         Ok(candidates.first().cloned())
+    }
+
+    /// Why [`Self::paper_attachment`] found none of `candidates`, as advice to the assistant.
+    fn why_no_pdf(&self, _candidates: &[AttachmentKey]) -> Result<&'static str, HostError> {
+        Ok("this paper has no PDF")
     }
 
     /// Every key of a library, for a session that is not limited to listed papers.

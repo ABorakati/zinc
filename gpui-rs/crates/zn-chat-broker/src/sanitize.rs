@@ -903,6 +903,12 @@ fn project_passages_search(
                 && let Some(map) = obj.as_object_mut()
             {
                 map.insert("citation".to_owned(), Value::String(format!("cite:{nk}")));
+            } else if h.page == 0
+                && h.note_key.is_none()
+                && let Some(map) = obj.as_object_mut()
+            {
+                // Found in the metadata: the paper as a whole.
+                map.insert("citation".to_owned(), Value::String(format!("cite:{}", h.key)));
             }
             if let Some(nk) = h.note_key.as_deref()
                 && scope.contains_any_key(nk)

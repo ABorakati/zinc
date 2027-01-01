@@ -1071,62 +1071,82 @@ impl ChatBroker {
                     .ok_or(BrokerError::InvalidArgument("missing tool name"))?;
                 let args = obj.get("arguments").cloned().unwrap_or_else(|| json!({}));
 
-                if name == WAIT_TOOL {
-                    let id = args
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .ok_or(BrokerError::InvalidArgument("missing id"))?;
-                    let wait = self.config.approval_wait;
-                    let result = self.changes.result(&session_id, id, wait)?;
-                    self.verify_still_active(&session_id, now_ms)?;
-                    return Ok(result);
-                }
-                // Zinc's own page pictures, which are counted, stand for the MCP server's.
-                if scope.is_whole_library()
-                    && name != ReadTool::PdfRenderPage.as_str()
-                    && let Some(result) = self.call_library_tool(&session_id, &scope, name, &args)?
-                {
-                    self.verify_still_active(&session_id, now_ms)?;
-                    return Ok(result);
-                }
-                if let Some(result) =
-                    self.call_plugin_tool(&session_id, &scope, name, &args, &forbidden_secrets)?
-                {
-                    self.verify_still_active(&session_id, now_ms)?;
-                    return Ok(result);
-                }
-                let tool_id = parse_tool_name(name)?;
-                match tool_id {
-                    ToolId::Read(tool) => {
-                        if !scope.is_read_tool_allowed(tool) {
-                            return Err(BrokerError::ToolDenied);
-                        }
-                        self.exec_scoped_read(
-                            &session_id,
-                            &scope,
-                            tool,
-                            &args,
-                            &forbidden_secrets,
-                            now_ms,
-                        )
-                    }
-                    ToolId::Proposal(kind) => {
-                        if !scope.is_proposal_kind_allowed(kind) {
-                            return Err(BrokerError::ToolDenied);
-                        }
-                        self.exec_stage_proposal(
-                            &session_id,
-                            &scope,
-                            kind,
-                            &args,
-                            &forbidden_secrets,
-                            now_ms,
-                        )
-                    }
-                }
+                self.call_tool(&session_id, &scope, name, args, &forbidden_secrets, now_ms)
+                    .or_else(|err| match err {
+                        // Assistants get to read the result of a tool, but not always a protocol error.
+                        BrokerError::InvalidArgument(_)
+                        | BrokerError::LimitExceeded(_)
+                        | BrokerError::ResourceNotFound
+                        | BrokerError::HostFailed(_) => Ok(text_result(&err.to_string(), true)),
+                        err => Err(err),
+                    })
             }
             // All other methods (including resources/*, prompts/*, broker/*, approval/*) are denied.
             _ => Err(BrokerError::MethodDenied),
+        }
+    }
+
+    fn call_tool(
+        &self,
+        session_id: &SessionId,
+        scope: &SessionScope,
+        name: &str,
+        args: Value,
+        forbidden_secrets: &[String],
+        now_ms: u64,
+    ) -> Result<Value, BrokerError> {
+        if name == WAIT_TOOL {
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or(BrokerError::InvalidArgument("missing id"))?;
+            let wait = self.config.approval_wait;
+            let result = self.changes.result(session_id, id, wait)?;
+            self.verify_still_active(session_id, now_ms)?;
+            return Ok(result);
+        }
+        // Zinc's own page pictures, which are counted, stand for the MCP server's.
+        if scope.is_whole_library()
+            && name != ReadTool::PdfRenderPage.as_str()
+            && let Some(result) = self.call_library_tool(session_id, scope, name, &args)?
+        {
+            self.verify_still_active(session_id, now_ms)?;
+            return Ok(result);
+        }
+        if let Some(result) =
+            self.call_plugin_tool(session_id, scope, name, &args, forbidden_secrets)?
+        {
+            self.verify_still_active(session_id, now_ms)?;
+            return Ok(result);
+        }
+        let tool_id = parse_tool_name(name)?;
+        match tool_id {
+            ToolId::Read(tool) => {
+                if !scope.is_read_tool_allowed(tool) {
+                    return Err(BrokerError::ToolDenied);
+                }
+                self.exec_scoped_read(
+                    session_id,
+                    scope,
+                    tool,
+                    &args,
+                    forbidden_secrets,
+                    now_ms,
+                )
+            }
+            ToolId::Proposal(kind) => {
+                if !scope.is_proposal_kind_allowed(kind) {
+                    return Err(BrokerError::ToolDenied);
+                }
+                self.exec_stage_proposal(
+                    session_id,
+                    scope,
+                    kind,
+                    &args,
+                    forbidden_secrets,
+                    now_ms,
+                )
+            }
         }
     }
 
@@ -1343,23 +1363,29 @@ impl ChatBroker {
         let ResourceTarget::Item { item_key, .. } = &target else {
             return Ok(target);
         };
-        let candidates: Vec<_> = if scope.is_whole_library() {
+        let all_files = || {
             self.read_port
                 .attachments_of(item_key)
-                .map_err(|e| e.into_broker_error())?
-        } else {
-            scope
-                .attachment_parents
-                .iter()
-                .filter(|(_, parent)| *parent == item_key)
-                .map(|(attachment, _)| attachment.clone())
-                .collect()
+                .map_err(|e| e.into_broker_error())
         };
-        let attachment = self
+        let candidates = if scope.is_whole_library() {
+            all_files()?
+        } else {
+            scope.files_of(item_key)
+        };
+        let found = self
             .read_port
             .paper_attachment(&candidates)
-            .map_err(|e| e.into_broker_error())?
-            .ok_or(BrokerError::InvalidArgument("this item has no PDF"))?;
+            .map_err(|e| e.into_broker_error())?;
+        let Some(attachment) = found else {
+            if candidates.is_empty() && !all_files()?.is_empty() {
+                return Err(BrokerError::InvalidArgument(
+                    "the files of this paper are not part of this conversation. Ask the user to start a new chat with it",
+                ));
+            }
+            let why = self.read_port.why_no_pdf(&candidates).map_err(|e| e.into_broker_error())?;
+            return Err(BrokerError::InvalidArgument(why));
+        };
         self.resolve_in_scope(scope, attachment.as_str().to_owned())
     }
 
@@ -1392,11 +1418,21 @@ impl ChatBroker {
                     ReadTool::GetItem => ScopedReadRequest::GetItem {
                         target: self.resolve_readable_in_scope(scope, key)?,
                     },
-                    ReadTool::GetFulltext => ScopedReadRequest::GetFulltext {
-                        target: self.resolve_readable_in_scope(scope, key)?,
-                        max_chars: max_chars.unwrap_or(20_000),
-                        offset: offset.unwrap_or(0),
-                    },
+                    ReadTool::GetFulltext => {
+                        let target = self.resolve_readable_in_scope(scope, key)?;
+                        let files = match &target {
+                            ResourceTarget::Item { item_key, .. } if !scope.is_whole_library() => {
+                                Some(scope.files_of(item_key))
+                            }
+                            _ => None,
+                        };
+                        ScopedReadRequest::GetFulltext {
+                            target,
+                            files,
+                            max_chars: max_chars.unwrap_or(20_000),
+                            offset: offset.unwrap_or(0),
+                        }
+                    }
                     ReadTool::GetAnnotations => ScopedReadRequest::GetAnnotations {
                         target: self.resolve_in_scope(scope, key)?,
                     },

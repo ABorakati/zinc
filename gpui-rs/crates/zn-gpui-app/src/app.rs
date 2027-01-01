@@ -7391,6 +7391,32 @@ impl ZincApp {
         {
             return false;
         }
+        // A citation names the paper, or one of its files when that is not the main one.
+        let (kind, parent) = self
+            .state
+            .read(cx)
+            .db()
+            .query_rows(
+                "SELECT item_type, parent_key FROM items WHERE key = ? AND deleted = 0",
+                &[zn_base::traits::SqlValue::Text(item_key.to_owned())],
+            )
+            .ok()
+            .and_then(|rows| rows.into_iter().next())
+            .map(|r| {
+                let parent = r.get_str("parent_key").filter(|p| !p.is_empty());
+                (r.get_str("item_type").unwrap_or_default().to_owned(), parent.map(str::to_owned))
+            })
+            .unwrap_or_default();
+        let (item_key, file) = match &parent {
+            Some(paper) if kind == "attachment" => (paper.as_str(), Some(item_key.to_owned())),
+            _ => (item_key, None),
+        };
+        let main = zn_chat_broker::main_file(self.state.read(cx).db(), item_key).ok().flatten();
+        let wanted_tab = file.clone().or(main);
+        let is_open = |tab: &zn_ui_state::ReaderTabInfo| match &wanted_tab {
+            Some(key) => tab.id == *key,
+            None => tab.item_key == item_key,
+        };
         let page_0based = chat_sidebar::parse_page_locator(locator).ok().flatten();
         // Resolve full evidence (line range / figure / table) when the paper's text is at hand.
         // Otherwise the reader looks the line up in the background.
@@ -7398,7 +7424,7 @@ impl ZincApp {
             let st = self.state.read(cx);
             st.reader_tabs
                 .iter()
-                .find(|tab| tab.item_key == item_key)
+                .find(|tab| is_open(tab))
                 .and_then(|tab| tab.file_path.clone())
         };
         let resolved_jump = match (pdf_path.as_deref(), locator) {
@@ -7409,38 +7435,21 @@ impl ZincApp {
             }
             _ => None,
         };
+        let jump_key = file.as_deref().unwrap_or(item_key);
         let pending = match (&resolved_jump, page_0based) {
-            (Some(jump), _) => jump.to_pending(item_key),
+            (Some(jump), _) => jump.to_pending(jump_key),
             (None, Some(page)) => {
-                zn_ui_state::PendingReaderJump::for_page(item_key, page, locator.map(str::to_owned))
+                zn_ui_state::PendingReaderJump::for_page(jump_key, page, locator.map(str::to_owned))
             }
             (None, None) => {
-                zn_ui_state::PendingReaderJump::for_page(item_key, 0, locator.map(str::to_owned))
+                zn_ui_state::PendingReaderJump::for_page(jump_key, 0, locator.map(str::to_owned))
             }
         };
-        let open_att = locator.map(|_| "primary".to_owned());
+        let open_att = locator.map(|_| file.clone().unwrap_or_else(|| "primary".to_owned()));
         // If the citation targets a child note (not in the top-level list), reveal its parent paper.
-        let reveal_key = if locator.is_none() {
-            let st = self.state.read(cx);
-            st.db()
-                .query_rows(
-                    "SELECT item_type, parent_key FROM items WHERE key = ? AND deleted = 0",
-                    &[zn_base::traits::SqlValue::Text(item_key.to_owned())],
-                )
-                .ok()
-                .and_then(|rows| rows.into_iter().next())
-                .and_then(|r| {
-                    let is_note = r.get_str("item_type") == Some("note");
-                    let parent = r.get_str("parent_key").filter(|p| !p.is_empty());
-                    if is_note {
-                        parent.map(str::to_owned)
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or_else(|| item_key.to_owned())
-        } else {
-            item_key.to_owned()
+        let reveal_key = match &parent {
+            Some(paper) if kind == "note" && locator.is_none() => paper.clone(),
+            _ => item_key.to_owned(),
         };
         let revealed = self.state.update(cx, |s, cx| {
             if locator.is_some() {
@@ -7453,7 +7462,7 @@ impl ZincApp {
                 let st = self.state.read(cx);
                 st.reader_tabs
                     .iter()
-                    .find(|tab| tab.item_key == item_key)
+                    .find(|tab| is_open(tab))
                     .and_then(|tab| self.reader_views.get(&tab.id).cloned())
             };
             if let Some(rv) = reader_view {

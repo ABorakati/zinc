@@ -341,6 +341,15 @@ impl SessionScope {
         Ok(())
     }
 
+    /// The files of a paper that the session may read.
+    pub(crate) fn files_of(&self, item: &ItemKey) -> Vec<AttachmentKey> {
+        self.attachment_parents
+            .iter()
+            .filter(|(_, parent)| *parent == item)
+            .map(|(file, _)| file.clone())
+            .collect()
+    }
+
     /// Ensure `(library_id, attachment_key, resolved_parent)` is explicitly allowed.
     pub fn check_attachment(
         &self,
