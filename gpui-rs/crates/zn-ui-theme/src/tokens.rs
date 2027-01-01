@@ -566,7 +566,7 @@ pub fn default_mono_font() -> &'static str {
     }
     #[cfg(all(not(target_arch = "wasm32"), target_os = "macos"))]
     {
-        "SF Mono"
+        "Menlo"
     }
     #[cfg(all(
         not(target_arch = "wasm32"),
@@ -1966,7 +1966,7 @@ mod tests {
         #[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
         assert_eq!(mono, "Cascadia Mono");
         #[cfg(all(not(target_arch = "wasm32"), target_os = "macos"))]
-        assert_eq!(mono, "SF Mono");
+        assert_eq!(mono, "Menlo");
         #[cfg(all(
             not(target_arch = "wasm32"),
             not(target_os = "windows"),
